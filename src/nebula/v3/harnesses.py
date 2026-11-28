@@ -103,6 +103,9 @@ from .work_priority import is_high
 from .project_hold_gate import active_hold, held_detail, is_held
 from .recovery_markers import (
     GOAL_PROVIDER_RETRY,
+    GOAL_RUNTIME_STOP_CONTINUES,
+    RUNTIME_STOP_CONTINUE_LIMIT,
+    RUNTIME_STOP_CONTINUE_WINDOW_SECONDS,
     HARNESS_QUEUED_CORE_RESTART_PAUSE,
     HARNESS_RUNTIME_STOP,
     OPERATOR_RECOVERY_STOP,
@@ -10402,7 +10405,11 @@ class HarnessRuntimeService:
         if turn.chat_session_id and turn.chat_turn_id:
             chat_turn = await self.store.get(ChatTurn, turn.chat_turn_id)
             if chat_turn.goal_id:
-                (await self._pause_goal(turn.chat_session_id, stop.goal_pause))
+                (
+                    await self._continue_goal_after_stop(
+                        turn.chat_session_id, chat_turn.id, stop.goal_pause
+                    )
+                )
         session = await self.store.get(HarnessSession, turn.harness_session_id)
         if session.status not in {
             HarnessSessionStatus.CLOSED,
@@ -10475,7 +10482,11 @@ class HarnessRuntimeService:
         if turn.chat_session_id and turn.chat_turn_id:
             chat_turn = await self.store.get(ChatTurn, turn.chat_turn_id)
             if chat_turn.goal_id:
-                (await self._pause_goal(turn.chat_session_id, goal_pause))
+                (
+                    await self._continue_goal_after_stop(
+                        turn.chat_session_id, chat_turn.id, goal_pause
+                    )
+                )
         # The session only turns running once connected, so its status
         # belongs to other turns and stays as it is.
         session = await self.store.get(HarnessSession, turn.harness_session_id)
@@ -14042,6 +14053,94 @@ class HarnessRuntimeService:
             next_turn_id is not None
             or (await goals.get(owner.session_id)).status == ChatGoalStatus.RUNNING
         )
+
+    async def _continue_goal_after_stop(
+        self, session_id: str, chat_turn_id: str, pause_reason: str
+    ) -> None:
+        """Keep a goal running after its runtime stopped mid-turn.
+
+        A deployment handoff, a lost lease, a crash or a Core restart ended the
+        goal's turn without any decision by the goal. Core arms the goal's one
+        automatic retry, so the idle-goal pass continues it with the retry
+        instruction (check what finished, never repeat a completed action).
+        A goal already retrying, or continued this way
+        ``RUNTIME_STOP_CONTINUE_LIMIT`` times within the window, pauses for
+        review as before.
+        """
+
+        from .chat_goals import ChatGoalService
+
+        goals = ChatGoalService(self.store)
+        for _ in range(3):
+            try:
+                goal = await goals.get(session_id)
+            except NotFoundError:  # diagnostic-expected: the goal was removed
+                return
+            if goal.status != ChatGoalStatus.RUNNING:
+                return
+            if goal.execution_claim_id not in {None, chat_turn_id}:
+                # A newer turn already owns the goal and settles it itself.
+                return
+            now = utc_now()
+            window = RUNTIME_STOP_CONTINUE_WINDOW_SECONDS
+            recent: list[str] = []
+            for value in goal.metadata.get(GOAL_RUNTIME_STOP_CONTINUES) or []:
+                try:
+                    if (
+                        now - datetime.fromisoformat(str(value))
+                    ).total_seconds() < window:
+                        recent.append(str(value))
+                except ValueError:  # diagnostic-expected: a malformed old entry
+                    continue
+            if (
+                GOAL_PROVIDER_RETRY in goal.metadata
+                or len(recent) >= RUNTIME_STOP_CONTINUE_LIMIT
+            ):
+                await self._pause_goal(
+                    session_id,
+                    pause_reason
+                    + (
+                        " Core already continued it after recent runtime stops,"
+                        " so it now waits for review."
+                    ),
+                )
+                return
+            changes: dict[str, Any] = {
+                "metadata": {
+                    **goal.metadata,
+                    GOAL_PROVIDER_RETRY: {
+                        "failed_turn_id": chat_turn_id,
+                        "armed_at": now.isoformat(),
+                        "error": pause_reason[:300],
+                    },
+                    GOAL_RUNTIME_STOP_CONTINUES: [*recent, now.isoformat()],
+                }
+            }
+            if goal.execution_claim_id == chat_turn_id:
+                changes.update(
+                    execution_owner_id=None,
+                    execution_claim_id=None,
+                    execution_claimed_at=None,
+                )
+            try:
+                await self.store.update(
+                    ChatGoal, goal.id, changes, expected_revision=goal.revision
+                )
+            except (
+                ConflictError
+            ):  # diagnostic-expected: retry a concurrent goal revision
+                continue
+            record_diagnostic(
+                "info",
+                "harnesses",
+                "harnesses.goal.continued_after_runtime_stop",
+                "A goal's runtime stopped mid-turn; Core continues the goal by itself.",
+                outcome="retrying",
+                stage="recovery",
+                metadata={"goal_id": goal.id, "chat_turn_id": chat_turn_id},
+            )
+            return
+        await self._pause_goal(session_id, pause_reason)
 
     async def _pause_goal(
         self, session_id: str, reason: str, *, settling_turn_id: str | None = None

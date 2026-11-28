@@ -5,6 +5,7 @@ from __future__ import annotations
 from .recovery_markers import (
     GOAL_CALLBACK_STALL,
     GOAL_PROVIDER_RETRY,
+    GOAL_RUNTIME_STOP_CONTINUES,
     OPERATOR_RECOVERY_PAUSE,
 )
 from .async_utils import MaybeAsync, call_async
@@ -1148,6 +1149,7 @@ class ChatGoalService:
                 HOLD_MARKER,
                 GOAL_PROVIDER_RETRY,
                 GOAL_COMPLETION_PROPOSAL_KEY,
+                GOAL_RUNTIME_STOP_CONTINUES,
             }
             if not allow_pending_recovery:
                 # Only the operator's resume starts a new callback-stall
