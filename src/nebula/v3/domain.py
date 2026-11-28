@@ -3931,6 +3931,15 @@ class ButlerGlobalState(Entity):
     # a fired check, or a skipped one while its last check is still open. Other
     # project workers cannot read the host, so they wait until it goes silent.
     host_seen_at: datetime | None = None
+    # Whether that host is a root project (no parent). A root project's worker
+    # takes the checks over from a host that is not, or not known to be, one,
+    # so the checks run from the operator's top-level project.
+    host_is_root: bool | None = None
+    # A root project's worker waiting to take the checks over from a child
+    # host. While the claim is fresh, other workers start no new check, so the
+    # child's open check finishes and the root fires next.
+    root_claim_project_id: str | None = Field(default=None, max_length=200)
+    root_claim_at: datetime | None = None
     # The Butler chat that receives each finished check's summary; unset uses
     # the chat of the project hosting the Nebula-wide check. See
     # butler_check_summary.py.

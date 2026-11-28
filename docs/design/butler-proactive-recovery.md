@@ -84,6 +84,18 @@ check intervals. The host shows it is alive by firing, or, while its last check
 is still open, by refreshing `host_seen_at` once per interval, so no other
 worker starts a second check beside a long one. An ineligible or stopped host
 hands over after that silence.
+Root projects (no parent) host before child projects. `ButlerGlobalState`
+records whether its host is a root (`host_is_root`). A root project's worker
+that finds a child host, or a host not known to be a root, records a
+`root_claim_project_id`. While that claim is fresh, no other worker starts a
+check, so the child's open check finishes. The root fires once the child
+host has been silent for one interval plus a two-minute grace, and its check
+clears the claim. A stale claim (three intervals) is ignored, so a stopped
+root worker does not stop the checks.
+In a Nebula-wide check, `nebula.work.*` tools reach only the hosting project.
+Their descriptions say so, and a call that names another project's chat is
+refused with a pointer to the matching `nebula.global.*` tool, so Butler does
+not mistake the host-only tool for missing authority.
 The event detector, capability schemas, project authority, and verifier are
 Core contracts. The model selects the remedy and may combine tools; it is not
 limited to a table of preset responses.

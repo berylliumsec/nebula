@@ -35,7 +35,14 @@ from .domain import (
 from .execution_scope import observer_reads
 from .runtime_butler_actions import ButlerAction, butler_work_changes
 from .settings_assistant_tools import provider_plugins
-from .tools import AnalysisTool, CapabilityInputError, IdempotencyBehavior, ToolSpec
+from .storage import NotFoundError
+from .tools import (
+    AnalysisTool,
+    CapabilityInputError,
+    GuidedToolError,
+    IdempotencyBehavior,
+    ToolSpec,
+)
 
 if TYPE_CHECKING:
     from .control_assistant_work import ControlAssistantWork
@@ -112,6 +119,12 @@ _BROWSER_ACTIONS = frozenset(
         "nebula.reports.export_bundle",
         "nebula.terminal.stop",
     }
+)
+# Prepended to every nebula.work.* description in a Nebula-wide check.
+_HOST_ONLY_PREFIX = (
+    "Host project only ({}): in a Nebula-wide check this reads or changes "
+    "only the project hosting the check. For every other Act project use the "
+    "nebula.global.* tool with its project_id."
 )
 _BACKGROUND_CHANGES = frozenset(
     {
@@ -413,6 +426,9 @@ class ButlerCapabilities:
         self._operator_message = operator_message
         self._operator_turn_id = operator_turn_id
         self._background_case_id = background_case_id
+        # A Nebula-wide check: nebula.work.* reads only its host project, and
+        # nebula.global.* reaches every Act project.
+        self._global_check = False
         self._work = work
         self._actions: dict[str, _ButlerAction] = {
             plugin.spec.name: plugin
@@ -637,6 +653,7 @@ class ButlerCapabilities:
             }
             case = await store.get(ButlerRecoveryCase, background_case_id)
             if case.signal == "butler.global_periodic_check":
+                self._global_check = True
                 if instructions_root is None or work is None:
                     raise ValueError("Nebula-wide Butler tools are unavailable")
                 from .butler_global_capabilities import ButlerGlobalActions
@@ -1204,6 +1221,10 @@ class ButlerCapabilities:
         description = plugin.spec.description
         if self._background_case_id is None:
             return description
+        if self._global_check and plugin.spec.name.startswith("nebula.work."):
+            description = (
+                f"{_HOST_ONLY_PREFIX.format(self._project_name)} {description}"
+            )
         if plugin.spec.name == "nebula.work.message_chat":
             return (
                 "Send parent guidance to a main assistant chat with "
@@ -1476,6 +1497,8 @@ class ButlerCapabilities:
             elif self._observer:
                 with observer_reads():
                     result = await plugin._handler(payload)
+            elif self._global_check and name.startswith("nebula.work."):
+                result = await self._host_work(name, plugin, payload)
             else:
                 result = await plugin._handler(payload)
             refuse_browser_handoff(name, result, self._client_surface)
@@ -1498,6 +1521,46 @@ class ButlerCapabilities:
             "butler_operation": name,
             "butler_project_id": self._project_id,
         }
+
+    async def _host_work(
+        self, name: str, plugin: _ButlerAction, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Run a host-only work tool; point another project's IDs at nebula.global."""
+
+        try:
+            return await plugin._handler(payload)
+        except (NotFoundError, ValueError) as exc:
+            session_id = payload.get("session_id")
+            if not isinstance(session_id, str) or not session_id:
+                raise
+            from .execution_scope import global_check_reads
+
+            # The check's own cross-project read, as its nebula.global tools do.
+            with global_check_reads():
+                chat = await self._store.find_entity(ChatSession, "id", session_id)
+            if chat is None or chat.engagement_id == self._project_id:
+                raise
+            # The chat exists in another project: this is the host-only tool,
+            # not a missing authority. Name the route that reaches it.
+            raise GuidedToolError(
+                f"{name} reads only the check's host project",
+                code="butler_global_route",
+                category="invalid_arguments",
+                problem=(
+                    f"{name} reads and changes only this check's host project, "
+                    f"{self._project_name}. The chat belongs to another project."
+                ),
+                next_action=(
+                    "Use the nebula.global.* tool for that project with its "
+                    "project_id from the roster: nebula.global.goal for a goal, "
+                    "nebula.global.chat_settings_many for saved runtimes and "
+                    "profile IDs, nebula.global.harness_quota for usage, and "
+                    "nebula.global.work_catalog then work_read or work_change "
+                    "for other work. This is not an authority refusal."
+                ),
+                before_execution=plugin.spec.risk_class
+                in {RiskClass.LOCAL_READ, RiskClass.PASSIVE},
+            ) from exc
 
     async def _send_change(self, name: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Have the focus project's own worker make one Butler work change."""
