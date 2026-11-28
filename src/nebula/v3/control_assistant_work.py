@@ -223,6 +223,30 @@ ASSISTANT_DEFAULTS_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
     "properties": {},
 }
+
+
+def _inline_schema_refs(schema: dict[str, Any]) -> dict[str, Any]:
+    """``schema['properties']`` with every local ``$ref`` replaced by its body.
+
+    Tool schemas travel without the model's ``$defs``, so a nested setting
+    such as ``harness_failover`` must carry its definition inline.
+    """
+
+    definitions = schema.get("$defs", {})
+
+    def resolve(node: Any) -> Any:
+        if isinstance(node, dict):
+            ref = node.get("$ref")
+            if isinstance(ref, str) and ref.startswith("#/$defs/"):
+                return resolve(definitions[ref.removeprefix("#/$defs/")])
+            return {key: resolve(value) for key, value in node.items()}
+        if isinstance(node, list):
+            return [resolve(item) for item in node]
+        return node
+
+    return resolve(schema["properties"])
+
+
 SET_ASSISTANT_DEFAULTS_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
@@ -232,7 +256,9 @@ SET_ASSISTANT_DEFAULTS_SCHEMA: dict[str, Any] = {
             "type": "object",
             "additionalProperties": False,
             "properties": {
-                **AssistantDefaults.model_json_schema(by_alias=False)["properties"],
+                **_inline_schema_refs(
+                    AssistantDefaults.model_json_schema(by_alias=False)
+                ),
                 "backend": {
                     "type": ["string", "null"],
                     "enum": [None, "provider", "harness"],

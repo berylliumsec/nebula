@@ -28,6 +28,7 @@ KNOWN_MODEL_LIMITS: dict[str, tuple[int, int | None]] = {
     "claude-sonnet-4-5": (200000, 64000),
     "claude-sonnet-4-6": (1000000, 128000),
     "claude-sonnet-5": (1000000, 128000),
+    "claude-sonnet-5-5": (1000000, 128000),
     "codestral-2508": (256000, 204800),
     "command-a": (256000, 8192),
     "command-r-08-2024": (128000, 4000),

@@ -1,0 +1,74 @@
+# Harness failover at usage limits
+
+A Codex or Claude harness chat that stops at a usage or rate limit continues on
+the other harness. The chat stays there; the operator moves it back.
+
+## Setting
+
+`Engagement.assistant_defaults.harness_failover` (`HarnessFailover`), on by
+default:
+
+| Target | Main agent | Subagents |
+|---|---|---|
+| `codex` | `gpt-6-sol`, effort `medium`, cyber access `daybreakBlue` | `gpt-6-sol`, effort `low` |
+| `claude` | `claude-sonnet-5-5`, effort `medium` | `claude-sonnet-5-5`, effort `low` |
+
+Each target may name a `harness_profile_id`. Without one, Core picks the first
+eligible profile of that kind by name. The setting is read and written through
+`GET`/`PATCH /api/v1/engagements/{id}/assistant-defaults` and Butler's
+`nebula.work.set_assistant_defaults`.
+
+## Trigger
+
+`harness_failover.run_turn_on_other_harness` runs when a chat-origin harness
+turn ends, in `HarnessRuntimeService._drive_chat_turn`. It runs after model
+refusal handling and goal runtime routing, and before capacity recovery. It
+acts only when all of these hold:
+
+- `goal_runtime_routing.is_rate_limit_failure` holds for the turn. That covers
+  Codex `usageLimitExceeded`/`rateLimitExceeded`, Claude 402/429, Claude's
+  "You've hit your limit" text and similar. Refusals never count.
+- The chat is a saved main chat on a Codex or Claude profile. Butler chats,
+  subagent chats, side chats, temporary chats and archived chats are excluded.
+- Goal runtime routing does not own the goal.
+- The project's setting is enabled.
+- For a goal turn, the goal is running, or paused for this same error.
+
+## Target readiness
+
+The target profile must:
+
+- be enabled and not signed out;
+- be verified by a successful turn (`turn_state == "verified"`);
+- offer the main and subagent models;
+- be local-only when the limited profile was;
+- unless local-only, permit sensitive data with automatic tool-result sharing,
+  because nobody is present to confirm sharing for the unattended continuation.
+
+A profile whose last turn stopped at a limit is not verified, so a spent
+account is never chosen. When no profile of the other kind exists, nothing is
+recorded.
+
+## Switch and continuation
+
+The switch is `update_chat_assistant_config`, the same writer as the
+Assistant settings PATCH. It keeps the MCP selection. The new harness session
+receives the conversation through the ordinary harness handoff context.
+
+Core then starts one continuation turn. It is an instruction to continue from
+the saved conversation, never a resend of the failed prompt:
+
+- Goal: Core resumes the goal if needed, then calls `dispatch_running_goal`.
+- Ordinary chat: Core calls `dispatch_failover_chat_turn`. If the operator
+  already queued a follow-up, that message is the next turn instead.
+
+The continuation's harness turn carries `harness_failover_of` (the limited
+turn). If it also stops at a limit, Core records `exhausted` and the chat waits
+for the operator. There is no third hop.
+
+## Records
+
+Each outcome is appended to the chat's `metadata.harness_failover` (last 20
+entries) and posted as a `chat.harness_failover` project event: `switched`,
+`unavailable` (with the reason) or `exhausted`. Outcomes are also logged as
+`chat.harness_failover` diagnostics.
