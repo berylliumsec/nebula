@@ -1437,3 +1437,14 @@ def test_product_help_finds_the_timestamp_time_zone_setting(monkeypatch):
     text = "\n".join(str(item["text"]) for item in matches).lower()
     assert "appearance-settings" in text
     assert "america/new_york" in text
+
+
+def test_product_help_explains_harness_failover_at_usage_limits(monkeypatch):
+    monkeypatch.setattr("nebula.v3.product_knowledge._dense_query", lambda _: None)
+    matches = search_product_knowledge(
+        "Codex Claude usage limit switch harness failover automatically"
+    )
+    text = "\n".join(str(item["text"]) for item in matches)
+    assert "harness_failover" in text
+    assert "claude-sonnet-5-5" in text
+    assert "nebula.work.set_assistant_defaults" in text

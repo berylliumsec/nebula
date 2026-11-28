@@ -1462,6 +1462,7 @@ async def test_claude_probe_offers_stable_model_aliases(monkeypatch):
     assert health.capabilities.models == [
         "custom-alias",
         "claude-opus-5-5",
+        "claude-sonnet-5-5",
         "sonnet",
         "opus",
     ]
