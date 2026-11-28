@@ -281,9 +281,16 @@ unless the reranker confidently rejects it (`BEST_THRESHOLD`, −2.4), with any
 chunk within 0.8 of it (`NEAR_BEST_MARGIN`); further chunks need −0.8
 (`RELEVANCE_THRESHOLD`). A message with no
 subject of its own ("thanks", "ok, continue") skips knowledge retrieval. While
-the model is unavailable, retrieval attaches the nearest chunks as it always
-did. Project knowledge never leaves the host for reranking. On a labelled set
-of 50 questions the reranker keeps 14/14 lexical and 15/15 paraphrased questions' documents and attaches nothing
+the model is unavailable, or with `NEBULA_V3_KNOWLEDGE_RERANKER=off`, retrieval
+attaches the nearest chunks as it always did. The model belongs to the host's
+shared knowledge index (`create_host_knowledge_index` in
+`runtime_host_services.py`), stored under `<data-dir>/knowledge-models`
+(`NEBULA_V3_KNOWLEDGE_MODELS_DIR`); a model already on disk starts loading on a
+background thread when the host opens the index. In supervisor mode, execution
+workers read its readiness and send scoring requests through the shared index
+(`remote_knowledge.py`), so project knowledge never leaves the host for
+reranking. On a labelled set of 50 questions the reranker keeps
+14/14 lexical and 15/15 paraphrased questions' documents and attaches nothing
 to 13/13 unrelated ones (before: all 13 attached documents); choosing its lines
 on 49 questions and testing the 50th, in turn, keeps 14/15 paraphrases.
 
@@ -753,7 +760,8 @@ a switch that requires compaction needs an explicit confirmation fingerprint.
 * `src/nebula/v3/context_retrieval.py` and `conversation_search.py`: excerpt
   ranking and `conversation.search`.
 * `src/nebula/v3/operator_help.py`, `knowledge_rerank.py`, and
-  `knowledge_search.py`: reference material relevance and `knowledge.search`.
+  `knowledge_search.py`: reference material relevance and `knowledge.search`;
+  `runtime_host_services.py` builds the host index and its reranker.
 * `src/nebula/v3/search_allowance.py`: the per-turn search allowance.
 * `src/nebula/v3/tool_results.py`: `fit_model_result`, the bound on what one
   tool result carries to the model.
@@ -765,7 +773,8 @@ a switch that requires compaction needs an explicit confirmation fingerprint.
   `test_midturn_compaction.py`, `test_precompaction.py`,
   `test_context_retrieval.py`, `test_conversation_search.py`,
   `test_search_allowance.py`, `test_operator_help.py`,
-  `test_knowledge_rerank.py`, and `test_knowledge_search.py`. These tests prove
+  `test_knowledge_rerank.py`, `test_knowledge_search.py`, and
+  `test_shared_knowledge.py` (supervisor-mode reranking). These tests prove
   particular contracts, not semantic completeness of a summary; the retention
   eval below measures that.
 

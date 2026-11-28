@@ -2,6 +2,9 @@
 
 import asyncio
 from dataclasses import asdict
+import functools
+import hashlib
+from pathlib import Path
 import secrets
 import threading
 from types import SimpleNamespace
@@ -11,6 +14,7 @@ import httpx
 import pytest
 
 from nebula.v3.artifacts import ArtifactStore
+from nebula.v3.chat import ChatService
 from nebula.v3.database import RuntimeIndexStateRow
 from nebula.v3.domain import KnowledgeSource
 from nebula.v3.execution_scope import execution_context
@@ -20,6 +24,7 @@ from nebula.v3.knowledge_index import ChromaKnowledgeIndex, KnowledgeIndexError
 from nebula.v3.knowledge_rerank import RerankerStatus
 from nebula.v3.remote_knowledge import RemoteKnowledgeIndex
 from nebula.v3.runtime_coordination import LEASE_MS, LeaseLost
+from nebula.v3.runtime_host_services import create_host_knowledge_index
 from nebula.v3.runtime_ipc import RuntimeRpcClient, RuntimeRpcServer
 from nebula.v3.shared_knowledge_rpc import INDEX_OPERATION, SharedKnowledge
 from tests.v3.test_knowledge_index import SecurityEmbeddingFunction
@@ -354,3 +359,126 @@ async def test_unknown_operations_and_tampered_bulk_content_do_not_index(boundar
                 {"kind": "engagement", "reference": "a" * 64, "nonce": str(uuid4())},
             )
     assert boundary.index._collection.count() == 0
+
+
+def _host_reranker_files(monkeypatch, models: Path):
+    """Pin tiny stand-in model files already on disk, so nothing is fetched."""
+
+    from nebula.v3 import knowledge_index as index_module
+    from nebula.v3 import knowledge_rerank as rerank_module
+
+    payloads = {"onnx/model_quantized.onnx": b"model", "tokenizer.json": b"tokens"}
+    files = tuple(
+        rerank_module.ModelFile(path, len(data), hashlib.sha256(data).hexdigest())
+        for path, data in payloads.items()
+    )
+    revision = models / rerank_module.RERANKER_MODEL.replace("/", "--")
+    revision /= rerank_module.RERANKER_REVISION
+    for path, data in payloads.items():
+        (revision / path).parent.mkdir(parents=True, exist_ok=True)
+        (revision / path).write_bytes(data)
+    scored = []
+
+    def loader(model, tokenizer):
+        def score(pairs):
+            scored.append(list(pairs))
+            return [3.0 if "credential" in passage else -9.0 for _, passage in pairs]
+
+        return score
+
+    monkeypatch.setattr(
+        rerank_module,
+        "CrossEncoderReranker",
+        functools.partial(
+            rerank_module.CrossEncoderReranker,
+            files=files,
+            transport=httpx.MockTransport(lambda request: httpx.Response(403)),
+            loader=loader,
+        ),
+    )
+    # The host's production factory, with the test embedding model.
+    monkeypatch.setattr(
+        index_module,
+        "ChromaKnowledgeIndex",
+        functools.partial(
+            ChromaKnowledgeIndex, embedding_function=SecurityEmbeddingFunction()
+        ),
+    )
+    return scored
+
+
+async def test_supervisor_knowledge_searches_are_reranked_on_the_host(
+    cluster, tmp_path, monkeypatch
+):
+    coordinators, stores, _ = cluster
+    root = tmp_path / "host"
+    monkeypatch.delenv("NEBULA_V3_KNOWLEDGE_INDEX_DIR", raising=False)
+    monkeypatch.delenv("NEBULA_V3_KNOWLEDGE_MODELS_DIR", raising=False)
+    monkeypatch.delenv("NEBULA_V3_KNOWLEDGE_RERANKER", raising=False)
+    scored = _host_reranker_files(monkeypatch, root / "knowledge-models")
+
+    index = await asyncio.to_thread(create_host_knowledge_index, root)
+    assert index.reranker is not None
+    # A model already on disk is loaded at host start, not on a turn.
+    async with asyncio.timeout(5):
+        while not index.reranker.ready:
+            await asyncio.sleep(0.01)
+    host = SimpleNamespace(
+        data_root=root, coordinator=SimpleNamespace(coordination=coordinators[0])
+    )
+    server = RuntimeRpcServer(secrets.token_bytes(32))
+    SharedKnowledge(host, index).register(server, "old")
+    client = RuntimeRpcClient(
+        "unix:///isolated/shared-index",
+        server.secret,
+        transport=httpx.ASGITransport(app=server.app),
+    )
+    remote = RemoteKnowledgeIndex(client, root)
+    lease = await coordinators[0].claim_project("project", "old")
+    try:
+        with execution_context(lease):
+            await remote.refresh()
+            assert remote.reranker is not None and remote.reranker.ready
+            artifacts = ArtifactStore(tmp_path / "artifacts")
+            for filename, data in (
+                ("access.txt", b"Authentication login requires a valid credential."),
+                ("network.txt", b"Network listeners accept TLS on port 8443."),
+            ):
+                await ingest_document(
+                    store=stores[0],
+                    artifact_store=artifacts,
+                    engagement_id="project",
+                    filename=filename,
+                    data=data,
+                    knowledge_index=remote,
+                )
+            result = await ChatService(
+                stores[0], knowledge_index=remote
+            ).harness_knowledge_search(
+                "project", "How does login authentication work?", allow_local_only=True
+            )
+    finally:
+        await remote.close()
+        await client.close()
+        index.close()
+
+    assert scored, "the worker's search never reached the host reranker"
+    assert [match.citation.name for match in result.matches][0] == "access.txt"
+    assert [match.relevance for match in result.matches] == ["strong", "weak"]
+
+
+async def test_the_host_reranker_stays_off_when_the_operator_disables_it(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("NEBULA_V3_KNOWLEDGE_INDEX_DIR", raising=False)
+    monkeypatch.setenv("NEBULA_V3_KNOWLEDGE_MODELS_DIR", str(tmp_path / "models"))
+    monkeypatch.setenv("NEBULA_V3_KNOWLEDGE_RERANKER", "off")
+    scored = _host_reranker_files(monkeypatch, tmp_path / "models")
+
+    index = await asyncio.to_thread(create_host_knowledge_index, tmp_path / "host")
+    try:
+        assert index.reranker.status.state == "disabled"
+        index.reranker.ensure_started()
+        assert not index.reranker.ready and scored == []
+    finally:
+        index.close()

@@ -79,11 +79,30 @@ PEER_HEADER = b"x-nebula-ipc-worker"
 
 
 def create_host_knowledge_index(data_root: Path):
-    """Open the production index only inside the exclusive host startup boundary."""
+    """Open the production index only inside the exclusive host startup boundary.
+
+    The index carries the local relevance model that workers reach through
+    the shared index (``remote_knowledge``). ``NEBULA_V3_KNOWLEDGE_RERANKER=off``
+    keeps retrieval as nearest neighbours and downloads nothing. A model
+    already on disk starts loading now on a background thread; a missing one
+    is fetched in the background when knowledge is indexed or searched, and
+    no turn waits for either.
+    """
     from .knowledge_index import ChromaKnowledgeIndex
+    from .knowledge_rerank import CrossEncoderReranker
 
     path = os.getenv("NEBULA_V3_KNOWLEDGE_INDEX_DIR")
-    return ChromaKnowledgeIndex(Path(path) if path else data_root / "knowledge-index")
+    models = os.getenv("NEBULA_V3_KNOWLEDGE_MODELS_DIR")
+    reranker = CrossEncoderReranker(
+        Path(models) if models else data_root / "knowledge-models",
+        enabled=os.getenv("NEBULA_V3_KNOWLEDGE_RERANKER", "on").strip().casefold()
+        not in {"0", "false", "no", "off"},
+    )
+    index = ChromaKnowledgeIndex(
+        Path(path) if path else data_root / "knowledge-index", reranker=reranker
+    )
+    reranker.start_if_present()
+    return index
 
 
 def inherited_host_services(descriptor: int) -> socket.socket:
