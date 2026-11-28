@@ -499,9 +499,15 @@ def _stall_then_recover(
 
 
 def _recover(host, *, runtime_version, source_fence=1, phase="verified", blockers=None):
-    host.live_runtimes.pop("old", None)
+    source = host.state["projects"][0]["runtime_id"]
+    host.live_runtimes.pop(source, None)
     host.live_runtimes["recovered"] = runtime_version
     host._refresh_resident_versions()
+    host.draining = {
+        key: value
+        for key, value in getattr(host, "draining", {}).items()
+        if key != host.state["projects"][0]["project_id"]
+    }
     host.state["projects"][0].update(
         runtime_id="recovered",
         runtime_version=runtime_version,
@@ -512,7 +518,7 @@ def _recover(host, *, runtime_version, source_fence=1, phase="verified", blocker
         blockers=blockers or [],
         recovery={
             "operation_id": "auto-recovery",
-            "source_runtime_id": "old",
+            "source_runtime_id": source,
             "source_fencing_token": source_fence,
             "target_runtime_id": "recovered",
             "target_fencing_token": source_fence + 1,
@@ -917,3 +923,178 @@ def test_projects_already_moved_share_one_status_read_per_pass():
         _status_reads_with_moved_projects(200)
         <= _status_reads_with_moved_projects(0) + 1
     )
+
+
+def _draining_host(count, *, drain_reads):
+    """A host whose projects each drain for ``drain_reads`` status reads.
+
+    Core keeps a requested project on its source in phase ``finishing`` until
+    its admitted work ends, then transfers and verifies it on the target.
+    ``drain_reads`` maps a project index to its drain length; ``None`` never
+    finishes on its own.
+    """
+    host = Host()
+    host.state["projects"] = [
+        {
+            "project_id": f"project-{index}",
+            "runtime_id": f"old-{index}",
+            "runtime_version": "v1",
+            "fencing_token": 1,
+            "phase": None,
+        }
+        for index in range(count)
+    ]
+    host.live_runtimes = {f"old-{index}": "v1" for index in range(count)}
+    host.draining = {}
+    host.events = []
+    post, get = host.post, host.get
+
+    def draining_post(path, request):
+        if request["action"] != "handoff" or request["operation_id"] in host.receipts:
+            return post(path, request)
+        values = request["parameters"]
+        project = next(
+            item
+            for item in host.state["projects"]
+            if item["project_id"] == values["project_id"]
+        )
+        index = int(values["project_id"].rsplit("-", 1)[1])
+        host.calls.append(("handoff", values.copy()))
+        host.events.append(("handoff", values["project_id"]))
+        host.draining[values["project_id"]] = [
+            drain_reads.get(index, 0),
+            values["target_runtime_id"],
+        ]
+        project.update(phase="finishing", target_version="v2", admission_held=True)
+        host.state["revision"] += 1
+        receipt = {
+            "operation_id": request["operation_id"],
+            "action": "handoff",
+            "state": "succeeded",
+            "result": {},
+        }
+        host.receipts[request["operation_id"]] = receipt
+        return receipt
+
+    def draining_get(path):
+        for project_id, entry in list(host.draining.items()):
+            remaining, target = entry
+            if remaining is None:
+                continue
+            if remaining > 0:
+                entry[0] -= 1
+                continue
+            project = next(
+                item
+                for item in host.state["projects"]
+                if item["project_id"] == project_id
+            )
+            project.update(
+                runtime_id=target,
+                runtime_version="v2",
+                phase="verified",
+                admission_held=False,
+                fencing_token=project["fencing_token"] + 1,
+            )
+            host.events.append(("verified", project_id))
+            del host.draining[project_id]
+            host.state["revision"] += 1
+        return get(path)
+
+    host.post, host.get = draining_post, draining_get
+    return host
+
+
+def _in_flight_peak(host):
+    """Most handoffs requested and not yet verified at one time."""
+    peak = current = 0
+    for kind, _ in host.events:
+        current += 1 if kind == "handoff" else -1
+        peak = max(peak, current)
+    return peak
+
+
+def _concurrent_deployer(host, record, clock, *, concurrency, grace=600):
+    deployer = _grace_deployer(host, record, clock, grace=grace)
+    deployer.handoff_concurrency = concurrency
+    return deployer
+
+
+def test_projects_hand_off_together_instead_of_one_drain_after_another():
+    host = _draining_host(4, drain_reads={index: 6 for index in range(4)})
+    record, clock = {"active": "v1", "pending": "v2"}, Clock()
+
+    result = _concurrent_deployer(host, record, clock, concurrency=4).promote("v2")
+
+    assert result["status"] == "promoted"
+    # Every project's handoff is requested before the first one verifies.
+    first_verified = next(
+        index for index, (kind, _) in enumerate(host.events) if kind == "verified"
+    )
+    assert [kind for kind, _ in host.events[:first_verified]] == ["handoff"] * 4
+    assert _in_flight_peak(host) == 4
+    assert all(project["runtime_version"] == "v2" for project in host.state["projects"])
+    assert not any(runtime.startswith("old-") for runtime in host.live_runtimes)
+
+
+def test_handoffs_stay_within_the_concurrency_limit():
+    host = _draining_host(5, drain_reads={index: 4 for index in range(5)})
+    record, clock = {"active": "v1", "pending": "v2"}, Clock()
+    deployer = _concurrent_deployer(host, record, clock, concurrency=2)
+
+    first = deployer._move_projects(deployer._journal("promote", "v2"), "v2")
+    assert first["status"] == "waiting_for_handoffs"
+    assert [action for action, _ in host.calls].count("prepare_execution") == 2
+    queued = [row for row in first["pending"] if row["detail"].startswith("Queued")]
+    assert len(queued) == 3
+
+    deployer.sleep(5)
+    deployer._sent.clear()
+    result = deployer.promote("v2")
+
+    assert result["status"] == "promoted"
+    assert _in_flight_peak(host) == 2
+    assert [action for action, _ in host.calls].count("prepare_execution") == 5
+    assert not any(runtime.startswith("old-") for runtime in host.live_runtimes)
+
+
+def test_a_stalled_project_does_not_hold_back_the_others():
+    # project-0 never drains; the others finish quickly and must not wait for
+    # project-0's grace period and recovery.
+    host = _draining_host(3, drain_reads={0: None, 1: 1, 2: 1})
+    record, clock = {"active": "v1", "pending": "v2"}, Clock()
+    deployer = _concurrent_deployer(host, record, clock, concurrency=3, grace=60)
+    stopped = _evict_then_recover(host, deployer, clock)
+    retired_at = {}
+    post = deployer.post
+
+    def recording_post(path, request):
+        if request["action"] == "retire":
+            retired_at.setdefault(request["parameters"]["runtime_id"], clock.now)
+        return post(path, request)
+
+    deployer.post = recording_post
+
+    result = deployer.promote("v2")
+
+    assert result["status"] == "promoted"
+    assert [owner["runtime_id"] for owner, _ in stopped] == ["old-0"]
+    _, evicted_at = stopped[0]
+    assert retired_at["old-1"] < evicted_at and retired_at["old-2"] < evicted_at
+    assert host.state["projects"][0]["runtime_id"] == "recovered"
+    assert [project["runtime_version"] for project in host.state["projects"]] == [
+        "v2"
+    ] * 3
+
+
+def test_handoff_concurrency_must_be_positive():
+    host, record = Host(), {"active": "v1", "pending": "v2"}
+    with pytest.raises(ValueError):
+        module.StagedDeployer(
+            record,
+            get=host.get,
+            post=host.post,
+            save=lambda value: None,
+            verify=lambda version: (Path("/retained") / version, "a" * 64),
+            handoff_concurrency=0,
+        )

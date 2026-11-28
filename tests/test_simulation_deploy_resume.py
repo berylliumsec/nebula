@@ -39,9 +39,12 @@ REAL_REQUIRE_PROCESS = deployer.require_runtime_process_in_service
 
 @pytest.fixture(autouse=True)
 def single_pass_handoffs(monkeypatch):
-    # These resume tests check one deployer pass at a time. The grace-period
-    # stop and its polling are covered in tests/test_staged_deployer.py.
+    # These resume tests check one deployer pass at a time, one project per
+    # pass. The grace-period stop, its polling and concurrent handoffs are
+    # covered in tests/test_staged_deployer.py; the *_while_others_move tests
+    # below repeat the uncertain-operation cases with concurrency.
     monkeypatch.setattr(deployer, "HANDOFF_GRACE_SECONDS", None)
+    monkeypatch.setattr(deployer, "HANDOFF_CONCURRENCY", 1)
 
 
 OLD = "5" * 40
@@ -1451,6 +1454,44 @@ def test_uncertain_handoff_absence_does_not_prove_original_request_finished(host
     for _ in range(3):
         assert deployer.promote()["status"] == "waiting_for_handoffs"
     assert len(host.actions("handoff")) == 1
+
+
+def _first_attempts_only(host: Host, action: str) -> list[str]:
+    keys = host.actions(action)
+    assert not any(":attempt-" in key for key in keys), keys
+    assert len(keys) == len(set(keys)), keys
+    return keys
+
+
+def test_uncertain_handoff_is_never_resent_while_others_move(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(deployer, "HANDOFF_CONCURRENCY", 6)
+    host.faults["handoff"] = ["uncertain"]
+    for _ in range(3):
+        result = deployer.promote()
+        assert result["status"] == "waiting_for_handoffs"
+    # One handoff per project, each sent once; the uncertain one stays held.
+    handoffs = _first_attempts_only(host, "handoff")
+    assert len(handoffs) == len(host.projects)
+    assert any(
+        "uncertain" in json.dumps(row) or "handoff" in json.dumps(row)
+        for row in result["pending"]
+    )
+
+
+def test_uncertain_worker_start_is_never_resent_while_others_move(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(deployer, "HANDOFF_CONCURRENCY", 6)
+    host.lists_processes = True
+    host.faults["prepare_execution"] = ["uncertain_after_effect"]
+    for _ in range(3):
+        result = deployer.promote()
+        assert result["status"] == "waiting_for_handoffs"
+    prepares = _first_attempts_only(host, "prepare_execution")
+    assert len(prepares) == len(host.projects)
+    assert "prepare_execution" in json.dumps(result["pending"])
 
 
 def test_uncertain_prepared_worker_is_never_started_again(host: Host):

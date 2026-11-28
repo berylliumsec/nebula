@@ -104,6 +104,10 @@ SUPERVISOR_EXIT_SECONDS = 30
 HANDOFF_GRACE_SECONDS = 180
 # How long a stopped worker's projects may take to recover on the target.
 HANDOFF_RECOVERY_WAIT_SECONDS = 300
+# How many projects hand off at once. Each holds one extra target worker
+# (~256 MiB reserved on live) until its source retires; serial handoffs made
+# a 12-project promotion take 35-50 minutes, one drain after another.
+HANDOFF_CONCURRENCY = 6
 HOST_START_ATTEMPTS = 16
 HOST_RESTART_DELAY_SECONDS = 5
 HOST_QUIET_WAIT_SECONDS = 300
@@ -5101,6 +5105,7 @@ def staged_deployer(record: dict) -> StagedDeployer:
         reconcile_operation=reconcile_operation,
         handoff_grace_seconds=HANDOFF_GRACE_SECONDS,
         recovery_wait_seconds=HANDOFF_RECOVERY_WAIT_SECONDS,
+        handoff_concurrency=HANDOFF_CONCURRENCY,
     )
 
 
