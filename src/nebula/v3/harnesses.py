@@ -7024,7 +7024,7 @@ def _claude_turn_failure(message: Any) -> HarnessTurnFailedError:
 
 _CLAUDE_USAGE_LIMIT = re.compile(
     r"hit your (?:usage )?limit|usage limit (?:reached|exceeded)|"
-    r"out of (?:extra )?usage|limit will reset|limit resets",
+    r"out of (?:extra )?usage|out of credits|limit will reset|limit resets",
     re.IGNORECASE,
 )
 _CLAUDE_SIGN_IN_FAILURE = re.compile(

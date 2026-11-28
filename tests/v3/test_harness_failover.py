@@ -327,6 +327,22 @@ def test_claude_plan_limit_text_is_spent_quota():
     assert failure.reason_code == "quota_exhausted"
 
 
+def test_claude_workspace_out_of_credits_is_spent_quota():
+    failure = _claude_turn_failure(
+        type(
+            "Result",
+            (),
+            {
+                "is_error": True,
+                "subtype": "success",
+                "result": "Your workspace is out of credits. Add credits to continue.",
+                "errors": None,
+            },
+        )()
+    )
+    assert failure.reason_code == "quota_exhausted"
+
+
 @pytest.mark.anyio
 async def test_second_limit_stops_after_one_hop(tmp_path):
     env = await _env(tmp_path)
