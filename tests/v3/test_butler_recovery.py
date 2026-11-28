@@ -1279,3 +1279,88 @@ async def test_lost_project_lease_cancels_investigation(tmp_path, monkeypatch):
 
 
 pytestmark = pytest.mark.anyio
+
+
+HANDOFF_STOP = (
+    "The project runtime stopped for a deployment handoff while the harness "
+    "outcome was uncertain"
+)
+
+
+async def _interrupted_check(tmp_path, *, runs=1, steps=None):
+    store, project, _, turn, policy, worker_id = await _setup(tmp_path)
+    case = await store.create(
+        ButlerRecoveryCase(
+            engagement_id=project.id,
+            trigger="immediate",
+            signal="goal.blocked",
+            source_event_id="handoff-event",
+            source_event_sequence=1,
+            authority_revision=policy.revision,
+            status="observed",
+            summary="Goal blocked",
+            investigation_turn_ids=[f"turn-{index}" for index in range(runs)],
+            steps=steps or [],
+        )
+    )
+
+    class Agent:
+        async def run(self, claimed):
+            raise recovery_module.InvestigationInterruptedError(HANDOFF_STOP)
+
+    (await _process(ButlerRecoveryService(store, Agent()), project.id, worker_id))
+    return await store.get(ButlerRecoveryCase, case.id)
+
+
+async def test_check_stopped_by_a_deployment_handoff_runs_again(tmp_path):
+    settled = await _interrupted_check(tmp_path)
+    assert settled.status == "observed"
+    assert settled.finished_at is None and settled.started_at is None
+    assert "deployment handoff" in settled.outcome
+    assert "runs this check again" in settled.outcome
+
+
+async def test_check_stopped_repeatedly_by_its_runtime_needs_the_operator(tmp_path):
+    settled = await _interrupted_check(
+        tmp_path, runs=recovery_module.INTERRUPTED_RUN_LIMIT
+    )
+    assert settled.status == "needs_attention"
+    assert "stopped this way 3 times" in settled.outcome
+    assert settled.finished_at is not None
+
+
+async def test_interrupted_check_with_a_possible_action_is_never_replayed(tmp_path):
+    settled = await _interrupted_check(
+        tmp_path,
+        steps=[{"operation": "nebula.work.set_chat_settings", "status": "running"}],
+    )
+    assert settled.status == "uncertain"
+    assert "inspect Core before retry" in settled.outcome
+
+
+async def test_waiting_on_an_interrupted_turn_reports_its_runtime_stop(tmp_path):
+    store, project, parent, _, _, _ = await _setup(tmp_path)
+    turn = await store.create(
+        ChatTurn(
+            engagement_id=project.id,
+            session_id=parent.id,
+            provider_profile_id=parent.provider_profile_id,
+            model="model-a",
+            status=ChatTurnStatus.INTERRUPTED,
+            error=HANDOFF_STOP,
+        )
+    )
+
+    async def no_children(_session_id):
+        return []
+
+    agent = recovery_module.ButlerRecoveryAgent.__new__(
+        recovery_module.ButlerRecoveryAgent
+    )
+    agent.store = store
+    agent.work = SimpleNamespace(
+        chat=SimpleNamespace(subagents=SimpleNamespace(for_session=no_children))
+    )
+    case = SimpleNamespace(id="case")
+    with pytest.raises(recovery_module.InvestigationInterruptedError, match="handoff"):
+        await agent._wait_for_turn(case, turn.id)
