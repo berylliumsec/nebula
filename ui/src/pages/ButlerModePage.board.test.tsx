@@ -615,7 +615,9 @@ it("shows Butler's check-ins in their own section with a needs-you badge, and as
   };
   requestIfChanged.mockImplementation(async (path: string) => {
     if (path.startsWith("butler/threads")) return { value: { items: [] }, etag: '"t"' };
-    if (path.startsWith("butler/check-ins")) return { value: { items: [checkIn], counts: { all: 3, needs_attention: 2, uncertain: 0, resolved: 1, cancelled: 0 }, total: 1, days: 7 }, etag: '"k"' };
+    // The badge reads the last 24 hours; the list's 7-day counts hold an older backlog.
+    if (path.startsWith("butler/check-ins") && path.includes("days=1&")) return { value: { items: [checkIn], counts: { all: 3, needs_attention: 2, uncertain: 0, resolved: 1, cancelled: 0 }, total: 1, days: 1 }, etag: '"k1"' };
+    if (path.startsWith("butler/check-ins")) return { value: { items: [checkIn], counts: { all: 90, needs_attention: 80, uncertain: 0, resolved: 10, cancelled: 0 }, total: 1, days: 7 }, etag: '"k7"' };
     return { value: poll, etag: '"b"' };
   });
   mount();
