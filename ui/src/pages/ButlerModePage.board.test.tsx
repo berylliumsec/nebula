@@ -605,3 +605,27 @@ describe("operator action requests", () => {
     expect(within(panel).getByText("lab-host-1")).toBeVisible();
   });
 });
+
+it("shows Butler's check-ins in their own section with a needs-you badge, and asks Butler about one", async () => {
+  const user = userEvent.setup();
+  const checkIn = {
+    id: "case-1", project: bounty, scope: "project", signal: "goal.blocked", trigger: "immediate", status: "needs_attention",
+    title: 'goal "Install driver" blocked', result: "Waiting for an operator decision", summary: "Waiting for an operator decision.", outcome: "",
+    finished_at: new Date().toISOString(), check_session_id: "check-chat", source_session: null,
+  };
+  requestIfChanged.mockImplementation(async (path: string) => {
+    if (path.startsWith("butler/threads")) return { value: { items: [] }, etag: '"t"' };
+    if (path.startsWith("butler/check-ins")) return { value: { items: [checkIn], counts: { all: 3, needs_attention: 2, uncertain: 0, resolved: 1, cancelled: 0 }, total: 1, days: 7 }, etag: '"k"' };
+    return { value: poll, etag: '"b"' };
+  });
+  mount();
+  const sections = screen.getByRole("navigation", { name: "Butler sections" });
+  const tab = await within(sections).findByRole("button", { name: /^Check-ins\s*2$/ });
+  await user.click(tab);
+  expect(tab).toHaveAttribute("aria-current", "page");
+  const pane = await screen.findByRole("region", { name: "Check-ins" });
+  const row = await within(pane).findByRole("button", { name: /Bounty · goal "Install driver" blocked/ });
+  await user.click(row);
+  await user.click(within(pane).getByRole("button", { name: "Ask Butler about this" }));
+  await waitFor(() => expect(screen.getByRole("textbox", { name: "Message Butler" })).toHaveValue('About the check in Bounty "goal "Install driver" blocked" (needs attention): '));
+});

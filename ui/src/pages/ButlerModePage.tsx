@@ -15,6 +15,7 @@ import { activityFromEvent, activityFromPendingTurn, activityFromSavedResults, l
 import { startVisiblePoll } from "../api/visiblePoll";
 import { useConfirmation } from "../components/DialogSystem";
 import { logCaughtDiagnostic } from "../diagnostics";
+import { listButlerCheckInsIfChanged, type ButlerCheckIn } from "../api/butlerCheckIns";
 import { ShellPushSettings } from "../components/ShellPushNotifications";
 import { isNebulaShell, useCompactLayout } from "../hooks/useCompactLayout";
 import { readStorage, writeStorage } from "../state/browserStorage";
@@ -37,6 +38,7 @@ import type { ButlerBrief } from "../api/butlerBrief";
 // Loaded when first opened, so the board itself stays as light as before.
 const ButlerChatBrief = lazy(() => import("./ButlerChatBrief").then((module) => ({ default: module.ButlerChatBrief })));
 const ButlerCodeSection = lazy(() => import("./ButlerCodeSection").then((module) => ({ default: module.ButlerCodeSection })));
+const ButlerCheckIns = lazy(() => import("../components/ButlerCheckIns").then((module) => ({ default: module.ButlerCheckIns })));
 const ButlerChatPopup = lazy(() => import("./ButlerChatPopup").then((module) => ({ default: module.ButlerChatPopup })));
 
 type Approval = Awaited<ReturnType<ApiClient["getApproval"]>>;
@@ -62,9 +64,10 @@ function parseHiddenPanels(value: string | null): HiddenPanels {
 const LATEST_SLACK_PX = 80;
 const THREAD_STATE_LABEL = { waiting: "Needs you", working: "Working", idle: "Answered" } as const;
 
-type Section = "board" | "code" | "oversight" | "memory" | "settings";
+type Section = "board" | "checkins" | "code" | "oversight" | "memory" | "settings";
 const SECTIONS: Array<{ id: Section; label: string }> = [
   { id: "board", label: "Board" },
+  { id: "checkins", label: "Check-ins" },
   { id: "code", label: "Code & files" },
   { id: "oversight", label: "Oversight" },
   { id: "memory", label: "Memory" },
@@ -228,6 +231,24 @@ export function ButlerModePage() {
 
   useEffect(() => { const timer = window.setTimeout(() => setQuery(search), 300); return () => window.clearTimeout(timer); }, [search]);
   useEffect(() => { const timer = window.setInterval(() => setClock(Date.now()), 15_000); return () => window.clearInterval(timer); }, []);
+  // The Check-ins badge: finished checks from the last week that need the operator.
+  const [checkInsNeedingYou, setCheckInsNeedingYou] = useState(0);
+  useEffect(() => {
+    if (!api) return undefined;
+    const controller = new AbortController();
+    let etag: string | undefined;
+    const read = async () => {
+      try {
+        const answer = await listButlerCheckInsIfChanged(api, { days: 7, limit: 1 }, etag, controller.signal);
+        if (answer) { etag = answer.etag; setCheckInsNeedingYou(answer.page.counts.needs_attention); }
+      } catch (caught) {
+        if (!controller.signal.aborted) void logCaughtDiagnostic("interface.butler_checkins.count_failed", "Butler check-in counts could not be read.", caught, "butler_checkins");
+      }
+    };
+    void read();
+    const timer = window.setInterval(() => { if (document.visibilityState !== "hidden") void read(); }, 30_000);
+    return () => { controller.abort(); window.clearInterval(timer); };
+  }, [api]);
   useEffect(() => () => { for (const controller of streams.current.values()) controller.abort(); }, []);
 
   // The board: Core's cross-project read, polled while visible.
@@ -1347,7 +1368,17 @@ export function ButlerModePage() {
   </label>;
   const noProject = <p className={styles.empty}>Create or restore a project to use this.</p>;
 
-  const workspace = section === "oversight" ? <section className={styles.pane} aria-label="Oversight">
+  const askAboutCheckIn = (item: ButlerCheckIn) => {
+    const where = item.scope === "nebula" ? "the Nebula-wide check" : `the check in ${item.project.name}`;
+    setDraft((current) => current || `About ${where} "${item.title}" (${item.status.replace("_", " ")}): `);
+    updateParams((next) => { next.delete("pthread"); next.set("tab", "threads"); });
+    window.setTimeout(() => composerRef.current?.focus(), 0);
+  };
+  const workspace = section === "checkins" ? <section className={styles.pane} aria-label="Check-ins">
+      <div className={styles.paneHead}><h2>Check-ins</h2><span className={styles.muted}>Butler's latest check results</span></div>
+      {api ? <Suspense fallback={loading}><ButlerCheckIns api={api} projects={visibleProjects} onOpenChat={openPopup} onAsk={askAboutCheckIn} /></Suspense> : null}
+    </section>
+    : section === "oversight" ? <section className={styles.pane} aria-label="Oversight">
       <div className={styles.paneHead}><h2>Oversight</h2>{projectPicker}</div>
       {scopeProject ? <ButlerOversight key={scopeProject} api={api} projectId={scopeProject} coreState={coreState} onNavigate={(path) => navigate(path)} /> : noProject}
     </section>
@@ -1382,6 +1413,7 @@ export function ButlerModePage() {
     {availableSections.map((item) => <button key={item.id} type="button" className={styles.sectionTab} aria-current={section === item.id ? "page" : undefined} onClick={() => setSection(item.id)}>
       {item.label}
       {item.id === "board" && states?.waiting ? <span className={styles.badge} data-state="waiting">{states.waiting}</span> : null}
+      {item.id === "checkins" && checkInsNeedingYou ? <span className={styles.badge} data-state="waiting" title="Check-ins from the last 7 days that need you">{checkInsNeedingYou}</span> : null}
       {item.id === "oversight" && bridge?.attentionCount ? <span className={styles.badge} data-state="failed">{bridge.attentionCount}</span> : null}
     </button>)}
   </nav>;
@@ -1408,9 +1440,10 @@ export function ButlerModePage() {
     {compact ? <>
       <div className={styles.tabs} role="tablist" aria-label="Butler mode">
         <button type="button" role="tab" aria-selected={phoneTab === "board" && section === "board"} onClick={() => setSection("board")}>Board{states?.waiting ? <span className={styles.tabCount} data-state="waiting">{states.waiting}</span> : null}</button>
+        <button type="button" role="tab" aria-selected={phoneTab === "board" && section === "checkins"} onClick={() => setSection("checkins")}>Check-ins{checkInsNeedingYou ? <span className={styles.tabCount} data-state="waiting">{checkInsNeedingYou}</span> : null}</button>
         <button type="button" role="tab" aria-selected={phoneTab === "threads"} onClick={() => setPhoneTab("threads")}>Threads{runningThreads ? <span className={styles.tabCount} data-state="working">{runningThreads}</span> : null}</button>
         <button type="button" role="tab" aria-selected={phoneTab === "board" && section === "oversight"} onClick={() => setSection("oversight")}>Oversight{bridge?.attentionCount ? <span className={styles.tabCount} data-state="failed">{bridge.attentionCount}</span> : null}</button>
-        <button type="button" role="tab" aria-selected={phoneTab === "board" && (section === "code" || section === "memory" || section === "settings")} aria-haspopup="dialog" aria-expanded={moreOpen} onClick={() => setMoreOpen(true)}><MoreHorizontal size={16} aria-hidden="true" /> More</button>
+        <button type="button" role="tab" aria-selected={phoneTab === "board" && (section === "code" || section === "memory" || section === "settings")} aria-haspopup="dialog" aria-expanded={moreOpen} onClick={() => setMoreOpen(true)} aria-label="More" title="More"><MoreHorizontal size={18} aria-hidden="true" /></button>
       </div>
       <div className={styles.phoneBody}>{phoneTab === "threads" ? phoneThreads : section === "code" ? codeSection : workspace}</div>
       {moreOpen && <div className={styles.sheetLayer}>
