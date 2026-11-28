@@ -307,7 +307,7 @@ CLAUDE_ACTIVITY_MINIMUM_VERSION = Version("0.2.118")
 # catalog call, and Settings and Butler accept only advertised models, so the
 # current exact Claude id is listed here: without it a new profile could pick
 # only the moving ``sonnet``/``opus`` aliases.
-CLAUDE_ADVERTISED_MODELS = ("claude-opus-5-5", "sonnet", "opus")
+CLAUDE_ADVERTISED_MODELS = ("claude-opus-5-5", "claude-sonnet-5-5", "sonnet", "opus")
 # Effort levels the Claude Agent SDK accepts (``ClaudeAgentOptions.effort``,
 # sent to the CLI as ``--effort``). Each advertised model lists them so Core's
 # session check accepts an explicit effort; none is a default, so a session
@@ -1007,6 +1007,11 @@ def _session_provider_subagent(session: HarnessSession) -> dict[str, Any] | None
         ),
         "model": model,
         **({"max_active": limit} if limit is not None else {}),
+        **(
+            {"reasoning_effort": setting["reasoning_effort"]}
+            if isinstance(setting.get("reasoning_effort"), str)
+            else {}
+        ),
     }
 
 
@@ -7006,6 +7011,10 @@ def _claude_turn_failure(message: Any) -> HarnessTurnFailedError:
     # cannot refresh, a missing login) without an HTTP status.
     if reason_code is None and _CLAUDE_SIGN_IN_FAILURE.search(text):
         reason_code = "authentication_failed"
+    # A plan limit ("You've hit your limit · resets 3pm") also arrives
+    # without an HTTP status; it is spent quota, not a transient error.
+    if reason_code is None and _CLAUDE_USAGE_LIMIT.search(text):
+        reason_code = "quota_exhausted"
     return HarnessTurnFailedError(
         "Claude turn failed: " + text,
         reason_code=reason_code,
@@ -7013,6 +7022,11 @@ def _claude_turn_failure(message: Any) -> HarnessTurnFailedError:
     )
 
 
+_CLAUDE_USAGE_LIMIT = re.compile(
+    r"hit your (?:usage )?limit|usage limit (?:reached|exceeded)|"
+    r"out of (?:extra )?usage|limit will reset|limit resets",
+    re.IGNORECASE,
+)
 _CLAUDE_SIGN_IN_FAILURE = re.compile(
     r"failed to authenticate|not logged in|please run /login|invalid api key",
     re.IGNORECASE,
@@ -13860,6 +13874,23 @@ class HarnessRuntimeService:
                     metadata={"entity_type": "harness_turn", "entity_id": turn_id},
                 )
             try:
+                # Any other harness chat stopped by a usage or rate limit
+                # continues on the other harness (harness_failover).
+                from .harness_failover import run_turn_on_other_harness
+
+                capacity_recovered = capacity_recovered or (
+                    not refused and await run_turn_on_other_harness(self, turn_id)
+                )
+            except Exception as exc:
+                record_caught_exception(
+                    "harnesses",
+                    "harnesses.chat.harness_failover_failed",
+                    "A limit-stopped chat turn could not move to the other harness.",
+                    exc,
+                    stage="harness-failover",
+                    metadata={"entity_type": "harness_turn", "entity_id": turn_id},
+                )
+            try:
                 capacity_recovered = capacity_recovered or (
                     not refused and await self._auto_recover_goal_capacity(turn_id)
                 )
@@ -14408,12 +14439,109 @@ class HarnessRuntimeService:
             found.append((goal, latest[0] if latest else None))
         return found
 
+    async def _mark_failover_turn(
+        self, harness_turn: HarnessTurn, failover_of: str
+    ) -> HarnessTurn:
+        from .harness_failover import TURN_MARK
+
+        return await self.store.update(
+            HarnessTurn,
+            harness_turn.id,
+            {"metadata": {**harness_turn.metadata, TURN_MARK: failover_of}},
+            expected_revision=harness_turn.revision,
+        )
+
+    async def dispatch_failover_chat_turn(
+        self, session_id: str, instruction: str, failover_of: str
+    ) -> bool:
+        """Continue an ordinary chat on its new harness after a usage limit.
+
+        The turn uses the chat's saved Assistant settings, which the failover
+        has just moved to the other harness, and is marked so a second limit
+        does not move it again (harness_failover).
+        """
+        from .chat_assistant_config import chat_assistant_config
+
+        try:
+            chat = await self.store.get(ChatSession, session_id)
+            settings = await chat_assistant_config(self.store, chat)
+            if settings["backend"] != ChatBackend.HARNESS.value:
+                return False
+            subagent = (
+                {
+                    "harness_profile_id": settings["subagent_harness_profile_id"],
+                    "model": settings["subagent_model"] or "",
+                    **(
+                        {"reasoning_effort": settings["subagent_reasoning_effort"]}
+                        if settings["subagent_reasoning_effort"] is not None
+                        else {}
+                    ),
+                    **(
+                        {"max_active": settings["max_active_subagents"]}
+                        if settings["max_active_subagents"] is not None
+                        else {}
+                    ),
+                }
+                if settings["allow_subagents"]
+                and settings["subagent_harness_profile_id"]
+                else None
+            )
+            (await self._assert_chat_turn_available(session_id))
+            _, _turn, harness_turn = await self.prepare_chat(
+                engagement_id=chat.engagement_id,
+                profile_id=settings["profile_id"],
+                model=settings["model"],
+                prompt=instruction,
+                chat_session_id=chat.id,
+                harness_session_id=None,
+                mcp_server_ids=settings["mcp_server_ids"],
+                include_knowledge=settings["include_knowledge"],
+                allow_cloud_knowledge=settings["allow_cloud_knowledge"],
+                allow_agent_messaging=settings["allow_agent_messaging"],
+                harness_mode=settings["harness_mode"],
+                planning_enabled=settings["planning_enabled"],
+                harness_reasoning_effort=settings["harness_reasoning_effort"],
+                harness_service_tier=settings["harness_service_tier"],
+                harness_cyber_access_program=settings["harness_cyber_access_program"],
+                provider_subagent=subagent,
+                hook_ids=settings["hook_ids"],
+            )
+            harness_turn = await self._mark_failover_turn(harness_turn, failover_of)
+            try:
+                (await self.start_chat_turn(harness_turn.id))
+            except Exception:
+                (
+                    await self._fail_turn(
+                        harness_turn.id,
+                        HarnessTurnStatus.INTERRUPTED,
+                        "The failover turn could not start.",
+                    )
+                )
+                raise
+            return True
+        except (
+            ChatHistoryConflict,
+            ConflictError,
+        ):  # diagnostic-expected: an operator message won the next turn
+            return False
+        except Exception as exc:
+            record_caught_exception(
+                "harnesses",
+                "harnesses.chat.failover_dispatch_failed",
+                "A chat moved to the other harness could not start its next turn.",
+                exc,
+                stage="harness-failover",
+                metadata={"session_id": session_id},
+            )
+            return False
+
     async def dispatch_running_goal(
         self,
         session_id: str,
         instruction: str,
         *,
         automatic_capacity_retry_of: str | None = None,
+        failover_of: str | None = None,
     ) -> str | None:
         """Start one harness turn for an idle Core-owned goal."""
         if session_id in self._dispatching_goal_sessions:
@@ -14424,6 +14552,7 @@ class HarnessRuntimeService:
                 session_id,
                 instruction,
                 automatic_capacity_retry_of=automatic_capacity_retry_of,
+                failover_of=failover_of,
             )
         finally:
             self._dispatching_goal_sessions.discard(session_id)
@@ -14434,6 +14563,7 @@ class HarnessRuntimeService:
         instruction: str,
         *,
         automatic_capacity_retry_of: str | None = None,
+        failover_of: str | None = None,
     ) -> str | None:
         """Prepare and claim a goal turn while recovery defers this session."""
         from .chat_assistant_config import chat_assistant_config
@@ -14543,6 +14673,8 @@ class HarnessRuntimeService:
                     },
                     expected_revision=harness_turn.revision,
                 )
+            if failover_of is not None:
+                harness_turn = await self._mark_failover_turn(harness_turn, failover_of)
             try:
                 (await self.start_chat_turn(harness_turn.id))
             except Exception:

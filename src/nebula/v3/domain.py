@@ -852,6 +852,52 @@ class ScopePolicy(Entity):
         return self
 
 
+class FailoverRuntime(NebulaModel):
+    """The runtime a chat moves to when the other harness hits its limit."""
+
+    harness_profile_id: str | None = Field(default=None, max_length=200)
+    """``None`` picks the first enabled, verified profile of this kind."""
+    model: str = Field(min_length=1, max_length=500)
+    reasoning_effort: str | None = Field(default=None, max_length=100)
+    cyber_access_program: Literal["standard", "daybreakBlue", "daybreakRed"] | None = (
+        None
+    )
+    subagent_model: str = Field(min_length=1, max_length=500)
+    subagent_reasoning_effort: str | None = Field(default=None, max_length=20)
+
+
+def _codex_failover_runtime() -> FailoverRuntime:
+    return FailoverRuntime(
+        model="gpt-6-sol",
+        reasoning_effort="medium",
+        cyber_access_program="daybreakBlue",
+        subagent_model="gpt-6-sol",
+        subagent_reasoning_effort="low",
+    )
+
+
+def _claude_failover_runtime() -> FailoverRuntime:
+    return FailoverRuntime(
+        model="claude-sonnet-5-5",
+        reasoning_effort="medium",
+        subagent_model="claude-sonnet-5-5",
+        subagent_reasoning_effort="low",
+    )
+
+
+class HarnessFailover(NebulaModel):
+    """Move a harness chat to the other harness when it hits a usage limit.
+
+    A Codex chat that stops at a usage or rate limit continues on ``claude``,
+    and a Claude chat on ``codex``. The chat stays on the harness it moved
+    to (docs/design/harness-failover.md).
+    """
+
+    enabled: bool = True
+    codex: FailoverRuntime = Field(default_factory=_codex_failover_runtime)
+    claude: FailoverRuntime = Field(default_factory=_claude_failover_runtime)
+
+
 class AssistantDefaults(NebulaModel):
     backend: ChatBackend | None = None
     provider_id: str | None = Field(default=None, max_length=200)
@@ -871,6 +917,7 @@ class AssistantDefaults(NebulaModel):
     max_active_subagents: int | None = Field(default=None, ge=1, le=32)
     subagent_reasoning_effort: str | None = Field(default=None, max_length=20)
     allow_agent_messaging: bool = True
+    harness_failover: HarnessFailover = Field(default_factory=HarnessFailover)
 
 
 WORK_STAGE_KEY_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,63}$"
