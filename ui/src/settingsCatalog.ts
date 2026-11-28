@@ -70,6 +70,15 @@ export const settingCatalog: SettingCatalogEntry[] = [
     keywords: ["butler", "scheduled", "checks", "transcript", "history", "blocked goal", "check-in", "agent reply", "conversation", "recovery goals", "oversight", "idle goals", "goal budget", "step budget", "assistant settings", "improvement issues", "held draft", "issue destination", "repository review", "parallel", "concurrent", "subagents", "background workers"],
   },
   {
+    id: "settings.butler-checkins",
+    label: "Butler check-ins",
+    description: "Read every finished Butler check's result across projects in one list in Butler mode, filter by project, time and result, and expand one to Butler's full reply",
+    category: "Automation",
+    scope: "Workspace",
+    target: "butler-checkins",
+    keywords: ["butler", "check-ins", "checkins", "check results", "latest checks", "check summaries", "recent checks", "needs you", "uncertain", "resolved", "butler mode", "open check chat", "what did butler find"],
+  },
+  {
     id: "settings.butler-voice",
     label: "Butler Voice timeout",
     description: "Pause paid Voice sessions after quiet time; open the compact control in Butler settings",

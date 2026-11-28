@@ -1,0 +1,47 @@
+.root { min-width: 0; display: flex; flex-direction: column; gap: 12px; }
+.filters { display: flex; flex-wrap: wrap; gap: 8px; }
+.select select { min-height: 32px; max-width: 220px; padding: 0 10px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text); font: inherit; font-size: var(--type-secondary); }
+.chips { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; padding-bottom: 1px; }
+.chips::-webkit-scrollbar { display: none; }
+.chip { flex: none; display: inline-flex; align-items: center; gap: 6px; min-height: 30px; padding: 0 11px; border: 1px solid var(--border); border-radius: 999px; background: transparent; color: var(--muted); font: inherit; font-size: var(--type-secondary); font-weight: 500; cursor: pointer; }
+.chip span { color: var(--muted); font-weight: 400; font-variant-numeric: tabular-nums; }
+.chip[aria-pressed="true"] { border-color: transparent; background: var(--surface-raised); color: var(--text); font-weight: 600; }
+.chip:hover { background: var(--surface-hover); }
+.chip:focus-visible, .rowHead:focus-visible, .more:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.muted { margin: 4px 0; color: var(--muted); font-size: var(--type-secondary); }
+.error { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0; color: var(--danger, var(--text)); font-size: var(--type-secondary); }
+.group { min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+.group h3 { display: flex; gap: 6px; margin: 0; color: var(--muted); font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
+.group h3 span { font-weight: 400; }
+.list { margin: 0; padding: 0; list-style: none; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); overflow: hidden; }
+.row + .row { border-top: 1px solid var(--border); }
+.row[data-open="true"] { background: var(--surface-raised); }
+.rowHead { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 52px; padding: 9px 14px; border: 0; background: transparent; color: var(--muted); font: inherit; text-align: left; cursor: pointer; }
+.rowHead:hover { background: var(--surface-hover); }
+.time { flex: 0 0 58px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.main strong, .main span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.main strong { color: var(--text); font-size: 13px; font-weight: 500; }
+.main span { color: var(--muted); font-size: 12px; }
+.detail { display: flex; flex-direction: column; gap: 8px; padding: 0 14px 14px 84px; }
+.meta { margin: 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.summary { min-width: 0; color: var(--text); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.summary :first-child { margin-top: 0; }
+.summary :last-child { margin-bottom: 0; }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 2px; }
+.more { align-self: flex-start; min-height: 32px; padding: 0; border: 0; background: transparent; color: var(--blue); font: inherit; font-size: var(--type-secondary); font-weight: 500; cursor: pointer; }
+.more:disabled { color: var(--muted); cursor: default; }
+
+/* Phone: stage and time lead, the title keeps the full width. */
+@media (max-width: 640px) {
+  .rowHead { display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto; grid-template-areas: "stage time . chevron" "main main main main"; gap: 4px 8px; padding: 12px 14px; }
+  .rowHead > :global(.butler-stage) { grid-area: stage; }
+  .rowHead > svg { grid-area: chevron; }
+  .time { grid-area: time; flex: none; }
+  .main { grid-area: main; }
+  .main strong { font-size: 14px; white-space: normal; }
+  .main span { font-size: 13px; white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+  .detail { padding: 0 14px 14px; }
+  .actions :global(.button) { min-height: 44px; }
+  .chip { min-height: 36px; }
+}

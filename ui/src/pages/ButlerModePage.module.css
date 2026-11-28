@@ -887,7 +887,9 @@
 
 .tabs {
   display: flex;
-  gap: 4px;
+  gap: 2px;
+  overflow-x: auto;
+  scrollbar-width: none;
   margin: 8px 16px;
   padding: 4px;
   border-radius: var(--radius-panel);
@@ -896,7 +898,9 @@
 
 .tabs button {
   display: inline-flex;
-  flex: 1;
+  flex: 1 0 auto;
+  padding: 0 8px;
+  white-space: nowrap;
   align-items: center;
   justify-content: center;
   gap: 6px;

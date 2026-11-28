@@ -48,7 +48,7 @@ from nebula.v3.settings_assistant_tools import (
 
 def test_catalog_covers_settings_destinations_without_secrets():
     result = catalog()
-    assert len(result["destinations"]) == len(APP_DESTINATIONS) == 23
+    assert len(result["destinations"]) == len(APP_DESTINATIONS) == 25
     assert {item["id"] for item in result["destinations"]} == {
         item["id"] for item in APP_DESTINATIONS
     }
@@ -58,7 +58,7 @@ def test_catalog_covers_settings_destinations_without_secrets():
         ]
         == "/projects"
     )
-    assert len(result["settings"]) == len(SETTING_DESTINATIONS) == 29
+    assert len(result["settings"]) == len(SETTING_DESTINATIONS) == 31
     assert any(item["id"] == "butler-check-interval" for item in result["settings"])
     assert any(item["id"] == "typesafe" for item in result["settings"])
     assert (

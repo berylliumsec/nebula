@@ -1079,3 +1079,134 @@ async def test_butler_board_filters_and_counts_goal_chats_by_work_stage(project_
     unknown = await board(stage="Shipping")
     assert unknown["items"] == []
     assert unknown["counts"] == {"active": 0, "idle": 0, "completed": 0}
+
+
+async def test_butler_check_ins_list_posted_checks_across_projects(project_reads):
+    from datetime import timedelta
+
+    from nebula.v3.butler_check_summary import GLOBAL_SIGNAL
+    from nebula.v3.domain import ButlerRecoveryCase, EngagementStatus, utc_now
+
+    store = project_reads.store
+    research = await store.create(Engagement(name="Research"))
+    beta = await store.create(Engagement(name="Beta"))
+    archived = await store.create(
+        Engagement(name="Old", status=EngagementStatus.ARCHIVED)
+    )
+    goal_chat = await store.create(
+        ChatSession(
+            engagement_id=beta.id,
+            title="Sample parser run",
+            provider_profile_id="provider",
+            model="model",
+        )
+    )
+    now = utc_now()
+    sequence = iter(range(1, 100))
+
+    async def case(project, status, minutes, **fields):
+        number = next(sequence)
+        fields.setdefault("summary_post", {"state": "queued", "reason": "x"})
+        return await store.create(
+            ButlerRecoveryCase(
+                id=f"check-{number}",
+                engagement_id=project.id,
+                trigger="immediate",
+                signal=fields.pop("signal", "goal.blocked"),
+                source_event_id=f"event-{number}",
+                source_event_sequence=number,
+                authority_revision=1,
+                summary=fields.pop("summary", f"Check {number}"),
+                status=status,
+                finished_at=now - timedelta(minutes=minutes),
+                **fields,
+            )
+        )
+
+    blocked = await case(
+        beta,
+        "needs_attention",
+        5,
+        summary='goal "Sample parser run" blocked',
+        source_session_id=goal_chat.id,
+        investigation_session_id="check-chat",
+        check_summary="## Outcome: Waiting for an operator decision\n\nSample parser run waits on its next step.",
+    )
+    resolved = await case(research, "resolved", 30, outcome="Restarted the build.")
+    nebula = await case(
+        research, "resolved", 60, signal=GLOBAL_SIGNAL, check_summary="All quiet."
+    )
+    full_queue = await case(
+        beta,
+        "uncertain",
+        90,
+        summary_post={"state": "skipped", "reason": "queue_full"},
+    )
+    legacy = await case(
+        research, "cancelled", 120, summary_post=None, check_summary="Superseded."
+    )
+    # Left out: not posted, unfinished, too old, or in an archived project.
+    await case(
+        research,
+        "resolved",
+        10,
+        summary_post={"state": "skipped", "reason": "no_change"},
+    )
+    await case(research, "resolved", 10, summary_post=None)
+    await store.create(
+        ButlerRecoveryCase(
+            id="open-check",
+            engagement_id=research.id,
+            trigger="immediate",
+            signal="goal.blocked",
+            source_event_id="event-open",
+            source_event_sequence=99,
+            authority_revision=1,
+            summary="Still investigating",
+            status="investigating",
+        )
+    )
+    old = await case(beta, "resolved", 60 * 24 * 10)
+    await case(archived, "resolved", 5)
+
+    answer = await project_reads.client.get("/api/v1/butler/check-ins", headers=AUTH)
+    assert answer.status_code == 200, answer.text
+    body = answer.json()
+    assert [item["id"] for item in body["items"]] == [
+        blocked.id,
+        resolved.id,
+        nebula.id,
+        full_queue.id,
+        legacy.id,
+    ]
+    assert body["counts"] == {
+        "all": 5,
+        "resolved": 2,
+        "needs_attention": 1,
+        "uncertain": 1,
+        "cancelled": 1,
+    }
+    first = body["items"][0]
+    assert first["project"] == {"id": beta.id, "name": "Beta"}
+    assert first["result"] == "Outcome: Waiting for an operator decision"
+    assert first["source_session"] == {"id": goal_chat.id, "title": "Sample parser run"}
+    assert first["check_url"].endswith("session=check-chat")
+    assert body["items"][1]["result"] == "Restarted the build."
+    assert body["items"][2]["scope"] == "nebula"
+
+    narrowed = await project_reads.client.get(
+        "/api/v1/butler/check-ins",
+        params={"project_id": beta.id, "status": ["needs_attention", "uncertain"]},
+        headers=AUTH,
+    )
+    body = narrowed.json()
+    assert [item["id"] for item in body["items"]] == [blocked.id, full_queue.id]
+    assert body["counts"]["all"] == 2 and body["total"] == 2
+
+    month = await project_reads.client.get(
+        "/api/v1/butler/check-ins", params={"days": 30, "limit": 1}, headers=AUTH
+    )
+    body = month.json()
+    assert body["counts"]["all"] == 6 and body["total"] == 6
+    assert len(body["items"]) == 1
+    assert old.id not in [item["id"] for item in body["items"]]
