@@ -153,6 +153,9 @@ async def test_harness_goal_pause_names_what_stopped(tmp_path, deployment, runni
     assert HARNESS_RUNTIME_STOP not in settled.metadata
     chat_turn = await store.get(ChatTurn, turn.id)
     assert chat_turn.status == ChatTurnStatus.INTERRUPTED
+    if running:
+        # The chat turn names the stop, so Butler and the operator see why.
+        assert chat_turn.error == settled.error
     # The goal keeps running: Core arms its one automatic retry instead of
     # pausing it, and the idle-goal pass continues it.
     goal = await goals.get(created.session.id)

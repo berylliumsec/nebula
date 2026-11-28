@@ -172,6 +172,18 @@ class ButlerRouteUnavailableError(ValueError):
     """No authorized scheduled Butler route has measured capacity."""
 
 
+class InvestigationInterruptedError(ValueError):
+    """Butler's investigation turn stopped with its runtime and cannot resume.
+
+    A deployment handoff, crash or restart settles a harness turn as
+    interrupted and never replays it, so waiting on it again cannot succeed.
+    """
+
+
+# A check whose runtime stopped under it runs again, this many times in all.
+INTERRUPTED_RUN_LIMIT = 3
+
+
 _INSTRUCTIONS = (
     "You are Butler, acting under this selected project's standing Act authority. "
     "Investigate the exact Core signal and repair an operational blocker with the "
@@ -1348,6 +1360,11 @@ class ButlerRecoveryAgent:
                 current.status == ChatTurnStatus.INTERRUPTED
                 and not restart_recovery_pending(current)
             ):
+                if current.status == ChatTurnStatus.INTERRUPTED:
+                    raise InvestigationInterruptedError(
+                        current.error
+                        or "Butler's investigation stopped with its runtime"
+                    )
                 raise ValueError(
                     current.error or "Butler's investigation did not complete"
                 )
@@ -2302,6 +2319,78 @@ class ButlerRecoveryService:
                 await asyncio.sleep(0)
         return False
 
+    async def _settle_interrupted_investigation(
+        self, case: ButlerRecoveryCase, exc: InvestigationInterruptedError
+    ) -> None:
+        """Run a check again when its runtime stopped under it, a bounded number of times.
+
+        An action that may have taken effect is never replayed: the case
+        needs review instead, as after a Core restart.
+        """
+
+        reason = " ".join(str(exc).split())[:200]
+        if _possible_change(case.steps) or _applied_change(case.steps):
+            (
+                await self._update_case(
+                    case,
+                    status="uncertain",
+                    outcome=f"{reason}. An action may have taken effect; inspect Core before retry.",
+                    finished_at=utc_now(),
+                )
+            )
+            return
+        policy = await self.store.find_entity(
+            ButlerAuthorityPolicy, "engagement_id", case.engagement_id
+        )
+        if (
+            policy is None
+            or policy.authority != "act"
+            or policy.revision != case.authority_revision
+        ):
+            (
+                await self._update_case(
+                    case,
+                    status="cancelled",
+                    outcome="Act authority changed before this interrupted check could run again.",
+                    finished_at=utc_now(),
+                )
+            )
+            return
+        runs = len(case.investigation_turn_ids)
+        if runs >= INTERRUPTED_RUN_LIMIT:
+            (
+                await self._update_case(
+                    case,
+                    status="needs_attention",
+                    outcome=f"{reason}. The check stopped this way {runs} times, so Butler did not run it again.",
+                    finished_at=utc_now(),
+                )
+            )
+            return
+        record_diagnostic(
+            "warning",
+            "butler",
+            "butler.recovery.investigation_rerun",
+            "Butler's investigation stopped with its runtime; the check runs again.",
+            outcome="degraded",
+            stage="recovery",
+            metadata={
+                "entity_id": case.engagement_id,
+                "kind": "project",
+                "case_id": case.id,
+                "signal": case.signal,
+            },
+        )
+        (
+            await self._update_case(
+                case,
+                status="observed",
+                outcome=f"{reason}. Butler runs this check again.",
+                started_at=None,
+                finished_at=None,
+            )
+        )
+
     async def recover_interrupted_cases(self, project_id: str) -> int:
         """A crashed worker cannot replay an action whose side effect is unclear."""
 
@@ -2826,6 +2915,9 @@ class ButlerRecoveryService:
         except Exception as exc:
             # diagnostic-expected: the case records the investigation failure for operator review.
             current = await self.store.get(ButlerRecoveryCase, case.id)
+            if isinstance(exc, InvestigationInterruptedError):
+                (await self._settle_interrupted_investigation(current, exc))
+                return
             overloaded = current.capacity_retry_count == 0 and (
                 await _server_overloaded(self.store, current)
             )
