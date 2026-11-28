@@ -697,9 +697,11 @@ def butler_board_router(store: NebulaStore) -> APIRouter:
             return unchanged
         return body
 
+    from .butler_checkins import butler_checkins_router
     from .chat_brief import chat_brief_router
 
     router.include_router(chat_brief_router(store))
+    router.include_router(butler_checkins_router(store))
     return router
 
 
