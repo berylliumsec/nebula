@@ -1,5 +1,5 @@
 import { modelCatalogSummary, modelOptionLabel } from "../api/modelCatalog";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Check, Contrast, KeyRound, Minus, Pencil, Plus, RefreshCw, RotateCcw, Server, Trash2, UserRound, X } from "lucide-react";
 import type { HarnessSkillSummary, LocalProviderDetection, OperatorProfile, ProviderCatalogEntry, ProviderHealth, SetupStatus, SkillCatalogInfo } from "../api/types";
@@ -28,6 +28,7 @@ import { MemoryBudgetSettings } from "../components/MemoryBudgetSettings";
 import { announceSettingsSaved, SettingsSaveFeedback } from "../components/SettingsSaveFeedback";
 import { THEME_OPTIONS, useTheme } from "../state/ThemeContext";
 import { UI_ZOOM_DEFAULT, UI_ZOOM_STEPS, useUiZoom } from "../state/uiZoom";
+import { COMMON_TIME_ZONES, DEFAULT_TIME_ZONE, DEVICE_TIME_ZONE, formatTimestamp, setTimeZonePreference, supportedTimeZones, useTimeZonePreference } from "../state/timeZonePreference";
 import { useCredentialVault, vaultUnavailableNote } from "../hooks/useCredentialVault";
 import { useProjectViewLease } from "../hooks/useProjectViewLease";
 import { readWhenProjectReady } from "../api/projectRuntime";
@@ -1025,6 +1026,7 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
           </div>
           <p className="appearance-help">Zero Classic keeps the original charcoal palette. Zero Dark uses Dark colors.</p>
           <TextSizeControl />
+          <TimeZoneControl />
         </section>
         <section className="panel secrets-panel" id="security-settings">
           <header className="panel-header compact"><div><h2>Credential references</h2><p>Secrets never enter agent context</p></div><KeyRound size={19} /></header>
@@ -1092,6 +1094,30 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
         </ModalSurface>
       )}
       {operatorDialog && <ModalSurface as="form" className="provider-dialog resource-dialog" labelledBy="operator-dialog-title" onClose={() => setOperatorDialog(false)} onSubmit={(event) => void submitOperator(event)}><header><div><small>Local attribution</small><h2 id="operator-dialog-title">{editingOperator ? "Edit operator" : "Add operator"}</h2></div><button className="icon-button subtle" type="button" aria-label="Close operator dialog" onClick={() => setOperatorDialog(false)}><X size={17} /></button></header><label>Display name<input required data-autofocus value={operatorName} onChange={(event) => setOperatorName(event.target.value)} /></label><label>Email<input type="email" value={operatorEmail} onChange={(event) => setOperatorEmail(event.target.value)} /></label><label>Role<input value={operatorRole} placeholder="Project lead, analyst…" onChange={(event) => setOperatorRole(event.target.value)} /></label><p className="provider-dialog-note">This identity is stored locally for attribution only. It is not an authentication account and grants no permissions.</p>{operatorError && <DiagnosticErrorNotice error={operatorError} fallback="The operator profile could not be saved." compact />}<footer><button className="button secondary" type="button" onClick={() => setOperatorDialog(false)}>Cancel</button><button className="button primary" type="submit" disabled={Boolean(operatorBusy) || !operatorName.trim()}>{operatorBusy ? "Saving…" : "Save operator"}</button></footer></ModalSurface>}
+    </div>
+  );
+}
+
+/** Which zone Butler check-ins, Needs you requests and other event times use. Eastern by default. */
+function TimeZoneControl() {
+  const preference = useTimeZonePreference();
+  const zones = useMemo(() => {
+    const common = new Set(COMMON_TIME_ZONES.map((zone) => zone.value));
+    return supportedTimeZones().filter((zone) => !common.has(zone));
+  }, []);
+  const deviceZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const sample = formatTimestamp(new Date(), preference);
+  return (
+    <div className="time-zone-control">
+      <label>
+        <span>Time zone</span>
+        <select aria-label="Time zone for timestamps" value={preference} onChange={(event) => { setTimeZonePreference(event.target.value); announceSettingsSaved("Time zone saved on this device."); }}>
+          <option value={DEVICE_TIME_ZONE}>This device{deviceZone ? ` (${deviceZone})` : ""}</option>
+          <optgroup label="Common">{COMMON_TIME_ZONES.map((zone) => <option key={zone.value} value={zone.value}>{zone.label}{zone.value === DEFAULT_TIME_ZONE ? " · default" : ""}</option>)}</optgroup>
+          {zones.length > 0 && <optgroup label="All time zones">{zones.map((zone) => <option key={zone} value={zone}>{zone.replaceAll("_", " ")}</option>)}</optgroup>}
+        </select>
+      </label>
+      <p className="appearance-help">Butler check-ins, Needs you requests and event times show in this zone{sample ? `, e.g. ${sample}` : ""}.</p>
     </div>
   );
 }

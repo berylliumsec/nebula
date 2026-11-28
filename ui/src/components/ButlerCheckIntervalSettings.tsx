@@ -3,6 +3,7 @@ import type {ApiClient} from "../api/client";
 import {BUTLER_INTERVAL_CHANGED_EVENT, getButlerCheckInterval, updateButlerCheckInterval, updateButlerSummaryTarget, type ButlerCheckInterval} from "../api/butlerInstructions";
 import {logCaughtDiagnostic} from "../diagnostics/logger";
 import {announceSettingsSaved} from "./SettingsSaveFeedback";
+import { Timestamp } from "./Timestamp";
 
 export function ButlerCheckIntervalSettings({api, previewMode = false}: {api?: ApiClient; previewMode?: boolean}) {
   const [saved, setSaved] = useState<ButlerCheckInterval>();
@@ -131,7 +132,7 @@ export function ButlerCheckIntervalSettings({api, previewMode = false}: {api?: A
     <p>Default: 5 minutes. Applies to the next due check; a check already in progress keeps running.</p>
     {previewMode && <p role="status">Connect to Core to change Butler's interval.</p>}
     {loading && <p role="status">Loading Butler's interval…</p>}
-    {saved?.next_check_at && <p>Next due: <time dateTime={saved.next_check_at}>{new Date(saved.next_check_at).toLocaleString()}</time></p>}
+    {saved?.next_check_at && <p>Next due: <Timestamp value={saved.next_check_at} /></p>}
     {summaryTarget && <div className="butler-summary-target">
       <label htmlFor="butler-check-summary-target">Post check summaries to</label>{" "}
       <select id="butler-check-summary-target" value={targetDraft} onChange={(event) => setTargetDraft(event.target.value)} disabled={!api || previewMode || loading || saving || savingTarget} style={{minHeight: 44}}>
@@ -144,7 +145,7 @@ export function ButlerCheckIntervalSettings({api, previewMode = false}: {api?: A
         ? <p>Summaries now post to <a href={summaryTarget.effective.url}>{summaryTarget.effective.title}</a>{summaryTarget.effective.source === "configured" ? "." : " (default)."}</p>
         : <p>No Butler chat can receive summaries yet; each check posts to its own project's Butler chat.</p>}
       {summaryTarget.unavailable.length > 0 && <p role="status">{`Unavailable: ${summaryTarget.unavailable.map((item) => item.reason).join("; ")}.`}</p>}
-      {summaryTarget.last_fallback && <p>Last fallback: <time dateTime={summaryTarget.last_fallback.at}>{new Date(summaryTarget.last_fallback.at).toLocaleString()}</time>{` · ${summaryTarget.last_fallback.fallbacks.map((item) => item.reason).join("; ")}`}</p>}
+      {summaryTarget.last_fallback && <p>Last fallback: <Timestamp value={summaryTarget.last_fallback.at} />{` · ${summaryTarget.last_fallback.fallbacks.map((item) => item.reason).join("; ")}`}</p>}
     </div>}
     {!valid && <p role="alert">Choose a whole number from 1 to 1440 minutes.</p>}
     {error && <p role="alert">{error}</p>}

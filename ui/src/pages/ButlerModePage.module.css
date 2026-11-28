@@ -1300,3 +1300,6 @@ a.sheetRow { text-decoration: none; }
   .sendNow { width: var(--touch-target); justify-content: center; padding: 0; }
   .sendNow span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 }
+
+.messageTime { display: block; margin-bottom: 2px; color: var(--muted); font-size: var(--type-meta); font-variant-numeric: tabular-nums; white-space: normal; }
+.question .messageTime { text-align: right; }

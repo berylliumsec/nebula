@@ -206,3 +206,4 @@
 .embeddedPanel .body { max-width: 680px; padding-left: 0; }
 /* A project thread on a phone has no surrounding pane padding, so the lent chat keeps its own gutter. */
 @media (max-width: 760px) { .embeddedPanel[data-embed-view="chat"] .body { padding-left: 16px; padding-right: 16px; } }
+.messageTime { display: block; margin-bottom: 2px; color: var(--muted); font-size: var(--type-meta); font-variant-numeric: tabular-nums; }

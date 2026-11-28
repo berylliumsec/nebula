@@ -4,6 +4,7 @@ import { ArrowDown, ArrowLeft, ArrowUp, ChevronDown, ChevronUp, Columns3, Square
 import type { ApiClient } from "../api/client";
 import { butlerCaseStage } from "../butlerStage";
 import { chatStageName } from "./workStages";
+import { Timestamp } from "../components/Timestamp";
 import { ButlerStageLabel } from "../components/ButlerStageLabel";
 import { WorkStageLabel } from "../components/WorkStageLabel";
 import { ALL_PROJECTS, NO_STAGE_FILTER, parseStageFilter, stageFilterActive, stageFilterOptions, stageFilterSummary, toggleStageFilter, type BoardStageFilter, SECTION_LABEL, VIEW_SECTION_LABEL, holdAllActive, holdBoardChats, isHoldable, releaseBoardHolds, type BoardViewSection, type PlacedHold, boardElapsed, boardSectionOpen, boardStatusLabel, cancelProposedGoalChat, isResumableIdle, listResumableIdle, resumeIdleGoals, goalChatProposalFromReceipt, parseBoardSectionState, sectionOfGoalStatus, startProposedGoalChat, toggleBoardSection, type BoardSectionOpenState, type GoalChatProposal, getButlerBoardIfChanged, groupButlerBoard, operatorActionCheckLabel, resolveOperatorAction, type OperatorActionRequest, listButlerThreadsIfChanged, type ButlerBoard, type ButlerBoardGroup, type ButlerBoardGrouping, type ButlerBoardItem, type ButlerBoardSectionGroup, type ButlerThread } from "../api/butlerBoard";
@@ -1248,6 +1249,7 @@ export function ButlerModePage() {
       {threadMessages.map((message, index) => {
         const steps = message.role === "assistant" ? activityFromSavedResults(message.id, message.toolResults) : [];
         return <div key={message.id ?? index} className={message.role === "user" ? styles.question : styles.answer}>
+          <Timestamp className={styles.messageTime} value={message.createdAt} />
           {steps.length > 0 && <ActivityLedger model={activityLedgerFromNative("Butler's steps", "complete", steps)} />}
           {message.role === "user" ? message.content : <ButlerMarkdown content={message.content} />}
         </div>;
@@ -1449,6 +1451,7 @@ function OperatorActionsPanel({ requests, busy, error, onResolve }: { requests: 
         <span>{request.project.name || "Untitled project"}</span>
         {request.goal && <Link to={chatPath(request.project.id, request.goal.sessionId)}>{request.goal.title || "Goal chat"}{request.goal.status ? ` · ${request.goal.status}` : ""}</Link>}
         <span data-check={request.lastCheck?.passed === true ? "passes" : undefined}>{operatorActionCheckLabel(request)}</span>
+        <Timestamp value={request.createdAt} prefix="Asked " />
       </div>
       <div className={styles.operatorActionButtons}>
         <button type="button" className={styles.primary} disabled={busy !== undefined} aria-label={`Mark done: ${request.title}`} onClick={() => onResolve(request, "done")}>{busy === request.id ? "Saving…" : "Done"}</button>
@@ -1507,6 +1510,7 @@ function BoardCard({ item, clock, expanded, approval, deciding, note, onToggle, 
     {held && <button type="button" className={styles.iconButton} disabled={releaseDisabled} aria-label={`Release ${item.title}`} title="Release" onClick={onRelease}><Play size={14} aria-hidden="true" /></button>}
     </div>
     {expanded && <div className={styles.cardDetail}>
+      <p className={styles.cardMeta}><Timestamp value={item.updatedAt} prefix="Updated " /></p>
       {item.goal && <p className={styles.cardMeta}>{goal} · {item.goal.objective}</p>}
       {item.attention?.kind === "approval" && <div className={styles.approval}>
         <strong>Approval needed</strong>

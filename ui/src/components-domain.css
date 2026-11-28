@@ -911,3 +911,6 @@ body:has(.settings-lens-backdrop) > .dialog-backdrop { z-index: 120; }
   .runtime-usage-overview small { width: 100%; margin-left: 0; }
   .runtime-usage-figure strong { font-size: 27px; }
 }
+.time-zone-control label { display: flex; align-items: center; gap: 8px; padding: 0 14px 6px; color: var(--muted); font-size: 11px; }
+.time-zone-control label > span { margin-right: auto; }
+.time-zone-control select { min-height: var(--touch-target); max-width: 60%; }

@@ -190,8 +190,9 @@ async def test_global_check_posts_once_to_the_anchor_butler_chat(tmp_path):
     assert message.metadata["target_source"] == "global_anchor"
     assert message.metadata["operator_input"] is False
     assert settled.finished_at is not None
-    stamp = settled.finished_at.strftime("%Y-%m-%d %H:%M UTC")
-    assert f"Butler check summary · Nebula-wide · {stamp}" in message.content
+    assert "**Butler check summary · Nebula-wide**" in message.content
+    assert "UTC" not in message.content.splitlines()[0]
+    assert message.metadata["check_finished_at"] == settled.finished_at.isoformat()
     assert "run from project **Anchor**" in message.content
     link = (
         f"/projects/{project.id}/workbench?view=chat"
@@ -230,7 +231,7 @@ async def test_event_check_with_a_decision_reaches_the_anchor_project(tmp_path):
     assert await _summaries(store, anchor_butler.id) == []
     assert await deliver_check_summaries(store, anchor.id) == 1
     [message] = await _summaries(store, anchor_butler.id)
-    assert "Butler check summary · Project ·" in message.content
+    assert "**Butler check summary · Project**" in message.content
     assert "project **Research** · signal `goal.blocked`" in message.content
     assert "Result: Needs your attention" in message.content
     assert reply in message.content

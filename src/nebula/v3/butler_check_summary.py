@@ -159,10 +159,6 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
-def _time(value: datetime) -> str:
-    return value.strftime("%Y-%m-%d %H:%M UTC")
-
-
 async def compose_summary(
     store: NebulaStore, case: ButlerRecoveryCase
 ) -> tuple[str, dict[str, Any]]:
@@ -174,7 +170,9 @@ async def compose_summary(
     finished = case.finished_at or utc_now()
     scope = "Nebula-wide" if nebula_wide else "Project"
     lines = [
-        f"**Butler check summary · {scope} · {_time(finished)}**",
+        # The operator's interface shows the message time in their chosen zone;
+        # ``check_finished_at`` keeps the exact instant.
+        f"**Butler check summary · {scope}**",
         "",
         (
             f"- Scope: Nebula-wide check, run from project **{name}**"
