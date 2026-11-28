@@ -37,6 +37,7 @@ class StagedDeployer:
         handoff_grace_seconds: float | None = None,
         recovery_wait_seconds: float = 300,
         poll_seconds: float = 5,
+        handoff_concurrency: int = 1,
         clock: Callable[[], float] = time.time,
         sleep: Callable[[float], None] = time.sleep,
     ):
@@ -57,6 +58,12 @@ class StagedDeployer:
         self.handoff_grace_seconds = handoff_grace_seconds
         self.recovery_wait_seconds = recovery_wait_seconds
         self.poll_seconds = poll_seconds
+        # How many projects may be mid-handoff at once. Each in-flight project
+        # holds one extra target worker until its source retires; Core drains
+        # and verifies every project independently.
+        if handoff_concurrency < 1:
+            raise ValueError("handoff_concurrency must be at least 1")
+        self.handoff_concurrency = handoff_concurrency
         self.clock, self.sleep = clock, sleep
         # Steps sent during this run. A refusal or an unknown outcome is
         # reported once; the operator's next run moves it forward.
@@ -787,6 +794,18 @@ class StagedDeployer:
         source_fence_by_project = journal.setdefault("source_fencing_by_project", {})
         target_by_project = journal.setdefault("target_runtime_by_project", {})
         pinned: list[dict] = []
+        # Projects still mid-handoff after this pass, and the ones that count
+        # against handoff_concurrency. A project that waits never blocks the
+        # others: the pass moves on and reports every waiting project.
+        pending: list[dict] = []
+        held: set[str] = set()
+        in_flight: set[str] = set()
+
+        def hold(project_id, row):
+            in_flight.add(project_id)
+            if project_id not in held:
+                held.add(project_id)
+                pending.append(row)
 
         def project_rows(value):
             return value.get("projects", [])
@@ -1068,11 +1087,13 @@ class StagedDeployer:
                 )
             return result, fresh
 
-        # Resolve transfers that completed before an interrupted deployer turn.
-        # A verified owner transfer is the only point at which its exact old
-        # runtime can be retired safely.
+        # Resolve transfers that completed before an interrupted deployer turn,
+        # or in an earlier pass of this one. A verified owner transfer is the
+        # only point at which its exact old runtime can be retired safely.
+        resolved: dict | None = status
         for project_id, source_id in list(source_by_project.items()):
-            status = self._status()
+            status = resolved if resolved is not None else self._status()
+            resolved = status
             project = next(
                 (
                     row
@@ -1110,6 +1131,7 @@ class StagedDeployer:
                 # Core recovered the project itself. Retire what this
                 # deployment left without work: the old source and the target
                 # it prepared, which never received the project.
+                resolved = None
                 try:
                     for leftover in (source_id, target_id):
                         if leftover and any(
@@ -1120,7 +1142,10 @@ class StagedDeployer:
                 except (RuntimeError, OSError) as error:
                     return waiting(
                         status,
-                        [{"project_id": project_id, "detail": str(error)[:1000]}],
+                        [
+                            *pending,
+                            {"project_id": project_id, "detail": str(error)[:1000]},
+                        ],
                         pinned,
                     )
                 if project.get("runtime_version") != version:
@@ -1148,6 +1173,7 @@ class StagedDeployer:
                         and step.get("receipt", {}).get("state")
                         in {"running", "uncertain"}
                     ):
+                        resolved = None
                         try:
                             operation_id = step["operation_id"]
                             receipt = self.get("deployment/operations/" + operation_id)
@@ -1166,10 +1192,11 @@ class StagedDeployer:
                             return waiting(
                                 status,
                                 [
+                                    *pending,
                                     {
                                         "project_id": project_id,
                                         "detail": str(error)[:1000],
-                                    }
+                                    },
                                 ],
                                 pinned,
                             )
@@ -1180,60 +1207,79 @@ class StagedDeployer:
                 project.get("runtime_id") not in (target_id, None)
                 and not successor_verified
             ):
+                if isinstance(project.get("recovery"), dict):
+                    # A grace-period stop: Core restores the project while the
+                    # others keep moving.
+                    hold(
+                        project_id,
+                        {
+                            **project,
+                            "detail": "Core is recovering the project onto a new worker",
+                        },
+                    )
+                    continue
+                # An owner this deployment cannot explain stops every move
+                # until it is reconciled.
                 return waiting(
                     status,
                     [
+                        *pending,
                         {
                             **project,
-                            "detail": "Core is recovering the project onto a new worker"
-                            if isinstance(project.get("recovery"), dict)
-                            else "Project owner changed during handoff reconciliation",
-                        }
+                            "detail": "Project owner changed during handoff reconciliation",
+                        },
                     ],
                     pinned,
                 )
             if not successor_verified and not verified_target(
                 project, target_id, expected_fence
             ):
-                return waiting(
-                    status,
-                    [
-                        {
-                            **project,
-                            "detail": "Target ownership is not yet durably verified; source retained",
-                        }
-                    ],
-                    pinned,
+                hold(
+                    project_id,
+                    {
+                        **project,
+                        "detail": "Target ownership is not yet durably verified; source retained",
+                    },
                 )
+                continue
             if source_id not in owner_ids(status):
+                resolved = None
                 try:
                     _, status = retire_ownerless(source_id, status)
                 except (RuntimeError, OSError) as error:
                     return waiting(
                         status,
-                        [{"runtime_id": source_id, "detail": str(error)[:1000]}],
+                        [
+                            *pending,
+                            {"runtime_id": source_id, "detail": str(error)[:1000]},
+                        ],
                         pinned,
                     )
             else:
+                # A handed-off source should own nothing else; stop every move
+                # until that is reconciled.
                 return waiting(
                     status,
                     [
+                        *pending,
                         {
                             "project_id": project_id,
                             "runtime_id": source_id,
                             "detail": "Source still owns another project; retain it and reconcile before preparing another target",
-                        }
+                        },
                     ],
                     pinned,
                 )
 
-        # Move one project at a time. The next target is not prepared until the
-        # current source has become ownerless, retired, and disappeared from
-        # fresh ownership status. A pass that only skips projects changes
-        # nothing, so it reuses one status read: deployment status lists every
-        # project, and reading it once per project made a pass over a thousand
-        # projects take minutes.
-        fresh: dict | None = None
+        # Move up to handoff_concurrency projects at a time. A project's target
+        # is prepared and its handoff requested while others still drain; each
+        # source is retired only once fresh status shows it ownerless. Projects
+        # past the limit wait for a later pass. A pass that only skips projects
+        # changes nothing, so it reuses one status read: deployment status
+        # lists every project, and reading it once per project made a pass over
+        # a thousand projects take minutes.
+        fresh: dict | None = resolved
+        queued: list[dict] = []
         for original in projects:
             project_id = original.get("project_id")
             if not project_id:
@@ -1250,36 +1296,34 @@ class StagedDeployer:
             )
             if project is None or not project.get("runtime_id"):
                 continue
+            if project_id in held:
+                continue
             try:
                 evicted = evict_overdue(status, project)
             except (RuntimeError, OSError) as error:
                 return waiting(
                     status,
-                    [{"project_id": project_id, "detail": str(error)[:1000]}],
+                    [*pending, {"project_id": project_id, "detail": str(error)[:1000]}],
                     pinned,
                 )
             if evicted:
-                return waiting(
-                    self._status(),
-                    [
-                        {
-                            "project_id": project_id,
-                            "detail": "The source did not hand off within its grace period and was stopped; waiting for Core to recover the project",
-                        }
-                    ],
-                    pinned,
+                fresh = None
+                hold(
+                    project_id,
+                    {
+                        "project_id": project_id,
+                        "detail": "The source did not hand off within its grace period and was stopped; waiting for Core to recover the project",
+                    },
                 )
+                continue
             if project.get("runtime_version") == version:
                 if project.get("phase") not in (None, "verified"):
-                    return waiting(
-                        status,
-                        [
-                            {
-                                **project,
-                                "detail": "Target handoff is still in progress; source retained",
-                            }
-                        ],
-                        pinned,
+                    hold(
+                        project_id,
+                        {
+                            **project,
+                            "detail": "Target handoff is still in progress; source retained",
+                        },
                     )
                 continue
 
@@ -1293,18 +1337,28 @@ class StagedDeployer:
             # Another in-flight handoff owns the project's transition. Do not
             # prepare a competing target or change its immutable operation.
             if project.get("phase") not in (None, "verified"):
+                if target_by_project.get(project_id):
+                    # This deployment's own handoff, still draining admitted
+                    # work on the source. The other projects keep moving.
+                    hold(
+                        project_id,
+                        {
+                            **project,
+                            "detail": "The source is finishing admitted work before handoff",
+                        },
+                    )
+                    continue
                 return waiting(
                     status,
                     [
+                        *pending,
                         {
                             **project,
                             "detail": "A different or unfinished handoff must be reconciled first",
-                        }
+                        },
                     ],
                     pinned,
                 )
-            # From here this iteration acts on Core; the next one reads it again.
-            fresh = None
 
             source_id = project["runtime_id"]
             source_projects = [
@@ -1337,15 +1391,28 @@ class StagedDeployer:
                     }
                 )
                 continue
+            if len(in_flight) >= self.handoff_concurrency:
+                queued.append(
+                    {
+                        "project_id": project_id,
+                        "runtime_id": source_id,
+                        "detail": f"Queued behind {len(in_flight)} in-flight handoff(s)",
+                    }
+                )
+                continue
+            # From here this iteration acts on Core; the next one reads it again.
+            fresh = None
+            in_flight.add(project_id)
             saved_source = source_by_project.get(project_id)
             if saved_source and saved_source != source_id:
                 return waiting(
                     status,
                     [
+                        *pending,
                         {
                             **project,
                             "detail": "Project owner changed since this deployment journaled its source",
-                        }
+                        },
                     ],
                     pinned,
                 )
@@ -1425,11 +1492,11 @@ class StagedDeployer:
                     self.save(self.record)
                 else:
                     if receipt.get("state") != "failed":
-                        return waiting(
-                            status,
-                            [{"project_id": project_id, "detail": str(error)[:1000]}],
-                            pinned,
+                        hold(
+                            project_id,
+                            {"project_id": project_id, "detail": str(error)[:1000]},
                         )
+                        continue
 
                     # A definite failed operation leaves no transferred owner.
                     # A prepared target is retired only after fresh status proves
@@ -1457,11 +1524,12 @@ class StagedDeployer:
                             return waiting(
                                 status,
                                 [
+                                    *pending,
                                     {
                                         "project_id": project_id,
                                         "runtime_id": target_id,
                                         "detail": str(retire_error)[:1000],
-                                    }
+                                    },
                                 ],
                                 pinned,
                             )
@@ -1478,6 +1546,7 @@ class StagedDeployer:
                                 worker_step,
                             )
                         self.save(self.record)
+                    in_flight.discard(project_id)
                     pinned.append({**project, "deployment_blocker": str(error)[:1000]})
                     continue
 
@@ -1492,43 +1561,43 @@ class StagedDeployer:
             )
             expected_fence = source_fence_by_project[project_id]
             if not verified_target(transferred, target_id, expected_fence):
-                return waiting(
-                    status,
-                    [
-                        {
-                            **(transferred or {"project_id": project_id}),
-                            "detail": "Waiting for verified target ownership and a newer fencing token",
-                        }
-                    ],
-                    pinned,
+                hold(
+                    project_id,
+                    {
+                        **(transferred or {"project_id": project_id}),
+                        "detail": "Waiting for verified target ownership and a newer fencing token",
+                    },
                 )
+                continue
 
             if source_id in owner_ids(status):
-                return waiting(
-                    status,
-                    [
-                        {
-                            "project_id": project_id,
-                            "runtime_id": source_id,
-                            "detail": "Source runtime still owns a project; retain it before preparing another target",
-                        }
-                    ],
-                    pinned,
+                hold(
+                    project_id,
+                    {
+                        "project_id": project_id,
+                        "runtime_id": source_id,
+                        "detail": "Source runtime still owns a project; retained until it is ownerless",
+                    },
                 )
+                continue
             try:
                 _, status = retire_ownerless(source_id, status)
             except (RuntimeError, OSError) as error:
-                return waiting(
-                    status,
-                    [
-                        {
-                            "project_id": project_id,
-                            "runtime_id": source_id,
-                            "detail": str(error)[:1000],
-                        }
-                    ],
-                    pinned,
+                hold(
+                    project_id,
+                    {
+                        "project_id": project_id,
+                        "runtime_id": source_id,
+                        "detail": str(error)[:1000],
+                    },
                 )
+                continue
+            in_flight.discard(project_id)
+
+        if pending or queued:
+            # Every waiting project is reported together; a later pass moves
+            # each one on without waiting for the others.
+            return waiting(fresh or self._status(), [*pending, *queued], pinned)
 
         # A rollback that replaced an unfinished promotion retires what that
         # promotion left without work: the sources of transfers that moved

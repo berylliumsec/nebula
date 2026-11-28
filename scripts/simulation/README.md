@@ -151,10 +151,15 @@ After the one-time coordinated transition to the supervisor architecture, run
 supervisor deployment status; it does not replace the running architecture.
 Later `promote` operations submit durable stage and migration operations, activate
 the accepted foreground supervisor, then prepare/promote the API while keeping
-ingress available. Execution migration is serial: prepare one target, hand off
-one project, verify its new owner and fencing token from fresh status, retire the
-now-ownerless source, and confirm that retirement before preparing another
-target. The foreground supervisor may retire a verified target for a project
+ingress available. Execution migration runs up to `HANDOFF_CONCURRENCY` (6)
+projects at once: for each, prepare a target, hand the project off, verify its
+new owner and fencing token from fresh status, then retire the now-ownerless
+source and confirm that retirement. A project that is still draining no longer
+holds up the others; each pass reports every waiting project, and a project past
+the limit waits until an earlier one finishes. Each in-flight project holds one
+extra target worker until its source retires. With handoffs in series, a
+12-project live promotion spent 35-50 minutes on handoffs, one drain after
+another. The foreground supervisor may retire a verified target for a project
 with no open chat. A source that has not handed off within
 `HANDOFF_GRACE_SECONDS` (180 s), including a pinned project or a source shared by
 several projects, is stopped with the journaled `evict_execution` operation.
@@ -169,7 +174,7 @@ version is handed off again under a new journal generation. One run polls until
 no project is left waiting, or until a wait has made no progress for the grace
 period plus `HANDOFF_RECOVERY_WAIT_SECONDS`. An interrupted command record no
 longer pins a project, because no process in the old worker still runs it.
-Uncertain handoffs remain journaled and stop further target preparation until
+Uncertain handoffs remain journaled and count against the concurrency limit until
 reconciled.
 The accepted runtime manifest hashes every executable/UI asset and uses the
 build's reviewed compatibility metadata, including its migration-tree digest.
