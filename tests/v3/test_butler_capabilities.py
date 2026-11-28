@@ -59,7 +59,7 @@ from nebula.v3.domain import (
 from nebula.v3.runtime_platform import RuntimePlatform
 from nebula.v3.storage import NebulaStore, NotFoundError
 from nebula.v3.tool_failures import FAILURE_SCHEMA, tool_failure
-from nebula.v3.tools import CapabilityInputError
+from nebula.v3.tools import CapabilityInputError, GuidedToolError
 
 
 async def _capabilities(tmp_path):
@@ -1777,6 +1777,20 @@ async def test_global_butler_chooses_act_projects_and_deduplicates_new_work(
                     change=True,
                 )
         assert (await store.get(ButlerRecoveryCase, case.id)).steps == []
+        # Host-only work tools say so, and a call naming another project's
+        # chat is pointed at nebula.global, not reported as missing authority.
+        goal_tool = await global_butler.describe({"operation": "nebula.work.goal"})
+        assert goal_tool["description"].startswith("Host project only")
+        with pytest.raises(GuidedToolError) as refused:
+            await global_butler.invoke(
+                {
+                    "operation": "nebula.work.goal",
+                    "arguments": {"session_id": foreign_chat.id},
+                },
+                change=False,
+            )
+        assert refused.value.code == "butler_global_route"
+        assert "nebula.global.goal" in refused.value.next_action
 
         async def deliver(project_id, arguments, *, idempotency_key):
             assert project_id == selected.id

@@ -890,3 +890,114 @@ async def test_a_worker_that_reads_every_project_uses_the_stable_anchor(tmp_path
     )
     assert await recovery._global_anchor() == alpha.id
     assert await recovery.fire_global_periodic_check(alpha.id, "worker-1")
+
+
+async def _act_child(store, parent_id: str | None, name: str) -> Engagement:
+    """An Act project (a child unless ``parent_id`` is None) with a leased worker and its own Butler chat."""
+
+    child = await store.create(Engagement(name=name, parent_engagement_id=parent_id))
+    provider = (await store.find_entities(ProviderProfile, {}))[0]
+    await store.create(
+        ButlerAuthorityPolicy(
+            id=policy_id(child.id), engagement_id=child.id, authority="act"
+        )
+    )
+    await store.create(
+        ButlerProjectState(
+            id=project_state_id(child.id),
+            engagement_id=child.id,
+            lease_owner="worker-1",
+            lease_expires_at=utc_now() + timedelta(minutes=10),
+        )
+    )
+    await store.create(
+        ChatSession(
+            engagement_id=child.id,
+            title="Butler",
+            model="fixture-model",
+            provider_profile_id=provider.id,
+            metadata={"control_assistant": True},
+        )
+    )
+    return child
+
+
+async def test_a_root_project_takes_the_checks_back_from_a_child_host(tmp_path):
+    store, root, _ = await _anchored_project(tmp_path)
+    child = await _act_child(store, root.id, "Child")
+    workers = {
+        project.id: ButlerRecoveryService(
+            _ProjectScopedStore(store, project.id), instructions_root=tmp_path
+        )
+        for project in (root, child)
+    }
+    # The child hosts, as after a deployment left the root's worker quiet; the
+    # recorded state predates host_is_root, so the host's kind is unknown.
+    assert await workers[child.id].fire_global_periodic_check(child.id, "worker-1")
+    assert (await workers[child.id].capture_events(child.id, "worker-1")) == 1
+    await _set_global(store, host_is_root=None)
+    (case,) = await store.find_entities(ButlerRecoveryCase, {}, engagement_id=child.id)
+
+    # Due, but the child showed presence within the interval: the root waits
+    # and records its claim instead of starting a second check.
+    await _set_global(
+        store,
+        last_periodic_at=utc_now() - timedelta(minutes=11),
+        host_seen_at=utc_now() - timedelta(minutes=1),
+    )
+    assert not await workers[root.id].fire_global_periodic_check(root.id, "worker-1")
+    state = await store.get(ButlerGlobalState, GLOBAL_STATE_ID)
+    assert state.root_claim_project_id == root.id
+    assert state.last_project_id == child.id
+
+    # With the claim fresh, the child starts no new check once its own ends.
+    await _set_status(store, case.id, "resolved")
+    assert not await workers[child.id].fire_global_periodic_check(child.id, "worker-1")
+
+    # After one interval plus the grace of silence, the root hosts.
+    quiet = utc_now() - timedelta(minutes=13)
+    await _set_global(store, last_periodic_at=quiet, host_seen_at=quiet)
+    assert await workers[root.id].fire_global_periodic_check(root.id, "worker-1")
+    state = await store.get(ButlerGlobalState, GLOBAL_STATE_ID)
+    assert state.last_project_id == root.id
+    assert state.host_is_root is True
+    assert state.root_claim_project_id is None and state.root_claim_at is None
+
+    # The child now defers to the live root host as to any recorded host.
+    await _rewind_clock(store, minutes=11)
+    assert not await workers[child.id].fire_global_periodic_check(child.id, "worker-1")
+
+
+async def test_a_stale_root_claim_does_not_stop_the_checks(tmp_path):
+    store, root, _ = await _anchored_project(tmp_path)
+    child = await _act_child(store, root.id, "Child")
+    worker = ButlerRecoveryService(
+        _ProjectScopedStore(store, child.id), instructions_root=tmp_path
+    )
+    long_ago = utc_now() - timedelta(minutes=40)
+    await store.create(
+        ButlerGlobalState(
+            id=GLOBAL_STATE_ID,
+            last_periodic_at=long_ago,
+            last_project_id=child.id,
+            host_seen_at=long_ago,
+            root_claim_project_id=root.id,
+            root_claim_at=long_ago,
+        )
+    )
+    assert await worker.fire_global_periodic_check(child.id, "worker-1")
+
+
+async def test_a_store_that_reads_every_project_prefers_a_root_host(tmp_path):
+    store, older, _ = await _anchored_project(tmp_path)
+    # A newer root project becomes the parent of the older Act project.
+    root = await _act_child(store, None, "Root")
+    current = await store.get(Engagement, older.id)
+    await store.update(
+        Engagement,
+        older.id,
+        {"parent_engagement_id": root.id},
+        expected_revision=current.revision,
+    )
+    recovery = ButlerRecoveryService(store, instructions_root=tmp_path)
+    assert await recovery._global_anchor() == root.id
