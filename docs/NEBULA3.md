@@ -1,7 +1,10 @@
 # Nebula 3
 
 Nebula 3 is the native, local-first desktop workbench and the only supported
-Nebula application.
+Nebula application. The [main README](../README.md) describes the product:
+goals that agents work toward, Butler supervising them across projects, and
+memory carried between engagements. This guide covers setup and the Core
+behavior behind the workbench.
 
 Structured Error-by-default logging, correlation IDs, the Diagnostics viewer,
 and redacted support bundles are documented in the
@@ -9,8 +12,24 @@ and redacted support bundles are documented in the
 
 ## What is available
 
+- Long-running goals with check-ins, retry after transient failures, and an
+  optional hold on completion until the operator or Butler reviews it.
+- Butler, the control assistant: per-project Watch, Steer, or Delegate
+  authority, Butler mode's cross-project board, opt-in
+  [supervisor powers](design/butler-supervisor-powers.md), Butler memory and
+  precedents, Nebula-wide `BUTLER.md` instructions, and
+  [improvement issues](design/butler-improvement-issues.md).
+- Opt-in per-project [linked memory](LINKED_MEMORY.md) curated from completed
+  goals.
+- Codex, Grok, and Claude harnesses alongside provider models, with provider
+  or harness subagents, project skills, and lifecycle hooks.
+- A paired [terminal client](CLI.md) and an iPhone app with
+  [Butler push notifications](PUSH-NOTIFICATIONS.md).
+- A supervisor with per-project execution workers, rolling Core releases, and
+  Core-enforced [project holds](design/project-holds.md).
 - UI-independent Pydantic domain contracts and SQLAlchemy storage.
-- SQLite WAL locally and a PostgreSQL-compatible storage URL.
+- SQLite WAL locally, or PostgreSQL through `NEBULA_V3_DATABASE_URL` (see
+  [PostgreSQL migration](postgresql-migration.md)).
 - Append-only, monotonically sequenced run events with authenticated replay.
 - SHA-256 content-addressed artifacts and immutable execution evidence.
 - Read-only Nebula 2.x data import with source manifests and rollback.
@@ -52,9 +71,8 @@ poetry run nebula-core migrate
 poetry run nebula-core serve --host 127.0.0.1 --port 8765
 ```
 
-For changes, collect and run only the affected test files or exact cases as
-described in the [focused test policy](TEST_SELECTION.md). A full backend suite
-requires a fresh, explicit approval.
+For changes, run the affected test files or exact cases locally as described
+in the [local test policy](TEST_SELECTION.md). Nebula has no CI test workflows.
 
 The server prints a generated bearer token. Remote binding requires an explicit
 `--allow-remote` acknowledgement and should be placed behind a properly
@@ -102,10 +120,10 @@ migrations, notices, and all mandatory Core dependencies. Package audits reject
 GUI bindings and in-process model stacks from this build.
 
 Release tags use `nebula-v<semantic-version>`, for example
-`nebula-v3.0.0-alpha.1`. The protected release workflow builds Linux x64
-DEB/AppImage artifacts, audits their contents,
-exercises the installed `--self-test`, creates SBOMs and provenance, and stages
-a draft release with the checked-in notes for that exact version. See
+`nebula-v3.0.0-beta.3`. The protected release workflow builds Linux x64
+DEB/AppImage artifacts, audits their contents, runs one clean-install smoke
+against the installed Core, creates SBOMs and provenance, and stages a draft
+release with the checked-in notes for that exact version. See
 [the release runbook](../packaging/RELEASING.md).
 
 ## vLLM
@@ -391,8 +409,10 @@ source references; they do not provide snapshot mutation routes.
 Every original chat message, mission result, event, evidence record, and
 LangGraph checkpoint remains unchanged. Derived working-memory snapshots cite
 their canonical message sequences or task/result identifiers, are included in
-engagement exports, and are never treated as evidence. Memory is isolated to a
-single chat session or mission run; it is not shared across an engagement.
+engagement exports, and are never treated as evidence. These snapshots are
+isolated to a single chat session or mission run. Knowledge carries across a
+Project's chats only through opt-in [linked memory](LINKED_MEMORY.md), and
+across projects only through Butler memory.
 
 ## Built-in operator help
 
@@ -412,7 +432,9 @@ names by an article's keyword phrase keeps its runbook, up to three per request.
 This product corpus is separate from Project knowledge uploads: it is available even
 when a Project has no documents, contains no engagement data, and does not require a
 cloud-knowledge transfer confirmation. Product-help citations use stable
-`nebula-help:<article>` source IDs and a content-derived chunk ID.
+`nebula-help:<article>` source IDs and a content-derived chunk ID. Butler and the
+settings assistant can also call `nebula.help.search`, which searches a bundled
+index built from the README and these guides.
 
 The corpus covers startup and diagnostics, runner and workstation setup, Terminal,
 automation runtime, policy/approval states, providers, reviewed execution, workspace limits,
@@ -612,7 +634,7 @@ removes promoted evidence.
 
 Command execution uses two fixed tools, `run_command` and `process_io`, backed by one prepared Kali container per agent session. Programs are ordinary binaries on `PATH`; there is no installation, publishing, assignment, or per-program adapter layer. In Docker mode the container runs as a non-root user with a read-only root filesystem, dropped capabilities, and CPU, memory, and process limits, mounts only the Project workspace, and never falls back to the host. Host mode, which runs commands directly on the Nebula host, applies only after the operator explicitly acknowledges host filesystem and network access for that Project. See [Automation runtime](AUTOMATION-RUNTIME.md).
 
-A provider chat turn can receive further tools only from what the operator selects for that turn: `tool_output.*` and `workspace.*` retrieval alongside commands; `mcp.*` tools from the selected MCP servers; browser tools for an attached browser session; application-model tools when that context is attached; `skill.read_resource` for resources referenced by selected skills; when subagents are allowed, `start_subagent`, `wait_subagents`, `list_subagents`, `message_subagent`, and `stop_subagent` (subagents cannot start further subagents; every subagent turn gets `message_parent` and `read_parent_messages`); and, when main-agent messaging is enabled, `list_agents`, `send_agent_message`, and `read_agent_messages` for opted-in main conversations in the same project. Every tool turn requires an engagement-scoped session and a model verified for tool use, and cloud providers additionally require a privacy profile that permits tool-result transfer plus per-turn confirmation. Core executes every call, and commands and MCP tools pause for approval according to the Project approval setting and each MCP server's approval mode.
+A provider chat turn can receive further tools only from what the operator selects for that turn: `tool_output.*` and `workspace.*` retrieval alongside commands; `mcp.*` tools from the selected MCP servers; browser tools for an attached browser session; application-model tools when that context is attached; `skill.read_resource` for resources referenced by selected skills; `web.search` when web search is selected; `goal.read` and `goal.complete` in goal chats; when subagents are allowed, `start_subagent`, `wait_subagents`, `list_subagents`, `message_subagent`, and `stop_subagent` (a subagent delegates its own children only when its parent allows it, up to a depth of 8; every subagent turn gets `message_parent` and `read_parent_messages`); and, when main-agent messaging is enabled, `list_agents`, `send_agent_message`, and `read_agent_messages` for opted-in main conversations in the same project. Every tool turn requires an engagement-scoped session and a model verified for tool use, and cloud providers additionally require a privacy profile that permits tool-result transfer plus per-turn confirmation. Core executes every call, and commands and MCP tools pause for approval according to the Project approval setting and each MCP server's approval mode.
 
 The complete Project network boundary is installed at session creation but starts disabled. A `project_scope` request activates CIDR, domain, wildcard-domain, and TCP-port policy according to the Project approval setting. The policy DNS resolver blocks alternate DNS, direct bypasses, unauthorized private destinations, and rebinding responses. URL-path-only entries fail closed for arbitrary shell access.
 
@@ -620,10 +642,10 @@ Command stdout and stderr are immutable artifacts. Models receive compact redact
 
 ## Operator-workflow release verification
 
-CI runs a reviewed selection of affected Python, frontend, native, and browser
-journeys. The release workflow adds sandbox integration, packaging contracts,
-native compile checks, and package install/smoke gates without rerunning the full
-product suites. See [Focused test policy](TEST_SELECTION.md) and the
+Nebula has no CI test workflows; changes are tested locally. The release
+workflow validates the tagged commit, builds the DEB and AppImage, and runs one
+clean-install smoke against the installed Core. See the
+[local test policy](TEST_SELECTION.md) and the
 [release runbook](../packaging/RELEASING.md).
 
 Before a release, manually smoke-test the prepared Kali agent runtime and the

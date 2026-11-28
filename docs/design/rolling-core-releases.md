@@ -658,9 +658,7 @@ The rehearsal tools live outside the repository:
 - `deploy.sh` runs stage+migrate, swaps the holder's supervisor generation to
   release B, then promotes the API, targets, and hands off every project.
 
-The tools are committed under `scripts/deploy_rehearsal/`. The E4–E6 results
-are recorded in
-[docs/validation/rolling-core-releases.md](../validation/rolling-core-releases.md).
+The tools are committed under `scripts/deploy_rehearsal/`.
 
 ## Remaining work
 

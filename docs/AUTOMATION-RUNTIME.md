@@ -7,15 +7,34 @@ catalogued tools. The model-visible contract is fixed:
   `/bin/bash --noprofile --norc -c`.
 - `process_io` polls, writes to, or terminates a process.
 
+Each project's policy chooses where those commands run: **Host** or
+**Docker**. New projects start in Host mode; a project without a saved policy
+keeps the older Docker fallback. Change it under **Project policy and network
+scope**.
+
+## Host mode
+
+`run_command` runs Bash directly on the Nebula host as Core's OS user. The
+default working directory is the linked project folder; absolute paths, other
+host folders, and mounted devices are reachable subject to OS permissions. Host
+OS networking applies to every command (`network` is `host`), so container VPN
+and egress isolation do not. The operator must acknowledge Host access for the
+project before its first command.
+
+On Linux, Host commands run through the protected local memory runner
+(`nebula.memory-runner/v1`), and they wait in one Core-wide queue when Host
+capacity is full (**Settings → Host commands**). Without a running runner, and
+on macOS, Host commands are held. See [Memory budgets](MEMORY_BUDGETS.md).
+
+## Docker mode: Kali image and session boundary
+
 `rg`, Python, Git, curl, shell utilities, and security programs are normal
 executables on `PATH`. Their exact paths and package versions are generated from
 the prepared image, included in the bounded agent capability description, and
-shown under **Settings → Runtime**. The derivative explicitly includes `bash`,
-Python 3, `rg`, Git, and curl in addition to Kali's headless security set.
+shown under **Settings → Automation runtime**. The derivative explicitly includes
+`bash`, Python 3, `rg`, Git, and curl in addition to Kali's headless security set.
 
-## Kali image and session boundary
-
-Automation uses the existing Kali headless image prepared by Nebula for the
+Docker mode uses the existing Kali headless image prepared by Nebula for the
 human terminal. Preparation resolves the official Kali base, builds the verified
 local derivative containing Nebula's egress helper, generates a binary inventory,
 and freezes the local image ID and runner revision. Agent sessions always start
@@ -39,7 +58,8 @@ Projects choose one execution policy. New projects start with `never`.
 
 - `always` requires approval for every new command.
 - `on_boundary` runs workspace-only commands automatically and prompts once when
-  the session first requests `network=project_scope`.
+  the session first requests `network=project_scope`. Host-mode commands never
+  request it, so they run without that prompt.
 - `never` runs commands automatically and activates configured Project scope when
   explicitly requested.
 
@@ -74,9 +94,9 @@ HTTP/HTTPS CONNECT or SOCKS5 chaining. Binary, compressed, malformed, and
 oversized body captures remain metadata-only or fail closed; upstream URLs
 cannot contain userinfo and upstream credentials remain protected references.
 
-## Project-scoped networking
+## Project-scoped networking (Docker mode)
 
-Sessions start offline. A command can request `project_scope`; it cannot supply a
+Docker sessions start offline. A command can request `project_scope`; it cannot supply a
 target address, hostname, or port. Core freezes the Project policy and installs
 its complete CIDR, domain, wildcard-domain, and TCP-port boundary in the session's
 network namespace.

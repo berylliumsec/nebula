@@ -305,7 +305,7 @@ When a call runs past `tool_timeout_seconds`, or its turn is stopped, Nebula
 sends the server `notifications/cancelled` for that request and gives it about
 1.5 seconds to wind down. Then it closes the connection: a stdio server gets
 end of input before it is stopped. A server that frees what a call holds, such
-as a lock or lease, only on cancellation can now free it right away.
+as a lock or lease, only on cancellation can free it right away.
 
 ## Fields that are not imported
 

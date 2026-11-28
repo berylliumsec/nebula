@@ -3,8 +3,8 @@
 `nebula.tool-failure/v1` is the model-facing failure envelope for Core-owned
 tools. It carries the actual offered tool description, required argument names,
 and effective input schema, plus a Core-authored problem and next action. The
-schema is inline when it fits within 4 KiB. Larger schemas carry the relevant
-field, a SHA-256 schema reference, and `schema_truncated: true`. The whole
+schema is inline when it fits within 4,000 bytes. Larger schemas carry the
+relevant field, a SHA-256 schema reference, and `schema_truncated: true`. The whole
 envelope stays within the 8 KiB model-result limit; optional previews and long
 descriptions are reduced before the schema or recovery instruction.
 
@@ -20,7 +20,7 @@ the protected record was written.
 | Source | Assistant-visible tools | Schema owner | Failure handoff |
 | --- | --- | --- | --- |
 | Fixed command runtime | `run_command`, `process_io`, `tool_output.search/read`, `workspace.search/read` | `automation_tools.py` `ToolSpec` snapshot | `AutomationBroker` to chat or mission result |
-| Brokered built-ins | artifact and workspace retrieval, `web.search`, goal result publishing, catalog search/load/call, browser automation and companion, provider subagent actions | per-turn `ToolSpec` in runtime components | `ToolBroker` to chat or mission result |
+| Brokered built-ins | artifact and workspace retrieval, `web.search`, catalog search/load/call, browser automation and companion, provider subagent actions | per-turn `ToolSpec` in runtime components | `ToolBroker` to chat or mission result |
 | Runtime plugins | selected OCI commands and SSH environments | frozen `ToolSpec` in runtime components | `ToolBroker` to chat or mission result |
 | Core MCP plugins | selected server tools | frozen probed MCP `input_schema` in `McpToolPlugin.spec` | `ToolBroker` to chat or mission result |
 | Harness gateway | retrieval, knowledge, subagents, browser companion, OCI, selected MCP | `tools/list` `inputSchema` for the session | `_gateway_call` returns `structuredContent` and an error text block |

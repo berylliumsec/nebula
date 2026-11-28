@@ -168,7 +168,7 @@ Each agent session receives one non-root, read-only-root container with only its
 
 Keywords: policy denied, out of scope, target denied, port denied, approval required, waiting approval, grant, credential use, invasive action, egress denied, dns pinning
 
-Sources: docs/AUTOMATION-RUNTIME.md, src/nebula/v3/policy.py, docs/NEBULA3.md#tool-safety-model
+Sources: docs/AUTOMATION-RUNTIME.md, src/nebula/v3/policy.py, docs/NEBULA3.md#automation-safety-model
 
 Treat a policy denial or approval pause as an authorization state, not a tool
 installation failure. Confirm that **Project → Assets** contains the intended
@@ -392,7 +392,7 @@ what that description says.
 
 Keywords: feature missing, topology, scanner import, comparison, screenshot, multiple terminals, html notes, command search, remote worker, a2a, third party plugin, restore
 
-Sources: docs/NEBULA3.md#current-release-boundary, NEBULA3-TODO.md
+Sources: docs/NEBULA3.md#current-release-boundary
 
 The initial Nebula 3 release does not include scanner import, topology, comparison,
 full-desktop capture, multiple detached terminals, rich HTML notes, legacy Chroma

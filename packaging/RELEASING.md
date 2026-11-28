@@ -7,13 +7,11 @@ tests exercise both installed commands.
 
 ## Daily stable publication
 
-`daily-stable-release.yml` is currently disabled pending a separately authorized
-release candidate and schedule resumption. When enabled, it checks `main` every
-day at 9:00 AM `America/New_York`. It skips when no commits have landed since the source commit
+`daily-stable-release.yml` checks `main` every day at 9:00 AM
+`America/New_York`. It skips when no commits have landed since the source commit
 of the latest published Nebula 3 release. A manual dispatch runs the same gate.
-It requires the exact main commit's CI run to have passed before it acts.
 
-For a changed, green main, the job makes a release-only commit containing the
+For a changed main, the job makes a release-only commit containing the
 next stable patch version and a changelog of commit subjects. The first stable
 release after a prerelease keeps its base version, for example
 `3.0.0-beta.3` becomes `3.0.0`; later stable releases advance the patch.
@@ -59,7 +57,8 @@ The final draft publication uses `GITHUB_TOKEN` to suppress a duplicate
 release-event updater run. The
 updater dispatch uses a fresh Actions-only App token and its exact-identity gate.
 
-Preparation has exactly three jobs: validate the immutable green-main candidate,
+Preparation has exactly three jobs: validate that the tag's source is the exact
+current main commit with synchronized versions,
 build the managed DEB and signed direct AppImage, and install the DEB in one clean
 Ubuntu 24.04 container. The Ubuntu job launches the installed Core and bundled
 Chromium, then runs one desktop Chromium case against the Core's embedded production
@@ -164,8 +163,8 @@ manual draft creation must complete before a GitHub Release exists.
 
 ## Candidate checklist
 
-1. Merge the release changes to `main` and wait for every required CI job to
-   pass on the merge commit.
+1. Merge the release changes to `main`. Tests run locally before merge; there
+   is no CI test gate.
 2. Pull `main` with a clean working tree and verify the candidate version:
 
    ```console
@@ -179,11 +178,7 @@ manual draft creation must complete before a GitHub Release exists.
 3. Review the checked-in notes. They are the exact GitHub Release body; do not
    describe an artifact, platform, migration, or security property that the
    workflow does not verify.
-4. Review the diff-bound PR CI test selection and its receipt. Invoke optional
-   release diagnostics only for a specific unresolved risk; they are not a
-   preparation prerequisite.
-
-5. Create the immutable tag at the reviewed `main` commit and push it:
+4. Create the immutable tag at the reviewed `main` commit and push it:
 
    ```console
    version="$(cat NEBULA3_VERSION)"
@@ -200,14 +195,6 @@ and runs exactly one packaged-Core Chromium journey. Its
 case name, tag, tagged commit, installed DEB SHA-256, selected count, retries, and
 result. Review this receipt and the native artifacts before finalization. A failed
 or missing smoke blocks draft creation and publication.
-
-The optional **Optional Nebula 3 release diagnostics** workflow is manual only.
-Select `source`, `sandbox`, `installers`, `artifact`, or `all`; installer and
-artifact diagnostics require the successful preparation run ID. The separate
-**Change-aware Playwright matrix** manual selector keeps its explicit full-suite
-approval guard. These diagnostics do not gate release preparation. The daily
-schedule remains disabled until a later authorized candidate passes and schedule
-resumption is separately approved.
 
 Record the successful preparation workflow run ID. Then manually run **Create
 Nebula 3 Linux release draft** with the immutable tag and preparation run ID:
@@ -231,7 +218,7 @@ Before publishing the draft, a release manager must verify:
 - the exact installed-DEB core-smoke receipt passed and matches the tag, commit, and DEB hash;
 - the three preparation jobs passed, including one Ubuntu 24.04 clean install;
 - the artifact names and counts match the workflow's immutable manifest;
-- the original AppImage updater signature verifies; the negative tamper test is optional manual diagnostics;
+- the original AppImage updater signature verifies (a negative tamper test is an optional local check);
 - the AppImage and DEB layouts pass `nebula --self-test` and
   `nebula-core doctor --json`;
 - the bundled Playwright Chromium headless shell launches in the Ubuntu install;

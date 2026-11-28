@@ -8,8 +8,10 @@ evidence have been verified.
 ## Before upgrading Nebula 3
 
 1. Quit the Nebula desktop and stop any manually started Core process.
-2. Back up the Nebula 3 application-data directory, including `core/nebula.db`,
-   `core/artifacts`, and `core/workspaces` when present.
+2. Back up the whole Nebula 3 Core data directory (by default `core/` in the
+   application-data directory), including `nebula.db`, `artifacts`, and
+   `engagement-workspaces`. If `NEBULA_V3_DATABASE_URL` points to PostgreSQL,
+   back up that database as well.
 3. Install the signed native update and open Nebula normally.
 
 Core applies additive database migrations before serving the desktop. A first
@@ -50,9 +52,9 @@ nebula-core import-2x "/path/to/nebula-2-engagement" \
   --allow-external-knowledge
 ```
 
-Model credentials and provider secrets are not imported. Configure an
-assistant separately in **Settings → Setup**; terminal use remains available
-without a model.
+Model credentials and provider secrets are not imported. Configure a model
+provider in **Settings → Models** or a harness in **Settings → Automation →
+Assistant harnesses**; terminal use remains available without a model.
 
 ## Verify the result
 
@@ -74,3 +76,5 @@ If a Nebula 3 application-data migration fails, leave the failed directory
 unchanged for diagnosis, restore the pre-upgrade copy to a different directory,
 and run `nebula-core doctor --data-dir RESTORED_PATH --json`. Do not copy only
 the SQLite file while omitting its artifact and workspace directories.
+To move an existing Core database to PostgreSQL afterwards, see
+[PostgreSQL migration](postgresql-migration.md).

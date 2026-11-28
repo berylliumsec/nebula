@@ -143,8 +143,10 @@ Keep a PostgreSQL backup policy after cutover. The retained SQLite database is a
 pre-cutover snapshot; new PostgreSQL activity is not written back into it.
 
 The `simulation` deployment helper is aware of the configured database backend.
-After PostgreSQL cutover it stores a custom-format `pg_dump` with a private
-manifest and checksum beside the auxiliary SQLite snapshots. Restoration verifies
+Backups are opt-in: only when the operator asks (`promote --backup` or
+`cycle --backup`) does it store, after PostgreSQL cutover, a custom-format
+`pg_dump` with a private manifest and checksum beside the auxiliary SQLite
+snapshots. Restoration verifies
 the dump and destination identity, decodes a private SQL staging file, then resets
 and restores application schemas in one transaction. Allow scratch disk for the
 uncompressed SQL staging file and install matching PostgreSQL client tools.
