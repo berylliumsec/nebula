@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta
       name="description"
-      content="Nebula is a cybersecurity harness built around the operator, with autonomous agents, project controls, evidence, findings, and reports."
+      content="Nebula is a cybersecurity harness that supervises its own agents and learns from every engagement. Butler keeps every goal moving, and linked memory carries lessons into later work."
     />
     <title>Nebula – Cybersecurity Harness</title>
     <style>
@@ -32,7 +32,7 @@
       .actions { display: flex; flex-wrap: wrap; gap: .75rem; }
       .actions a { border: 1px solid #31527d; border-radius: .65rem; padding: .8rem 1rem; text-decoration: none; }
       .actions a:first-child { background: #dceaff; color: #0b1b30; border-color: #dceaff; font-weight: 700; }
-      .features { display: grid; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr)); gap: 1rem; }
+      .features { display: grid; grid-template-columns: repeat(auto-fit, minmax(18rem, 1fr)); gap: 1rem; }
       article { padding: 1.25rem; border: 1px solid #202c3d; border-radius: .8rem; background: #0c1320; }
       article h2 { margin-top: 0; font-size: 1.05rem; }
       article p { margin-bottom: 0; color: #aebdd1; line-height: 1.6; }
@@ -57,29 +57,43 @@
       <section class="hero">
         <h1>Nebula is a cybersecurity harness.</h1>
         <p class="lead">
-          Built around the operator, Nebula supports manual testing in the browser
-          and Kali terminal or autonomous coding and testing by agents in Assistant
-          or Missions. Set project scope, tools, and approvals; carry evidence into
-          findings and reports.
+          It supervises its own agents and learns from every engagement.
+          Give a project a goal. Agents work toward it with the model or harness
+          you choose, inside the scope and budgets you set. Butler watches every
+          goal across your projects, recovers stalled work, and brings you only the
+          decisions that need you. As goals complete, Nebula keeps what was learned.
         </p>
         <div class="actions">
           <a href="https://berylliumsec.github.io/nebula-apt/">Install Linux preview</a>
+          <a href="https://github.com/BerylliumSec/nebula#key-features">See key features</a>
           <a href="https://github.com/BerylliumSec/nebula/blob/main/docs/NEBULA3.md">Read the guide</a>
         </div>
         <p class="availability">Linux x86_64 preview. Host mode runs without Docker or Podman; the Kali terminal and Docker mode require a container runtime.</p>
       </section>
       <section class="features" aria-label="Nebula capabilities">
         <article>
-          <h2>Run agents autonomously</h2>
-          <p>Bring Codex or Grok harnesses, or run Nebula's agent with Anthropic's Claude, OpenRouter, or local models. Inspect reported token and cache use.</p>
+          <h2>Butler keeps every goal moving</h2>
+          <p>Butler follows each goal from the moment it starts. With Act authority, a blocked goal, failed subagent, or repeated tool failure opens a recovery case that Butler investigates and repairs. Agents ask you only for what only you can do.</p>
         </article>
         <article>
-          <h2>Choose the boundaries</h2>
-          <p>Set scope, tools, approvals, and Host or Docker mode. Route container traffic through an OpenVPN profile when needed.</p>
+          <h2>Completion you can trust</h2>
+          <p>Agents finish goals with cited evidence. Butler cannot approve work it steered, an opt-in reviewer on a different model reads the evidence, and only you can waive an open must-do.</p>
         </article>
         <article>
-          <h2>Keep the evidence</h2>
-          <p>Preserve output, link it to findings, and produce reports in the same project.</p>
+          <h2>Learning from every engagement</h2>
+          <p>Completed goals become linked memory cards that quote their sources and carry lessons into later turns. Butler remembers your preferences, and signed reports become lessons.</p>
+        </article>
+        <article>
+          <h2>Any agent, always working</h2>
+          <p>Use Codex, Claude, or Grok harnesses, or Claude, OpenAI, Gemini, OpenRouter, and local models. Chats fail over between Codex and Claude at usage limits, and subagents share the goal's budget.</p>
+        </article>
+        <article>
+          <h2>The engagement workbench</h2>
+          <p>An intercepting browser with Repeater, Kali terminals with scoped egress and optional OpenVPN, code and notebooks, saved passwords agents never see, and findings through signed reports.</p>
+        </article>
+        <article>
+          <h2>Wherever you are</h2>
+          <p>Butler mode puts every goal on one board. The iPhone app sends alerts when work needs you, Voice lets you talk to Butler, and a terminal client drives a headless Core.</p>
         </article>
       </section>
       <p class="mercury"><a href="https://github.com/berylliumsec/mercury">Mercury</a> is optional. When Nebula Core and its agent processes are enrolled under Mercury, Mercury can add a separate runtime policy layer.</p>
