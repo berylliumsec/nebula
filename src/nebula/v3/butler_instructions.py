@@ -78,3 +78,30 @@ def read_butler_instructions(data_root: Path) -> ButlerInstructions | None:
         for descriptor in (file_fd, folder_fd, root_fd):
             if descriptor is not None:
                 os.close(descriptor)
+
+
+def butler_chat_mandate(data_root: Path | None) -> str:
+    """BUTLER.md for an interactive Butler chat, when the operator chose it.
+
+    With ``NEBULA_BUTLER_CHECK_INSTRUCTIONS=butler_md`` the operator's
+    BUTLER.md governs every Butler check; this gives the Butler chats the
+    operator talks to (and Butler-mode threads) the same mandate. Anything
+    else, or a missing or unreadable file, adds nothing.
+    """
+
+    import os
+
+    if (
+        data_root is None
+        or os.environ.get("NEBULA_BUTLER_CHECK_INSTRUCTIONS", "").strip().casefold()
+        != "butler_md"
+    ):
+        return ""
+    try:
+        loaded = read_butler_instructions(data_root)
+    except ButlerInstructionsError:
+        # diagnostic-expected: the scheduled check reports an invalid BUTLER.md.
+        return ""
+    if loaded is None:
+        return ""
+    return "\n\n<operator_butler_md>\n" + loaded.text + "\n</operator_butler_md>"

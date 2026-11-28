@@ -100,3 +100,17 @@ async def test_scheduled_check_frame_follows_configuration(
     assert MANDATE in text
     if mode == "butler_md":
         assert "Operator-only actions stay with the operator" not in text
+
+
+def test_interactive_butler_chat_mandate_follows_the_switch(tmp_path, monkeypatch):
+    from nebula.v3.butler_instructions import butler_chat_mandate
+
+    _write(tmp_path)
+    monkeypatch.delenv("NEBULA_BUTLER_CHECK_INSTRUCTIONS", raising=False)
+    assert butler_chat_mandate(tmp_path) == ""
+    monkeypatch.setenv("NEBULA_BUTLER_CHECK_INSTRUCTIONS", "butler_md")
+    text = butler_chat_mandate(tmp_path)
+    assert MANDATE in text and text.strip().startswith("<operator_butler_md>")
+    assert butler_chat_mandate(None) == ""
+    (tmp_path / ".butler" / "BUTLER.md").unlink()
+    assert butler_chat_mandate(tmp_path) == ""

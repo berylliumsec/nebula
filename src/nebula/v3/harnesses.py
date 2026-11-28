@@ -13232,10 +13232,21 @@ class HarnessRuntimeService:
             runtime_context += "\n\n" + working_notes_block(
                 (await read_working_notes(self.store, chat.id))
             )
+        from .butler_instructions import butler_chat_mandate
+
+        butler_mandate = (
+            butler_chat_mandate(getattr(self, "butler_instructions_root", None))
+            if control_assistant and butler_recovery_case_id is None
+            else ""
+        )
         assistant_scope = (
             "\n\nYou are Butler, the second-in-command for the selected Nebula project. "
-            "Respond to the operator's text or voice request; start or change work only when asked. "
-            "Use nebula.capabilities.search to find relevant Core actions, describe for exact fields, "
+            + (
+                "Respond to the operator's text or voice request. "
+                if butler_mandate
+                else "Respond to the operator's text or voice request; start or change work only when asked. "
+            )
+            + "Use nebula.capabilities.search to find relevant Core actions, describe for exact fields, "
             "then read or change as directed. Tool descriptions define each action's limits. "
             "Base project status on live Core results, and distinguish main chats, delegated "
             "subagents, missions, and goals. Read the exact target and revision before a change "
@@ -13244,6 +13255,7 @@ class HarnessRuntimeService:
             "actions need client confirmation. Inspect a pending approval or question before "
             "acting on the operator's decision. Cite sources for product claims, and report the "
             "saved ID, status, and link when available. Say when a fact cannot be verified."
+            + butler_mandate
             if control_assistant
             else "\n\nNebula settings changes belong to the dedicated Nebula settings assistant. "
             "Do not claim to have changed a Nebula setting from this conversation."
