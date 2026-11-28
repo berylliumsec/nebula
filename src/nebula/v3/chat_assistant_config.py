@@ -127,6 +127,18 @@ async def chat_assistant_config(
     }
     if isinstance(saved, dict):
         current.update({key: value for key, value in saved.items() if key in current})
+        if current["subagent_provider_id"] and current["subagent_harness_profile_id"]:
+            # Settings saved before the composer cleared the other runtime can
+            # name both; the conversation's own subagent choice says which.
+            keep_provider = bool(subagent_options.get("provider_profile_id")) or (
+                not subagent_options.get("harness_profile_id")
+                and session.backend == ChatBackend.PROVIDER
+            )
+            current[
+                "subagent_harness_profile_id"
+                if keep_provider
+                else "subagent_provider_id"
+            ] = None
     if (
         butler_default
         and butler_delegates_by_default(session)

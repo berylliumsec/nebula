@@ -2538,3 +2538,144 @@ async def test_follow_reports_a_turn_that_failed_outside_chat_errors_as_an_error
 
 
 pytestmark = pytest.mark.anyio
+
+
+async def test_switching_the_subagent_runtime_clears_the_other_in_saved_settings(
+    tmp_path,
+):
+    """A saved Assistant settings choice keeps one subagent runtime, never both.
+
+    Switching Butler's children from a provider model to a harness in the
+    composer once left the old provider in ``assistant_config``; every
+    background check then stopped with "choose one subagent runtime".
+    """
+
+    from nebula.v3.chat_assistant_config import chat_assistant_config
+
+    store = NebulaStore(tmp_path / "subagent-runtime-switch.db")
+    engagement = await store.create(Engagement(name="Harness chat"))
+    vendor = await store.create(
+        HarnessSession(
+            engagement_id=engagement.id,
+            harness_profile_id="claude-profile",
+            model="claude-model",
+            status=HarnessSessionStatus.RUNNING,
+        )
+    )
+    session = await store.create(
+        ChatSession(
+            engagement_id=engagement.id,
+            title="Harness chat",
+            backend=ChatBackend.HARNESS,
+            harness_profile_id="claude-profile",
+            harness_session_id=vendor.id,
+            model="claude-model",
+            metadata={
+                "provider_subagent": {
+                    "provider_profile_id": "provider-children",
+                    "model": "provider-model",
+                },
+                "assistant_config": {
+                    "allow_subagents": True,
+                    "subagent_provider_id": "provider-children",
+                    "subagent_harness_profile_id": None,
+                    "subagent_model": "provider-model",
+                },
+            },
+        )
+    )
+    client = TestClient(create_app(store, auth_token="test-token"))
+    path = f"/api/v1/chat-sessions/{session.id}"
+
+    to_harness = await client.patch(
+        path,
+        headers=_auth(),
+        json={
+            "allow_subagents": True,
+            "subagent_harness_profile_id": "claude-profile",
+            "subagent_model": "claude-model",
+        },
+    )
+    assert to_harness.status_code == 200, to_harness.text
+    saved = await store.get(ChatSession, session.id)
+    config = await chat_assistant_config(store, saved, butler_default=False)
+    assert config["subagent_harness_profile_id"] == "claude-profile"
+    assert config["subagent_provider_id"] is None
+
+    to_provider = await client.patch(
+        path,
+        headers=_auth(),
+        json={
+            "subagent_provider_id": "provider-children",
+            "subagent_model": "provider-model",
+        },
+    )
+    assert to_provider.status_code == 200, to_provider.text
+    saved = await store.get(ChatSession, session.id)
+    config = await chat_assistant_config(store, saved, butler_default=False)
+    assert config["subagent_provider_id"] == "provider-children"
+    assert config["subagent_harness_profile_id"] is None
+
+
+async def test_saved_settings_naming_both_subagent_runtimes_follow_the_chat_choice(
+    tmp_path,
+):
+    """Butler settings saved with both runtimes (as on live Core) still read as one.
+
+    A background check reads these settings; with both runtimes it stopped
+    before Butler replied with "choose one subagent runtime".
+    """
+
+    from nebula.v3.chat_assistant_config import chat_assistant_config
+
+    store = NebulaStore(tmp_path / "subagent-runtime-stale.db")
+    engagement = await store.create(Engagement(name="Butler project"))
+    vendor = await store.create(
+        HarnessSession(
+            engagement_id=engagement.id,
+            harness_profile_id="claude-profile",
+            model="claude-model",
+            status=HarnessSessionStatus.RUNNING,
+        )
+    )
+    stale = {
+        "allow_subagents": True,
+        "max_active_subagents": 3,
+        "subagent_provider_id": "old-provider",
+        "subagent_harness_profile_id": "claude-profile",
+        "subagent_model": "claude-model",
+    }
+
+    async def butler(provider_subagent):
+        return await store.create(
+            ChatSession(
+                engagement_id=engagement.id,
+                title="Butler",
+                backend=ChatBackend.HARNESS,
+                harness_profile_id="claude-profile",
+                harness_session_id=vendor.id,
+                model="claude-model",
+                metadata={
+                    "control_assistant": True,
+                    "provider_subagent": provider_subagent,
+                    "assistant_config": stale,
+                },
+            )
+        )
+
+    on_harness = await chat_assistant_config(
+        store,
+        await butler({"harness_profile_id": "claude-profile", "model": "claude-model"}),
+        butler_default=False,
+    )
+    assert on_harness["subagent_harness_profile_id"] == "claude-profile"
+    assert on_harness["subagent_provider_id"] is None
+    on_provider = await chat_assistant_config(
+        store,
+        await butler(
+            {"provider_profile_id": "old-provider", "model": "provider-model"}
+        ),
+        butler_default=False,
+    )
+    assert on_provider["subagent_provider_id"] == "old-provider"
+    assert on_provider["subagent_harness_profile_id"] is None
