@@ -21,11 +21,7 @@ from .domain import (
     Approval,
     ApprovalStatus,
     ButlerIncident,
-    ChatGoal,
     ChatQueue,
-    ChatSession,
-    ChatTurn,
-    ChatTurnStatus,
     HarnessInteraction,
     HarnessInteractionStatus,
     ToolCallOrigin,
@@ -259,53 +255,3 @@ async def reconcile_attention(store: NebulaStore) -> None:
         (await reconcile_entity(interaction))
     async for queue in store.iter_readable_entities(ChatQueue):
         (await reconcile_entity(queue))
-
-
-async def record_completed_goal_turn(
-    transaction: StoreTransaction, turn: ChatTurn
-) -> None:
-    """Queue a bounded semantic check of one saved agent reply."""
-
-    if (
-        turn.status != ChatTurnStatus.COMPLETE
-        or not turn.goal_id
-        or not turn.final_message_id
-    ):
-        return
-    goal = await _entity_in_transaction(transaction, ChatGoal, turn.goal_id)
-    session = await _entity_in_transaction(transaction, ChatSession, turn.session_id)
-    if (
-        goal is None
-        or session is None
-        or goal.engagement_id != turn.engagement_id
-        or session.engagement_id != turn.engagement_id
-        or goal.session_id != session.id
-    ):
-        return
-    project_id = turn.engagement_id
-    (
-        await _append_project_event(
-            transaction,
-            engagement_id=project_id,
-            event_type="agent.turn_completed",
-            payload=ButlerEventPayload(
-                project_id=project_id,
-                goal_id=goal.id,
-                session_id=session.id,
-                source="core",
-                actor_role="subagent" if goal.parent_goal_id else "main_agent",
-                parent_goal_id=goal.parent_goal_id,
-                summary="A goal agent completed a turn; its saved reply may request review.",
-                metrics={"turn_revision": turn.revision},
-                verification_state="agent_reported",
-                evidence_refs=[
-                    ButlerEvidenceRef(kind="goal", id=goal.id, project_id=project_id),
-                    ButlerEvidenceRef(
-                        kind="chat_turn", id=turn.id, project_id=project_id
-                    ),
-                ],
-            ),
-            idempotency_key=f"goal-turn:{turn.id}:completed",
-            now=utc_now(),
-        )
-    )

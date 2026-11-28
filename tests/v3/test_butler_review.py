@@ -214,7 +214,6 @@ def test_meaningful_event_filter_is_narrow():
         "agent.progress_reported",
         "agent.attention_reported",
         "agent.plan_changed",
-        "agent.turn_completed",
         "goal.plan_changed",
         "goal.blocked",
         "goal.completion_review_requested",
@@ -418,7 +417,8 @@ async def test_escalation_opens_one_project_incident_with_cited_evidence_and_rep
     ) == 1
 
 
-async def test_saved_agent_review_request_wakes_act_once_with_turn_evidence(tmp_path):
+async def test_saved_agent_reply_does_not_wake_butler(tmp_path):
+    """A reply asking for review in prose is not a Watch event or a check case."""
     _, store, _, goal, worker = await _setup(tmp_path)
     policy = await store.create(
         ButlerAuthorityPolicy(
@@ -453,27 +453,14 @@ async def test_saved_agent_review_request_wakes_act_once_with_turn_evidence(tmp_
     )
 
     reviewer = CitingReviewer(choice="escalate")
-    decision = await review_pending(store, "project", worker.worker_id, reviewer)
-    assert decision is not None and decision.source_event_type == "agent.turn_completed"
-    assert reviewer.calls[0].event_summary.endswith(message.content)
-    decision_event = next(
-        event
-        for event in (await _events(store))
-        if event.event_type == "butler.decision_recorded"
-    )
-    assert {ref["kind"] for ref in decision_event.payload["evidence_refs"]} == {
-        "decision",
-        "chat_turn",
-    }
+    assert await review_pending(store, "project", worker.worker_id, reviewer) is None
+    assert reviewer.calls == []
     recovery = ButlerRecoveryService(store)
-    assert (await recovery.capture_events("project", worker.worker_id)) > 0
-    assert (await recovery.capture_events("project", worker.worker_id)) == 0
-    cases = await store.find_entities(ButlerRecoveryCase, {}, engagement_id="project")
-    assert [item.signal for item in cases] == ["review.agent_requested"]
-    case = cases[0]
-    assert case.signal == "review.agent_requested"
-    assert case.source_turn_id == turn.id
-    assert case.authority_revision == policy.revision
+    await recovery.capture_events("project", worker.worker_id)
+    assert (
+        await store.find_entities(ButlerRecoveryCase, {}, engagement_id="project") == []
+    )
+    assert policy.authority == "act"
 
 
 async def test_repeated_escalation_updates_existing_concern_without_duplicate(tmp_path):
