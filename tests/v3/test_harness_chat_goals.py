@@ -1752,7 +1752,7 @@ async def test_goal_survives_harness_session_rollover_with_one_transcript(tmp_pa
     (await scenario())
 
 
-async def test_restart_interrupts_queued_turn_and_pauses_goal(tmp_path):
+async def test_restart_interrupts_queued_turn_and_continues_goal(tmp_path):
     async def scenario() -> None:
         store, engagement, profile, _mcp, _adapter, runtime = await _runtime(tmp_path)
         goals = ChatGoalService(store, runtime)
@@ -1781,9 +1781,13 @@ async def test_restart_interrupts_queued_turn_and_pauses_goal(tmp_path):
         ).status == HarnessTurnStatus.INTERRUPTED
         assert (await store.get(ChatTurn, turn.id)).status == ChatTurnStatus.INTERRUPTED
         goal = await goals.get(created.session.id)
-        assert goal.status == ChatGoalStatus.PAUSED
+        # Core continues the goal itself: it stays running with its one
+        # automatic retry armed against the interrupted turn.
+        assert goal.status == ChatGoalStatus.RUNNING
         assert goal.execution_claim_id is None
-        assert "restarted" in (goal.blocked_reason or "")
+        retry = goal.metadata["provider_auto_retry"]
+        assert retry["failed_turn_id"] == turn.id
+        assert "restarted" in retry["error"]
         await runtime.shutdown()
 
     (await scenario())

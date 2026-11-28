@@ -22,6 +22,13 @@ OPERATOR_RECOVERY_STOP = "operator_stop_requested_at"
 # goal's turn and Core is continuing it once on its own. A second failure in a
 # row pauses the goal; a completed turn or an operator resume clears the mark.
 GOAL_PROVIDER_RETRY = "provider_auto_retry"
+# ChatGoal.metadata key: when Core continued this goal by itself after its
+# runtime stopped mid-turn (a deployment handoff, a lost lease, a crash or a
+# Core restart). Recent entries cap how often a goal is continued that way;
+# an operator resume clears them.
+GOAL_RUNTIME_STOP_CONTINUES = "runtime_stop_continues"
+RUNTIME_STOP_CONTINUE_LIMIT = 3
+RUNTIME_STOP_CONTINUE_WINDOW_SECONDS = 3600
 # ChatTurn.request_snapshot key: this failed turn's goal was retried
 # automatically; a provider turn's saved outcome note says so.
 TURN_GOAL_AUTO_RETRY = "goal_auto_retry"

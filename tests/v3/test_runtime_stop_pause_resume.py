@@ -30,7 +30,10 @@ from nebula.v3.domain import (
 from nebula.v3.domain import GOAL_COMPLETION_REVIEW_REASON
 from nebula.v3.model_refusal import PAUSE_PREFIX as MODEL_REFUSAL_PAUSE_PREFIX
 from nebula.v3.chat import RETRIEVAL_TOOL_NAMES
+from nebula.v3.harnesses import _goal_retry_armed
 from nebula.v3.recovery_markers import (
+    GOAL_PROVIDER_RETRY,
+    GOAL_RUNTIME_STOP_CONTINUES,
     HARNESS_CORE_RESTART_PAUSE,
     HARNESS_RUNTIME_STOP,
     PROJECT_RUNTIME_STOP_CAUSE,
@@ -148,19 +151,63 @@ async def test_harness_goal_pause_names_what_stopped(tmp_path, deployment, runni
     assert settled.status == HarnessTurnStatus.INTERRUPTED
     # Settled once; a later real Core restart must not read a stale mark.
     assert HARNESS_RUNTIME_STOP not in settled.metadata
-    assert (await store.get(ChatTurn, turn.id)).status == ChatTurnStatus.INTERRUPTED
+    chat_turn = await store.get(ChatTurn, turn.id)
+    assert chat_turn.status == ChatTurnStatus.INTERRUPTED
+    # The goal keeps running: Core arms its one automatic retry instead of
+    # pausing it, and the idle-goal pass continues it.
     goal = await goals.get(created.session.id)
-    assert goal.status == ChatGoalStatus.PAUSED
-    reason = goal.blocked_reason or ""
+    assert goal.status == ChatGoalStatus.RUNNING
+    assert goal.execution_claim_id is None
+    retry = goal.metadata[GOAL_PROVIDER_RETRY]
+    assert retry["failed_turn_id"] == turn.id
     if deployment is None:
-        assert reason.startswith("Core restarted")
+        assert retry["error"].startswith("Core restarted")
         assert (settled.error or "").startswith("Nebula Core restarted")
     else:
-        assert "Core restarted" not in reason
-        assert "Core did not restart" in reason
-        assert ("deployment handoff" in reason) is deployment
+        assert "Core did not restart" in retry["error"]
+        assert ("deployment handoff" in retry["error"]) is deployment
         assert (settled.error or "").startswith("The project runtime stopped")
-    assert classify_reason(goal)[0] == "transient"
+    assert len(goal.metadata[GOAL_RUNTIME_STOP_CONTINUES]) == 1
+    assert _goal_retry_armed(goal, chat_turn)
+    await runtime.shutdown()
+
+
+async def test_runtime_stop_continue_is_bounded(tmp_path):
+    store, engagement, profile, _mcp, _adapter, runtime = await _runtime(tmp_path)
+    goals = ChatGoalService(store, runtime)
+    created = await _new_goal(goals)
+    (
+        await goals.write(
+            created.session.id,
+            GoalWrite(expected_revision=created.goal.revision, action="start"),
+        )
+    )
+    goal = await goals.get(created.session.id)
+    reason = "Project runtime stopped during a harness goal turn; Core did not restart."
+    await runtime._continue_goal_after_stop(created.session.id, "turn-1", reason)
+    goal = await goals.get(created.session.id)
+    assert goal.status == ChatGoalStatus.RUNNING
+    # A second stop while that retry is still armed pauses the goal.
+    await runtime._continue_goal_after_stop(created.session.id, "turn-2", reason)
+    goal = await goals.get(created.session.id)
+    assert goal.status == ChatGoalStatus.PAUSED
+    assert "Core already continued it" in (goal.blocked_reason or "")
+    # An operator resume starts a new streak.
+    goal = await goals.write(
+        created.session.id,
+        GoalWrite(expected_revision=goal.revision, action="resume"),
+    )
+    assert GOAL_RUNTIME_STOP_CONTINUES not in goal.metadata
+    # The window cap applies even when each retry completed in between.
+    now = utc_now().isoformat()
+    goal = await store.update(
+        ChatGoal,
+        goal.id,
+        {"metadata": {**goal.metadata, GOAL_RUNTIME_STOP_CONTINUES: [now, now, now]}},
+        expected_revision=goal.revision,
+    )
+    await runtime._continue_goal_after_stop(created.session.id, "turn-3", reason)
+    assert (await goals.get(created.session.id)).status == ChatGoalStatus.PAUSED
     await runtime.shutdown()
 
 
