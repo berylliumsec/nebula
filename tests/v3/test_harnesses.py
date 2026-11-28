@@ -7233,3 +7233,28 @@ async def test_shutdown_keeps_a_turn_its_own_task_settled_mid_interrupt(tmp_path
         await runtime.shutdown()
 
     (await scenario())
+
+
+async def test_butler_harness_chat_carries_butler_md_when_configured(
+    tmp_path, monkeypatch
+):
+    store, engagement, profile, _, _, runtime = await _runtime(tmp_path)
+    root = tmp_path / "butler-root"
+    (root / ".butler").mkdir(parents=True)
+    (root / ".butler" / "BUTLER.md").write_text("Decide and act for the operator.")
+    runtime.butler_instructions_root = root
+    monkeypatch.setenv("NEBULA_BUTLER_CHECK_INSTRUCTIONS", "butler_md")
+    _, _, turn = await runtime.prepare_chat(
+        engagement_id=engagement.id,
+        profile_id=profile.id,
+        model=None,
+        prompt="what should run next",
+        chat_session_id=None,
+        harness_session_id=None,
+        mcp_server_ids=[],
+        control_assistant=True,
+    )
+    standing = turn.metadata["standing_instructions"]["text"]
+    assert "<operator_butler_md>" in standing
+    assert "Decide and act for the operator." in standing
+    assert "start or change work only when asked" not in standing
