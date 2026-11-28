@@ -14,7 +14,7 @@ from nebula.v3.butler_authority import policy_id
 from nebula.v3.butler_capabilities import ButlerCapabilities
 from nebula.v3.butler_oversight import project_state_id, project_stream_id
 from nebula.v3.butler_recovery import ButlerRecoveryService
-from nebula.v3.butler_review import build_review_packet, is_meaningful_event
+from nebula.v3.butler_review import is_meaningful_event
 from nebula.v3.domain import (
     Approval,
     ApprovalStatus,
@@ -228,9 +228,8 @@ async def test_queue_review_tracks_each_item_and_restart_reconciliation(
     assert (await _events(store))[-1].event_type == "review.queue_requested"
 
 
-async def test_completed_goal_reply_is_reviewed_from_saved_message_not_event_text(
-    tmp_path,
-):
+async def test_completed_goal_reply_is_not_sent_to_butler(tmp_path):
+    """Ordinary goal turns never wake Watch; agents report attention instead."""
     store = await _setup(tmp_path)
     goal = await store.create(
         ChatGoal(
@@ -270,12 +269,11 @@ async def test_completed_goal_reply_is_reviewed_from_saved_message_not_event_tex
             expected_revision=turn.revision,
         )
     )
-    event = (await _events(store))[0]
-    assert event.event_type == "agent.turn_completed" and is_meaningful_event(event)
-    assert "review the evidence" not in str(event.payload)
-    packet = await build_review_packet(store, "project-a", event)
-    assert "review the evidence" in packet.event_summary
-    assert {ref.kind for ref in packet.evidence_refs} == {"goal", "chat_turn"}
+    assert not [
+        event
+        for event in await _events(store)
+        if event.event_type == "agent.turn_completed" or is_meaningful_event(event)
+    ]
 
 
 async def test_act_investigates_pending_review_and_only_approves_exact_low_risk_request(

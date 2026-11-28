@@ -35,7 +35,6 @@ from .domain import (
     ButlerAuthorityPolicy,
     ButlerGlobalState,
     ButlerGoalWatch,
-    ButlerDecision,
     ButlerFocusRuntime,
     ButlerProjectState,
     ButlerRecoveryCase,
@@ -2040,11 +2039,7 @@ class ButlerRecoveryService:
     async def _case_for_event(
         self, project_id: str, event: OperationEvent, policy: ButlerAuthorityPolicy
     ) -> ButlerRecoveryCase | None:
-        decision_case = event.event_type == "butler.decision_recorded"
-        if (
-            event.event_type not in IMMEDIATE_EVENTS | PERIODIC_EVENTS
-            and not decision_case
-        ):
+        if event.event_type not in IMMEDIATE_EVENTS | PERIODIC_EVENTS:
             return None
         # Enabling Act never retroactively authorizes action on an old event.
         if event.occurred_at < policy.updated_at:
@@ -2065,18 +2060,6 @@ class ButlerRecoveryService:
             if session.metadata.get("butler_recovery_case_id"):
                 return None
             session_id = session.parent_session_id
-        if decision_case:
-            refs = [ref for ref in payload.evidence_refs if ref.kind == "decision"]
-            if len(refs) != 1:
-                return None
-            decision = await self.store.get(ButlerDecision, refs[0].id)
-            if (
-                decision.engagement_id != project_id
-                or decision.status != "reviewed"
-                or decision.choice != "escalate"
-                or decision.source_event_type != "agent.turn_completed"
-            ):
-                return None
         tool_ref = next(
             (ref for ref in payload.evidence_refs if ref.kind == "tool_call"), None
         )
@@ -2086,10 +2069,8 @@ class ButlerRecoveryService:
         return ButlerRecoveryCase(
             id=recovery_case_id(project_id, event.id),
             engagement_id=project_id,
-            trigger="immediate"
-            if event.event_type in IMMEDIATE_EVENTS or decision_case
-            else "periodic",
-            signal="review.agent_requested" if decision_case else event.event_type,
+            trigger="immediate" if event.event_type in IMMEDIATE_EVENTS else "periodic",
+            signal=event.event_type,
             source_event_id=event.id,
             source_event_sequence=event.sequence,
             source_session_id=payload.session_id,

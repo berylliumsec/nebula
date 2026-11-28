@@ -914,9 +914,10 @@ class StoreTransaction:
                 )
             )
         if completed_goal_turn and updated_turn is not None:
-            from .butler_attention import record_completed_goal_turn
-
-            (await record_completed_goal_turn(self, updated_turn))
+            # Butler Watch does not review every completed goal turn: almost
+            # all are ordinary progress. Agents ask for attention through
+            # report_attention, and goal blocks and completion claims still
+            # reach Watch as their own events.
             if updated_turn.backend.value == "provider":
                 from .butler_tool_failures import record_completed_provider_turn
 
