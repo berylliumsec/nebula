@@ -373,3 +373,55 @@ async def test_recovery_rejects_input_changed_between_scan_and_publication(
     after = await deployment.recovery_status("one")
     assert after["phase"] == before["phase"]
     assert after["revision"] == before["revision"]
+
+
+@pytest.mark.parametrize("phase", ["prepare", "verify"])
+async def test_slow_recovery_claim_scan_does_not_block_lease_renewal(
+    host, monkeypatch, phase
+):
+    """The project-wide claim scan runs outside the ownership fence.
+
+    The fence holds the ownership row FOR UPDATE and the target's renewal
+    updates that row; on a large project the claim scan outlasted the lease,
+    so the target lost its lease during every recovery attempt.
+    """
+    from tests.v3.test_runtime_recovery import begin, expire, pair
+
+    deployment, target, old = await pair(host)
+    await expire(deployment)
+    lease = await begin(deployment, target, old)
+    digest = None
+    if phase == "verify":
+        digest = await deployment.prepare_recovery(lease, operation_id="recovery-one")
+    entered, release = asyncio.Event(), asyncio.Event()
+    original = type(deployment)._entity_claim_blockers
+
+    async def slow_claims(self, session, project_id):
+        blockers = await original(self, session, project_id)
+        entered.set()
+        await release.wait()
+        return blockers
+
+    monkeypatch.setattr(type(deployment), "_entity_claim_blockers", slow_claims)
+    operation = (
+        deployment.prepare_recovery(lease, operation_id="recovery-one")
+        if phase == "prepare"
+        else deployment.verify_recovery(
+            lease, operation_id="recovery-one", restored_checkpoint_digest=digest
+        )
+    )
+    pending = asyncio.create_task(operation)
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        # Renewal must not wait behind the recovery's claim scan.
+        await asyncio.wait_for(deployment.coordination.heartbeat(target), timeout=5)
+        assert not pending.done()
+        release.set()
+        await asyncio.wait_for(pending, timeout=5)
+        after = await deployment.recovery_status("one")
+        assert after["phase"] == ("prepared" if phase == "prepare" else "verified")
+    finally:
+        release.set()
+        if not pending.done():
+            pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)

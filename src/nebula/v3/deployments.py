@@ -2113,24 +2113,16 @@ class DeploymentCoordinator:
                 {"project_id": lease.project_id, "runtime_id": lease.runtime_id},
             )
 
-    async def _recovery_blockers(self, session, project_id, target_runtime_id):
+    async def _recovery_blockers(
+        self, session, project_id, target_runtime_id, *, entity_claims: bool = True
+    ):
         reasons = []
         # An approval whose adapter delivery is unconfirmed stays flagged on
         # the approval itself. Its dead owner can never confirm it, and the
         # decision is never sent again, so it does not hold project recovery;
         # reconciliation records a pending delivery as unknown.
-        for identity in await session.scalars(
-            select(EntityRow.id)
-            .where(
-                EntityRow.engagement_id == project_id,
-                EntityRow.kind.in_(("chat_turns", "chat_goals")),
-                EntityRow.payload["execution_claim_id"].as_string().is_not(None),
-            )
-            .limit(101)
-        ):
-            reasons.append(
-                f"Conversation work {identity} retains an execution claim requiring reconciliation"
-            )
+        if entity_claims:
+            reasons.extend(await self._entity_claim_blockers(session, project_id))
         for row in await session.scalars(
             select(RuntimeCommandRow).where(
                 RuntimeCommandRow.project_id == project_id,
@@ -2440,6 +2432,59 @@ class DeploymentCoordinator:
                 .limit(1)
             )
 
+    async def _entity_claim_blockers(self, session, project_id) -> list[str]:
+        """Conversation work still holding an execution claim.
+
+        This scans the project's chats and goals, which on a large project
+        takes longer than a runtime lease, so callers run it before taking the
+        ownership fence (see ``_unlocked_recovery_blockers``).
+        """
+
+        return [
+            f"Conversation work {identity} retains an execution claim requiring reconciliation"
+            for identity in await session.scalars(
+                select(EntityRow.id)
+                .where(
+                    EntityRow.engagement_id == project_id,
+                    EntityRow.kind.in_(("chat_turns", "chat_goals")),
+                    EntityRow.payload["execution_claim_id"].as_string().is_not(None),
+                )
+                .limit(101)
+            )
+        ]
+
+    async def _unlocked_recovery_blockers(
+        self, project_id: str, target_runtime_id: str | None, generation: int | None
+    ) -> tuple[bool, list[str]]:
+        """Run recovery's slow project reads before the ownership fence.
+
+        A fenced transaction holds the project's ownership row FOR UPDATE,
+        and the owner's lease renewal updates that row, so a fenced read
+        longer than the lease costs the target its lease and the recovery
+        never finishes. These reads cover entities, which advance the
+        project's checkpoint generation; the fenced commit asserts the same
+        generation, so a change in between fails the commit instead.
+        """
+
+        from .runtime_checkpoint_generation import read_checkpoint_generation
+
+        async with self.database.session() as session:
+            before = await read_checkpoint_generation(session, project_id)
+            supported = (
+                await self._participants_supported(
+                    session, project_id, target_runtime_id
+                )
+                if target_runtime_id is not None
+                else True
+            )
+            blockers = await self._entity_claim_blockers(session, project_id)
+            after = await read_checkpoint_generation(session, project_id)
+        if before != after or (generation is not None and before != generation):
+            raise CoordinationConflict(
+                "Project changed during recovery checks; retry recovery"
+            )
+        return supported, blockers
+
     async def prepare_recovery(self, lease: ProjectLease, *, operation_id: str) -> str:
         from .runtime_project_handoff import snapshot_project_checkpoint
         from .runtime_checkpoint_generation import assert_checkpoint_generation
@@ -2447,6 +2492,15 @@ class DeploymentCoordinator:
         scanned, generation = await snapshot_project_checkpoint(
             self, lease.project_id, lease=lease
         )
+        supported, claim_blockers = await self._unlocked_recovery_blockers(
+            lease.project_id, lease.runtime_id, generation
+        )
+        if not supported:
+            raise CoordinationConflict(
+                "The recovery target cannot restore this project's durable participants"
+            )
+        if claim_blockers:
+            raise RecoveryBlocked(claim_blockers)
         async with self.coordination.fenced(lease) as session:
             await assert_checkpoint_generation(session, lease.project_id, generation)
             row = await session.get(RuntimeRecoveryRow, operation_id)
@@ -2459,14 +2513,10 @@ class DeploymentCoordinator:
                 raise CoordinationConflict(
                     "this incarnation does not own pending recovery"
                 )
-            if not await self._participants_supported(
-                session, lease.project_id, lease.runtime_id
-            ):
-                raise CoordinationConflict(
-                    "The recovery target cannot restore this project's durable participants"
-                )
+            # The generation assert above proves the unlocked participant and
+            # claim reads still hold; only the small runtime tables remain.
             blockers = await self._recovery_blockers(
-                session, lease.project_id, lease.runtime_id
+                session, lease.project_id, lease.runtime_id, entity_claims=False
             )
             if blockers:
                 raise RecoveryBlocked(blockers)
@@ -2508,6 +2558,17 @@ class DeploymentCoordinator:
         scanned, generation = await snapshot_project_checkpoint(
             self, lease.project_id, lease=lease
         )
+        supported, claim_blockers = await self._unlocked_recovery_blockers(
+            lease.project_id, lease.runtime_id, generation
+        )
+        if not supported:
+            raise CoordinationConflict(
+                "The recovery target cannot restore this project's durable participants"
+            )
+        if claim_blockers:
+            raise CoordinationConflict(
+                "recovery acquired unresolved effects before verification"
+            )
         async with self.coordination.fenced(lease) as session:
             await assert_checkpoint_generation(session, lease.project_id, generation)
             row = await session.get(RuntimeRecoveryRow, operation_id)
@@ -2524,14 +2585,10 @@ class DeploymentCoordinator:
                 )
             if row.phase == "verified":
                 return
-            if not await self._participants_supported(
-                session, lease.project_id, lease.runtime_id
-            ):
-                raise CoordinationConflict(
-                    "The recovery target cannot restore this project's durable participants"
-                )
+            # The generation assert proves the unlocked participant and claim
+            # reads still hold; only the small runtime tables remain.
             if await self._recovery_blockers(
-                session, lease.project_id, lease.runtime_id
+                session, lease.project_id, lease.runtime_id, entity_claims=False
             ):
                 raise CoordinationConflict(
                     "recovery acquired unresolved effects before verification"
