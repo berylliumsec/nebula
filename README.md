@@ -1,7 +1,7 @@
 <div align="center">
   <img src="images/logo.png" alt="Nebula Quiet Lens logo" width="120" height="120">
   <h1>Nebula</h1>
-  <p>Cybersecurity harness built around the operator</p>
+  <p>Cybersecurity harness that supervises its own agents and learns from every engagement</p>
 </div>
 
 ![Quiet Lens in an empty Nebula chat, revealing the separate navigation, Session rail, composer, and top menu on hover](docs/images/quiet-lens-blank-tour.gif)
@@ -12,11 +12,35 @@ First, I would like to thank Almighty God, who is the source of all knowledge. W
 
 > Use Nebula only on systems and networks you own or are explicitly authorized to test.
 
+## How Nebula works
+
+You give a Project a **goal**. Agents work toward it with the model or harness you choose, inside the scope, approvals, and budgets you set. **Butler** watches every goal across your projects, keeps stalled work moving, reviews completions, and brings you only the decisions that need you. As goals complete, Nebula keeps what was learned, so later work in the project starts from earlier decisions and lessons. Butler can also file the defects it finds in Nebula itself as issues.
+
+<p align="center">
+  <img src="docs/images/nebula-butler-architecture.svg" width="620" alt="Nebula architecture: a host runs Nebula, with optional independent Mercury controls. Butler directs main agents, which coordinate subagents. Operator-provided skills, hooks, and software extend agent work.">
+</p>
+
 ## Key features
+
+### Supervised, long-running work
+
+- **Goals that keep running.** A goal retries once after a transient provider or vendor failure, waits for its working subagents, and is reminded to post a check-in when it goes quiet. Supervisors can add notes that reach it mid-turn.
+- **Reviewed completion.** Set a goal to hold completion for review, and its agent's "done" becomes a proposal with evidence that you or Butler approve or send back.
+- **Butler mode.** One board of goal chats across projects, grouped as Active, Idle, and Completed, beside parallel Butler threads. From the board you can hold chats, set priority, and resume idle goals together.
+- **Butler as supervisor (opt-in).** Behind an operator kill switch, Butler can recover stuck turns, test a goal's claimed blocker, run allowlisted lab commands, and request an independent closure review on a model other than the goal's own. Every action is audited. See [Butler supervisor powers](docs/design/butler-supervisor-powers.md).
+- **Alerts where you are.** The Nebula iPhone app opens into Butler mode and sends an alert when a project needs you or a goal is blocked. See [Butler push notifications](docs/PUSH-NOTIFICATIONS.md).
+
+### Learning from each engagement
+
+- **Linked memory.** When a goal completes, Core turns its chats into short, sourced memory cards (decisions, facts, outcomes, constraints, lessons, open questions) joined by links such as `supersedes` and `contradicts`. In the `inject` stage, later turns in the project receive up to three matching cards. It is off by default and turned on per project. See [Linked memory](docs/LINKED_MEMORY.md).
+- **Butler memory and precedents.** Butler checks relevant precedent before acting and keeps a selective memory of your preferences, decisions, and lessons across projects. You can review, edit, or delete entries in Memory in the Butler panel.
+- **Improvement issues.** Butler can review a project's finished messages and incidents and draft deduplicated issues for GitHub or a trusted MCP issue tool. Drafts are published only under a grant you give each destination, and a public draft needs a reproduction that stands on its own. See [Butler improvement issues](docs/design/butler-improvement-issues.md).
+- **Your instructions.** Edit Nebula-wide `BUTLER.md`, add `SKILL.md` skills and lifecycle hooks to a Project, and Butler and its agents follow them.
+
+### The engagement workbench
 
 - **One Project for the engagement.** Keep assets, browser sessions, Kali terminals, code, files, notes, findings, and reports together.
 - **Security browser and interception.** Capture in-scope traffic in the desktop browser, intercept and edit requests, and replay individual requests in Repeater.
-- **Bring your own skills.** Add `SKILL.md` skills to a Project and select them in chat for assistant work.
 - **Kali tools and optional VPN egress.** Run container commands with Docker or Podman and route authorized container traffic through a Project-selected OpenVPN profile.
 - **Operator-controlled automation.** Set scope, approvals, and budgets for assistant and mission actions.
 - **Evidence through reporting.** Preserve hashed artifacts and execution provenance, link evidence to findings, and export reports or engagement bundles.
@@ -27,11 +51,15 @@ First, I would like to thank Almighty God, who is the source of all knowledge. W
 
 **Not sure how to get started? Ask Butler.** Select the Nebula logo in the header or mobile navigation, then chat or start Voice.
 
-With a configured model or harness, Butler can answer questions, review the selected project's chats and goals, start or steer work, and manage settings and approvals. It shows delegated work separately from main agents; to redirect a child, ask Butler to guide its parent agent.
+With a configured model or harness, Butler can answer questions, review the selected project's chats and goals, start or steer work, and manage settings and approvals. Each project grants Butler Watch, Steer, or specific Delegate actions. Butler can delegate to its own subagents, including harnesses. It shows delegated work separately from main agents; to redirect a child, ask Butler to guide its parent agent.
 
-**Voice setup:** GPT-Live requires a direct OpenAI API key. Add an enabled OpenAI provider with a key in Nebula Settings, or set `OPENAI_API_KEY` on the Nebula host. Nebula keeps the key on the host to start the voice session; your device then exchanges audio with OpenAI over WebRTC. Voice sessions incur OpenAI API charges. Butler can delegate work to a Codex harness, but Codex access does not provide the GPT-Live key. See [OpenAI's GPT-Live WebRTC setup](https://developers.openai.com/api/docs/guides/voice-webrtc#before-you-start).
+A fresh Core data directory starts with empty Butler memory. Its SQLite records stay in that data directory across app updates, and the Chroma search index can be rebuilt from them.
 
-Voice pauses after 20 seconds of quiet by default; change this Core-wide timeout in Butler settings. Pausing ends the paid GPT-Live session, and **Resume Voice** starts a new one. Butler work already submitted continues in its saved chat.
+### Voice
+
+GPT-Live listens and speaks in Voice mode, while the Core Butler runs the tools, owns the saved conversation, and continues oversight when Voice is off. Voice needs a direct OpenAI API key: add an enabled OpenAI provider with a key in Nebula Settings, or set `OPENAI_API_KEY` on the Nebula host. The key stays on the host, your device exchanges audio with OpenAI over WebRTC, and sessions incur OpenAI API charges. Codex access does not provide the key. See [OpenAI's GPT-Live WebRTC setup](https://developers.openai.com/api/docs/guides/voice-webrtc#before-you-start).
+
+Voice pauses after 20 seconds of quiet by default; change this Core-wide timeout in Butler settings. Pausing ends the paid session, and **Resume Voice** starts a new one. Voice does not yet speak unsolicited alerts.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/butler-voice-sample.png">
@@ -40,17 +68,9 @@ Voice pauses after 20 seconds of quiet by default; change this Core-wide timeout
 
 <p><sub>Illustrative sample project. This GIF is silent; Butler speaks in an active Voice session.</sub></p>
 
-When a goal starts, Butler watches its supported progress events even if the panel is closed. The project can grant Watch, Steer, or specific Delegate actions. GPT-Live listens and speaks in Voice mode; the Core Butler runs the tools, owns the saved conversation and context compaction, and continues oversight while Voice is off. Voice does not yet speak unsolicited alerts. Separately, Butler checks relevant precedent before acting and keeps durable, selective memory of useful preferences, decisions, and lessons across projects. Open Memory in the Butler panel whenever you want to review, edit, or delete an entry.
+## Models, harnesses, and runtimes
 
-A fresh Core data directory starts with empty Butler memory. Its SQLite records stay in that data directory across app updates, and the Chroma search index can be rebuilt from them.
-
-<p align="center">
-  <img src="docs/images/nebula-butler-architecture.svg" width="620" alt="Nebula architecture: a host runs Nebula, with optional independent Mercury controls. Butler directs main agents, which coordinate subagents. Operator-provided skills, hooks, and software extend agent work.">
-</p>
-
-## Work
-
-Use Codex, Grok or Claude as harnesses, or connect Claude, OpenRouter, Ollama, or vLLM as providers. Docker or Podman powers Kali and container-mode automation; Host mode uses the host's filesystem and network after explicit acknowledgement. Optional OpenVPN routes container traffic, while [Mercury](https://github.com/berylliumsec/mercury) can add independent controls when enrolled.
+Use Codex, Grok, or Claude as harnesses, or connect Claude, OpenRouter, Ollama, or vLLM as providers. Docker or Podman powers Kali and container-mode automation; Host mode uses the host's filesystem and network after explicit acknowledgement. Optional OpenVPN routes container traffic, while [Mercury](https://github.com/berylliumsec/mercury) can add independent controls when enrolled.
 
 ## Install
 
@@ -66,17 +86,15 @@ cd nebula
 poetry install --with dev
 poetry run playwright install chromium
 npm --prefix ui ci
-NEBULA_PROVIDER_CONCURRENCY=60 NEBULA_BACKGROUND_CONCURRENCY=58 npm --prefix ui run dev:desktop
+npm --prefix ui run dev:desktop
 ```
 
-Core defaults to 60 provider slots and 58 background slots. Explicit environment
-overrides take precedence. See [.env.example](.env.example) for launch configuration.
-After startup, authenticated `GET /api/v1/host-pressure` reports effective limits
-and the saved/effective pressure thresholds shown in Settings → Setup → Host pressure.
+Core defaults to 60 provider slots and 58 background slots; set
+`NEBULA_PROVIDER_CONCURRENCY` and `NEBULA_BACKGROUND_CONCURRENCY` to override
+them. See [.env.example](.env.example) for launch configuration. After startup,
+authenticated `GET /api/v1/host-pressure` reports effective limits and the
+saved/effective pressure thresholds shown in Settings → Setup → Host pressure.
 
 ## Documentation
 
-For a lightweight full-screen terminal client with live agent progress, direct
-chats, skills, goals and Assistant controls, see [Headless Core and paired terminal Assistant](docs/CLI.md).
-
-Start with the [Nebula 3 guide](docs/NEBULA3.md), [system architecture](docs/ARCHITECTURE.md), or [usage scenarios](docs/NEBULA3_USAGE_SCENARIOS.md). The [documentation index](docs/README.md) groups setup, integrations, troubleshooting, technical reference, and release information.
+Start with the [Nebula 3 guide](docs/NEBULA3.md), [system architecture](docs/ARCHITECTURE.md), or [usage scenarios](docs/NEBULA3_USAGE_SCENARIOS.md). For a full-screen terminal client with live agent progress, direct chats, skills, goals, and Assistant controls, see [Headless Core and paired terminal Assistant](docs/CLI.md). The [documentation index](docs/README.md) groups setup, integrations, troubleshooting, technical reference, and release information.
