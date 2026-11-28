@@ -13065,6 +13065,12 @@ def create_execution_kernel(
             ):
                 if field in request.model_fields_set:
                     synced[config_field] = getattr(request, field)
+            # One subagent runtime at a time, as provider_subagent above: the
+            # composer names only the runtime it switches to.
+            if request.subagent_provider_id:
+                synced["subagent_harness_profile_id"] = None
+            elif request.subagent_harness_profile_id:
+                synced["subagent_provider_id"] = None
             metadata["assistant_config"] = synced
             if "excluded_mcp_server_ids" in metadata:
                 synced["excluded_mcp_server_ids"] = metadata["excluded_mcp_server_ids"]
