@@ -171,7 +171,7 @@ test("Butler check-ins list finished checks across projects on production LAN Co
       const tab = phone
         ? page.getByRole("tablist", { name: "Butler mode" }).getByRole("tab", { name: /^Check-ins/ })
         : page.getByRole("navigation", { name: "Butler sections" }).getByRole("button", { name: /^Check-ins/ });
-      // The badge counts last week's checks that need the operator.
+      // The badge counts checks from the last 24 hours that need the operator.
       await expect(tab).toHaveText(/Check-ins\s*1$/, { timeout: 30_000 });
       if (phone) {
         // Each tab label stays on one line, and at 390 px and wider every tab fits without scrolling.

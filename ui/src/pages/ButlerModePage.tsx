@@ -231,7 +231,7 @@ export function ButlerModePage() {
 
   useEffect(() => { const timer = window.setTimeout(() => setQuery(search), 300); return () => window.clearTimeout(timer); }, [search]);
   useEffect(() => { const timer = window.setInterval(() => setClock(Date.now()), 15_000); return () => window.clearInterval(timer); }, []);
-  // The Check-ins badge: finished checks from the last week that need the operator.
+  // The Check-ins badge: finished checks from the last 24 hours that need the operator, so an old backlog does not inflate it.
   const [checkInsNeedingYou, setCheckInsNeedingYou] = useState(0);
   useEffect(() => {
     if (!api) return undefined;
@@ -239,7 +239,7 @@ export function ButlerModePage() {
     let etag: string | undefined;
     const read = async () => {
       try {
-        const answer = await listButlerCheckInsIfChanged(api, { days: 7, limit: 1 }, etag, controller.signal);
+        const answer = await listButlerCheckInsIfChanged(api, { days: 1, limit: 1 }, etag, controller.signal);
         if (answer) { etag = answer.etag; setCheckInsNeedingYou(answer.page.counts.needs_attention); }
       } catch (caught) {
         if (!controller.signal.aborted) void logCaughtDiagnostic("interface.butler_checkins.count_failed", "Butler check-in counts could not be read.", caught, "butler_checkins");
@@ -1413,7 +1413,7 @@ export function ButlerModePage() {
     {availableSections.map((item) => <button key={item.id} type="button" className={styles.sectionTab} aria-current={section === item.id ? "page" : undefined} onClick={() => setSection(item.id)}>
       {item.label}
       {item.id === "board" && states?.waiting ? <span className={styles.badge} data-state="waiting">{states.waiting}</span> : null}
-      {item.id === "checkins" && checkInsNeedingYou ? <span className={styles.badge} data-state="waiting" title="Check-ins from the last 7 days that need you">{checkInsNeedingYou}</span> : null}
+      {item.id === "checkins" && checkInsNeedingYou ? <span className={styles.badge} data-state="waiting" title="Check-ins from the last 24 hours that need you">{checkInsNeedingYou}</span> : null}
       {item.id === "oversight" && bridge?.attentionCount ? <span className={styles.badge} data-state="failed">{bridge.attentionCount}</span> : null}
     </button>)}
   </nav>;
