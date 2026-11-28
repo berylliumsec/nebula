@@ -11674,6 +11674,19 @@ test("Zero Dark preserves the appearance selector", async ({ page }, testInfo) =
   await testInfo.attach("settings-zero-dark-appearance.png", { body: await page.locator(".appearance-panel").screenshot(), contentType: "image/png" });
 });
 
+test("appearance time zone defaults to Eastern and persists a change", async ({ page }, testInfo) => {
+  await openWorkspace(page, "/settings#appearance-settings", "Settings");
+  const zone = page.locator("#appearance-settings").getByRole("combobox", { name: "Time zone for timestamps" });
+  await expect(zone).toHaveValue("America/New_York");
+  await expect(page.locator("#appearance-settings")).toContainText(/E[SD]T/);
+  await zone.selectOption("UTC");
+  await expect(page.locator("#appearance-settings")).toContainText(/UTC\./);
+  expect(await page.evaluate(() => localStorage.getItem("nebula.time-zone"))).toBe("UTC");
+  await page.reload();
+  await expect(page.locator("#appearance-settings").getByRole("combobox", { name: "Time zone for timestamps" })).toHaveValue("UTC");
+  await testInfo.attach("settings-time-zone.png", { body: await page.locator(".appearance-panel").screenshot(), contentType: "image/png" });
+});
+
 test("advanced settings keeps the binary inventory collapsed until requested", async ({ page }) => {
   await page.route(/\/api\/v1\/automation\/runtime(?:\?|$)/, async (route) => route.fulfill({
     status: 200,
