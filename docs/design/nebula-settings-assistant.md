@@ -1348,18 +1348,37 @@ Nebula**, and a chat's **Open full chat** opens it as a popup there. There is no
 desktop.
 
 Butler's threads stay on the left. The top bar's sections switch the right
-side: **Board** (the status board), **Code & files**, **Oversight** (incidents,
+side: **Board** (the status board), **Check-ins** (`?section=checkins`, below),
+**Code & files**, **Oversight** (incidents,
 authority, watched goals, decisions and resources; `?section=oversight`),
 **Memory** and **Settings** (Butler's model, effort, cyber access, subagents,
 Voice timeout, appearance, and "find a setting or place"; `?section=settings`).
 Oversight, Memory and Settings follow the project chosen in their **Project**
 picker. Links to Butler settings or oversight from elsewhere open these
 sections; while the small panel is open they open inside it instead. On a phone
-the sections are **Board**, **Threads**, **Oversight** and **More** (Code &
+the sections are **Board**, **Check-ins**, **Threads**, **Oversight** and **More** (Code &
 files, Memory, Settings, All projects, Open full Nebula). **Start Butler Voice**
 is in the top bar, next to **All projects**, which opens the Projects page
 (`/projects`): every project's Work status and, where projects define them,
 their stage cells and Missing a stage filter.
+
+**Check-ins** lists Butler's finished checks across every project that is not
+archived, newest first and grouped by day, so the operator reads check results
+without opening each check chat. A check is listed when Core posted its summary
+to a Butler chat (or would have, but the summary queue was full); checks Core
+does not post, such as "No change" or a check that never ran, are left out.
+Each row shows the finish time in the chosen time zone, the project or
+**Nebula-wide**, what the check was about, the first line of Butler's reply and
+a result label: **Needs you**, **Uncertain**, **Resolved** or **Closed**.
+Filters choose the project, **Last 24 hours**, **Last 7 days** (default) or
+**Last 30 days**, and results, each chip with its count. Clicking a row expands
+Butler's full reply with **Open check chat**, **Open** the chat the check was
+about, and **Ask Butler about this**, which starts the composer with that
+check. The tab badge counts Needs you check-ins from the last 7 days. Core
+serves the list from `GET /api/v1/butler/check-ins` (`project_id`, repeatable
+`status`, `days` of 1, 7 or 30, `offset`, `limit` up to 100); its `counts` ignore
+the result filter. Nothing new is stored: each row is a finished Butler
+recovery case.
 
 The rail's **Projects** picker holds each project's one ongoing Butler
 conversation (the same conversation the small panel shows), with its request

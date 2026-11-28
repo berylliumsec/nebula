@@ -1105,7 +1105,7 @@
     },
     {
       "id": "chat.start_and_read",
-      "entry_point": "Workbench conversations: start and read project chats; the parent sidebar also lists chats from direct child projects in one Core-paged list; Butler mode reads one Core status board of every project's chats and lists Butler threads across projects",
+      "entry_point": "Workbench conversations: start and read project chats; the parent sidebar also lists chats from direct child projects in one Core-paged list; Butler mode reads one Core status board of every project's chats, lists Butler threads across projects, and lists finished Butler check-ins across projects",
       "ui_calls": [
         "ui/src/pages/SessionsPage.tsx::streamChat",
         "ui/src/pages/SessionsPage.tsx::getChatSession",
@@ -1118,6 +1118,7 @@
         "ui/src/pages/WorkPage.tsx::request::GET \"work/agents\"",
         "ui/src/pages/ChildProjectConversations.tsx::listLinkedProjectChatsIfChanged",
         "ui/src/api/butlerBoard.ts::requestIfChanged",
+        "ui/src/api/butlerCheckIns.ts::requestIfChanged",
         "ui/src/pages/ButlerModePage.tsx::listChatMessages",
         "ui/src/api/butlerBrief.ts::request::GET `butler/sessions/${encodeURIComponent(sessionId)}/brief?before=${before}`",
         "ui/src/api/butlerBrief.ts::requestIfChanged",
@@ -3795,6 +3796,10 @@
     },
     {
       "key": "ui/src/api/butlerBrief.ts::requestIfChanged",
+      "count": 1
+    },
+    {
+      "key": "ui/src/api/butlerCheckIns.ts::requestIfChanged",
       "count": 1
     },
     {

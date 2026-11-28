@@ -106,6 +106,10 @@ export function AppShell() {
       window.dispatchEvent(new Event("nebula:open-butler-oversight"));
       return;
     }
+    if (entry.target === "butler-checkins") {
+      navigate("/butler?section=checkins");
+      return;
+    }
     if (entry.target === "work-stages") {
       // Stages belong to a project's Work board; without a selected project, All projects lists them.
       navigate(engagement ? `${projectSurface(engagement.id, "work")}?stages=edit` : "/projects");

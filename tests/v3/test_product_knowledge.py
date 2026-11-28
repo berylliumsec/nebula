@@ -1448,3 +1448,13 @@ def test_product_help_explains_harness_failover_at_usage_limits(monkeypatch):
     assert "harness_failover" in text
     assert "claude-sonnet-5-5" in text
     assert "nebula.work.set_assistant_defaults" in text
+
+
+def test_product_search_finds_butler_check_ins_list(monkeypatch):
+    monkeypatch.setattr("nebula.v3.product_knowledge._dense_query", lambda _: None)
+    matches = search_product_knowledge(
+        "Where can I see the latest Butler check-in results for all projects?"
+    )
+    text = "\n".join(str(item["text"]) for item in matches)
+    assert "Butler check-ins" in text
+    assert "Butler mode" in text
