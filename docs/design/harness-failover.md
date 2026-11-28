@@ -27,7 +27,7 @@ acts only when all of these hold:
 
 - `goal_runtime_routing.is_rate_limit_failure` holds for the turn. That covers
   Codex `usageLimitExceeded`/`rateLimitExceeded`, Claude 402/429, Claude's
-  "You've hit your limit" text and similar. Refusals never count.
+  "You've hit your limit" and "Your workspace is out of credits" texts and similar. Refusals never count.
 - The chat is a saved main chat on a Codex or Claude profile. Butler chats,
   subagent chats, side chats, temporary chats and archived chats are excluded.
 - Goal runtime routing does not own the goal.
