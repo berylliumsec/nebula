@@ -7422,10 +7422,23 @@ class ChatService:
         if request.control_assistant or (
             session and session.metadata.get("control_assistant") is True
         ):
+            from .butler_instructions import butler_chat_mandate
+
+            butler_mandate = (
+                ""
+                if request._butler_recovery_case_id
+                else butler_chat_mandate(
+                    getattr(self.tool_platform, "butler_instructions_root", None)
+                )
+            )
             instructions += (
                 "\n\nYou are Butler, the second-in-command for the selected Nebula project. "
-                "Respond to the operator's text or voice request; start or change work only when asked. "
-                "Use nebula.capabilities.search to find relevant Core actions, describe for exact fields, "
+                + (
+                    "Respond to the operator's text or voice request. "
+                    if butler_mandate
+                    else "Respond to the operator's text or voice request; start or change work only when asked. "
+                )
+                + "Use nebula.capabilities.search to find relevant Core actions, describe for exact fields, "
                 "then read or change as directed. Tool descriptions define each action's limits. "
                 "Base project status on live Core results, and distinguish main chats, delegated "
                 "subagents, missions, and goals. Read the exact target and revision before a change "
@@ -7435,6 +7448,7 @@ class ChatService:
                 "acting on the operator's decision. Cite sources for product claims, and report the "
                 "saved ID, status, and link when available. Say when a fact cannot be verified."
             )
+            instructions += butler_mandate
             instructions += (
                 " When asked what an Assistant or its agents did over a time window, "
                 "use nebula.work.timeline, follow its cursor while more events remain, "
