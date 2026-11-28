@@ -24,6 +24,17 @@ STORAGE_REPORT_FEATURE = STORAGE_REPORT_COMMAND
 
 
 async def required_context_features(session, project_id: str) -> set[str]:
+    return await runtime_context_features(
+        session, project_id
+    ) | await entity_context_features(session, project_id)
+
+
+async def runtime_context_features(session, project_id: str) -> set[str]:
+    """Requirements read from small, indexed runtime tables.
+
+    These rows do not advance the project's checkpoint generation, so a
+    caller that grants ownership reads them under its ownership fence.
+    """
     required = set()
     if (
         await session.scalar(
@@ -52,6 +63,20 @@ async def required_context_features(session, project_id: str) -> set[str]:
         is not None
     ):
         required.add(WORK_BATCH_FEATURE)
+    return required
+
+
+async def entity_context_features(session, project_id: str) -> set[str]:
+    """Requirements read from project entities and provider tool manifests.
+
+    On a large project these JSON scans take seconds, longer than a lease
+    renewal can wait. Never run them while holding a live owner's ownership
+    row FOR UPDATE: its renewal updates that row and would expire behind the
+    scan. Every table read here advances the project's checkpoint
+    generation, so a caller that needs an exact answer reads it outside the
+    fence and asserts that generation under the fence.
+    """
+    required = set()
     if (
         await session.scalar(
             select(ProviderToolManifestRow.session_id)
@@ -139,8 +164,23 @@ async def required_context_features(session, project_id: str) -> set[str]:
     return required
 
 
-async def require_runtime_context(session, project_id: str, runtime_id: str) -> None:
-    required = await required_context_features(session, project_id)
+async def require_runtime_context(
+    session,
+    project_id: str,
+    runtime_id: str,
+    *,
+    entity_features: set[str] | None = None,
+) -> None:
+    """Refuse ``runtime_id`` when it cannot preserve this project's context.
+
+    ``entity_features`` is ``entity_context_features`` read before the
+    caller's ownership fence; only the runtime tables are read here then.
+    """
+    required = (
+        await required_context_features(session, project_id)
+        if entity_features is None
+        else await runtime_context_features(session, project_id) | entity_features
+    )
     if not required:
         return
     process = await session.get(RuntimeProcessRow, runtime_id)

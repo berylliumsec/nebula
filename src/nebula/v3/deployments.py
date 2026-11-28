@@ -1657,10 +1657,14 @@ class DeploymentCoordinator:
         async with self.database.session() as session:
             return await self._has_participants(session, project_id)
 
-    async def _participants_supported(self, session, project_id, *runtime_ids):
+    async def _participants_supported(
+        self, session, project_id, *runtime_ids, entity_features=None
+    ):
         from .runtime_context_requirements import require_runtime_context
 
-        await require_runtime_context(session, project_id, runtime_ids[-1])
+        await require_runtime_context(
+            session, project_id, runtime_ids[-1], entity_features=entity_features
+        )
         if not await self._has_participants(session, project_id):
             return True
         for runtime_id in runtime_ids:
@@ -1678,7 +1682,38 @@ class DeploymentCoordinator:
                 return False
         return True
 
+    async def _unlocked_entity_context(
+        self, project_id: str, generation: int | None = None
+    ) -> set[str]:
+        """Read the project's entity context requirements before a fence.
+
+        A handoff request, source checkpoint or transfer holds the live
+        owner's ownership row FOR UPDATE, and that owner's lease renewal
+        updates the row. These JSON scans take seconds on a large project, so
+        under the fence they starved the renewal until the owner lost its
+        lease and the project went through crash recovery. Read them first.
+        A request or checkpoint only decides whether to proceed or pin;
+        ``transfer`` passes its snapshot ``generation`` and asserts it under
+        the fence, so a change in between refuses the transfer instead of
+        granting it.
+        """
+
+        from .runtime_checkpoint_generation import read_checkpoint_generation
+        from .runtime_context_requirements import entity_context_features
+
+        async with self.database.session() as session:
+            before = await read_checkpoint_generation(session, project_id)
+            features = await entity_context_features(session, project_id)
+            after = await read_checkpoint_generation(session, project_id)
+        if generation is not None and not before == after == generation:
+            raise CoordinationConflict(
+                "Project changed during transfer checks; retry the transfer"
+            )
+        return features
+
     async def request_handoff(self, project_id: str, target_runtime_id: str) -> None:
+        entity_features = await self._unlocked_entity_context(project_id)
+
         async def attempt(session):
             await self._host(session)
             owner = await self.coordination.lock_owner_under_host(session, project_id)
@@ -1695,7 +1730,11 @@ class DeploymentCoordinator:
             if target is None or target.role != "execution" or target.state != "ready":
                 raise CoordinationConflict("target execution worker is not ready")
             if not await self._participants_supported(
-                session, project_id, owner.runtime_id, target_runtime_id
+                session,
+                project_id,
+                owner.runtime_id,
+                target_runtime_id,
+                entity_features=entity_features,
             ):
                 raise CoordinationConflict(
                     "This project needs participant restoration support on both execution versions"
@@ -1818,6 +1857,7 @@ class DeploymentCoordinator:
             not isinstance(item, str) or len(item) > 4000 for item in blockers
         ):
             raise ValueError("handoff blockers must be bounded operator explanations")
+        entity_features = await self._unlocked_entity_context(lease.project_id)
         async with self.coordination.fenced(lease) as session:
             row = await session.get(ProjectHandoffRow, lease.project_id)
             if row is None or (row.source_runtime_id, row.source_fencing_token) != (
@@ -1841,7 +1881,11 @@ class DeploymentCoordinator:
             observed = list(blockers)
             pinned = False
             if not await self._participants_supported(
-                session, lease.project_id, lease.runtime_id, row.target_runtime_id
+                session,
+                lease.project_id,
+                lease.runtime_id,
+                row.target_runtime_id,
+                entity_features=entity_features,
             ):
                 observed.append(
                     "Both execution versions must support durable participant restoration"
@@ -1930,6 +1974,7 @@ class DeploymentCoordinator:
         from .runtime_checkpoint_generation import assert_checkpoint_generation
 
         scanned, generation = await snapshot_project_checkpoint(self, project_id)
+        entity_features = await self._unlocked_entity_context(project_id, generation)
 
         async def attempt(session):
             await self._host(session)
@@ -1972,6 +2017,7 @@ class DeploymentCoordinator:
                 project_id,
                 handoff.source_runtime_id,
                 handoff.target_runtime_id,
+                entity_features=entity_features,
             ):
                 raise CoordinationConflict(
                     "The target cannot restore this project's durable participants"

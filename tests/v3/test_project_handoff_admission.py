@@ -340,3 +340,66 @@ async def test_queued_producer_moves_without_cancel_pause_or_a_second_turn(
                 await target.shutdown()
         await target_store.event_history.close()
         await target_store.database.dispose()
+
+
+@pytest.mark.parametrize("step", ["request_handoff", "checkpoint", "transfer"])
+async def test_slow_context_scan_never_holds_the_live_owner_lease_row(
+    project, monkeypatch, step
+):
+    """A large project's context scan must not starve the source's renewal.
+
+    The handoff request, the source checkpoint and the transfer each hold the
+    live owner's ownership row FOR UPDATE, which the owner's lease renewal
+    updates. A multi-second entity scan inside that fence made the renewal
+    wait until the lease expired, so the project went through crash recovery.
+    """
+    if not isinstance(project.location, str):
+        pytest.skip("SQLite serializes writers; the row-lock contract is PostgreSQL's")
+    import nebula.v3.runtime_context_requirements as requirements
+
+    if step != "request_handoff":
+        await project.coordinator.request_handoff("one", project.target)
+    if step == "transfer":
+        assert (
+            await project.coordinator.checkpoint(
+                project.lease, checkpoint={}, blockers=[]
+            )
+        ).value == "transferable"
+    entered: asyncio.Queue = asyncio.Queue()
+    scan = requirements.entity_context_features
+
+    async def slow_scan(session, project_id):
+        # Every scan stays open until the test has renewed the source lease.
+        proceed = asyncio.Event()
+        await entered.put(proceed)
+        await proceed.wait()
+        return await scan(session, project_id)
+
+    monkeypatch.setattr(requirements, "entity_context_features", slow_scan)
+    run = {
+        "request_handoff": lambda: project.coordinator.request_handoff(
+            "one", project.target
+        ),
+        "checkpoint": lambda: project.coordinator.checkpoint(
+            project.lease, checkpoint={}, blockers=[]
+        ),
+        "transfer": lambda: project.coordinator.transfer("one"),
+    }[step]
+    task = asyncio.ensure_future(run())
+    scans = 0
+    while True:
+        entry = asyncio.ensure_future(entered.get())
+        await asyncio.wait({entry, task}, timeout=10, return_when="FIRST_COMPLETED")
+        if not entry.done():
+            entry.cancel()
+            break
+        scans += 1
+        try:
+            # Before the fix this renewal waited on the scan's row lock.
+            await asyncio.wait_for(
+                project.coordinator.coordination.heartbeat(project.source), 5
+            )
+        finally:
+            entry.result().set()
+    await asyncio.wait_for(task, 10)
+    assert scans >= 1
