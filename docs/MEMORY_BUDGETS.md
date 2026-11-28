@@ -178,8 +178,7 @@ an administrative exemption by describing themselves as lightweight.
 
 Validation uses small allocation workloads in an explicitly selected disposable
 OCI daemon and isolated authenticated Core fixtures. A fixture's daemon health
-does not certify production rootless isolation. Deployment and existing
-installations are outside this change's validation scope.
+does not certify production rootless isolation.
 
 ## Protected local runner for Host commands
 

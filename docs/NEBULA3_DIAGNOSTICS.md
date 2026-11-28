@@ -70,9 +70,11 @@ One file is maintained for each domain:
 | `providers.log` | Provider discovery, health, capabilities, adapters, credentials and consent |
 | `chat.log` | Conversation/message lifecycle, streaming, approvals and handoffs |
 | `knowledge.log` | Parsing, ingestion, indexing, retrieval, citations and compaction |
-| `harnesses.log` | Codex processes, protocols, sessions, MCP and cleanup |
+| `harnesses.log` | Codex, Claude and Grok harness processes, protocols, sessions, MCP and cleanup |
+| `butler.log` | Butler oversight, recovery, project and issue workers, quota checks and push dispatch |
 | `missions.log` | Missions, tasks, attempts, budgets, approvals, retries and terminalization |
 | `runtime.log` | Kali preparation, inventory, sessions, commands, processes and policy grants |
+| `debugger.log` | Code debugger service lifecycle and operations |
 | `sandbox.log` | Runners, images, containers, DNS/egress policy, limits and cleanup |
 | `executions.log` | Reviewed preflight, execution stream summaries, results and generated drafts |
 | `findings.log` | Finding lifecycle, validation, evidence, transitions and report assignment |
@@ -195,7 +197,10 @@ and arbitrary Python function-level CPU work still require targeted profiling.
 
 ## Enforcement
 
-CI runs Python AST, TypeScript compiler-API, and Rust/clippy checks. A catch,
-Promise rejection handler, background task, or ignored Rust result must log,
-rethrow, or carry a reviewed `diagnostic-expected:` control-flow annotation.
-The release gate requires zero unclassified failure paths.
+`python scripts/audit_diagnostic_blind_spots.py` runs Python AST, TypeScript
+compiler-API, and Rust source checks (`--python`, `--typescript` or `--rust`
+selects one); `npm --prefix ui run audit:diagnostics` runs the TypeScript check
+alone. A catch, Promise rejection handler, background task, or ignored Rust
+result must log, rethrow, or carry a reviewed `diagnostic-expected:`
+control-flow annotation. Nebula has no CI test workflows, so run the audit
+locally when a change adds or alters failure paths.

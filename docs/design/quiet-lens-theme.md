@@ -5,8 +5,8 @@ continues to take precedence. The README animation shows an empty chat in the
 production UI at a LAN origin, starting with the controls at rest and revealing
 each surface on hover.
 
-Status: proposed default theme in the real Nebula UI, submitted for design and
-code review. The earlier Figma frames remain an editable record of the concept;
+Status: implemented; Quiet Lens is the first-run default theme
+(`ui/src/state/ThemeContext.tsx`). The earlier Figma frames remain an editable record of the concept;
 the live Workbench and README animation show the current interaction.
 
 [Open the Figma file](https://www.figma.com/design/S5skJUufDSwOKyhSWw0C9u).

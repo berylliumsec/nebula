@@ -1,7 +1,7 @@
 # Nebula 3 usage scenarios
 
 The Playwright usage suite records realistic operator workflows in Nebula's
-Zero Layer theme and converts them to named H.264 MP4 videos. It is separate
+Zero Dark theme and converts them to named H.264 MP4 videos. It is separate
 from the visual-regression and acceptance suites because its output is intended
 for product review and documentation, not source control.
 
@@ -14,6 +14,9 @@ npm --prefix ui run record:usage
 Recordings are written to `ui/usage-videos/`. The directory is intentionally
 gitignored. A successful rerun replaces the video for each scenario with the
 same stable filename and removes Playwright's intermediate WebM files.
+
+The suite covers the engagement workbench. It does not yet record goals,
+Butler, harnesses, or linked memory.
 
 ## Scenario and feature coverage
 
@@ -31,7 +34,7 @@ same stable filename and removes Playwright's intermediate WebM files.
 | `10-ingest-and-inspect-a-cited-knowledge-source.mp4` | Add the rules of engagement for bounded retrieval | Sources, ingestion, citations, retrieval safety |
 | `11-create-and-validate-an-evidence-backed-finding.mp4` | Record a TLS weakness, attach evidence, and validate it | Findings, identifiers, lifecycle, evidence links |
 | `12-build-sign-off-and-export-a-report.mp4` | Build, sign, and export the assessment deliverable | Reports, findings/notes, revision save, sign-off, PDF |
-| `13-configure-models-identity-and-appearance.mp4` | Configure local AI, analyst attribution, and confirm the Zero theme | Setup, Advanced settings, providers, identity, appearance |
+| `13-configure-models-identity-and-appearance.mp4` | Configure local AI, analyst attribution, and switch to Zero Dark | Setup, Advanced settings, providers, identity, appearance |
 | `14-inspect-a-correlated-diagnostic-failure.mp4` | Investigate a retained local-model stream failure | Diagnostics, error/request correlation, safe cause |
 
 ## Execution boundary

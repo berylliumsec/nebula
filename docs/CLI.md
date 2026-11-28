@@ -326,7 +326,6 @@ for terminal text chat. Browser automation and container tools have their own
 runtime requirements when used.
 
 ```console
-NEBULA_PROVIDER_CONCURRENCY=60 NEBULA_BACKGROUND_CONCURRENCY=58 \
 poetry run nebula-core headless --host 0.0.0.0 --port 8765 --allow-remote \
   --tls-cert /path/to/core-cert.pem --tls-key /path/to/core-key.pem \
   --data-dir /path/to/nebula-data
@@ -341,9 +340,10 @@ your intended network.
 
 After startup, authenticated `GET /api/v1/host-pressure` reports effective
 `concurrency.provider_limit` and `concurrency.background_limit` (60 and 58 by
-default), along with live readings and saved/effective pressure thresholds.
-Explicit environment overrides remain authoritative; verify this response rather
-than assuming a launcher passed its intended values.
+default; `NEBULA_PROVIDER_CONCURRENCY` and `NEBULA_BACKGROUND_CONCURRENCY`
+override them, up to 64), along with live readings and saved/effective pressure
+thresholds. Verify this response rather than assuming a launcher passed its
+intended values.
 
 A project's execution worker stays for 5 minutes after the project's last
 request (rename, archive, a chat message) even when the project has no open chat,
@@ -476,7 +476,7 @@ local entry; then issue a fresh invitation and pair again. A network failure
 leaves the credentials available so revocation can be retried.
 
 Unencrypted test networks require both Core's existing explicit insecure-pairing
-option and `pair --allow-http`. The new headless command requires HTTPS for
+option and `pair --allow-http`. The headless command requires HTTPS for
 remote clients and does not enable insecure pairing.
 
 The Assistant shell supports protocol 1 Core health and the supervisor API v1

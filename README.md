@@ -53,7 +53,7 @@ You give a Project a **goal**. Agents work toward it with the model or harness y
 
 With a configured model or harness, Butler can answer questions, review the selected project's chats and goals, start or steer work, and manage settings and approvals. Each project grants Butler Watch, Steer, or specific Delegate actions. Butler can delegate to its own subagents, including harnesses. It shows delegated work separately from main agents; to redirect a child, ask Butler to guide its parent agent.
 
-A fresh Core data directory starts with empty Butler memory. Its SQLite records stay in that data directory across app updates, and the Chroma search index can be rebuilt from them.
+A fresh Core starts with empty Butler memory. Entries are kept in Core's database across app updates, and the Chroma search index can be rebuilt from them.
 
 ### Voice
 

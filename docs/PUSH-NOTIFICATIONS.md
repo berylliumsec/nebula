@@ -25,7 +25,7 @@ recoveries, harness quota and rate limits, resource alerts, and review findings.
 1. In Apple Developer, go to Certificates, IDs & Profiles → **Keys**. Create a
    key with **Apple Push Notifications service (APNs)** enabled and download
    `AuthKey_<KEY ID>.p8`. Apple lets you download it only once.
-2. In full Nebula, open **Settings → Identity & Security → Phone
+2. In full Nebula, open **Settings → Identity & Security → Push
    notifications**. Choose the `.p8` file (the key ID is read from the file
    name) and enter your 10-character **Team ID**, then **Save**. The key goes to
    the credential vault; Core stores only its reference.

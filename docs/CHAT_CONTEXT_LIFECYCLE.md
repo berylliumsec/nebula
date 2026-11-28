@@ -1,8 +1,7 @@
 # Conversation history and working context
 
-This describes provider-backed chat on `main` after the context-management
-overhaul of 2026-09-26 (#602 onward). It distinguishes the durable record from
-the input assembled for a particular model call. The
+This describes provider-backed chat on `main`. It distinguishes the durable
+record from the input assembled for a particular model call. The
 [state diagrams](design/assistant-context-state-machine.md)
 map these rules to request and recovery states. The separate [design proposal](design/openrouter-native-harness.md)
 contains future work; its unchecked items are not claims about current behavior.
@@ -33,7 +32,10 @@ rewrites the canonical transcript or turns a derived summary into evidence.
    selected context: operator help as Nebula's own product documentation,
    project knowledge as untrusted JSON data, neither as instructions. Every
    provider call of the turn, and a resume of it, sends the same block; the
-   stored A never contains it.
+   stored A never contains it. When they apply, the same block also carries
+   linked-memory entry cards (a project at the `inject` stage, see
+   [Linked memory](LINKED_MEMORY.md)), Butler's memories recalled for A in a
+   Butler chat, and the active goal's progress.
 2. The model calls a tool. Core records the step and result. On the next
    **provider call in the same turn**, `_with_tool_history` sends the same
    conversation input plus that turn's replayable tool call/result history.
@@ -279,10 +281,9 @@ unless the reranker confidently rejects it (`BEST_THRESHOLD`, −2.4), with any
 chunk within 0.8 of it (`NEAR_BEST_MARGIN`); further chunks need −0.8
 (`RELEVANCE_THRESHOLD`). A message with no
 subject of its own ("thanks", "ok, continue") skips knowledge retrieval. While
-the model is unavailable, or with `NEBULA_V3_KNOWLEDGE_RERANKER=off`, retrieval
-attaches the nearest chunks as it always did. Project knowledge never leaves
-the host for reranking. On a labelled set of 50 questions the reranker keeps
-14/14 lexical and 15/15 paraphrased questions' documents and attaches nothing
+the model is unavailable, retrieval attaches the nearest chunks as it always
+did. Project knowledge never leaves the host for reranking. On a labelled set
+of 50 questions the reranker keeps 14/14 lexical and 15/15 paraphrased questions' documents and attaches nothing
 to 13/13 unrelated ones (before: all 13 attached documents); choosing its lines
 on 49 questions and testing the 50th, in turn, keeps 14/15 paraphrases.
 
@@ -300,17 +301,12 @@ cited the same way. Search results, like every tool result, must
 fit the 8 KiB a result may carry to the model (`tool_results.fit_model_result`
 keeps as many whole results as fit and says how many were left out).
 
-Both `conversation.search` and `knowledge.search` have the per-turn allowance
-described under [Conversation compaction](#conversation-compaction).
-
 A tool turn whose request is served by a snapshot is also offered
 `conversation.search`, which returns matching passages of the archived
 originals: chunked, ranked with BM25 plus an exact-identifier boost, and fused
 with the local embedding model's ranking when that model is already loaded
 (`context_retrieval.py`). The same ranking chooses the excerpts above.
-`knowledge.search` is a separate tool (see
-[Reference material relevance](#reference-material-relevance)) and does not
-depend on compaction.
+`knowledge.search` is a separate tool and does not depend on compaction.
 
 Each of the two searches has a per-turn allowance (`search_allowance.py`).
 Once a turn has run eight searches of one kind (`TURN_SEARCH_BUDGET`), or its
@@ -351,7 +347,7 @@ ready snapshot would still serve the next turn.
   for that slot.
 * The conversation keeps being sent whole while it fits the target. The
   snapshot waits, and the turn that crosses the target reuses it through step 2
-  below, without a model call.
+  of the list above, without a model call.
 * A turn the current snapshot still serves never waits. A turn that needs a
   new snapshot while one is being compacted waits for it and reuses it. If
   the background compaction has not started yet, the turn cancels it and
@@ -684,7 +680,7 @@ dependency context, but their sources and owner are mission run/task records,
 not chat messages. The snapshot is scoped to that run. The chat turn checkpoint
 algorithm above describes provider-backed chat turns, not every mission call.
 
-Codex/Grok and other external harness chats own their own request assembly,
+Claude, Codex, Grok and other harness chats own their own request assembly,
 context limits, compaction, and continuation. Core stores their conversation and
 activity for display and recovery, but its provider-chat `_model_context` and
 `ChatTurnLedger` rules must not be inferred for the harness's private model
@@ -734,16 +730,6 @@ a switch that requires compaction needs an explicit confirmation fingerprint.
 5. Correlate request/turn events with provider errors, retries, and restart
    recovery. Make no correctness claim from checkpoint counts alone; compare
    the answer against the relevant original evidence.
-
-The immutable deployed checkout `a31328c` inspected on 2026-09-26 had **no
-`context_snapshots`** in its sampled live database, but two very long provider
-turns had thousands of tool steps and bounded turn checkpoints that omitted
-many successful receipts. This is a point-in-time operational observation;
-it does not establish that ordinary conversations never need compaction or that
-all omitted findings were lost from every possible retrieval path. It is why the
-2026-09-26 overhaul put as much weight on long single turns (clearing
-hysteresis, lookup receipts, working notes, mid-turn compaction, the
-token-bounded recent window) as on conversation compaction.
 
 ## Code and tests
 

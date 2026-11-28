@@ -17,10 +17,9 @@ Unscoped `npm test` is rejected.
 
 ## End-to-end test structure
 
-Real-Core journeys are being separated from `tests/real-core.spec.ts` into focused
-specs: `authentication-real-core.spec.ts`, `first-user-real-core.spec.ts`, and
-`runtime-settings-real-core.spec.ts`. The original test titles and CI area filters
-are preserved. Other journeys remain in the original file for incremental migration.
+Real-Core journeys live in `tests/real-core.spec.ts` and in focused specs split
+out of it: `authentication-real-core.spec.ts`, `first-user-real-core.spec.ts`,
+`runtime-settings-real-core.spec.ts`, and `ios-shell-real-core.spec.ts`.
 
 These specs use `tests/fixtures/journey-test.ts`. Register each Core, model stub,
 or request context with `resources.own()` immediately after acquiring it, before
@@ -39,13 +38,11 @@ For example, after recording the focused selection:
 npm run test:e2e -- tests/authentication-real-core.spec.ts --project=assistant-real-desktop
 ```
 
-CI collection and execution share `scripts/playwright_entry_args.mjs`. Only the
-three isolated specs above use two workers; legacy specs keep one worker and their
-existing shard behavior. Add a spec to that allowlist only after verifying resource
-isolation. CI retains failure traces, screenshots, bounded fixture logs, and
-`test-results/results.json` with per-test timings and retry outcomes. Use those
-results to identify slow or retrying cases before changing timeouts or sharding.
-Artifacts contain synthetic fixture data and should not use operator credentials.
+`scripts/playwright_entry_args.mjs` lists the isolated specs
+(`parallelCoreSpecs`) that may run with two workers; other specs use one. Add a
+spec to that list only after verifying resource isolation. Failure traces and
+screenshots are kept under `test-results/`. Fixtures use synthetic data, never
+operator credentials.
 
 Set `VITE_NEBULA_API_URL` only when the browser API is not served from the same origin. Vite proxies `/api` to `NEBULA_DEV_BACKEND` (default `http://127.0.0.1:8765`) during development. Preview data is visibly labeled and disappears only after Core health, authentication, and initial resource loading succeed.
 

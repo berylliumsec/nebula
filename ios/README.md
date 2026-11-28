@@ -71,8 +71,9 @@ The page's `theme-color` controls the status bar. Native UI appears only for:
 - **Offline** — a failed page load explains what failed and offers Try again,
   the other saved address, or Change server; the web view stays underneath.
 
-The page is told it runs in the shell only through the user-agent token
-`NebulaShell/1.0`; there is still no script bridge.
+The page learns it runs in the shell through the user-agent token
+`NebulaShell/1.0`. Apart from the one-way push-token user script, there is no
+script bridge: the page cannot send messages to native code.
 
 ## Verification
 

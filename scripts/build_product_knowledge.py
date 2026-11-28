@@ -43,10 +43,6 @@ def source_paths() -> list[Path]:
     excluded = {
         "README.md",
         "TEST_SELECTION.md",
-        "assistant-research-continuity-contract.md",
-        "chat-performance.md",
-        "chat-switch-cache-quality.md",
-        "chat-switch-performance-quality.md",
     }
     current_docs = [
         path

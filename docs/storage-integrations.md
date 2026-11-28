@@ -2,8 +2,8 @@
 
 Nebula can receive storage observations from any system that can send JSON over
 HTTPS. Each source is configured independently.
-The first release shows current state and incidents; it does not store trend
-charts or automatically change storage.
+Nebula shows current state and incidents; it does not store trend charts or
+automatically change storage.
 
 ## Operator journey and authority
 
