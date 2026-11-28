@@ -38,7 +38,9 @@ def _offline_api_read(monkeypatch: pytest.MonkeyPatch) -> None:
         deployer, "confirm_api_read", lambda *_args: None, raising=False
     )
     monkeypatch.setattr(deployer, "wait_quiet_restart_boundary", lambda: {})
-    monkeypatch.setattr(deployer, "stop_supervisor_service", lambda _identity: deployer.service("stop"))
+    monkeypatch.setattr(
+        deployer, "stop_supervisor_service", lambda _identity: deployer.service("stop")
+    )
     # These hosts have no socket unit and their fake Cores predate the
     # running-operation listing; tests/test_simulation_host_restart.py covers both.
     monkeypatch.setattr(deployer, "socket_activation", lambda: None)
@@ -252,7 +254,9 @@ def test_needs_attention_activation_retries_only_from_verified_previous_host(
     monkeypatch.setattr(deployer, "STATE", tmp_path / "state.json")
     monkeypatch.setattr(deployer, "current_release_version", lambda: previous)
     monkeypatch.setattr(deployer, "unit_state", lambda _unit: "active")
-    monkeypatch.setattr(deployer, "runtime_package_version", lambda _version: package_version)
+    monkeypatch.setattr(
+        deployer, "runtime_package_version", lambda _version: package_version
+    )
     monkeypatch.setattr(
         deployer,
         "host_connection",
@@ -284,14 +288,13 @@ def test_needs_attention_activation_retries_only_from_verified_previous_host(
         "recovery_version": package_version,
         "retained_project_owners": 1,
     }
-    assert deployer.json.loads((tmp_path / "state.json").read_text())[
-        "host_activation"
-    ] == journal
+    assert (
+        deployer.json.loads((tmp_path / "state.json").read_text())["host_activation"]
+        == journal
+    )
 
     journal["state"] = "needs_attention"
-    monkeypatch.setattr(
-        deployer, "current_release_version", lambda: "d" * 40
-    )
+    monkeypatch.setattr(deployer, "current_release_version", lambda: "d" * 40)
     with pytest.raises(RuntimeError, match="recorded active previous host"):
         deployer.reconcile_attention_activation(
             record, journal, version=candidate, allow_degraded_workers=False
@@ -301,12 +304,9 @@ def test_needs_attention_activation_retries_only_from_verified_previous_host(
 def test_host_activation_requires_exact_existing_worker_ownership() -> None:
     before = deployer.host_status_snapshot(_status())
 
-    assert (
-        deployer.require_preserved_workers(
-            before, deployer.host_status_snapshot(_status())
-        )
-        == {"retained": 1}
-    )
+    assert deployer.require_preserved_workers(
+        before, deployer.host_status_snapshot(_status())
+    ) == {"retained": 1}
     with pytest.raises(RuntimeError, match="changed the existing execution owner"):
         deployer.require_preserved_workers(
             before, deployer.host_status_snapshot(_status(runtime_id="worker-2"))
@@ -327,7 +327,8 @@ def test_host_activation_requires_exact_existing_worker_ownership() -> None:
         )
     with pytest.raises(RuntimeError, match="outside the exact admitted release"):
         deployer.require_preserved_workers(
-            deployer.host_status_snapshot(unowned), deployer.host_status_snapshot(_status())
+            deployer.host_status_snapshot(unowned),
+            deployer.host_status_snapshot(_status()),
         )
     candidate = "c" * 40
     admitted_status = _status(runtime_id="new-worker")
@@ -354,6 +355,45 @@ def test_host_activation_requires_exact_existing_worker_ownership() -> None:
             deployer.host_status_snapshot(unowned),
             deployer.host_status_snapshot(stale_fence),
             admitted_version=candidate,
+        )
+
+
+def test_host_readback_accepts_only_a_verified_core_recovery(monkeypatch) -> None:
+    project = "7c1e0a52-3f4b-4d6e-9a80-2b5c6d7e8f90"
+    old_owner = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
+    new_owner = "9f8e7d6c-5b4a-4392-8170-6f5e4d3c2b1a"
+
+    def status(runtime_id: str, fencing_token: int, version: str = "b" * 40) -> dict:
+        value = _status(runtime_id=runtime_id, fencing_token=fencing_token)
+        value["projects"][0].update(project_id=project, runtime_version=version)
+        return value
+
+    before = deployer.host_status_snapshot(status(old_owner, 134))
+    after = deployer.host_status_snapshot(status(new_owner, 139))
+    queries: list[str] = []
+
+    def rows(query: str) -> list[str]:
+        queries.append(query)
+        return verified
+
+    monkeypatch.setattr(deployer, "_readonly_postgres_rows", rows)
+    verified = ["auto-recovery:one"]
+    assert deployer.require_preserved_workers(before, after) == {"retained": 0}
+    assert f"target_runtime_id = '{new_owner}'" in queries[-1]
+    assert "target_fencing_token = 139" in queries[-1] and "'verified'" in queries[-1]
+
+    verified = []
+    with pytest.raises(RuntimeError, match="changed the existing execution owner"):
+        deployer.require_preserved_workers(before, after)
+    verified = ["auto-recovery:one"]
+    # An older fence or a version that was never resident is still refused.
+    with pytest.raises(RuntimeError, match="changed the existing execution owner"):
+        deployer.require_preserved_workers(
+            before, deployer.host_status_snapshot(status(new_owner, 133))
+        )
+    with pytest.raises(RuntimeError, match="changed the existing execution owner"):
+        deployer.require_preserved_workers(
+            before, deployer.host_status_snapshot(status(new_owner, 139, "e" * 40))
         )
 
 
@@ -597,9 +637,7 @@ def test_interrupted_activation_restarts_selected_release_without_discovery(
     releases.mkdir()
     release = releases / version
     release.mkdir()
-    (release / "nebula-runtime.json").write_text(
-        '{"version": "' + version + '"}'
-    )
+    (release / "nebula-runtime.json").write_text('{"version": "' + version + '"}')
     current = tmp_path / "current"
     current.symlink_to(release)
     monkeypatch.setattr(deployer, "RELEASES", releases)
@@ -1096,10 +1134,7 @@ def _uncertain_budget_deployment(tmp_path: Path) -> tuple[dict, dict, dict]:
         "resident_versions": [previous],
     }
     receipts.update(
-        {
-            "deployment/operations/" + key: value
-            for key, value in list(receipts.items())
-        }
+        {"deployment/operations/" + key: value for key, value in list(receipts.items())}
     )
     receipts["deployment/status"] = status
     meta = {
@@ -1132,7 +1167,10 @@ def _configure_reconciliation(
     monkeypatch.setattr(
         deployer,
         "runtime_release",
-        lambda _version: (tmp_path / "releases" / meta["version"], meta["manifest_sha256"]),
+        lambda _version: (
+            tmp_path / "releases" / meta["version"],
+            meta["manifest_sha256"],
+        ),
     )
     monkeypatch.setattr(
         deployer,
@@ -1219,7 +1257,9 @@ def test_reconcile_rejects_unknown_error_and_changed_api_or_resident_state(
         with monkeypatch.context() as scoped:
             record, receipts, meta = _uncertain_budget_deployment(case_path)
             if case == "unknown-error":
-                receipt = receipts["deployment/operations/" + meta["deployment_id"] + ":api"]
+                receipt = receipts[
+                    "deployment/operations/" + meta["deployment_id"] + ":api"
+                ]
                 receipt["result"]["error_type"] = "RuntimeError"
                 record["runtime_deployment"]["steps"]["api"]["receipt"] = receipt
             elif case == "changed-api":
@@ -1406,24 +1446,40 @@ def test_migration_readback_uses_exact_database_without_host_endpoint(
         ).fetchall() == [(head,)]
 
 
-def test_postgres_migration_readback_is_read_only_and_hides_errors(tmp_path, monkeypatch):
+def test_postgres_migration_readback_is_read_only_and_hides_errors(
+    tmp_path, monkeypatch
+):
     version = "b" * 40
     release = tmp_path / "release"
     release.mkdir()
-    (release / "nebula-runtime.json").write_text(json.dumps({"version": version, "migration_head": "accepted"}))
+    (release / "nebula-runtime.json").write_text(
+        json.dumps({"version": version, "migration_head": "accepted"})
+    )
     monkeypatch.setattr(deployer, "runtime_release", lambda _v: (release, "c" * 64))
-    monkeypatch.setattr(deployer, "configured_postgres", lambda _p: {"PGPASSWORD": "private-value", "PGDATABASE": "synthetic"})
+    monkeypatch.setattr(
+        deployer,
+        "configured_postgres",
+        lambda _p: {"PGPASSWORD": "private-value", "PGDATABASE": "synthetic"},
+    )
     calls = []
+
     def read(arguments, **kwargs):
         calls.append((arguments, kwargs))
         assert "private-value" not in repr(arguments)
         assert "BEGIN READ ONLY" in arguments[-1]
         assert kwargs["env"]["PGPASSWORD"] == "private-value"
         return SimpleNamespace(returncode=0, stdout="BEGIN\naccepted\nCOMMIT\n")
+
     monkeypatch.setattr(deployer.subprocess, "run", read)
     assert deployer.migration_status(version)["current_head"] == "accepted"
     assert len(calls) == 1
-    monkeypatch.setattr(deployer.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=1, stdout="", stderr="private-value"))
+    monkeypatch.setattr(
+        deployer.subprocess,
+        "run",
+        lambda *a, **k: SimpleNamespace(
+            returncode=1, stdout="", stderr="private-value"
+        ),
+    )
     with pytest.raises(RuntimeError, match="PostgreSQL access") as error:
         deployer.migration_status(version)
     assert "private-value" not in str(error.value)
@@ -1454,8 +1510,12 @@ def test_supervisor_readiness_waits_out_a_draining_api_degraded_status(
     monkeypatch.setattr(
         deployer, "require_runtime_process_in_service", lambda *_args: None
     )
-    health = {"status": "ok", "database": "ok", "commit": commit,
-              "recovery_version": package_version}
+    health = {
+        "status": "ok",
+        "database": "ok",
+        "commit": commit,
+        "recovery_version": package_version,
+    }
     reads = []
 
     def read():

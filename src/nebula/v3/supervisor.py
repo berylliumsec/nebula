@@ -684,6 +684,14 @@ class RuntimeSupervisor:
                 recovery.target_runtime_id,
                 recovery.target_fencing_token,
             )
+        if check_blockers:
+            # The project-wide claim scan outlasts a runtime lease on a large
+            # project; run it before the fence so the target keeps renewing.
+            _, claim_blockers = await self.coordinator._unlocked_recovery_blockers(
+                lease.project_id, None, None
+            )
+            if claim_blockers:
+                raise CoordinationConflict("; ".join(claim_blockers[:10]))
         async with self.coordinator.coordination.fenced(lease) as session:
             recovery = await session.get(RuntimeRecoveryRow, operation_id)
             current = await session.get(ProjectHandoffRow, row.project_id)
@@ -739,7 +747,7 @@ class RuntimeSupervisor:
                 )
             if check_blockers:
                 blockers = await self.coordinator._recovery_blockers(
-                    session, lease.project_id, lease.runtime_id
+                    session, lease.project_id, lease.runtime_id, entity_claims=False
                 )
                 if blockers:
                     raise CoordinationConflict("; ".join(blockers[:10]))

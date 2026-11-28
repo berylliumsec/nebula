@@ -2451,6 +2451,25 @@ def verified_dead_owner_recovery(
     return len(rows) == 1
 
 
+def verified_core_recovery(project_id: str, current: dict[str, Any]) -> bool:
+    """Whether Core itself verified a recovery onto this exact owner.
+
+    Core's own expired-owner recovery can move a project to a new incarnation
+    while a host restart is in progress. That change was not made by the
+    restart, and once Core has verified the restored state it is safe.
+    """
+
+    if not _exact_uuid(project_id) or not _exact_uuid(current["runtime_id"]):
+        return False
+    rows = _readonly_postgres_rows(
+        "SELECT operation_id FROM runtime_recoveries WHERE "
+        f"project_id = '{project_id}' AND "
+        f"target_runtime_id = '{current['runtime_id']}' AND "
+        f"target_fencing_token = {int(current['fencing_token'])} AND phase = 'verified'"
+    )
+    return len(rows) == 1
+
+
 def require_preserved_workers(
     before: dict[str, Any],
     after: dict[str, Any],
@@ -2501,6 +2520,15 @@ def require_preserved_workers(
                 raise DeadOwnerRecoveryPending(
                     f"Accepted dead owner recovery is not verified for project {project_id}"
                 )
+            if (
+                current["fencing_token"] > previous["fencing_token"]
+                and current["runtime_version"]
+                in set(before["resident_versions"]) | {admitted_version}
+                and verified_core_recovery(project_id, current)
+            ):
+                # Core recovered this project onto a newer incarnation of an
+                # already resident (or the admitted) version and verified it.
+                continue
             raise RuntimeError(
                 f"Host restart changed the existing execution owner for project {project_id}"
             )
