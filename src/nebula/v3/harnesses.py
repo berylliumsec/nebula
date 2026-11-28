@@ -10415,7 +10415,8 @@ class HarnessRuntimeService:
                 "no decision can reach the harness.",
             )
         )
-        (await self._interrupt_owner(turn))
+        # The updated turn carries the stop reason to the owning chat turn.
+        (await self._interrupt_owner(interrupted_turn))
         if turn.chat_session_id and turn.chat_turn_id:
             chat_turn = await self.store.get(ChatTurn, turn.chat_turn_id)
             if chat_turn.goal_id:
