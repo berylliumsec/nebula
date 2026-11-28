@@ -1621,6 +1621,8 @@ export interface ChatMessage {
   reasoning?: string;
   contentBlocks?: ChatContentBlock[];
   metadata?: Record<string, unknown>;
+  /** When Core saved the message; unsaved local notes have none. */
+  createdAt?: string;
 }
 
 export interface ChatContentBlock {

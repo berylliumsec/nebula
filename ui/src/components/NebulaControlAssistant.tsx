@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent as ReactClipboardEvent, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { ChevronDown, GripHorizontal, Image, LayoutDashboard, Minimize2, Send, Settings2, Square, Upload, X } from "lucide-react";
+import { Timestamp } from "./Timestamp";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { createPortal } from "react-dom";
@@ -116,10 +117,11 @@ const ButlerTranscript = memo(function ButlerTranscript({ messages, api, project
   const report = message.metadata?.kind === "subagent_result";
   const subagent = report && message.id ? subagentResults.get(message.id) : undefined;
   const openChat = (childSessionId: string) => { if (!projectId) return; onNavigate(`/projects/${encodeURIComponent(projectId)}/workbench?view=chat&session=${encodeURIComponent(childSessionId)}`); onHide(true); };
-  if (report) return <div key={`${index}-${message.id ?? ""}`} className={styles.answer}>{subagent
+  const stamp = <Timestamp className={styles.messageTime} value={message.createdAt} />;
+  if (report) return <div key={`${index}-${message.id ?? ""}`} className={styles.answer}>{stamp}{subagent
     ? <ChatSubagentResultCard subagent={subagent} postedContent={message.content} onOpenConversation={openChat} />
     : <ChatSubagentPostedResult content={message.content} />}</div>;
-  return <div key={`${index}-${message.id ?? ""}`} className={message.role === "user" ? styles.question : styles.answer}><ReactMarkdown remarkPlugins={[remarkGfm]} components={{ table: ({ children, ...props }) => <div className={styles.tableScroll} role="region" aria-label="Butler response table" tabIndex={0}><table {...props}>{children}</table></div>, a: ({ href, children, ...props }) => {
+  return <div key={`${index}-${message.id ?? ""}`} className={message.role === "user" ? styles.question : styles.answer}>{stamp}<ReactMarkdown remarkPlugins={[remarkGfm]} components={{ table: ({ children, ...props }) => <div className={styles.tableScroll} role="region" aria-label="Butler response table" tabIndex={0}><table {...props}>{children}</table></div>, a: ({ href, children, ...props }) => {
     const setting = settingCatalog.find((entry) => href === `/settings#${entry.target}`);
     const destination = assistantDestinations.find((entry) => href === assistantDestinationPath(entry, projectId));
     const workLink = projectId && href && /^\/projects\/[^/]+\/workbench\?view=(?:chat&session|missions&mission)=/.test(href)

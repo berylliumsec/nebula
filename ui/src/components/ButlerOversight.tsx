@@ -7,13 +7,13 @@ import { logCaughtDiagnostic } from "../diagnostics";
 import { useButlerOverview } from "./useButlerOverview";
 import { ButlerIssues } from "./ButlerIssues";
 import { ButlerScheduledTranscript } from "./ButlerScheduledTranscript";
+import { Timestamp } from "./Timestamp";
+import { formatTimestamp, useTimeZonePreference } from "../state/timeZonePreference";
 import styles from "./ButlerOversight.module.css";
 
+/** In the operator's chosen zone (Settings › Appearance); the panel re-renders when it changes. */
 function timeLabel(value?: string): string | undefined {
-  if (!value) return undefined;
-  const time = new Date(value);
-  if (Number.isNaN(time.getTime())) return undefined;
-  return time.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+  return formatTimestamp(value);
 }
 
 function workUrl(projectId: string, sessionId?: string, missionId?: string): string | undefined {
@@ -309,6 +309,7 @@ export function ButlerOversight({ api, projectId, coreState, onNavigate, onIncid
   openRevision?: number;
 }) {
   const { overview, loading, loadingMore, error, refresh, loadMore } = useButlerOverview(api, projectId, coreState);
+  useTimeZonePreference(); // Row times are formatted strings; re-render them when the zone changes.
   const [expanded, setExpanded] = useState(!compact || openRevision > 0);
   useEffect(() => { if (openRevision > 0) setExpanded(true); }, [openRevision]);
   const incidentsAvailable = overview?.capabilities.incidents ?? false;
@@ -393,8 +394,8 @@ export function ButlerOversight({ api, projectId, coreState, onNavigate, onIncid
         {overview.globalInstructions.path && <p className={styles.note}>Add your own instructions at <code>{overview.globalInstructions.path}</code>. Nebula does not create this file.</p>}
         {overview.globalInstructions.status === "needs_act_host" && <p className={styles.note}>{overview.globalInstructions.hostHint ?? "Set one project's Butler authority to Act and give Butler a model there to host the scheduled run."}</p>}
         {overview.globalInstructions.detail && <p role="alert" className={styles.error}>{overview.globalInstructions.detail}</p>}
-        {overview.globalInstructions.lastCheckAt && <p className={styles.note}>Last check: <time dateTime={overview.globalInstructions.lastCheckAt}>{new Date(overview.globalInstructions.lastCheckAt).toLocaleString()}</time></p>}
-        {overview.globalInstructions.nextCheckAt && <p className={styles.note}>Next due: <time dateTime={overview.globalInstructions.nextCheckAt}>{new Date(overview.globalInstructions.nextCheckAt).toLocaleString()}</time></p>}
+        {overview.globalInstructions.lastCheckAt && <p className={styles.note}>Last check: <Timestamp value={overview.globalInstructions.lastCheckAt} /></p>}
+        {overview.globalInstructions.nextCheckAt && <p className={styles.note}>Next due: <Timestamp value={overview.globalInstructions.nextCheckAt} /></p>}
       </details>}
       {overview.capabilities.recovery && (overview.globalInstructions || scheduled.length > 0) && <div className={styles.section} role="region" aria-label="Butler scheduled activity">
         <h3>Scheduled activity <span>{scheduled.length} saved check{scheduled.length === 1 ? "" : "s"}</span></h3>

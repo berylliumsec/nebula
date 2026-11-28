@@ -1427,3 +1427,13 @@ def test_product_help_explains_claude_usage_and_plan_limits(monkeypatch):
     assert "last reported" in text
     assert "/usage" in text
     assert "no on-demand" in text
+
+
+def test_product_help_finds_the_timestamp_time_zone_setting(monkeypatch):
+    monkeypatch.setattr("nebula.v3.product_knowledge._dense_query", lambda _: None)
+    matches = search_product_knowledge(
+        "change the time zone for Butler check-in timestamps to Eastern or UTC"
+    )
+    text = "\n".join(str(item["text"]) for item in matches).lower()
+    assert "appearance-settings" in text
+    assert "america/new_york" in text

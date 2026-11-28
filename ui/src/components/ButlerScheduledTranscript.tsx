@@ -6,6 +6,7 @@ import { logCaughtDiagnostic } from "../diagnostics";
 import { activityLedgerFromHarness } from "./activityLedgerModel";
 import { ActivityLedger } from "./ActivityLedger";
 import { isTimelineActivity, reduceHarnessActivity, type HarnessActivityItem } from "../pages/harnessActivity";
+import { Timestamp } from "./Timestamp";
 import styles from "./ButlerOversight.module.css";
 
 const PAGE_SIZE = 1_000;
@@ -15,7 +16,7 @@ function RecoveryGoalReport({ goal, onNavigate }: { goal: ButlerRecoveryGoal; on
   return <li className={styles.recoveryGoal}>
     <div className={styles.rowHead}><strong>{goal.objective}</strong><span>{goal.status.replaceAll("_", " ")}</span></div>
     {goal.report && <p className={styles.transcriptProse}>{goal.report}</p>}
-    <small>{goal.currentStep} step{goal.currentStep === 1 ? "" : "s"} · Updated {new Date(goal.updatedAt).toLocaleString()}</small>
+    <small>{goal.currentStep} step{goal.currentStep === 1 ? "" : "s"} · <Timestamp value={goal.updatedAt} prefix="Updated " /></small>
     <a className={styles.workLink} href={href} onClick={(event) => {
       if (!onNavigate) return;
       event.preventDefault();

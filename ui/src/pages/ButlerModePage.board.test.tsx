@@ -576,6 +576,10 @@ describe("operator action requests", () => {
     expect(within(items[0]).getByText("Auto-check tcp_reachable: not yet (connection refused)")).toBeVisible();
     expect(within(items[1]).getByText("Needs you: plug the probe back in")).toBeVisible();
     expect(within(items[1]).getByText("No auto-check: mark it done when finished")).toBeVisible();
+    // When it was asked, in Eastern unless the operator chose another zone.
+    const asked = within(items[0]).getByText(/^Asked Nov 20(, 2026)?, 5:00\s?AM EST$/);
+    expect(asked.tagName).toBe("TIME");
+    expect(asked).toHaveAttribute("datetime", "2026-11-20T10:00:00Z");
   });
 
   it("marks a request done or cancels it with a Work check-in", async () => {

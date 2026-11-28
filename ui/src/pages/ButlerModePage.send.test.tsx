@@ -288,8 +288,10 @@ it("reads the thread again when Core sends a queued reply, even if the thread li
   listChatMessages.mockResolvedValue([
     { id: "u1", role: "user", content: "Check the fuzzers" },
     { id: "u2", role: "user", content: "Queued follow-up" },
-    { id: "a2", role: "assistant", content: "Queued answer arrived." },
+    { id: "a2", role: "assistant", content: "Queued answer arrived.", createdAt: "2026-11-28T20:42:00Z" },
   ]);
   await waitFor(() => expect(listChatMessages.mock.calls.length).toBeGreaterThan(reads), { timeout: 15_000 });
   expect(await within(log()).findByText("Queued answer arrived.")).toBeVisible();
+  // Saved messages, including posted Butler check summaries, show when Core saved them (Eastern by default).
+  expect(within(log()).getByText(/^Nov 28(, 2026)?, 3:42\s?PM EST$/)).toHaveAttribute("datetime", "2026-11-28T20:42:00Z");
 }, 30_000);

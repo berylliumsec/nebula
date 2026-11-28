@@ -99,11 +99,11 @@ export const settingCatalog: SettingCatalogEntry[] = [
   {
     id: "settings.appearance",
     label: "Appearance and theme",
-    description: "Choose a color theme for this device",
+    description: "Choose a color theme, text size and the time zone for timestamps on this device (Eastern by default)",
     category: "Identity & Security",
     scope: "Device",
     target: "appearance-settings",
-    keywords: ["appearance", "theme", "light", "dark", "studio dark", "zero light", "zero dark", "zero classic", "zero theme", "glacier", "amber", "color scheme", "display"],
+    keywords: ["appearance", "theme", "light", "dark", "studio dark", "zero light", "zero dark", "zero classic", "zero theme", "glacier", "amber", "color scheme", "display", "time zone", "timezone", "timestamp", "timestamps", "eastern", "est", "edt", "utc", "pacific", "clock", "check-in time", "event time"],
   },
   {
     id: "settings.providers",
