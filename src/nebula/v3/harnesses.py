@@ -14589,7 +14589,7 @@ class HarnessRuntimeService:
     async def dispatch_failover_chat_turn(
         self, session_id: str, instruction: str, failover_of: str
     ) -> bool:
-        """Continue an ordinary chat on its new harness after a usage limit.
+        """Continue an ordinary or Butler chat on its new account after a usage limit.
 
         The turn uses the chat's saved Assistant settings, which the failover
         has just moved to the other harness, and is marked so a second limit
@@ -14640,6 +14640,8 @@ class HarnessRuntimeService:
                 harness_cyber_access_program=settings["harness_cyber_access_program"],
                 provider_subagent=subagent,
                 hook_ids=settings["hook_ids"],
+                # A Butler chat continues as Butler, on its next Claude account.
+                control_assistant=chat.metadata.get("control_assistant") is True,
             )
             harness_turn = await self._mark_failover_turn(harness_turn, failover_of)
             try:

@@ -19,7 +19,9 @@ Rules:
   profile whose last turn stopped at a limit is not verified, so a spent
   account is never chosen.
 * **Routing first.** A goal owned by goal runtime routing keeps routing's own
-  fallback; Butler chats keep Butler's account fallback.
+  fallback; Butler's scheduled checks keep their own account fallback.
+* **Butler stays on Claude.** A limited Butler chat moves to another Claude
+  account with its own model and effort, and Butler's shared runtime follows.
 * **Continue, never replay.** The rerun is a new instruction to continue
   from the saved conversation, not a resend of the failed prompt.
 """
@@ -82,10 +84,15 @@ def runtime_for(settings: HarnessFailover, kind: HarnessKind) -> FailoverRuntime
     return settings.codex if kind == HarnessKind.CODEX_APP_SERVER else settings.claude
 
 
+def _is_butler_chat(session: ChatSession) -> bool:
+    return session.metadata.get("control_assistant") is True
+
+
 def _eligible_chat(session: ChatSession) -> bool:
     metadata = session.metadata
     return not (
-        metadata.get("control_assistant") is True
+        # A Butler check keeps its own account fallback (butler_recovery).
+        metadata.get("butler_recovery_case_id")
         or session.parent_session_id
         or metadata.get("side_chat")
         or metadata.get("temporary_assistant")
@@ -126,6 +133,68 @@ def fallback_problem(
     return None
 
 
+async def _butler_runtime(store: NebulaStore, session: ChatSession) -> FailoverRuntime:
+    """Butler keeps its own model and effort on the next Claude account.
+
+    The project's failover runtime is for ordinary chats; Butler moves to
+    another account of the same harness with the runtime it already uses.
+    """
+
+    from .chat_assistant_config import chat_assistant_config
+
+    config = await chat_assistant_config(store, session, butler_default=False)
+    model = str(config.get("model") or session.model)
+    effort = config.get("harness_reasoning_effort")
+    same_kind_children = (
+        config.get("subagent_harness_profile_id") == session.harness_profile_id
+    )
+    child_model = config.get("subagent_model") if same_kind_children else None
+    return FailoverRuntime(
+        model=model,
+        reasoning_effort=effort if isinstance(effort, str) else None,
+        subagent_model=child_model
+        if isinstance(child_model, str) and child_model
+        else model,
+        subagent_reasoning_effort=(
+            config.get("subagent_reasoning_effort")
+            if same_kind_children
+            and isinstance(config.get("subagent_reasoning_effort"), str)
+            else "low"
+        ),
+    )
+
+
+async def _share_butler_runtime(store: NebulaStore, session: ChatSession) -> None:
+    """Point the shared Butler runtimes that mirror this chat at its new account.
+
+    Scheduled checks and other projects read Butler's runtime from these rows,
+    so they stop starting on the spent account too.
+    """
+
+    from .butler_sessions import record_focus_runtime
+    from .domain import ButlerFocusRuntime
+
+    try:
+        focuses = [
+            row.focus_project
+            async for row in store.iter_readable_entities(ButlerFocusRuntime)
+            if row.session_id == session.id
+        ]
+        for focus in focuses:
+            await record_focus_runtime(store, session, focus)
+    except Exception as exc:
+        # The chat already continues on the new account; a later Butler turn
+        # or check records the runtime again.
+        record_caught_exception(
+            "chat",
+            "chat.harness_failover_butler_runtime_share_failed",
+            "Butler moved to another Claude account, but its shared runtime "
+            "could not be updated yet.",
+            exc,
+            stage="harness-failover",
+        )
+
+
 async def pick_fallback(
     store: NebulaStore,
     runtime: FailoverRuntime,
@@ -139,7 +208,10 @@ async def pick_fallback(
 
     if runtime.harness_profile_id:
         if runtime.harness_profile_id == limited.id:
-            return None, f"the failover profile is {limited.name}, which is the one limited"
+            return (
+                None,
+                f"the failover profile is {limited.name}, which is the one limited",
+            )
         try:
             profile = await store.get(HarnessProfile, runtime.harness_profile_id)
         except NotFoundError:
@@ -284,6 +356,9 @@ async def run_turn_on_other_harness(runtime: Any, harness_turn_id: str) -> bool:
     session = await store.get(ChatSession, turn.chat_session_id)
     if session.backend != ChatBackend.HARNESS or not _eligible_chat(session):
         return False
+    if turn.metadata.get("butler_recovery_case_id"):
+        return False
+    butler = _is_butler_chat(session)
     routing = session.metadata.get(ROUTING_KEY)
     if isinstance(routing, dict) and routing.get("owned") is True:
         # Goal runtime routing governs this goal's runtime and its fallback.
@@ -292,7 +367,10 @@ async def run_turn_on_other_harness(runtime: Any, harness_turn_id: str) -> bool:
         return False
     limited = await store.get(HarnessProfile, session.harness_profile_id)
     target_kind = _PAIR.get(limited.kind)
-    if target_kind is None:
+    if target_kind is None or (
+        # Butler moves between Claude accounts only; it never leaves its harness.
+        butler and limited.kind != HarnessKind.CLAUDE_AGENT_SDK
+    ):
         return False
     project = await store.get(Engagement, session.engagement_id)
     settings = project.assistant_defaults.harness_failover
@@ -315,7 +393,11 @@ async def run_turn_on_other_harness(runtime: Any, harness_turn_id: str) -> bool:
         ):
             return False
     source, target = _LABEL[limited.kind], _LABEL[target_kind]
-    target_runtime = runtime_for(settings, target_kind)
+    target_runtime = (
+        await _butler_runtime(store, session)
+        if butler
+        else runtime_for(settings, target_kind)
+    )
     entry: dict[str, Any] = {
         "id": uuid4().hex,
         "at": utc_now().isoformat(),
@@ -409,6 +491,8 @@ async def run_turn_on_other_harness(runtime: Any, harness_turn_id: str) -> bool:
             ),
         },
     )
+    if butler:
+        await _share_butler_runtime(store, session)
     instruction = failover_instruction(
         f"{source} ({limited.name})", f"{target} ({profile.name})", target_runtime.model
     )
