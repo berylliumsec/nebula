@@ -23,6 +23,13 @@ rest to the tool description:
 * a reason that asks for a decision ("should I", "which ... should",
   "do you want") is refused for every action, and any question for
   ``other``, with a message to decide and continue;
+* an ``other`` reason that hands over a step the agent's own shell can do
+  (a git pull, fast-forward or push, publishing or syncing a checkout,
+  running a command or script, editing a file) is refused unless the
+  verification records that the agent tried and was refused;
+* an ``other`` request may not use ``time_elapsed`` as its auto-check: it
+  closes the request as done without observing anything, so the operator
+  closes it instead;
 * at most ``MAX_OPEN_PER_GOAL`` open requests per goal.
 
 ``handle_headless_question`` serves the Claude harness when its model calls
@@ -159,6 +166,43 @@ _SELF_DECISION = re.compile(
     re.IGNORECASE,
 )
 
+# The operator is asked to do something the agent's own tools can do: a
+# repository, checkout, command or file operation.
+_SELF_SERVICE = re.compile(
+    r"\b(?:git\s+(?:pull|fetch|merge|rebase|push|checkout|switch|reset|commit|"
+    r"stash|clone|cherry-pick)|fast[- ]forward(?:ed|ing)?|ff-only|"
+    r"(?:pull|push|merge|rebase|commit|cherry-pick)\s+(?:it|this|that|the|origin|"
+    r"main|master|upstream|changes|commits?|branch)|"
+    r"(?:publish|sync|synchroni[sz]e|update|refresh|deploy|check\s*out)\s+"
+    r"(?:the\s+|this\s+|that\s+)?(?:\S+\s+){0,3}?(?:checkout|clone|repo|"
+    r"repository|worktree|branch)|"
+    r"run\s+(?:the\s+|this\s+)?(?:command|script|tool|migration|tests?)|"
+    r"(?:edit|modify|create|delete|remove|rename|chmod|chown)\s+(?:the\s+|this\s+)?"
+    r"(?:file|files|directory|folder|config(?:uration)?))",
+    re.IGNORECASE,
+)
+# Verification that the agent tried the step and something refused it.
+_ATTEMPT_REFUSED = re.compile(
+    r"\b(?:permission denied|operation not permitted|not permitted|access denied|"
+    r"denied|refused|blocked|rejected|forbidden|read-only file system|"
+    r"requires? (?:root|sudo|operator)|authentication (?:failed|required)|"
+    r"exit (?:code|status) [1-9]\d*|failed with)\b",
+    re.IGNORECASE,
+)
+
+SELF_SERVICE = (
+    "This is a step your own shell and tools can do: do it yourself, record it "
+    "in your next report_progress or Work check-in, and continue. Ask the "
+    "operator only if you tried and a guard, permission or credential refused "
+    "it; then quote that refusal in verification. Nothing was sent to the "
+    "operator."
+)
+UNVERIFIED_CHECK = (
+    "time_elapsed closes the request as done after the delay without checking "
+    "that anything happened. Give a check that observes the result, or omit "
+    "the check so the operator closes the request."
+)
+
 DECIDE_YOURSELF = (
     "Operator autonomy is in force for this goal: decide this yourself from the "
     "evidence, record the decision and its reason in your next report_progress "
@@ -210,9 +254,14 @@ DESCRIPTION = (
     "plug in or power-cycle a device, restart a host, attach a credential, "
     "approve an account change, or a physical check. Never use it for research "
     "decisions or questions: operator autonomy is in force, so decide those "
-    "yourself and continue. Verify first and pass what you checked as "
-    "verification. Give an auto-check that shows when it is done (required for "
-    "host and device actions); if it already passes the request is refused. An "
+    "yourself and continue. Never use it for a step your own shell can do (a "
+    "git pull or fast-forward, publishing a checkout, running a command, "
+    "editing a file): do that yourself, and ask only if you tried and a guard "
+    "or permission refused it, quoting the refusal in verification. Verify "
+    "first and pass what you checked as verification. Give an auto-check that "
+    "observes when it is done (required for host and device actions; "
+    "time_elapsed observes nothing and is refused for 'other'); if it already "
+    "passes the request is refused. An "
     "open request for the same action, device and goal is returned instead of a "
     "new one. The request shows at the top of the Butler board and notifies the "
     "operator. block_goal blocks this goal until the request closes, and Core "
@@ -290,6 +339,22 @@ def _reason_refusal(action: str, reason: str) -> str | None:
     return None
 
 
+def _self_service_refusal(arguments: Mapping[str, Any]) -> str | None:
+    """A step the agent can do itself, with no recorded refusal of its attempt."""
+
+    text = " ".join(
+        str(arguments.get(key) or "") for key in ("reason", "device_or_host")
+    )
+    if not _SELF_SERVICE.search(text) or _OPERATOR_ONLY.search(text):
+        return None
+    verification = arguments.get("verification") or []
+    if isinstance(verification, list) and any(
+        _ATTEMPT_REFUSED.search(str(line)) for line in verification
+    ):
+        return None
+    return SELF_SERVICE
+
+
 def guardrail_refusal(arguments: Mapping[str, Any]) -> tuple[str, str] | None:
     """``(code, message)`` when Core refuses the request before saving it."""
 
@@ -302,6 +367,13 @@ def guardrail_refusal(arguments: Mapping[str, Any]) -> tuple[str, str] | None:
     reason = _reason_refusal(action, str(arguments.get("reason") or ""))
     if reason:
         return ("research_question", reason)
+    if action == "other":
+        self_service = _self_service_refusal(arguments)
+        if self_service:
+            return ("agent_can_do_it", self_service)
+        check = arguments.get("check")
+        if isinstance(check, Mapping) and check.get("kind") == "time_elapsed":
+            return ("unverified_check", UNVERIFIED_CHECK)
     return None
 
 
