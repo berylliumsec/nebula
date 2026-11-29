@@ -1225,3 +1225,38 @@ def test_a_stale_goal_revision_tells_butler_to_reread_before_anything_runs():
         )
     assert tool_failure(spec, {}, remote.value, phase="execution")["category"] == "conflict"
     assert getattr(remote.value, "_nebula_before_execution", False) is True
+
+
+def test_a_goal_api_precondition_409_is_guided_and_changed_nothing():
+    # "only a paused or blocked goal can be resumed" reached Butler as "could
+    # not complete" and marked its check uncertain; Core raised it pre-write.
+    import inspect
+
+    import httpx
+
+    from nebula.v3 import chat_goals
+    from nebula.v3.chat_goals import GOAL_PRECONDITION_CONFLICTS
+    from nebula.v3.control_assistant_work import goal_precondition_refusal
+
+    source = inspect.getsource(chat_goals.ChatGoalService)
+    for message in GOAL_PRECONDITION_CONFLICTS:
+        assert f'"{message}"' in source
+    refused = httpx.Response(
+        409, json={"detail": "only a paused or blocked goal can be resumed"}
+    )
+    error = goal_precondition_refusal(refused)
+    assert isinstance(error, ValueError)
+    assert getattr(error, "_nebula_before_execution", False) is True
+    spec = ToolSpec(
+        name="nebula.capabilities.change",
+        description="Make one Butler change.",
+        input_schema={"type": "object", "additionalProperties": True},
+        output_schema={"type": "object", "additionalProperties": True},
+        risk_class=RiskClass.WORKSPACE_WRITE,
+    )
+    failure = tool_failure(spec, {}, error, phase="execution")
+    assert failure["category"] == "conflict"
+    assert "can be resumed" in failure["problem"]
+    # Anything else stays opaque: it may follow a partial write.
+    assert goal_precondition_refusal(httpx.Response(409, json={"detail": "x"})) is None
+    assert goal_precondition_refusal(httpx.Response(422, json={"detail": "x"})) is None

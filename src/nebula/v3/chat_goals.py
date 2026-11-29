@@ -172,6 +172,22 @@ class GoalUpdate(GoalCreate):
         return self
 
 
+# Goal refusals ChatGoalService raises from its read of the goal, before it
+# writes anything. Agent tools that reach the goal API may pass these on with
+# their text and as changing nothing; any other conflict stays opaque.
+GOAL_PRECONDITION_CONFLICTS = frozenset(
+    {
+        "goal changed on another device; reload before retrying",
+        "only a draft goal can be started",
+        "only a running goal can be paused",
+        "only a paused or blocked goal can be resumed",
+        "only a running goal can be blocked",
+        "only a running goal or one awaiting closure review can be completed",
+        "only a completed goal can be reopened",
+    }
+)
+
+
 class GoalNoteCreate(BaseModel):
     """A supervisor note added to a goal without rewriting it."""
 
