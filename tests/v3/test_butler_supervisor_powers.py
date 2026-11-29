@@ -1197,3 +1197,31 @@ def test_raw_shell_gh_pull_requests_stay_refused(tmp_path: Path, command: str) -
     with pytest.raises(GuardrailViolation) as caught:
         _screen(tmp_path, command)
     assert caught.value.rule == "operator_only_report_submission"
+
+
+def test_a_stale_goal_revision_tells_butler_to_reread_before_anything_runs():
+    # A running goal advances every turn; a plain ValueError reached Butler as
+    # "could not complete", and it resent the same stale revision.
+    from nebula.v3.control_assistant_work import goal_revision_changed
+
+    error = goal_revision_changed(7, 9, "acting")
+    assert isinstance(error, ValueError)
+    assert getattr(error, "_nebula_before_execution", False) is True
+    spec = ToolSpec(
+        name="nebula.capabilities.change",
+        description="Make one Butler change.",
+        input_schema={"type": "object", "additionalProperties": True},
+        output_schema={"type": "object", "additionalProperties": True},
+        risk_class=RiskClass.WORKSPACE_WRITE,
+    )
+    failure = tool_failure(spec, {}, error, phase="execution")
+    assert failure["category"] == "conflict"
+    assert "revision 9, not 7" in failure["problem"]
+    assert "Read the goal again" in failure["next_action"]
+    # The same guidance survives a remote change to the goal's project.
+    with pytest.raises(GuidedToolError) as remote:
+        raise_failed_change(
+            "Apple", {"detail": str(error), "guided": guided_refusal(error)}
+        )
+    assert tool_failure(spec, {}, remote.value, phase="execution")["category"] == "conflict"
+    assert getattr(remote.value, "_nebula_before_execution", False) is True
