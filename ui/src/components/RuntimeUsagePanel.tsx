@@ -79,8 +79,8 @@ function UsageCard({ item }: { item: RuntimeUsageItem }) {
       {item.vendor.balances.slice(1).map((entry, index) => <div className="runtime-usage-extra-balance" key={`${entry.currency}-${index}`}><span>{entry.label} · {entry.currency ?? "credits"}</span><strong>{figure(entry)}</strong></div>)}
     </div>}
     <div className="runtime-usage-recorded">
-      <span><strong>{whole.format(item.recorded.totalTokens)}</strong><small>tokens tracked in Nebula</small></span>
-      <span><strong>{whole.format(item.recorded.turns)}</strong><small>usage records</small></span>
+      <span><strong>{item.recorded.pending ? "Counting…" : whole.format(item.recorded.totalTokens)}</strong><small>tokens tracked in Nebula</small></span>
+      <span><strong>{item.recorded.pending ? "Counting…" : whole.format(item.recorded.turns)}</strong><small>usage records</small></span>
     </div>
     <details className="runtime-usage-details">
       <summary>Usage details</summary>
@@ -119,6 +119,26 @@ export function RuntimeUsagePanel({ api, active }: { api?: ApiClient; active: bo
     });
     return () => requestRef.current?.abort();
   }, [active, api]);
+
+  // Nebula counts its own totals in the background after Core starts. Read
+  // again (without asking vendors) until they are ready.
+  const totalsPending = Boolean(usage?.items.some((item) => item.recorded.pending));
+  useEffect(() => {
+    if (!active || !api || !totalsPending || loading) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void api.getRuntimeUsage(false, controller.signal).then((value) => {
+        if (!controller.signal.aborted) setUsage(value);
+      }).catch((loadError) => {
+        if (controller.signal.aborted) return;
+        void logCaughtDiagnostic("interface.runtime_usage.totals_reload_failed", "Nebula's token totals could not be reloaded.", loadError, "runtime_usage");
+      });
+    }, 10_000);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [active, api, totalsPending, loading, usage]);
 
   const refresh = async () => {
     if (!api || loading) return;

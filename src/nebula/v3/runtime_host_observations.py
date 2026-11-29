@@ -106,6 +106,8 @@ class HostObservations:
             self.automation.memory_compute = self.memory_compute
 
     async def close(self):
+        if self._usage is not None:
+            await self._usage.recorded_totals.close()
         close = getattr(self.search, "close", None)
         if callable(close):
             await close()

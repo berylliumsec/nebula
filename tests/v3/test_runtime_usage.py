@@ -317,6 +317,7 @@ async def test_runtime_usage_api_tracks_turns_and_refreshes_balance_without_leak
         "cached_input_tokens": 40,
         "turns": 2,
         "scope": "Nebula chat turns, native mission attempts and context compactions",
+        "pending": False,
     }
     assert items["router"]["vendor"]["balances"][0]["remaining"] == 16
     assert items["grok"]["recorded"]["total_tokens"] == 78

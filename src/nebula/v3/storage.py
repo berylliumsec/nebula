@@ -2410,6 +2410,62 @@ class NebulaStore:
         async for _entity in self._iter_readable_statement(model, statement, page_size):
             yield _entity
 
+    async def iter_entity_fields(
+        self,
+        model: type[Entity],
+        fields: Mapping[str, str],
+        *,
+        updated_since: datetime | None = None,
+        page_size: int = 500,
+    ) -> AsyncIterator[tuple[str, datetime, dict[str, Any]]]:
+        """Yield ``(id, updated_at, values)`` for one kind, least recently updated first.
+
+        Only the named payload paths (``"usage"``, ``"usage.total_tokens"``)
+        leave the database, so totalling a field over a kind with large
+        records moves a few bytes per row instead of whole payloads. A value
+        is the JSON value at its path, or None when the path is absent.
+        ``updated_since`` keeps rows updated at or after it, through the
+        ``(kind, updated_at)`` index. Rows are paged by ``(updated_at, id)``.
+        """
+
+        if not 1 <= page_size <= 10_000:
+            raise ValueError("page_size must be between 1 and 10000")
+        columns: list[Any] = []
+        for name, path in fields.items():
+            column: Any = EntityRow.payload
+            for part in path.split("."):
+                column = column[part]
+            columns.append(column.label(name))
+        after: tuple[datetime, str] | None = None
+        while True:
+            statement = select(EntityRow.id, EntityRow.updated_at, *columns).where(
+                EntityRow.kind == model.entity_kind
+            )
+            if updated_since is not None:
+                statement = statement.where(EntityRow.updated_at >= updated_since)
+            if after is not None:
+                # The plain lower bound keeps an ordered index scan that stops
+                # at the page limit; an OR alone makes PostgreSQL read every
+                # later row's payload before it sorts.
+                statement = statement.where(
+                    EntityRow.updated_at >= after[0],
+                    or_(EntityRow.updated_at > after[0], EntityRow.id > after[1]),
+                )
+            statement = statement.order_by(EntityRow.updated_at, EntityRow.id).limit(
+                page_size
+            )
+            async with self.database.session(bulk=True) as session:
+                rows = (await session.execute(statement)).all()
+            for row in rows:
+                yield (
+                    row.id,
+                    row.updated_at,
+                    {name: row._mapping[name] for name in fields},
+                )
+            if len(rows) < page_size:
+                return
+            after = (rows[-1].updated_at, rows[-1].id)
+
     async def iter_reference_candidates(
         self,
         model: type[EntityT],

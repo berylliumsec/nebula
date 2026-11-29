@@ -95,3 +95,21 @@ it("shows Claude's last reported plan windows and says when none is current", as
   expect(empty).not.toHaveTextContent("Not checked");
   expect(empty).not.toHaveTextContent("0%");
 });
+
+it("shows Nebula totals as counting until Core has them, then reloads without asking vendors", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    const pending = { ...snapshot, items: snapshot.items.map((item) => ({ ...item, recorded: { ...item.recorded, totalTokens: 0, turns: 0, pending: true } })) };
+    const getRuntimeUsage = vi.fn().mockResolvedValueOnce(pending).mockResolvedValueOnce(snapshot);
+    render(<RuntimeUsagePanel api={{ getRuntimeUsage } as unknown as ApiClient} active />);
+    const router = await screen.findByRole("article", { name: "OpenRouter Research usage" });
+    expect(router).toHaveTextContent("Counting…");
+    expect(router).toHaveTextContent("$74.50");
+    await vi.advanceTimersByTimeAsync(10_000);
+    await waitFor(() => expect(router).toHaveTextContent("1,500"));
+    expect(getRuntimeUsage).toHaveBeenCalledTimes(2);
+    expect(getRuntimeUsage.mock.calls.every(([refresh]) => refresh === false)).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
