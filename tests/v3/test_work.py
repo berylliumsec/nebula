@@ -1176,3 +1176,39 @@ async def test_check_in_tools_tell_agents_a_blocker_saves_the_item_as_blocked(tm
         if description is not None:
             assert "blocker saves the item as blocked" in description
         assert "saves the item as blocked" in blocker["description"]
+
+
+async def test_agent_roster_leaves_out_butler_check_chats(tmp_path):
+    # Agents' work tools refuse Butler chats, so the agent-facing roster must
+    # not offer them; the operator's activity view still shows them.
+    store = NebulaStore(tmp_path / "core.db")
+    project = await store.create(Engagement(name="Active project"))
+
+    async def working(title, **metadata):
+        chat = await store.create(
+            ChatSession(
+                engagement_id=project.id,
+                title=title,
+                provider_profile_id="provider-1",
+                model="model-a",
+                metadata=metadata,
+            )
+        )
+        await store.create(
+            ChatTurn(
+                engagement_id=project.id,
+                session_id=chat.id,
+                provider_profile_id="provider-1",
+                model="model-a",
+                status=ChatTurnStatus.ROUTING,
+            )
+        )
+        return chat
+
+    goal = await working("Parser goal")
+    butler = await working("Butler check · Goal blocked.", control_assistant=True)
+    service = WorkService(store)
+    roster = {entry.session_id for entry in await service.agent_roster(project.id)}
+    assert roster == {goal.id}
+    activity = {item.session_id for item in await service.active_agents(project.id)}
+    assert activity == {goal.id, butler.id}
