@@ -479,8 +479,8 @@ test("assistant upgrade Butler mode runs parallel threads beside every project's
       // Two threads: the first is still being answered when the second finishes.
       await startThread(page, PROMPTS.held);
       await expect.poll(stub.prompts, {timeout: 60_000}).toContain(PROMPTS.held);
-      // The working thread shows the same Activity card as a normal chat.
-      await expect(page.getByRole("region", {name: "Butler's steps"})).toBeVisible();
+      // The working thread shows the same Work block as a normal chat.
+      await expect(page.getByRole("region", {name: "Butler's work"})).toBeVisible();
       await startThread(page, PROMPTS.quick);
       const conversation = page.getByRole("log", {name: "Butler thread messages"});
       await expect(conversation.getByText(ANSWERS.quick)).toBeVisible({timeout: 90_000});
@@ -748,7 +748,7 @@ test("assistant upgrade Butler mode runs parallel threads beside every project's
       await showThreads(page);
       if (!await rail.isVisible()) await page.getByRole("button", {name: "Back to threads"}).click();
       await rail.getByRole("button", {name: /THREAD-A/}).click();
-      await expect(page.getByRole("region", {name: "Butler's steps"})).toBeVisible({timeout: 30_000});
+      await expect(page.getByRole("region", {name: "Butler's work"})).toBeVisible({timeout: 30_000});
       await expect(page.getByText("Butler is working on this thread…")).toHaveCount(0);
       // Replying to a working thread: the send button is Stop, like a normal chat.
       const composerForm = page.locator("form").filter({has: page.getByRole("textbox", {name: "Message Butler"})});

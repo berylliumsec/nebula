@@ -2711,10 +2711,12 @@ reloadTest("assistant popup Butler live status follows saved work without losing
     summary: "Read reports", evidence_ids: [], artifacts: [], step: 1,
   }));
   await expect(activity).toContainText("Finished Inspect current agent reports");
-  const disclosure = activity.locator("summary", { hasText: "Recent steps" });
-  expectTouchTarget((await disclosure.boundingBox())?.height, "Butler activity disclosure height");
-  await disclosure.click();
-  await expect(activity).toContainText("Using Inspect current agent reports");
+  const work = butler.getByRole("region", { name: "Butler's work" });
+  const workHeader = work.locator(".work-header");
+  expectTouchTarget((await workHeader.boundingBox())?.height, "Butler work header height");
+  await workHeader.click();
+  await expect(work.getByRole("list", { name: "Work, oldest first" })).toContainText("Inspect current agent reports");
+  expect((await new AxeBuilder({ page }).include(".work-block").analyze()).violations).toEqual([]);
   const geometry = await activity.evaluate(element => ({right: element.getBoundingClientRect().right, scroll: element.scrollWidth, client: element.clientWidth}));
   expect(geometry.right).toBeLessThanOrEqual(page.viewportSize()!.width + 1);
   expect(geometry.scroll - geometry.client).toBeLessThanOrEqual(1);
