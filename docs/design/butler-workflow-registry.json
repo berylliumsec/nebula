@@ -4159,6 +4159,14 @@
       "count": 1
     },
     {
+      "key": "ui/src/components/ButlerWork.tsx::getChatMessageReasoning",
+      "count": 1
+    },
+    {
+      "key": "ui/src/components/ButlerWork.tsx::getHarnessTurnEvents",
+      "count": 1
+    },
+    {
       "key": "ui/src/components/ChatAttachments.tsx::ingestKnowledgeSource",
       "count": 1
     },

@@ -428,8 +428,11 @@ describe("NebulaControlAssistant", () => {
     act(() => emit({ type: "tool_completed", turnId: "turn", toolCallId: "call", capability: "nebula.work.overview",
       displayName: "Inspect agent reports", status: "complete", summary: "Read saved reports", evidenceIds: [], artifacts: [], step: 1 }));
     expect(activity).toHaveTextContent("Finished Inspect agent reports; Butler is continuing");
-    await user.click(screen.getByText("Recent steps"));
-    expect(activity).toHaveTextContent("Using Inspect agent reports");
+    // The Work block above the composer lists the step in order.
+    const work = screen.getByRole("region", { name: "Butler's work" });
+    expect(work).toHaveTextContent("1 action");
+    await user.click(within(work).getByRole("button", { name: /Show work/ }));
+    expect(within(work).getByRole("list", { name: "Work, oldest first" })).toHaveTextContent("Inspect agent reports");
     act(() => emit({ type: "message_delta", harnessSessionId: "session", model: "model", delta: "I checked the reports." }));
     expect(activity).toHaveTextContent("Butler is writing a reply");
     await act(async () => finish({ sessionId: "control", backend: "harness", harnessProfileId: "local", model: "model",

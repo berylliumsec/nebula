@@ -60,6 +60,8 @@ import { useButlerOverview } from "./useButlerOverview";
 import { beginButlerFeedback, feedbackFromButlerEvent, feedbackFromPendingTurn, formatButlerDuration, type ButlerTurnFeedback } from "./butlerTurnFeedback";
 import { ChatSubagentPostedResult, ChatSubagentResultCard, HarnessSubagentSettings, SubagentLimitField, useChatSubagents, type HarnessSubagentChoice } from "./chat-subagents";
 import { ButlerSubagentActivity, butlerActivityRows, hasUnreadReport } from "./ButlerSubagentActivity";
+import { ButlerLiveWorkBlock, ButlerSavedWorkBlock, butlerAnswerText, butlerLiveWork, type ButlerLiveWork } from "./ButlerWork";
+import { activityFromEvent, type ThreadActivity } from "../pages/butlerThreadActivity";
 import { useChatQueue } from "../pages/useChatQueue";
 import { ButlerQueue } from "./ButlerQueue";
 import { isSendNowShortcut, sendNowShortcutLabel } from "./composerShortcuts";
@@ -121,7 +123,7 @@ const ButlerTranscript = memo(function ButlerTranscript({ messages, api, project
   if (report) return <div key={`${index}-${message.id ?? ""}`} className={styles.answer}>{stamp}{subagent
     ? <ChatSubagentResultCard subagent={subagent} postedContent={message.content} onOpenConversation={openChat} />
     : <ChatSubagentPostedResult content={message.content} />}</div>;
-  return <div key={`${index}-${message.id ?? ""}`} className={message.role === "user" ? styles.question : styles.answer}>{stamp}<ReactMarkdown remarkPlugins={[remarkGfm]} components={{ table: ({ children, ...props }) => <div className={styles.tableScroll} role="region" aria-label="Butler response table" tabIndex={0}><table {...props}>{children}</table></div>, a: ({ href, children, ...props }) => {
+  return <div key={`${index}-${message.id ?? ""}`} className={message.role === "user" ? styles.question : styles.answer}>{stamp}{message.role === "assistant" && <ButlerSavedWorkBlock title={`Butler's work for message ${index + 1}`} message={message} api={api} sessionId={sessionId} />}<ReactMarkdown remarkPlugins={[remarkGfm]} components={{ table: ({ children, ...props }) => <div className={styles.tableScroll} role="region" aria-label="Butler response table" tabIndex={0}><table {...props}>{children}</table></div>, a: ({ href, children, ...props }) => {
     const setting = settingCatalog.find((entry) => href === `/settings#${entry.target}`);
     const destination = assistantDestinations.find((entry) => href === assistantDestinationPath(entry, projectId));
     const workLink = projectId && href && /^\/projects\/[^/]+\/workbench\?view=(?:chat&session|missions&mission)=/.test(href)
@@ -131,7 +133,7 @@ const ButlerTranscript = memo(function ButlerTranscript({ messages, api, project
       : destination ? <a href={href} onClick={(event) => { event.preventDefault(); onHide(true); onNavigate(assistantDestinationPath(destination, projectId) ?? "/projects"); }}>{children}</a>
       : workLink ? <a href={workLink} onClick={(event) => { event.preventDefault(); onNavigate(workLink); onHide(true); }}>{children}</a>
       : <a href={href} {...props}>{children}</a>;
-  } }}>{message.content}</ReactMarkdown>{api && message.contentBlocks?.filter((block) => block.type === "image").map((block, imageIndex) => <AuthenticatedChatImage key={`${block.artifactId ?? "image"}-${imageIndex}`} api={api} block={block} className={styles.transcriptImage} />)}</div>;
+  } }}>{butlerAnswerText(message)}</ReactMarkdown>{api && message.contentBlocks?.filter((block) => block.type === "image").map((block, imageIndex) => <AuthenticatedChatImage key={`${block.artifactId ?? "image"}-${imageIndex}`} api={api} block={block} className={styles.transcriptImage} />)}</div>;
 })}</div>;
 });
 
@@ -226,6 +228,8 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
   const [pendingStatusError, setPendingStatusError] = useState("");
   const [awaitingTurnResolution, setAwaitingTurnResolution] = useState(false);
   const [turnFeedback, setTurnFeedback] = useState<ButlerTurnFeedback>();
+  // Butler's live work for the answer this device is streaming: thinking, harness activity and tool steps.
+  const [liveWork, setLiveWork] = useState<{ work?: ButlerLiveWork; activity?: ThreadActivity }>();
   const [clock, setClock] = useState(() => Date.now());
   const [error, setError] = useState("");
   const [voiceStart, setVoiceStart] = useState<{ microphone?: Promise<MediaStream> }>();
@@ -2257,7 +2261,15 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
     let sourceAddRequested = false;
     let credentialCreateRequested = false;
     let actionQueue = Promise.resolve();
-    const result = await start((event) => {
+    setLiveWork({});
+    let result: ChatCompletionResponse | undefined;
+    try {
+    result = await start((event) => {
+      setLiveWork((current) => {
+        const work = butlerLiveWork(current?.work, event);
+        const activity = activityFromEvent(current?.activity, event);
+        return work === current?.work && activity === current?.activity ? current : { work, activity };
+      });
       if (event.type === "started" && event.turnId) activeTurn.current.turnId = event.turnId;
       if ("harnessTurnId" in event && event.harnessTurnId) activeTurn.current.harnessTurnId = event.harnessTurnId;
       setTurnFeedback((current) => feedbackFromButlerEvent(current, event));
@@ -2282,6 +2294,9 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
         workReceipts.push(workReceipt);
       }
     }, controller.signal);
+    } finally {
+      setLiveWork(undefined);
+    }
     await actionQueue;
     if (result?.message) {
       const message = result.message;
@@ -2845,6 +2860,13 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
         {coreState === "offline" && <p className={styles.connectionLine} role="status">Butler is offline. Your conversation remains available.</p>}
         {messages.length === 0 && !loadingHistory && <div className={styles.emptyConversation}><strong>Ask Butler</strong><p>Check on work, start an assistant or mission, or change a setting.</p></div>}
       <ButlerTranscript messages={messages} subagentResults={subagentResults} api={api} projectId={engagement?.id} sessionId={sessionId} transcriptRef={transcript} onScroll={handleConversationScroll} onOpenSetting={onOpenSetting} onNavigate={onNavigate} onHide={setHidden} />
+      {liveWork && (liveWork.work || liveWork.activity) && <div className={styles.liveWork}><ButlerLiveWorkBlock
+        title="Butler's work"
+        work={liveWork.work}
+        cards={liveWork.activity?.cards ?? []}
+        phase={liveWork.activity?.state === "waiting" ? "needs_you" : liveWork.activity?.state === "failed" ? "failed" : "working"}
+        nowLabel={liveWork.activity?.detail ?? turnFeedback?.label ?? "Butler is working"}
+      /></div>}
       {suggestions.length > 0 && <div className={styles.settingList} role="group" aria-label="Suggested settings">{suggestions.map((entry) => <button key={entry.id} className="button quiet" type="button" onClick={() => { openSelectedSetting(entry); setSuggestions([]); }}>{entry.label}</button>)}</div>}
       {error && <p role="alert">{error}</p>}
       {loadingHistory && <p role="status">Restoring your saved conversation…</p>}
@@ -2937,7 +2959,7 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
             : "Waiting for a Core update"}</>}
           {pendingStatusError && <span> Conversation remains available. Retry status to check it.</span>}
         </small>
-        {turnFeedback && turnFeedback.recent.length > 1 && <details className={styles.turnSteps}><summary>Recent steps</summary><ol>{turnFeedback.recent.map((step, index) => <li key={`${step.at}-${index}`}>{step.label}</li>)}</ol></details>}
+        {turnFeedback && turnFeedback.recent.length > 1 && !liveWork?.work && !liveWork?.activity && <details className={styles.turnSteps}><summary>Recent steps</summary><ol>{turnFeedback.recent.map((step, index) => <li key={`${step.at}-${index}`}>{step.label}</li>)}</ol></details>}
       </div>
       {needsReview && engagement && sessionId && <button className="button quiet" type="button" onClick={() => { setHidden(true); onNavigate(`/projects/${encodeURIComponent(engagement.id)}/workbench?view=chat&session=${encodeURIComponent(sessionId)}`); }}>Review</button>}
       {pendingStatusError && <button className="button quiet" type="button" onClick={() => pendingPoll.current()}>Retry status</button>}
