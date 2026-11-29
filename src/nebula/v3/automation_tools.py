@@ -555,7 +555,7 @@ class AutomationBroker:
             # the durable hook attempt (when one started) and this diagnostic
             # make the audit failure visible without pretending it prevented it.
             record_caught_exception(
-                "automation",
+                "executions",
                 "automation.tool_after_hook_failed",
                 "A project after-tool hook did not complete.",
                 exc,
@@ -1011,7 +1011,7 @@ class AutomationToolPlatform:
         except Exception as exc:
             # The admission error below still explains the missing runtime.
             record_caught_exception(
-                "automation",
+                "executions",
                 "automation.command_runtime_detail_unavailable",
                 "Could not read the command runtime state for an unavailable-commands notice.",
                 exc,

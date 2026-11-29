@@ -7551,7 +7551,7 @@ def create_execution_kernel(
             Exception
         ) as exc:  # diagnostic-expected: signed Core record remains authoritative
             record_caught_exception(
-                "butler-memory",
+                "butler",
                 "butler_memory.signed_report_capture_failed",
                 "The report was signed, but Butler could not retain its verified lesson.",
                 exc,

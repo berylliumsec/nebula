@@ -353,7 +353,7 @@ def _observation_changes(
         observation = decode_stored(WorkspaceProvenanceObservation, payload)
     except ValueError as exc:
         record_caught_exception(
-            "file_attribution",
+            "workspace",
             "file_attribution.observation_invalid",
             "A workspace provenance observation could not be read for file attribution.",
             exc,
@@ -688,7 +688,7 @@ async def _scan(
                     data = stream.read(MAX_DIFF_ARTIFACT_BYTES + 1)
             except (OSError, ArtifactStoreError, ValueError) as exc:
                 record_caught_exception(
-                    "file_attribution",
+                    "workspace",
                     "file_attribution.diff_artifact_unreadable",
                     "A harness diff artifact could not be read for file attribution.",
                     exc,

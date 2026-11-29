@@ -457,7 +457,7 @@ class FederatedSearch:
         if repair is None or started:
             repair = self._repair = create_diagnostic_task(
                 self.repair_stale_projection(),
-                feature="search",
+                feature="projects",
                 event_code="search.projection.repair_failed",
                 failure_message="Repairing the search index stopped; the next search retries it.",
                 name="nebula-search-projection-repair",

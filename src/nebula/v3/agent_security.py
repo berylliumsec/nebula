@@ -206,7 +206,7 @@ class AgentSecuritySessions:
                     await self.host.close_identity(session.identity_id)
                 except Exception as exc:
                     record_caught_exception(
-                        "security_browser",
+                        "capture",
                         "security_browser.identity_close_failed",
                         "The headless security identity could not close cleanly; the host is being stopped.",
                         exc,

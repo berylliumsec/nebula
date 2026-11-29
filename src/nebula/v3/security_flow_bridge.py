@@ -96,7 +96,7 @@ class SecurityFlowBridge:
             # The sidecar fails closed. Core records the exception type without
             # putting bearer credentials or raw body content on the wire.
             record_caught_exception(
-                "security_browser",
+                "capture",
                 "security_browser.proxy_bridge_rejected",
                 "The headless security proxy request was rejected by Core.",
                 exc,
