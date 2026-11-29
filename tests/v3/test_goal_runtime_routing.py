@@ -1081,37 +1081,7 @@ def _session(model: str, backend=ChatBackend.HARNESS, **metadata) -> ChatSession
     )
 
 
-def test_reviewer_must_differ_from_current_and_routed_main_runtime():
-    routed = {routing.ROUTING_KEY: {"main_models": [BULK_MODEL, HARNESS_MODEL]}}
-    moved = _session(HARNESS_MODEL, **routed)
-    assert "current main runtime model" in routing.reviewer_conflict(
-        moved, HARNESS_MODEL
-    )
-    # Same family as the routed main agent: refused with a reason.
-    conflict = routing.reviewer_conflict(moved, "claude-sonnet-5")
-    assert conflict is not None and "model family" in conflict
-    assert routing.reviewer_conflict(moved, "gpt-review") is None
-    # Back on the provider, the Claude context still counts.
-    back = _session(BULK_MODEL, backend=ChatBackend.PROVIDER, **routed)
-    assert "model family" in routing.reviewer_conflict(back, "claude-sonnet-5")
-    # A pending switch to Claude counts as well.
-    pending = _session(
-        BULK_MODEL,
-        backend=ChatBackend.PROVIDER,
-        pending_runtime_switch={"binding": {"model": HARNESS_MODEL}},
-    )
-    assert routing.reviewer_conflict(pending, HARNESS_MODEL) is not None
-    # Never routed: only the exact models are compared, as before.
-    plain = _session(BULK_MODEL, backend=ChatBackend.PROVIDER)
-    assert routing.reviewer_conflict(plain, "claude-sonnet-5") is None
-    # A reviewer on the goal's own harness profile is the same context.
-    same = _session("other-model")
-    assert "own main harness" in routing.reviewer_conflict(
-        same, "reviewer-model", reviewer_harness_profile_id="claude"
-    )
-
-
-def test_recorded_approval_is_rechecked_against_the_current_runtime():
+def test_recorded_approval_holds_whatever_the_goal_ran_on():
     from nebula.v3.butler_independent_review import (
         REVIEW_KEY,
         REVIEW_SOURCE,
@@ -1146,5 +1116,7 @@ def test_recorded_approval_is_rechecked_against_the_current_runtime():
     moved = _session(
         HARNESS_MODEL, **{routing.ROUTING_KEY: {"main_models": [HARNESS_MODEL]}}
     )
-    approved, why = independent_review_approves(goal, moved.model, session=moved)
-    assert approved is False and "model family" in why
+    # Any model may review: a goal routed onto the reviewer's own family, or
+    # its exact model, keeps the approval.
+    assert independent_review_approves(goal, moved.model, session=moved)[0] is True
+    assert independent_review_approves(goal, "claude-sonnet-5")[0] is True

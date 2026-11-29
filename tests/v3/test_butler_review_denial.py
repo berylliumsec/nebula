@@ -318,28 +318,25 @@ async def test_unresolvable_workspace_falls_back_to_configured_roots(
 
 
 @pytest.mark.anyio
-async def test_same_model_refusal_names_the_conflict_and_remedy(tmp_path: Path) -> None:
+async def test_a_reviewer_on_the_goals_own_model_and_profile_reviews(
+    tmp_path: Path,
+) -> None:
     workspace = _workspace(tmp_path)
-    service, _, prompts, _ = _service(
+    service, work, prompts, _ = _service(
         tmp_path, workspace=workspace, session_model=CLAUDE_MODEL
     )
-    # A reviewer profile that offers no other model has nothing independent
-    # to fall back to (model_copy keeps the stored list as it is).
     store = service.store
     store.harness = store.harness.model_copy(
         update={"capabilities": HarnessCapabilities(models=[CLAUDE_MODEL])}
     )
 
-    with pytest.raises(GuidedToolError) as caught:
-        await service.request(_arguments(RELATIVE))
+    result = await service.request(_arguments(RELATIVE))
 
-    assert caught.value.code == "independent_review.reviewer_not_independent"
-    envelope = _envelope(service, caught.value)
-    assert envelope["category"] == "unavailable_dependency"
-    assert "goal's own model" in envelope["problem"]
-    assert "NEBULA_BUTLER_REVIEW_MODEL" in envelope["next_action"]
-    assert envelope["side_effects"] == "none"
-    assert prompts == []
+    assert len(prompts) == 1
+    record = work.goals.goal.metadata[REVIEW_KEY]
+    assert record["reviewer_model"] == CLAUDE_MODEL
+    assert "configured_reviewer_model" not in record
+    assert result["review"]["verdict"] == "NOT_READY"
 
 
 def test_reviewer_output_is_never_copied_into_the_refusal() -> None:

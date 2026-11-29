@@ -186,16 +186,10 @@ paused the goal.
 
 ## Reviewer independence
 
-The independent reviewer must not share the goal's main runtime. The reviewer
-and the recorded approval (`independent_review_approves`, Butler's completion
-gate) are checked against these:
-
-- the goal's **current** main model
-- the model of a pending runtime switch
-- every main model routing put the goal on, compared by **model family**
-
-After a goal has run on Claude, a Claude reviewer is refused with a reason. A
-reviewer on the goal's own main harness profile is refused too.
+The independent reviewer may be any model, including the goal's current,
+pending or routed main model and its own harness profile. Independence comes
+from the review itself: a fresh, tool-free call that sees only the completion
+criteria, proposal, must-dos and evidence bytes, never the goal's conversation.
 
 ## Rollout plan
 
