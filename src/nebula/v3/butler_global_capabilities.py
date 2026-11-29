@@ -255,8 +255,9 @@ class ButlerGlobalActions:
             ),
         )
         if outcome["state"] == "failed":
-            detail = outcome["result"].get("detail") or "the change was refused"
-            raise ValueError(f"{name} refused the change: {detail}")
+            from .runtime_butler_actions import raise_failed_change
+
+            raise_failed_change(name, outcome["result"])
         if outcome["state"] == "accepted":
             return {
                 "state": "accepted",

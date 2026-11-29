@@ -470,4 +470,49 @@ async def run_butler_action(
         )
         state = "failed"
         outcome = {"detail": str(error)[:1000] or type(error).__name__}
+        guided = guided_refusal(error)
+        if guided is not None:
+            outcome["guided"] = guided
     await coordination.finish_command(lease, command_id, state=state, result=outcome)
+
+
+def guided_refusal(error: BaseException) -> dict[str, Any] | None:
+    """A Core-authored refusal's model-safe fields, kept across the command."""
+
+    from .tools import GuidedToolError
+
+    if not isinstance(error, GuidedToolError):
+        return None
+    return {
+        "code": error.code,
+        "category": error.category,
+        "problem": error.problem,
+        "next_action": error.next_action,
+        "field": error.field,
+    }
+
+
+def raise_failed_change(project_name: str, result: dict[str, Any]) -> None:
+    """Raise a target worker's refusal for the calling Butler's tool result.
+
+    A Core-authored refusal keeps its own guidance; anything else stays a
+    plain failure whose text only reaches the protected diagnostic.
+    """
+
+    from .tools import GuidedToolError
+
+    detail = result.get("detail") or "the change was refused"
+    guided = result.get("guided")
+    if isinstance(guided, dict) and all(
+        isinstance(guided.get(key), str) and guided.get(key)
+        for key in ("code", "category", "problem", "next_action")
+    ):
+        raise GuidedToolError(
+            f"{project_name} refused the change: {detail}",
+            code=guided["code"],
+            category=guided["category"],
+            problem=f"{project_name}: {guided['problem']}",
+            next_action=guided["next_action"],
+            field=guided.get("field") if isinstance(guided.get("field"), str) else None,
+        )
+    raise ValueError(f"{project_name} refused the change: {detail}")

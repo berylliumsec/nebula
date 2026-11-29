@@ -10,6 +10,8 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+
+from nebula.v3.tools import GuidedToolError
 from pydantic import ValidationError
 
 from tests.v3.async_test_support import (
@@ -458,7 +460,7 @@ async def test_butler_goal_actions_are_recorded_as_steering() -> None:
     )
     assert fake.goal.metadata[STEERING_KEY][0]["action"] == "pause"
     fake.goal = fake.goal.model_copy(update={"completion_requires_review": False})
-    with pytest.raises(PermissionError, match="Butler steered"):
+    with pytest.raises(GuidedToolError, match="Butler steered"):
         await work.goal_action(
             "p1", {"session_id": "s1", "expected_revision": 1, "action": "complete"}
         )

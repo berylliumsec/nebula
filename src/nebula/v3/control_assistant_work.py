@@ -1031,6 +1031,35 @@ def _chat_kind(session: ChatSession) -> str:
     return "main"
 
 
+
+def completion_refusal(why: str) -> Exception:
+    """Core's refusal of Butler's ``complete``, with the route that unblocks it.
+
+    The model sees this text (a plain error reaches it only as a generic
+    denial), so Butler learns to obtain the review instead of stalling.
+    """
+
+    from .redaction import redact_text, sanitize_display_text
+    from .tools import GuidedToolError
+
+    reason = sanitize_display_text(redact_text(why))[:400]
+    return GuidedToolError(
+        "Butler cannot approve this completion: " + why,
+        code="butler_completion_review_required",
+        category="permission_denied",
+        problem=f"Core holds this goal for closure review: {reason}.",
+        next_action=(
+            "Run nebula.supervisor.independent_review on this goal (offered in "
+            "the scheduled Nebula-wide check hosted in the goal's project and in "
+            "Butler chats there), resolve any must-dos it leaves with "
+            "nebula.supervisor.must_do_resolve, then read the goal and complete "
+            "it at its current revision. If that tool is not offered here, leave "
+            "the closure to that check or the operator. Do not retry complete "
+            "unchanged."
+        ),
+        before_execution=True,
+    )
+
 class ControlAssistantWork:
     def __init__(
         self,
@@ -2518,11 +2547,7 @@ class ControlAssistantWork:
                 session=session,
             )
             if not approved:
-                raise PermissionError(
-                    "Butler cannot approve this completion: "
-                    + why
-                    + ". Run nebula.supervisor.independent_review, or leave it to the operator."
-                )
+                raise completion_refusal(why)
         await self._request(
             "POST",
             f"/api/v1/chat/sessions/{quote(session.id, safe='')}/goal/actions",
@@ -4550,7 +4575,7 @@ _ALL_WORK_TOOLS: tuple[tuple[str, str, dict[str, Any], bool], ...] = (
     ),
     (
         "nebula.work.goal_action",
-        "Start, pause, resume, cancel, block, or complete one exact goal after explicit operator instruction. Read goal first and pass its revision. Completion requires actual summary and evidence; a started goal is not finished. A goal awaiting closure review (blocked, metadata.completion_proposal) is approved with complete, which accepts the stored proposal when summary and evidence are omitted, or sent back with resume and a reason the agent receives.",
+        "Start, pause, resume, cancel, block, or complete one exact goal after explicit operator instruction. Read goal first and pass its revision. Completion requires actual summary and evidence; a started goal is not finished. A goal awaiting closure review (blocked, metadata.completion_proposal) is approved with complete, which accepts the stored proposal when summary and evidence are omitted, or sent back with resume and a reason the agent receives. Butler's complete needs a Core-recorded nebula.supervisor.independent_review of the current proposal first when the goal requires closure review or Butler steered it.",
         GOAL_ACTION_SCHEMA,
         False,
     ),
