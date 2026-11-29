@@ -7,9 +7,9 @@ asks Core for an independent review; Core then:
    default model ``claude-opus-5-5``): a provider profile
    (``NEBULA_BUTLER_REVIEW_PROVIDER_ID``) or a harness profile
    (``NEBULA_BUTLER_REVIEW_HARNESS_PROFILE_ID``, for example a Claude harness
-   on the host's existing login), never both. It refuses when the reviewer
-   model is the goal's own model, so the reviewer is never the model that did
-   the work;
+   on the host's existing login), never both. Any model may review, the
+   goal's own included: independence comes from the fresh, tool-free call
+   below, which never sees the goal's conversation;
 2. builds a fresh packet from the goal's completion criteria, its held
    completion proposal, the ceiling policy and the bytes of the cited evidence
    files. Butler's conversation, notes and instructions are not included.
@@ -187,11 +187,12 @@ def independent_review_approves(
 ) -> tuple[bool, str]:
     """Whether Core holds an independent approval for the goal's current proposal.
 
-    ``goal_model`` is the goal's current main model. With the goal chat in
-    ``session`` the reviewer must also differ from a pending runtime switch's
-    model and, once routing moved the goal, from the model family of every
-    main model it ran on (``goal_runtime_routing.reviewer_conflict``).
+    Any reviewer model qualifies; ``goal_model`` and ``session`` are kept for
+    callers. The review must be Core's own record, bound to the current
+    proposal, and not run in the goal's own session.
     """
+
+    del goal_model, session
 
     record = goal.metadata.get(REVIEW_KEY)
     if not isinstance(record, dict):
@@ -202,20 +203,10 @@ def independent_review_approves(
     if current is None or record.get("proposal_digest") != current:
         return False, "the independent review does not cover the current proposal"
     reviewer = normalize_model(record.get("reviewer_model"))
-    if not reviewer or reviewer == normalize_model(goal_model):
-        return False, "the reviewer model is the goal's own model"
+    if not reviewer:
+        return False, "the review record names no reviewer model"
     if record.get("reviewer_session_id") in {goal.session_id}:
         return False, "the reviewer is the goal's own session"
-    if session is not None:
-        from .goal_runtime_routing import reviewer_conflict
-
-        conflict = reviewer_conflict(
-            session,
-            record.get("reviewer_model"),
-            reviewer_harness_profile_id=record.get("reviewer_harness_profile_id"),
-        )
-        if conflict:
-            return False, conflict
     if record.get("source") != REVIEW_SOURCE:
         return False, "the review record was not written by Core's reviewer"
     provenance = record.get("approval_provenance")
@@ -600,52 +591,19 @@ class ButlerIndependentReview:
     async def _independent_model(
         self, policy: SupervisorPolicy, session: ChatSession
     ) -> str:
-        """The reviewer model to use: the configured one, if it is independent.
+        """The reviewer model: the operator's configured one, whatever the goal ran on.
 
-        A harness reviewer whose configured model matches the goal's (or one
-        the goal ran on) uses the first exact model its profile offers that
-        is independent, so a goal on the reviewer's own model can still be
-        reviewed. Moving aliases are never chosen. A provider reviewer keeps
-        its configured model.
+        Independence comes from the fresh, tool-free review call, not from a
+        different model, so the goal's own model and profile may review it.
         """
 
-        from .claude_catalog import CLAUDE_MODEL_ALIASES
-        from .goal_runtime_routing import reviewer_conflict
-
-        def why_not(model: str) -> str | None:
-            if normalize_model(model) == normalize_model(session.model):
-                return "the reviewer model is the goal's own model"
-            # The goal's main runtime may have moved (operator switch or stage
-            # routing): compare with what it runs on now, is about to run on,
-            # and was routed to, not only the model it started with.
-            return reviewer_conflict(
-                session,
-                model,
-                reviewer_harness_profile_id=policy.review_harness_profile_id,
+        del session
+        if not normalize_model(policy.review_model):
+            raise ReviewUnavailable(
+                "reviewer_not_independent",
+                "no reviewer model is configured; set NEBULA_BUTLER_REVIEW_MODEL",
             )
-
-        problem = why_not(policy.review_model)
-        if problem is None:
-            return policy.review_model
-        if policy.review_harness_profile_id and not policy.review_provider_id:
-            from .storage import NotFoundError
-
-            try:
-                profile = await self.store.get(
-                    HarnessProfile, policy.review_harness_profile_id
-                )
-            except NotFoundError:
-                # diagnostic-expected: a missing reviewer is refused below and by _harness_reviewer.
-                profile = None
-            for model in profile.capabilities.models if profile is not None else []:
-                if model.casefold() in CLAUDE_MODEL_ALIASES:
-                    continue
-                if why_not(model) is None:
-                    return model
-        raise ReviewUnavailable(
-            "reviewer_not_independent",
-            problem + "; configure a different NEBULA_BUTLER_REVIEW_MODEL",
-        )
+        return policy.review_model
 
     async def review(
         self,
@@ -751,8 +709,7 @@ class ButlerIndependentReview:
             "evidence_paths": paths,
             **{f"reviewer_{key}": value for key, value in reviewer_ids.items()},
             "reviewer_model": reviewer_model,
-            # Set when Core chose another model because the configured one
-            # was not independent of this goal.
+            # Kept for older records; Core now always uses the configured model.
             **(
                 {"configured_reviewer_model": policy.review_model}
                 if review_model != policy.review_model
@@ -1027,8 +984,8 @@ class ButlerIndependentReview:
                     name="nebula.supervisor.independent_review",
                     description=(
                         "Have Core run a fresh, independent closure review of one "
-                        "goal on the operator's reviewer model, which must differ "
-                        "from the goal's model. The reviewer is a fresh, tool-free "
+                        "goal on the operator's reviewer model (any model may "
+                        "review). The reviewer is a fresh, tool-free "
                         "call that sees only the completion criteria, the held "
                         "proposal, open must-dos, the ceiling policy and the "
                         "evidence file bytes, never this conversation. Core "

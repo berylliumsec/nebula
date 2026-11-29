@@ -528,15 +528,17 @@ def test_gate_accepts_a_core_review_by_a_different_model() -> None:
     assert independent_review_approves(goal, "vendor/goal-model-1")[0]
 
 
+def test_gate_accepts_a_core_review_by_the_goals_own_model() -> None:
+    goal = _goal()
+    goal.metadata[REVIEW_KEY] = _record(goal)
+    assert independent_review_approves(goal, "anthropic/claude-opus-5.5")[0]
+
+
 @pytest.mark.parametrize(
     ("fields", "goal_model", "reason"),
     [
         ({"verdict": "REJECT"}, "goal-model-1", "REJECT"),
-        (
-            {"reviewer_model": "anthropic/claude-opus-5.5"},
-            "claude-opus-5-5",
-            "own model",
-        ),
+        ({"reviewer_model": ""}, "goal-model-1", "no reviewer model"),
         ({"proposal_digest": "0" * 64}, "goal-model-1", "current proposal"),
         ({"source": "butler"}, "goal-model-1", "not written by Core"),
         ({"reviewer_session_id": "s1"}, "goal-model-1", "own session"),
@@ -668,15 +670,18 @@ def _review_service(tmp_path: Path, verdict: dict[str, Any], session_model: str)
 
 
 @pytest.mark.anyio
-async def test_review_refuses_a_reviewer_on_the_goals_own_model(tmp_path: Path) -> None:
-    service, _, _ = _review_service(
+async def test_the_goals_own_model_may_review_it(tmp_path: Path) -> None:
+    service, work, provider = _review_service(
         tmp_path,
         {"verdict": "ACCEPT", "summary": "ok"},
         session_model="claude-opus-5-5",
     )
-    with pytest.raises(ReviewUnavailable) as caught:
-        await service.review("s1", [])
-    assert caught.value.code == "reviewer_not_independent"
+    await service.review("s1", [])
+    assert len(provider.requests) == 1
+    record = work.goals.goal.metadata[REVIEW_KEY]
+    assert record["verdict"] == "ACCEPT"
+    assert record["reviewer_model"] == "claude-opus-5-5"
+    assert independent_review_approves(work.goals.goal, "claude-opus-5-5")[0]
 
 
 @pytest.mark.anyio

@@ -33,7 +33,7 @@ All of these are reached through Butler's existing gateway
 | `nebula.supervisor.run_gate` | Runs one deterministic gate script. The gate must be committed and unmodified, and sit under an allowlisted root. It returns `gate.passed`. |
 | `nebula.supervisor.repo_audit` | Finds three kinds of commit: wide commits, foreign deletes, and stale-blob reverts of paths outside the committing goal's project. |
 | `nebula.supervisor.repo_restore` | Restores exact paths from a known-good commit and commits only those paths. The repository's hooks run, and nothing is pushed. |
-| `nebula.supervisor.independent_review` | Core runs a fresh closure review on a reviewer model that differs from the goal's own model, then records and applies the verdict. |
+| `nebula.supervisor.independent_review` | Core runs a fresh, tool-free closure review on the operator's reviewer model (any model, the goal's own included), then records and applies the verdict. |
 | `nebula.supervisor.hygiene_tick` | Runs the deterministic goal hygiene: null budgets, resume after transient pauses, and staged Work items. |
 | `nebula.supervisor.must_do_resolve` | Closes one review must-do with a verified artifact: a commit `git cat-file` confirms, or a file under the evidence roots. It never waives. |
 | `nebula.supervisor.must_do_waive` | Listed only with `NEBULA_BUTLER_MUST_DO_WAIVERS=1`. Waives named open must-dos, or all of them, with a reason Core records as `butler:<project>`. |
@@ -163,7 +163,8 @@ All of these are tested in `tests/v3/test_butler_supervisor_powers.py`.
     - was written by Core's reviewer;
     - is bound to a digest of the current completion proposal;
     - has an approving verdict;
-    - was made by a model other than the goal's own.
+    - ran in a fresh review session, not the goal's own. Any reviewer model
+      qualifies.
   - Butler has no route that writes goal metadata, so it cannot forge a review.
   - The operator's own route is unchanged.
 - **Private data.** Configured private strings may not appear in a command, and
@@ -232,8 +233,8 @@ Butler raised an operator action request.
    `independent_review.evidence_not_regular_file`, also when a link replaces
    the file after the check. Core keeps at most the first 60,000 bytes of a
    file and hashes the whole file in chunks.
-2. Core checks two things. The reviewer model must differ from the goal's model.
-   The reviewer profile must be enabled, allowlisted (on a harness: offer the
+2. Core checks the reviewer profile. Any reviewer model may review any goal,
+   including the goal's own model and profile. The profile must be enabled, allowlisted (on a harness: offer the
    model after **Check**), and permit sensitive data.
 3. Core sends one tool-free request. On a harness profile this is one turn in
    a new session: an empty scratch directory, every native capability off, no
@@ -429,8 +430,7 @@ provider profile is needed.
 5. To run the independent reviewer on Claude while goals stay on another model,
    set `NEBULA_BUTLER_REVIEW_HARNESS_PROFILE_ID` to the Claude harness id. Leave
    `NEBULA_BUTLER_REVIEW_PROVIDER_ID` unset; setting both makes reviews refuse.
-   The reviewer model (default `claude-opus-5-5`) must still differ from the
-   goal's model.
+   The reviewer model defaults to `claude-opus-5-5`.
 
 ## Stage-based runtime routing
 
@@ -452,8 +452,8 @@ on with `NEBULA_GOAL_RUNTIME_ROUTING_ENABLED`, which is off by default.
   without a verified Check/Test turn.
 - A harness turn that stops at a usage or rate limit runs on the route's
   fallback runtime. The harness is tried again after a cooldown.
-- The independent reviewer must differ from the goal's current main model and,
-  after routing, from the model family of every main model the goal ran on.
+- Routing places no limit on the independent reviewer: any model may review
+  a routed goal.
 
 The config shape, turn-boundary rule, fallback and rollout plan are in
 [goal-runtime-routing.md](goal-runtime-routing.md).
