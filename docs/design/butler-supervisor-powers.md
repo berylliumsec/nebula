@@ -193,6 +193,14 @@ Butler event stream.
 
 ## Independent review flow
 
+A held completion starts this flow without waiting for a scheduled check. When
+a goal that requires closure review stops as Awaiting closure review, Core's
+`goal.completion_review_requested` event opens an immediate Butler check in a
+project with Act authority. That check is told to run the independent review
+when it is listed and otherwise to leave the goal held for the operator. Core
+resolves the check only when the goal has left review, completed or sent back;
+a goal still held marks the check as needing the operator.
+
 1. Butler calls `nebula.supervisor.independent_review` with the goal's session
    and its evidence paths. Evidence cited in the held proposal is added automatically.
    A relative path resolves in the goal's project workspace, the same paths the

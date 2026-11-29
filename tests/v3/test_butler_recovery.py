@@ -1364,3 +1364,112 @@ async def test_waiting_on_an_interrupted_turn_reports_its_runtime_stop(tmp_path)
     case = SimpleNamespace(id="case")
     with pytest.raises(recovery_module.InvestigationInterruptedError, match="handoff"):
         await agent._wait_for_turn(case, turn.id)
+
+
+async def _held_completion(store, project, parent):
+    from nebula.v3.domain import GOAL_COMPLETION_PROPOSAL_KEY
+
+    return await store.create(
+        ChatGoal(
+            engagement_id=project.id,
+            session_id=parent.id,
+            objective="Finish the research",
+            completion_criteria=["Evidence saved"],
+            status=ChatGoalStatus.BLOCKED,
+            blocked_reason="Awaiting closure review: the agent reports this goal complete.",
+            completion_requires_review=True,
+            metadata={
+                GOAL_COMPLETION_PROPOSAL_KEY: {
+                    "completion_summary": "Saved the trace",
+                    "completion_evidence": [{"path": "trace.txt"}],
+                }
+            },
+        )
+    )
+
+
+async def test_held_completion_opens_an_immediate_butler_case(tmp_path):
+    from nebula.v3.butler_oversight import record_goal_transition
+    from nebula.v3.butler_recovery import CLOSURE_REVIEW_SIGNAL, IMMEDIATE_EVENTS
+
+    assert CLOSURE_REVIEW_SIGNAL in IMMEDIATE_EVENTS
+    store, project, parent, _, policy, worker_id = await _setup(tmp_path)
+    held = await _held_completion(store, project, parent)
+    assert held.awaiting_completion_review
+    async with store.transaction(immediate=True) as transaction:
+        await record_goal_transition(
+            transaction, held.model_copy(update={"status": ChatGoalStatus.PAUSED}), held
+        )
+    events = await store.replay_operation_events(project_stream_id(project.id))
+    assert [event.event_type for event in events] == [CLOSURE_REVIEW_SIGNAL]
+
+    assert await ButlerRecoveryService(store).capture_events(project.id, worker_id) == 1
+    (case,) = await store.find_entities(
+        ButlerRecoveryCase, {}, engagement_id=project.id
+    )
+    assert case.signal == CLOSURE_REVIEW_SIGNAL
+    assert case.trigger == "immediate"
+    assert case.goal_id == held.id
+    assert case.authority_revision == policy.revision
+
+
+@pytest.mark.parametrize("settled", [True, False])
+async def test_held_completion_case_reads_the_goal_outcome_from_core(tmp_path, settled):
+    from nebula.v3.butler_recovery import CLOSURE_REVIEW_SIGNAL
+
+    store, project, parent, _, policy, worker_id = await _setup(tmp_path)
+    held = await _held_completion(store, project, parent)
+    case = await store.create(
+        ButlerRecoveryCase(
+            engagement_id=project.id,
+            trigger="immediate",
+            signal=CLOSURE_REVIEW_SIGNAL,
+            source_event_id="held-event",
+            source_event_sequence=1,
+            authority_revision=policy.revision,
+            status="observed",
+            summary="Agent proposed completion",
+            goal_id=held.id,
+        )
+    )
+
+    class Agent:
+        async def run(self, claimed):
+            current = await store.get(ButlerRecoveryCase, claimed.id)
+            steps = [{"operation": "nebula.work.goal", "status": "applied"}]
+            if settled:
+                steps.append(
+                    {
+                        "operation": "nebula.supervisor.independent_review",
+                        "status": "applied",
+                    }
+                )
+                goal = await store.get(ChatGoal, held.id)
+                await store.update(
+                    ChatGoal,
+                    goal.id,
+                    {
+                        "status": ChatGoalStatus.COMPLETED,
+                        "completed_at": utc_now(),
+                        "completion_summary": "Saved the trace",
+                        "completion_evidence": [{"path": "trace.txt"}],
+                        "metadata": {},
+                    },
+                    expected_revision=goal.revision,
+                )
+            await store.update(
+                ButlerRecoveryCase,
+                current.id,
+                {"steps": steps},
+                expected_revision=current.revision,
+            )
+            return "Ran the review", ChatBackend.PROVIDER, "provider", "model", None
+
+    await _process(ButlerRecoveryService(store, Agent()), project.id, worker_id)
+    result = await store.get(ButlerRecoveryCase, case.id)
+    if settled:
+        assert result.status == "resolved", result.outcome
+        assert "Core shows the goal completed" in result.outcome
+    else:
+        assert result.status == "needs_attention"
+        assert "still awaits closure review" in result.outcome

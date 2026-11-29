@@ -143,11 +143,15 @@ def _root_claim_active(
 
 
 MAX_DIALOGUE_TURNS = 8
+CLOSURE_REVIEW_SIGNAL = "goal.completion_review_requested"
 IMMEDIATE_EVENTS = frozenset(
     {
         "agent.subagent_start_failed",
         "agent.attention_reported",
         "goal.blocked",
+        # A held completion waits on a reviewer, so Butler takes it up now
+        # instead of at the next scheduled check.
+        CLOSURE_REVIEW_SIGNAL,
         "review.approval_requested",
         "review.question_requested",
         "review.queue_requested",
@@ -164,6 +168,21 @@ _STORAGE_INSTRUCTIONS = (
     "cannot attribute. If the volume needs the operator (hardware, a full "
     "backup disk, data you cannot classify), raise an operator action request. "
     "Report what you checked, what you freed and the free space after."
+)
+_CLOSURE_REVIEW_INSTRUCTIONS = (
+    " This case is a held completion: the goal's agent called goal.complete, "
+    "and Core stopped the goal blocked as Awaiting closure review with the "
+    "agent's summary and evidence. That summary is the agent's claim, not a "
+    "verified result. No turn runs on the goal while it is held, so do not "
+    "message its agent to continue. Read the goal first. If "
+    "nebula.supervisor.independent_review is listed, run it once for this "
+    "goal with the evidence paths the claim cites; Core records the "
+    "reviewer's verdict and applies it, completing the goal or sending it "
+    "back with must-dos. Never complete the goal with goal_action yourself "
+    "unless Core reports an approving independent review for the current "
+    "proposal, and never write or quote a verdict. If the independent review "
+    "is not listed or Core refuses it, leave the goal held for the operator "
+    "and report the exact reason."
 )
 PERIODIC_EVENTS = frozenset(
     {
@@ -1004,6 +1023,7 @@ class ButlerRecoveryAgent:
                     "status": goal.status.value,
                     "objective": goal.objective[:1000],
                     "blocked_reason": (goal.blocked_reason or "")[:500],
+                    "awaiting_completion_review": goal.awaiting_completion_review,
                 }
                 if goal
                 else None
@@ -1241,6 +1261,11 @@ class ButlerRecoveryAgent:
             + (
                 _STORAGE_INSTRUCTIONS
                 if case.signal == "storage.incident_reported"
+                else ""
+            )
+            + (
+                _CLOSURE_REVIEW_INSTRUCTIONS
+                if case.signal == CLOSURE_REVIEW_SIGNAL
                 else ""
             )
             + (
@@ -3114,6 +3139,25 @@ class ButlerRecoveryService:
         ):
             status = "cancelled"
             outcome = "Act authority changed during the investigation."
+            next_check = None
+        elif case.signal == CLOSURE_REVIEW_SIGNAL:
+            # Core alone says whether the held completion was settled: the
+            # goal left review (completed, or sent back to run) or it did not.
+            goal = (
+                await self.store.find_entity(ChatGoal, "id", case.goal_id)
+                if case.goal_id
+                else None
+            )
+            if goal is not None and not goal.awaiting_completion_review:
+                status = "resolved"
+                outcome = (
+                    summary or "Butler took up the held completion."
+                ) + f" Core shows the goal {goal.status.value}."
+            else:
+                status = "needs_attention"
+                outcome = (
+                    summary or "Butler did not settle the held completion."
+                ) + " The goal still awaits closure review; the operator decides."
             next_check = None
         elif current.dialogue_results:
             blocked_goals = await self._dialogue_blocked_goal_count(current)
