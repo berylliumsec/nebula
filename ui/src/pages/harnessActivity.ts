@@ -51,6 +51,8 @@ export interface HarnessActivityItem {
   artifactIds: string[];
   usage?: HarnessDetailedUsage;
   occurredAt?: string;
+  /** When the first event for this item arrived; `occurredAt` is the newest. */
+  startedAt?: string;
   mode?: string;
   plan?: HarnessPlanEntry[];
   goal?: HarnessGoalSnapshot;
@@ -225,7 +227,8 @@ function isDisplayReasoningItem(
   item: Pick<HarnessActivityItem, "kind" | "vendor" | "title" | "summary" | "payload" | "streams">,
 ): boolean {
   if (item.kind !== "reasoning") return false;
-  return item.vendor === "grok_acp" && ("reasoning_summary" in item.streams || "reasoning_summary_state" in item.payload)
+  return (item.vendor === "grok_acp" || item.vendor === "claude_agent_sdk")
+      && ("reasoning_summary" in item.streams || "reasoning_summary_state" in item.payload)
     || item.vendor === "codex_app_server"
     && (item.title === "Reasoning"
       || item.title === "Reasoning summary"
@@ -335,6 +338,7 @@ export function reduceHarnessActivity(
     artifactIds: [...new Set([...(existing?.artifactIds ?? []), ...event.artifactIds])],
     usage: event.detailedUsage ?? existing?.usage,
     occurredAt: event.occurredAt ?? existing?.occurredAt,
+    startedAt: existing?.startedAt ?? existing?.occurredAt ?? event.occurredAt,
     mode: event.mode ?? existing?.mode,
     plan: event.plan ?? existing?.plan,
     goal: event.goal ?? existing?.goal,
@@ -353,7 +357,7 @@ export function reduceHarnessActivity(
   }
 
   if (isDisplayReasoningItem(next)) {
-    next.title = next.vendor === "grok_acp" ? "Thinking" : "Reasoning";
+    next.title = next.vendor === "codex_app_server" ? "Reasoning" : "Thinking";
     next.summary = undefined;
     const text = streams.reasoning_summary;
     const requestedState = summaryState(payload.reasoning_summary_state);
