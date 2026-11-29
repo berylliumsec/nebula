@@ -170,6 +170,9 @@ _BACKGROUND_CHANGES = frozenset(
         "nebula.global.create_child_project",
     }
 )
+# The held-completion signal (butler_recovery.CLOSURE_REVIEW_SIGNAL, which
+# imports this module).
+CLOSURE_REVIEW_SIGNAL = "goal.completion_review_requested"
 # Supervisor powers (butler_supervisor_policy). Registered only while the
 # operator's kill switch NEBULA_BUTLER_SUPERVISOR_ENABLED is on; each tool also
 # re-checks it on every call.
@@ -643,10 +646,12 @@ class ButlerCapabilities:
                 {plugin.spec.name: plugin for plugin in self._memory_actions()}
             )
         supervisor_case = False
+        closure_goal_session: str | None = None
         if background_case_id is not None:
-            supervisor_case = (
-                await store.get(ButlerRecoveryCase, background_case_id)
-            ).signal == "butler.global_periodic_check"
+            background_case = await store.get(ButlerRecoveryCase, background_case_id)
+            supervisor_case = background_case.signal == "butler.global_periodic_check"
+            if background_case.signal == CLOSURE_REVIEW_SIGNAL:
+                closure_goal_session = background_case.source_session_id
         actor = background_case_id or operator_turn_id or "butler"
         if not observer and (background_case_id is None or supervisor_case):
             self._actions.update(
@@ -663,6 +668,17 @@ class ButlerCapabilities:
                     plugin.spec.name: plugin
                     for plugin in self._host_supervisor_actions(
                         store, project_id, actor=actor
+                    )
+                }
+            )
+        if not observer and closure_goal_session and work is not None:
+            # A held completion's case may review and resolve must-dos for
+            # its own goal only; the tools re-check the kill switch per call.
+            self._actions.update(
+                {
+                    plugin.spec.name: plugin
+                    for plugin in _closure_review_actions(
+                        store, work, project_id, closure_goal_session
                     )
                 }
             )
@@ -1799,3 +1815,44 @@ def _log_writer_status_action() -> AnalysisTool:
         ),
         status,
     )
+
+
+def _closure_review_actions(
+    store: NebulaStore, work: Any, project_id: str, session_id: str
+) -> list[AnalysisTool]:
+    """Independent review and must-do resolution, pinned to one goal chat.
+
+    A ``goal.completion_review_requested`` case needs these to settle the
+    held completion. They stay off unless the operator's supervisor kill
+    switch is on, and each refuses any goal but the case's own.
+    """
+
+    from .butler_independent_review import ButlerIndependentReview
+    from .butler_review_gating import ButlerMustDoResolver
+    from .butler_supervisor_policy import load_policy
+
+    try:
+        if not load_policy().enabled:
+            return []
+    except ValueError:
+        # diagnostic-expected: a malformed host allowlist keeps the tools off.
+        return []
+
+    def pinned(plugin: AnalysisTool) -> AnalysisTool:
+        async def handler(arguments: dict[str, Any]) -> dict[str, Any]:
+            if arguments.get("session_id") != session_id:
+                raise PermissionError(
+                    "this closure review case may act only on its own goal "
+                    f"chat {session_id}"
+                )
+            return await plugin._handler(arguments)
+
+        return AnalysisTool(plugin.spec, handler)
+
+    return [
+        pinned(plugin)
+        for plugin in (
+            *ButlerIndependentReview(store, work, project_id).actions(),
+            *ButlerMustDoResolver(store, work, project_id).actions(),
+        )
+    ]

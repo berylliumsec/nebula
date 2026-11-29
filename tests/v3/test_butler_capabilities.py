@@ -2698,3 +2698,68 @@ async def test_background_act_excludes_browser_and_child_chat_changes(tmp_path):
 
 
 pytestmark = pytest.mark.anyio
+
+
+async def test_closure_review_case_gets_review_tools_for_its_own_goal(
+    tmp_path, monkeypatch
+):
+    from nebula.v3.butler_capabilities import (
+        CLOSURE_REVIEW_SIGNAL,
+        _closure_review_actions,
+    )
+
+    monkeypatch.setenv("NEBULA_BUTLER_SUPERVISOR_ENABLED", "1")
+    store, selected, parent, _, ordinary = await _capabilities(tmp_path)
+    policy = await store.create(
+        ButlerAuthorityPolicy(
+            id=policy_id(selected.id), engagement_id=selected.id, authority="act"
+        )
+    )
+
+    async def case_for(signal: str) -> ButlerCapabilities:
+        case = await store.create(
+            ButlerRecoveryCase(
+                engagement_id=selected.id,
+                trigger="immediate",
+                signal=signal,
+                source_event_id=f"event-{signal}",
+                source_event_sequence=1,
+                source_session_id=parent.id,
+                authority_revision=policy.revision,
+                status="investigating",
+                summary="Goal held",
+            )
+        )
+        return await ButlerCapabilities.create(
+            store,
+            ArtifactStore(tmp_path / "artifacts"),
+            selected.id,
+            work=ordinary._work,
+            background_case_id=case.id,
+        )
+
+    async def scenario():
+        held = await case_for(CLOSURE_REVIEW_SIGNAL)
+        for operation in (
+            "nebula.supervisor.independent_review",
+            "nebula.supervisor.must_do_resolve",
+        ):
+            assert (await held.describe({"operation": operation}))[
+                "invoke_with"
+            ] == "nebula.capabilities.change"
+        blocked = await case_for("goal.blocked")
+        with pytest.raises(CapabilityInputError, match="listed operation"):
+            await blocked.describe(
+                {"operation": "nebula.supervisor.independent_review"}
+            )
+        [review, _] = _closure_review_actions(
+            store, ordinary._work, selected.id, parent.id
+        )
+        with pytest.raises(PermissionError, match="its own goal"):
+            await review._handler({"session_id": "another-chat"})
+        monkeypatch.setenv("NEBULA_BUTLER_SUPERVISOR_ENABLED", "0")
+        assert _closure_review_actions(
+            store, ordinary._work, selected.id, parent.id
+        ) == []
+
+    (await scenario())

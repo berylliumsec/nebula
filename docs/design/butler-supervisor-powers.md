@@ -210,10 +210,12 @@ on its own.
 ## Independent review flow
 
 A held completion starts this flow without waiting for a scheduled check. When
-a goal that requires closure review stops as Awaiting closure review, Core's
-`goal.completion_review_requested` event opens an immediate Butler check in a
-project with Act authority. That check is told to run the independent review
-when it is listed and otherwise to leave the goal held for the operator. Core
+a goal that requires closure review, or that still has open review must-dos,
+stops as Awaiting closure review, Core's `goal.completion_review_requested`
+event opens an immediate Butler check in a project with Act authority. While the
+supervisor kill switch is on, that check lists `independent_review` and
+`must_do_resolve` for its own goal only; it is told to run the review and,
+without the tools, to leave the goal held for the operator. Core
 resolves the check only when the goal has left review, completed or sent back;
 a goal still held leaves the check uncertain, or needing the operator when
 Butler raised an operator action request.
@@ -281,7 +283,10 @@ reviewer's output.
 
 - Every review verdict other than ACCEPT (NOT_READY, REJECT,
   ACCEPT_WITH_RESIDUALS) carries must-dos, stored on the goal. Butler's
-  `complete` and the goal's own `goal.complete` are refused while any is open.
+  `complete` is refused while any is open. The goal's own `goal.complete` is
+  not refused for them: Core holds the completion for closure review, so the
+  next independent review judges the agent's answers. Holding closes no
+  must-do.
 - Butler cannot approve completion of a goal it steered (goal actions, goal
   rewrites, Butler notes). Approval must come from Core's independent review,
   which records its provenance: provider or harness profile, model, review id
@@ -294,7 +299,8 @@ reviewer's output.
   pending" or "must be approved by the supervisor". Butler's own Work check-ins
   get the same check: Butler cannot produce a reviewer record either.
 - A goal may request closure at most `NEBULA_BUTLER_CLOSURE_REQUESTS_PER_DAY`
-  times per rolling day.
+  times per rolling day. Rate-limited refusals, and the open-must-do refusals
+  older Cores recorded, do not count.
 - A completed goal that a review rejects is reopened in place.
 - Operator routes: `POST /api/v1/chat/sessions/{id}/goal/reopen` and
   `POST /api/v1/chat/sessions/{id}/goal/must-dos/{item_id}/waive`.
