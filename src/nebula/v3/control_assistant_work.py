@@ -1101,7 +1101,8 @@ def goal_revision_changed(expected: Any, current: int, verb: str) -> Exception:
         ),
         next_action=(
             "Read the goal again and send the change at its current revision "
-            "straight away; do not resend the old revision."
+            "straight away; do not resend the old revision. Your own notes and "
+            "goal updates also advance it: use the revision their result returns."
         ),
         field="expected_revision",
         before_execution=True,

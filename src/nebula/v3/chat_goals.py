@@ -184,6 +184,7 @@ GOAL_PRECONDITION_CONFLICTS = frozenset(
         "only a running goal can be blocked",
         "only a running goal or one awaiting closure review can be completed",
         "only a completed goal can be reopened",
+        "completed or cancelled goals cannot take supervisor notes",
     }
 )
 

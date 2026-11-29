@@ -1260,3 +1260,19 @@ def test_a_goal_api_precondition_409_is_guided_and_changed_nothing():
     # Anything else stays opaque: it may follow a partial write.
     assert goal_precondition_refusal(httpx.Response(409, json={"detail": "x"})) is None
     assert goal_precondition_refusal(httpx.Response(422, json={"detail": "x"})) is None
+
+
+def test_a_stale_chat_settings_revision_is_guided_and_still_a_value_error():
+    import asyncio
+    from types import SimpleNamespace
+
+    from nebula.v3.chat_assistant_config import update_chat_assistant_config
+
+    session = SimpleNamespace(metadata={}, revision=9)
+    with pytest.raises(GuidedToolError) as refused:
+        asyncio.run(
+            update_chat_assistant_config(None, session, None, expected_revision=7)  # type: ignore[arg-type]
+        )
+    assert isinstance(refused.value, ValueError)
+    assert "revision 9, not 7" in refused.value.problem
+    assert getattr(refused.value, "_nebula_before_execution", False) is True
