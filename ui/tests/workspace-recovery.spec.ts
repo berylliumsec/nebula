@@ -18,25 +18,36 @@ test("saved workspace failure retains identity and queue stays inside composer",
   await toggle.click();
   await expect(toggle).toHaveAttribute("aria-expanded", "false");
   expect((await queue.boundingBox())!.height).toBeLessThanOrEqual(52);
-  await page.getByRole("button", { name: "Show activity", exact: true }).click();
-  await expect(page.getByRole("region", { name: "Work summary" }).getByText("Workspace search", { exact: true })).toBeVisible();
-  await expect(page.locator(".activity-ledger li")).toHaveCount(1);
-  const failure = page.locator(".activity-ledger-audit li.status-failed .activity-ledger-entry-content > details");
+  const work = page.getByRole("region", { name: /^Work summary/ });
+  // The failed search stays visible while the work block is collapsed.
+  const failed = work.getByRole("list", { name: "Failed actions" });
+  await expect(failed.getByText("Workspace search", { exact: true })).toBeVisible();
+  const header = work.locator(".work-header");
+  expect((await header.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  await header.click();
+  await expect(header).toHaveAttribute("aria-expanded", "true");
+  await expect(failed).toHaveCount(0);
+  const timeline = work.getByRole("list", { name: "Work, oldest first" });
+  await expect(timeline.locator(":scope > li")).toHaveCount(1);
+  await expect(timeline.getByText("Workspace search", { exact: true })).toBeVisible();
+  const failure = timeline.locator(":scope > li.work-action.status-failed details.work-action-details");
   await expect(failure).not.toHaveAttribute("open");
-  const toggle = failure.locator(":scope > summary");
-  expect((await toggle.boundingBox())!.height).toBeGreaterThanOrEqual(44);
-  if (info.project.use.hasTouch) await toggle.tap();
-  else { await toggle.focus(); await toggle.press("Enter"); }
+  const failureToggle = failure.locator(":scope > summary");
+  // Touch devices get a 44px row; a fine pointer gets the compact row.
+  if (info.project.use.hasTouch) expect((await failureToggle.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  if (info.project.use.hasTouch) await failureToggle.tap();
+  else { await failureToggle.focus(); await failureToggle.press("Enter"); }
   await expect(failure).toHaveAttribute("open", "");
   await expect(failure.getByText(/search deadline exceeded/).filter({ visible: true }).first()).toBeVisible();
-  await toggle.click();
+  await failureToggle.click();
   await expect(failure).not.toHaveAttribute("open");
-  expect((await new AxeBuilder({ page }).include(".activity-ledger-audit").analyze()).violations).toEqual([]);
+  expect((await new AxeBuilder({ page }).include(".work-block").analyze()).violations).toEqual([]);
   await page.reload();
   await expect(queue).toBeVisible();
   await expect(queue.locator("details")).not.toHaveAttribute("open");
-  await page.getByRole("button", { name: "Show activity", exact: true }).click();
-  await expect(page.locator(".activity-ledger li")).toHaveCount(1);
+  await expect(failed.getByText("Workspace search", { exact: true })).toBeVisible();
+  await header.click();
+  await expect(timeline.locator(":scope > li")).toHaveCount(1);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
   expect((await new AxeBuilder({ page }).include(".chat-composer").analyze()).violations).toEqual([]);
   await page.screenshot({ path: info.outputPath("compact-queue-and-error.png"), fullPage: true });
