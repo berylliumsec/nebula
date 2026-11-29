@@ -191,6 +191,21 @@ was refused. The line holds:
 Host operations also append a `butler.supervisor_action` event to the project's
 Butler event stream.
 
+## Runtime-stop review
+
+When a goal's project runtime stops mid-turn (a deployment handoff, a crash or
+an OOM kill), Core continues the goal by itself. After three such continues
+within an hour, or a second stop while a retry is armed, Core pauses the goal
+with a reason ending "Core already continued it after recent runtime stops, so
+it now waits for review." That pause records a
+`goal.runtime_stop_review_requested` event, which opens an immediate Butler
+check in a project with Act authority. The check is told to read the saved
+reply of the interrupted turn, resume the goal once if it can continue safely,
+and otherwise leave it paused and raise an operator action request. Core
+resolves the check only when the goal has left that pause; a goal still paused
+marks the check as needing the operator. Goal hygiene never resumes this pause
+on its own.
+
 ## Independent review flow
 
 A held completion starts this flow without waiting for a scheduled check. When

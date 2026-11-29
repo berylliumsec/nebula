@@ -26,6 +26,7 @@ _QUERIES = {
     "goal.blocked": "blocked investigation recovery parent agent precedent lesson",
     "goal.completion_review_requested": "goal completion closure review evidence criteria premature lesson",
     "goal.completed": "goal completion closure review evidence criteria premature lesson",
+    "goal.runtime_stop_review_requested": "runtime stopped repeatedly deployment crash memory interrupted harness turn resume review lesson",
     "goal.read_only_tool_failures_repeated": "repeated read only tool failure parent agent reassessment lesson",
     "storage.incident_reported": "storage volume full disk space cleanup host lesson",
     "agent.subagent_start_failed": "subagent start refusal harness provider runtime recovery parent lesson",

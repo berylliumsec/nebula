@@ -53,6 +53,7 @@ from .domain import (
     ProviderProfile,
     utc_now,
 )
+from .recovery_markers import RUNTIME_STOP_REVIEW_SUFFIX
 from .storage import ConflictError, ModelSafeConflict, NebulaStore, NotFoundError
 
 if TYPE_CHECKING:
@@ -374,6 +375,9 @@ def _goal_transition_summary(action: str, goal: ChatGoal) -> str:
             "Agent proposed completion; Core holds it for closure review. "
             "Agent-reported, not verified: " + claimed
         )[:500]
+    if action == "runtime_stop_review_requested":
+        reason = " ".join((goal.blocked_reason or "").split())
+        return ("Goal paused for review after repeated runtime stops. " + reason)[:500]
     if action == "completed" and goal.completion_summary:
         claimed = " ".join(goal.completion_summary.split())
         return ("Goal completed. Summary: " + claimed)[:500]
@@ -425,6 +429,11 @@ async def record_goal_transition(
         # this is a decision for the reviewer, not an operational blocker.
         else "completion_review_requested"
         if after.awaiting_completion_review
+        # Core stopped continuing the goal after repeated runtime stops; its
+        # saved reply needs a review before anything resumes it.
+        else "runtime_stop_review_requested"
+        if after.status == ChatGoalStatus.PAUSED
+        and (after.blocked_reason or "").endswith(RUNTIME_STOP_REVIEW_SUFFIX)
         else after.status.value
     )
     if after.status in {ChatGoalStatus.COMPLETED, ChatGoalStatus.CANCELLED}:
