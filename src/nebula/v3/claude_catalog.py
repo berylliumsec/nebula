@@ -25,3 +25,8 @@ CLAUDE_REASONING_EFFORTS = (
     ("xhigh", "Extra high", "Extended reasoning depth where the model supports it."),
     ("max", "Max", "Maximum effort."),
 )
+
+# The moving aliases the Claude CLI resolves to the current exact models.
+# Core compares models for reviewer independence, so an alias must count as
+# the model it stands for: otherwise ``opus`` could review ``claude-opus-5-5``.
+CLAUDE_MODEL_ALIASES = {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5"}

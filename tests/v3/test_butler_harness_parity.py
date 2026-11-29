@@ -23,6 +23,7 @@ import pytest
 from nebula.v3 import butler_independent_review as review_module
 from nebula.v3 import harnesses as harness_module
 from nebula.v3.butler_independent_review import (
+    normalize_model,
     REVIEW_KEY,
     ButlerIndependentReview,
     ReviewUnavailable,
@@ -387,12 +388,28 @@ async def test_harness_reviewer_records_provenance_and_approves(tmp_path):
 async def test_harness_reviewer_refuses_the_goals_own_model_and_two_runtimes(
     tmp_path,
 ):
-    service, _, prompts = _harness_review(
+    # A goal on the reviewer's own model is reviewed by another exact model
+    # the reviewer profile offers (never a moving alias), and the record says
+    # which model was configured.
+    service, work, prompts = _harness_review(
         tmp_path, {"verdict": "ACCEPT", "summary": "ok"}, session_model=CLAUDE_MODEL
     )
-    with pytest.raises(ReviewUnavailable) as caught:
-        await service.review("s1", [])
-    assert caught.value.code == "reviewer_not_independent"
+    await service.review("s1", [])
+    [(_profile, model, _prompt)] = prompts
+    assert normalize_model(model) != normalize_model(CLAUDE_MODEL)
+    assert model not in {"opus", "sonnet"}
+    record = work.goals.goal.metadata[REVIEW_KEY]
+    assert record["reviewer_model"] == model
+    assert record["configured_reviewer_model"] == CLAUDE_MODEL
+    assert record["approval_provenance"]["model"] == model
+
+    # The alias is the model it stands for: never independent of it.
+    service, _, prompts = _harness_review(
+        tmp_path, {"verdict": "ACCEPT", "summary": "ok"}, session_model="opus"
+    )
+    await service.review("s1", [])
+    [(_profile, model, _prompt)] = prompts
+    assert normalize_model(model) != normalize_model("claude-opus-5-5")
 
     service, _, prompts = _harness_review(
         tmp_path,
