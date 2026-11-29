@@ -33,11 +33,22 @@ acts only when all of these hold:
 - `goal_runtime_routing.is_rate_limit_failure` holds for the turn. That covers
   Codex `usageLimitExceeded`/`rateLimitExceeded`, Claude 402/429, Claude's
   "You've hit your limit" and "Your workspace is out of credits" texts and similar. Refusals never count.
-- The chat is a saved main chat on a Codex or Claude profile. Butler chats,
-  subagent chats, side chats, temporary chats and archived chats are excluded.
+- The chat is a saved main chat on a Codex or Claude profile. Subagent chats,
+  side chats, temporary chats and archived chats are excluded. Butler's
+  scheduled check chats (`butler_recovery_case_id`) keep the check's own account
+  fallback in `butler_recovery`.
 - Goal runtime routing does not own the goal.
 - The project's setting is enabled.
 - For a goal turn, the goal is running, or paused for this same error.
+
+## Butler chats
+
+A Butler chat (the Butler panel or a Butler mode thread) on Claude that stops at
+a usage, rate or credit limit moves to another Claude account. It keeps its own
+model and effort, not the project's failover runtime, and continues once as
+Butler. The shared Butler runtimes that mirror that chat (`ButlerFocusRuntime`)
+move with it, so Butler's checks and new threads stop starting on the spent
+account. A Butler chat on Codex is not moved.
 
 ## Target readiness
 

@@ -314,7 +314,9 @@ async def test_claude_limit_continues_on_another_claude_account_never_codex(tmp_
         assert env.adapters[HarnessKind.CODEX_APP_SERVER].turns == []
         claude = env.adapters[HarnessKind.CLAUDE_AGENT_SDK].turns
         assert len(claude) == 2
-        assert "Claude (Claude fixture) stopped at a usage or rate limit" in claude[1][1]
+        assert (
+            "Claude (Claude fixture) stopped at a usage or rate limit" in claude[1][1]
+        )
         [event] = session.metadata[FAILOVER_KEY]
         assert (event["action"], event["from"], event["to"]) == (
             "switched",
@@ -493,5 +495,85 @@ async def test_limited_goal_turn_continues_on_claude_and_keeps_running(tmp_path)
         assert goal.status != ChatGoalStatus.PAUSED or (
             "usage" not in (goal.blocked_reason or "")
         ), goal.blocked_reason
+    finally:
+        await env.close()
+
+
+async def _butler_chat_turn(env: Env, *, check_case: str | None = None) -> ChatSession:
+    """A Butler chat on Claude at high effort whose turn stops at a limit."""
+
+    from nebula.v3.butler_sessions import DEFAULT_RUNTIME_FOCUS, record_focus_runtime
+
+    env.adapters[HarnessKind.CLAUDE_AGENT_SDK].failures.append(_claude_limit())
+    session, _turn, harness_turn = await env.runtime.prepare_chat(
+        engagement_id="project",
+        profile_id="claude",
+        model=CLAUDE_MODEL,
+        prompt="Which chats need me?",
+        chat_session_id=None,
+        harness_session_id=None,
+        mcp_server_ids=[],
+        harness_reasoning_effort="high",
+    )
+    metadata = {**session.metadata, "control_assistant": True}
+    if check_case:
+        metadata["butler_recovery_case_id"] = check_case
+    session = await env.store.update(
+        ChatSession,
+        session.id,
+        {"metadata": metadata},
+        expected_revision=session.revision,
+    )
+    await record_focus_runtime(env.store, session, DEFAULT_RUNTIME_FOCUS)
+    await env.runtime.start_chat_turn(harness_turn.id)
+    await env.settled()
+    return await env.store.get(ChatSession, session.id)
+
+
+@pytest.mark.anyio
+async def test_butler_limit_moves_to_another_claude_account_with_its_own_runtime(
+    tmp_path,
+):
+    from nebula.v3.butler_sessions import DEFAULT_RUNTIME_FOCUS, focus_runtime_id
+    from nebula.v3.domain import ButlerFocusRuntime
+
+    env = await _env(tmp_path, second_claude=True)
+    try:
+        session = await _butler_chat_turn(env)
+        assert session.harness_profile_id == "claude-2"
+        config = await chat_assistant_config(env.store, session, butler_default=False)
+        # Butler keeps its own effort, not the project's failover runtime.
+        assert config["harness_reasoning_effort"] == "high"
+        assert env.adapters[HarnessKind.CODEX_APP_SERVER].turns == []
+        claude = env.adapters[HarnessKind.CLAUDE_AGENT_SDK].turns
+        assert len(claude) == 2
+        assert claude[1][2].get("reasoning_effort") == "high"
+        turns = await env.store.list_session_entities(ChatTurn, session.id)
+        continued = await env.store.get(HarnessTurn, turns[1].harness_turn_id)
+        assert continued.metadata[TURN_MARK] == turns[0].harness_turn_id
+        harness = await env.store.get(HarnessSession, continued.harness_session_id)
+        assert harness.harness_profile_id == "claude-2"
+        [event] = session.metadata[FAILOVER_KEY]
+        assert (event["action"], event["from"], event["to"]) == (
+            "switched",
+            "claude",
+            "claude-2",
+        )
+        shared = await env.store.get(
+            ButlerFocusRuntime, focus_runtime_id(DEFAULT_RUNTIME_FOCUS)
+        )
+        assert shared.profile_id == "claude-2"
+    finally:
+        await env.close()
+
+
+@pytest.mark.anyio
+async def test_butler_check_chat_keeps_its_own_fallback(tmp_path):
+    env = await _env(tmp_path, second_claude=True)
+    try:
+        session = await _butler_chat_turn(env, check_case="case-1")
+        assert session.harness_profile_id == "claude"
+        assert FAILOVER_KEY not in session.metadata
+        assert len(env.adapters[HarnessKind.CLAUDE_AGENT_SDK].turns) == 1
     finally:
         await env.close()
