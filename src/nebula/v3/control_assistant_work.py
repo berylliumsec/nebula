@@ -2507,6 +2507,13 @@ class ControlAssistantWork:
                 "release_condition": arguments.get("release_condition"),
             }
         )
+        from .butler_note_release import gating_refusal
+
+        # Core's API refuses this before saving, but its reason would reach
+        # Butler only as "could not complete"; refuse here with it instead.
+        refused = gating_refusal(body.text, "butler", body.release_condition)
+        if refused is not None:
+            raise refused
         result = await self._request(
             "POST",
             f"/api/v1/chat/sessions/{quote(session.id, safe='')}/goal/notes",
@@ -4569,7 +4576,7 @@ _ALL_WORK_TOOLS: tuple[tuple[str, str, dict[str, Any], bool], ...] = (
     ),
     (
         "nebula.work.add_goal_note",
-        "Add a supervisor note to a listed nonterminal Core goal after explicit operator instruction, without rewriting its objective. delivery says when the agent hears it: next_step (a running provider turn, before its next tool call), running_turn (a steered harness turn) or next_turn.",
+        "Add a supervisor note to a listed nonterminal Core goal after explicit operator instruction, without rewriting its objective. A note that stops or gates work (stop, halt, wait for the operator, make no tool calls) needs a release_condition. delivery says when the agent hears it: next_step (a running provider turn, before its next tool call), running_turn (a steered harness turn) or next_turn.",
         ADD_GOAL_NOTE_SCHEMA,
         False,
     ),

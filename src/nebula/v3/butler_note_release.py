@@ -99,6 +99,34 @@ class NoteReleaseError(ValueError):
     """A note or release condition that Core refuses to save."""
 
 
+def gating_refusal(text: str, author: str, release_condition: Any) -> Exception | None:
+    """Core's pre-write refusal of a gating note, worded for the model.
+
+    Runs the same check ``ChatGoalService.add_note`` runs before it saves
+    anything, so the refusal is certain to have changed nothing.
+    """
+
+    try:
+        require_release_for_gating(text, author, release_condition)
+    except NoteReleaseError as exc:
+        from .tools import GuidedToolError
+
+        return GuidedToolError(
+            str(exc),
+            code="butler_note_release_required",
+            category="invalid_arguments",
+            problem=str(exc),
+            next_action=(
+                "Send the note again with a release_condition naming when it "
+                "lifts, or reword it so it does not stop or gate work. Nothing "
+                "was saved."
+            ),
+            field="release_condition",
+            before_execution=True,
+        )
+    return None
+
+
 def is_gating_text(text: str) -> bool:
     """Whether a note tells the agent to stop or wait instead of working."""
 
@@ -669,6 +697,10 @@ class ButlerNoteRelease:
             "release_condition": condition,
             "restart_turn": bool(arguments.get("restart_turn")),
         }
+        refused = gating_refusal(str(arguments.get("text") or ""), "butler", condition)
+        if refused is not None:
+            write_audit(policy, {**audit, "allowed": False, "detail": str(refused)})
+            raise refused
         try:
             if arguments.get("restart_turn"):
                 result = await post_note_and_restart(
