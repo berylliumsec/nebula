@@ -32,6 +32,7 @@ from .domain import (
 from .harness_account_reader import guarded_harness_account_read
 from .harness_quota import (
     HarnessQuotaSnapshot,
+    claude_usage_snapshots,
     codex_quota_snapshots,
     grok_quota_snapshots,
 )
@@ -324,8 +325,49 @@ def parse_grok_usage(payload: Any) -> VendorUsage:
     )
 
 
+def parse_claude_usage(payload: Any) -> VendorUsage:
+    """Claude plan windows read on demand through the CLI's ``get_usage``."""
+
+    checked_at = datetime.now(timezone.utc)
+    if isinstance(payload, dict) and payload.get("rate_limits_available") is False:
+        return VendorUsage(
+            state="unavailable",
+            source="Claude account",
+            detail=(
+                "This Claude sign-in has no plan limits to read, such as an API key "
+                "or a cloud provider account."
+            ),
+            checked_at=checked_at,
+        )
+    snapshots = claude_usage_snapshots(payload, observed_at=checked_at)
+    if not snapshots:
+        return VendorUsage(
+            state="unavailable",
+            source="Claude account",
+            detail="Claude did not report a numeric plan window for this account.",
+            checked_at=checked_at,
+        )
+    return VendorUsage(
+        state="available",
+        source="Claude account",
+        detail=(
+            "Plan limits read from Claude now. Resets do not guarantee access."
+        ),
+        checked_at=checked_at,
+        windows=[
+            UsageWindow(
+                label=snapshot.window_label,
+                used_percent=round(snapshot.used_percent),
+                resets_at=snapshot.resets_at,
+            )
+            for snapshot in snapshots[:8]
+        ],
+        quota_snapshots=snapshots,
+    )
+
+
 def claude_reported_usage(quota: ReportedQuota) -> VendorUsage:
-    """Claude's last in-turn plan report; the SDK has no on-demand read."""
+    """Claude's last in-turn plan report, used when a live read fails."""
 
     reset_note = (
         f" {quota.reset_windows} window{'s have' if quota.reset_windows != 1 else ' has'}"
@@ -338,8 +380,8 @@ def claude_reported_usage(quota: ReportedQuota) -> VendorUsage:
             state="unavailable",
             source="Claude plan limits",
             detail=(
-                "Claude reports plan limits only during a turn, when a limit's status "
-                "changes, such as when you near a limit. None is current yet."
+                "Claude could not be read now, and no plan limits were reported "
+                "during a turn yet."
                 + reset_note
             ),
         )
@@ -347,8 +389,8 @@ def claude_reported_usage(quota: ReportedQuota) -> VendorUsage:
         state="available",
         source="Claude plan limits · last reported",
         detail=(
-            "Last reported by Claude during a turn. Claude does not report between "
-            "turns, so usage since then is not shown." + reset_note
+            "Claude could not be read now. Last reported by Claude during a turn, "
+            "so usage since then is not shown." + reset_note
         ),
         checked_at=quota.observed_at,
         windows=[
@@ -451,14 +493,9 @@ class RuntimeUsageService:
         cached = self._cache.get(key)
         if not refresh and cached and time.monotonic() - cached[0] < 120:
             return cached[1]
-        if (
-            isinstance(profile, HarnessProfile)
-            and profile.kind == HarnessKind.CLAUDE_AGENT_SDK
-        ):
-            # Reads saved reports only, so it is never cached or refreshed.
-            return claude_reported_usage(await reported_quota(self.store, profile.id))
         if isinstance(profile, HarnessProfile) and profile.kind.value not in {
             "codex_app_server",
+            "claude_agent_sdk",
             "grok_acp",
         }:
             return _unsupported(profile)
@@ -500,6 +537,10 @@ class RuntimeUsageService:
                     )
                 if profile.kind.value == "grok_acp":
                     value = parse_grok_usage(payload)
+                elif profile.kind == HarnessKind.CLAUDE_AGENT_SDK:
+                    value = parse_claude_usage(payload)
+                    if value.state != "available":
+                        value = await self._claude_fallback(profile, value)
                 else:
                     value = parse_codex_usage(payload)
             else:
@@ -563,8 +604,30 @@ class RuntimeUsageService:
                 detail="Balance could not be read. Check this profile's sign-in and retry.",
                 checked_at=datetime.now(timezone.utc),
             )
-        self._cache[key] = (time.monotonic(), value)
+            if (
+                isinstance(profile, HarnessProfile)
+                and profile.kind == HarnessKind.CLAUDE_AGENT_SDK
+            ):
+                value = await self._claude_fallback(profile, value)
+        if not (
+            isinstance(profile, HarnessProfile)
+            and profile.kind == HarnessKind.CLAUDE_AGENT_SDK
+            and value.source != "Claude account"
+        ):
+            # A Claude fallback is saved data read again on every view, so a
+            # newer in-turn report shows without waiting for the cache.
+            self._cache[key] = (time.monotonic(), value)
         return value
+
+    async def _claude_fallback(
+        self, profile: HarnessProfile, failed: VendorUsage
+    ) -> VendorUsage:
+        """The last in-turn plan report when a live read gives no window."""
+
+        reported = claude_reported_usage(await reported_quota(self.store, profile.id))
+        if reported.state == "available":
+            return reported
+        return failed
 
     async def read_harness_quota(
         self, profile_id: str, *, refresh: bool = False

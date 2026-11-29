@@ -758,17 +758,20 @@ show their current Core status and report in that same section. For recovery
 work Butler records the main agent's plan, then creates a linked Codex goal
 using an advertised `gpt-6-sol` route with `max` effort and Daybreak Blue.
 The main agent passes its shared plan to subagents; subagents can also share
-their own plan without a tool gate. Butler can query Codex or Grok's reported
+their own plan without a tool gate. Butler can query Codex, Claude or Grok's reported
 included quota and credit balance through the profile-scoped `nebula.work.harness_quota`
 and `nebula.global.harness_quota` read tools. The Usage view shows both balances
 even when the included window is exhausted. Codex credits and Grok prepaid credits
 are vendor units; a positive balance is separate from included usage and does not
 guarantee admission if a vendor denial or spending limit applies. Grok's included-credit period may be
 shared with other Grok products; missing vendor values remain unknown. Claude
-harness cards in Usage and credits show the plan windows (5-hour, weekly) Claude
-last reported during a turn in any project, labelled with the report time;
-Claude has no on-demand account read and reports only when a limit's status
-changes, so the card says when no report is current. In a Claude chat, `/usage`
+harness cards in Usage and credits read the plan windows (5-hour, weekly, and any
+Opus, Sonnet or per-model weekly window) on demand through the Claude CLI's
+`get_usage` control request, which starts no model turn. If that read fails, the
+card falls back to the windows Claude last reported during a turn, labelled with
+the report time. Butler's quota reads and post-use checks use the same on-demand
+read for every Claude profile. In-turn rate-limit events record every window from
+`unifiedWindows`, not only the one near its limit. In a Claude chat, `/usage`
 gives the conversation's Nebula token totals and the windows last reported in
 that project, without a model turn.
 
@@ -784,7 +787,7 @@ that project, without a model turn.
 | Renew goal limits | Butler can extend a paused main goal's active time and step limits, then resume it on the new revision after reading other holds | Core goal and recovery ledger | Core unit and real Core |
 | Continue blocked check-in | Immediate guidance is followed through the main agent's saved reply, and Butler can respond again in the same case before it closes | Core case, chat turns and messages | Core unit and real Core |
 | Review transcript | Opening a saved check shows every attempt, paged activity, and linked recovery-goal reports after refresh or reconnect | Core case, harness turns, event streams, and goal records | Core unit, component and real Core browser |
-| Read quota | An agent can query a configured Codex or Grok profile for vendor-reported remaining percentage and separate credits; missing values stay unknown | Harness vendor read and Core quota observation | Core unit and real Core |
+| Read quota | An agent can query a configured Codex, Claude or Grok profile for vendor-reported remaining percentage and separate credits on demand; missing values stay unknown | Harness vendor read and Core quota observation | Core unit and real Core |
 | Retry server load | One failed scheduled analysis retries in the same case only after the exact vendor load code and absence of write attempts are verified | Core case and harness event ledger | Core unit, component and real Core browser |
 | Act | A stale Act revision, removed file, local-only boundary, or stale goal revision prevents a write | Core policy, instruction digest and goal records | Core unit and real Core |
 | Reconnect | The clock and action receipts survive Core restart without duplicating a project or goal | Core database and recovery cases | Core unit and real Core |

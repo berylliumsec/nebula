@@ -20,7 +20,10 @@ class HarnessQuotaSnapshot(BaseModel):
 
     harness_kind: HarnessKind
     source: Literal[
-        "codex.account/rateLimits/read", "claude.RateLimitEvent", "grok._x.ai/billing"
+        "codex.account/rateLimits/read",
+        "claude.RateLimitEvent",
+        "claude.get_usage",
+        "grok._x.ai/billing",
     ]
     window_id: str = Field(min_length=1, max_length=160)
     window_label: str = Field(min_length=1, max_length=160)
@@ -40,6 +43,35 @@ def _percent(value: Any, *, fraction: bool = False) -> float | None:
     if not math.isfinite(number) or not 0 <= number <= ceiling:
         return None
     return number * 100 if fraction else number
+
+
+def _capped_percent(value: Any, *, fraction: bool = False) -> float | None:
+    """A consumed share that may run past its cap; shown as at most 100%.
+
+    Claude documents per-window utilization above the cap when lower-priority
+    usage legitimately continues past a limit. That window is fully used, not
+    malformed. Negative, infinite and absurd values remain unknown.
+    """
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value) * (100 if fraction else 1)
+    if not math.isfinite(number) or not 0 <= number <= 1_000:
+        return None
+    return min(number, 100.0)
+
+
+def _iso_timestamp(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        # diagnostic-expected: the percentage remains usable without a reset time.
+        return None
+    if parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(timezone.utc)
 
 
 def _timestamp(value: Any) -> datetime | None:
@@ -181,6 +213,20 @@ CLAUDE_WINDOW_LABELS = {
 }
 
 
+def _claude_window_label(window: str) -> str:
+    return CLAUDE_WINDOW_LABELS.get(window, window.replace("_", " ").title())[:160]
+
+
+def _claude_values(info: Any) -> dict[str, Any]:
+    return (
+        info
+        if isinstance(info, dict)
+        else vars(info)
+        if hasattr(info, "__dict__")
+        else {}
+    )
+
+
 def claude_quota_snapshot(
     info: Any, *, observed_at: datetime | None = None
 ) -> HarnessQuotaSnapshot | None:
@@ -191,13 +237,7 @@ def claude_quota_snapshot(
     establish the main window's percentage.
     """
 
-    values = (
-        info
-        if isinstance(info, dict)
-        else vars(info)
-        if hasattr(info, "__dict__")
-        else {}
-    )
+    values = _claude_values(info)
     used = _percent(values.get("utilization"), fraction=True)
     if used is None:
         return None
@@ -208,12 +248,115 @@ def claude_quota_snapshot(
         harness_kind=HarnessKind.CLAUDE_AGENT_SDK,
         source="claude.RateLimitEvent",
         window_id=window[:160],
-        window_label=CLAUDE_WINDOW_LABELS.get(window, window.replace("_", " ").title())[
-            :160
-        ],
+        window_label=_claude_window_label(window),
         used_percent=used,
         remaining_percent=100 - used,
         observed_at=_observed_at(observed_at),
         resets_at=_timestamp(resets_at),
         basis="vendor_utilization_fraction",
     )
+
+
+def claude_quota_snapshots(
+    info: Any, *, observed_at: datetime | None = None
+) -> list[HarnessQuotaSnapshot]:
+    """Every plan window one Claude rate-limit event reports.
+
+    The top-level utilization describes only the currently limiting window,
+    and the CLI sends it only once that window passes a warning threshold.
+    ``unifiedWindows`` carries each window's utilization on every event, so
+    an account far from its limits still reports how much it has used.
+    """
+
+    observed = _observed_at(observed_at)
+    snapshots: dict[str, HarnessQuotaSnapshot] = {}
+    top = claude_quota_snapshot(info, observed_at=observed)
+    if top is not None:
+        snapshots[top.window_id] = top
+    values = _claude_values(info)
+    raw = values.get("raw")
+    raw = raw if isinstance(raw, dict) else values
+    windows = raw.get("unifiedWindows", raw.get("unified_windows"))
+    if isinstance(windows, dict):
+        for window, entry in list(windows.items())[:16]:
+            if (
+                not isinstance(window, str)
+                or not window.strip()
+                or window in snapshots
+                or not isinstance(entry, dict)
+            ):
+                continue
+            used = _capped_percent(entry.get("utilization"), fraction=True)
+            if used is None:
+                continue
+            snapshots[window] = HarnessQuotaSnapshot(
+                harness_kind=HarnessKind.CLAUDE_AGENT_SDK,
+                source="claude.RateLimitEvent",
+                window_id=window[:160],
+                window_label=_claude_window_label(window),
+                used_percent=used,
+                remaining_percent=100 - used,
+                observed_at=observed,
+                resets_at=_timestamp(entry.get("resetsAt", entry.get("resets_at"))),
+                basis="vendor_utilization_fraction",
+            )
+    return list(snapshots.values())
+
+
+# get_usage plan windows Claude documents, in display order.
+CLAUDE_USAGE_WINDOWS = ("five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet")
+
+
+def claude_usage_snapshots(
+    payload: Any, *, observed_at: datetime | None = None
+) -> list[HarnessQuotaSnapshot]:
+    """Read the plan windows of the Claude CLI's on-demand ``get_usage`` answer.
+
+    ``rate_limits`` utilization is a percentage (0-100). A null window is one
+    the account does not have. Per-model weekly windows come from
+    ``model_scoped``. Extra usage is a separate paid allowance, not a window.
+    """
+
+    if not isinstance(payload, dict):
+        return []
+    limits = payload.get("rate_limits")
+    if not isinstance(limits, dict):
+        return []
+    observed = _observed_at(observed_at)
+    entries: list[tuple[str, str, dict[str, Any]]] = [
+        (window, _claude_window_label(window), limits[window])
+        for window in CLAUDE_USAGE_WINDOWS
+        if isinstance(limits.get(window), dict)
+    ]
+    scoped = limits.get("model_scoped")
+    if isinstance(scoped, list):
+        for entry in scoped[:8]:
+            name = entry.get("display_name") if isinstance(entry, dict) else None
+            if isinstance(name, str) and name.strip():
+                name = " ".join(name.split())[:60]
+                entries.append(
+                    (
+                        f"seven_day_model:{name.casefold()}",
+                        f"Weekly {name} limit",
+                        entry,
+                    )
+                )
+    snapshots: list[HarnessQuotaSnapshot] = []
+    for window, label, entry in entries:
+        used = _capped_percent(entry.get("utilization"))
+        if used is None:
+            continue
+        snapshots.append(
+            HarnessQuotaSnapshot(
+                harness_kind=HarnessKind.CLAUDE_AGENT_SDK,
+                source="claude.get_usage",
+                window_id=window[:160],
+                window_label=label[:160],
+                used_percent=used,
+                remaining_percent=100 - used,
+                observed_at=observed,
+                resets_at=_iso_timestamp(entry.get("resets_at")),
+                basis="vendor_used_percent",
+            )
+        )
+    return snapshots

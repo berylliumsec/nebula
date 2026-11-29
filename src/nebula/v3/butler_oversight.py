@@ -1819,7 +1819,7 @@ def butler_router(service: ButlerOversightService) -> APIRouter:
             "coverage_gaps": [
                 "Agent reporting requires a goal turn with verified provider tools; harness report adapters are not connected yet.",
                 "OpenRouter account checks require a separate management key and run after provider setup or use and manual refresh; external spending is not polled periodically.",
-                "Harness quota alerts require reported Codex or Grok account windows or numeric Claude SDK notices; missing percentages remain unavailable.",
+                "Harness quota alerts require reported Codex, Claude or Grok account windows or numeric Claude in-turn notices; missing percentages remain unavailable.",
                 "Semantic review uses a project goal's provider when background evidence sharing is permitted; unsupported runtimes and model failures produce explicit unavailable decisions. Steer and Delegate use only explicitly advertised bounded actions.",
                 "Live event push is not connected yet.",
             ],
