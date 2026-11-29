@@ -473,6 +473,13 @@ async def run_butler_action(
         guided = guided_refusal(error)
         if guided is not None:
             outcome["guided"] = guided
+        from .tool_failures import core_refusal_text
+
+        # Only a refusal Nebula raised may reach the calling Butler's model;
+        # anything else (SQL, paths, library text) stays in diagnostics.
+        reason = core_refusal_text(error)
+        if reason is not None:
+            outcome["model_reason"] = reason
     await coordination.finish_command(lease, command_id, state=state, result=outcome)
 
 
@@ -518,4 +525,11 @@ def raise_failed_change(project_name: str, result: dict[str, Any]) -> None:
             # The target refused before running the change: nothing happened.
             before_execution=guided.get("before_execution") is True,
         )
-    raise ValueError(f"{project_name} refused the change: {detail}")
+    reason = result.get("model_reason")
+    if isinstance(reason, str) and reason:
+        raise ValueError(f"{project_name} refused the change: {reason}")
+
+    class OpaqueChangeFailure(ValueError):
+        _nebula_opaque = True
+
+    raise OpaqueChangeFailure(f"{project_name} refused the change: {detail}")

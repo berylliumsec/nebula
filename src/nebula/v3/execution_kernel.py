@@ -3635,9 +3635,22 @@ def create_execution_kernel(
             headers={"Retry-After": "1"},
         )
 
+    def model_safe(exc: BaseException) -> dict[str, str] | None:
+        """Mark an answer whose detail is a refusal Nebula raised itself.
+
+        Butler's work tools call this API and show its detail to the model
+        only with this mark, so library text from inside a route stays out.
+        """
+
+        from .tool_failures import core_refusal_text
+
+        return {"X-Nebula-Model-Safe": "1"} if core_refusal_text(exc) else None
+
     @app.exception_handler(NotFoundError)
     async def not_found_handler(request: Request, exc: NotFoundError) -> JSONResponse:
-        return diagnostic_error_response(request, exc, status_code=404, detail=str(exc))
+        return diagnostic_error_response(
+            request, exc, status_code=404, detail=str(exc), headers=model_safe(exc)
+        )
 
     @app.exception_handler(ConflictError)
     async def conflict_handler(request: Request, exc: ConflictError) -> JSONResponse:
@@ -3647,6 +3660,7 @@ def create_execution_kernel(
             status_code=409,
             detail=str(exc),
             code=getattr(exc, "code", None),
+            headers=model_safe(exc),
         )
 
     @app.exception_handler(RequestValidationError)
@@ -3675,7 +3689,9 @@ def create_execution_kernel(
 
     @app.exception_handler(ValueError)
     async def value_error_handler(request: Request, exc: ValueError) -> JSONResponse:
-        return diagnostic_error_response(request, exc, status_code=422, detail=str(exc))
+        return diagnostic_error_response(
+            request, exc, status_code=422, detail=str(exc), headers=model_safe(exc)
+        )
 
     @app.exception_handler(NotebookError)
     async def notebook_error_handler(
