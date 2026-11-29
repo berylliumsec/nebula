@@ -1516,7 +1516,7 @@ HARNESS_GOAL_RETRYABLE = "goal_retryable"
 
 
 def _harness_goal_retryable_failure(error: BaseException) -> bool:
-    """A harness turn failure a running goal may retry once with a fresh turn.
+    """A harness turn failure a running goal retries with a fresh turn.
 
     Transient failures qualify: the vendor's process, pipe or socket ending
     mid-turn, an app-server that stopped answering or lost the turn, a torn
@@ -1556,7 +1556,7 @@ def _harness_goal_retryable_failure(error: BaseException) -> bool:
 
 
 def _goal_retry_armed(goal: ChatGoal, turn: ChatTurn) -> bool:
-    """Whether this failed turn left its goal running for one automatic retry."""
+    """Whether this failed turn left its goal running for an automatic retry."""
 
     retry = goal.metadata.get(GOAL_PROVIDER_RETRY)
     return (
@@ -14115,7 +14115,7 @@ class HarnessRuntimeService:
         return started == completed
 
     async def _goal_retry_candidate(self, turn: HarnessTurn, owner: ChatTurn) -> bool:
-        """Whether a failed goal turn may leave its goal running for one retry.
+        """Whether a failed goal turn may leave its goal running for a retry.
 
         Only a transient vendor failure of a chat goal turn qualifies, and only
         while Core is running and the project is not held. An operator stop
@@ -23280,7 +23280,6 @@ class HarnessRuntimeService:
                 and goal is not None
                 and goal.status == ChatGoalStatus.RUNNING
                 and goal.execution_claim_id in {None, owner.id}
-                and GOAL_PROVIDER_RETRY not in goal.metadata
             )
             now = utc_now()
             (
@@ -23317,7 +23316,7 @@ class HarnessRuntimeService:
                     metadata["usage_unknown"] = True
                 if retrying:
                     # The goal stays running; the idle-goal reconciler starts
-                    # its one continuation after a short wait.
+                    # its continuation after a short wait.
                     metadata[GOAL_PROVIDER_RETRY] = {
                         "failed_turn_id": owner.id,
                         "harness_turn_id": settled.id,
@@ -23359,7 +23358,7 @@ class HarnessRuntimeService:
                 "harnesses",
                 "harnesses.goal.transient_retry_armed",
                 "A goal's harness response failed transiently; Core continues "
-                "the goal once automatically.",
+                "the goal automatically.",
                 outcome="retrying",
                 stage="goal-auto-retry",
                 retryable=True,
