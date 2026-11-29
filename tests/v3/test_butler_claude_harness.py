@@ -5,6 +5,7 @@ Fakes only: no network, no SDK process, no vendor account.
 
 from __future__ import annotations
 
+from tests.v3.butler_goal_route import butler_goal_codex
 from tests.v3.async_test_support import (
     anyio_backend as anyio_backend,
     close_database_handles as close_database_handles,
@@ -478,7 +479,9 @@ async def _recovery_case(tmp_path):
     return store, selected, actions, ordinary, arguments
 
 
-async def test_recovery_goal_runs_on_butlers_reserved_claude_harness(tmp_path):
+async def test_claude_butlers_recovery_goal_still_runs_on_the_codex_goal_route(
+    tmp_path,
+):
     store, selected, actions, ordinary, arguments = await _recovery_case(tmp_path)
     harness = await store.create(_claude_harness(privacy={"local_only": True}))
     provider = await store.create(_anthropic())
@@ -495,24 +498,19 @@ async def test_recovery_goal_runs_on_butlers_reserved_claude_harness(tmp_path):
         ),
     )
     assert butler.harness_profile_id == harness.id
-
-    async def no_quota(*_args, **_kwargs):
-        raise AssertionError("a Claude Butler's recovery goal reads no Codex quota")
-
-    ordinary._work.harness_quota = no_quota
+    codex = await butler_goal_codex(store, ordinary._work)
 
     created = await actions.create_recovery_goal(arguments)
 
+    # Butler itself stays on Claude; every goal it creates runs on Codex
+    # gpt-6-sol with max effort and Daybreak Blue.
     goal = await store.get(ChatGoal, created["goal"]["id"])
     session = await store.get(ChatSession, goal.session_id)
-    assert session.backend == ChatBackend.HARNESS
-    assert session.harness_profile_id == harness.id
-    assert session.model == CLAUDE_MODEL
+    assert (session.harness_profile_id, session.model) == (codex.id, "gpt-6-sol")
     vendor = await store.get(HarnessSession, session.harness_session_id)
-    assert vendor.model == CLAUDE_MODEL
     options = vendor.metadata.get("runtime_options", {})
-    assert options.get("cyber_access_program") is None
-    assert options.get("reasoning_effort") is None
+    assert options.get("cyber_access_program") == "daybreakBlue"
+    assert options.get("reasoning_effort") == "max"
 
 
 async def test_recovery_goal_keeps_codex_route_when_no_butler_runtime(tmp_path):
@@ -523,7 +521,7 @@ async def test_recovery_goal_keeps_codex_route_when_no_butler_runtime(tmp_path):
         return {"state": "unavailable", "snapshots": []}
 
     ordinary._work.harness_quota = no_quota
-    # Nothing is configured, so the previous Codex-only route applies and a
-    # Claude harness that merely exists is not chosen.
+    # Butler goals run only on the Codex route; a Claude harness that merely
+    # exists is not chosen.
     with pytest.raises(ValueError, match="No authorized Codex harness"):
         await actions.create_recovery_goal(arguments)

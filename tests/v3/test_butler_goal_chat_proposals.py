@@ -20,9 +20,11 @@ from nebula.v3.domain import (
     ChatTurn,
     ChatTurnStatus,
     Engagement,
+    HarnessSession,
     ProviderProfile,
 )
 from tests.v3.async_test_support import AsyncTestClient as TestClient
+from tests.v3.butler_goal_route import butler_goal_codex, measured
 from tests.v3.test_control_assistant_work import _app
 from tests.v3.test_runtime_global_reads import AUTH
 
@@ -35,9 +37,6 @@ pytestmark = pytest.mark.anyio
 
 SPEC = {
     "title": "Triage crash logs",
-    "backend": "provider",
-    "model": "model-a",
-    "reasoning_effort": "high",
     "objective": "Triage the crash logs into a deduplicated report",
     "completion_criteria": ["A deduplicated crash report is saved"],
     "time_budget_seconds": 3600,
@@ -66,7 +65,8 @@ async def _project(store):
             metadata={"control_assistant": True, "butler_thread": True},
         )
     )
-    return project, provider, butler
+    codex = await butler_goal_codex(store)
+    return project, codex, butler
 
 
 def test_proposal_is_a_registered_background_change():
@@ -80,6 +80,7 @@ def test_proposal_is_a_registered_background_change():
 
 async def test_proposal_saves_a_draft_and_waits_for_the_operator(tmp_path):
     store, app, _ = _app(tmp_path)
+    measured(app.state.control_assistant_work)
     project, provider, butler = await _project(store)
     work = app.state.control_assistant_work
 
@@ -89,7 +90,7 @@ async def test_proposal_saves_a_draft_and_waits_for_the_operator(tmp_path):
         "nebula.work.manage",
         {
             "operation": "nebula.work.propose_goal_chat",
-            "arguments": {**SPEC, "profile_id": provider.id},
+            "arguments": dict(SPEC),
         },
         caller_session_id=butler.id,
     )
@@ -102,12 +103,16 @@ async def test_proposal_saves_a_draft_and_waits_for_the_operator(tmp_path):
     assert action["title"] == "Triage crash logs"
     assert action["objective"] == SPEC["objective"]
     assert action["completionCriteria"] == SPEC["completion_criteria"]
+    # Butler chooses no runtime: every Butler goal runs on the pinned route.
     assert action["runtime"] == {
-        "backend": "provider",
+        "backend": "harness",
         "profileId": provider.id,
-        "model": "model-a",
-        "reasoningEffort": "high",
+        "model": "gpt-6-sol",
+        "reasoningEffort": "max",
     }
+    session = await store.get(ChatSession, action["sessionId"])
+    harness = await store.get(HarnessSession, session.harness_session_id)
+    assert harness.metadata["runtime_options"]["cyber_access_program"] == "daybreakBlue"
     assert action["limits"] == {
         "timeBudgetSeconds": 3600,
         "tokenBudget": None,
@@ -158,6 +163,7 @@ async def test_proposal_saves_a_draft_and_waits_for_the_operator(tmp_path):
 
 async def test_delegate_authority_starts_the_proposal_at_once(tmp_path, monkeypatch):
     store, app, _ = _app(tmp_path)
+    measured(app.state.control_assistant_work)
     project, provider, butler = await _project(store)
     await store.create(
         ButlerAuthorityPolicy(
@@ -172,11 +178,12 @@ async def test_delegate_authority_starts_the_proposal_at_once(tmp_path, monkeypa
 
     work = app.state.control_assistant_work
     # Starting the first turn needs a live model; record the dispatch instead.
-    monkeypatch.setattr(work.chat, "dispatch_running_goal", dispatcher)
+    # Butler goals run on a Codex harness, so the harness runtime dispatches.
+    monkeypatch.setattr(work.harness, "dispatch_running_goal", dispatcher)
 
     receipt = await work.propose_goal_chat(
         project.id,
-        {**SPEC, "profile_id": provider.id},
+        dict(SPEC),
         caller_session_id=butler.id,
     )
 
@@ -193,6 +200,7 @@ async def test_delegate_authority_starts_the_proposal_at_once(tmp_path, monkeypa
 
 async def test_watch_authority_leaves_the_proposal_for_the_operator(tmp_path):
     store, app, _ = _app(tmp_path)
+    measured(app.state.control_assistant_work)
     project, provider, _butler = await _project(store)
     await store.create(
         ButlerAuthorityPolicy(
@@ -200,7 +208,7 @@ async def test_watch_authority_leaves_the_proposal_for_the_operator(tmp_path):
         )
     )
     receipt = await app.state.control_assistant_work.propose_goal_chat(
-        project.id, {**SPEC, "profile_id": provider.id}
+        project.id, dict(SPEC)
     )
     assert receipt["state"] == "proposed"
     assert receipt["client_action"]["reportsTo"] is None

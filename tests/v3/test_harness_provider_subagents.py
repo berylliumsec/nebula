@@ -27,6 +27,7 @@ from nebula.v3.domain import (
     ChatTurn,
     Engagement,
     HarnessKind,
+    HarnessCapabilities,
     HarnessModelOptions,
     HarnessProfile,
     HarnessRuntimeOption,
@@ -346,6 +347,60 @@ async def test_harness_delegates_to_harness_and_reuses_child_for_another_round(
         assert seen["first"]["subagents"][0]["report"] == "Found three routes."
         assert seen["message"]["delivery"] == "new_round"
         assert seen["second"]["subagents"][0]["report"] == "The correction is complete."
+
+    (await scenario())
+
+
+async def test_harness_child_inherits_the_parents_daybreak_access(tmp_path):
+    async def scenario() -> None:
+        store, project, harness, chat, adapter, runtime = await _setup(tmp_path)
+        harness = await store.update(
+            HarnessProfile,
+            harness.id,
+            {
+                "capabilities": HarnessCapabilities(
+                    models=["gpt-test"],
+                    model_options=[
+                        HarnessModelOptions(
+                            model="gpt-test",
+                            cyber_access_programs=["daybreakBlue"],
+                        )
+                    ],
+                )
+            },
+            expected_revision=harness.revision,
+        )
+        seen: dict = {}
+
+        async def script(connection: ScriptedConnection, prompt: str) -> str:
+            if "Probe the parser" in prompt:
+                return "Probed."
+            seen["started"] = _payload(
+                await connection.call("subagent.start", task="Probe the parser")
+            )
+            _payload(await connection.call("subagent.wait"))
+            return "Done."
+
+        adapter.script = script
+        _, _, turn = await runtime.prepare_chat(
+            engagement_id=project.id,
+            profile_id=harness.id,
+            model="gpt-test",
+            prompt="Delegate the probe.",
+            chat_session_id=None,
+            harness_session_id=None,
+            mcp_server_ids=[],
+            provider_subagent={"harness_profile_id": harness.id, "model": "gpt-test"},
+            harness_cyber_access_program="daybreakBlue",
+        )
+        await (await runtime.start_chat_turn(turn.id))
+        record = await store.get(ChatSubagent, seen["started"]["subagent_id"])
+        child = await store.get(ChatSession, record.child_session_id)
+        vendor = await store.get(HarnessSession, child.harness_session_id)
+        # Without it Codex's cybersecurity filter can pause the child's work.
+        assert vendor.metadata["runtime_options"]["cyber_access_program"] == (
+            "daybreakBlue"
+        )
 
     (await scenario())
 

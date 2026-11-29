@@ -86,7 +86,11 @@ from .domain import (
     ToolCallOrigin,
     message_is_replaced,
 )
-from .harnesses import HarnessRuntimeService, _session_native_capabilities
+from .harnesses import (
+    HarnessConfigurationError,
+    HarnessRuntimeService,
+    _session_native_capabilities,
+)
 from .mcp import usable_mcp_tools
 from .native_hooks import discover_native_hooks
 from .settings_assistant_tools import model_choices
@@ -763,14 +767,31 @@ CREATE_GOAL_SCHEMA: dict[str, Any] = {
     "properties": {**CHAT_TARGET_SCHEMA["properties"], **GOAL_CREATE_FIELDS},
     "required": ["session_id", "objective", "completion_criteria"],
 }
+# Every goal Butler creates runs on this Codex route: the model, effort and
+# cyber access the operator's research needs. Without Daybreak Blue, Codex's
+# cybersecurity filter pauses the goal; other models were picked by default.
+BUTLER_GOAL_MODEL = "gpt-6-sol"
+BUTLER_GOAL_EFFORT = "max"
+BUTLER_GOAL_CYBER_ACCESS = "daybreakBlue"
+BUTLER_GOAL_ROUTE_TEXT = (
+    f"Codex {BUTLER_GOAL_MODEL} with {BUTLER_GOAL_EFFORT} effort and Daybreak Blue"
+)
+_BUTLER_GOAL_RUNTIME_FIELDS = frozenset(
+    {
+        "backend",
+        "profile_id",
+        "model",
+        "reasoning_effort",
+        "harness_reasoning_effort",
+        "harness_service_tier",
+        "harness_cyber_access_program",
+    }
+)
 START_GOAL_CONVERSATION_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
     "properties": {
         **GOAL_CREATE_FIELDS,
-        "backend": {"type": "string", "enum": ["provider", "harness"]},
-        "profile_id": {"type": "string", "minLength": 1, "maxLength": 200},
-        "model": {"type": "string", "minLength": 1, "maxLength": 500},
         "tools_enabled": {"type": "boolean"},
         "planning_enabled": {"type": "boolean"},
         "mcp_server_ids": {
@@ -779,17 +800,6 @@ START_GOAL_CONVERSATION_SCHEMA: dict[str, Any] = {
             "maxItems": 64,
         },
         "mcp_context_mode": CHAT_SETTINGS_FIELDS["mcp_context_mode"],
-        "reasoning_effort": {
-            "type": "string",
-            "enum": ["none", "minimal", "low", "medium", "high", "xhigh"],
-            "description": "Provider-only reasoning effort. For a harness, use harness_reasoning_effort instead.",
-        },
-        "harness_reasoning_effort": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 100,
-            "description": "Harness-only reasoning effort. Choose an effort advertised for the selected model; Codex may advertise max.",
-        },
         "allow_subagents": {"type": "boolean"},
         "allow_agent_messaging": {"type": "boolean"},
         "max_active_subagents": {"type": "integer", "minimum": 1, "maximum": 100},
@@ -1036,10 +1046,6 @@ def _chat_kind(session: ChatSession) -> str:
     return "main"
 
 
-
-
-
-
 def _error_detail(response: Any, fallback: str) -> str:
     """Core's own refusal text from an API error body, not its whole envelope.
 
@@ -1055,12 +1061,16 @@ def _error_detail(response: Any, fallback: str) -> str:
     if isinstance(detail, str):
         return detail
     if isinstance(detail, list):
-        return "; ".join(
-            f"{'.'.join(str(part) for part in item.get('loc', []))}: {item.get('msg')}"
-            for item in detail[:5]
-            if isinstance(item, dict)
-        ) or fallback
+        return (
+            "; ".join(
+                f"{'.'.join(str(part) for part in item.get('loc', []))}: {item.get('msg')}"
+                for item in detail[:5]
+                if isinstance(item, dict)
+            )
+            or fallback
+        )
     return fallback
+
 
 def goal_precondition_refusal(response: Any) -> Exception | None:
     """A goal API 409 that Core raised before writing, worded for the agent.
@@ -1099,6 +1109,7 @@ def goal_precondition_refusal(response: Any) -> Exception | None:
         before_execution=True,
     )
 
+
 def goal_revision_changed(expected: Any, current: int, verb: str) -> Exception:
     """Refuse a goal change read at an older revision, before anything runs.
 
@@ -1131,6 +1142,7 @@ def goal_revision_changed(expected: Any, current: int, verb: str) -> Exception:
         before_execution=True,
     )
 
+
 def completion_refusal(why: str) -> Exception:
     """Core's refusal of Butler's ``complete``, with the route that unblocks it.
 
@@ -1160,6 +1172,7 @@ def completion_refusal(why: str) -> Exception:
         ),
         before_execution=True,
     )
+
 
 class ControlAssistantWork:
     def __init__(
@@ -2399,7 +2412,17 @@ class ControlAssistantWork:
         self, project_id: str, arguments: dict[str, Any], **extra: Any
     ) -> GoalConversationCreate:
         (await self._project(project_id))
-        backend, profile_id, model = await self._runtime(arguments)
+        chosen = sorted(_BUTLER_GOAL_RUNTIME_FIELDS & arguments.keys())
+        if chosen:
+            raise ValueError(
+                f"Core runs every Butler goal on {BUTLER_GOAL_ROUTE_TEXT}; "
+                f"omit {', '.join(chosen)}"
+            )
+        preferred = arguments.get("preferred_harness_id")
+        profile = await self.butler_goal_harness(
+            project_id, preferred if isinstance(preferred, str) else None
+        )
+        allow_subagents = arguments.get("allow_subagents") is True
         fields = {
             key: value
             for key, value in arguments.items()
@@ -2411,11 +2434,20 @@ class ControlAssistantWork:
             raise ValueError("tools_enabled must be true or false")
         body = GoalConversationCreate(
             engagement_id=project_id,
-            backend=ChatBackend(backend),
-            provider_id=profile_id if backend == "provider" else None,
-            harness_profile_id=profile_id if backend == "harness" else None,
-            model=model,
+            backend=ChatBackend.HARNESS,
+            harness_profile_id=profile.id,
+            model=BUTLER_GOAL_MODEL,
+            harness_reasoning_effort=BUTLER_GOAL_EFFORT,
+            harness_cyber_access_program=BUTLER_GOAL_CYBER_ACCESS,
             tools_enabled=enabled,
+            **(
+                {
+                    "subagent_harness_id": profile.id,
+                    "subagent_model": BUTLER_GOAL_MODEL,
+                }
+                if allow_subagents
+                else {}
+            ),
             **extra,
             **{
                 key: value
@@ -2425,14 +2457,10 @@ class ControlAssistantWork:
                     "planning_enabled",
                     "mcp_server_ids",
                     "mcp_context_mode",
-                    "reasoning_effort",
                     "allow_subagents",
                     "allow_agent_messaging",
                     "max_active_subagents",
                     "subagent_reasoning_effort",
-                    "harness_reasoning_effort",
-                    "harness_service_tier",
-                    "harness_cyber_access_program",
                     "butler_recovery_case_id",
                     "butler_recovery_source_goal_id",
                 }
@@ -2440,6 +2468,84 @@ class ControlAssistantWork:
             **goal.model_dump(),
         )
         return body
+
+    async def butler_goal_harness(
+        self, project_id: str, preferred_id: str | None = None
+    ) -> HarnessProfile:
+        """The Codex account a Butler goal runs on.
+
+        It must advertise ``gpt-6-sol`` with max effort and Daybreak Blue, may
+        work with gateway tools in this project, and have confirmed included
+        usage or credits. Butler's own account is preferred on a tie;
+        ``preferred_id`` defaults to the project's newest Butler chat.
+        """
+
+        from .butler_global_capabilities import measured_harness_capacity
+
+        if preferred_id is None:
+            butler_sessions = [
+                session
+                async for session in self.store.iter_readable_entities(
+                    ChatSession, engagement_id=project_id
+                )
+                if session.metadata.get("control_assistant") is True
+                and not session.metadata.get("archived_at")
+                and not session.parent_session_id
+            ]
+            preferred_id = (
+                max(
+                    butler_sessions, key=lambda session: session.created_at
+                ).harness_profile_id
+                if butler_sessions
+                else None
+            )
+        profiles = sorted(
+            [item async for item in self.store.iter_readable_entities(HarnessProfile)],
+            key=lambda profile: (profile.id != preferred_id, profile.id),
+        )
+        available: list[tuple[tuple[int, float], bool, HarnessProfile]] = []
+        for profile in profiles:
+            if not profile.enabled or profile.kind != HarnessKind.CODEX_APP_SERVER:
+                continue
+            option = next(
+                (
+                    item
+                    for item in profile.capabilities.model_options
+                    if item.model == BUTLER_GOAL_MODEL
+                ),
+                None,
+            )
+            if (
+                option is None
+                or BUTLER_GOAL_MODEL not in profile.capabilities.models
+                or BUTLER_GOAL_EFFORT
+                not in {item.id for item in option.reasoning_efforts}
+                or BUTLER_GOAL_CYBER_ACCESS not in (option.cyber_access_programs or [])
+            ):
+                continue
+            try:
+                await self.harness._validate_harness_privacy(
+                    project_id,
+                    profile,
+                    [],
+                    allow_remote_mcp=profile.privacy.auto_share_tool_results,
+                    uses_gateway_tools=True,
+                )
+            except HarnessConfigurationError:
+                # diagnostic-expected: this profile cannot use gateway tools in this project; inspect the next profile.
+                continue
+            capacity = await measured_harness_capacity(self, project_id, profile.id)
+            if capacity is not None:
+                available.append((capacity, profile.id == preferred_id, profile))
+        if available:
+            return min(
+                available,
+                key=lambda item: (-item[0][0], -item[0][1], not item[1], item[2].id),
+            )[2]
+        raise ValueError(
+            "No authorized Codex harness has confirmed included usage or credits for "
+            f"{BUTLER_GOAL_ROUTE_TEXT} in this project; Butler goals run only on that route"
+        )
 
     async def _butler_may_start_goals(self, project_id: str) -> bool:
         """Whether the project's standing Butler grant covers starting goal chats.
@@ -4728,13 +4834,17 @@ _ALL_WORK_TOOLS: tuple[tuple[str, str, dict[str, Any], bool], ...] = (
     ),
     (
         "nebula.work.create_goal_conversation",
-        "Create a new main assistant chat with a draft goal in the selected project. Choose a listed runtime. Use harness_reasoning_effort for a harness, or reasoning_effort for a provider. Call goal_action to start the saved draft; creation alone does not start work.",
+        "Create a new main assistant chat with a draft goal in the selected project. Core runs every Butler goal on "
+        + BUTLER_GOAL_ROUTE_TEXT
+        + " through an authorized Codex account; you do not choose its runtime. Call goal_action to start the saved draft; creation alone does not start work.",
         START_GOAL_CONVERSATION_SCHEMA,
         False,
     ),
     (
         "nebula.work.propose_goal_chat",
-        "Propose a new goal chat when the operator asks for work to be spun up: title, listed runtime and model (harness_reasoning_effort for a harness, reasoning_effort for a provider), objective, completion_criteria, MCP tools, and limits (time_budget_seconds, token_budget, step_budget, subagents). Core saves it as a durable draft the operator starts, edits or cancels; state=proposed means nothing runs yet, so tell the operator to press Start. Under this project's Delegate or Act authority Core starts it at once and returns state=started; report that it started. Prefer this over create_goal_conversation for operator requests.",
+        "Propose a new goal chat when the operator asks for work to be spun up: title, objective, completion_criteria, MCP tools, and limits (time_budget_seconds, token_budget, step_budget, subagents). Core saves it as a durable draft the operator starts, edits or cancels; state=proposed means nothing runs yet, so tell the operator to press Start. Under this project's Delegate or Act authority Core starts it at once and returns state=started; report that it started. Prefer this over create_goal_conversation for operator requests. Core runs it on "
+        + BUTLER_GOAL_ROUTE_TEXT
+        + "; you do not choose its runtime.",
         PROPOSE_GOAL_CHAT_SCHEMA,
         False,
     ),

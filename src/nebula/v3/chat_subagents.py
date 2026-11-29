@@ -93,6 +93,7 @@ from .domain import (
     ChatTurnStatus,
     Engagement,
     HarnessProfile,
+    HarnessSession,
     ProviderProfile,
     RiskClass,
     RunStatus,
@@ -2262,6 +2263,11 @@ class SubagentService:
             plan_context = ""
         plan_context = _bounded(plan_context, 30_000)
         subagent_id = str(uuid4())
+        cyber_access = (
+            await self._inherited_cyber_access(parent_session, harness_id, model)
+            if harness_id
+            else None
+        )
         harness_session = (
             (
                 await self.harness_runtime.create_session(
@@ -2270,6 +2276,7 @@ class SubagentService:
                     model=model,
                     mcp_server_ids=mcp_server_ids,
                     reasoning_effort=effort,
+                    cyber_access_program=cyber_access,
                     tools_enabled=tools_enabled,
                     control_assistant=butler_child,
                 )
@@ -3641,6 +3648,39 @@ class SubagentService:
         return update.output
 
     # -- harness parents ---------------------------------------------------
+
+    async def _inherited_cyber_access(
+        self, parent: ChatSession, harness_id: str, model: str
+    ) -> str | None:
+        """The parent's Codex cyber access, when the child's model offers it.
+
+        A goal on Daybreak Blue would otherwise start children on automatic
+        access, which Codex's cybersecurity filter can pause.
+        """
+
+        if not parent.harness_session_id:
+            return None
+        try:
+            parent_harness = await self.store.get(
+                HarnessSession, parent.harness_session_id
+            )
+        except NotFoundError:
+            # diagnostic-expected: a parent whose harness session is gone has no choice to pass on.
+            return None
+        options = parent_harness.metadata.get("runtime_options")
+        program = (
+            options.get("cyber_access_program") if isinstance(options, dict) else None
+        )
+        if not isinstance(program, str) or program in {"", "automatic"}:
+            return None
+        child = await self.store.get(HarnessProfile, harness_id)
+        option = next(
+            (item for item in child.capabilities.model_options if item.model == model),
+            None,
+        )
+        if option is None or program not in (option.cyber_access_programs or []):
+            return None
+        return program
 
     async def validate_harness_setting(
         self,
