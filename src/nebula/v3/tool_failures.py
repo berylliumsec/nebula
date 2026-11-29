@@ -15,7 +15,7 @@ from jsonschema.exceptions import ValidationError
 from .diagnostics import get_diagnostics, record_diagnostic
 from .mcp import McpProbeError
 from .redaction import redact_text, sanitize_display_text
-from .storage import ConflictError, ModelSafeConflict, RevisionConflict
+from .storage import ConflictError, ModelSafeConflict, NotFoundError, RevisionConflict
 from .tool_results import ToolOutputQueryError
 from .tools import (
     BudgetExhausted,
@@ -424,7 +424,8 @@ def tool_failure(
     elif isinstance(error, ConflictError):
         # Not a revision change: the call conflicts with what Core holds (a
         # reference that does not match, a state that forbids it). Its text
-        # may name private records, so it is not shown.
+        # may name private records, so it is not shown here; only Butler's
+        # own tools add Core's reason (butler_refusal_reason).
         problem = (
             "The call conflicts with the current state of the item it names, "
             "or one of its references does not match that item."
@@ -501,6 +502,9 @@ def tool_failure(
             "Check the operation state before choosing another action. "
             "Give the diagnostic reference to the operator if the failure persists."
         )
+    reason = butler_refusal_reason(spec, error)
+    if reason is not None:
+        problem = f"{problem} Core's reason: {reason}"
     schema_bytes = json.dumps(spec.input_schema, sort_keys=True, default=str).encode()
     schema_reference = (
         f"{spec.name}@{spec.version}:sha256:{hashlib.sha256(schema_bytes).hexdigest()}"
@@ -604,6 +608,98 @@ def tool_failure(
         if error.route_to:
             result["use_instead"] = list(error.route_to)
     return _fit_failure(result)
+
+
+# Butler's own tool surface. Its refusals are Core's wording about Core state,
+# and Butler already holds Core-wide read access, so hiding them only leaves
+# Butler guessing; other agents' tools keep the opaque envelope.
+BUTLER_TOOL_PREFIXES = (
+    "nebula.capabilities.",
+    "nebula.work.",
+    "nebula.global.",
+    "nebula.supervisor.",
+)
+
+
+def _raised_by_core(error: BaseException) -> bool:
+    """Whether Nebula's own code raised ``error`` with an explicit ``raise``.
+
+    The innermost frame must be in nebula/v3 and stopped on a raise
+    instruction: an error from a C builtin called there (``int(value)``)
+    reports the calling frame too, and its message can echo stored data.
+    """
+
+    import dis
+
+    trace = error.__traceback__
+    if trace is None:
+        return False
+    while trace.tb_next is not None:
+        trace = trace.tb_next
+    code = trace.tb_frame.f_code
+    if "nebula/v3/" not in code.co_filename.replace("\\", "/"):
+        return False
+    try:
+        opname = dis.opname[code.co_code[trace.tb_lasti]]
+    except IndexError:
+        # diagnostic-expected: an offset outside the code is not a raise.
+        return False
+    return opname in {"RAISE_VARARGS", "RERAISE"}
+
+
+def core_refusal_text(error: BaseException) -> str | None:
+    """The model-safe text of a refusal Nebula raised, if ``error`` is one.
+
+    Only refusal types raised explicitly by Nebula code qualify; library
+    errors, guided refusals (already worded), timeouts, transport failures
+    and errors marked opaque do not. The text is redacted and bounded.
+    """
+
+    if getattr(error, "_nebula_opaque", False) or isinstance(
+        error,
+        (
+            GuidedToolError,
+            CapabilityInputError,
+            ModelSafeConflict,
+            PolicyDenied,
+            ProjectHookPolicyDenied,
+            McpProbeError,
+            ToolLimitReached,
+            CapacityReached,
+            BudgetExhausted,
+            TimeoutError,
+            KeyError,
+        ),
+    ):
+        return None
+    # An OS failure is transport, not a refusal; PermissionError is Core's
+    # own denial and is kept.
+    if isinstance(error, OSError) and not isinstance(error, PermissionError):
+        return None
+    if not isinstance(
+        error, (ValueError, PermissionError, LookupError, ConflictError, NotFoundError)
+    ):
+        return None
+    if not _raised_by_core(error):
+        return None
+    text = " ".join(str(error).split())
+    if not text:
+        return None
+    return sanitize_display_text(redact_text(text))[:500]
+
+
+def butler_refusal_reason(spec: ToolSpec, error: BaseException) -> str | None:
+    """Core's refusal text for Butler's own tools; ``None`` for any other tool.
+
+    Butler's surface already reads across Core (and in production holds an
+    unrestricted shell), so Core's own wording about Core state is shown to
+    it; other agents' tools keep the opaque envelope, where conflict and
+    not-found text may name records the caller cannot read.
+    """
+
+    if not spec.name.startswith(BUTLER_TOOL_PREFIXES):
+        return None
+    return core_refusal_text(error)
 
 
 def _model_text(value: str, maximum_bytes: int) -> str:

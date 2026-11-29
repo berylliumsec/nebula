@@ -1039,6 +1039,29 @@ def _chat_kind(session: ChatSession) -> str:
 
 
 
+
+def _error_detail(response: Any, fallback: str) -> str:
+    """Core's own refusal text from an API error body, not its whole envelope.
+
+    A validation list keeps each entry's location and message, never the
+    submitted input it would otherwise echo.
+    """
+
+    try:
+        detail = response.json().get("detail")
+    except (ValueError, AttributeError):
+        # diagnostic-expected: a non-JSON error body shows no text.
+        return fallback
+    if isinstance(detail, str):
+        return detail
+    if isinstance(detail, list):
+        return "; ".join(
+            f"{'.'.join(str(part) for part in item.get('loc', []))}: {item.get('msg')}"
+            for item in detail[:5]
+            if isinstance(item, dict)
+        ) or fallback
+    return fallback
+
 def goal_precondition_refusal(response: Any) -> Exception | None:
     """A goal API 409 that Core raised before writing, worded for the agent.
 
@@ -4423,7 +4446,16 @@ class ControlAssistantWork:
             refused = goal_precondition_refusal(response)
             if refused is not None:
                 raise refused
-            raise ValueError(
+            if response.headers.get("X-Nebula-Model-Safe") == "1":
+                raise ValueError(
+                    f"Core rejected the work action ({response.status_code}): "
+                    f"{_error_detail(response, '')[:500]}"
+                )
+
+            class OpaqueWorkActionFailure(ValueError):
+                _nebula_opaque = True
+
+            raise OpaqueWorkActionFailure(
                 f"Core rejected the work action ({response.status_code}): {detail[:500]}"
             )
         return response.json() if response.content else {}
