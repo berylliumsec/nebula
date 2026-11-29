@@ -1,7 +1,9 @@
 # Harness failover at usage limits
 
-A Codex or Claude harness chat that stops at a usage or rate limit continues on
-the other harness. The chat stays there; the operator moves it back.
+A Claude harness chat that stops at a usage or rate limit continues on another
+Claude account (profile). A Codex chat that stops at a limit also continues on
+Claude. Codex is never a failover target: the operator keeps Codex for
+independent review. The chat stays where it moved; the operator moves it back.
 
 ## Setting
 
@@ -13,8 +15,11 @@ default:
 | `codex` | `gpt-6-sol`, effort `medium`, cyber access `daybreakBlue` | `gpt-6-sol`, effort `low` |
 | `claude` | `claude-sonnet-5-5`, effort `medium` | `claude-sonnet-5-5`, effort `low` |
 
-Each target may name a `harness_profile_id`. Without one, Core picks the first
-eligible profile of that kind by name. The setting is read and written through
+Only the `claude` target is used. The `codex` entry remains in the setting for
+compatibility but is never chosen. The Claude target may name a
+`harness_profile_id`. Without one, Core picks the first eligible Claude profile
+by name, other than the limited one. A configured profile that is the limited
+one is refused with that reason. The setting is read and written through
 `GET`/`PATCH /api/v1/engagements/{id}/assistant-defaults` and Butler's
 `nebula.work.set_assistant_defaults`.
 
@@ -46,8 +51,8 @@ The target profile must:
   because nobody is present to confirm sharing for the unattended continuation.
 
 A profile whose last turn stopped at a limit is not verified, so a spent
-account is never chosen. When no profile of the other kind exists, nothing is
-recorded.
+account is never chosen, and the limited profile itself is skipped. When no
+other Claude profile exists, nothing is recorded.
 
 ## Switch and continuation
 

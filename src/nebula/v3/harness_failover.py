@@ -1,10 +1,11 @@
-"""Move a harness chat to the other harness when one stops at a usage limit.
+"""Move a harness chat to another Claude account when one stops at a usage limit.
 
-A Codex chat turn that stops at a usage or rate limit continues on the
-project's Claude failover runtime, and a Claude turn on its Codex runtime
-(``AssistantDefaults.harness_failover``, on by default). The chat stays on the
-harness it moved to; the operator moves it back. See
-docs/design/harness-failover.md.
+A Claude chat turn that stops at a usage or rate limit continues on another
+Claude profile with the project's Claude failover runtime
+(``AssistantDefaults.harness_failover``, on by default). A Codex chat turn that
+stops at a limit also continues on Claude. Codex is never a failover target:
+the operator keeps Codex for independent review. The chat stays on the account
+it moved to; the operator moves it back. See docs/design/harness-failover.md.
 
 Rules:
 
@@ -55,9 +56,10 @@ TURN_MARK = "harness_failover_of"
 EVENT_TYPE = "chat.harness_failover"
 EVENT_LIMIT = 20
 
+# Where a limited chat continues: always on Claude. Codex is review-only.
 _PAIR = {
     HarnessKind.CODEX_APP_SERVER: HarnessKind.CLAUDE_AGENT_SDK,
-    HarnessKind.CLAUDE_AGENT_SDK: HarnessKind.CODEX_APP_SERVER,
+    HarnessKind.CLAUDE_AGENT_SDK: HarnessKind.CLAUDE_AGENT_SDK,
 }
 _LABEL = {
     HarnessKind.CODEX_APP_SERVER: "Codex",
@@ -70,7 +72,7 @@ def failover_instruction(source: str, target: str, model: str) -> str:
 
     return (
         f"{source} stopped at a usage or rate limit, so Core moved this chat to "
-        f"{target} ({model}). Review the conversation so far and continue the "
+        f"{target}, {model}. Review the conversation so far and continue the "
         "last request from where it stopped. Do not repeat work that already "
         "finished."
     )
@@ -136,6 +138,8 @@ async def pick_fallback(
     """
 
     if runtime.harness_profile_id:
+        if runtime.harness_profile_id == limited.id:
+            return None, f"the failover profile is {limited.name}, which is the one limited"
         try:
             profile = await store.get(HarnessProfile, runtime.harness_profile_id)
         except NotFoundError:
@@ -148,7 +152,7 @@ async def pick_fallback(
     problems: list[str] = []
     candidates: list[HarnessProfile] = []
     async for profile in store.iter_readable_entities(HarnessProfile):
-        if profile.kind != kind:
+        if profile.kind != kind or profile.id == limited.id:
             continue
         problem = fallback_problem(profile, runtime, limited)
         if problem:
@@ -329,9 +333,9 @@ async def run_turn_on_other_harness(runtime: Any, harness_turn_id: str) -> bool:
                 **entry,
                 "action": "exhausted",
                 "summary": (
-                    f"{source} also stopped at a usage or rate limit after Core moved "
-                    "this chat from the other harness. Both harnesses are limited; "
-                    "the chat waits for the operator."
+                    f"{source} ({limited.name}) also stopped at a usage or rate limit "
+                    "after Core moved this chat from another account. Both accounts "
+                    "are limited; the chat waits for the operator."
                 ),
             },
         )
@@ -405,7 +409,9 @@ async def run_turn_on_other_harness(runtime: Any, harness_turn_id: str) -> bool:
             ),
         },
     )
-    instruction = failover_instruction(source, target, target_runtime.model)
+    instruction = failover_instruction(
+        f"{source} ({limited.name})", f"{target} ({profile.name})", target_runtime.model
+    )
     if goal is not None:
         goals = ChatGoalService(store)
         goal = await goals.get(session.id)
