@@ -554,13 +554,20 @@ def closure_request_limit(environ: Mapping[str, str] | None = None) -> int:
     return value if value >= 1 else DEFAULT_CLOSURE_REQUESTS_PER_DAY
 
 
+_UNCOUNTED_OUTCOMES = frozenset({"rate_limited", "open_must_dos"})
+
+
 def closure_requests_in_window(goal: ChatGoal, now: datetime) -> int:
-    """Counted closure requests in the window; rate-limited refusals do not count."""
+    """Counted closure requests in the window.
+
+    Rate-limited refusals do not count, and neither do the ``open_must_dos``
+    refusals of older Cores: they held no proposal and reached no reviewer.
+    """
 
     since = now - CLOSURE_WINDOW
     count = 0
     for entry in goal.metadata.get(CLOSURE_REQUESTS_KEY) or []:
-        if not isinstance(entry, dict) or entry.get("outcome") == "rate_limited":
+        if not isinstance(entry, dict) or entry.get("outcome") in _UNCOUNTED_OUTCOMES:
             continue
         try:
             at = datetime.fromisoformat(str(entry.get("at")))
@@ -610,8 +617,11 @@ def closure_request_refusal(
 ) -> tuple[str, str] | None:
     """Why the goal's own closure request is refused, or None.
 
-    Returns ``(outcome, reason)``; outcome is ``rate_limited``,
-    ``forged_signoff`` or ``open_must_dos``.
+    Returns ``(outcome, reason)``; outcome is ``rate_limited`` or
+    ``forged_signoff``. Open must-dos do not refuse the request: the goal's
+    agent answers them with evidence, so Core holds the completion for an
+    independent closure review (``agent_completion_changes``), which alone can
+    close them.
     """
 
     allowed = closure_request_limit() if limit is None else limit
@@ -629,15 +639,6 @@ def closure_request_refusal(
             "the completion proposal claims a supervisor or reviewer sign-off or "
             "verdict, which only Core's independent reviewer can record; remove "
             "these lines: " + " | ".join(flagged[:5]),
-        )
-    pending = open_must_dos(goal)
-    if pending:
-        return (
-            "open_must_dos",
-            "the independent review left open must-dos: "
-            + "; ".join(
-                f"{item['id']}: {item.get('text', '')[:200]}" for item in pending[:10]
-            ),
         )
     return None
 

@@ -11,7 +11,11 @@ from uuid import NAMESPACE_URL, uuid5
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
-from .butler_review_gating import closure_request_refusal, record_closure_request
+from .butler_review_gating import (
+    closure_request_refusal,
+    open_must_dos,
+    record_closure_request,
+)
 from .chat_goal_addenda import GOAL_READ_TOOL_NAME, read_goal_page
 from .chat_goals import ChatGoalService
 from .goal_operator_requests import (
@@ -110,6 +114,12 @@ def accepted_goal_completion(
     return None
 
 
+def completion_held_for_review(goal: ChatGoal) -> bool:
+    """Whether an agent's accepted completion is held for closure review."""
+
+    return goal.completion_requires_review or bool(open_must_dos(goal))
+
+
 def agent_completion_changes(
     goal: ChatGoal,
     proposal: GoalCompletionProposal,
@@ -120,9 +130,12 @@ def agent_completion_changes(
     """The goal changes an agent's accepted completion applies.
 
     Without closure review the goal completes on the agent's own report. A
-    goal that requires review stops blocked instead, holding the proposal for
-    the operator or Butler to approve or send back; nothing continues it.
-    Ownership fields are left to the caller, which knows the claim it holds.
+    goal that requires review, or that still has open review must-dos, stops
+    blocked instead, holding the proposal for the operator or Butler to
+    approve or send back; nothing continues it. Holding never closes a
+    must-do: only an independent review, a verified artifact or the operator
+    can. Ownership fields are left to the caller, which knows the claim it
+    holds.
     """
 
     evidence = [
@@ -133,7 +146,7 @@ def agent_completion_changes(
         "active_since": None,
         "elapsed_seconds": goal.active_elapsed_seconds(now),
     }
-    if not goal.completion_requires_review:
+    if not completion_held_for_review(goal):
         return {
             **stopped,
             "status": ChatGoalStatus.COMPLETED,
@@ -164,11 +177,13 @@ async def _gate_closure_request(
     turn_id: str,
     proposal: GoalCompletionProposal,
 ) -> None:
-    """Rate-limit, sign-off and must-do checks on the goal's own closure request.
+    """Rate-limit and sign-off checks on the goal's own closure request.
 
     Every request is recorded in ``metadata["closure_requests"]`` with its
     outcome. A proposal that claims a supervisor or reviewer sign-off is
-    rejected outright: only Core's independent reviewer records approval.
+    rejected outright: only Core's independent reviewer records approval. A
+    goal with open review must-dos is not refused; its completion is held for
+    closure review (``held_open_must_dos``) so a reviewer judges the evidence.
     """
 
     now = utc_now()
@@ -180,7 +195,13 @@ async def _gate_closure_request(
     entry: dict[str, Any] = {
         "at": now.isoformat(),
         "turn_id": turn_id,
-        "outcome": refusal[0] if refusal else "accepted",
+        "outcome": (
+            refusal[0]
+            if refusal
+            else "held_open_must_dos"
+            if open_must_dos(goal)
+            else "accepted"
+        ),
     }
     if refusal:
         entry["reason"] = refusal[1][:1_000]
@@ -252,15 +273,20 @@ class GoalCompletionBroker:
             "state": "pending_final_answer",
             "next_action": "Give the operator a concise final answer. Core will save the goal and answer together.",
         }
-        if goal.completion_requires_review:
+        if completion_held_for_review(goal):
+            why = (
+                "This goal requires closure review"
+                if goal.completion_requires_review
+                else "This goal still has open review must-dos"
+            )
             output.update(
                 {
                     "state": "pending_closure_review",
                     "next_action": (
-                        "Give the operator a concise final answer. This goal "
-                        "requires closure review: Core will hold it with your "
-                        "summary and evidence until the operator or Butler "
-                        "approves the completion or sends it back. Do not "
+                        f"Give the operator a concise final answer. {why}: Core "
+                        "will hold it with your summary and evidence for an "
+                        "independent closure review, which approves the "
+                        "completion or sends it back with must-dos. Do not "
                         "describe the goal as complete."
                     ),
                 }

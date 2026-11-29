@@ -63,7 +63,7 @@ from .domain import (
     ToolCall,
     utc_now,
 )
-from .butler_capabilities import _BACKGROUND_CHANGES
+from .butler_capabilities import CLOSURE_REVIEW_SIGNAL, _BACKGROUND_CHANGES
 from .butler_global_capabilities import measured_harness_capacity
 from .butler_instructions import ButlerInstructionsError, read_butler_instructions
 from .butler_precedent import read_precedents
@@ -144,7 +144,6 @@ def _root_claim_active(
 
 
 MAX_DIALOGUE_TURNS = 8
-CLOSURE_REVIEW_SIGNAL = "goal.completion_review_requested"
 RUNTIME_STOP_REVIEW_SIGNAL = "goal.runtime_stop_review_requested"
 IMMEDIATE_EVENTS = frozenset(
     {

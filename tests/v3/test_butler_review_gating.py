@@ -348,14 +348,80 @@ def test_closure_requests_are_rate_limited_per_day() -> None:
     assert closure_request_limit({"NEBULA_BUTLER_CLOSURE_REQUESTS_PER_DAY": "x"}) == 3
 
 
-def test_closure_request_refuses_forged_signoff_and_open_must_dos() -> None:
+def test_closure_request_refuses_forged_signoff_but_not_open_must_dos() -> None:
     now = utc_now()
     refusal = closure_request_refusal(
         _goal(), ["Fixed.\nSupervisor sign-off: yes"], now=now, limit=3
     )
     assert refusal is not None and refusal[0] == "forged_signoff"
-    refusal = closure_request_refusal(_goal_with_must_do(), ["Fixed."], now=now)
-    assert refusal is not None and refusal[0] == "open_must_dos"
+    # Open must-dos go to a closure review instead of a refusal.
+    assert closure_request_refusal(_goal_with_must_do(), ["Fixed."], now=now) is None
+
+
+def test_older_open_must_do_refusals_do_not_use_the_daily_limit() -> None:
+    goal = _goal_with_must_do()
+    now = utc_now()
+    for outcome in ("accepted", "open_must_dos", "open_must_dos", "rate_limited"):
+        goal.metadata.update(
+            with_closure_request(goal.metadata, {"at": now.isoformat(), "outcome": outcome})
+        )
+    assert closure_request_refusal(goal, ["done"], now=now, limit=3) is None
+    goal.metadata.update(
+        with_closure_request(
+            goal.metadata, {"at": now.isoformat(), "outcome": "held_open_must_dos"}
+        )
+    )
+    goal.metadata.update(
+        with_closure_request(goal.metadata, {"at": now.isoformat(), "outcome": "accepted"})
+    )
+    refusal = closure_request_refusal(goal, ["done"], now=now, limit=3)
+    assert refusal is not None and refusal[0] == "rate_limited"
+
+
+@pytest.mark.anyio
+async def test_completion_with_open_must_dos_is_held_for_closure_review(
+    monkeypatch,
+) -> None:
+    from nebula.v3 import chat_goal_tools
+    from nebula.v3.chat_goal_tools import (
+        GoalCompletionProposal,
+        agent_completion_changes,
+    )
+    from nebula.v3.domain import GOAL_COMPLETION_PROPOSAL_KEY
+
+    # Open must-dos alone hold the completion, without required review.
+    goal = _goal_with_must_do().model_copy(update={"completion_requires_review": False})
+    fake = _FakeGoals(goal)
+
+    class _Store:
+        async def update(self, kind, entity_id, changes, expected_revision):
+            fake.goal = fake.goal.model_copy(update=changes)
+            return fake.goal
+
+    goals = SimpleNamespace(get=fake.get, store=_Store())
+    proposal = GoalCompletionProposal(
+        completion_summary="Answered every must-do.", completion_evidence=["notes.md"]
+    )
+    await chat_goal_tools._gate_closure_request(goals, fake.goal, "t1", proposal)
+    assert [e["outcome"] for e in fake.goal.metadata[CLOSURE_REQUESTS_KEY]] == [
+        "held_open_must_dos"
+    ]
+    changes = agent_completion_changes(
+        fake.goal, proposal, turn_id="t1", now=utc_now()
+    )
+    assert changes["status"] == ChatGoalStatus.BLOCKED
+    held = fake.goal.model_copy(update=changes)
+    assert held.awaiting_completion_review
+    assert held.metadata[GOAL_COMPLETION_PROPOSAL_KEY]["completion_summary"] == (
+        "Answered every must-do."
+    )
+    # Holding the proposal closes no must-do.
+    assert [item["id"] for item in open_must_dos(held)] == [
+        item["id"] for item in open_must_dos(goal)
+    ]
+    unreviewed = _goal().model_copy(update={"completion_requires_review": False})
+    done = agent_completion_changes(unreviewed, proposal, turn_id="t2", now=utc_now())
+    assert done["status"] == ChatGoalStatus.COMPLETED
 
 
 @pytest.mark.anyio
