@@ -1969,3 +1969,40 @@ async def test_a_security_relevant_profile_change_still_parks_a_follow_up(
 
 
 pytestmark = pytest.mark.anyio
+
+
+async def test_dispatch_starts_the_turn_when_a_note_retires_on_the_way(tmp_path):
+    """Starting the turn retires a superseded note, which saves the goal.
+
+    The turn save then compared against the goal read before that save and
+    refused it as changed; the dispatcher swallowed the conflict, so a
+    resume answered success and started no turn.
+    """
+
+    from nebula.v3.chat_goals import GoalNoteCreate
+
+    store, _engagement, _profile, _mcp, _adapter, runtime = await _runtime(tmp_path)
+    goals = ChatGoalService(store, runtime)
+    created = await _new_goal(goals, step_budget=None)
+    session_id = created.session.id
+    await goals.add_note(
+        session_id,
+        GoalNoteCreate(
+            text="Hold the first approach.",
+            author="butler",
+            release_condition={"kind": "until_note_superseded"},
+        ),
+    )
+    await goals.add_note(
+        session_id, GoalNoteCreate(text="Try the second approach.", author="butler")
+    )
+    goal = await goals.get(session_id)
+    await goals.write(
+        session_id, GoalWrite(expected_revision=goal.revision, action="start")
+    )
+    turn_id = await runtime.dispatch_running_goal(session_id, "Resume this goal")
+    assert turn_id is not None
+    assert any(
+        turn.id == turn_id
+        for turn in await store.list_session_entities(ChatTurn, session_id)
+    )

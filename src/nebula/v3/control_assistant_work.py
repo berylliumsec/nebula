@@ -2709,7 +2709,20 @@ class ControlAssistantWork:
             await record_butler_steering(
                 self.store, self.goals.get, session.id, body.action
             )
-        return await self.goal_detail(project_id, session.id)
+        detail = await self.goal_detail(project_id, session.id)
+        if body.action in {"start", "resume"}:
+            # The goal API answers success once the goal is running, whether
+            # or not its turn started; say which, so Butler checks instead of
+            # reporting work that is not running.
+            started = await self.chat.pending_turn(session.id) is not None
+            detail["turn_started"] = started
+            if not started:
+                detail["turn_note"] = (
+                    "The goal is running but no turn has started yet. Read the "
+                    "goal again shortly; Core's idle-goal pass continues it, or "
+                    "pauses it if its last turn ended interrupted."
+                )
+        return detail
 
     async def handoff_goal(
         self, project_id: str, arguments: dict[str, Any]

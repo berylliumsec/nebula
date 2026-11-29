@@ -7582,9 +7582,9 @@ class ChatService:
             # before the turn hears them (butler_note_release).
             from .butler_note_release import retire_released_notes
 
-            goal_progress = _goal_progress_block(
-                await retire_released_notes(self.store, goal)
-            )
+            # Retiring a note saves the goal; later writes use the saved copy.
+            goal = await retire_released_notes(self.store, goal)
+            goal_progress = _goal_progress_block(goal)
             instructions += _goal_time_instruction(goal, utc_now())
         project_instructions = (
             None if side_chat else (await self._project_instructions(engagement_id))
