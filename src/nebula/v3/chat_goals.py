@@ -1169,9 +1169,8 @@ class ChatGoalService:
                 GOAL_RUNTIME_STOP_CONTINUES,
             }
             if not allow_pending_recovery:
-                # Only the operator's resume starts a new callback-stall
-                # streak; Core's own resume after a stall keeps the mark so
-                # a second stall pauses the goal.
+                # The operator's resume clears the callback-stall record;
+                # Core's own resume after a stall keeps it.
                 cleared.add(GOAL_CALLBACK_STALL)
             if cleared & goal.metadata.keys():
                 changes["metadata"] = {

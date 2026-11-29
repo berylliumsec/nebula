@@ -185,7 +185,7 @@ async def test_subagent_wait_with_working_children_is_untouched(
     await chat.shutdown()
 
 
-async def test_second_stall_of_the_same_turn_waits_for_the_operator(
+async def test_second_stall_of_the_same_turn_is_recovered_again(
     tmp_path: Path,
 ) -> None:
     provider, store, chat, parent_id, record = await _parked_parent(
@@ -193,6 +193,7 @@ async def test_second_stall_of_the_same_turn_waits_for_the_operator(
         [
             # After the first recovery the model waits on the child again.
             _call("p3", "wait_subagents", subagent_ids=None, mode=None),
+            _response(text="Done."),
         ],
     )
     await _strand_child(store, chat, record)
@@ -211,16 +212,18 @@ async def test_second_stall_of_the_same_turn_waits_for_the_operator(
         parent_id
     ]
     parent = await store.get(ChatTurn, parent_id)
-    assert parent.status == ChatTurnStatus.INTERRUPTED
-    assert parent.request_snapshot["recovery"]["cause"] == (
-        CALLBACK_STALL_REPEATED_CAUSE
+    # The second stall is recovered the same way: the turn continues.
+    assert parent.request_snapshot[TURN_CALLBACK_STALL]["repeated"] is False
+    assert "recovery" not in parent.request_snapshot or (
+        parent.request_snapshot["recovery"].get("cause")
+        != CALLBACK_STALL_REPEATED_CAUSE
     )
-    assert parent.request_snapshot[TURN_CALLBACK_STALL]["repeated"] is True
-    assert "will not resume by itself" in (parent.error or "")
-    # Not resumed by the recovery tick either.
-    await chat.resume_turns_stopped_by_core()
-    assert (await store.get(ChatTurn, parent_id)).status == ChatTurnStatus.INTERRUPTED
-    assert len(provider.parent_requests) == 3
+
+    async def completed() -> bool:
+        return (await store.get(ChatTurn, parent_id)).status == ChatTurnStatus.COMPLETE
+
+    await _until(completed)
+    assert len(provider.parent_requests) == 4
     await chat.shutdown()
 
 
@@ -375,8 +378,9 @@ async def _goal(store, **metadata) -> ChatGoal:
     )
 
 
-async def test_second_stall_on_a_goal_pauses_it(tmp_path: Path):
+async def test_second_stall_on_a_goal_keeps_it_running(tmp_path: Path):
     store, chat, resumed = await _synthetic(tmp_path)
+    woken = _record_wakes(chat)
     question = await _question(store)
     goal = await _goal(
         store,
@@ -388,13 +392,14 @@ async def test_second_stall_on_a_goal_pauses_it(tmp_path: Path):
         goal_id=goal.id,
     )
     assert await chat.reconcile_stalled_callback_waits(utc_now() + LATER) == [turn.id]
-    interrupted = await store.get(ChatTurn, turn.id)
-    assert interrupted.request_snapshot["recovery"]["cause"] == (
-        CALLBACK_STALL_REPEATED_CAUSE
-    )
-    paused = await store.get(ChatGoal, goal.id)
-    assert paused.status == ChatGoalStatus.PAUSED
-    assert "stalled again" in (paused.blocked_reason or "")
+    marked = await store.get(ChatTurn, turn.id)
+    # Ended and woken like a first stall, never interrupted for the operator.
+    assert marked.status == ChatTurnStatus.WAITING_CALLBACK
+    assert marked.request_snapshot[TURN_CALLBACK_STALL]["repeated"] is False
+    assert woken == [turn.id]
+    running = await store.get(ChatGoal, goal.id)
+    assert running.status == ChatGoalStatus.RUNNING
+    assert running.metadata[GOAL_CALLBACK_STALL]["turn_id"] == turn.id
     assert resumed == []
 
 
