@@ -269,7 +269,7 @@ class HostIntegrationEffects:
                         )
                     except CredentialError as error:
                         record_caught_exception(
-                            "integrations",
+                            "runtime",
                             "integrations.typesafe.previous_key_delete_failed",
                             "The replaced TypeSafe key could not be removed from the vault.",
                             error,

@@ -861,7 +861,7 @@ class SecurityToolsRuntime:
                 )
             except Exception as exc:
                 record_caught_exception(
-                    "security_browser",
+                    "capture",
                     "security_browser.repeater_request_failed",
                     "A headless Repeater request failed and its durable result records the error.",
                     exc,
@@ -943,7 +943,7 @@ class SecurityToolsRuntime:
                 failure = completed.exception()
                 if failure is not None:
                     record_caught_exception(
-                        "security_browser",
+                        "capture",
                         "security_browser.worker_failed",
                         "A headless security worker stopped unexpectedly.",
                         failure,

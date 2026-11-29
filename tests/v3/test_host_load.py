@@ -343,7 +343,7 @@ async def test_refresh_failure_is_observed_after_every_waiter_cancels(
                 await asyncio.sleep(0.005)
             assert len(diagnostics) == 1
             args, fields = diagnostics[0]
-            assert args[:3] == ("error", "host_load", "host_load.refresh.failed")
+            assert args[:3] == ("error", "runtime", "host_load.refresh.failed")
             assert str(fields["exception"]) == "synthetic sampler failure"
         finally:
             release.set()

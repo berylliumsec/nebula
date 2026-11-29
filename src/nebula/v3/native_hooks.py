@@ -599,7 +599,7 @@ async def run_project_tool_hooks(
                 workspace_receipt = provenance.receipt(observation)
     except Exception as exc:
         record_caught_exception(
-            "automation",
+            "executions",
             "automation.workspace_provenance.capture_failed",
             "Workspace provenance could not be captured for a project tool hook.",
             exc,
@@ -642,7 +642,7 @@ async def run_project_tool_hooks(
                     )
                 except Exception as exc:
                     record_caught_exception(
-                        "automation",
+                        "executions",
                         "automation.workspace_provenance.cleanup_failed",
                         "A denied tool left its provenance observation unresolved.",
                         exc,

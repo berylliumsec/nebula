@@ -325,7 +325,7 @@ class HostLoadGate:
         ):
             self._refresh = create_diagnostic_task(
                 asyncio.to_thread(self.monitor.sample),
-                feature="host_load",
+                feature="runtime",
                 event_code="host_load.refresh",
                 failure_message="Host capacity sampling failed.",
                 name="nebula-host-load-refresh",
