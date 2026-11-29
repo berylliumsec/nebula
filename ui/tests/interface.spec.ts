@@ -1746,7 +1746,6 @@ async function expectNoStreamFailure(page: Page) {
 reloadTest("automation callback subagent wait keeps the assistant reply and follows the resumed turn", async ({ page }, testInfo) => {
   const sessionId = "follow-wait";
   const summary = "Waiting for 2 subagents to report.";
-  const displaySummary = "Waiting for delegated work.";
   let phase: "idle" | "waiting" | "resumed" | "done" = "idle";
   let pendingReads = 0;
   const followRequests: string[] = [];
@@ -1809,7 +1808,8 @@ reloadTest("automation callback subagent wait keeps the assistant reply and foll
 
   const status = page.getByRole("status", { name: "Waiting for subagents" });
   const work = page.locator(".chat-message.assistant").last().getByRole("region", { name: "Work summary" });
-  await expect(work).toContainText(displaySummary);
+  // The parked turn names the wait it is parked on, not a generic action label.
+  await expect(work.locator(".work-now")).toHaveText("Waiting for delegated work.");
   await expect(status).toHaveCount(0);
   await expect(page.getByText("Callback ready")).toHaveCount(0);
   const reply = page.locator(".chat-message.assistant").last();
@@ -1819,13 +1819,14 @@ reloadTest("automation callback subagent wait keeps the assistant reply and foll
   expect(followRequests).toEqual([]);
   await expect(page.getByText("Connection lost. Reconnecting to the existing turn…")).toHaveCount(0);
   await expectNoStreamFailure(page);
-  expect((await new AxeBuilder({ page }).include(".activity-ledger").analyze()).violations).toEqual([]);
-  await work.getByRole("button", { name: "View work" }).click();
-  await expect(work).toContainText("Collect delegated reports");
+  expect((await new AxeBuilder({ page }).include(".work-block").analyze()).violations).toEqual([]);
+  await work.locator(".work-header").click();
+  await expect(work.locator(".work-header")).toHaveAttribute("aria-expanded", "true");
+  await expect(work.getByRole("list", { name: "Work, oldest first" })).toContainText("Collect delegated reports");
 
   // After a reload the saved wait still reads as a subagent wait.
   await page.reload();
-  await expect(work).toContainText(displaySummary);
+  await expect(work.locator(".work-now")).toHaveText("Waiting for delegated work.");
   await expect(status).toHaveCount(0);
   await expect(page.getByText("Callback ready")).toHaveCount(0);
   await expect(page.getByText("Waiting for command results")).toHaveCount(0);
@@ -6597,7 +6598,8 @@ test("assistant upgrade shows Core's live queue position until the turn is admit
     scope.releaseQueueFrame = () => steps.shift()?.();
     scope.waitingTexts = shown;
     new MutationObserver(() => {
-      for (const row of document.querySelectorAll(".chat-thinking")) {
+      // A live turn says what it waits for in its work block header (or the bare dots line).
+      for (const row of document.querySelectorAll(".chat-thinking, .work-block .work-now")) {
         const text = row.textContent?.trim() ?? "";
         if (text && shown.at(-1) !== text) shown.push(text);
       }
@@ -6663,7 +6665,8 @@ test("assistant upgrade shows Core's live queue position until the turn is admit
   await composer.fill("Run this when Core is free.");
   await page.getByRole("button", { name: "Send message", exact: true }).click();
   const reply = page.locator(".chat-message.assistant").last();
-  const status = reply.locator(".chat-thinking");
+  const status = reply.locator(".work-block .work-now");
+  await expect(reply.getByRole("region", { name: "Work summary" }).locator(".work-header")).toContainText("Running");
   const release = () => page.evaluate(() => (globalThis as unknown as { releaseQueueFrame: () => void }).releaseQueueFrame());
   // Each position Core reports replaces the last one in place.
   await expect(status).toHaveText("Waiting for Core capacity · position 3");
@@ -7208,7 +7211,10 @@ test("conversation switching pages long history and renders only nearby transcri
   await viewport.evaluate(element => {element.scrollTop = element.scrollHeight;});
   const latestMessage = viewport.locator("#chat-message-paged-message-150");
   await expect(latestMessage).toBeVisible();
-  await latestMessage.getByText("Thinking", {exact: true}).click();
+  // Deferred saved thinking loads once, when its work block opens.
+  await expect(latestMessage.locator(".work-header")).toContainText("Thought");
+  expect(reasoningReads).toBe(0);
+  await latestMessage.locator(".work-header").click();
   await expect(viewport.getByText("Deferred saved reasoning.")).toBeVisible();
   expect(reasoningReads).toBe(1);
   await viewport.evaluate(element => {
@@ -7455,18 +7461,19 @@ test("conversation switching commits URL identity and keeps prefetched work deta
   if ((page.viewportSize()?.width ?? 1_000) > 760) await expect(page.locator(".session-list-item.active")).toContainText("Target conversation");
   await expect(page.getByText("Target transcript")).toBeVisible();
   const targetMessage = page.locator(".chat-message.assistant").filter({ hasText: "Target transcript" });
-  await expect(targetMessage.getByText(/Deferred target reasoning token/)).toHaveCount(0);
-  await targetMessage.locator('details[aria-label="Thinking"] summary').click();
-  await expect(targetMessage.getByText(/Deferred target reasoning token/)).toBeVisible();
-  await targetMessage.locator('details[aria-label="Thinking"] summary').click();
+  // Prefetched work stays collapsed: neither thinking nor saved actions render until opened.
   await expect(targetMessage.getByText(/Deferred target reasoning token/)).toHaveCount(0);
   expect(sourceMessageLoads).toBe(1);
   expect(targetStateLoads).toBeGreaterThanOrEqual(1);
   await expect.poll(() => targetActivityLoads).toBe(1);
   await expect(page.getByText("Deferred command")).toHaveCount(0);
-
-  await page.locator(".chat-message.assistant").filter({ hasText: "Target transcript" }).getByRole("button", { name: "Show activity" }).click();
-  await expect(page.getByText("Deferred command")).toBeVisible();
+  const targetWork = targetMessage.locator(".work-header");
+  await expect(targetWork).toHaveAttribute("aria-expanded", "false");
+  await targetWork.click();
+  await expect(targetMessage.getByRole("list", { name: "Work, oldest first" }).getByText("Deferred command")).toBeVisible();
+  await targetWork.click();
+  await expect(page.getByText("Deferred command")).toHaveCount(0);
+  await expect(targetMessage.getByText(/Deferred target reasoning token/)).toHaveCount(0);
   expect(targetActivityLoads).toBe(1);
 
   // Regression: authoritative replacements used to measure every rendered row
@@ -8052,28 +8059,36 @@ reloadTest("assistant upgrade restores paused provider supervisor thinking and p
   await openWorkspace(page, "/?view=chat&session=paused-supervisor", "Workbench");
   const reply = page.locator(".chat-message.assistant").last();
   const work = reply.getByRole("region", { name: "Work summary" });
-  await expect(work.locator(".activity-ledger-progress-preview")).toContainText("I have dispatched the command.", { timeout: 20_000 });
+  // Collapsed, the paused turn previews only its newest update paragraph.
+  const peek = work.locator(".work-peek");
+  await expect(peek).toContainText("I have dispatched the command.", { timeout: 20_000 });
+  await expect(peek.locator("small")).toHaveText("Update");
   await expect(work.getByText("I checked admission state.")).toBeHidden();
-  await expect(reply.getByLabel("Thinking")).toBeHidden();
-  const viewWork = work.getByRole("button", { name: "View work" });
+  await expect(work.getByText("Check the returned evidence before continuing.")).toBeHidden();
+  const viewWork = work.locator(".work-header");
+  await expect(viewWork).toHaveAttribute("aria-expanded", "false");
   const target = await viewWork.boundingBox();
-  expectTouchTarget(target?.height, "View work target height");
+  expectTouchTarget(target?.height, "Show work target height");
   expect(await page.locator("body").evaluate(body => body.scrollWidth <= body.clientWidth + 1)).toBe(true);
-  expect((await new AxeBuilder({ page }).include(".activity-ledger").analyze()).violations).toEqual([]);
+  expect((await new AxeBuilder({ page }).include(".work-block").analyze()).violations).toEqual([]);
   await page.screenshot({ path: testInfo.outputPath("provider-progress-compact.png") });
+  const expectSavedWork = async () => {
+    const rows = work.getByRole("list", { name: "Work, oldest first" }).locator(":scope > li");
+    // The thought came before the progress it led to.
+    await expect(rows.nth(0)).toHaveClass(/work-thought/);
+    await expect(rows.nth(0)).toContainText("Check the returned evidence before continuing.");
+    await expect(rows.nth(1)).toHaveClass(/work-update/);
+    await expect(rows.nth(1)).toContainText("I checked admission state.");
+    await expect(rows.nth(1)).toContainText("I have dispatched the command.");
+  };
   await viewWork.click();
-  await expect(work.getByText("I checked admission state.")).toBeVisible();
-  const thinking = work.getByLabel("Thinking");
-  await thinking.locator("summary").click();
-  await expect(thinking).toContainText("Check the returned evidence before continuing.");
+  await expectSavedWork();
 
   await page.reload();
-  await expect(work.locator(".activity-ledger-progress-preview")).toContainText("I have dispatched the command.", { timeout: 20_000 });
+  await expect(peek).toContainText("I have dispatched the command.", { timeout: 20_000 });
   await expect(work.getByText("I checked admission state.")).toBeHidden();
-  await work.getByRole("button", { name: "View work" }).click();
-  await expect(work.getByText("I checked admission state.")).toBeVisible();
-  await work.getByLabel("Thinking").locator("summary").click();
-  await expect(work.getByLabel("Thinking")).toContainText("Check the returned evidence before continuing.");
+  await work.locator(".work-header").click();
+  await expectSavedWork();
 
   await page.getByRole("button", { name: "New chat", exact: true }).click();
   await page.getByRole("button", { name: "Assistant settings", exact: true }).click();
@@ -8114,9 +8129,13 @@ reloadTest("assistant upgrade keeps parent and subagent final answers clear of s
     await expect(reply.locator(".chat-message-body > .assistant-markdown")).not.toContainText("I am checking the evidence.");
     const work = reply.getByRole("region", { name: "Work summary" });
     await expect(work.getByText("I am checking the evidence.")).toBeHidden();
-    await work.getByRole("button", { name: "View work" }).click();
-    await expect(work.getByRole("region", { name: "Progress updates" })).toContainText(progress);
-    await expect(reply.getByLabel("Thinking")).toBeVisible();
+    await expect(work.locator(".work-header")).toContainText("1 thought · 1 update");
+    await work.locator(".work-header").click();
+    const update = work.locator(".work-row.work-update");
+    await expect(update).toContainText("I am checking the evidence.");
+    await expect(update).toContainText("I have dispatched the remaining work.");
+    await expect(update).not.toContainText(session.answer);
+    await expect(work.locator(".work-row.work-thought")).toContainText("The evidence supports this conclusion.");
     await reply.getByRole("button", { name: "Quote in composer" }).click();
     await expect(page.getByRole("textbox", { name: "Message the analyst assistant" })).toHaveValue(`> ${session.answer}\n\n`);
     await page.reload();
@@ -8169,12 +8188,19 @@ reloadTest("assistant upgrade shows each saved running tool and its input on dem
 
   const inspect = async () => {
     const ledger = page.getByRole("region", { name: "Work summary" });
-    await expect(ledger.locator(".activity-ledger-compact-current")).toContainText("Command on simulation-host");
-    await ledger.getByRole("button", { name: "Show activity" }).click();
-    const running = ledger.locator(".activity-ledger-audit li").filter({ hasText: "Command on simulation-host" }).locator("details");
-    const completed = ledger.locator(".activity-ledger-audit li").filter({ hasText: "Read tool output" }).locator("details");
-    await expect(running.locator("summary")).toContainText("Running");
-    await expect(completed.locator("summary")).toContainText("Completed");
+    // Collapsed, the parked turn says what it waits for; the running call is named in its timeline.
+    await expect(ledger.locator(".work-now")).toHaveText("Waiting for command results");
+    await expect(ledger.locator(".work-counts-line")).toContainText("2 actions");
+    await ledger.locator(".work-header").click();
+    const timeline = ledger.getByRole("list", { name: "Work, oldest first" });
+    const runningRow = timeline.locator(":scope > li").filter({ hasText: "Command on simulation-host" });
+    const completedRow = timeline.locator(":scope > li").filter({ hasText: "Read tool output" });
+    const running = runningRow.locator("details");
+    const completed = completedRow.locator("details");
+    await expect(runningRow).toHaveClass(/status-active/);
+    await expect(running.locator("summary")).toContainText("running");
+    await expect(completedRow).toHaveClass(/status-complete/);
+    await expect(completed.locator("summary")).not.toContainText("running");
     await running.locator("summary").click();
     await expect(running).toHaveAttribute("open");
     await expect(running.getByText("python3 inspect.py --index corpus_index.json")).toBeVisible();
@@ -8185,7 +8211,7 @@ reloadTest("assistant upgrade shows each saved running tool and its input on dem
     await expect(running).not.toHaveAttribute("open");
     await expect(completed).toHaveAttribute("open");
     expect(await ledger.evaluate((element) => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
-    expect((await new AxeBuilder({ page }).include(".activity-ledger").analyze()).violations).toEqual([]);
+    expect((await new AxeBuilder({ page }).include(".work-block").analyze()).violations).toEqual([]);
   };
 
   await openWorkspace(page, "/?view=chat&session=running-tools-session", "Workbench");
@@ -8239,8 +8265,12 @@ reloadTest("assistant upgrade replaces a callback wait when its turn finishes be
   callbackComplete = true;
   const reply = page.locator(".chat-message.assistant").last();
   await expect(reply).toContainText("The command completed and I checked its result.", { timeout: 10_000 });
-  await reply.getByLabel("Thinking").locator("summary").click();
-  await expect(reply.getByLabel("Thinking")).toContainText("The returned evidence supports this answer.");
+  const work = reply.getByRole("region", { name: "Work summary" });
+  await expect(work.locator(".work-header")).toContainText("Thought");
+  await work.locator(".work-header").click();
+  await expect(work.locator(".work-row.work-thought")).toContainText("The returned evidence supports this answer.");
+  // The answer replaced the wait; the wait's progress is not left behind as work.
+  await expect(work.locator(".work-row.work-update")).toHaveCount(0);
   await expect(page.getByText("Waiting for command results")).toHaveCount(0);
 });
 
@@ -8305,11 +8335,16 @@ test("assistant upgrade provider thinking stays collapsed and out of the reply",
   await page.getByRole("button", { name: "Send message", exact: true }).click();
   const reply = page.locator(".chat-message.assistant").last();
   await expect(reply).toContainText("FLASH_OK");
-  const thinking = reply.getByLabel("Thinking");
-  await expect(thinking).toBeVisible();
-  await expect(thinking).not.toHaveAttribute("open");
+  const work = reply.getByRole("region", { name: "Work summary" });
+  const header = work.locator(".work-header");
+  await expect(header).toContainText("Thought for 8s");
+  await expect(header).toHaveAttribute("aria-expanded", "false");
+  await expect(work.getByText("Private chain of thought.")).toHaveCount(0);
   await expect(reply.locator(".chat-message-body > .assistant-markdown")).toHaveText("FLASH_OK");
-  await thinking.locator("summary").click();
+  // Work stays above the answer after the turn ends.
+  expect(await work.evaluate(element => Boolean(element.compareDocumentPosition(element.closest(".chat-message")!.querySelector(".chat-message-body > .assistant-markdown")!) & Node.DOCUMENT_POSITION_FOLLOWING))).toBe(true);
+  await header.click();
+  const thinking = work.locator(".work-row.work-thought");
   await expect(thinking).toContainText("Private chain of thought.");
   const reasoningParagraphs = thinking.locator(".assistant-markdown p");
   await expect(reasoningParagraphs).toHaveCount(2);
@@ -8445,11 +8480,14 @@ test("assistant upgrade names a provider turn that thinks without answering and 
   await expect(unfinished).toBeVisible();
   await expect(unfinished).toContainText("Everything it did is saved");
   await expect(page.getByRole("button", { name: "Reload conversation" })).toHaveCount(0);
-  const thinking = reply.getByLabel("Thinking");
-  await thinking.locator("summary").click();
+  const work = reply.getByRole("region", { name: "Work summary" });
+  await expect(work.locator(".work-header")).toContainText("Failed");
+  await work.locator(".work-header").click();
+  const thinking = work.getByRole("list", { name: "Work, oldest first" });
   // Every step's thinking is kept, in the order the model had it.
   await expect(thinking).toContainText("The read is bounded, so run it first.");
   await expect(thinking).toContainText("The budget ran out before the answer.");
+  expect((await thinking.innerText()).indexOf("The read is bounded")).toBeLessThan((await thinking.innerText()).indexOf("The budget ran out"));
   await page.getByRole("button", { name: "Finish the answer" }).click();
   await expect(reply.locator(".chat-message-body > .assistant-markdown")).toHaveText("FLASH_OK");
   await expect(page.getByRole("button", { name: "Finish the answer" })).toHaveCount(0);
@@ -9616,8 +9654,8 @@ test("stabilization studio conversation keeps context and thinking readable", as
   await openWorkspace(page, `/?view=chat&session=${sessionId}`, "Workbench");
   await expect(page.getByText("Review the rollout plan", { exact: true }).first()).toBeVisible();
   await setTheme(page, "studio-dark");
-  const thinking = page.getByLabel("Harness thinking");
-  await expect(thinking).toContainText("12 updates");
+  const thinking = page.locator(".chat-message.assistant").last().getByRole("region", { name: "Work summary" });
+  await expect(thinking.locator(".work-header")).toContainText("12 thoughts");
   if (testInfo.project.name === "desktop") {
     await expect(page.locator(".chat-studio-rail")).toBeVisible();
     const goalCard = page.getByRole("region", { name: "Goal" });
@@ -9634,11 +9672,17 @@ test("stabilization studio conversation keeps context and thinking readable", as
     await expect(page.getByRole("region", { name: "Subagents" }).last()).toContainText("Check release notes");
   } else await expect(page.locator(".chat-studio-rail")).toBeHidden();
   await page.screenshot({ path: testInfo.outputPath("studio-conversation.png") });
-  await thinking.locator("summary").click();
-  await expect(thinking).toContainText("Latest 8 of 12");
-  await expect(thinking.getByText("Reviewing checklist item 1", { exact: true })).toHaveCount(0);
+  await thinking.locator(".work-header").click();
+  // Every saved thought is kept in order; a long turn can be filtered to its thoughts.
+  await expect(thinking.locator(".work-row.work-thought")).toHaveCount(12);
+  await expect(thinking.locator(".work-row.work-thought").first()).toContainText("Reviewing checklist item 1");
   await expect(thinking.getByText("Reviewing checklist item 12", { exact: true })).toBeVisible();
-  await expect.poll(() => thinking.locator("summary").evaluate(element => {
+  const thoughtsFilter = thinking.getByRole("group", { name: "Show" }).getByRole("button", { name: "Thoughts 12" });
+  await thoughtsFilter.click();
+  await expect(thoughtsFilter).toHaveAttribute("aria-pressed", "true");
+  await expect(thinking.locator(".work-row.work-action")).toHaveCount(0);
+  await expect(thinking.locator(".work-row.work-thought")).toHaveCount(12);
+  await expect.poll(() => thinking.locator(".work-header").evaluate(element => {
     const viewport = element.closest(".chat-scroll")?.getBoundingClientRect();
     const summary = element.getBoundingClientRect();
     return Boolean(viewport && summary.top >= viewport.top - 1 && summary.bottom <= viewport.bottom + 1);
@@ -9768,8 +9812,10 @@ test("activity ledger groups repeated work into a compact operator receipt", asy
   const ledger = page.getByRole("region", { name: "Work summary" });
   await expect(ledger.getByText(/36 actions/).first()).toBeVisible();
   expect(activityLoads).toBe(1);
-  await expect(ledger.locator(".activity-ledger-header, .activity-ledger-receipt")).toHaveCount(0);
-  const showActivity = ledger.getByRole("button", { name: "Show activity" });
+  // A finished turn settles into a one-line receipt: no live peek, counts line or body.
+  await expect(ledger.locator(".work-peek, .work-counts-line, .work-body")).toHaveCount(0);
+  const showActivity = ledger.locator(".work-header");
+  await expect(showActivity).toHaveAttribute("aria-expanded", "false");
   if (testInfo.project.name.startsWith("mobile-") || testInfo.project.name === "narrow") {
     const bounds = await showActivity.boundingBox();
     expectTouchTarget(bounds?.height);
@@ -9780,35 +9826,37 @@ test("activity ledger groups repeated work into a compact operator receipt", asy
     viewportWidth: innerWidth,
     scrollWidth: element.scrollWidth,
     clientWidth: element.clientWidth,
-    footerPaddingInline: Number.parseFloat(getComputedStyle(element.querySelector(".activity-ledger-footer")!).paddingLeft),
+    footerPaddingInline: Number.parseFloat(getComputedStyle(element.querySelector(".work-header")!).paddingLeft),
   }));
   expect(geometry.left).toBeGreaterThanOrEqual(0);
   expect(geometry.right).toBeLessThanOrEqual(geometry.viewportWidth + 1);
   expect(geometry.scrollWidth).toBeLessThanOrEqual(geometry.clientWidth + 1);
   expect(geometry.footerPaddingInline).toBeGreaterThanOrEqual(12);
-  const accessibility = await new AxeBuilder({ page }).include(".activity-ledger").analyze();
+  const accessibility = await new AxeBuilder({ page }).include(".work-block").analyze();
   expect(accessibility.violations).toEqual([]);
   await showActivity.scrollIntoViewIfNeeded();
   const chatScrollBefore = await page.locator(".chat-scroll").evaluate(element => element.scrollTop);
   await showActivity.click();
   await expect(ledger.getByText(/36 actions/).first()).toBeVisible();
   await expect(ledger).not.toContainText("item upsert");
-  await expect(ledger.locator(".activity-ledger-audit > ol > li")).toHaveCount(36);
-  const audit = ledger.locator(".activity-ledger-audit");
+  await expect(showActivity).toHaveAttribute("aria-expanded", "true");
+  const audit = ledger.getByRole("list", { name: "Work, oldest first" });
+  await expect(audit.locator(":scope > li")).toHaveCount(36);
+  // A finished turn's timeline is part of the one transcript scroll, not a nested scroller.
   const auditGeometry = await audit.evaluate(element => ({ height: element.clientHeight, scrollHeight: element.scrollHeight, overflow: getComputedStyle(element).overflowY }));
   expect(auditGeometry.scrollHeight).toBe(auditGeometry.height);
   expect(auditGeometry.overflow).toBe("visible");
   expect(await page.locator(".chat-scroll").evaluate(element => element.scrollTop)).toBeGreaterThanOrEqual(chatScrollBefore - 2);
-  const firstAction = audit.locator("ol > li").first();
-  const latestAction = audit.locator("ol > li").last();
+  const firstAction = audit.locator(":scope > li").first();
+  const latestAction = audit.locator(":scope > li").last();
   expect(await firstAction.innerText()).toContain("Saved bounded record 1.");
   expect(await latestAction.innerText()).toContain("Saved bounded record 36.");
   await firstAction.scrollIntoViewIfNeeded();
   await expect(firstAction).toBeInViewport();
   await latestAction.scrollIntoViewIfNeeded();
   await expect(latestAction).toBeInViewport();
-  await expect(ledger.locator(".activity-ledger-audit")).toHaveCSS("padding-left", "12px");
-  await expect(ledger.locator(".activity-ledger-audit")).toHaveCSS("padding-right", "12px");
+  const bodyPadding = await ledger.locator(".work-body").evaluate(element => [getComputedStyle(element).paddingLeft, getComputedStyle(element).paddingRight].map(Number.parseFloat));
+  expect(Math.min(...bodyPadding)).toBeGreaterThanOrEqual(12);
   expect(activityLoads).toBe(1);
 });
 
@@ -9894,15 +9942,20 @@ test("native assistant tools use the shared activity ledger", async ({ page }, t
   await composer.fill("Review the saved evidence.");
   await page.getByRole("button", { name: "Send message" }).click();
   const ledger = page.getByRole("region", { name: "Work summary" });
-  await expect(ledger.locator(".activity-ledger-compact-current")).toContainText("Search evidence");
-  await ledger.getByRole("button", { name: "Show activity" }).click();
-  const liveTool = ledger.locator(".activity-ledger-audit > ol > li > .activity-ledger-entry-content > details");
-  await expect(liveTool.locator(":scope > summary")).toContainText("Running");
+  await expect(ledger.locator(".work-header")).toContainText("Running");
+  await expect(ledger.locator(".work-now")).toContainText("Search evidence");
+  await ledger.locator(".work-header").click();
+  const liveRow = ledger.getByRole("list", { name: "Work, oldest first" }).locator(":scope > li.work-action");
+  const liveTool = liveRow.locator("details.work-action-details");
+  await expect(liveRow).toHaveClass(/status-active/);
+  await expect(liveTool.locator(":scope > summary")).toContainText("running");
   await liveTool.locator(":scope > summary").click();
   await expect(liveTool).toContainText('"query": "TLS"');
   await page.evaluate(() => (globalThis as typeof globalThis & { __finishNativeTool?: () => void }).__finishNativeTool?.());
   await expect(ledger.getByText(/1 action/).first()).toBeVisible();
-  await expect(liveTool.locator(":scope > summary")).toContainText("Completed");
+  await expect(ledger.locator(".work-header")).toContainText("Worked");
+  await expect(liveRow).toHaveClass(/status-complete/);
+  await expect(liveTool.locator(":scope > summary")).not.toContainText("running");
   await expect(ledger.getByText("Found two relevant evidence records.")).toBeVisible();
   await expect(ledger.getByRole("link", { name: /Evidence evidence/ })).toHaveAttribute("href", "/evidence?id=evidence-ledger");
 
@@ -9911,7 +9964,7 @@ test("native assistant tools use the shared activity ledger", async ({ page }, t
   const restoredLedger = page.getByRole("region", { name: "Work summary" });
   await expect(restoredLedger.getByText(/1 action/).first()).toBeVisible();
   await expect(restoredLedger).not.toContainText("item upsert");
-  await restoredLedger.getByRole("button", { name: "Show activity" }).click();
+  await restoredLedger.locator(".work-header").click();
   await expect(restoredLedger.getByText("Search evidence", { exact: true })).toBeVisible();
 });
 
@@ -9974,8 +10027,8 @@ test("GUI parity subagent Stop follows Core's stoppable flag", async ({ page }, 
 
   await openWorkspace(page, "/?view=chat&session=chat-subagent-stop", "Workbench");
   const ledger = page.getByRole("region", { name: "Work summary" }).first();
-  await ledger.getByRole("button", { name: /Show activity|Inspect saved work|View work/ }).click();
-  const entry = (title: string) => ledger.locator(".activity-ledger-audit > ol > li details").filter({ has: page.locator("summary", { hasText: title }) });
+  await ledger.locator(".work-header").click();
+  const entry = (title: string) => ledger.getByRole("list", { name: "Work, oldest first" }).locator(":scope > li details").filter({ has: page.locator("summary", { hasText: title }) });
   for (const title of ["Scan hosts", "Queued helper", "Stopped helper", "Finished helper"]) {
     await entry(title).locator(":scope > summary").click();
   }
@@ -10040,8 +10093,8 @@ test("GUI parity artifact inspector pages search matches and long-line reads wit
 
   await openWorkspace(page, "/?view=chat&session=chat-artifact-cursors", "Workbench");
   const ledger = page.getByRole("region", { name: "Work summary" }).first();
-  await ledger.getByRole("button", { name: "Show activity" }).click();
-  await ledger.locator(".activity-ledger-audit > ol > li details > summary", { hasText: "Run scan" }).click();
+  await ledger.locator(".work-header").click();
+  await ledger.getByRole("list", { name: "Work, oldest first" }).locator(":scope > li details > summary", { hasText: "Run scan" }).click();
   await ledger.getByRole("button", { name: "Artifacts" }).click();
   const inspector = page.getByRole("dialog", { name: "Run scan artifacts" });
   await expect(inspector.getByText("scan.txt").first()).toBeVisible();
@@ -10258,12 +10311,13 @@ test("stabilization completed harness output keeps one continuous transcript scr
   await expect(runtimeRollover).toContainText("current command runtime");
   const streamingWork = page.getByRole("region", {name: "Work summary"});
   await expect(streamingWork).toContainText("I found the verification path.");
-  await streamingWork.getByRole("button", {name: "Show activity"}).click();
-  await streamingWork.locator(".activity-ledger-entry-content details > summary").first().click();
-  const commentary = page.getByLabel("Assistant commentary");
+  await expect(streamingWork.locator(".work-header")).toContainText(/Running|Writing answer/);
+  await streamingWork.locator(".work-header").click();
+  const commentary = streamingWork.locator(".work-row.work-update").first();
   await expect(commentary).toContainText("I found the verification path. I’m checking the production behavior before changing anything.");
   await expect(commentary).toBeVisible();
-  await streamingWork.getByRole("button", {name: "Hide activity"}).click();
+  await streamingWork.locator(".work-header").click();
+  await expect(streamingWork.locator(".work-header")).toHaveAttribute("aria-expanded", "false");
   const streamingMessage = page.locator(".chat-message.assistant").last();
   await expect(streamingMessage.locator(".assistant-markdown strong")).toHaveText("Streaming Markdown is visible.");
   await expect(streamingMessage.locator(".assistant-markdown code")).toHaveText("memcpy");
@@ -10315,30 +10369,28 @@ test("stabilization completed harness output keeps one continuous transcript scr
   await expect(page.getByRole("list", { name: "Plan steps" })).toHaveCount(0);
   await page.evaluate(() => {(globalThis as typeof globalThis & {__releaseHarnessCompletion?: boolean}).__releaseHarnessCompletion = true;});
   const ledger = page.getByRole("region", { name: "Work summary" });
-  await expect(ledger.locator(".activity-ledger-footer > span")).toContainText("Completed", { timeout: 5_000 });
+  await expect(ledger.locator(".work-header")).toContainText("Worked", { timeout: 5_000 });
   try {
     await expect.poll(() => finalHistoryReads).toBe(2);
-    await ledger.getByRole("button", { name: "Show activity" }).click();
-    const thinking = ledger.locator(".activity-ledger-audit .harness-reasoning-summary").filter({hasText: "Retained thinking during an unchanged history refresh."});
+    await ledger.locator(".work-header").click();
+    const thinking = ledger.locator(".work-row.work-thought").filter({hasText: "Retained thinking during an unchanged history refresh."});
     await expect(thinking).toContainText("Retained thinking during an unchanged history refresh.");
-    const thinkingDetails = thinking.locator("xpath=ancestor::details[1]");
-    await thinkingDetails.locator(":scope > summary").click();
     await expect(thinking).toBeVisible();
     await ledger.evaluate(element => { (globalThis as typeof globalThis & {__expandedHarnessRow?: Element}).__expandedHarnessRow = element.closest(".chat-message")!; });
     releaseFinalHistory();
     await expect.poll(() => finalHistoryResponses).toBe(2);
     await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
     expect(await ledger.evaluate(element => element.closest(".chat-message") === (globalThis as typeof globalThis & {__expandedHarnessRow?: Element}).__expandedHarnessRow)).toBe(true);
-    await expect(ledger.getByRole("button", {name: "Hide activity"})).toHaveAttribute("aria-expanded", "true");
-    await expect(thinkingDetails).toHaveAttribute("open", "");
+    await expect(ledger.locator(".work-header")).toHaveAttribute("aria-expanded", "true");
+    await expect(ledger.locator(".work-toggle")).toHaveText("Hide work");
     await expect(thinking).toBeVisible();
     await expect(thinking).toContainText("Retained thinking during an unchanged history refresh.");
   } finally {
     releaseFinalHistory();
   }
-  const activity = ledger.locator(".activity-ledger-entry-content details", { hasText: "Run verification" });
+  const activity = ledger.locator("details.work-action-details", { hasText: "Run verification" });
   await expect(activity).not.toHaveAttribute("open", "");
-  await expect(activity.getByText("Completed", { exact: true })).toBeVisible();
+  await expect(ledger.locator(".work-row.work-action", { hasText: "Run verification" })).toHaveClass(/status-complete/);
   await expect(page.getByRole("button", { name: "Stop response" })).toHaveCount(0, { timeout: 5_000 });
   await expect(runtimeRollover).toHaveCount(0);
   await expect(page.getByText("Harness is working", {exact: true})).toHaveCount(0);
@@ -10475,25 +10527,27 @@ test("completed harness output keeps live commentary in expandable work detail",
 
   const ledger = page.getByRole("region", { name: "Work summary" });
   await expect(ledger).toBeVisible();
-  await expect(ledger).toContainText("Current run");
+  const header = ledger.locator(".work-header");
+  await expect(header).toContainText("Running");
   await ledger.scrollIntoViewIfNeeded();
   await page.screenshot({ path: testInfo.outputPath("current-run-hierarchy.png") });
-  await expect(ledger).toContainText("Running");
-  await expect(ledger.locator(".activity-ledger-progress-preview")).toContainText("I checked the adapter on host.example.test.");
-  await expect(ledger.locator(".activity-ledger-progress-preview code")).toHaveText("host.example.test");
-  await expect(ledger.locator(".activity-ledger-progress-preview")).not.toContainText("`host.example.test`");
-  await expect(ledger.locator(".activity-ledger-progress-preview")).not.toContainText("remaining details");
-  await expect(ledger.locator(".activity-ledger-footer")).toContainText("1 update");
-  const thinking = page.getByLabel("Harness thinking");
-  await expect(thinking.locator("summary")).toContainText("Thinking · 1 update");
-  await expect(thinking.locator("summary")).toContainText("No public summaries for completed updates");
-  expect(await ledger.evaluate(element => element.compareDocumentPosition(document.querySelector("[aria-label='Harness thinking']")!) & Node.DOCUMENT_POSITION_FOLLOWING)).toBeTruthy();
-  await thinking.locator("summary").click();
-  await expect(thinking).toContainText("Codex did not provide a public summary for one reasoning episode.");
-  await expect(page.getByLabel("Assistant commentary")).toHaveCount(0);
-  await ledger.getByRole("button", { name: "Show activity" }).click();
-  await ledger.locator(".activity-ledger-audit summary").filter({ hasText: "I checked the adapter" }).click();
-  const commentary = ledger.getByLabel("Assistant commentary");
+  // Collapsed, the live turn says what it is doing now and previews its newest update paragraph.
+  await expect(ledger.locator(".work-now")).toContainText("Writing an update");
+  const peek = ledger.locator(".work-peek");
+  await expect(peek.locator("small")).toHaveText("Update");
+  await expect(peek).toContainText("The remaining details are available in activity.");
+  await expect(peek).not.toContainText("I checked the adapter");
+  await expect(ledger.locator(".work-counts-line")).toContainText("1 thought · 1 update");
+  await expect(ledger.locator(".work-body")).toHaveCount(0);
+  await header.click();
+  await expect(header).toHaveAttribute("aria-expanded", "true");
+  const rows = ledger.getByRole("list", { name: "Work, oldest first" }).locator(":scope > li");
+  expect(await rows.evaluateAll(items => items.map(item => item.classList.contains("work-thought") ? "thought" : item.classList.contains("work-update") ? "update" : "action"))).toEqual(["update", "thought"]);
+  // Codex kept this reasoning episode private; the row says so instead of hiding it.
+  const privateThought = ledger.locator(".work-row.work-thought");
+  await expect(privateThought.locator(".work-tag")).toHaveText("hidden");
+  await expect(privateThought).toContainText("The model did not share its thinking text for this step.");
+  const commentary = ledger.locator(".work-row.work-update");
   await expect(commentary).toContainText("I checked the adapter on host.example.test. The next step is to verify replay.");
   await expect(commentary.locator("code")).toHaveText("host.example.test");
   await expect(commentary).toContainText("The remaining details are available in activity.");
@@ -10509,7 +10563,7 @@ test("completed harness output keeps live commentary in expandable work detail",
   expect(commentaryGeometry.left).toBeGreaterThanOrEqual(0);
   expect(commentaryGeometry.right).toBeLessThanOrEqual(commentaryGeometry.viewportWidth + 1);
   expect(commentaryGeometry.scrollWidth).toBeLessThanOrEqual(commentaryGeometry.clientWidth + 1);
-  expect((await new AxeBuilder({ page }).include(".activity-ledger-compact").analyze()).violations).toEqual([]);
+  expect((await new AxeBuilder({ page }).include(".work-block").analyze()).violations).toEqual([]);
 });
 
 test("the workbench expands to the full viewport with compact chrome and completed harness output geometry", async ({ page }) => {
@@ -13167,7 +13221,7 @@ test("assistant upgrade foundation keeps empty chat quiet and settings opaque", 
   await openWorkspace(page, "/?view=chat", "Workbench");
   await page.getByRole("button", { name: "New chat", exact: true }).click();
   await expect(page.getByRole("button", {name: "Scroll to latest message"})).toHaveCount(0);
-  await expect(page.locator(".activity-ledger")).toHaveCount(0);
+  await expect(page.locator(".activity-ledger, .work-block")).toHaveCount(0);
   await page.getByRole("button", {name: "Assistant settings", exact: true}).click();
   const settings = page.getByRole("dialog", {name: "Assistant settings"});
   await expect(settings).toBeVisible();
@@ -13720,13 +13774,20 @@ for (const vendor of ["grok_acp", "codex_app_server"]) {
       await route.fallback();
     });
     await openWorkspace(page, `/?view=chat&session=${chat}`, "Workbench");
-    const thinking = page.getByLabel("Harness thinking");
-    await expect(thinking).toBeVisible();
-    await expect(thinking).not.toHaveAttribute("open", "");
-    await thinking.locator("summary").focus();
+    const thinking = page.locator(".chat-message.assistant").last().getByRole("region", { name: "Work summary" });
+    const thinkingHeader = thinking.locator(".work-header");
+    await expect(thinkingHeader).toContainText("1 thought");
+    await expect(thinkingHeader).toHaveAttribute("aria-expanded", "false");
+    await expect(thinking.getByText(/Check the selected session/)).toHaveCount(0);
+    await thinkingHeader.focus();
     await page.keyboard.press("Enter");
+    await expect(thinkingHeader).toHaveAttribute("aria-expanded", "true");
     await expect(thinking.getByText(/Check the selected session/)).toBeVisible();
-    const geometry = await thinking.evaluate(element => ({ right: element.getBoundingClientRect().right, width: innerWidth, scroll: element.scrollWidth, client: element.clientWidth, target: element.querySelector("summary")!.getBoundingClientRect().height }));
+    // Long retained thinking is clamped with a control to read all of it.
+    const showAll = thinking.getByRole("button", { name: "Show all" });
+    await showAll.click();
+    await expect(thinking.getByRole("button", { name: "Show less" })).toHaveAttribute("aria-expanded", "true");
+    const geometry = await thinking.evaluate(element => ({ right: element.getBoundingClientRect().right, width: innerWidth, scroll: element.scrollWidth, client: element.clientWidth, target: element.querySelector(".work-header")!.getBoundingClientRect().height }));
     expect(geometry.right).toBeLessThanOrEqual(geometry.width + 1);
     expect(geometry.scroll).toBeLessThanOrEqual(geometry.client + 1);
     expectTouchTarget(geometry.target);
@@ -13750,12 +13811,12 @@ for (const vendor of ["grok_acp", "codex_app_server"]) {
       await expect(page.getByRole("status").filter({hasText: "Command unavailable"})).toBeVisible();
     }
     await composer.fill("/");
-    expect((await new AxeBuilder({ page }).include(".harness-command-hints").include(".harness-thinking").analyze()).violations).toEqual([]);
+    expect((await new AxeBuilder({ page }).include(".harness-command-hints").include(".work-block").analyze()).violations).toEqual([]);
     await page.screenshot({path: info.outputPath("command-picker.png")});
 
     await page.reload();
-    await expect(thinking).toBeVisible();
-    await thinking.locator("summary").click();
+    await expect(thinkingHeader).toHaveAttribute("aria-expanded", "false");
+    await thinkingHeader.click();
     await expect(thinking.getByText(/Check the selected session/)).toBeVisible();
   });
 }
