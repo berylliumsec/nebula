@@ -7258,3 +7258,91 @@ async def test_butler_harness_chat_carries_butler_md_when_configured(
     assert "<operator_butler_md>" in standing
     assert "Decide and act for the operator." in standing
     assert "start or change work only when asked" not in standing
+
+
+async def test_restart_closes_a_chat_turn_whose_harness_turn_already_ended(tmp_path):
+    """A lease lost mid-failure saved the harness turn but not its chat turn.
+
+    In production that left a goal's chat turn routing for hours: restart
+    recovery only reads unfinished harness turns, and Stop returned early on
+    the ended one. A fresh Core now closes the chat turn and frees the chat.
+    """
+
+    store, engagement, profile, _, _, runtime = await _runtime(tmp_path)
+    chat, chat_turn, turn = await runtime.prepare_chat(
+        engagement_id=engagement.id,
+        profile_id=profile.id,
+        model=None,
+        prompt="hello",
+        chat_session_id=None,
+        harness_session_id=None,
+        mcp_server_ids=None,
+    )
+    # The split write: harness turn ended, chat turn and session not updated.
+    latest = await store.get(HarnessTurn, turn.id)
+    await store.update(
+        HarnessTurn,
+        turn.id,
+        {"status": HarnessTurnStatus.INTERRUPTED, "error": "TimeoutError"},
+        expected_revision=latest.revision,
+    )
+    owner = await store.get(ChatTurn, chat_turn.id)
+    await store.update(
+        ChatTurn,
+        owner.id,
+        {"status": ChatTurnStatus.ROUTING},
+        expected_revision=owner.revision,
+    )
+    session = await store.get(HarnessSession, turn.harness_session_id)
+    await store.update(
+        HarnessSession,
+        session.id,
+        {"status": HarnessSessionStatus.RUNNING},
+        expected_revision=session.revision,
+    )
+
+    restarted = HarnessRuntimeService(
+        store,
+        credential_store=CredentialStore(),
+        workspace_resolver=lambda _: tmp_path,
+        adapter_factory=lambda _: FakeAdapter(),
+    )
+    await restarted.startup()
+    settled = await store.get(ChatTurn, chat_turn.id)
+    assert settled.status == ChatTurnStatus.INTERRUPTED
+    assert settled.error == "TimeoutError"
+    assert (
+        await store.get(HarnessSession, turn.harness_session_id)
+    ).status == HarnessSessionStatus.INTERRUPTED
+    assert (await restarted.session_activity(turn.harness_session_id)).busy is False
+
+
+async def test_stop_closes_the_chat_turn_of_an_already_ended_harness_turn(tmp_path):
+    store, engagement, profile, _, _, runtime = await _runtime(tmp_path)
+    _chat, chat_turn, turn = await runtime.prepare_chat(
+        engagement_id=engagement.id,
+        profile_id=profile.id,
+        model=None,
+        prompt="hello",
+        chat_session_id=None,
+        harness_session_id=None,
+        mcp_server_ids=None,
+    )
+    latest = await store.get(HarnessTurn, turn.id)
+    await store.update(
+        HarnessTurn,
+        turn.id,
+        {"status": HarnessTurnStatus.INTERRUPTED, "error": "TimeoutError"},
+        expected_revision=latest.revision,
+    )
+    owner = await store.get(ChatTurn, chat_turn.id)
+    await store.update(
+        ChatTurn,
+        owner.id,
+        {"status": ChatTurnStatus.ROUTING},
+        expected_revision=owner.revision,
+    )
+    await runtime.cancel_turn(turn.id, reason="Stopped by Butler")
+    stopped = await store.get(ChatTurn, chat_turn.id)
+    assert stopped.status == ChatTurnStatus.CANCELLED
+    assert (await store.get(HarnessTurn, turn.id)).status == HarnessTurnStatus.INTERRUPTED
