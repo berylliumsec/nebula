@@ -331,8 +331,26 @@ async def update_chat_assistant_config(
     if isinstance(session.metadata.get("archived_at"), str):
         raise ValueError("unarchive this chat before changing Assistant settings")
     if expected_revision != session.revision:
-        raise ValueError(
-            "conversation changed; read its Assistant settings and try again"
+        from .tools import GuidedToolError
+
+        class SettingsRevisionChanged(GuidedToolError, ValueError):
+            pass
+
+        raise SettingsRevisionChanged(
+            "conversation changed; read its Assistant settings and try again",
+            code="chat_settings_revision_changed",
+            category="conflict",
+            problem=(
+                f"The chat is at revision {session.revision}, not "
+                f"{expected_revision}: it changed after you read its settings. "
+                "Nothing was changed."
+            ),
+            next_action=(
+                "Read the chat's Assistant settings again and send the change at "
+                "the revision that read returns."
+            ),
+            field="expected_revision",
+            before_execution=True,
         )
     current = await chat_assistant_config(store, session)
     changes = patch.model_dump(exclude_unset=True, mode="json")
