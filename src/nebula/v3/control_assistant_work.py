@@ -111,7 +111,12 @@ HARNESS_QUOTA_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
     "properties": {
-        "profile_id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "profile_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Harness profile ID from runtimes.harnesses[].id; an exact profile name also works when it is unique.",
+        },
         "refresh": {"type": "boolean"},
     },
     "required": ["profile_id"],
@@ -1974,8 +1979,8 @@ class ControlAssistantWork:
         """Read a configured harness's measured account window for agents."""
 
         (await self._project(project_id))
-        profile = await self.store.get(
-            HarnessProfile, _text(arguments.get("profile_id"), "profile_id", 200)
+        profile = await self._quota_profile(
+            _text(arguments.get("profile_id"), "profile_id", 200)
         )
         if not profile.enabled:
             raise ValueError(
@@ -1997,6 +2002,50 @@ class ControlAssistantWork:
             "harness_kind": profile.kind.value,
             **read.model_dump(mode="json"),
         }
+
+    async def _quota_profile(self, reference: str) -> HarnessProfile:
+        """The harness profile an ID, or a unique exact profile name, names.
+
+        Butler's mandate names profiles by name and the IDs appear only in
+        the runtime catalog, so a name is resolved rather than refused as
+        "unavailable".
+        """
+
+        from .tools import GuidedToolError
+
+        try:
+            return await self.store.get(HarnessProfile, reference)
+        except NotFoundError:
+            # diagnostic-expected: a name instead of an ID is resolved below.
+            pass
+        profiles = await self.store.find_entities(HarnessProfile, {}, limit=500)
+        named = [
+            item
+            for item in profiles
+            if item.name.casefold() == reference.strip().casefold()
+        ]
+        if len(named) == 1:
+            return named[0]
+        enabled = ", ".join(
+            f"{item.id} ({item.name}, {item.kind.value})"
+            for item in profiles
+            if item.enabled
+        )
+        raise GuidedToolError(
+            "no unique harness profile matches the given profile_id",
+            code="harness_profile_not_found",
+            category="invalid_arguments",
+            problem=(
+                "Several harness profiles share that name."
+                if named
+                else "No harness profile has that ID or name."
+            ),
+            next_action=f"Pass profile_id as one of these enabled profile IDs: {enabled}."[
+                :1000
+            ],
+            field="profile_id",
+            before_execution=True,
+        )
 
     async def chat_detail(self, project_id: str, session_id: Any) -> dict[str, Any]:
         session = await self._chat(project_id, session_id)

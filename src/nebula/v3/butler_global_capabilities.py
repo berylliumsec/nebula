@@ -1481,7 +1481,7 @@ class ButlerGlobalActions:
             ),
             (
                 "nebula.global.harness_quota",
-                "Read a configured Codex or Grok harness's vendor-reported included quota window and separate credit balance for an Act project; refresh requests a new read. Missing values remain unknown.",
+                "Read a configured Codex, Claude or Grok harness's vendor-reported included quota window (profile_id is the ID from nebula.global.projects runtimes, or a unique profile name) and separate credit balance for an Act project; refresh requests a new read. Missing values remain unknown.",
                 {
                     "type": "object",
                     "additionalProperties": False,
