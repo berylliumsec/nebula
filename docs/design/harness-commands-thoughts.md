@@ -46,10 +46,11 @@ is a native session estimate and explicitly reports unavailable estimates.
 Claude chats offer `/usage` only; other slash text still reaches Claude. Nebula
 answers it without a model turn: the conversation's token totals counted by
 Nebula, plus the plan windows (5-hour, weekly) Claude last reported in this
-project, with the report time and each window's reset. The Agent SDK has no
-on-demand plan read: Claude reports utilization in a `RateLimitEvent` during a
-turn, and only when a limit's status changes, so a fresh account may have no
-report yet. Core keeps the newest report per project, profile and window
+project, with the report time and each window's reset. Claude reports each
+window's utilization in a `RateLimitEvent` during a turn (`unifiedWindows`; the
+top-level field covers only the window nearest its limit). Usage and credits and
+Butler read the account on demand with the CLI's `get_usage` instead. Core keeps
+the newest in-turn report per project, profile and window
 (`harness_quota_observations`); a window past its reset is no longer shown.
 Reading cumulative usage does not add those totals to Nebula's turn billing.
 Goal continuations retain the selected planning mode and Core context.

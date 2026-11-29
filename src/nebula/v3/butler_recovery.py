@@ -336,7 +336,7 @@ _GLOBAL_INSTRUCTIONS = (
     "This includes chats, goals, missions, subagents, queues, schedules, and "
     "pending decisions; use only actions justified by the mandate and live state. "
     "Read existing projects, goals, chats, revisions, and runtimes before writes. "
-    "Query nebula.global.harness_quota before choosing a Codex or Grok runtime "
+    "Query nebula.global.harness_quota before choosing a Codex, Claude or Grok runtime "
     "when capacity matters; inspect separate credits even if included quota is "
     "exhausted, and treat unavailable values as unknown. "
     "When a paused harness goal failed before admission because Plan before acting "

@@ -49,7 +49,7 @@ function UsageCard({ item }: { item: RuntimeUsageItem }) {
   const window = item.vendor.windows[0];
   const title = item.kind === "harness" ? "Agent harness" : "Model provider";
   const Icon = item.kind === "harness" ? Bot : Cloud;
-  // Claude reports plan windows only during turns; it has no balance to read.
+  // Claude has plan windows, read on demand or last reported in a turn, and no balance.
   const planReported = item.providerType === "claude_agent_sdk";
   const usedPercent = balance?.limit && balance.used !== undefined && balance.limit > 0
     ? Math.round(balance.used / balance.limit * 100)

@@ -285,7 +285,7 @@ async def test_saved_claude_numeric_notice_and_codex_usage_trigger_observers(tmp
             (await store.get(HarnessSession, "claude-session")),
             HarnessEvent(
                 type="notice",
-                quota_snapshot=_snapshot(19, kind=HarnessKind.CLAUDE_AGENT_SDK),
+                quota_snapshots=[_snapshot(19, kind=HarnessKind.CLAUDE_AGENT_SDK)],
             ),
         )
     )

@@ -1,4 +1,4 @@
-"""Claude /usage and Usage and credits read Claude's last in-turn plan report."""
+"""Claude /usage reads in-turn plan reports; Usage and credits falls back to them."""
 
 from tests.v3.async_test_support import (
     anyio_backend as anyio_backend,
@@ -252,8 +252,8 @@ async def test_usage_page_shows_claude_last_report_or_says_none_is_current(tmp_p
     vendor = {item["profile_id"]: item for item in before.json()["items"]}["claude"][
         "vendor"
     ]
-    assert vendor["state"] == "unavailable"
-    assert "only during a turn" in vendor["detail"]
+    # /bin/true cannot answer get_usage, and nothing was reported in a turn.
+    assert vendor["state"] == "error"
     assert vendor["windows"] == []
     await record_quota_observation(
         store,
@@ -261,7 +261,7 @@ async def test_usage_page_shows_claude_last_report_or_says_none_is_current(tmp_p
         profile_id="claude",
         snapshot=_snapshot(used=0.42),
     )
-    # Saved reports are read every time, so no refresh is needed to see one.
+    # A failed live read is not cached, so a saved report shows at once.
     after = await client.get("/api/v1/runtime-usage", headers=headers)
     vendor = {item["profile_id"]: item for item in after.json()["items"]}["claude"][
         "vendor"
@@ -313,7 +313,7 @@ async def test_saved_claude_notice_is_kept_for_usage_reads(tmp_path):
     await runtime._persist_activity(
         turn,
         session,
-        HarnessEvent(type="notice", quota_snapshot=_snapshot(used=0.81)),
+        HarnessEvent(type="notice", quota_snapshots=[_snapshot(used=0.81)]),
     )
     quota = await reported_quota(store, "claude", engagement_id="project")
     assert [round(item.remaining_percent) for item in quota.snapshots] == [19]

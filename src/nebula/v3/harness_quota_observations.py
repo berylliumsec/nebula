@@ -1,9 +1,9 @@
 """Plan windows a harness reported during turns, kept for later usage reads.
 
-Claude has no on-demand account usage read: the Agent SDK reports plan
-utilization only in a ``RateLimitEvent`` inside a turn, and only when the
-limit status changes. Core keeps the newest report per project, profile and
-window so ``/usage`` and Usage and credits can show it with its age.
+Claude reports each plan window's utilization in a ``RateLimitEvent`` inside
+a turn. Core keeps the newest report per project, profile and window so
+``/usage`` can show it with its age, and Usage and credits can fall back to it
+when the on-demand ``get_usage`` read fails.
 """
 
 from __future__ import annotations

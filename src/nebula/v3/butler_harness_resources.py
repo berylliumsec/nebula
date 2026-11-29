@@ -43,6 +43,10 @@ if TYPE_CHECKING:
 
 LOW_QUOTA_PERCENT = 20.0
 AUTO_CHECK_INTERVAL = timedelta(minutes=1)
+# Harnesses whose account windows Core can read on demand.
+ACCOUNT_READ_KINDS = frozenset(
+    {HarnessKind.CODEX_APP_SERVER, HarnessKind.CLAUDE_AGENT_SDK, HarnessKind.GROK_ACP}
+)
 _ACTIVE_GOALS = {
     ChatGoalStatus.RUNNING,
     ChatGoalStatus.PAUSED,
@@ -254,6 +258,7 @@ async def record_harness_quota(
     if snapshot.source not in {
         "codex.account/rateLimits/read",
         "claude.RateLimitEvent",
+        "claude.get_usage",
         "grok._x.ai/billing",
     }:
         return 0
@@ -535,7 +540,10 @@ async def record_harness_rate_limit(
 
 
 class HarnessQuotaObserver:
-    """Read Codex and Grok account windows after use; accept Claude notices."""
+    """Read Codex, Claude and Grok account windows on demand and after use.
+
+    Claude's in-turn rate-limit notices are accepted between reads.
+    """
 
     def __init__(self, store: NebulaStore, runtime_usage: RuntimeUsageService) -> None:
         self.store = store
@@ -568,10 +576,7 @@ class HarnessQuotaObserver:
             # diagnostic-expected: the profile may be removed after scheduling;
             # there is no configured harness left to check.
             return
-        if not profile.enabled or profile.kind not in {
-            HarnessKind.CODEX_APP_SERVER,
-            HarnessKind.GROK_ACP,
-        }:
+        if not profile.enabled or profile.kind not in ACCOUNT_READ_KINDS:
             return
         loop = self._loop
         if loop is not None and loop.is_running():
@@ -670,7 +675,7 @@ class HarnessQuotaObserver:
         self, profile_id: str, *, force: bool = False
     ) -> HarnessQuotaRead:
         profile = await self.store.get(HarnessProfile, profile_id)
-        if profile.kind not in {HarnessKind.CODEX_APP_SERVER, HarnessKind.GROK_ACP}:
+        if profile.kind not in ACCOUNT_READ_KINDS:
             return await self.runtime_usage.read_harness_quota(
                 profile_id, refresh=force
             )

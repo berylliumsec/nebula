@@ -1424,9 +1424,11 @@ def test_product_help_explains_claude_usage_and_plan_limits(monkeypatch):
         "Claude usage plan limits 5-hour weekly Usage and credits /usage"
     )
     text = "\n".join(str(item["text"]) for item in matches)
+    assert "on demand" in text
+    assert "get_usage" in text
     assert "last reported" in text
     assert "/usage" in text
-    assert "no on-demand" in text
+    assert "no on-demand" not in text
 
 
 def test_product_help_finds_the_timestamp_time_zone_setting(monkeypatch):
