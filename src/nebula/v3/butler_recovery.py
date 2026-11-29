@@ -662,7 +662,7 @@ class ButlerRecoveryAgent:
             loaded = read_butler_instructions(self.instructions_root)
         except ButlerInstructionsError as caught_error:
             record_caught_exception(
-                "butler_recovery",
+                "butler",
                 "butler_recovery.event_instructions_unreadable",
                 "BUTLER.md could not be read for an event check; Core's prompt was used.",
                 caught_error,
