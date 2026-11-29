@@ -157,6 +157,7 @@ async def _env(
     failover: HarnessFailover | None = None,
     claude_verified: bool = True,
     with_claude: bool = True,
+    second_claude: bool = False,
 ) -> Env:
     store = NebulaStore(tmp_path / "failover.db")
     await store.create(
@@ -177,6 +178,10 @@ async def _env(
                 CLAUDE_MODEL,
                 verified=claude_verified,
             )
+        )
+    if second_claude:
+        await store.create(
+            _profile("claude-2", HarnessKind.CLAUDE_AGENT_SDK, CLAUDE_MODEL)
         )
     chat = ChatService(
         store,
@@ -251,7 +256,7 @@ async def test_codex_usage_limit_continues_on_claude_sonnet(tmp_path):
         model, prompt, options = claude[0]
         assert model == CLAUDE_MODEL
         assert options.get("reasoning_effort") == "medium"
-        assert "Codex stopped at a usage or rate limit" in prompt
+        assert "Codex (Codex fixture) stopped at a usage or rate limit" in prompt
         harness = await env.store.get(HarnessSession, session.harness_session_id)
         assert harness.metadata["provider_subagent"]["reasoning_effort"] == "low"
 
@@ -266,47 +271,70 @@ async def test_codex_usage_limit_continues_on_claude_sonnet(tmp_path):
         await env.close()
 
 
+def _claude_limit() -> BaseException:
+    return _claude_turn_failure(
+        type(
+            "Result",
+            (),
+            {
+                "is_error": True,
+                "subtype": "success",
+                "result": "You've hit your limit · resets 3pm",
+                "errors": None,
+            },
+        )()
+    )
+
+
+async def _claude_chat_turn(env: Env) -> ChatSession:
+    env.adapters[HarnessKind.CLAUDE_AGENT_SDK].failures.append(_claude_limit())
+    session, _turn, harness_turn = await env.runtime.prepare_chat(
+        engagement_id="project",
+        profile_id="claude",
+        model=CLAUDE_MODEL,
+        prompt="Review the findings.",
+        chat_session_id=None,
+        harness_session_id=None,
+        mcp_server_ids=[],
+    )
+    await env.runtime.start_chat_turn(harness_turn.id)
+    await env.settled()
+    return await env.store.get(ChatSession, session.id)
+
+
 @pytest.mark.anyio
-async def test_claude_limit_continues_on_codex_with_daybreak_blue(tmp_path):
+async def test_claude_limit_continues_on_another_claude_account_never_codex(tmp_path):
+    # Codex is the operator's review-only harness: a limited Claude chat moves
+    # to another Claude account.
+    env = await _env(tmp_path, second_claude=True)
+    try:
+        session = await _claude_chat_turn(env)
+        assert session.harness_profile_id == "claude-2"
+        assert session.model == CLAUDE_MODEL
+        assert env.adapters[HarnessKind.CODEX_APP_SERVER].turns == []
+        claude = env.adapters[HarnessKind.CLAUDE_AGENT_SDK].turns
+        assert len(claude) == 2
+        assert "Claude (Claude fixture) stopped at a usage or rate limit" in claude[1][1]
+        [event] = session.metadata[FAILOVER_KEY]
+        assert (event["action"], event["from"], event["to"]) == (
+            "switched",
+            "claude",
+            "claude-2",
+        )
+    finally:
+        await env.close()
+
+
+@pytest.mark.anyio
+async def test_claude_limit_with_no_other_claude_account_stays_off_codex(tmp_path):
     env = await _env(tmp_path)
     try:
-        env.adapters[HarnessKind.CLAUDE_AGENT_SDK].failures.append(
-            _claude_turn_failure(
-                type(
-                    "Result",
-                    (),
-                    {
-                        "is_error": True,
-                        "subtype": "success",
-                        "result": "You've hit your limit · resets 3pm",
-                        "errors": None,
-                    },
-                )()
-            )
+        session = await _claude_chat_turn(env)
+        assert session.harness_profile_id == "claude"
+        assert env.adapters[HarnessKind.CODEX_APP_SERVER].turns == []
+        assert all(
+            item.get("to") != "codex" for item in session.metadata.get(FAILOVER_KEY, [])
         )
-        session, _turn, harness_turn = await env.runtime.prepare_chat(
-            engagement_id="project",
-            profile_id="claude",
-            model=CLAUDE_MODEL,
-            prompt="Review the findings.",
-            chat_session_id=None,
-            harness_session_id=None,
-            mcp_server_ids=[],
-        )
-        await env.runtime.start_chat_turn(harness_turn.id)
-        await env.settled()
-        session = await env.store.get(ChatSession, session.id)
-        assert session.harness_profile_id == "codex"
-        assert session.model == CODEX_MODEL
-        config = await chat_assistant_config(env.store, session)
-        assert config["harness_reasoning_effort"] == "medium"
-        assert config["harness_cyber_access_program"] == "daybreakBlue"
-        assert config["subagent_model"] == CODEX_MODEL
-        assert config["subagent_reasoning_effort"] == "low"
-        codex = env.adapters[HarnessKind.CODEX_APP_SERVER].turns
-        assert len(codex) == 1
-        assert codex[0][2].get("cyber_access_program") == "daybreakBlue"
-        assert "Claude stopped at a usage or rate limit" in codex[0][1]
     finally:
         await env.close()
 
@@ -456,7 +484,7 @@ async def test_limited_goal_turn_continues_on_claude_and_keeps_running(tmp_path)
         assert session.model == CLAUDE_MODEL
         claude = env.adapters[HarnessKind.CLAUDE_AGENT_SDK].turns
         assert claude, "the goal did not continue on Claude"
-        assert "Codex stopped at a usage or rate limit" in claude[0][1]
+        assert "Codex (Codex fixture) stopped at a usage or rate limit" in claude[0][1]
         assert claude[0][2].get("reasoning_effort") == "medium"
         events = session.metadata[FAILOVER_KEY]
         assert events[0]["action"] == "switched"
