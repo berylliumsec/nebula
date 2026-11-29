@@ -104,9 +104,7 @@ from .project_hold_gate import active_hold, held_detail, is_held
 from .recovery_markers import (
     GOAL_PROVIDER_RETRY,
     GOAL_RUNTIME_STOP_CONTINUES,
-    RUNTIME_STOP_CONTINUE_LIMIT,
     RUNTIME_STOP_CONTINUE_WINDOW_SECONDS,
-    RUNTIME_STOP_REVIEW_SUFFIX,
     HARNESS_QUEUED_CORE_RESTART_PAUSE,
     HARNESS_RUNTIME_STOP,
     OPERATOR_RECOVERY_STOP,
@@ -14228,12 +14226,11 @@ class HarnessRuntimeService:
         """Keep a goal running after its runtime stopped mid-turn.
 
         A deployment handoff, a lost lease, a crash or a Core restart ended the
-        goal's turn without any decision by the goal. Core arms the goal's one
+        goal's turn without any decision by the goal. Core arms the goal's
         automatic retry, so the idle-goal pass continues it with the retry
         instruction (check what finished, never repeat a completed action).
-        A goal already retrying, or continued this way
-        ``RUNTIME_STOP_CONTINUE_LIMIT`` times within the window, pauses for
-        review as before.
+        Every stop is continued: there is no cap and no pause for review. The
+        goal's recent continues are kept in its metadata as a record.
         """
 
         from .chat_goals import ChatGoalService
@@ -14260,14 +14257,6 @@ class HarnessRuntimeService:
                         recent.append(str(value))
                 except ValueError:  # diagnostic-expected: a malformed old entry
                     continue
-            if (
-                GOAL_PROVIDER_RETRY in goal.metadata
-                or len(recent) >= RUNTIME_STOP_CONTINUE_LIMIT
-            ):
-                await self._pause_goal(
-                    session_id, pause_reason + RUNTIME_STOP_REVIEW_SUFFIX
-                )
-                return
             changes: dict[str, Any] = {
                 "metadata": {
                     **goal.metadata,
