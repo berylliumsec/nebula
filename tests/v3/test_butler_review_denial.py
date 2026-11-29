@@ -27,7 +27,11 @@ from nebula.v3.butler_independent_review import (
     review_refusal,
 )
 from nebula.v3.butler_supervisor_policy import GuardrailViolation, load_policy
-from nebula.v3.domain import GOAL_COMPLETION_PROPOSAL_KEY, HarnessProfile
+from nebula.v3.domain import (
+    GOAL_COMPLETION_PROPOSAL_KEY,
+    HarnessCapabilities,
+    HarnessProfile,
+)
 from nebula.v3.tool_failures import tool_failure
 from nebula.v3.tools import GuidedToolError
 from tests.v3.test_butler_harness_parity import CLAUDE_MODEL, _HarnessReviewStore
@@ -318,6 +322,12 @@ async def test_same_model_refusal_names_the_conflict_and_remedy(tmp_path: Path) 
     workspace = _workspace(tmp_path)
     service, _, prompts, _ = _service(
         tmp_path, workspace=workspace, session_model=CLAUDE_MODEL
+    )
+    # A reviewer profile that offers no other model has nothing independent
+    # to fall back to (model_copy keeps the stored list as it is).
+    store = service.store
+    store.harness = store.harness.model_copy(
+        update={"capabilities": HarnessCapabilities(models=[CLAUDE_MODEL])}
     )
 
     with pytest.raises(GuidedToolError) as caught:
