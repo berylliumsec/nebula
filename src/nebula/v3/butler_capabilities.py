@@ -199,6 +199,31 @@ SUPERVISOR_ACTIONS = frozenset(
     }
 )
 _BACKGROUND_CHANGES = _BACKGROUND_CHANGES | SUPERVISOR_ACTIONS
+# Supervisor tools that read and change one goal chat through the check's own
+# project-fenced store, keyed by the argument naming that chat. In a
+# Nebula-wide check hosted in another project they cannot see the goal.
+_GOAL_SCOPED_SUPERVISOR: dict[str, str] = {
+    "nebula.supervisor.post_goal_note": "session_id",
+    "nebula.supervisor.route_goal_runtime": "session_id",
+    "nebula.supervisor.independent_review": "session_id",
+    "nebula.supervisor.must_do_resolve": "session_id",
+    "nebula.supervisor.recover_stuck_turn": "session_id",
+    "nebula.supervisor.request_operator_action": "goal_session_id",
+}
+_GLOBAL_SUPERVISOR_ROUTES: dict[str, str] = {
+    "nebula.supervisor.post_goal_note": (
+        "Post the note with nebula.capabilities.change operation "
+        "nebula.global.work_change, project_id from the roster and "
+        "operation nebula.work.add_goal_note (session_id, text and an "
+        "optional release_condition; there is no restart_turn there)."
+    ),
+}
+_GLOBAL_SUPERVISOR_DEFAULT_ROUTE = (
+    "This Nebula-wide check cannot run it for that project. Use the "
+    "nebula.global.* tools that reach it (nebula.global.goal_action, "
+    "nebula.global.update_goal, nebula.global.work_change), or leave it to a "
+    "Butler chat in that project or to the operator and say so in the check."
+)
 # Supervisor tools that act on the host or through Core's public API rather
 # than on the focus project's store. In unrestricted mode every Butler gets
 # them, including the home observer and every background case, and they run
@@ -938,7 +963,9 @@ class ButlerCapabilities:
                 **steps[index],
                 "status": (
                     "uncertain"
-                    if error and operation in _BACKGROUND_CHANGES
+                    if error
+                    and operation in _BACKGROUND_CHANGES
+                    and not getattr(error, "_nebula_before_execution", False)
                     else "failed"
                     if error or result and result.get("delivery") == "held"
                     else "applied"
@@ -1409,6 +1436,8 @@ class ButlerCapabilities:
                 "call nebula.capabilities.describe for its exact schema",
                 reason="invalid_action_arguments",
             ) from exc
+        if self._global_check and name in _GOAL_SCOPED_SUPERVISOR:
+            await self._refuse_other_project_goal(name, payload)
         step_id: str | None = None
         if self._background_case_id is not None:
             case = await self._background_case()
@@ -1521,6 +1550,41 @@ class ButlerCapabilities:
             "butler_operation": name,
             "butler_project_id": self._project_id,
         }
+
+    async def _refuse_other_project_goal(
+        self, name: str, payload: dict[str, Any]
+    ) -> None:
+        """Refuse, before it runs, a goal tool aimed at another project's chat.
+
+        These tools read and write through this check's project-fenced store,
+        so another project's goal is invisible to them: the call would fail
+        as "unavailable" and mark the check uncertain.
+        """
+
+        session_id = payload.get(_GOAL_SCOPED_SUPERVISOR[name])
+        if not isinstance(session_id, str) or not session_id:
+            return
+        from .execution_scope import global_check_reads
+
+        with global_check_reads():
+            chat = await self._store.find_entity(ChatSession, "id", session_id)
+        if chat is None or chat.engagement_id == self._project_id:
+            return
+        raise GuidedToolError(
+            f"{name} reads only the check's host project",
+            code="butler_global_supervisor_route",
+            category="invalid_arguments",
+            problem=(
+                f"{name} works only on goals in this check's host project, "
+                f"{self._project_name}. The chat belongs to another project."
+            ),
+            next_action=_GLOBAL_SUPERVISOR_ROUTES.get(
+                name, _GLOBAL_SUPERVISOR_DEFAULT_ROUTE
+            )
+            + " This is not an authority refusal.",
+            field=_GOAL_SCOPED_SUPERVISOR[name],
+            before_execution=True,
+        )
 
     async def _host_work(
         self, name: str, plugin: _ButlerAction, payload: dict[str, Any]

@@ -796,6 +796,8 @@ async def test_butler_goal_action_cannot_complete_without_independent_review(
     assert failure["category"] == "permission_denied"
     assert failure["problem"].startswith("Apple: Core holds this goal")
     assert "nebula.supervisor.independent_review" in failure["next_action"]
+    # The gate refused before anything ran, so Butler's step settles as failed.
+    assert getattr(remote.value, "_nebula_before_execution", False) is True
     with pytest.raises(ValueError, match="Apple refused the change: boom"):
         raise_failed_change("Apple", {"detail": "boom"})
     assert sent == []
