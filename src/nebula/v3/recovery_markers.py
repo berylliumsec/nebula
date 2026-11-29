@@ -29,6 +29,12 @@ GOAL_PROVIDER_RETRY = "provider_auto_retry"
 GOAL_RUNTIME_STOP_CONTINUES = "runtime_stop_continues"
 RUNTIME_STOP_CONTINUE_LIMIT = 3
 RUNTIME_STOP_CONTINUE_WINDOW_SECONDS = 3600
+# Pause-reason suffix once that cap is reached. The goal then waits for a
+# review of its saved reply: Butler takes it up at once, and goal hygiene never
+# resumes it on its own.
+RUNTIME_STOP_REVIEW_SUFFIX = (
+    " Core already continued it after recent runtime stops, so it now waits for review."
+)
 # ChatTurn.request_snapshot key: this failed turn's goal was retried
 # automatically; a provider turn's saved outcome note says so.
 TURN_GOAL_AUTO_RETRY = "goal_auto_retry"
