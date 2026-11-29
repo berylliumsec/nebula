@@ -1032,6 +1032,38 @@ def _chat_kind(session: ChatSession) -> str:
 
 
 
+
+def goal_revision_changed(expected: Any, current: int, verb: str) -> Exception:
+    """Refuse a goal change read at an older revision, before anything runs.
+
+    A running goal advances its revision on every turn, so a read can go
+    stale within seconds. A plain error reached Butler as "could not
+    complete" and it retried the same stale revision.
+    """
+
+    from .tools import GuidedToolError
+
+    class GoalRevisionChanged(GuidedToolError, ValueError):
+        pass
+
+    shown = expected if type(expected) is int else "none"
+    return GoalRevisionChanged(
+        f"goal changed; read its current revision before {verb}",
+        code="goal_revision_changed",
+        category="conflict",
+        problem=(
+            f"The goal is at revision {current}, not {shown}: a running goal "
+            "advances on every turn, so the revision you read is out of date. "
+            "Nothing was changed."
+        ),
+        next_action=(
+            "Read the goal again and send the change at its current revision "
+            "straight away; do not resend the old revision."
+        ),
+        field="expected_revision",
+        before_execution=True,
+    )
+
 def completion_refusal(why: str) -> Exception:
     """Core's refusal of Butler's ``complete``, with the route that unblocks it.
 
@@ -2470,7 +2502,7 @@ class ControlAssistantWork:
         current = await self.goals.get(session.id)
         expected = arguments.get("expected_revision")
         if type(expected) is not int or expected != current.revision:
-            raise ValueError("goal changed; read its current revision before editing")
+            raise goal_revision_changed(expected, current.revision, "editing")
         fields = set(GoalCreate.model_fields)
         if not fields.intersection(arguments):
             raise ValueError("provide at least one goal field to change")
@@ -2532,7 +2564,7 @@ class ControlAssistantWork:
         current = await self.goals.get(session.id)
         expected = arguments.get("expected_revision")
         if type(expected) is not int or expected != current.revision:
-            raise ValueError("goal changed; read its current revision before acting")
+            raise goal_revision_changed(expected, current.revision, "acting")
         body = GoalWrite.model_validate(
             {key: value for key, value in arguments.items() if key != "session_id"}
         )
