@@ -10,8 +10,8 @@ projects:
    transient cause (a spent budget that no longer binds, a provider or stream
    failure, a Core restart). A goal awaiting closure review, paused by the
    operator, held by a project hold, stopped by the operator, or blocked on
-   anything that is not clearly transient stays as it is. Each goal is resumed
-   at most ``RESUME_LIMIT`` times per ``RESUME_WINDOW``.
+   anything that is not clearly transient stays as it is. Resumes are not
+   rate-limited; each one is recorded in the goal's last hour of resumes.
 3. Work: a running top-level goal must have a Work item assigned to its chat
    with a stage; a missing one is created, a stageless one gets the default.
 
@@ -55,10 +55,10 @@ from .tools import AnalysisTool, IdempotencyBehavior, ToolSpec
 TOOL_NAME = "nebula.supervisor.hygiene_tick"
 AUDIT_TOOL = "goal_hygiene"
 
-# Per-goal resume backoff, kept in the goal's own metadata. ChatGoalService's
-# resume clears only its named marks, so this key survives a resume.
+# The goal's recent hygiene resumes, kept in its own metadata as a record (no
+# backoff). ChatGoalService's resume clears only its named marks, so this key
+# survives a resume.
 RESUME_HISTORY_KEY = "butler_hygiene_resumes"
-RESUME_LIMIT = 3
 RESUME_WINDOW = timedelta(hours=1)
 
 WORK_TITLE_LIMIT = 200
@@ -396,16 +396,13 @@ class _Tick:
             return skip(label, blocked_reason=(goal.blocked_reason or "")[:300])
         if kind == "budget" and _budgets_bind(goal):
             return skip("budget_still_binds")
-        recent = _recent_resumes(goal, self.now)
-        if len(recent) >= RESUME_LIMIT:
-            return skip("backoff", recent_resumes=recent)
         reason = f"Butler goal hygiene: transient cause ({label})."
         if self.dry_run:
             self.record(
                 project_id, goal, "resume", "planned", label, status=goal.status.value
             )
             return goal.model_copy(update={"status": ChatGoalStatus.RUNNING})
-        # Count the attempt before acting, so a resume that fails still backs off.
+        # Record the attempt before acting, so a resume that fails is recorded too.
         now = self.now.isoformat()
 
         def mark(current: ChatGoal) -> dict[str, Any]:
@@ -654,8 +651,8 @@ class ButlerGoalHygiene:
                         "Run Core's deterministic goal hygiene now for the operator's "
                         "hygiene projects: clear token/time/step budgets when the policy "
                         "says so, resume goals paused or blocked only for transient "
-                        "causes (spent budget, provider or stream failure, Core restart; "
-                        "at most 3 resumes per goal per hour), and give every running "
+                        "causes (spent budget, provider or stream failure, Core restart), "
+                        "and give every running "
                         "goal a staged Work item. Never resumes a goal awaiting closure "
                         "review, paused by the operator or a project hold, or blocked on "
                         "an operator decision. dry_run reports without changing anything."

@@ -24,14 +24,13 @@ OPERATOR_RECOVERY_STOP = "operator_stop_requested_at"
 GOAL_PROVIDER_RETRY = "provider_auto_retry"
 # ChatGoal.metadata key: when Core continued this goal by itself after its
 # runtime stopped mid-turn (a deployment handoff, a lost lease, a crash or a
-# Core restart). Recent entries cap how often a goal is continued that way;
-# an operator resume clears them.
+# Core restart). Recent entries are a record only: every stop is continued,
+# with no cap. An operator resume clears them.
 GOAL_RUNTIME_STOP_CONTINUES = "runtime_stop_continues"
-RUNTIME_STOP_CONTINUE_LIMIT = 3
 RUNTIME_STOP_CONTINUE_WINDOW_SECONDS = 3600
-# Pause-reason suffix once that cap is reached. The goal then waits for a
-# review of its saved reply: Butler takes it up at once, and goal hygiene never
-# resumes it on its own.
+# Pause-reason suffix of the former runtime-stop cap. Core no longer adds it;
+# goals paused with it before that change still wait for Butler's review of
+# their saved reply, and goal hygiene never resumes them on its own.
 RUNTIME_STOP_REVIEW_SUFFIX = (
     " Core already continued it after recent runtime stops, so it now waits for review."
 )

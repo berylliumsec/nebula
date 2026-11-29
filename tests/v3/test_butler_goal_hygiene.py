@@ -375,7 +375,7 @@ async def test_awaiting_review_operator_paused_and_held_goals_not_resumed(tmp_pa
         assert (await store.get(ChatGoal, goal.id)).status == goal.status
 
 
-async def test_resume_backoff_limits_three_per_hour(tmp_path):
+async def test_resume_has_no_backoff(tmp_path):
     store = NebulaStore(tmp_path / "core.db")
     project, profile = await _project(store)
     now = utc_now()
@@ -400,17 +400,19 @@ async def test_resume_backoff_limits_three_per_hour(tmp_path):
     result = await run_hygiene_tick(
         store, FakeWork(store), _policy(tmp_path, [project.id])
     )
-    assert (await store.get(ChatGoal, limited.id)).status == ChatGoalStatus.PAUSED
+    # Three resumes in the last hour do not hold a goal back.
+    busy = await store.get(ChatGoal, limited.id)
+    assert busy.status == ChatGoalStatus.RUNNING
+    assert len(busy.metadata[RESUME_HISTORY_KEY]) == 4
     saved = await store.get(ChatGoal, aged.id)
     assert saved.status == ChatGoalStatus.RUNNING
-    # The stale entry is pruned; two recent plus this resume remain.
+    # The stale entry is pruned from the record; two recent plus this resume remain.
     assert len(saved.metadata[RESUME_HISTORY_KEY]) == 3
-    skipped = [
+    assert not [
         entry
         for entry in result["actions"]
-        if entry["goal_id"] == limited.id and entry["action"] == "resume"
+        if entry["action"] == "resume" and entry.get("reason") == "backoff"
     ]
-    assert skipped[0]["reason"] == "backoff"
 
 
 async def test_work_item_created_once_and_stageless_item_staged(tmp_path):

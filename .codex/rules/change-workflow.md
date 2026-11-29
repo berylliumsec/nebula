@@ -8,6 +8,12 @@ changes untouched. Base the branch on the intended merge target and check for
 upstream changes before opening the pull request. Keep the diff limited to the
 requested work.
 
+## Keep Nebula fast
+
+Do not add Nebula-side throttling, backoffs or pause-after-N blockers; remove
+them where you find them. Containment belongs in Mercury. See the
+[fast pace, minimal restrictions rule](no-throttling.md).
+
 ## Validate an operator-facing change
 
 For each new feature or fix that changes a workflow reachable through Nebula,

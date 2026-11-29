@@ -31,9 +31,8 @@ same stuck turn with an unchanged ``last_progress_at``; stop it through
 Core's own stop path (``ChatService.stop_provider_turn`` or
 ``HarnessRuntimeService.cancel_turn``, as Butler's ``stop_chat`` does), which
 pauses the goal; then resume the goal through ``ControlAssistantWork.goal_action``
-(the Core route that also dispatches its next turn). Each goal is recovered
-at most ``RECOVERY_LIMIT`` times per ``RECOVERY_WINDOW``, counted in its
-metadata before acting.
+(the Core route that also dispatches its next turn). Recoveries are not
+rate-limited; each one is recorded in the goal's metadata before acting.
 """
 
 from __future__ import annotations
@@ -73,7 +72,6 @@ MIN_MINUTES = 10
 MAX_MINUTES = 60
 
 RECOVERY_HISTORY_KEY = "butler_stuck_turn_recoveries"
-RECOVERY_LIMIT = 3
 RECOVERY_WINDOW = timedelta(hours=1)
 
 STUCK_STATUSES = (
@@ -357,11 +355,8 @@ async def recover_turn(
         return done("refused", "not_stuck")
     if await is_held(store, turn.engagement_id, session_id):
         return done("refused", "project_held")
-    recent = _recent(goal, now)
-    if len(recent) >= RECOVERY_LIMIT:
-        return done("refused", "backoff", recent_recoveries=recent)
 
-    # Count the attempt before acting, so a failed recovery still backs off.
+    # Record the attempt before acting, so a failed recovery is recorded too.
     def mark(current: ChatGoal) -> dict[str, Any]:
         return {
             "metadata": {
@@ -636,7 +631,7 @@ class ButlerStuckTurns:
                         f"({THRESHOLD_ENV}, default {DEFAULT_MINUTES} minutes), or "
                         "recover one: Core re-checks that it is the same stuck turn "
                         "with unchanged last_progress_at, stops it and resumes its "
-                        "goal as one action (at most 3 recoveries per goal per hour). "
+                        "goal as one action. "
                         "action=list first; pass its session_id, turn_id and "
                         "last_progress_at to action=recover. Report the receipt's "
                         "outcome; refused and failed receipts changed nothing or "

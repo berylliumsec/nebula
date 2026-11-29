@@ -590,7 +590,7 @@ async def post_note_and_restart(
     """Post a note, then cancel and resume the goal's current turn.
 
     The restart reuses ``butler_stuck_turns.recover_turn`` (identity guard,
-    per-goal backoff, Core's own cancel and resume). A goal with no turn in
+    Core's own cancel and resume). A goal with no turn in
     flight needs no restart: its next turn reads the note. A paused or
     blocked goal is left as it is.
     """

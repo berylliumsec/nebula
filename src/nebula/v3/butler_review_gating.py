@@ -21,10 +21,10 @@ that can finish a goal:
   route cannot complete while any item is open. Butler may satisfy an item
   only with an artifact Core verifies (:func:`must_do_resolve`); only the
   operator route or a later independent review may waive one.
-- **Closure request rate limit.** A goal may request closure at most
-  ``NEBULA_BUTLER_CLOSURE_REQUESTS_PER_DAY`` (default 3) times per rolling
-  24 hours. Every request and refusal is recorded in
-  ``metadata["closure_requests"]``.
+- **Closure requests are not rate-limited by default.** Every request and
+  refusal is recorded in ``metadata["closure_requests"]``. An operator who
+  wants a cap sets ``NEBULA_BUTLER_CLOSURE_REQUESTS_PER_DAY`` to a positive
+  number of requests per rolling 24 hours.
 """
 
 from __future__ import annotations
@@ -52,7 +52,6 @@ CLOSURE_REQUESTS_ENV = "NEBULA_BUTLER_CLOSURE_REQUESTS_PER_DAY"
 EVIDENCE_REPOS_ENV = "NEBULA_BUTLER_REVIEW_EVIDENCE_REPOS"
 BUTLER_WAIVERS_ENV = "NEBULA_BUTLER_MUST_DO_WAIVERS"
 BUTLER_WAIVER_PREFIX = "butler:"
-DEFAULT_CLOSURE_REQUESTS_PER_DAY = 3
 CLOSURE_WINDOW = timedelta(days=1)
 CLOSURE_REQUEST_HISTORY_LIMIT = 50
 STEERING_HISTORY_LIMIT = 50
@@ -572,14 +571,16 @@ def must_do_resolve(
 # --------------------------------------------------------------------------
 
 
-def closure_request_limit(environ: Mapping[str, str] | None = None) -> int:
+def closure_request_limit(environ: Mapping[str, str] | None = None) -> int | None:
+    """The operator's daily closure-request cap, or None for no cap (the default)."""
+
     env = os.environ if environ is None else environ
     raw = (env.get(CLOSURE_REQUESTS_ENV) or "").strip()
     try:
         value = int(raw)
-    except ValueError:  # diagnostic-expected: unset or malformed env uses the default
-        return DEFAULT_CLOSURE_REQUESTS_PER_DAY
-    return value if value >= 1 else DEFAULT_CLOSURE_REQUESTS_PER_DAY
+    except ValueError:  # diagnostic-expected: unset or malformed env means no cap
+        return None
+    return value if value >= 1 else None
 
 
 _UNCOUNTED_OUTCOMES = frozenset({"rate_limited", "open_must_dos"})
@@ -653,7 +654,7 @@ def closure_request_refusal(
     """
 
     allowed = closure_request_limit() if limit is None else limit
-    if closure_requests_in_window(goal, now) >= allowed:
+    if allowed is not None and closure_requests_in_window(goal, now) >= allowed:
         return (
             "rate_limited",
             f"this goal already requested closure {allowed} times in the last 24 "
