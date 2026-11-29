@@ -7,10 +7,17 @@ admin-merge the pull request.
 
 ## Choosing what to run
 
-Pick the tests that prove the changed journeys and integration boundaries: individual
-Python/frontend files, exact Rust test names, and the Playwright specs and projects for
-the affected journeys. Prefer focused runs. A full suite is rarely worth its cost, and
-a general request to "test it" or "merge it" does not by itself call for one.
+Run the thinnest tests that prove the change (see
+[the agent rule](../.codex/rules/test-selection.md)):
+
+- If one file changed, run only the tests that exercise it, never the full suite.
+- If one function changed, run only the tests that exercise it, never the whole test
+  file. Select single tests with `pytest file::test`, `-k`, `vitest -t` or Playwright
+  `--grep "<exact title>"`.
+- New behaviour gets one small test that fails without the change.
+- A Playwright or real-Core check is that one journey test, only in the projects the change can affect.
+
+A general request to "test it", "merge it" or "deploy it" does not widen this.
 
 In the pull request description, say what you ran, the outcome, and what you chose not
 to run. Do not describe an untested workflow as verified.
@@ -18,8 +25,8 @@ to run. Do not describe an untested workflow as verified.
 Focused local examples:
 
 ```sh
-poetry run pytest -q tests/test_daily_stable_release.py
-npm --prefix ui test -- src/api/runtimeDefaults.test.ts
+poetry run pytest -q tests/v3/test_harness_failover.py::test_butler_check_chat_keeps_its_own_fallback
+npm --prefix ui test -- src/api/runtimeDefaults.test.ts -t "harness default"
 npm --prefix ui run test:e2e -- tests/interface.spec.ts --project=mobile-webkit --grep 'configured harness default'
 ```
 
