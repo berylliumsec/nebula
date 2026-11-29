@@ -13,6 +13,11 @@ from typing import Any
 
 import pytest
 
+from nebula.v3.runtime_butler_actions import guided_refusal, raise_failed_change
+from nebula.v3.tool_failures import tool_failure
+from nebula.v3.domain import RiskClass
+from nebula.v3.tools import GuidedToolError, ToolSpec
+
 from tests.v3.async_test_support import anyio_backend as anyio_backend
 
 from nebula.v3.butler_host_ops import ButlerHostOps
@@ -769,8 +774,30 @@ async def test_butler_goal_action_cannot_complete_without_independent_review(
     work.goal_detail = goal_detail  # type: ignore[method-assign]
     work.goals = _FakeGoals(goal)  # type: ignore[attr-defined]
     arguments = {"session_id": "s1", "expected_revision": 1, "action": "complete"}
-    with pytest.raises(PermissionError):
+    with pytest.raises(GuidedToolError) as refused:
         await work.goal_action("p1", arguments)
+    # The model is told the route that unblocks the closure, not a bare denial.
+    spec = ToolSpec(
+        name="nebula.capabilities.change",
+        description="Make one Butler change.",
+        input_schema={"type": "object", "additionalProperties": True},
+        output_schema={"type": "object", "additionalProperties": True},
+        risk_class=RiskClass.WORKSPACE_WRITE,
+    )
+    failure = tool_failure(spec, arguments, refused.value, phase="execution")
+    assert failure["category"] == "permission_denied"
+    assert "no independent review is recorded" in failure["problem"]
+    assert "nebula.supervisor.independent_review" in failure["next_action"]
+    # The same guidance survives Butler's remote change to the project's worker.
+    result = {"detail": str(refused.value), "guided": guided_refusal(refused.value)}
+    with pytest.raises(GuidedToolError) as remote:
+        raise_failed_change("Apple", result)
+    failure = tool_failure(spec, arguments, remote.value, phase="execution")
+    assert failure["category"] == "permission_denied"
+    assert failure["problem"].startswith("Apple: Core holds this goal")
+    assert "nebula.supervisor.independent_review" in failure["next_action"]
+    with pytest.raises(ValueError, match="Apple refused the change: boom"):
+        raise_failed_change("Apple", {"detail": "boom"})
     assert sent == []
     goal.metadata[REVIEW_KEY] = _record(goal)
     await work.goal_action("p1", arguments)
