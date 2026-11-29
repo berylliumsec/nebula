@@ -13359,9 +13359,10 @@ class HarnessRuntimeService:
             # Supervisor notes change while the goal runs, so they ride with
             # the turn's progress, not the standing context. A note whose
             # release condition now holds is retired first (never raises).
-            supervisor_notes = notes_progress(
-                await retire_released_notes(self.store, goal)
-            )
+            # Retiring a note saves the goal: keep the saved copy, or the turn
+            # save below refuses it as a goal that changed meanwhile.
+            goal = await retire_released_notes(self.store, goal)
+            supervisor_notes = notes_progress(goal)
             if supervisor_notes is not None:
                 goal_progress["supervisor_notes"] = supervisor_notes
             standing_context += (
@@ -14827,8 +14828,15 @@ class HarnessRuntimeService:
         except (
             ChatHistoryConflict,
             ConflictError,
-        ):  # diagnostic-expected: another sender won the durable claim
+        ) as exc:  # diagnostic-expected: another sender won the durable claim
             # Another sender or a report callback won the durable turn claim.
+            record_caught_exception(
+                "harnesses",
+                "harnesses.goal_dispatch.conflict",
+                "A goal turn did not start: the goal or chat changed first.",
+                exc,
+                stage="goal-dispatch",
+            )
             return None
         except DatabaseBusyError:  # diagnostic-expected: bounded acquisition is retried without pausing a healthy goal.
             return None
