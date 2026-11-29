@@ -50,7 +50,7 @@ from .harness_commands import (
     parse_harness_command,
     usage_reply,
 )
-from .harness_quota import HarnessQuotaSnapshot, claude_quota_snapshot
+from .harness_quota import HarnessQuotaSnapshot, claude_quota_snapshots
 from .harness_quota_observations import (
     TURN_REPORTED_SOURCES,
     record_quota_observation,
@@ -1774,7 +1774,9 @@ class HarnessEvent(NebulaModel):
     tool_name: str | None = Field(default=None, max_length=1_000)
     usage: ChatTokenUsage | None = None
     detailed_usage: HarnessDetailedUsage | None = None
-    quota_snapshot: HarnessQuotaSnapshot | None = None
+    quota_snapshots: list[HarnessQuotaSnapshot] = Field(
+        default_factory=list, max_length=16
+    )
     artifact_ids: list[str] = Field(default_factory=list, max_length=256)
     payload: dict[str, Any] = Field(default_factory=dict)
     mode: str | None = Field(default=None, max_length=100)
@@ -6277,7 +6279,7 @@ class ClaudeAgentSdkConnection(HarnessConnection):
                 if class_name == "RateLimitEvent":
                     info = getattr(message, "rate_limit_info", None)
                     rate_limit = _object_values(info)
-                    quota_snapshot = claude_quota_snapshot(rate_limit)
+                    quota_snapshots = claude_quota_snapshots(rate_limit)
                     detailed_usage = detailed_usage.model_copy(
                         update={"rate_limit": _bounded(rate_limit, limit=8_000)}
                     )
@@ -6292,7 +6294,7 @@ class ClaudeAgentSdkConnection(HarnessConnection):
                             else None
                         ),
                         detailed_usage=detailed_usage,
-                        quota_snapshot=quota_snapshot,
+                        quota_snapshots=quota_snapshots,
                         payload=_bounded(rate_limit, limit=8_000),
                     )
                     continue
@@ -9522,6 +9524,19 @@ class ClaudeAgentSdkAdapter(HarnessAdapter):
                 capabilities=HarnessCapabilities(checked_at=utc_now()),
                 detail=_safe_error(exc),
             )
+
+    async def read_account_usage(
+        self, profile: HarnessProfile, credential_store: CredentialStore
+    ) -> dict[str, Any]:
+        """Read plan limits with the CLI's ``get_usage``; no model turn starts."""
+
+        del credential_store
+        cli = _claude_cli_path(self._sdk(), profile)
+        if cli is None:
+            raise HarnessConfigurationError("The Claude CLI was not found on this host")
+        from .claude_account_usage import claude_cli_account_usage
+
+        return await claude_cli_account_usage(cli, profile)
 
     async def _cli_logged_in(self, sdk: Any, profile: HarnessProfile) -> bool | None:
         """Whether the existing CLI login is usable; None when unknown."""
@@ -22782,18 +22797,16 @@ class HarnessRuntimeService:
                 payload,
             )
         self._wake_activity_followers(turn.id)
-        if (
-            event.quota_snapshot is not None
-            and event.quota_snapshot.source in TURN_REPORTED_SOURCES
-        ):
+        for snapshot in event.quota_snapshots:
+            if snapshot.source not in TURN_REPORTED_SOURCES:
+                continue
             try:
-                # Claude reports plan windows only inside turns; keep the
-                # newest for /usage and Usage and credits.
+                # Keep the newest in-turn report of each window for /usage.
                 await record_quota_observation(
                     self.store,
                     engagement_id=turn.engagement_id,
                     profile_id=session.harness_profile_id,
-                    snapshot=event.quota_snapshot,
+                    snapshot=snapshot,
                 )
             except Exception as exc:
                 record_caught_exception(
@@ -22804,12 +22817,13 @@ class HarnessRuntimeService:
                     stage="quota-observation",
                 )
         try:
-            if event.quota_snapshot is not None and self._quota_snapshot_observer:
-                await call_async(
-                    self._quota_snapshot_observer,
-                    session.harness_profile_id,
-                    event.quota_snapshot,
-                )
+            if self._quota_snapshot_observer:
+                for snapshot in event.quota_snapshots:
+                    await call_async(
+                        self._quota_snapshot_observer,
+                        session.harness_profile_id,
+                        snapshot,
+                    )
             if self._rate_limit_observer and (
                 event.reason_code == "rate_limited" or event.type == "usage"
             ):
@@ -22822,7 +22836,12 @@ class HarnessRuntimeService:
                     event.type == "usage" and event.reason_code != "rate_limited",
                 )
             if (
-                event.vendor in {HarnessKind.CODEX_APP_SERVER, HarnessKind.GROK_ACP}
+                event.vendor
+                in {
+                    HarnessKind.CODEX_APP_SERVER,
+                    HarnessKind.CLAUDE_AGENT_SDK,
+                    HarnessKind.GROK_ACP,
+                }
                 and event.type in {"usage", "completed"}
                 and self._quota_read_observer
             ):
