@@ -9,9 +9,8 @@ import { ButlerStageLabel } from "../components/ButlerStageLabel";
 import { WorkStageLabel } from "../components/WorkStageLabel";
 import { ALL_PROJECTS, NO_STAGE_FILTER, parseStageFilter, stageFilterActive, stageFilterOptions, stageFilterSummary, toggleStageFilter, type BoardStageFilter, SECTION_LABEL, VIEW_SECTION_LABEL, holdAllActive, holdBoardChats, isHoldable, releaseBoardHolds, type BoardViewSection, type PlacedHold, boardElapsed, boardSectionOpen, boardStatusLabel, cancelProposedGoalChat, isResumableIdle, listResumableIdle, resumeIdleGoals, goalChatProposalFromReceipt, parseBoardSectionState, sectionOfGoalStatus, startProposedGoalChat, toggleBoardSection, type BoardSectionOpenState, type GoalChatProposal, getButlerBoardIfChanged, groupButlerBoard, operatorActionCheckLabel, resolveOperatorAction, type OperatorActionRequest, listButlerThreadsIfChanged, type ButlerBoard, type ButlerBoardGroup, type ButlerBoardGrouping, type ButlerBoardItem, type ButlerBoardSectionGroup, type ButlerThread } from "../api/butlerBoard";
 import type { ChatStreamEvent, PersistedChatMessage } from "../api/types";
-import { ActivityLedger } from "../components/ActivityLedger";
-import { activityLedgerFromNative } from "../components/activityLedgerModel";
-import { activityFromEvent, activityFromPendingTurn, activityFromSavedResults, ledgerStatus, type ThreadActivity } from "./butlerThreadActivity";
+import { ButlerLiveWorkBlock, ButlerSavedWorkBlock, butlerAnswerText, butlerLiveWork, type ButlerLiveWork } from "../components/ButlerWork";
+import { activityFromEvent, activityFromPendingTurn, type ThreadActivity } from "./butlerThreadActivity";
 import { startVisiblePoll } from "../api/visiblePoll";
 import { useConfirmation } from "../components/DialogSystem";
 import { logCaughtDiagnostic } from "../diagnostics";
@@ -192,6 +191,8 @@ export function ButlerModePage() {
   const [messages, setMessages] = useState<Record<string, PersistedChatMessage[]>>({});
   // Each thread's live steps: the same Activity card a normal chat shows.
   const [activity, setActivity] = useState<Record<string, ThreadActivity>>({});
+  // Butler's thinking and harness activity as this device's stream showed them.
+  const [liveWork, setLiveWork] = useState<Record<string, ButlerLiveWork>>({});
   const [threadError, setThreadError] = useState<Record<string, string>>({});
   const [live, setLive] = useState<Record<string, LiveTurn>>({});
   // Goal chats Butler proposed or started in a thread on this device; the board keeps them durably.
@@ -913,6 +914,7 @@ export function ButlerModePage() {
     try {
       await api.streamChat(butlerThreadRequest(projectId, sessionId, runtime, harnesses, content), (event: ChatStreamEvent) => {
         setActivity((current) => { const next = activityFromEvent(current[sessionId], event); return next === current[sessionId] || !next ? current : { ...current, [sessionId]: next }; });
+        setLiveWork((current) => { const next = butlerLiveWork(current[sessionId], event); return next === current[sessionId] || !next ? current : { ...current, [sessionId]: next }; });
         if (event.type === "delta" || event.type === "message_delta") {
           setLive((current) => current[sessionId] ? { ...current, [sessionId]: { ...current[sessionId], text: current[sessionId].text + event.delta } } : current);
         }
@@ -936,6 +938,7 @@ export function ButlerModePage() {
       await loadMessages(sessionId);
       // The saved answer carries the finished steps.
       setActivity((current) => { if (!current[sessionId]) return current; const next = { ...current }; delete next[sessionId]; return next; });
+      setLiveWork((current) => { if (!current[sessionId]) return current; const next = { ...current }; delete next[sessionId]; return next; });
       setLive((current) => { if (current[sessionId]?.error) return current; const next = { ...current }; delete next[sessionId]; return next; });
       threadsEtag.current = undefined;
       threadsPoll.current?.poke();
@@ -1210,6 +1213,7 @@ export function ButlerModePage() {
 
   const openLive = openThreadId ? live[openThreadId] : undefined;
   const openActivity = openThreadId ? activity[openThreadId] : undefined;
+  const openLiveWork = openThreadId ? liveWork[openThreadId] : undefined;
   // Replying to a thread Butler is still answering: with nothing typed the
   // button stops it; a typed reply queues, or Send now interrupts.
   const openAnswering = Boolean(openThreadSummary && (openThreadSummary.state === "working" || streams.current.has(openThreadSummary.sessionId) || (openLive && !openLive.error)));
@@ -1268,11 +1272,10 @@ export function ButlerModePage() {
       {!openThreadId && <p className={styles.empty}>Ask Butler about anything across your projects — what needs you, what's stuck, what to pause. Butler keeps working on each thread while you start the next.</p>}
       {openThreadId && threadError[openThreadId] && <div className={styles.error} role="alert">{threadError[openThreadId]} <button type="button" className={styles.link} onClick={() => void loadMessages(openThreadId)}>Retry</button></div>}
       {threadMessages.map((message, index) => {
-        const steps = message.role === "assistant" ? activityFromSavedResults(message.id, message.toolResults) : [];
         return <div key={message.id ?? index} className={message.role === "user" ? styles.question : styles.answer}>
           <Timestamp className={styles.messageTime} value={message.createdAt} />
-          {steps.length > 0 && <ActivityLedger model={activityLedgerFromNative("Butler's steps", "complete", steps)} />}
-          {message.role === "user" ? message.content : <ButlerMarkdown content={message.content} />}
+          {message.role === "assistant" && <ButlerSavedWorkBlock title={`Butler's work for message ${index + 1}`} message={message} api={api} sessionId={openThreadId ?? undefined} />}
+          {message.role === "user" ? message.content : <ButlerMarkdown content={butlerAnswerText(message)} />}
         </div>;
       })}
       {pendingSend && (pendingSend.threadId ? pendingSend.threadId === openThreadId : !openThreadId) && <>
@@ -1280,8 +1283,14 @@ export function ButlerModePage() {
         <p className={styles.working}><i className={styles.dot} data-state="working" aria-hidden="true" /> Starting Butler’s response…</p>
       </>}
       {openLive && !threadMessages.some((message) => message.role === "user" && message.content.endsWith(openLive.prompt)) && <div className={styles.question}>{openLive.prompt}</div>}
-      {openThreadId && openActivity && <ActivityLedger model={activityLedgerFromNative("Butler's steps", ledgerStatus(openActivity), openActivity.cards)} liveStatus={openActivity.detail} />}
-      {openLive && (openLive.text ? <div className={styles.answer}><ButlerMarkdown content={openLive.text} /></div> : !openLive.error && !openActivity && <p className={styles.working}><i className={styles.dot} data-state="working" aria-hidden="true" /> Butler is working on this…</p>)}
+      {openThreadId && (openActivity || openLiveWork) && <ButlerLiveWorkBlock
+        title="Butler's work"
+        work={openLiveWork}
+        cards={openActivity?.cards ?? []}
+        phase={openActivity?.state === "waiting" ? "needs_you" : openActivity?.state === "failed" ? "failed" : openLive?.text && !openActivity?.cards.some((card) => card.status === "running") ? "writing" : "working"}
+        nowLabel={openActivity?.detail ?? "Butler is working"}
+      />}
+      {openLive && (openLive.text ? <div className={styles.answer}><ButlerMarkdown content={openLive.text} /></div> : !openLive.error && !openActivity && !openLiveWork && <p className={styles.working}><i className={styles.dot} data-state="working" aria-hidden="true" /> Butler is working on this…</p>)}
       {openThreadId && threadProposals[openThreadId]?.map((proposal) => <ProposalCard key={proposal.sessionId} proposal={proposal} note={actionNote[proposal.sessionId]} actions={proposal.kind === "goal_chat_proposal" ? proposalActions(proposal.sessionId, proposal.title) : null} onOpenBrief={() => openBrief(proposal.sessionId)} />)}
       {openLive?.browserAction && <p className={styles.note}>Butler asked this device to finish a step in the browser (for example a picker or setting). Open the Butler panel to complete it there.</p>}
       {openLive?.error && <div className={styles.error} role="alert">{openLive.error}</div>}

@@ -207,3 +207,8 @@
 /* A project thread on a phone has no surrounding pane padding, so the lent chat keeps its own gutter. */
 @media (max-width: 760px) { .embeddedPanel[data-embed-view="chat"] .body { padding-left: 16px; padding-right: 16px; } }
 .messageTime { display: block; margin-bottom: 2px; color: var(--muted); font-size: var(--type-meta); font-variant-numeric: tabular-nums; }
+
+/* Butler's live work while it answers (ButlerWork). */
+.liveWork { padding-inline: 2px; }
+.liveWork :global(.work-block) { margin-block: 4px 8px; }
+.answer :global(.work-block) { margin-block: 2px 8px; }
