@@ -648,7 +648,10 @@ change, a physical check), a goal agent calls `goal.request_operator_action`
 YOU" into a Work check-in. The request appears under **Needs you** at the top
 of the Butler board and as a Butler incident; with `block_goal` the goal waits
 on it and resumes when the operator marks it Done. Goals decide research
-questions themselves, so Core refuses a request that asks for a decision. A
+questions themselves, so Core refuses a request that asks for a decision. It
+also refuses a request for a step the agent can do with its own shell, such as
+pulling or fast-forwarding a checkout, unless the agent tried and quotes the
+refusal, and an `other` request whose only auto-check is a timer. A
 Claude harness goal that calls `AskUserQuestion` gets the same treatment: a
 research question is answered with "decide this yourself", and an
 operator-only one becomes a request that blocks the goal.

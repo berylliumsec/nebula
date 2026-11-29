@@ -122,10 +122,71 @@ def test_guardrails_refuse_research_questions_and_vague_devices():
                 action="other",
                 device_or_host="lab badge reader",
                 reason="Swap the badge reader cable; the port is loose.",
+                check=None,
             )
         )
         is None
     )
+
+
+def test_guardrails_refuse_steps_the_agent_can_do_itself():
+    # The live request: publishing a checkout is a git fast-forward the goal's
+    # own shell can run, so it never reaches the operator.
+    publish = _request(
+        action="other",
+        device_or_host="/srv/example/repo (controller checkout)",
+        reason=(
+            "Publish the production controller checkout /srv/example/repo "
+            "to origin/main, as a fast-forward through the managed "
+            "publication route. I did not pull it myself."
+        ),
+        verification=["git status -sb reports main...origin/main [behind 3]"],
+        check=None,
+    )
+    refusal = guardrail_refusal(publish)
+    assert refusal is not None and refusal[0] == "agent_can_do_it"
+    assert "do it yourself" in refusal[1]
+    for reason in (
+        "Run git pull --ff-only in the research checkout.",
+        "Push the commits on main to origin.",
+        "Sync the simulation repo checkout to the new commit.",
+        "Run the migration script on the staging database.",
+        "Edit the config file to raise the lane limit.",
+    ):
+        found = guardrail_refusal({**publish, "reason": reason})
+        assert found is not None and found[0] == "agent_can_do_it", reason
+    # Tried and refused: the operator is the right person.
+    tried = {
+        **publish,
+        "verification": [
+            "git merge --ff-only origin/main failed: Permission denied on .git/index"
+        ],
+    }
+    assert guardrail_refusal(tried) is None
+    # Physical and account steps keep working, even beside repository words.
+    assert (
+        guardrail_refusal(
+            {
+                **publish,
+                "device_or_host": "lab-phone-07",
+                "reason": "Unlock the iPhone so the agent can update the checkout on it.",
+            }
+        )
+        is None
+    )
+
+
+def test_guardrails_refuse_time_elapsed_for_other():
+    refusal = guardrail_refusal(
+        _request(
+            action="other",
+            device_or_host="lab badge reader",
+            reason="Swap the badge reader cable; the port is loose.",
+        )
+    )
+    assert refusal is not None and refusal[0] == "unverified_check"
+    # Host actions keep their required check, timer included.
+    assert guardrail_refusal(_request()) is None
 
 
 def test_operator_only_question_is_narrow():
@@ -327,6 +388,31 @@ async def test_provider_goal_refusals(tmp_path, monkeypatch):
     assert research.output["refusal"] == "research_question"
     vague = await call(_request(device_or_host="the device"), "d")
     assert vague.output["refusal"] == "device_not_concrete"
+    # The live repeat: a checkout fast-forward handed to the operator, closed
+    # by a timer. Neither reaches the Butler board.
+    publish = await call(
+        _request(
+            action="other",
+            device_or_host="/srv/example/repo (controller checkout)",
+            reason=(
+                "Publish the production controller checkout to origin/main as a "
+                "fast-forward through the managed publication route."
+            ),
+            verification=["git status -sb reports main...origin/main [behind 3]"],
+            check={"kind": "time_elapsed", "params": {"seconds": 1800}},
+        ),
+        "s",
+    )
+    assert publish.output["refusal"] == "agent_can_do_it"
+    timer = await call(
+        _request(
+            action="other",
+            device_or_host="lab badge reader",
+            reason="Swap the badge reader cable; the port is loose.",
+        ),
+        "t",
+    )
+    assert timer.output["refusal"] == "unverified_check"
     assert await store.find_entities(WorkItem, {}) == []
     assert await store.find_entities(ButlerIncident, {}, engagement_id="project") == []
     for index in range(MAX_OPEN_PER_GOAL):

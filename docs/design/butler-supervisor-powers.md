@@ -301,7 +301,13 @@ verification, auto-check and de-duplication (same action, device and goal)
 rules, and refuses: a turn that does not own the running goal; Core-only
 actions (`review_model_refusal`, `answer_question`); a physical action whose
 device or host is a placeholder ("device", "the host"); a reason that asks for
-a decision ("should I", "which ... should"), or any question for `other`; and a
+a decision ("should I", "which ... should"), or any question for `other`; an
+`other` request that hands over a step the agent's own shell can do (a git
+pull, fast-forward or push, publishing or syncing a checkout, running a
+command, editing a file) unless its verification quotes the refusal the agent
+got when it tried (`agent_can_do_it`); an `other` request whose auto-check is
+`time_elapsed`, which would close it as done without observing anything
+(`unverified_check`; omit the check and the operator closes it); and a
 fourth open request for one goal. `block_goal: true` blocks the goal on
 `operator-action:<id>`, and the periodic sweep resumes it when the request
 closes.
