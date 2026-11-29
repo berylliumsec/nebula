@@ -284,7 +284,7 @@ async def test_transient_failure_keeps_goal_running_and_continues_once(tmp_path)
     await runtime.shutdown()
 
 
-async def test_second_transient_failure_in_a_row_pauses(tmp_path):
+async def test_second_transient_failure_in_a_row_keeps_the_goal_running(tmp_path):
     store, runtime, goals, session_id, prompts = await _scenario(
         tmp_path, [_drop, _drop]
     )
@@ -298,19 +298,10 @@ async def test_second_transient_failure_in_a_row_pauses(tmp_path):
     turns = await _turns(store, session_id)
     assert len(turns) == 2
     assert all(turn.status == ChatTurnStatus.INTERRUPTED for turn in turns)
-    assert goal.status == ChatGoalStatus.PAUSED
-    assert DROP in (goal.blocked_reason or "")
-    # The second failure is not marked as retried.
-    assert TURN_GOAL_AUTO_RETRY not in turns[1].request_snapshot
-    assert await _reconcile(runtime) == []
-    assert len(await _turns(store, session_id)) == 2
-
-    # An operator resume starts a new streak.
-    resumed = await goals.write(
-        session_id, GoalWrite(expected_revision=goal.revision, action="resume")
-    )
-    assert GOAL_PROVIDER_RETRY not in resumed.metadata
-    await _settled(runtime)
+    # The second failure is retried as well: the goal keeps running.
+    assert goal.status == ChatGoalStatus.RUNNING
+    assert goal.metadata[GOAL_PROVIDER_RETRY]["failed_turn_id"] == turns[1].id
+    assert isinstance(turns[1].request_snapshot.get(TURN_GOAL_AUTO_RETRY), dict)
     await runtime.shutdown()
 
 

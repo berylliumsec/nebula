@@ -11,7 +11,6 @@ import os
 
 from .recovery_markers import (
     CALLBACK_STALL_CAUSE,
-    CALLBACK_STALL_REPEATED_CAUSE,
     GOAL_CALLBACK_STALL,
     GOAL_PROVIDER_RETRY,
     OPERATOR_RECOVERY_PAUSE,
@@ -512,7 +511,7 @@ class CompletionHookBlocked(ChatError):
 
 
 def _goal_retryable_provider_failure(error: BaseException | None) -> bool:
-    """A provider failure a running goal may retry once with a fresh turn.
+    """A provider failure a running goal retries with a fresh turn.
 
     Transient upstream failures qualify: an overload or retryable status the
     provider's own retries did not outlast, a reply cut off mid-stream, and a
@@ -3868,10 +3867,10 @@ class ChatService:
         * a subagent or reply wait that stalled ends with the subagents'
           current state and the turn continues;
         * a command wait is interrupted as an orphaned turn is, its effect
-          recorded as outcome unknown, and restart recovery resumes it once.
+          recorded as outcome unknown, and restart recovery resumes it.
 
-        A second stall of the same turn, or of its goal before a turn
-        completes, interrupts the turn for the operator and pauses the goal.
+        Every stall is recovered this way, however often the same turn or goal
+        stalls; there is no pause for the operator.
 
         A held project is skipped; its release wakes the wait. Returns the
         ids of the turns acted on.
@@ -4037,8 +4036,7 @@ class ChatService:
         ends the wait with the subagents' current state, as a goal time
         reminder does, and the turn resumes. A command wait is interrupted
         like an orphaned turn, its effect recorded as outcome unknown, for
-        restart recovery to resume once. A second stall interrupts the turn
-        for the operator and pauses its goal.
+        restart recovery to resume. A repeated stall is recovered the same way.
         """
 
         latest = await self.store.get(ChatTurn, turn.id)
@@ -4052,9 +4050,6 @@ class ChatService:
         goal = (
             (await self.store.get(ChatGoal, latest.goal_id)) if latest.goal_id else None
         )
-        repeated = TURN_CALLBACK_STALL in latest.request_snapshot or (
-            goal is not None and GOAL_CALLBACK_STALL in goal.metadata
-        )
         wait = entry.get("subagent_wait")
         kind = (
             ("reply" if wait.get("reply_to") else "subagent")
@@ -4066,13 +4061,7 @@ class ChatService:
             f"Core ended this response's {kind} wait after it made no progress "
             f"for {minutes} minute{'' if minutes == 1 else 's'}."
         )
-        if repeated:
-            detail = (
-                f"{stalled} It stalled again after Core resumed it once, so it "
-                "will not resume by itself. Review the interrupted response; any "
-                "effect it started is recorded as outcome unknown."
-            )
-        elif isinstance(wait, dict):
+        if isinstance(wait, dict):
             detail = (
                 f"{stalled} The response continues with the subagents' current state."
             )
@@ -4088,10 +4077,11 @@ class ChatService:
             "last_progress_at": progressed.isoformat(),
             "threshold_seconds": int(threshold.total_seconds()),
             "stalled_at": utc_now().isoformat(),
-            "repeated": repeated,
+            # Read by _callback_stall_wake_due; a stall is never left for the operator.
+            "repeated": False,
             "note": detail,
         }
-        if isinstance(wait, dict) and not repeated:
+        if isinstance(wait, dict):
             try:
                 recovered = await self.store.update(
                     ChatTurn,
@@ -4119,11 +4109,7 @@ class ChatService:
                     calls,
                     hooks,
                     cause="A stalled wait",
-                    recovery_cause=(
-                        CALLBACK_STALL_REPEATED_CAUSE
-                        if repeated
-                        else CALLBACK_STALL_CAUSE
-                    ),
+                    recovery_cause=CALLBACK_STALL_CAUSE,
                     detail=detail,
                 )
             except ConflictError:  # diagnostic-expected: the wait moved while it was interrupted; the next pass rereads it
@@ -4139,11 +4125,9 @@ class ChatService:
                 },
                 expected_revision=interrupted.revision,
             )
-        if goal is not None and not repeated:
+        if goal is not None:
 
             def mark(current: ChatGoal) -> dict[str, Any] | None:
-                if GOAL_CALLBACK_STALL in current.metadata:
-                    return None
                 return {
                     "metadata": {
                         **current.metadata,
@@ -4160,16 +4144,16 @@ class ChatService:
             "chat",
             "chat.callback.stalled_wait_recovered",
             detail,
-            outcome="paused" if repeated else "retrying",
+            outcome="retrying",
             stage="callback-stall",
-            retryable=not repeated,
+            retryable=True,
             metadata={
                 "turn_id": recovered.id,
                 "goal_id": recovered.goal_id,
                 "wait_kind": kind,
             },
         )
-        if isinstance(wait, dict) and not repeated:
+        if isinstance(wait, dict):
             await self.subagents._resume_waiting_turn(recovered)
         return recovered
 
@@ -17004,10 +16988,10 @@ class ChatService:
         )
 
     async def _arm_goal_provider_retry(self, turn_id: str) -> bool:
-        """Keep a goal running once after a transient provider failure.
+        """Keep a goal running after a transient provider failure.
 
-        The failed turn's goal must still be running, unheld, and not already
-        retrying: a second failure in a row pauses it as before. The goal is
+        The failed turn's goal must still be running and unheld. Every
+        transient failure is retried, including one in a row. The goal is
         marked with the failed turn, which the idle-goal reconciler continues
         on a later pass, and the turn is marked so its outcome note says so.
         Never raises; a goal that cannot be marked pauses as before.
@@ -17030,7 +17014,6 @@ class ChatService:
                 if (
                     goal.status != ChatGoalStatus.RUNNING
                     or goal.execution_claim_id is not None
-                    or GOAL_PROVIDER_RETRY in goal.metadata
                 ):
                     return None
                 armed = True
@@ -17065,7 +17048,7 @@ class ChatService:
                 "chat",
                 "chat.goal.provider_retry_armed",
                 "A goal's response failed with a transient provider error; Core "
-                "continues the goal once automatically.",
+                "continues the goal automatically.",
                 outcome="retrying",
                 stage="goal-auto-retry",
                 retryable=True,

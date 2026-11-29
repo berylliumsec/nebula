@@ -180,9 +180,9 @@ async def test_transient_failure_continues_once_and_success_rearms(tmp_path, fai
         await chat.shutdown()
 
 
-async def test_second_consecutive_transient_failure_pauses_the_goal(tmp_path):
+async def test_consecutive_transient_failures_keep_the_goal_running(tmp_path):
     overload = ProviderOverloadedError("upstream overloaded", status_code=429)
-    provider = ScriptedProvider([overload, overload])
+    provider = ScriptedProvider([overload, overload, None])
     store, goals, chat = await _setup(tmp_path, provider)
     try:
         await chat.dispatch_running_goal("session", "Begin the goal.")
@@ -192,24 +192,19 @@ async def test_second_consecutive_transient_failure_pauses_the_goal(tmp_path):
 
         assert await _reconcile(chat) == [goal.id]
         turns = await _settled(store, chat, 2)
-
         assert [turn.status for turn in turns] == [ChatTurnStatus.FAILED] * 2
+        # A second failure in a row is retried too: no pause.
         goal = await goals.get("session")
-        assert goal.status == ChatGoalStatus.PAUSED
-        assert goal.blocked_reason == _FAILED_PAUSE
+        assert goal.status == ChatGoalStatus.RUNNING
+        assert goal.metadata[GOAL_PROVIDER_RETRY]["failed_turn_id"] == turns[1].id
         notes = await _notes(chat)
         assert AUTO_RETRY_NOTE in notes[0]
-        assert AUTO_RETRY_NOTE not in notes[1]
-        # Nothing else is dispatched for the paused goal.
-        assert await chat.reconcile_idle_running_goals() == []
-        assert await chat.reconcile_idle_running_goals() == []
-        assert len(await _turns(store)) == 2
+        assert AUTO_RETRY_NOTE in notes[1]
 
-        # The operator's resume starts a new streak.
-        resumed = await goals.write(
-            "session", GoalWrite(expected_revision=goal.revision, action="resume")
-        )
-        assert GOAL_PROVIDER_RETRY not in resumed.metadata
+        assert await _reconcile(chat) == [goal.id]
+        turns = await _settled(store, chat, 3)
+        assert turns[2].status == ChatTurnStatus.COMPLETE
+        assert (await goals.get("session")).status == ChatGoalStatus.RUNNING
     finally:
         await chat.shutdown()
 
