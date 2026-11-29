@@ -37,6 +37,7 @@ from nebula.v3.recovery_markers import (
     HARNESS_CORE_RESTART_PAUSE,
     HARNESS_RUNTIME_STOP,
     PROJECT_RUNTIME_STOP_CAUSE,
+    RUNTIME_STOP_REVIEW_SUFFIX,
     harness_stop_cause,
 )
 from tests.v3.test_chat import FakeProvider
@@ -175,7 +176,7 @@ async def test_harness_goal_pause_names_what_stopped(tmp_path, deployment, runni
     await runtime.shutdown()
 
 
-async def test_runtime_stop_continue_is_bounded(tmp_path):
+async def test_runtime_stop_continue_is_unbounded(tmp_path):
     store, engagement, profile, _mcp, _adapter, runtime = await _runtime(tmp_path)
     goals = ChatGoalService(store, runtime)
     created = await _new_goal(goals)
@@ -190,29 +191,31 @@ async def test_runtime_stop_continue_is_bounded(tmp_path):
     await runtime._continue_goal_after_stop(created.session.id, "turn-1", reason)
     goal = await goals.get(created.session.id)
     assert goal.status == ChatGoalStatus.RUNNING
-    # A second stop while that retry is still armed pauses the goal.
+    # A second stop while that retry is still armed continues it again.
     await runtime._continue_goal_after_stop(created.session.id, "turn-2", reason)
     goal = await goals.get(created.session.id)
-    assert goal.status == ChatGoalStatus.PAUSED
-    assert "Core already continued it" in (goal.blocked_reason or "")
-    # The pause waits for Butler's review; hygiene never resumes it by itself.
-    assert classify_reason(goal) == ("never", "runtime_stop_review")
-    # An operator resume starts a new streak.
-    goal = await goals.write(
-        created.session.id,
-        GoalWrite(expected_revision=goal.revision, action="resume"),
-    )
-    assert GOAL_RUNTIME_STOP_CONTINUES not in goal.metadata
-    # The window cap applies even when each retry completed in between.
+    assert goal.status == ChatGoalStatus.RUNNING
+    assert goal.metadata[GOAL_PROVIDER_RETRY]["failed_turn_id"] == "turn-2"
+    # Many recent continues do not pause it either.
     now = utc_now().isoformat()
     goal = await store.update(
         ChatGoal,
         goal.id,
-        {"metadata": {**goal.metadata, GOAL_RUNTIME_STOP_CONTINUES: [now, now, now]}},
+        {"metadata": {**goal.metadata, GOAL_RUNTIME_STOP_CONTINUES: [now] * 10}},
         expected_revision=goal.revision,
     )
     await runtime._continue_goal_after_stop(created.session.id, "turn-3", reason)
-    assert (await goals.get(created.session.id)).status == ChatGoalStatus.PAUSED
+    goal = await goals.get(created.session.id)
+    assert goal.status == ChatGoalStatus.RUNNING
+    assert len(goal.metadata[GOAL_RUNTIME_STOP_CONTINUES]) == 11
+    # A goal paused by the former cap still waits for Butler's review.
+    paused = goal.model_copy(
+        update={
+            "status": ChatGoalStatus.PAUSED,
+            "blocked_reason": reason + RUNTIME_STOP_REVIEW_SUFFIX,
+        }
+    )
+    assert classify_reason(paused) == ("never", "runtime_stop_review")
     await runtime.shutdown()
 
 

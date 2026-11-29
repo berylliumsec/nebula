@@ -291,7 +291,7 @@ async def test_recover_refuses_changed_progress_and_raced_turn(tmp_path):
     assert not_stuck["detail"] == "not_stuck"
 
 
-async def test_recover_backs_off_after_three_per_hour(tmp_path):
+async def test_recover_has_no_backoff(tmp_path):
     store = NebulaStore(tmp_path / "core.db")
     project, profile, session, goal = await _setup(store)
     now = utc_now()
@@ -318,9 +318,11 @@ async def test_recover_backs_off_after_three_per_hour(tmp_path):
         turn_id=turn.id,
         now=now + LATER,
     )
-    # All three are within the hour at now + 20 minutes.
-    assert receipt["detail"] == "backoff"
-    assert work.chat.stopped == []
+    # Three recoveries within the hour do not hold back a fourth.
+    assert receipt["outcome"] == "recovered", receipt
+    assert work.chat.stopped == [turn.id]
+    saved = await store.get(ChatGoal, goal.id)
+    assert len(saved.metadata[RECOVERY_HISTORY_KEY]) == 4
 
 
 async def test_sweep_is_opt_in_and_recovers(tmp_path):

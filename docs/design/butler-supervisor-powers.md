@@ -120,11 +120,11 @@ All configuration is through environment variables in Core's service environment
 | `NEBULA_BUTLER_HYGIENE_PROJECT_IDS` | Projects the hygiene tick covers. |
 | `NEBULA_BUTLER_HYGIENE_UNLIMITED_BUDGETS` | `1` nulls the token, time and step budgets of live goals in those projects. |
 | `NEBULA_BUTLER_HYGIENE_DEFAULT_STAGE` | The stage given to a newly created Work item. Default: `triage`. |
-| `NEBULA_BUTLER_CLOSURE_REQUESTS_PER_DAY` | Closure requests a goal may make per rolling day. Default: 3. |
+| `NEBULA_BUTLER_CLOSURE_REQUESTS_PER_DAY` | Optional cap on closure requests a goal may make per rolling day. Default: no cap. |
 | `NEBULA_BUTLER_MUST_DO_WAIVERS` | `1` lets Butler waive review must-dos with a recorded reason and complete a goal whose latest review's must-dos are all waived or satisfied, without an approving review. Off by default. |
 | `NEBULA_BUTLER_REVIEW_EVIDENCE_REPOS` | Repositories in which a must-do commit artifact is verified. Default: the forensics repositories. |
 | `NEBULA_BUTLER_STUCK_TURN_MINUTES` | Minutes without progress before a goal turn counts as stuck. Default 12, clamped to 10–60. |
-| `NEBULA_BUTLER_STUCK_TURN_AUTO` | `1` lets the periodic check cancel and resume stuck turns (at most 3 per goal per hour). |
+| `NEBULA_BUTLER_STUCK_TURN_AUTO` | `1` lets the periodic check cancel and resume stuck turns, with no per-goal limit. |
 | `NEBULA_BUTLER_NOTE_RELEASE_ROOTS` | Extra roots an `until_path_exists` release condition may name. |
 | `NEBULA_FABRICATION_GUARD_REPOS` | JSON map of project id (or `*`) to repositories in which cited commit hashes must resolve. |
 | `NEBULA_FABRICATION_GUARD_MODE` | `off`, `flag` (default) or `reject` for agent Work check-ins citing unknown hashes or forged sign-offs. |
@@ -197,10 +197,11 @@ Butler event stream.
 ## Runtime-stop review
 
 When a goal's project runtime stops mid-turn (a deployment handoff, a crash or
-an OOM kill), Core continues the goal by itself. After three such continues
-within an hour, or a second stop while a retry is armed, Core pauses the goal
-with a reason ending "Core already continued it after recent runtime stops, so
-it now waits for review." That pause records a
+an OOM kill), Core continues the goal by itself, every time, with no cap.
+Goals paused before that change by the former cap (three continues within an
+hour, or a second stop while a retry was armed) carry a reason ending "Core
+already continued it after recent runtime stops, so it now waits for review."
+That pause records a
 `goal.runtime_stop_review_requested` event, which opens an immediate Butler
 check in a project with Act authority. The check is told to read the saved
 reply of the interrupted turn, resume the goal once if it can continue safely,
@@ -305,8 +306,8 @@ reviewer's output.
   example "review requested", "awaiting independent review", "sign-off:
   pending" or "must be approved by the supervisor". Butler's own Work check-ins
   get the same check: Butler cannot produce a reviewer record either.
-- A goal may request closure at most `NEBULA_BUTLER_CLOSURE_REQUESTS_PER_DAY`
-  times per rolling day. Rate-limited refusals, and the open-must-do refusals
+- Closure requests are not rate-limited unless the operator sets
+  `NEBULA_BUTLER_CLOSURE_REQUESTS_PER_DAY`. Rate-limited refusals, and the open-must-do refusals
   older Cores recorded, do not count.
 - A completed goal that a review rejects is reopened in place.
 - Operator routes: `POST /api/v1/chat/sessions/{id}/goal/reopen` and

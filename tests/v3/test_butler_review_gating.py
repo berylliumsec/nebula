@@ -329,7 +329,7 @@ async def test_butler_resolver_refuses_waivers_and_saves_artifacts(
 # --- closure request rate limit -------------------------------------------
 
 
-def test_closure_requests_are_rate_limited_per_day() -> None:
+def test_closure_requests_are_unlimited_unless_the_operator_sets_a_cap() -> None:
     goal = _goal()
     now = utc_now()
     for _ in range(3):
@@ -343,9 +343,27 @@ def test_closure_requests_are_rate_limited_per_day() -> None:
     assert closure_request_refusal(goal, ["done"], now=now, limit=4) is None
     later = now + timedelta(days=1, seconds=1)
     assert closure_request_refusal(goal, ["done"], now=later, limit=3) is None
-    assert closure_request_limit({}) == 3
+    assert closure_request_limit({}) is None
     assert closure_request_limit({"NEBULA_BUTLER_CLOSURE_REQUESTS_PER_DAY": "5"}) == 5
-    assert closure_request_limit({"NEBULA_BUTLER_CLOSURE_REQUESTS_PER_DAY": "x"}) == 3
+    assert (
+        closure_request_limit({"NEBULA_BUTLER_CLOSURE_REQUESTS_PER_DAY": "x"}) is None
+    )
+    assert (
+        closure_request_limit({"NEBULA_BUTLER_CLOSURE_REQUESTS_PER_DAY": "0"}) is None
+    )
+
+
+def test_closure_requests_have_no_default_cap(monkeypatch) -> None:
+    monkeypatch.delenv("NEBULA_BUTLER_CLOSURE_REQUESTS_PER_DAY", raising=False)
+    goal = _goal()
+    now = utc_now()
+    for _ in range(25):
+        goal.metadata.update(
+            with_closure_request(
+                goal.metadata, {"at": now.isoformat(), "outcome": "accepted"}
+            )
+        )
+    assert closure_request_refusal(goal, ["done"], now=now) is None
 
 
 def test_closure_request_refuses_forged_signoff_but_not_open_must_dos() -> None:
