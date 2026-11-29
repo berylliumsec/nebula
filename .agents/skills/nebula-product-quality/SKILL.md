@@ -7,7 +7,7 @@ description: Enforce end-to-end product quality for Nebula interface, mobile, LA
 
 Treat each change as an operator workflow, not an isolated component. Establish the
 behavioral contract before editing, test it through the real entry point, and do not
-claim completion without evidence for every applicable gate.
+claim completion without evidence from the focused tests that cover it.
 
 Apply the repository's `docs/design/interface-principles.md` alongside these gates:
 icon-first secondary controls, minimal copy, subtle styling and accessible actions.
@@ -74,21 +74,18 @@ Record the origin, build type, browser engine/profile, viewport, and workflow
 result. Clearly distinguish physical-device testing, device emulation, and a
 resized desktop viewport.
 
-## 5. Run the release gates
+## 5. Run the thinnest tests that prove the change
 
-Run every applicable gate in the reference matrix. Ensure mobile browser projects
-are permanent entries in Playwright configuration rather than ad hoc invocations.
-At minimum, interface work requires:
+Follow the [test-selection rule](../../../.codex/rules/test-selection.md): run only
+the individual tests that exercise what changed. Pick the layer where the change
+could break: a unit or component test for logic, the one Playwright journey test for
+layout or interaction, a real-Core test only when server-owned state changed, and a
+LAN-origin check only for origin-sensitive behaviour. Never run a whole spec file, a
+whole suite or every browser project. Keep mobile browser projects as permanent
+entries in the Playwright configuration rather than ad hoc invocations.
 
-1. relevant unit/component tests;
-2. relevant Playwright tests in desktop Chromium and mobile Chromium;
-3. relevant Playwright tests in mobile WebKit;
-4. a production build;
-5. a real-Core workflow for any server-owned or resumable state;
-6. a non-loopback LAN-origin check for origin-sensitive behavior.
-
-If a gate cannot run, state that the change is incomplete or partially verified.
-Never convert “not tested” into “supported,” “fixed,” or “complete.”
+Report what you did not run. Never convert “not tested” into “supported,” “fixed,”
+or “complete.”
 
 ## 6. Report evidence
 
