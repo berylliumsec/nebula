@@ -489,6 +489,7 @@ def guided_refusal(error: BaseException) -> dict[str, Any] | None:
         "problem": error.problem,
         "next_action": error.next_action,
         "field": error.field,
+        "before_execution": bool(getattr(error, "_nebula_before_execution", False)),
     }
 
 
@@ -514,5 +515,7 @@ def raise_failed_change(project_name: str, result: dict[str, Any]) -> None:
             problem=f"{project_name}: {guided['problem']}",
             next_action=guided["next_action"],
             field=guided.get("field") if isinstance(guided.get("field"), str) else None,
+            # The target refused before running the change: nothing happened.
+            before_execution=guided.get("before_execution") is True,
         )
     raise ValueError(f"{project_name} refused the change: {detail}")

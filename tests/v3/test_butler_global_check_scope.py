@@ -1008,3 +1008,34 @@ async def test_other_project_reads_take_no_row_lock(fleet):
     assert locked_other is None
     assert locked_own is not None
     assert plain_other is not None
+
+
+async def test_goal_supervisor_tools_name_the_route_for_another_projects_goal(nebula):
+    # A supervisor goal tool reads the check's own fenced project, so a goal
+    # in another project is refused before it runs, with the working route,
+    # instead of failing "unavailable" and marking the check uncertain.
+    from nebula.v3.tools import GuidedToolError
+
+    butler = await nebula.capabilities()
+    payload = {"session_id": nebula.chats["steered"].id, "text": "Check the parser."}
+    with pytest.raises(GuidedToolError) as refused:
+        await butler._refuse_other_project_goal(
+            "nebula.supervisor.post_goal_note", payload
+        )
+    assert refused.value.code == "butler_global_supervisor_route"
+    assert "nebula.work.add_goal_note" in refused.value.next_action
+    assert getattr(refused.value, "_nebula_before_execution", False) is True
+    with pytest.raises(GuidedToolError) as review:
+        await butler._refuse_other_project_goal(
+            "nebula.supervisor.independent_review",
+            {"session_id": nebula.chats["steered"].id},
+        )
+    assert "nebula.global" in review.value.next_action
+    # The host project's own goal still runs through the tool.
+    assert (
+        await butler._refuse_other_project_goal(
+            "nebula.supervisor.post_goal_note",
+            {"session_id": nebula.chats["anchor"].id, "text": "x"},
+        )
+        is None
+    )
