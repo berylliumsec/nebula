@@ -17,17 +17,9 @@ from pydantic import BaseModel, Field
 from .credentials import CredentialStore
 from .diagnostics import record_diagnostic
 from .domain import (
-    AgentAttempt,
-    AgentRun,
-    ChatTurn,
-    ContextOwnerType,
-    ContextSnapshot,
     HarnessKind,
     HarnessProfile,
-    HarnessSession,
-    HarnessTurn,
     ProviderProfile,
-    RunBackend,
 )
 from .harness_account_reader import guarded_harness_account_read
 from .harness_quota import (
@@ -37,6 +29,7 @@ from .harness_quota import (
     grok_quota_snapshots,
 )
 from .harness_quota_observations import ReportedQuota, reported_quota
+from .runtime_usage_totals import HARNESS_SCOPE, PROVIDER_SCOPE, RecordedUsageTotals
 from .storage import NebulaStore
 from .memory_policy import MemoryEnforcementUnavailable
 from .runtime_coordination import LeaseLost
@@ -49,6 +42,8 @@ class RecordedUsage(BaseModel):
     cached_input_tokens: int = 0
     turns: int = 0
     scope: str
+    # True while Nebula's totals are still being counted; the numbers are 0.
+    pending: bool = False
 
 
 class UsageBalance(BaseModel):
@@ -115,73 +110,6 @@ def _number(value: Any) -> float | None:
         # diagnostic-expected: an unreadable vendor number is represented as unknown.
         return None
     return number if math.isfinite(number) and number >= 0 else None
-
-
-async def _recorded(
-    store: NebulaStore, providers: set[str], harnesses: set[str]
-) -> dict[tuple[str, str], RecordedUsage]:
-    rows: dict[tuple[str, str], RecordedUsage] = {}
-
-    def add(
-        kind: str, profile_id: str | None, usage: Any, *, total_only: int = 0
-    ) -> None:
-        if profile_id is None or profile_id not in (
-            providers if kind == "provider" else harnesses
-        ):
-            return
-        key = (kind, profile_id)
-        if key not in rows:
-            rows[key] = RecordedUsage(
-                scope=(
-                    "Nebula chat turns, native mission attempts and context compactions"
-                    if kind == "provider"
-                    else "Nebula harness turns"
-                )
-            )
-        row = rows[key]
-        row.input_tokens += getattr(usage, "input_tokens", 0)
-        row.output_tokens += getattr(usage, "output_tokens", 0)
-        row.total_tokens += getattr(usage, "total_tokens", 0) + total_only
-        row.cached_input_tokens += getattr(usage, "cached_input_tokens", 0)
-        row.turns += 1
-
-    async for turn in store.iter_readable_entities(ChatTurn):
-        if turn.backend.value == "provider" and turn.usage.total_tokens:
-            add("provider", turn.provider_profile_id, turn.usage)
-    native_runs = {
-        run.id: run.supervisor_provider_id
-        async for run in store.iter_readable_entities(AgentRun)
-        if run.backend == RunBackend.NATIVE and run.supervisor_provider_id in providers
-    }
-    counted_runs: set[str] = set()
-    async for attempt in store.iter_readable_entities(AgentAttempt):
-        if attempt.tokens_used:
-            profile_id = attempt.provider_profile_id or native_runs.get(attempt.run_id)
-            if profile_id in providers:
-                add("provider", profile_id, None, total_only=attempt.tokens_used)
-                counted_runs.add(attempt.run_id)
-    async for snapshot in store.iter_readable_entities(ContextSnapshot):
-        if snapshot.usage.total_tokens:
-            # Native attempt totals already include their run's compaction use.
-            if (
-                snapshot.owner_type == ContextOwnerType.AGENT_RUN
-                and snapshot.owner_id in counted_runs
-            ):
-                continue
-            add("provider", snapshot.provider_profile_id, snapshot.usage)
-    sessions = {
-        session.id: session.harness_profile_id
-        async for session in store.iter_readable_entities(HarnessSession)
-        if session.harness_profile_id in harnesses
-    }
-    async for harness_turn in store.iter_readable_entities(HarnessTurn):
-        if harness_turn.usage.total_tokens:
-            add(
-                "harness",
-                sessions.get(harness_turn.harness_session_id),
-                harness_turn.usage,
-            )
-    return rows
 
 
 def _unsupported(profile: ProviderProfile | HarnessProfile) -> VendorUsage:
@@ -484,6 +412,7 @@ class RuntimeUsageService:
         self.transport = transport
         self.harness_account_reader = harness_account_reader
         self._cache: dict[tuple[str, str, int], tuple[float, VendorUsage]] = {}
+        self.recorded_totals = RecordedUsageTotals(store)
 
     async def _vendor(
         self, profile: ProviderProfile | HarnessProfile, *, refresh: bool
@@ -665,8 +594,7 @@ class RuntimeUsageService:
         harnesses = list(
             [item async for item in self.store.iter_readable_entities(HarnessProfile)]
         )
-        recorded = await _recorded(
-            self.store,
+        totals = await self.recorded_totals.read(
             {item.id for item in providers},
             {item.id for item in harnesses},
         )
@@ -686,13 +614,10 @@ class RuntimeUsageService:
                 if isinstance(profile, HarnessProfile)
                 else profile.provider_type,
                 enabled=profile.enabled,
-                recorded=recorded.get(
-                    (kind, profile.id),
-                    RecordedUsage(
-                        scope="Nebula harness turns"
-                        if kind == "harness"
-                        else "Nebula chat turns, native mission attempts and context compactions"
-                    ),
+                recorded=RecordedUsage(
+                    scope=HARNESS_SCOPE if kind == "harness" else PROVIDER_SCOPE,
+                    pending=totals is None,
+                    **(totals or {}).get((kind, profile.id), {}),
                 ),
                 vendor=vendor,
             )

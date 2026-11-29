@@ -1459,6 +1459,8 @@ export interface RuntimeUsageItem {
     cachedInputTokens: number;
     turns: number;
     scope: string;
+    /** Nebula is still counting its totals; the numbers are not final. */
+    pending?: boolean;
   };
   vendor: {
     state: "available" | "unavailable" | "error";

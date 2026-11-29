@@ -8108,7 +8108,7 @@ export class ApiClient {
       items: Array<{
         kind: "provider" | "harness"; profile_id: string; name: string;
         provider_type: string; enabled: boolean;
-        recorded: { input_tokens: number; output_tokens: number; total_tokens: number; cached_input_tokens: number; turns: number; scope: string };
+        recorded: { input_tokens: number; output_tokens: number; total_tokens: number; cached_input_tokens: number; turns: number; scope: string; pending?: boolean };
         vendor: {
           state: "available" | "unavailable" | "error"; source: string; detail: string;
           checked_at: string | null;
@@ -8130,6 +8130,7 @@ export class ApiClient {
           cachedInputTokens: item.recorded.cached_input_tokens,
           turns: item.recorded.turns,
           scope: item.recorded.scope,
+          pending: item.recorded.pending === true,
         },
         vendor: {
           state: item.vendor.state, source: item.vendor.source, detail: item.vendor.detail,

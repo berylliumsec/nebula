@@ -760,7 +760,10 @@ using an advertised `gpt-6-sol` route with `max` effort and Daybreak Blue.
 The main agent passes its shared plan to subagents; subagents can also share
 their own plan without a tool gate. Butler can query Codex, Claude or Grok's reported
 included quota and credit balance through the profile-scoped `nebula.work.harness_quota`
-and `nebula.global.harness_quota` read tools. The Usage view shows both balances
+and `nebula.global.harness_quota` read tools. Usage and credits counts Nebula's own
+token totals in the background from each record's usage fields, so the page
+returns vendor figures at once; right after Core starts the totals read
+"Counting…" until the first count ends. The Usage view shows both balances
 even when the included window is exhausted. Codex credits and Grok prepaid credits
 are vendor units; a positive balance is separate from included usage and does not
 guarantee admission if a vendor denial or spending limit applies. Grok's included-credit period may be
