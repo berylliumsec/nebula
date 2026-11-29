@@ -163,7 +163,7 @@ async def test_server_load_reopens_same_case_once_and_keeps_both_turns(
     assert saved.capacity_retry_count == 1
     assert saved.model_turn_ids == [first_turn.id, "retry-turn"]
     assert saved.model_turn_id == "retry-turn"
-    assert saved.status == "needs_attention"
+    assert saved.status == "uncertain"
     assert (await service.retry_overloaded_cases(project.id, worker_id)) == 0
 
 

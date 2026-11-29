@@ -431,7 +431,7 @@ async def test_a_failed_investigation_keeps_its_cause_in_the_outcome(store):
     service = ButlerRecoveryService(store, _Failing())
     await service._investigate_case(case)
     saved = await store.get(ButlerRecoveryCase, case.id)
-    assert saved.status == "needs_attention"
+    assert saved.status == "uncertain"
     assert saved.outcome == (
         "Butler could not finish the investigation "
         "(ValueError: A delegated Butler investigation needs attention)."

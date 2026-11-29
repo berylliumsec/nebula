@@ -1047,7 +1047,7 @@ async def test_act_switches_worker_to_provider_and_queues_only_the_parent(tmp_pa
     ("operation", "expected_status"),
     [
         ("nebula.work.goals", "resolved"),
-        ("nebula.work.set_chat_settings", "needs_attention"),
+        ("nebula.work.set_chat_settings", "uncertain"),
     ],
 )
 async def test_periodic_case_distinguishes_live_reads_from_changes_and_renews_lease(
@@ -1107,6 +1107,61 @@ async def test_periodic_case_distinguishes_live_reads_from_changes_and_renews_le
     assert renewed.lease_expires_at > utc_now() + timedelta(seconds=45)
 
 
+@pytest.mark.parametrize(
+    ("operation", "request_open", "expected_status"),
+    [
+        ("nebula.work.goals", False, "resolved"),
+        ("nebula.supervisor.request_operator_action", False, "uncertain"),
+        ("nebula.supervisor.request_operator_action", True, "needs_attention"),
+    ],
+)
+async def test_event_check_needs_the_operator_only_for_an_open_request(
+    tmp_path, operation, request_open, expected_status
+):
+    from nebula.v3.work import WorkCreate, WorkService
+
+    store, project, _, _, policy, worker_id = await _setup(tmp_path)
+    if request_open:
+        await WorkService(store).create(
+            project.id,
+            WorkCreate(title="Needs you: Restart host", status="ready"),
+            actor_id="butler",
+        )
+    case = await store.create(
+        ButlerRecoveryCase(
+            engagement_id=project.id,
+            trigger="immediate",
+            signal="goal.blocked",
+            source_event_id="blocked-event",
+            source_event_sequence=1,
+            authority_revision=policy.revision,
+            status="observed",
+            summary="Goal blocked.",
+        )
+    )
+
+    class Agent:
+        async def run(self, claimed):
+            current = await store.get(ButlerRecoveryCase, case.id)
+            (
+                await store.update(
+                    ButlerRecoveryCase,
+                    case.id,
+                    {
+                        "steps": [
+                            {"id": "step", "operation": operation, "status": "applied"}
+                        ]
+                    },
+                    expected_revision=current.revision,
+                )
+            )
+            return "Checked the block", ChatBackend.PROVIDER, "provider", "model", None
+
+    (await _process(ButlerRecoveryService(store, Agent()), project.id, worker_id))
+    settled = await store.get(ButlerRecoveryCase, case.id)
+    assert settled.status == expected_status, settled.outcome
+
+
 async def test_global_periodic_reads_do_not_resolve_when_all_goals_are_idle(tmp_path):
     store, project, parent, _, policy, worker_id = await _setup(tmp_path)
     (
@@ -1158,7 +1213,7 @@ async def test_global_periodic_reads_do_not_resolve_when_all_goals_are_idle(tmp_
 
     (await _process(ButlerRecoveryService(store, Agent()), project.id, worker_id))
     settled = await store.get(ButlerRecoveryCase, case.id)
-    assert settled.status == "needs_attention"
+    assert settled.status == "uncertain"
     assert "No main goal is running" in settled.outcome
 
 
@@ -1166,8 +1221,8 @@ async def test_global_periodic_reads_do_not_resolve_when_all_goals_are_idle(tmp_
     ("signal", "changed_state", "expected_status"),
     [
         ("butler.global_periodic_check", False, "resolved"),
-        ("butler.global_periodic_check", True, "needs_attention"),
-        ("butler.periodic_check", False, "needs_attention"),
+        ("butler.global_periodic_check", True, "uncertain"),
+        ("butler.periodic_check", False, "uncertain"),
     ],
 )
 async def test_active_parent_turn_hold_does_not_block_read_only_global_check(
@@ -1320,11 +1375,11 @@ async def test_check_stopped_by_a_deployment_handoff_runs_again(tmp_path):
     assert "runs this check again" in settled.outcome
 
 
-async def test_check_stopped_repeatedly_by_its_runtime_needs_the_operator(tmp_path):
+async def test_check_stopped_repeatedly_by_its_runtime_stays_unconfirmed(tmp_path):
     settled = await _interrupted_check(
         tmp_path, runs=recovery_module.INTERRUPTED_RUN_LIMIT
     )
-    assert settled.status == "needs_attention"
+    assert settled.status == "uncertain"
     assert "stopped this way 3 times" in settled.outcome
     assert settled.finished_at is not None
 
@@ -1508,5 +1563,5 @@ async def test_held_completion_case_reads_the_goal_outcome_from_core(tmp_path, s
         assert result.status == "resolved", result.outcome
         assert "Core shows the goal completed" in result.outcome
     else:
-        assert result.status == "needs_attention"
+        assert result.status == "uncertain"
         assert "still awaits closure review" in result.outcome

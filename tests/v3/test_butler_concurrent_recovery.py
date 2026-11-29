@@ -95,7 +95,7 @@ async def test_due_cases_start_together_and_new_arrivals_do_not_wait(tmp_path):
         await asyncio.gather(*service._workers.values())
         assert (
             await store.get(ButlerRecoveryCase, cases[0].id)
-        ).status == "needs_attention"
+        ).status == "uncertain"
         assert all(
             [(await store.get(ButlerRecoveryCase, c.id)).finished_at for c in cases]
         )

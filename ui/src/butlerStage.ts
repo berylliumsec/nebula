@@ -36,7 +36,7 @@ export function butlerCaseStage(status: ButlerCaseStatus): ButlerStage {
     case "observed": return stage("investigating", "Butler has picked up this problem and will investigate it");
     case "investigating": return stage("investigating", "Butler is investigating this problem");
     case "verifying": return stage("investigating", "Butler made a repair; Core is checking that the work recovered");
-    case "needs_attention": return stage("needs-you", "Butler could not repair this and needs your decision");
+    case "needs_attention": return stage("needs-you", "Butler raised an operator request that needs you");
     case "uncertain": return stage("uncertain", "Butler acted, but Core could not confirm the repair");
     case "resolved": return stage("resolved", "Core verified that the work recovered");
     case "cancelled": return stage("closed", "This check was superseded or no longer applies");

@@ -4517,7 +4517,7 @@ reloadTest("assistant upgrade Butler case chats show their stage in the list and
   const header = mobile ? page.locator(".mobile-conversation-header") : page.locator(".conversation-heading");
   const headerStage = header.locator(".butler-stage");
   await expect(headerStage).toHaveText("Butler · Needs you");
-  await expect(headerStage).toHaveAttribute("title", /needs your decision/);
+  await expect(headerStage).toHaveAttribute("title", /operator request that needs you/);
   const headerBox = await header.boundingBox();
   const stageBox = await headerStage.boundingBox();
   expect(stageBox && headerBox && stageBox.x + stageBox.width <= headerBox.x + headerBox.width + 1).toBe(true);

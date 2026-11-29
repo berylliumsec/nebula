@@ -186,11 +186,13 @@ Core renews its 60-second lease while the investigation runs and cancels the
 investigation if that lease is lost. No
 background action can be treated as verified solely because a tool returned.
 
-A periodic check that only reads live Core state can resolve when no idle main
-goals require work. If no main goal is running and paused or blocked goals remain,
-the check needs attention even after successful reads or unrelated changes.
-A saved change without a confirmed downstream result needs attention;
-a change whose side effects are unclear remains uncertain. After a restart,
+A check, scheduled or event-driven, that only reads live Core state resolves
+when no idle main goals require work. A check needs attention ("Needs you")
+only when it raised an operator action request that is still open; that is
+how Butler hands a person something only a person can do. Any other unsettled
+outcome is uncertain: idle main goals left after reads or changes, a saved
+change without a confirmed downstream result, a change whose side effects are
+unclear, or an investigation that did not finish. After a restart,
 read-only steps can be replayed, while a possible write is held for review.
 The focused Core tests cover these outcomes, lease renewal and loss, and the
 existing parent-only retry path. The live acceptance check must observe a
