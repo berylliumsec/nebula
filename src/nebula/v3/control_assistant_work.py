@@ -1038,6 +1038,44 @@ def _chat_kind(session: ChatSession) -> str:
 
 
 
+
+def goal_precondition_refusal(response: Any) -> Exception | None:
+    """A goal API 409 that Core raised before writing, worded for the agent.
+
+    Other 4xx answers can follow a partial write (a goal action's turn
+    dispatch, a note's release attach), so only these exact goal refusals
+    are passed on; the rest stay plain and opaque to the model.
+    """
+
+    from .chat_goals import GOAL_PRECONDITION_CONFLICTS
+    from .tools import GuidedToolError
+
+    if response.status_code != 409:
+        return None
+    try:
+        detail = response.json().get("detail")
+    except ValueError:
+        # diagnostic-expected: a non-JSON error body is not a goal refusal.
+        return None
+    if detail not in GOAL_PRECONDITION_CONFLICTS:
+        return None
+
+    class GoalPreconditionRefused(GuidedToolError, ValueError):
+        pass
+
+    return GoalPreconditionRefused(
+        f"Core rejected the work action (409): {detail}",
+        code="goal_precondition_refused",
+        category="conflict",
+        problem=f"Core refused the goal change: {detail}. Nothing was changed.",
+        next_action=(
+            "Read the goal again: its status or revision moved, and it may "
+            "already be in the state you wanted. Act only on its current status "
+            "and revision."
+        ),
+        before_execution=True,
+    )
+
 def goal_revision_changed(expected: Any, current: int, verb: str) -> Exception:
     """Refuse a goal change read at an older revision, before anything runs.
 
@@ -4381,6 +4419,9 @@ class ControlAssistantWork:
             )
         if response.is_error:
             detail = response.text or response.reason_phrase
+            refused = goal_precondition_refusal(response)
+            if refused is not None:
+                raise refused
             raise ValueError(
                 f"Core rejected the work action ({response.status_code}): {detail[:500]}"
             )
