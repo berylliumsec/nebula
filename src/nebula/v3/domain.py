@@ -2796,7 +2796,9 @@ class HarnessProfile(Entity):
         for model in models:
             current = by_model.get(model)
             if current is None:
-                options.append(HarnessModelOptions(model=model, reasoning_efforts=efforts))
+                options.append(
+                    HarnessModelOptions(model=model, reasoning_efforts=efforts)
+                )
                 continue
             known = {item.id for item in current.reasoning_efforts}
             missing = [item for item in efforts if item.id not in known]
@@ -2807,7 +2809,9 @@ class HarnessProfile(Entity):
                 if missing
                 else current
             )
-        options += [item for item in capabilities.model_options if item.model not in models]
+        options += [
+            item for item in capabilities.model_options if item.model not in models
+        ]
         if models == capabilities.models and options == capabilities.model_options:
             return self
         # Set directly: assignment validation would run this validator again.
@@ -3276,6 +3280,9 @@ class ChatTokenUsage(NebulaModel):
     cached_input_tokens: int = Field(default=0, ge=0)
     # The part of ``input_tokens`` the provider wrote to its prompt cache.
     cache_creation_input_tokens: int = Field(default=0, ge=0)
+    # The part of ``output_tokens`` the model spent thinking, when the route
+    # reports it. Thinking text is often a short summary of far more tokens.
+    reasoning_tokens: int = Field(default=0, ge=0)
     # What the route billed for these tokens in USD, when every response they
     # came from said (OpenRouter); ``None`` when any part was not reported.
     cost_usd: float | None = Field(default=None, ge=0)

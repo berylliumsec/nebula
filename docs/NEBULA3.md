@@ -241,6 +241,30 @@ disabled thinking on Anthropic and Bedrock (Fable and Mythos always think, so
 they get the lowest effort instead), and Gemini's `thinkingLevel` or
 `thinkingBudget`. A route with no such control keeps the model's default.
 
+### How a reply shows its work
+
+Every assistant reply that thought, wrote progress updates or used tools has
+one **Work** block above its answer. While the turn runs, its header says what
+is running now and for how long, shows a two-line preview of the newest thought
+or update, counts thoughts, actions and updates, and keeps any failed action
+visible. It says **Needs you** while an approval or question waits. Select
+**Show work** to open one timeline in the order things happened: thoughts
+(each with its time, its thinking-token count when the route reports one, and
+a *summary*, *raw* or *hidden* label), progress updates, actions and the
+harness plan. When the turn ends the block settles to one line, such as
+"Worked for 2m 14s · 3 thoughts · 7 actions", and the message footer adds the
+thinking tokens to the token count. *Hidden* means the model reasoned but its
+route returned no readable text (encrypted or redacted reasoning, or thinking
+display turned off). A reply that only thought and wrote no answer says "No
+answer came back" and offers **Ask for the answer**, which puts a request in
+the composer.
+
+Provider turns save one work step per model response (`work_steps` in the
+message metadata: timing, thinking tokens, visibility, and which tool calls it
+made), so the saved timeline keeps the thought → tool → thought order after a
+reload. Claude harness chats ask the Claude CLI for summarized thinking, so
+Claude's thinking appears in the timeline as it streams.
+
 ## Import and export
 
 ```bash
