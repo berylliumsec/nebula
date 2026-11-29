@@ -106,6 +106,7 @@ from .recovery_markers import (
     GOAL_RUNTIME_STOP_CONTINUES,
     RUNTIME_STOP_CONTINUE_LIMIT,
     RUNTIME_STOP_CONTINUE_WINDOW_SECONDS,
+    RUNTIME_STOP_REVIEW_SUFFIX,
     HARNESS_QUEUED_CORE_RESTART_PAUSE,
     HARNESS_RUNTIME_STOP,
     OPERATOR_RECOVERY_STOP,
@@ -14264,12 +14265,7 @@ class HarnessRuntimeService:
                 or len(recent) >= RUNTIME_STOP_CONTINUE_LIMIT
             ):
                 await self._pause_goal(
-                    session_id,
-                    pause_reason
-                    + (
-                        " Core already continued it after recent runtime stops,"
-                        " so it now waits for review."
-                    ),
+                    session_id, pause_reason + RUNTIME_STOP_REVIEW_SUFFIX
                 )
                 return
             changes: dict[str, Any] = {

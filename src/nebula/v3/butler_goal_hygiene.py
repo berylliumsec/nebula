@@ -46,6 +46,7 @@ from .recovery_markers import (
     HARNESS_QUEUED_RUNTIME_STOP_PAUSE_PREFIX,
     HARNESS_RUNTIME_STOP_PAUSE_PREFIX,
     OPERATOR_RECOVERY_PAUSE,
+    RUNTIME_STOP_REVIEW_SUFFIX,
 )
 from .storage import NebulaStore, NotFoundError, revise_latest
 from .tools import AnalysisTool, IdempotencyBehavior, ToolSpec
@@ -170,6 +171,10 @@ def classify_reason(
     for prefix in _NEVER_PREFIXES:
         if reason.startswith(prefix):
             return "never", f"core_reason_not_transient:{prefix[:60]}"
+    if reason.endswith(RUNTIME_STOP_REVIEW_SUFFIX):
+        # Core already continued it after repeated runtime stops; the saved
+        # reply waits for Butler's review, not another automatic resume.
+        return "never", "runtime_stop_review"
     for prefix in _BUDGET_PREFIXES:
         if reason.startswith(prefix):
             return "budget", "budget_exhausted"

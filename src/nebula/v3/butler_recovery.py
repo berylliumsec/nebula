@@ -31,6 +31,7 @@ from .diagnostics import (
     record_caught_exception,
     record_diagnostic,
 )
+from .recovery_markers import RUNTIME_STOP_REVIEW_SUFFIX
 from .domain import (
     ButlerAuthorityPolicy,
     ButlerGlobalState,
@@ -144,6 +145,7 @@ def _root_claim_active(
 
 MAX_DIALOGUE_TURNS = 8
 CLOSURE_REVIEW_SIGNAL = "goal.completion_review_requested"
+RUNTIME_STOP_REVIEW_SIGNAL = "goal.runtime_stop_review_requested"
 IMMEDIATE_EVENTS = frozenset(
     {
         "agent.subagent_start_failed",
@@ -152,6 +154,9 @@ IMMEDIATE_EVENTS = frozenset(
         # A held completion waits on a reviewer, so Butler takes it up now
         # instead of at the next scheduled check.
         CLOSURE_REVIEW_SIGNAL,
+        # Core stopped continuing a goal after repeated runtime stops; its
+        # saved reply waits for a review, so Butler takes it up now.
+        RUNTIME_STOP_REVIEW_SIGNAL,
         "review.approval_requested",
         "review.question_requested",
         "review.queue_requested",
@@ -183,6 +188,22 @@ _CLOSURE_REVIEW_INSTRUCTIONS = (
     "proposal, and never write or quote a verdict. If the independent review "
     "is not listed or Core refuses it, leave the goal held for the operator "
     "and report the exact reason."
+)
+_RUNTIME_STOP_REVIEW_INSTRUCTIONS = (
+    " This case is a runtime-stop review: the goal's project runtime stopped "
+    "mid-turn several times within an hour (a deployment handoff, a crash or "
+    "an OOM kill), Core continued the goal by itself each time, and it has now "
+    "paused the goal for review. The interrupted harness turn's outcome is "
+    "uncertain. Read the goal and the latest turns of its chat, including the "
+    "saved reply of the interrupted turn, and find what finished and what may "
+    "have run without being recorded. If the work can continue safely, resume "
+    "the goal once with goal_action. When a step may already have run, first "
+    "add a goal note naming it, so the agent checks what finished and never "
+    "repeats a completed action. "
+    "If the runtime keeps stopping for a reason you can see (for example "
+    "memory pressure), or an action's effect cannot be confirmed, leave the "
+    "goal paused and raise an operator action request naming the reason. "
+    "Never record an uncertain effect as not having happened."
 )
 PERIODIC_EVENTS = frozenset(
     {
@@ -1266,6 +1287,11 @@ class ButlerRecoveryAgent:
             + (
                 _CLOSURE_REVIEW_INSTRUCTIONS
                 if case.signal == CLOSURE_REVIEW_SIGNAL
+                else ""
+            )
+            + (
+                _RUNTIME_STOP_REVIEW_INSTRUCTIONS
+                if case.signal == RUNTIME_STOP_REVIEW_SIGNAL
                 else ""
             )
             + (
@@ -3158,6 +3184,28 @@ class ButlerRecoveryService:
                 outcome = (
                     summary or "Butler did not settle the held completion."
                 ) + " The goal still awaits closure review; the operator decides."
+            next_check = None
+        elif case.signal == RUNTIME_STOP_REVIEW_SIGNAL:
+            # Core alone says whether the review settled: the goal left its
+            # runtime-stop pause (resumed, completed or cancelled) or it did not.
+            goal = (
+                await self.store.find_entity(ChatGoal, "id", case.goal_id)
+                if case.goal_id
+                else None
+            )
+            if goal is not None and not (
+                goal.status == ChatGoalStatus.PAUSED
+                and (goal.blocked_reason or "").endswith(RUNTIME_STOP_REVIEW_SUFFIX)
+            ):
+                status = "resolved"
+                outcome = (
+                    summary or "Butler reviewed the runtime-stop pause."
+                ) + f" Core shows the goal {goal.status.value}."
+            else:
+                status = "needs_attention"
+                outcome = (
+                    summary or "Butler did not settle the runtime-stop pause."
+                ) + " The goal is still paused for review; the operator decides."
             next_check = None
         elif current.dialogue_results:
             blocked_goals = await self._dialogue_blocked_goal_count(current)

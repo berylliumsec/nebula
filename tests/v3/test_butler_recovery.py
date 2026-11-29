@@ -1388,6 +1388,43 @@ async def _held_completion(store, project, parent):
     )
 
 
+async def test_runtime_stop_review_pause_opens_an_immediate_butler_case(tmp_path):
+    from nebula.v3.butler_oversight import record_goal_transition
+    from nebula.v3.butler_recovery import RUNTIME_STOP_REVIEW_SIGNAL
+    from nebula.v3.recovery_markers import RUNTIME_STOP_REVIEW_SUFFIX
+
+    store, project, parent, _, policy, worker_id = await _setup(tmp_path)
+    running = await store.create(
+        ChatGoal(
+            engagement_id=project.id,
+            session_id=parent.id,
+            objective="Finish the research",
+            completion_criteria=["Evidence saved"],
+            status=ChatGoalStatus.RUNNING,
+        )
+    )
+    paused = running.model_copy(
+        update={
+            "status": ChatGoalStatus.PAUSED,
+            "blocked_reason": "Project runtime stopped during a harness goal turn;"
+            " Core did not restart. Review the saved reply before resuming."
+            + RUNTIME_STOP_REVIEW_SUFFIX,
+        }
+    )
+    async with store.transaction(immediate=True) as transaction:
+        await record_goal_transition(transaction, running, paused)
+    events = await store.replay_operation_events(project_stream_id(project.id))
+    assert [event.event_type for event in events] == [RUNTIME_STOP_REVIEW_SIGNAL]
+
+    assert await ButlerRecoveryService(store).capture_events(project.id, worker_id) == 1
+    (case,) = await store.find_entities(
+        ButlerRecoveryCase, {}, engagement_id=project.id
+    )
+    assert case.signal == RUNTIME_STOP_REVIEW_SIGNAL
+    assert case.trigger == "immediate"
+    assert case.goal_id == running.id
+
+
 async def test_held_completion_opens_an_immediate_butler_case(tmp_path):
     from nebula.v3.butler_oversight import record_goal_transition
     from nebula.v3.butler_recovery import CLOSURE_REVIEW_SIGNAL, IMMEDIATE_EVENTS

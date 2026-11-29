@@ -195,6 +195,8 @@ async def test_runtime_stop_continue_is_bounded(tmp_path):
     goal = await goals.get(created.session.id)
     assert goal.status == ChatGoalStatus.PAUSED
     assert "Core already continued it" in (goal.blocked_reason or "")
+    # The pause waits for Butler's review; hygiene never resumes it by itself.
+    assert classify_reason(goal) == ("never", "runtime_stop_review")
     # An operator resume starts a new streak.
     goal = await goals.write(
         created.session.id,
