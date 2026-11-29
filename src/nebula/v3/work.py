@@ -291,9 +291,14 @@ class WorkService:
         return (await self.store.get(Engagement, engagement_id)).work_enabled
 
     async def active_agents(
-        self, engagement_id: str | None = None
+        self, engagement_id: str | None = None, *, include_butler: bool = True
     ) -> list[WorkAgentActivity]:
-        """The live Work roster used by the operator view and agent tool."""
+        """The live Work roster used by the operator view and agent tool.
+
+        ``include_butler=False`` leaves out Butler's own chats (its check
+        chats): agents' work tools refuse them, so listing them only sent
+        Butler to read chats it can never open.
+        """
 
         if engagement_id is not None:
             project = await self.store.get(Engagement, engagement_id)
@@ -339,6 +344,8 @@ class WorkService:
                 "side_chat"
             ):
                 continue
+            if not include_butler and session.metadata.get("control_assistant") is True:
+                continue
             if engagement_id is None:
                 project_status = project_statuses.get(session.engagement_id)
                 if project_status is None:
@@ -367,7 +374,7 @@ class WorkService:
     async def agent_roster(self, engagement_id: str) -> list[WorkAgentRosterEntry]:
         """Read this project's live agents and their recorded open Work links."""
 
-        activity = await self.active_agents(engagement_id)
+        activity = await self.active_agents(engagement_id, include_butler=False)
         if not activity:
             return []
         items: list[WorkItem] = []
