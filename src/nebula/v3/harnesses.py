@@ -5970,7 +5970,11 @@ class ClaudeAgentSdkConnection(HarnessConnection):
         stream_blocks: dict[tuple[str | None, int], dict[str, Any]] = {}
         stream_message_ids: dict[str | None, str] = {}
         stream_messages = 0
-        streamed_thinking: dict[str | None, int] = {}
+        # Reasoning items the partial stream opened, per parent, in order: the
+        # complete ThinkingBlock the SDK sends afterwards belongs to the oldest.
+        streamed_thinking: dict[str | None, list[str]] = {}
+        # Thinking summary text each streamed reasoning item has shown so far.
+        reasoning_texts: dict[str, str] = {}
         reasoning_items: set[str] = set()
         usage = ChatTokenUsage()
         detailed_usage = HarnessDetailedUsage()
@@ -6058,13 +6062,28 @@ class ClaudeAgentSdkConnection(HarnessConnection):
                             "type": block_type,
                             "name": block.get("name"),
                             "parent": parent,
-                            "reasoning": block_type == "thinking",
+                            "reasoning": block_type
+                            in {"thinking", "redacted_thinking"},
                         }
                         if block_type == "thinking":
-                            streamed_thinking[parent] = (
-                                streamed_thinking.get(parent, 0) + 1
+                            streamed_thinking.setdefault(parent, []).append(item_id)
+                            reasoning_texts[item_id] = ""
+                            yield _claude_reasoning_event(
+                                item_id, "streaming", parent=parent
                             )
-                            yield _claude_reasoning_event(item_id, "streaming")
+                            initial = block.get("thinking")
+                            if isinstance(initial, str) and initial:
+                                reasoning_texts[item_id] += initial
+                                for chunk in _claude_reasoning_deltas(
+                                    item_id, initial, parent=parent
+                                ):
+                                    yield chunk
+                        elif block_type == "redacted_thinking":
+                            # Encrypted reasoning: the SDK drops it from the
+                            # complete message, so the stream settles it alone.
+                            yield _claude_reasoning_event(
+                                item_id, "streaming", parent=parent
+                            )
                         elif block_type in {"tool_use", "server_tool_use"}:
                             if parent is None:
                                 for commentary in close_narration():
@@ -6133,10 +6152,25 @@ class ClaudeAgentSdkConnection(HarnessConnection):
                                     "id": item_id,
                                     "reasoning": True,
                                 }
-                                streamed_thinking[parent] = (
-                                    streamed_thinking.get(parent, 0) + 1
+                                streamed_thinking.setdefault(parent, []).append(item_id)
+                                reasoning_texts[item_id] = ""
+                                yield _claude_reasoning_event(
+                                    item_id, "streaming", parent=parent
                                 )
-                                yield _claude_reasoning_event(item_id, "streaming")
+                            # A signature is opaque verification data, not text.
+                            thought = (
+                                delta.get("thinking")
+                                if delta_type == "thinking_delta"
+                                else None
+                            )
+                            if isinstance(thought, str) and thought:
+                                reasoning_texts[item_id] = (
+                                    reasoning_texts.get(item_id, "") + thought
+                                )
+                                for chunk in _claude_reasoning_deltas(
+                                    item_id, thought, parent=parent
+                                ):
+                                    yield chunk
                         elif delta_type == "input_json_delta":
                             yield HarnessEvent(
                                 type="output_delta",
@@ -6172,8 +6206,12 @@ class ClaudeAgentSdkConnection(HarnessConnection):
                     if event_type == "content_block_stop":
                         block = stream_blocks.get(block_key, {})
                         if block.get("reasoning"):
+                            reasoning_id = str(block.get("id") or default_id)
                             yield _claude_reasoning_event(
-                                str(block.get("id") or default_id), "completed"
+                                reasoning_id,
+                                "completed",
+                                parent=parent,
+                                text=reasoning_texts.get(reasoning_id, ""),
                             )
                     elif event_type not in {
                         "message_start",
@@ -6295,9 +6333,25 @@ class ClaudeAgentSdkConnection(HarnessConnection):
                             if text and parent is None:
                                 fallback_parts.append(text)
                         elif block_name == "ThinkingBlock":
-                            if streamed_thinking.get(parent, 0) > 0:
-                                # The partial stream already reported this block.
-                                streamed_thinking[parent] -= 1
+                            raw_thinking = getattr(block, "thinking", "")
+                            thinking = (
+                                raw_thinking if isinstance(raw_thinking, str) else ""
+                            )
+                            if streamed_thinking.get(parent):
+                                # The partial stream already showed this block;
+                                # the complete text only corrects what it saw.
+                                streamed_id = streamed_thinking[parent].pop(0)
+                                if thinking and thinking != reasoning_texts.get(
+                                    streamed_id
+                                ):
+                                    reasoning_texts[streamed_id] = thinking
+                                    yield _claude_reasoning_event(
+                                        streamed_id,
+                                        "completed",
+                                        parent=parent,
+                                        text=thinking,
+                                        source="completed_item",
+                                    )
                                 continue
                             item_id = str(
                                 getattr(message, "uuid", "")
@@ -6305,7 +6359,13 @@ class ClaudeAgentSdkConnection(HarnessConnection):
                             )
                             if item_id not in reasoning_items:
                                 reasoning_items.add(item_id)
-                                yield _claude_reasoning_event(item_id, "completed")
+                                yield _claude_reasoning_event(
+                                    item_id,
+                                    "completed",
+                                    parent=parent,
+                                    text=thinking,
+                                    source="completed_item",
+                                )
                         elif block_name in {"ToolUseBlock", "ServerToolUseBlock"}:
                             if parent is None:
                                 for commentary in close_narration():
@@ -6494,6 +6554,7 @@ class ClaudeAgentSdkConnection(HarnessConnection):
                     stream_blocks.clear()
                     stream_message_ids.clear()
                     streamed_thinking.clear()
+                    reasoning_texts.clear()
                     # The CLI starts the queued turn as soon as this one ends.
                     guidance_deadline = loop.time() + HARNESS_INTERRUPT_TIMEOUT_SECONDS
                     continue
@@ -7056,16 +7117,64 @@ def _claude_result_status(message: Any) -> dict[str, Any]:
     }
 
 
-def _claude_reasoning_event(item_id: str, status: Any) -> HarnessEvent:
+def _claude_reasoning_event(
+    item_id: str,
+    status: Any,
+    *,
+    parent: str | None = None,
+    text: str | None = None,
+    source: str = "stream",
+) -> HarnessEvent:
+    """One Claude thinking block's lifecycle, in Codex's summary-state contract.
+
+    Claude 4+ returns summarized thinking (or none when display is omitted or
+    the block is redacted), so a settled block is either an available summary
+    or explicitly ``not_provided``. The signature never reaches display fields.
+    """
+    payload: dict[str, Any]
+    if status != "completed":
+        payload = {"reasoning_summary_state": "pending"}
+    elif text:
+        payload = {
+            "reasoning_summary_state": "available",
+            "reasoning_summary_text": text,
+            "reasoning_summary_source": source,
+        }
+    else:
+        payload = {"reasoning_summary_state": "not_provided"}
     return HarnessEvent(
         type="item_upsert",
         vendor=HarnessKind.CLAUDE_AGENT_SDK,
         item_id=item_id,
+        parent_item_id=parent,
         item_kind="reasoning",
         item_status=status,
-        title="Reasoning",
-        summary="Claude reasoning trace is hidden; only lifecycle is retained.",
+        title="Thinking",
+        payload=payload,
     )
+
+
+def _claude_reasoning_deltas(
+    item_id: str, text: str, *, parent: str | None = None
+) -> list[HarnessEvent]:
+    return [
+        HarnessEvent(
+            type="output_delta",
+            vendor=HarnessKind.CLAUDE_AGENT_SDK,
+            item_id=item_id,
+            parent_item_id=parent,
+            item_kind="reasoning",
+            item_status="streaming",
+            title="Thinking",
+            stream="reasoning_summary",
+            delta=chunk,
+            payload={
+                "reasoning_summary_state": "available",
+                "reasoning_summary_source": "stream",
+            },
+        )
+        for chunk in _display_delta_chunks(text)
+    ]
 
 
 def _claude_item_kind(tool_name: str) -> Any:
@@ -9636,7 +9745,18 @@ class ClaudeAgentSdkAdapter(HarnessAdapter):
             # Echo each stdin message when a turn takes it, so steer guidance
             # absorbed into the running turn is told from guidance queued as
             # a turn of its own (and the SDK's documented rewind points).
-            "extra_args": {"replay-user-messages": None},
+            "extra_args": {
+                "replay-user-messages": None,
+                # Opus 4.7+ omits thinking text unless asked; the bundled
+                # CLI's --thinking-display (what the SDK's typed thinking
+                # option emits) asks without changing the thinking mode.
+                # An operator-chosen CLI may predate the flag.
+                **(
+                    {"thinking-display": "summarized"}
+                    if not request.profile.executable
+                    else {}
+                ),
+            },
             "enable_file_checkpointing": (
                 native_capabilities.workspace_access == HarnessWorkspaceAccess.WRITE
             ),

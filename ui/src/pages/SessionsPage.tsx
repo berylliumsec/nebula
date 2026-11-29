@@ -181,12 +181,10 @@ import { REASONING_EFFORTS } from "../api/types";
 import { AssistantMarkdown, type FencedRunCandidate } from "../components/AssistantMarkdown";
 import { ToolSuggestionChip } from "../components/ToolSuggestionChip";
 import { McpServerChoices } from "../components/McpServerChoices";
-import { ActivityLedger } from "../components/ActivityLedger";
 import { HostCommandStatus, mayBeHostCommand } from "../components/HostCommandStatus";
 import {
-  activityLedgerFromHarness,
-  activityLedgerFromNative,
   delegatedWaitSummary,
+  nativeLedgerEntries,
   type ActivityLedgerEntry,
   type NativeActivitySource,
 } from "../components/activityLedgerModel";
@@ -202,7 +200,17 @@ import { ModalSurface, useConfirmation } from "../components/DialogSystem";
 import { copySelectionText, createHashedSelectionAttachment } from "../components/selection";
 import { WorkspacePanel } from "../components/WorkspacePanel";
 import { HarnessSkillAutocomplete, findHarnessSkillToken, type HarnessSkillTokenRange } from "../components/HarnessSkillAutocomplete";
-import { HarnessThinking, ThinkingDisclosure } from "../components/HarnessThinking";
+import { WorkBlock, type WorkBlockPhase } from "../components/WorkBlock";
+import {
+  harnessPlan,
+  harnessWorkEntries,
+  parseWorkSteps,
+  providerWorkEntriesFlat,
+  providerWorkEntriesFromSteps,
+  providerWorkEntriesLive,
+  type LiveWorkSegment,
+  type WorkEntry,
+} from "../components/workTimeline";
 import { HarnessCommandHints, claudeHarnessCommands, isHarnessCommand } from "../components/HarnessCommandHints";
 import { HarnessStatusRail } from "../components/HarnessStatusRail";
 import { WorkbenchBrowser } from "../components/WorkbenchBrowser";
@@ -236,7 +244,7 @@ import {
   withoutTurnOutcome,
   type ReconciledConversationMessage,
 } from "./chatMessageReconciliation";
-import { latestProgressPreview, splitSavedProgress } from "./chatProgressContent";
+import { splitSavedProgress } from "./chatProgressContent";
 import { DiagnosticErrorNotice, logCaughtDiagnostic } from "../diagnostics";
 import { readConversationPanelOpen, writeConversationPanelOpen } from "./workbenchPreferences";
 import { ChatDraftStore, chatDraftStorageKey, chatStorageForScope, draftFollowsKeyChange, type ChatDraftIdentity } from "./chatDraftStorage";
@@ -498,7 +506,10 @@ async function listWorkbenchConversationPage(api: ApiClient, projectId: string, 
   }
 }
 
-interface ConversationMessage extends ReconciledConversationMessage {}
+interface ConversationMessage extends ReconciledConversationMessage {
+  /** The order thinking and progress text streamed in, for a live provider turn. */
+  liveWork?: LiveWorkSegment[];
+}
 
 interface PendingChatImage {
   block: ChatContentBlock;
@@ -705,6 +716,8 @@ interface TranscriptRowActions {
   beginMessageEdit: (message: ConversationMessage) => void;
   copyMessage: (message: ConversationMessage) => Promise<void>;
   quoteMessage: (message: ConversationMessage) => void;
+  /** Put a request for the answer in the composer after a turn that only thought. */
+  askForAnswer: () => void;
   forkConversation: (message: ConversationMessage) => Promise<void>;
 }
 
@@ -790,6 +803,7 @@ const ChatTranscriptRow = memo(function ChatTranscriptRow({
   harnessProgressDetail, approval,
 }: TranscriptRowProps) {
   const agentMessage = message.role === "system" && message.metadata?.kind === "agent_message";
+  const [loadedReasoning, setLoadedReasoning] = useState<string>();
   const agentMessageSender = agentMessage && typeof message.metadata?.sender_title === "string"
     ? message.metadata.sender_title
     : "Peer agent";
@@ -809,72 +823,60 @@ const ChatTranscriptRow = memo(function ChatTranscriptRow({
     ? parseExactFences(savedProviderContent.progress).blocks.length
     : 0;
   const activityTitle = `Work summary for message ${messageNumber}`;
-  const activityLedgerBase = messageActivityItems.length > 0
-    ? activityLedgerFromHarness(activityTitle, message.state, messageActivityItems)
-    : messageToolCards.length > 0
-      ? activityLedgerFromNative(activityTitle, message.state, messageToolCards)
-      : historicalTurnId
-        ? activityLedgerFromHarness(activityTitle, message.state, [])
-        : progressContent
-          ? activityLedgerFromHarness(activityTitle, message.state, [])
-        : undefined;
-  const activityLedger = activityLedgerBase && message.elapsedMs !== undefined
-    ? { ...activityLedgerBase, durationMs: message.elapsedMs }
-    : activityLedgerBase;
-  // Codex's public commentary is distinct from its private reasoning items.
-  // Keep the latest operator-readable update visible while the turn runs.
-  let latestHarnessCommentary: string | undefined;
-  for (let index = messageActivityItems.length - 1; index >= 0; index--) {
-    const commentary = messageActivityItems[index].streams.commentary?.trim();
-    if (commentary) {
-      // A single commentary item can contain prose followed by a code fence.
-      // Preview its opening prose; the full item remains in activity.
-      latestHarnessCommentary = latestProgressPreview(commentary.split(/\r?\n\s*\r?\n/)[0] || commentary);
-      break;
-    }
-  }
+  const live = message.state === "streaming" || message.state === "waiting_approval";
   // Host commands can wait in Core's shared queue; show their place and a cancel control.
-  const hostCommandCards = shared.api && (message.state === "streaming" || message.state === "waiting_approval")
-    ? messageToolCards.filter(mayBeHostCommand)
-    : [];
-  const activityNode = message.role === "assistant" && activityLedger ? <ActivityLedger
-        key="activity-ledger"
-        compact
-        latestUpdate={latestHarnessCommentary}
+  const hostCommandCards = shared.api && live ? messageToolCards.filter(mayBeHostCommand) : [];
+  const reasoningText = message.reasoning || loadedReasoning;
+  const workSteps = message.role === "assistant" ? parseWorkSteps(message.metadata?.work_steps) : undefined;
+  const nativeEntries = messageActivityItems.length ? [] : nativeLedgerEntries(messageToolCards);
+  const workEntries: WorkEntry[] = message.role !== "assistant"
+    ? []
+    : messageActivityItems.length > 0
+      ? harnessWorkEntries(messageActivityItems)
+      : live && message.liveWork?.length
+        ? providerWorkEntriesLive({ segments: message.liveWork, reasoning: message.reasoning ?? "", progress: liveProviderProgress ? message.content : "", actions: nativeEntries, active: true })
+        : workSteps && !live
+          ? providerWorkEntriesFromSteps({ steps: workSteps, reasoning: reasoningText, progress: savedProviderContent.progress, actions: nativeEntries })
+          : providerWorkEntriesFlat({ reasoning: reasoningText, reasoningAvailable: message.metadata?.reasoning_available === true, progress: progressContent, actions: nativeEntries, active: live });
+  const workPlan = harnessPlan(messageActivityItems);
+  const reasoningLoadable = !message.reasoning && loadedReasoning === undefined && message.metadata?.reasoning_available === true && Boolean(shared.api && shared.sessionId);
+  const harnessWriting = live && shared.runtimeKind === "harness" && Boolean(displayContent.trim());
+  const workPhase: WorkBlockPhase = live
+    ? message.state === "waiting_approval" || interactions.length > 0 ? "needs_you" : harnessWriting ? "writing" : "working"
+    : message.state === "cancelled" ? "stopped" : message.state === "error" ? "failed" : "done";
+  const activityNode = message.role === "assistant" && (live || workEntries.length > 0 || historicalTurnId || workPlan?.length) ? <WorkBlock
+        key="work-block"
+        title={activityTitle}
+        phase={workPhase}
+        entries={workEntries}
+        plan={workPlan}
+        elapsed={live ? <LiveTurnElapsed startedAt={message.createdAt} /> : undefined}
+        durationMs={message.elapsedMs}
+        nowLabel={waitingLabel ?? (shared.runtimeKind === "harness" ? harnessProgressDetail ?? "Waiting for harness" : message.detail ?? "Waiting for provider")}
+        waitingLabel={waitingLabel}
         liveStatus={shared.api && hostCommandCards.length > 0
           ? hostCommandCards.map((card) => <HostCommandStatus key={card.toolCallId} api={shared.api!} toolCallId={card.toolCallId} />)
           : undefined}
-        progress={progressContent ? {
-          headline: message.state === "streaming" ? waitingLabel ?? activityLedger.currentAction ?? "Working on your request" : undefined,
-          latest: message.state === "streaming" ? latestProgressPreview(progressContent) : undefined,
-          statusLabel: message.state === "streaming" && waitingLabel ? "Waiting" : undefined,
-          elapsed: message.state === "streaming" ? <LiveTurnElapsed startedAt={message.createdAt} /> : undefined,
-          receipt: message.reasoning ? "Updates and thinking saved" : "Updates saved",
-          details: <>
-            <section className="activity-ledger-progress-text" aria-label="Progress updates">
-              <h4>Progress updates</h4>
-              <AssistantMarkdown content={progressContent} messageId={message.id} durable={message.durable && message.state === "complete"} streaming={message.state === "streaming"} runnableLanguages={shared.runnableLanguages} onRun={actions.setRunCandidate} onRunInTerminal={actions.runInTerminal} workspacePath={shared.workspacePath} onOpenFile={actions.openLinkedFile} onOpenWebLink={actions.openLinkedWebPage} />
-            </section>
-            {message.reasoning && <ThinkingDisclosure text={message.reasoning} streaming={message.state === "streaming"} />}
-          </>,
-        } : undefined}
         historyPending={Boolean(historicalTurnId && historicalState !== "loaded" && !messageActivityItems.length && !messageToolCards.length)}
-        model={activityLedger}
         onExpandedChange={historicalTurnId ? (expanded) => {
           if (expanded) void actions.loadHistoricalHarnessActivity(message);
         } : undefined}
         emptyState={historicalState === "loading"
           ? <div className="chat-thinking"><LoaderCircle className="spin" size={14} /> Loading saved work…</div>
           : undefined}
+        loadReasoning={reasoningLoadable
+          ? async () => { setLoadedReasoning(await shared.api!.getChatMessageReasoning(shared.sessionId, message.id)); }
+          : undefined}
         renderEntryDetails={(entry) => <AssistantLedgerEntryDetails entry={entry} />}
         renderEntryActions={(entry) => {
           const item = entry.sourceItem;
           const card = entry.sourceTool;
-          return <>
+          const parts = <>
             {item && subagentStoppable(item) && shared.subagentControl && <button className="button quiet" type="button" disabled={shared.harnessControlBusy} onClick={() => void actions.stopSubagent(item)}>Stop subagent</button>}
             {item?.type === "checkpoint" && shared.checkpointRewind && <button className="button quiet" type="button" disabled={shared.harnessControlBusy || (item.sessionId === shared.harnessSessionId && shared.harnessBusy)} title={item.sessionId === shared.harnessSessionId && shared.harnessBusy ? "Checkpoint rewind is available while the session is idle" : undefined} onClick={() => void actions.rewindCheckpoint(item)}>Rewind files here</button>}
             {card && card.status !== "running" && <button className="button quiet" type="button" onClick={() => void actions.openArtifacts(card)}><Search size={13} /> Artifacts</button>}
           </>;
+          return (item && subagentStoppable(item) && shared.subagentControl) || (item?.type === "checkpoint" && shared.checkpointRewind) || (card && card.status !== "running") ? parts : null;
         }}
       /> : null;
   return (
@@ -900,15 +902,7 @@ const ChatTranscriptRow = memo(function ChatTranscriptRow({
         <p><strong>Files:</strong> {taskPlan.no_file_work ? "No file work" : taskPlan.files.join(", ")}</p>
         {taskPlan.unresolved_dependencies.length > 0 && <p><strong>Unresolved:</strong> {taskPlan.unresolved_dependencies.join(", ")}</p>}
       </details>}
-      {message.state === "streaming" || message.state === "waiting_approval" ? activityNode : null}
-      {message.role === "assistant" && !progressContent && <HarnessThinking items={messageActivityItems} />}
-      {message.role === "assistant" && !progressContent && <ThinkingDisclosure
-        text={message.reasoning}
-        streaming={message.state === "streaming" && Boolean(message.reasoning)}
-        load={!message.reasoning && message.metadata?.reasoning_available === true && shared.api && shared.sessionId
-          ? () => shared.api!.getChatMessageReasoning(shared.sessionId, message.id)
-          : undefined}
-      />}
+      {activityNode}
       {displayContent && !subagentResult && message.metadata?.kind !== "subagent_result" && (editing
           ? <form className="chat-message-edit" onSubmit={event => {event.preventDefault(); void actions.resendEditedMessage();}}>
             <textarea
@@ -940,10 +934,13 @@ const ChatTranscriptRow = memo(function ChatTranscriptRow({
         onOpenConversation={id => void actions.selectSession(id)}
       />}
       {!subagentResult && message.metadata?.kind === "subagent_result" && <ChatSubagentPostedResult content={message.content} />}
-      {message.role === "assistant" && message.state === "complete" && !message.content && message.reasoning && <small className="muted" role="status">The model spent this turn thinking and returned no answer. Its thinking is above.</small>}
+      {message.role === "assistant" && message.state === "complete" && !displayContent.trim() && !subagentResult && (message.reasoning || message.metadata?.reasoning_available === true || workEntries.some((entry) => entry.kind === "thought")) && <div className="work-no-answer" role="status">
+        <strong>No answer came back</strong>
+        <p>The model stopped after thinking. Its thinking is saved in the work above.</p>
+        <div><button className="button primary" type="button" onClick={actions.askForAnswer}>Ask for the answer</button></div>
+      </div>}
       {shared.api && message.contentBlocks?.filter((block) => block.type === "image").map((block, index) => <AuthenticatedChatImage api={shared.api!} block={block} key={`${block.artifactId ?? "image"}-${index}`} />)}
       {historicalState === "failed" && historicalError && <div className="harness-activity-load-error"><DiagnosticErrorNotice error={historicalError} fallback="Saved work details could not be loaded; the answer remains available." compact /><button className="button quiet" type="button" onClick={() => void actions.loadHistoricalHarnessActivity(message)}>Retry work details</button></div>}
-      {message.state !== "streaming" && message.state !== "waiting_approval" ? activityNode : null}
       {interactions.map((interaction) => <div className="chat-approval-card harness-interaction" tabIndex={-1} role="region" aria-label="Input required" key={interaction.id}>
         <strong>{interaction.prompt}</strong>
         {interaction.kind === "user_input" ? interaction.questions.map((question, index) => {
@@ -954,20 +951,21 @@ const ChatTranscriptRow = memo(function ChatTranscriptRow({
         {interaction.containsSecret && <small>Secret answer is forwarded in memory and will not be persisted.</small>}
         <div><button className="button secondary" type="button" disabled={shared.harnessControlBusy} onClick={() => void actions.decideHarnessInteraction(interaction, "decline")}>Decline</button><button className="button primary" type="button" disabled={shared.harnessControlBusy} onClick={() => void actions.decideHarnessInteraction(interaction, "answer")}>Submit</button></div>
       </div>)}
-      {message.state === "streaming" && !message.content && <div className="chat-thinking"><span /><span /><span /> {waitingLabel ?? (shared.runtimeKind === "harness" ? harnessProgressDetail ?? "Waiting for harness" : message.detail ?? "Waiting for provider")}</div>}
+      {message.state === "streaming" && !message.content && !activityNode && <div className="chat-thinking"><span /><span /><span /> {waitingLabel ?? (shared.runtimeKind === "harness" ? harnessProgressDetail ?? "Waiting for harness" : message.detail ?? "Waiting for provider")}</div>}
       {message.state === "waiting_approval" && approval && <div className="chat-approval-card" tabIndex={-1} role="region" aria-label="Approval required"><strong>Approval required</strong><AssistantApprovalDetails request={approval.request} /><div>{approval.sshTarget && <button className="button quiet" type="button" disabled={approval.busy} title={`Stop asking before commands on ${approval.sshTarget.label}, then run this one`} onClick={() => void actions.alwaysAllowSshHost(approval.sshTarget!.alias)}>Always allow on this host</button>}<button className="button secondary" type="button" disabled={approval.busy} onClick={() => void actions.decideInlineApproval("reject")}>Reject</button><button className="button secondary" type="button" disabled={approval.busy} onClick={() => void actions.decideInlineApproval("stop")}>Stop response</button><button className="button primary" type="button" disabled={approval.busy} onClick={() => void actions.decideInlineApproval("approve")}>Approve</button></div></div>}
       {message.state === "cancelled" && <small className="muted" role="status">Stopped{message.elapsedMs !== undefined ? ` · ${formatTurnElapsed(message.elapsedMs)}` : ""}</small>}
       {message.detail && message.state === "error" && <DiagnosticErrorNotice error={message.detail} fallback="The response could not be completed." compact />}
       {shared.runtimeKind === "harness" && ["error", "cancelled"].includes(message.state) && message.harnessTurnId && <button className="button quiet" type="button" disabled={shared.harnessControlBusy} onClick={() => void actions.retryHarnessMessage(message)}>Retry as linked turn</button>}
       {shared.api && shared.sessionId && message.durable && message.role === "assistant" && <ChatEvidence key={message.id} api={shared.api} sessionId={shared.sessionId} messageId={message.id} onResults={actions.openResultsDrawer} />}
       {message.citations.map((citation) => <Link className="citation-chip" to={`/knowledge?source=${encodeURIComponent(citation.sourceId)}`} title={citation.excerpt} key={`${citation.sourceId}-${citation.chunkId}`}><Braces size={13} /> {citation.name}{citation.page ? ` · p. ${citation.page}` : ""}</Link>)}
-      {message.role === "assistant" && ["streaming", "waiting_approval"].includes(message.state) && !progressContent && <LiveTurnElapsed startedAt={message.createdAt} />}
+      {message.role === "assistant" && ["streaming", "waiting_approval"].includes(message.state) && !activityNode && <LiveTurnElapsed startedAt={message.createdAt} />}
       {(() => {
         const tokens = message.usage && message.usage.totalTokens > 0 ? message.usage : undefined;
         if (!tokens && message.elapsedMs === undefined) return null;
         const detail = elapsedDetail(message.elapsedMs, message.approvalWaitMs);
         const summary = [
           tokens ? `${tokens.totalTokens.toLocaleString()} tokens` : undefined,
+          tokens?.reasoningTokens ? `${tokens.reasoningTokens.toLocaleString()} thinking` : undefined,
           message.elapsedMs !== undefined ? formatTurnElapsed(message.elapsedMs) : undefined,
         ].filter(Boolean).join(" · ");
         return <details className="chat-message-usage"><summary>{summary}</summary>{tokens && <span>{tokens.inputTokens.toLocaleString()} input · {tokens.outputTokens.toLocaleString()} output</span>}{detail && <span>{detail}</span>}</details>;
@@ -1682,8 +1680,10 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
         const stream = beginGuardedStream({ generation: sessionSelectionGenerationRef, abort: abortRef, backend: streamBackendRef }, "provider");
         // The follower replays this turn from its first event. Replace the
         // paused snapshot before applying those events to avoid duplicate text.
+        liveWorkRef.current.delete(waitingCallback.assistantId);
+        liveToolCountRef.current.delete(waitingCallback.assistantId);
         setMessages((current) => current.map((message) => message.id === waitingCallback.assistantId
-          ? { ...message, content: "", reasoning: "" }
+          ? { ...message, content: "", reasoning: "", liveWork: undefined }
           : message));
         setWaitingCallback(undefined);
         setSending(true);
@@ -1953,6 +1953,9 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
   const sessionActionsMenuRef = useRef<HTMLDivElement>(null);
   const streamDeltaRef = useRef(new Map<string, string>());
   const streamReasoningRef = useRef(new Map<string, string>());
+  // The order thinking, prose and tool calls arrived in, per live assistant message.
+  const liveWorkRef = useRef(new Map<string, LiveWorkSegment[]>());
+  const liveToolCountRef = useRef(new Map<string, Set<string>>());
   // UTF-8 bytes a goal turn has streamed so far. Each chunk adds its own
   // length and the estimate is published with the next frame's text, so a
   // long turn costs neither a render nor a re-encode per network chunk.
@@ -3094,15 +3097,27 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
       const delta = pending.get(message.id);
       const reasoningDelta = pendingReasoning.get(message.id);
       if (!delta && !reasoningDelta) return message;
+      const segments = liveWorkRef.current.get(message.id);
       return {
         ...message,
         content: delta ? message.content + delta : message.content,
         reasoning: reasoningDelta ? (message.reasoning ?? "") + reasoningDelta : message.reasoning,
+        liveWork: segments ? segments.map((segment) => ({ ...segment })) : message.liveWork,
       };
     }));
   };
 
+  const recordLiveWork = (assistantId: string, kind: LiveWorkSegment["kind"], delta: string) => {
+    const segments = liveWorkRef.current.get(assistantId) ?? [];
+    const afterTools = liveToolCountRef.current.get(assistantId)?.size ?? 0;
+    const last = segments.at(-1);
+    if (last && last.kind === kind && last.afterTools === afterTools) last.chars += delta.length;
+    else segments.push({ kind, chars: delta.length, afterTools });
+    liveWorkRef.current.set(assistantId, segments);
+  };
+
   const queueStreamDelta = (assistantId: string, delta: string) => {
+    recordLiveWork(assistantId, "update", delta);
     streamDeltaRef.current.set(assistantId, (streamDeltaRef.current.get(assistantId) ?? "") + delta);
     if (streamFrameRef.current === undefined) {
       streamFrameRef.current = requestAnimationFrame(flushStreamDeltas);
@@ -3110,6 +3125,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
   };
 
   const queueStreamReasoning = (assistantId: string, delta: string) => {
+    recordLiveWork(assistantId, "thought", delta);
     streamReasoningRef.current.set(assistantId, (streamReasoningRef.current.get(assistantId) ?? "") + delta);
     if (streamFrameRef.current === undefined) {
       streamFrameRef.current = requestAnimationFrame(flushStreamDeltas);
@@ -5203,6 +5219,17 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
     }
   };
 
+  const askForAnswer = () => {
+    setDraft((current) => current.trim() ? current : "Give me your answer now, from what you have found so far.");
+    setMessageActionStatus("A request for the answer is in the composer. Edit it or send it.");
+    globalThis.requestAnimationFrame?.(() => {
+      const composer = composerRef.current;
+      if (!composer) return;
+      composer.focus();
+      composer.setSelectionRange(composer.value.length, composer.value.length);
+    });
+  };
+
   const quoteMessage = (message: ConversationMessage) => {
     const visibleContent = message.role === "assistant" && message.state === "complete"
       ? splitSavedProgress(message.content, message.metadata).answer
@@ -5323,8 +5350,10 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
       // runtime streamed so the replay neither doubles nor loses text.
       streamDeltaRef.current.delete(assistantId);
       streamReasoningRef.current.delete(assistantId);
+      liveWorkRef.current.delete(assistantId);
+      liveToolCountRef.current.delete(assistantId);
       setMessages((current) => current.map((message) => message.id === assistantId
-        ? { ...message, content: "", reasoning: "" }
+        ? { ...message, content: "", reasoning: "", liveWork: undefined }
         : message));
       return;
     }
@@ -5443,6 +5472,14 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
       queueStreamReasoning(assistantId, streamEvent.delta);
     }
     if (streamEvent.type === "tool_started") {
+      // Text that arrived before this call belongs before it in the timeline.
+      if (streamFrameRef.current !== undefined) {
+        cancelAnimationFrame(streamFrameRef.current);
+        flushStreamDeltas();
+      }
+      const startedTools = liveToolCountRef.current.get(assistantId) ?? new Set<string>();
+      startedTools.add(streamEvent.toolCallId);
+      liveToolCountRef.current.set(assistantId, startedTools);
       setHarnessProgress((current) => request.backend === "harness" ? {
         ...current,
         phase: "tool",
@@ -5569,6 +5606,8 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
       }
       streamDeltaRef.current.delete(assistantId);
       streamReasoningRef.current.delete(assistantId);
+      liveWorkRef.current.delete(assistantId);
+      liveToolCountRef.current.delete(assistantId);
       if (streamEvent.harnessSessionId) setHarnessSessionId(streamEvent.harnessSessionId);
       if (request.backend === "harness") {
         setHarnessProgress((current) => ({
@@ -5603,6 +5642,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
         toolSuggestions: streamEvent.toolSuggestions,
         createdAt: new Date().toISOString(),
         progressPrefixUtf16Length: streamEvent.progressPrefixUtf16Length,
+        workSteps: streamEvent.workSteps,
       }));
     }
     if (streamEvent.type === "cancelled") {
@@ -6269,8 +6309,10 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
         return;
       }
       setSending(true);
+      liveWorkRef.current.delete(pendingResponse.assistantId);
+      liveToolCountRef.current.delete(pendingResponse.assistantId);
       setMessages((current) => current.map((message) => message.id === pendingResponse.assistantId
-        ? { ...message, state: "streaming", content: "", reasoning: "" }
+        ? { ...message, state: "streaming", content: "", reasoning: "", liveWork: undefined }
         : message));
       resumeViewer = beginGuardedStream(
         {generation: sessionSelectionGenerationRef, abort: abortRef, backend: streamBackendRef}, "provider",
@@ -7065,6 +7107,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
     beginMessageEdit,
     copyMessage,
     quoteMessage,
+    askForAnswer,
     forkConversation,
   });
   const transcriptApproval = useMemo<TranscriptRowApproval | undefined>(() => pendingResponse

@@ -3049,7 +3049,7 @@ def test_harness_event_bounds_every_display_field_centrally():
     assert short.title == "Short"
 
 
-async def test_claude_reasoning_text_is_discarded_and_future_messages_are_notices(
+async def test_claude_thinking_summary_is_shown_and_future_messages_are_notices(
     tmp_path,
 ):
     class ReasoningClient:
@@ -3063,7 +3063,7 @@ async def test_claude_reasoning_text_is_discarded_and_future_messages_are_notice
             while True:
                 await self.pending_turns.get()
                 yield AssistantMessage(
-                    [ThinkingBlock("private reasoning marker", "private signature")]
+                    [ThinkingBlock("visible thinking summary", "private signature")]
                 )
                 yield FutureClaudeMessage()
                 yield ResultMessage()
@@ -3082,10 +3082,13 @@ async def test_claude_reasoning_text_is_discarded_and_future_messages_are_notice
         events = [event async for event in connection.run_turn("think", model="test")]
         serialized = json.dumps([event.model_dump(mode="json") for event in events])
         reasoning = next(event for event in events if event.item_kind == "reasoning")
-        assert reasoning.summary == (
-            "Claude reasoning trace is hidden; only lifecycle is retained."
-        )
-        assert "private reasoning marker" not in serialized
+        # The thinking summary is shown; the signature is opaque and stays out.
+        assert reasoning.summary is None
+        assert reasoning.payload == {
+            "reasoning_summary_state": "available",
+            "reasoning_summary_text": "visible thinking summary",
+            "reasoning_summary_source": "completed_item",
+        }
         assert "private signature" not in serialized
         notice = next(
             event

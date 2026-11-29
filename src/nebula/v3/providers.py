@@ -687,6 +687,32 @@ class ModelUsage(BaseModel):
     # (OpenRouter's ``usage.cost``, which prices the upstream endpoint that
     # actually served it); ``None`` otherwise.
     cost_usd: float | None = None
+    # The part of ``output_tokens`` the model spent thinking, when the route
+    # says; zero otherwise. Already counted in ``output_tokens`` and
+    # ``total_tokens``, never added to them.
+    reasoning_tokens: int = 0
+
+
+# What kind of thinking text a response's ``reasoning`` holds: the vendor's
+# summary of its thoughts, the raw chain of thought, or nothing readable
+# though the model reasoned (encrypted, redacted or omitted thinking).
+ReasoningVisibility = Literal["summary", "raw", "hidden"]
+
+
+def _reasoning_visibility(
+    *, summary: bool = False, raw: bool = False, hidden: bool = False
+) -> ReasoningVisibility | None:
+    """The visibility of what a reply's reasoning channels carried.
+
+    Raw thought wins over a summary when a reply carries both; ``hidden``
+    applies only when no readable thought came back.
+    """
+
+    if raw:
+        return "raw"
+    if summary:
+        return "summary"
+    return "hidden" if hidden else None
 
 
 def usage_cost_usd(config: ProviderConfig, model: str | None, usage: Any) -> float:
@@ -725,6 +751,9 @@ class ModelResponse(BaseModel):
     model: str
     text: str = ""
     reasoning: str = ""
+    # What kind of thinking ``reasoning`` holds (see ``ReasoningVisibility``);
+    # None when the model did not reason at all.
+    reasoning_visibility: ReasoningVisibility | None = None
     tool_calls: list[ToolCall] = Field(default_factory=list)
     usage: ModelUsage = Field(default_factory=ModelUsage)
     finish_reason: str | None = None
@@ -2403,6 +2432,8 @@ def _openai_usage(usage: Any, *, billed: bool = False) -> ModelUsage:
         usage.get("prompt_cache_hit_tokens")
     )
     written = _token_count(details.get("cache_write_tokens"))
+    output_details = usage.get("completion_tokens_details")
+    output_details = output_details if isinstance(output_details, dict) else {}
     return ModelUsage(
         input_tokens=prompt,
         output_tokens=completion,
@@ -2410,6 +2441,7 @@ def _openai_usage(usage: Any, *, billed: bool = False) -> ModelUsage:
         cached_input_tokens=min(cached, prompt) if prompt else cached,
         cache_creation_input_tokens=min(written, prompt) if prompt else written,
         cost_usd=_openrouter_billed_cost(usage) if billed else None,
+        reasoning_tokens=_token_count(output_details.get("reasoning_tokens")),
     )
 
 
@@ -2813,6 +2845,53 @@ def _openai_message_reasoning(message: dict[str, Any]) -> str:
             if isinstance(text, str) and text:
                 parts.append(text)
     return "\n".join(parts)
+
+
+def _claude_thought_visibility(model: str) -> ReasoningVisibility:
+    """Readable Claude thinking: summarized from Claude 4 on.
+
+    Claude 3.7 Sonnet returns its full thought; later models a summary.
+    """
+
+    folded = model.casefold()
+    return "raw" if "3-7" in folded or "3.7" in folded else "summary"
+
+
+def _openai_reasoning_visibility(
+    message: dict[str, Any], *, inline: bool = False
+) -> ReasoningVisibility | None:
+    """What kind of thought a Chat Completions message's reasoning carries.
+
+    OpenRouter's ``reasoning_details`` name it: ``reasoning.summary`` is a
+    vendor summary, ``reasoning.text`` raw thought, ``reasoning.encrypted``
+    unreadable. Without them, ``reasoning_content`` (DeepSeek) and
+    ``reasoning`` text are raw thought, as is thought ``inline`` in the reply.
+    """
+
+    summary = raw = hidden = False
+    details = message.get("reasoning_details")
+    for item in details if isinstance(details, list) else []:
+        if isinstance(item, str):
+            raw = raw or bool(item.strip())
+            continue
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("type") or "")
+        if "encrypted" in kind:
+            hidden = True
+            continue
+        text = item.get("text") or item.get("summary") or item.get("content")
+        if isinstance(text, str) and text.strip():
+            if "summary" in kind:
+                summary = True
+            else:
+                raw = True
+    if not (summary or raw):
+        raw = any(
+            isinstance(message.get(key), str) and message[key].strip()
+            for key in ("reasoning_content", "reasoning")
+        )
+    return _reasoning_visibility(summary=summary, raw=raw or inline, hidden=hidden)
 
 
 def _reasoning_state(
@@ -3553,12 +3632,17 @@ def _anthropic_usage(usage: Any) -> ModelUsage:
     written = _token_count(values.get("cache_creation_input_tokens"))
     prompt = _token_count(values.get("input_tokens")) + read + written
     output = _token_count(values.get("output_tokens"))
+    # Not part of the documented Messages usage today; read when a route
+    # reports it.
+    output_details = values.get("output_tokens_details")
+    output_details = output_details if isinstance(output_details, dict) else {}
     return ModelUsage(
         input_tokens=prompt,
         output_tokens=output,
         total_tokens=prompt + output,
         cached_input_tokens=read,
         cache_creation_input_tokens=written,
+        reasoning_tokens=_token_count(output_details.get("thinking_tokens")),
     )
 
 
@@ -3594,12 +3678,15 @@ def _responses_usage(usage: Any) -> ModelUsage:
     details = details if isinstance(details, dict) else {}
     read = _token_count(details.get("cached_tokens"))
     written = _token_count(details.get("cache_write_tokens"))
+    output_details = values.get("output_tokens_details")
+    output_details = output_details if isinstance(output_details, dict) else {}
     return ModelUsage(
         input_tokens=prompt,
         output_tokens=output,
         total_tokens=_token_count(values.get("total_tokens")) or prompt + output,
         cached_input_tokens=min(read, prompt) if prompt else read,
         cache_creation_input_tokens=min(written, prompt) if prompt else written,
+        reasoning_tokens=_token_count(output_details.get("reasoning_tokens")),
     )
 
 
@@ -3774,8 +3861,10 @@ class OpenAIResponsesProvider(ModelProvider):
         refused = False
         calls: list[ToolCall] = []
         reasoning_items: list[dict[str, Any]] = []
+        reasoned = False
         for item in data.get("output", []):
             if item.get("type") == "reasoning":
+                reasoned = True
                 summary = item.get("summary")
                 summaries.extend(
                     part["text"]
@@ -3858,6 +3947,11 @@ class OpenAIResponsesProvider(ModelProvider):
             text="\n\n".join(text_parts),
             reasoning="\n\n".join(
                 part for part in [*summaries, *commentary] if part.strip()
+            ),
+            # The summaries say what kind of thought this is; commentary,
+            # though shown as reasoning, is the model's own words.
+            reasoning_visibility=_reasoning_visibility(
+                summary=any(part.strip() for part in summaries), hidden=reasoned
             ),
             tool_calls=calls,
             usage=_responses_usage(data.get("usage")),
@@ -3969,6 +4063,14 @@ def _adapter_response(request: ModelRequest, **fields: Any) -> ModelResponse:
 
     if fields.get("upstream_provider") is None:
         fields["upstream_provider"] = _upstream_provider(fields.get("raw"))
+    usage = fields.get("usage")
+    if (
+        fields.get("reasoning_visibility") is None
+        and isinstance(usage, ModelUsage)
+        and usage.reasoning_tokens > 0
+    ):
+        # The route counted thinking tokens but sent no readable thought.
+        fields["reasoning_visibility"] = "hidden"
     return ModelResponse.model_validate(fields, context={_RESPONSE_REQUEST: request})
 
 
@@ -4643,6 +4745,9 @@ class OpenAICompatibleProvider(ModelProvider):
             reasoning="\n\n".join(
                 part for part in (routed_reasoning, inline_reasoning.strip()) if part
             ),
+            reasoning_visibility=_openai_reasoning_visibility(
+                message, inline=bool(inline_reasoning.strip())
+            ),
             tool_calls=calls,
             usage=_openai_usage(
                 data.get("usage"),
@@ -5315,6 +5420,9 @@ async def _stream_openai_compatible(
     yield ModelStreamEvent(type=StreamEventType.STARTED)
     text_parts: list[str] = []
     reasoning_parts: list[str] = []
+    # Which ``reasoning_parts`` came from the route's reasoning channels; the
+    # rest were split from the reply text.
+    routed_parts: set[int] = set()
     # A runtime without a reasoning parser leaves the thought in the reply.
     splitter = ReplySplitter(template_opened=template_opens_thinking(model))
     call_parts: dict[int, dict[str, str]] = {}
@@ -5390,6 +5498,7 @@ async def _stream_openai_compatible(
                             splitter.route_reasoning(), text_parts, reasoning_parts
                         ):
                             yield event
+                        routed_parts.add(len(reasoning_parts))
                         reasoning_parts.append(reasoning)
                         yield ModelStreamEvent(
                             type=StreamEventType.REASONING_DELTA, delta=reasoning
@@ -5457,6 +5566,14 @@ async def _stream_openai_compatible(
             model=response_model,
             text="".join(text_parts).strip(),
             reasoning="".join(reasoning_parts).strip(),
+            reasoning_visibility=_openai_reasoning_visibility(
+                replay_message,
+                inline=any(
+                    part.strip()
+                    for index, part in enumerate(reasoning_parts)
+                    if index not in routed_parts
+                ),
+            ),
             tool_calls=calls,
             usage=usage,
             finish_reason=finish_reason,
@@ -5921,6 +6038,15 @@ class AnthropicProvider(ModelProvider):
             model=data.get("model", model),
             text="".join(text_parts),
             reasoning="\n\n".join(thoughts),
+            # A redacted, omitted or empty thinking block still means the
+            # model reasoned.
+            reasoning_visibility=(
+                _claude_thought_visibility(str(data.get("model") or model))
+                if thoughts
+                else "hidden"
+                if thinking_blocks
+                else None
+            ),
             tool_calls=calls,
             usage=_anthropic_usage(data.get("usage")),
             finish_reason=data.get("stop_reason"),
@@ -6343,6 +6469,15 @@ class GeminiProvider(ModelProvider):
             model=model,
             text="".join(text_parts),
             reasoning="\n\n".join(thoughts),
+            # Thought parts are summaries; a signature or an empty thought
+            # part alone means the model reasoned without saying what.
+            reasoning_visibility=_reasoning_visibility(
+                summary=bool(thoughts),
+                hidden=any(
+                    part.get("thought") is True or part.get("thoughtSignature")
+                    for part in parts
+                ),
+            ),
             tool_calls=calls,
             usage=ModelUsage(
                 input_tokens=usage.get("promptTokenCount", 0),
@@ -6350,6 +6485,7 @@ class GeminiProvider(ModelProvider):
                 total_tokens=usage.get("totalTokenCount", 0),
                 # Implicit cache hits, already part of promptTokenCount.
                 cached_input_tokens=_token_count(usage.get("cachedContentTokenCount")),
+                reasoning_tokens=_token_count(usage.get("thoughtsTokenCount")),
             ),
             finish_reason=candidate.get("finishReason"),
             provider_request_id=data.get("responseId"),
@@ -6721,8 +6857,12 @@ class BedrockProvider(ModelProvider):
             )
         usage = data.get("usage") or {}
         thoughts: list[str] = []
+        reasoned = False
         for block in blocks:
             content = block.get("reasoningContent")
+            # ``redactedContent`` or a block without text still means the
+            # model reasoned.
+            reasoned = reasoned or isinstance(content, dict)
             text = content.get("reasoningText") if isinstance(content, dict) else None
             thought = text.get("text") if isinstance(text, dict) else None
             if isinstance(thought, str) and thought.strip():
@@ -6733,7 +6873,21 @@ class BedrockProvider(ModelProvider):
             model=model,
             text="".join(block.get("text", "") for block in blocks),
             reasoning="\n\n".join(thoughts),
+            # Claude on Bedrock thinks as it does on Anthropic; other models'
+            # reasoningText is their raw thought.
+            reasoning_visibility=(
+                (
+                    _claude_thought_visibility(model)
+                    if "anthropic" in model.casefold() or "claude" in model.casefold()
+                    else "raw"
+                )
+                if thoughts
+                else "hidden"
+                if reasoned
+                else None
+            ),
             tool_calls=calls,
+            # Converse usage has no thinking-token count; it stays zero.
             usage=_bedrock_usage(usage),
             finish_reason=data.get("stopReason"),
             provider_request_id=(data.get("ResponseMetadata") or {}).get("RequestId"),

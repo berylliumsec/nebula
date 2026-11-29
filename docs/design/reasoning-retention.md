@@ -1,6 +1,6 @@
 # Reasoning retention contract
 
-Branch: codex/reasoning-display. Entry: project Workbench → chat → Show activity → reasoning episode.
+Branch: codex/reasoning-display. Entry: project Workbench → chat → Show work → thought (see work-block.md).
 
 | Journey | Observable invariant | Authority | Verification |
 | --- | --- | --- | --- |

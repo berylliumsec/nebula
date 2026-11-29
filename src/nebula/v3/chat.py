@@ -994,6 +994,10 @@ class ChatCompletionResponse(NebulaModel):
     # UTF-16 code units before the separator that precedes the final answer.
     # Browsers use this boundary to present routing prose as work history.
     progress_prefix_utf16_length: int | None = Field(default=None, ge=0)
+    # One entry per model response in the turn, oldest first: how long it
+    # took, how much of the saved thinking and progress prose it wrote, and
+    # which tool calls it made. Browsers rebuild the work timeline from it.
+    work_steps: list[dict[str, Any]] | None = None
 
 
 @dataclass(frozen=True)
@@ -1762,6 +1766,7 @@ def _added_usage(left: ChatTokenUsage, right: ChatTokenUsage) -> ChatTokenUsage:
         cached_input_tokens=left.cached_input_tokens + right.cached_input_tokens,
         cache_creation_input_tokens=left.cache_creation_input_tokens
         + right.cache_creation_input_tokens,
+        reasoning_tokens=left.reasoning_tokens + right.reasoning_tokens,
         cost_usd=combined_billed_cost(left, right),
     )
 
@@ -1990,6 +1995,80 @@ def _joined_reasoning(collected: str, addition: str) -> str:
     # The closing thoughts are the ones that explain the answer, so an episode
     # past the bound loses its opening rather than its end.
     return joined[-_REASONING_LIMIT:]
+
+
+# Where a turn keeps its work steps until its message is saved.
+WORK_STEPS_KEY = "work_steps"
+_WORK_STEPS_LIMIT = 400
+
+
+def _utf16_length(text: str) -> int:
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def _work_step(
+    index: int,
+    response: ModelResponse,
+    *,
+    thought_added: bool,
+    progress: str,
+    progress_had_text: bool,
+    started_at: datetime | None,
+) -> dict[str, Any]:
+    """One model response as the transcript's work timeline shows it.
+
+    Text is not copied: ``thought_chars`` and ``progress_chars`` count the
+    UTF-16 code units this response added to the turn's saved thinking and
+    progress prose, each joined to the previous one by a blank line.
+    """
+
+    thought = response.reasoning.strip() if thought_added else ""
+    if progress_had_text and progress.startswith("\n\n"):
+        progress = progress[2:]
+    tokens = int(getattr(response.usage, "reasoning_tokens", 0) or 0)
+    visibility = getattr(response, "reasoning_visibility", None)
+    if visibility is None and tokens > 0 and not thought:
+        visibility = "hidden"
+    step: dict[str, Any] = {
+        "step": index,
+        "ended_at": utc_now().isoformat(),
+        "thought_chars": _utf16_length(thought),
+        "progress_chars": _utf16_length(progress),
+        "tool_call_ids": [call.id for call in response.tool_calls if call.id][:64],
+    }
+    if started_at is not None:
+        step["started_at"] = started_at.isoformat()
+    if visibility in {"summary", "raw", "hidden"}:
+        step["visibility"] = visibility
+    if tokens > 0:
+        step["reasoning_tokens"] = tokens
+    return step
+
+
+def _work_steps(
+    snapshot: dict[str, Any], history: Sequence[dict[str, Any]] = ()
+) -> list[dict[str, Any]] | None:
+    """The turn's work steps, with each model call ID replaced by the
+    durable tool call ID Core ran it under, which the transcript shows."""
+
+    steps = snapshot.get(WORK_STEPS_KEY)
+    if not isinstance(steps, list) or not steps:
+        return None
+    durable = {
+        str(entry["model_call_id"]): str(entry["tool_call_id"])
+        for entry in history
+        if entry.get("model_call_id") and entry.get("tool_call_id")
+    }
+    return [
+        {
+            **step,
+            "tool_call_ids": [
+                durable.get(call_id, call_id)
+                for call_id in step.get("tool_call_ids") or []
+            ],
+        }
+        for step in steps
+    ]
 
 
 def _is_provider_control_frame(text: str) -> bool:
@@ -9335,6 +9414,8 @@ class ChatService:
                 + current.usage.cached_input_tokens,
                 cache_creation_input_tokens=usage.cache_creation_input_tokens
                 + current.usage.cache_creation_input_tokens,
+                reasoning_tokens=usage.reasoning_tokens
+                + current.usage.reasoning_tokens,
                 cost_usd=combined_billed_cost(usage, current.usage),
             )
             current_problem = _final_answer_problem(current)
@@ -10881,7 +10962,10 @@ class ChatService:
                         else ""
                     )
                     turn = await self._add_usage(
-                        turn, response, content_delta=prose_delta
+                        turn,
+                        response,
+                        content_delta=prose_delta,
+                        started_at=requested_at,
                     )
                     if thought:
                         # The model explains each tool it reaches for. Without
@@ -11624,6 +11708,7 @@ class ChatService:
                         prepared, (await synthesis_request(operator_help_chunks))
                     )
                 attempt_completed = False
+                attempt_started_at = utc_now()
                 tool_call_rejected = False
                 streamed_text: list[str] = []
                 streamed_reasoning: list[str] = []
@@ -11688,7 +11773,9 @@ class ChatService:
                             )
                         attempt_completed = True
                         turn = await self._assert_execution_owner(prepared)
-                        turn = await self._add_usage(turn, event.response)
+                        turn = await self._add_usage(
+                            turn, event.response, started_at=attempt_started_at
+                        )
                         prepared.turn = turn
                         synthesis = event.response
                         problem = (
@@ -14182,10 +14269,18 @@ class ChatService:
         )
 
     async def _add_usage(
-        self, turn: ChatTurn, response: ModelResponse, *, content_delta: str = ""
+        self,
+        turn: ChatTurn,
+        response: ModelResponse,
+        *,
+        content_delta: str = "",
+        started_at: datetime | None = None,
     ) -> ChatTurn:
         """Record one model response's usage and thinking, and any prose
-        ``content_delta`` it adds, in a single turn write."""
+        ``content_delta`` it adds, in a single turn write.
+
+        The response also becomes one work step, so the transcript can show
+        each thought beside the tool calls it led to."""
 
         usage = ChatTokenUsage(
             input_tokens=turn.usage.input_tokens + response.usage.input_tokens,
@@ -14195,12 +14290,30 @@ class ChatService:
             + response.usage.cached_input_tokens,
             cache_creation_input_tokens=turn.usage.cache_creation_input_tokens
             + response.usage.cache_creation_input_tokens,
+            reasoning_tokens=turn.usage.reasoning_tokens
+            + getattr(response.usage, "reasoning_tokens", 0),
             cost_usd=combined_billed_cost(turn.usage, response.usage),
         )
         reasoning_changes, reasoning_parts = self._reasoning_changes(
             turn, response.reasoning
         )
         changes: dict[str, Any] = {"usage": usage, **reasoning_changes}
+        snapshot = dict(changes.get("request_snapshot") or turn.request_snapshot)
+        steps = list(snapshot.get(WORK_STEPS_KEY) or [])
+        steps.append(
+            _work_step(
+                len(steps),
+                response,
+                thought_added=bool(
+                    _reasoning_step_delta(turn.reasoning, response.reasoning)
+                ),
+                progress=content_delta,
+                progress_had_text=bool(turn.content),
+                started_at=started_at,
+            )
+        )
+        snapshot[WORK_STEPS_KEY] = steps[-_WORK_STEPS_LIMIT:]
+        changes["request_snapshot"] = snapshot
         if content_delta:
             changes["content"] = turn.content + content_delta
         async with self.store.transaction() as transaction:
@@ -19937,6 +20050,14 @@ class ChatService:
                 else None
             ),
             progress_prefix_utf16_length=progress_prefix_utf16_length,
+            work_steps=(
+                _work_steps(
+                    prepared.turn.request_snapshot,
+                    (await self._turn_history(prepared.turn)),
+                )
+                if prepared.turn is not None
+                else None
+            ),
         )
 
     async def _persist_turn_inputs(self, prepared: PreparedChat) -> None:
@@ -20376,6 +20497,11 @@ class ChatService:
                                     "progress_prefix_utf16_length": completion.progress_prefix_utf16_length
                                 }
                                 if completion.progress_prefix_utf16_length is not None
+                                else {}
+                            ),
+                            **(
+                                {WORK_STEPS_KEY: completion.work_steps}
+                                if completion.work_steps
                                 else {}
                             ),
                             "tool_call_ids": (

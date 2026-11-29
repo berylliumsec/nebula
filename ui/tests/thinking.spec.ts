@@ -21,56 +21,52 @@ for (const vendor of ["grok_acp", "codex_app_server"]) {
         const transcript = await page.locator(".chat-message").allTextContents();
         expect(transcript.findIndex(text => text.includes("A partial answer retained"))).toBeLessThan(transcript.findIndex(text => text.includes("My next message")));
       }
-      const showActivity = page.getByRole("button", { name: "Show activity", exact: true }).first();
-      if (info.project.use.hasTouch) await showActivity.tap();
-      else await showActivity.click();
-      const rows = page.locator(".activity-ledger-audit li").filter({ has: page.locator(".harness-reasoning-summary") });
-      await expect(rows).toHaveCount(vendor === "grok_acp" ? 6 : 4);
+      // Saved thinking lives in the turn's work block, collapsed until opened.
+      const work = page.locator(".chat-message.assistant").filter({ hasText: "Saved final response for " + vendor }).getByRole("region", { name: /^Work summary/ });
+      const header = work.locator(".work-header");
+      await expect(header).toHaveAttribute("aria-expanded", "false");
+      await expect(header).toContainText(vendor === "grok_acp" ? "6 thoughts" : "5 thoughts");
+      if (info.project.use.hasTouch) await header.tap();
+      else { await header.focus(); await header.press("Enter"); }
+      await expect(header).toHaveAttribute("aria-expanded", "true");
+      const rows = work.getByRole("list", { name: "Work, oldest first" }).locator(":scope > li.work-thought");
+      await expect(rows).toHaveCount(vendor === "grok_acp" ? 6 : 5);
       for (const marker of ["First thinking episode from ", "Second thinking episode from "]) {
-        const row = rows.filter({ has: page.getByText(marker + vendor, { exact: true }) });
-        const summary = row.locator(".activity-ledger-entry-content > details > summary");
-        if (info.project.use.hasTouch) await summary.tap();
-        else { await summary.focus(); await summary.press("Enter"); }
-        await expect(row.getByText(marker + vendor, { exact: true })).toBeVisible();
+        await expect(rows.filter({ has: page.getByText(marker + vendor, { exact: true }) })).toBeVisible();
       }
+      // A final summary that differs from what streamed keeps the streamed text inspectable.
       const changed = rows.filter({ has: page.getByText("Completed summary for " + vendor, {exact: true}) });
-      await changed.locator(".activity-ledger-entry-content > details > summary").click();
       await changed.getByText("Earlier streamed summary", {exact: true}).click();
-      const earlier = changed.locator(".harness-streamed-summary .harness-reasoning-summary");
+      const earlier = changed.locator(".work-earlier-thought .harness-reasoning-summary");
       await expect(earlier).toHaveText("Long public text. ".repeat(5000) + "PRESERVED TAIL");
       await earlier.focus();
       await earlier.press("End");
       await expect.poll(() => earlier.evaluate(node => node.scrollTop > 0)).toBe(true);
-      const absent = page.locator(".activity-ledger-audit li").filter({has: page.getByText("No thinking summary was provided by the harness.", {exact: true})});
+      // An episode the harness kept private still reads as a thought, marked hidden.
+      const absent = rows.filter({has: page.getByText("The model did not share its thinking text for this step.", {exact: true})});
       await expect(absent).toHaveCount(1);
-      await absent.locator(".activity-ledger-entry-content > details > summary").click();
-      await expect(absent.getByText("No thinking summary was provided by the harness.", {exact: true})).toBeVisible();
-      const thinking = page.getByLabel("Harness thinking");
-      await expect(thinking).toBeVisible();
-      await thinking.locator("summary").click();
-      await expect(thinking.getByText(`${vendor === "codex_app_server" ? "Codex" : "The harness"} did not provide a public summary for one reasoning episode.`)).toBeVisible();
+      await expect(absent.locator(".work-tag")).toHaveText("hidden");
       const historical = rows.filter({has: page.getByText("Historical saved text…[truncated]", {exact: true})});
-      await historical.locator(".activity-ledger-entry-content > details > summary").click();
       await expect(historical.getByText("This saved thinking text was shortened. The omitted text is unavailable.", {exact: true})).toBeVisible();
       if (vendor === "grok_acp") {
         const long = rows.filter({has: page.getByText(/^Long thinking /)});
-        await long.locator(".activity-ledger-entry-content > details > summary").click();
-        expect(await long.locator(".harness-reasoning-summary").textContent()).toBe("Long thinking " + "x".repeat(39986) + "y".repeat(40000));
-        const commentary = rows.filter({has: page.getByText("A public progress update.", {exact: true})});
-        await commentary.locator(".activity-ledger-entry-content > details > summary").click();
-        await expect(commentary.locator(".harness-reasoning-summary")).toBeVisible();
+        expect(await long.locator(".work-thought-text .harness-reasoning-summary").textContent()).toBe("Long thinking " + "x".repeat(39986) + "y".repeat(40000));
+        await long.getByRole("button", { name: "Show all" }).click();
+        await expect(long.getByRole("button", { name: "Show less" })).toHaveAttribute("aria-expanded", "true");
+        const commentary = work.locator(".work-row.work-update").filter({has: page.getByText("A public progress update.", {exact: true})});
+        await expect(commentary).toBeVisible();
         const stopped = page.locator(".chat-message.assistant").filter({hasText: "A partial answer retained after stopping."});
-        const showStoppedActivity = stopped.getByRole("button", {name: "Show activity"});
-        if (info.project.use.hasTouch) await showStoppedActivity.tap();
-        else await showStoppedActivity.click();
-        const recorded = stopped.locator(".activity-ledger-audit li").filter({hasText: "Recorded work before the operator stopped."});
-        await recorded.locator("summary").click();
+        const stoppedHeader = stopped.locator(".work-header");
+        await expect(stoppedHeader).toContainText("Stopped");
+        if (info.project.use.hasTouch) await stoppedHeader.tap();
+        else await stoppedHeader.click();
+        const recorded = stopped.locator(".work-row.work-update").filter({hasText: "Recorded work before the operator stopped."});
         await expect(recorded.getByRole("paragraph").filter({hasText: "Recorded work before the operator stopped."})).toBeVisible();
       }
       return rows;
     };
     await openThinking();
-    expect((await new AxeBuilder({ page }).include(".activity-ledger-audit").analyze()).violations).toEqual([]);
+    expect((await new AxeBuilder({ page }).include(".work-block").analyze()).violations).toEqual([]);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
     await page.screenshot({ path: info.outputPath(`${vendor}-thinking.png`), fullPage: true });
     await page.reload();
@@ -88,17 +84,17 @@ test("codex_app_server thinking episodes remain visible without public summaries
 
   const openThinking = async () => {
     await expect(page.getByText("Saved answer with no public thinking summary.")).toBeVisible();
-    await expect(page.getByRole("region", { name: "Work summary" })).toContainText("1 update");
-    await page.getByRole("button", { name: "Show activity", exact: true }).click();
-    const thinking = page.getByLabel("Harness thinking");
-    await expect(thinking.locator("summary")).toBeVisible();
-    await expect(thinking.locator("summary")).toContainText("Thinking · 1 update");
-    await expect(thinking.locator("summary")).toContainText("No public summaries for completed updates");
-    await thinking.locator("summary").click();
-    await expect(thinking.getByText("Codex did not provide a public summary for one reasoning episode.")).toBeVisible();
-    const commentary = page.getByRole("region", { name: "Work summary" }).locator(".activity-ledger-entry-content details", { hasText: "Checked the public result while Codex kept reasoning private." });
-    await commentary.locator(":scope > summary").click();
-    await expect(commentary).toContainText("Checked the public result while Codex kept reasoning private.");
+    const work = page.getByRole("region", { name: /^Work summary/ });
+    await expect(work.locator(".work-header")).toContainText("1 thought · 1 update");
+    await work.locator(".work-header").click();
+    // The private episode is still a visible thought, marked hidden, beside the public update.
+    const thought = work.locator(".work-row.work-thought");
+    await expect(thought).toHaveCount(1);
+    await expect(thought.locator(".work-tag")).toHaveText("hidden");
+    await expect(thought).toContainText("The model did not share its thinking text for this step.");
+    const commentary = work.locator(".work-row.work-update", { hasText: "Checked the public result while Codex kept reasoning private." });
+    await expect(commentary).toBeVisible();
+    expect((await new AxeBuilder({ page }).include(".work-block").analyze()).violations).toEqual([]);
   };
 
   const openSnapshot = async () => {

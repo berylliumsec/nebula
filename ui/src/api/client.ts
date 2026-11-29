@@ -1143,11 +1143,13 @@ interface WireChatCompletion extends JsonObject {
     input_tokens?: number;
     output_tokens?: number;
     total_tokens?: number;
+    reasoning_tokens?: number;
   };
   context_usage?: {
     input_tokens?: number;
     output_tokens?: number;
     total_tokens?: number;
+    reasoning_tokens?: number;
   } | null;
   elapsed_ms?: number | null;
   approval_wait_ms?: number | null;
@@ -1156,6 +1158,7 @@ interface WireChatCompletion extends JsonObject {
   citations?: WireChatCitation[];
   tool_suggestions?: JsonObject | null;
   progress_prefix_utf16_length?: number | null;
+  work_steps?: unknown[] | null;
 }
 
 interface WireContextSourceReference extends JsonObject {
@@ -1307,6 +1310,7 @@ interface WireChatStreamEvent extends JsonObject {
     input_tokens?: number;
     output_tokens?: number;
     total_tokens?: number;
+    reasoning_tokens?: number;
   };
   context_usage?: WireChatCompletion["context_usage"];
   elapsed_ms?: number | null;
@@ -1611,6 +1615,7 @@ interface WirePersistedChatMessage extends WireEntity {
     input_tokens?: number;
     output_tokens?: number;
     total_tokens?: number;
+    reasoning_tokens?: number;
   } | null;
   elapsed_ms?: number | null;
   approval_wait_ms?: number | null;
@@ -1990,6 +1995,7 @@ interface WireScopeImport extends WireEntity {
     input_tokens?: number;
     output_tokens?: number;
     total_tokens?: number;
+    reasoning_tokens?: number;
   };
   error_detail?: string | null;
   applied_candidate_ids?: string[];
@@ -2892,6 +2898,7 @@ function mapChatCompletion(value: WireChatCompletion): ChatCompletionResponse {
         typeof value.usage?.total_tokens === "number"
           ? value.usage.total_tokens
           : inputTokens + outputTokens,
+      ...(typeof value.usage?.reasoning_tokens === "number" && value.usage.reasoning_tokens > 0 ? { reasoningTokens: value.usage.reasoning_tokens } : {}),
     },
     contextUsage: value.context_usage
       ? {
@@ -2910,6 +2917,7 @@ function mapChatCompletion(value: WireChatCompletion): ChatCompletionResponse {
     citations: (value.citations ?? []).map(mapChatCitation),
     toolSuggestions: mapToolSuggestions(value.tool_suggestions),
     progressPrefixUtf16Length: value.progress_prefix_utf16_length ?? undefined,
+    workSteps: Array.isArray(value.work_steps) ? value.work_steps : undefined,
   };
 }
 
@@ -3079,6 +3087,7 @@ function mapContextSnapshot(value: WireContextSnapshot): ContextSnapshot {
         typeof value.usage?.total_tokens === "number"
           ? value.usage.total_tokens
           : inputTokens + outputTokens,
+      ...(typeof value.usage?.reasoning_tokens === "number" && value.usage.reasoning_tokens > 0 ? { reasoningTokens: value.usage.reasoning_tokens } : {}),
     },
     costUsd: numberField(value.cost_usd),
     error: value.error ?? undefined,
@@ -4182,7 +4191,7 @@ interface WireChatSubagent {
   step_count?: number;
   recent_steps?: { tool?: string; detail?: string; status?: string }[];
   approval?: { id: string; status?: string; tool?: string; detail?: string; risk_class?: string | null; rationale?: string | null } | null;
-  usage?: { input_tokens?: number; output_tokens?: number; total_tokens?: number };
+  usage?: { input_tokens?: number; output_tokens?: number; total_tokens?: number; reasoning_tokens?: number };
   started_at: string;
   finished_at?: string | null;
   elapsed_seconds?: number;
@@ -4505,6 +4514,7 @@ function mapPersistedChatMessage(
             typeof value.usage.total_tokens === "number"
               ? value.usage.total_tokens
               : inputTokens + outputTokens,
+          ...(typeof value.usage.reasoning_tokens === "number" && value.usage.reasoning_tokens > 0 ? { reasoningTokens: value.usage.reasoning_tokens } : {}),
         }
       : undefined,
     elapsedMs: value.elapsed_ms ?? undefined,

@@ -1366,7 +1366,10 @@ async def test_claude_adapter_asks_the_cli_to_acknowledge_each_user_message(
         )
 
     (await scenario())
-    assert captured["extra_args"] == {"replay-user-messages": None}
+    assert captured["extra_args"] == {
+        "replay-user-messages": None,
+        "thinking-display": "summarized",
+    }
     # The connection then expects the echoes even before one arrives.
     assert opened[0]._cli_acknowledges is True
 

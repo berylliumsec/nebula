@@ -41,6 +41,8 @@ interface CompletedAssistantMessage {
   toolSuggestions?: ToolSuggestionSummary;
   createdAt: string;
   progressPrefixUtf16Length?: number;
+  /** Core's per-response work records, saved in the message metadata. */
+  workSteps?: unknown[];
 }
 
 /** A saved answer Core kept from a stopped or interrupted turn still reads as stopped after reload. */
@@ -109,8 +111,12 @@ export function reconcileCompletedAssistantMessage(
         : undefined),
     role: "assistant",
     content: finalAssistantContent(existing?.content ?? "", completed.content),
-    metadata: completed.progressPrefixUtf16Length !== undefined
-      ? { ...existing?.metadata, progress_prefix_utf16_length: completed.progressPrefixUtf16Length }
+    metadata: completed.progressPrefixUtf16Length !== undefined || completed.workSteps
+      ? {
+        ...existing?.metadata,
+        ...(completed.progressPrefixUtf16Length !== undefined ? { progress_prefix_utf16_length: completed.progressPrefixUtf16Length } : {}),
+        ...(completed.workSteps ? { work_steps: completed.workSteps } : {}),
+      }
       : existing?.metadata,
     reasoning: completed.reasoning || existing?.reasoning,
     citations: completed.citations,

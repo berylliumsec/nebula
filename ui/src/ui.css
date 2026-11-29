@@ -15,6 +15,7 @@
 @import url("./structured-results.css") layer(components);
 @import url("./chat-subagents.css") layer(components);
 @import url("./chat-studio.css") layer(components);
+@import url("./work-block.css") layer(components);
 @import url("./calm-themes.css") layer(themes);
 @import url("./calm-responsive.css") layer(responsive);
 @import url("./vendor-canvas.css") layer(vendor-canvas);

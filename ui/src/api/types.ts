@@ -1711,6 +1711,8 @@ export interface ChatUsage {
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
+  /** The part of outputTokens the model spent thinking, when its route reports it. */
+  reasoningTokens?: number;
 }
 
 export interface HarnessDetailedUsage extends ChatUsage {
@@ -2004,6 +2006,7 @@ export interface ChatCompletionResponse {
   toolSuggestions?: ToolSuggestionSummary;
   /** UTF-16 boundary between saved routing prose and the final answer. */
   progressPrefixUtf16Length?: number;
+  workSteps?: unknown[];
 }
 
 export interface ContextSourceReference {

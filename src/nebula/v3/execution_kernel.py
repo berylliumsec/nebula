@@ -11607,6 +11607,11 @@ def create_execution_kernel(
                 finish_reason="stop",
                 citations=message.citations,
                 progress_prefix_utf16_length=progress_prefix_utf16_length,
+                work_steps=(
+                    message.metadata.get("work_steps")
+                    if isinstance(message.metadata.get("work_steps"), list)
+                    else None
+                ),
             )
             yield _server_sent_event(
                 "done", {"type": "done", **response.model_dump(mode="json")}
