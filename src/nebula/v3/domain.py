@@ -2772,6 +2772,51 @@ class HarnessProfile(Entity):
         return value
 
     @model_validator(mode="after")
+    def claude_lists_are_current(self) -> "HarnessProfile":
+        """Give a Claude profile this build's model and effort lists.
+
+        A Claude probe records only code constants (claude_catalog), so a
+        profile checked under an older build would refuse a model or effort
+        this build supports until the operator pressed Check. A failed probe
+        (no models at all) is left as it is.
+        """
+
+        if self.kind != HarnessKind.CLAUDE_AGENT_SDK or not self.capabilities.models:
+            return self
+        from .claude_catalog import CLAUDE_ADVERTISED_MODELS, CLAUDE_REASONING_EFFORTS
+
+        capabilities = self.capabilities
+        models = list(dict.fromkeys([*capabilities.models, *CLAUDE_ADVERTISED_MODELS]))
+        efforts = [
+            HarnessRuntimeOption(id=effort, label=label, description=description)
+            for effort, label, description in CLAUDE_REASONING_EFFORTS
+        ]
+        by_model = {item.model: item for item in capabilities.model_options}
+        options = []
+        for model in models:
+            current = by_model.get(model)
+            if current is None:
+                options.append(HarnessModelOptions(model=model, reasoning_efforts=efforts))
+                continue
+            known = {item.id for item in current.reasoning_efforts}
+            missing = [item for item in efforts if item.id not in known]
+            options.append(
+                current.model_copy(
+                    update={"reasoning_efforts": [*current.reasoning_efforts, *missing]}
+                )
+                if missing
+                else current
+            )
+        options += [item for item in capabilities.model_options if item.model not in models]
+        if models == capabilities.models and options == capabilities.model_options:
+            return self
+        # Set directly: assignment validation would run this validator again.
+        self.__dict__["capabilities"] = capabilities.model_copy(
+            update={"models": models, "model_options": options}
+        )
+        return self
+
+    @model_validator(mode="after")
     def connection_is_supported(self) -> "HarnessProfile":
         if self.permission_mode == "unrestricted" and self.kind not in {
             HarnessKind.CODEX_APP_SERVER,
