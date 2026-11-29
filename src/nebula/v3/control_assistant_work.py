@@ -1151,8 +1151,10 @@ def completion_refusal(why: str) -> Exception:
             "Run nebula.supervisor.independent_review on this goal (offered in "
             "the scheduled Nebula-wide check hosted in the goal's project and in "
             "Butler chats there), resolve any must-dos it leaves with "
-            "nebula.supervisor.must_do_resolve, then read the goal and complete "
-            "it at its current revision. If that tool is not offered here, leave "
+            "nebula.supervisor.must_do_resolve, or waive them with a reason "
+            "through nebula.supervisor.must_do_waive when the operator allows "
+            "Butler waivers, then read the goal and complete it at its current "
+            "revision. If those tools are not offered here, leave "
             "the closure to that check or the operator. Do not retry complete "
             "unchanged."
         ),

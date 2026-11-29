@@ -836,9 +836,14 @@ def test_gateway_lists_supervisor_tools_only_while_enabled(
         tool.spec.name
         for tool in ButlerCapabilities._supervisor_actions(None, work, "p1", actor="t")
     }
-    # The Core API tool exists only in unrestricted mode.
-    assert names == SUPERVISOR_ACTIONS - {"nebula.supervisor.core_api"}
+    # The Core API tool exists only in unrestricted mode, and the must-do
+    # waiver only behind its own operator switch.
+    assert names == SUPERVISOR_ACTIONS - {
+        "nebula.supervisor.core_api",
+        "nebula.supervisor.must_do_waive",
+    }
     monkeypatch.setenv("NEBULA_BUTLER_SUPERVISOR_UNRESTRICTED", "1")
+    monkeypatch.setenv("NEBULA_BUTLER_MUST_DO_WAIVERS", "1")
     names = {
         tool.spec.name
         for tool in ButlerCapabilities._supervisor_actions(None, work, "p1", actor="t")

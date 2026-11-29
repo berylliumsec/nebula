@@ -35,7 +35,8 @@ All of these are reached through Butler's existing gateway
 | `nebula.supervisor.repo_restore` | Restores exact paths from a known-good commit and commits only those paths. The repository's hooks run, and nothing is pushed. |
 | `nebula.supervisor.independent_review` | Core runs a fresh closure review on a reviewer model that differs from the goal's own model, then records and applies the verdict. |
 | `nebula.supervisor.hygiene_tick` | Runs the deterministic goal hygiene: null budgets, resume after transient pauses, and staged Work items. |
-| `nebula.supervisor.must_do_resolve` | Closes one review must-do with a verified artifact: a commit `git cat-file` confirms, or a file under the evidence roots. Butler cannot waive. |
+| `nebula.supervisor.must_do_resolve` | Closes one review must-do with a verified artifact: a commit `git cat-file` confirms, or a file under the evidence roots. It never waives. |
+| `nebula.supervisor.must_do_waive` | Listed only with `NEBULA_BUTLER_MUST_DO_WAIVERS=1`. Waives named open must-dos, or all of them, with a reason Core records as `butler:<project>`. |
 | `nebula.supervisor.recover_stuck_turn` | Lists goal turns with no progress past the threshold, and cancels then resumes one as a single action. |
 | `nebula.supervisor.post_goal_note` | Posts a supervisor note with a release condition, optionally restarting the goal's turn so the note takes effect at once. |
 | `nebula.supervisor.probe` | Runs one fixed, read-only probe on an allowlisted host, or `verify_blocker` to test a goal's claimed blocker. |
@@ -120,6 +121,7 @@ All configuration is through environment variables in Core's service environment
 | `NEBULA_BUTLER_HYGIENE_UNLIMITED_BUDGETS` | `1` nulls the token, time and step budgets of live goals in those projects. |
 | `NEBULA_BUTLER_HYGIENE_DEFAULT_STAGE` | The stage given to a newly created Work item. Default: `triage`. |
 | `NEBULA_BUTLER_CLOSURE_REQUESTS_PER_DAY` | Closure requests a goal may make per rolling day. Default: 3. |
+| `NEBULA_BUTLER_MUST_DO_WAIVERS` | `1` lets Butler waive review must-dos with a recorded reason and complete a goal whose latest review's must-dos are all waived or satisfied, without an approving review. Off by default. |
 | `NEBULA_BUTLER_REVIEW_EVIDENCE_REPOS` | Repositories in which a must-do commit artifact is verified. Default: the forensics repositories. |
 | `NEBULA_BUTLER_STUCK_TURN_MINUTES` | Minutes without progress before a goal turn counts as stuck. Default 12, clamped to 10–60. |
 | `NEBULA_BUTLER_STUCK_TURN_AUTO` | `1` lets the periodic check cancel and resume stuck turns (at most 3 per goal per hour). |
@@ -283,7 +285,11 @@ reviewer's output.
 
 - Every review verdict other than ACCEPT (NOT_READY, REJECT,
   ACCEPT_WITH_RESIDUALS) carries must-dos, stored on the goal. Butler's
-  `complete` is refused while any is open. The goal's own `goal.complete` is
+  `complete` is refused while any is open. With `NEBULA_BUTLER_MUST_DO_WAIVERS=1`
+  Butler may waive them; once it has waived every must-do of the latest
+  review (none open, at least one waived by Butler), its `complete` needs no
+  approving review. Each waiver keeps Butler's reason, and turning the switch
+  off restores the review requirement. The goal's own `goal.complete` is
   not refused for them: Core holds the completion for closure review, so the
   next independent review judges the agent's answers. Holding closes no
   must-do.
