@@ -328,8 +328,15 @@ async def test_butler_tool_posts_with_condition_and_audits(tmp_path):
     tool = ButlerNoteRelease(
         store, work, project.id, policy_loader=lambda: _policy(tmp_path)
     )
-    with pytest.raises(NoteReleaseError):
+    from nebula.v3.tools import GuidedToolError
+
+    # Refused before anything is saved, with Core's own reason for the model.
+    with pytest.raises(GuidedToolError) as refused:
         await tool.post({"session_id": session.id, "text": GATE})
+    assert "release_condition" in refused.value.problem
+    assert refused.value.field == "release_condition"
+    assert getattr(refused.value, "_nebula_before_execution", False) is True
+    assert not (await store.get(ChatGoal, goal.id)).metadata.get(NOTE_RELEASES_KEY)
     result = await tool.post(
         {
             "session_id": session.id,
@@ -346,3 +353,34 @@ async def test_butler_tool_posts_with_condition_and_audits(tmp_path):
     other, _p, other_session, _g = await _setup(store)
     with pytest.raises(PermissionError):
         await tool.post({"session_id": other_session.id, "text": "hint"})
+
+
+async def test_work_add_goal_note_refuses_a_gating_note_with_the_reason(tmp_path):
+    # The work tool posts through Core's API, whose 422 would reach Butler as
+    # "could not complete"; the same pre-write check now refuses with its reason.
+    from types import SimpleNamespace
+
+    from nebula.v3.control_assistant_work import ControlAssistantWork
+    from nebula.v3.tools import GuidedToolError
+
+    work = ControlAssistantWork.__new__(ControlAssistantWork)
+    sent: list = []
+
+    async def _chat(project_id, session_id):
+        return SimpleNamespace(id="s1")
+
+    async def _get(session_id):
+        return SimpleNamespace(id="g1")
+
+    async def _request(*args, **kwargs):
+        sent.append(args)
+        return {"note_id": "n1", "delivery": "next_turn"}
+
+    work._chat = _chat  # type: ignore[method-assign]
+    work.goals = SimpleNamespace(get=_get)  # type: ignore[attr-defined]
+    work._request = _request  # type: ignore[method-assign]
+    with pytest.raises(GuidedToolError) as refused:
+        await work.add_goal_note("p1", {"session_id": "s1", "text": GATE})
+    assert "release_condition" in refused.value.problem
+    assert getattr(refused.value, "_nebula_before_execution", False) is True
+    assert sent == []
