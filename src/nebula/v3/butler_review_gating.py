@@ -50,6 +50,8 @@ REOPEN_HISTORY_KEY = "reopened"
 
 CLOSURE_REQUESTS_ENV = "NEBULA_BUTLER_CLOSURE_REQUESTS_PER_DAY"
 EVIDENCE_REPOS_ENV = "NEBULA_BUTLER_REVIEW_EVIDENCE_REPOS"
+BUTLER_WAIVERS_ENV = "NEBULA_BUTLER_MUST_DO_WAIVERS"
+BUTLER_WAIVER_PREFIX = "butler:"
 DEFAULT_CLOSURE_REQUESTS_PER_DAY = 3
 CLOSURE_WINDOW = timedelta(days=1)
 CLOSURE_REQUEST_HISTORY_LIMIT = 50
@@ -345,8 +347,24 @@ def with_review_must_dos(
     return {**metadata, MUST_DOS_KEY: items[-MUST_DO_LIMIT:]}
 
 
-def _waiver_actor_allowed(waived_by: str) -> bool:
-    return waived_by == "operator" or waived_by.startswith("independent_review:")
+def butler_waivers_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    """Whether the operator lets Butler waive review must-dos.
+
+    Off by default. ``NEBULA_BUTLER_MUST_DO_WAIVERS=1`` lets Butler waive an
+    open must-do with a recorded reason and complete a goal whose latest
+    review's must-dos it waived, in place of an approving review.
+    """
+
+    env = os.environ if environ is None else environ
+    return (env.get(BUTLER_WAIVERS_ENV) or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _waiver_actor_allowed(waived_by: str, *, allow_butler: bool = False) -> bool:
+    return (
+        waived_by == "operator"
+        or waived_by.startswith("independent_review:")
+        or allow_butler and waived_by.startswith(BUTLER_WAIVER_PREFIX)
+    )
 
 
 def waive_must_do(
@@ -356,12 +374,22 @@ def waive_must_do(
     waived_by: str,
     reason: str,
     now: datetime | None = None,
+    allow_butler: bool = False,
 ) -> dict[str, Any]:
-    """Waive one open must-do. Only the operator or a later review may."""
+    """Waive one open must-do.
 
-    if not _waiver_actor_allowed(waived_by):
+    The operator or a later review may; Butler may only with
+    ``allow_butler``, which the caller sets from the operator's switch.
+    """
+
+    if not _waiver_actor_allowed(waived_by, allow_butler=allow_butler):
         raise PermissionError(
             "only the operator or a later independent review may waive a must-do"
+            + (
+                f"; Butler may when the operator sets {BUTLER_WAIVERS_ENV}=1"
+                if waived_by.startswith(BUTLER_WAIVER_PREFIX)
+                else ""
+            )
         )
     if not reason or not reason.strip():
         raise MustDoError("a waiver needs a reason")
@@ -648,6 +676,39 @@ def closure_request_refusal(
 # --------------------------------------------------------------------------
 
 
+def butler_waived_latest_review(
+    goal: ChatGoal, environ: Mapping[str, str] | None = None
+) -> bool:
+    """Whether Butler, with the operator's switch on, waived the latest review.
+
+    True only while waivers are enabled, the goal has a Core-recorded review
+    that left must-dos, Butler waived at least one of them, and every one of
+    them is now waived or satisfied (none is open).
+    """
+
+    from .butler_independent_review import REVIEW_KEY
+
+    if not butler_waivers_enabled(environ):
+        return False
+    record = goal.metadata.get(REVIEW_KEY)
+    if not isinstance(record, dict) or not record.get("id"):
+        return False
+    latest = [
+        item
+        for item in must_dos(goal)
+        if item.get("source_review_id") == record["id"]
+    ]
+    if not latest or any(item.get("status") == "open" for item in latest):
+        return False
+    return any(
+        item.get("status") == "waived"
+        and str((item.get("waiver") or {}).get("by", "")).startswith(
+            BUTLER_WAIVER_PREFIX
+        )
+        for item in latest
+    )
+
+
 def butler_completion_gate(
     goal: ChatGoal,
     goal_model: str | None,
@@ -662,6 +723,10 @@ def butler_completion_gate(
     steered = butler_steered(goal)
     if goal.completion_requires_review or steered:
         approved, why = independent_review_approves(goal, goal_model, session=session)
+        if not approved and butler_waived_latest_review(goal):
+            # The operator let Butler overrule the latest review: every
+            # must-do it left was waived by Butler with a recorded reason.
+            approved, why = True, "Butler waived the latest review's must-dos"
         if not approved:
             if steered and not goal.completion_requires_review:
                 why += " (Butler steered this goal: " + "; ".join(steered) + ")"
@@ -719,9 +784,11 @@ class ButlerMustDoResolver:
         if not isinstance(session_id, str) or not isinstance(item_id, str):
             raise ValueError("session_id and item_id are required")
         if not isinstance(artifact, dict):
-            raise ValueError("an artifact is required; Butler cannot waive a must-do")
+            raise ValueError(
+                "an artifact is required; waive with nebula.supervisor.must_do_waive"
+            )
         if "waive" in arguments or "waiver" in arguments:
-            raise PermissionError("Butler cannot waive a must-do")
+            raise PermissionError("must_do_resolve does not waive; use must_do_waive")
         repos = evidence_repos(self._environ) or tuple(policy.forensics_repos)
         for attempt in range(1, REVISE_ATTEMPTS + 1):
             goal = await self.work.goals.get(session_id)
@@ -755,8 +822,110 @@ class ButlerMustDoResolver:
             }
         raise RuntimeError("goal kept changing; the must-do was not resolved")
 
+    async def waive(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        policy = self._policy()
+        policy.require_enabled()
+        if not butler_waivers_enabled(self._environ):
+            raise PermissionError(
+                f"Butler may waive a must-do only when the operator sets "
+                f"{BUTLER_WAIVERS_ENV}=1"
+            )
+        session_id = arguments.get("session_id")
+        item_ids = arguments.get("item_ids")
+        reason = arguments.get("reason")
+        if not isinstance(session_id, str) or not isinstance(reason, str):
+            raise ValueError("session_id and reason are required")
+        for attempt in range(1, REVISE_ATTEMPTS + 1):
+            goal = await self.work.goals.get(session_id)
+            if goal.engagement_id != self.project_id:
+                raise ValueError("the goal belongs to a different project")
+            targets = (
+                [str(item["id"]) for item in open_must_dos(goal)]
+                if item_ids in (None, "all_open")
+                else list(item_ids)
+            )
+            if not targets:
+                raise MustDoError("this goal has no open must-do to waive")
+            metadata: Mapping[str, Any] = goal.metadata
+            for item_id in targets:
+                metadata = waive_must_do(
+                    metadata,
+                    item_id,
+                    waived_by=f"{BUTLER_WAIVER_PREFIX}{self.project_id}",
+                    reason=reason,
+                    allow_butler=True,
+                )
+            try:
+                updated = await self.store.update(
+                    ChatGoal,
+                    goal.id,
+                    {"metadata": dict(metadata)},
+                    expected_revision=goal.revision,
+                )
+            except RevisionConflict:
+                # diagnostic-expected: a usage charge moved the revision; the
+                # waivers are applied again on the newest goal.
+                if attempt == REVISE_ATTEMPTS:
+                    raise
+                continue
+            return {
+                "goal_id": updated.id,
+                "waived": targets,
+                "open_must_dos": [i["id"] for i in open_must_dos(updated)],
+                "completion_allowed": butler_waived_latest_review(
+                    updated, self._environ
+                ),
+            }
+        raise RuntimeError("goal kept changing; the must-dos were not waived")
+
     def actions(self) -> list[AnalysisTool]:
+        waiver = AnalysisTool(
+            ToolSpec(
+                name="nebula.supervisor.must_do_waive",
+                description=(
+                    "Waive open review MUST-DOs on one goal, with a reason Core "
+                    "records as Butler's waiver. Available only when the operator "
+                    f"sets {BUTLER_WAIVERS_ENV}=1. Pass item_ids, or omit them to "
+                    "waive every open must-do. Once every must-do of the latest "
+                    "independent review is waived or satisfied, Butler may "
+                    "complete the goal without an approving review. Never quote "
+                    "or invent a review verdict."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "session_id": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 200,
+                        },
+                        "item_ids": {
+                            "type": "array",
+                            "items": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 200,
+                            },
+                            "minItems": 1,
+                            "maxItems": MUST_DO_LIMIT,
+                        },
+                        "reason": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 2_000,
+                        },
+                    },
+                    "required": ["session_id", "reason"],
+                    "additionalProperties": False,
+                },
+                output_schema={"type": "object", "additionalProperties": True},
+                risk_class=RiskClass.WORKSPACE_WRITE,
+                idempotency=IdempotencyBehavior.NON_IDEMPOTENT,
+            ),
+            self.waive,
+        )
         return [
+            *([waiver] if butler_waivers_enabled(self._environ) else []),
             AnalysisTool(
                 ToolSpec(
                     name="nebula.supervisor.must_do_resolve",
@@ -766,8 +935,9 @@ class ButlerMustDoResolver:
                         "optional committed path) in a repository configured in "
                         "NEBULA_BUTLER_REVIEW_EVIDENCE_REPOS, confirmed with git "
                         "cat-file -e, or an existing file under the review "
-                        "evidence roots. Butler cannot waive a must-do; only the "
-                        "operator or a later independent review can."
+                        "evidence roots. It never waives: the operator, a later "
+                        "independent review or, when the operator allows it, "
+                        "nebula.supervisor.must_do_waive can."
                     ),
                     input_schema={
                         "type": "object",

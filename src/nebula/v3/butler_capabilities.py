@@ -189,6 +189,7 @@ SUPERVISOR_ACTIONS = frozenset(
         "nebula.supervisor.independent_review",
         "nebula.supervisor.hygiene_tick",
         "nebula.supervisor.must_do_resolve",
+        "nebula.supervisor.must_do_waive",
         "nebula.supervisor.recover_stuck_turn",
         "nebula.supervisor.post_goal_note",
         "nebula.supervisor.probe",
@@ -210,6 +211,7 @@ _GOAL_SCOPED_SUPERVISOR: dict[str, str] = {
     "nebula.supervisor.route_goal_runtime": "session_id",
     "nebula.supervisor.independent_review": "session_id",
     "nebula.supervisor.must_do_resolve": "session_id",
+    "nebula.supervisor.must_do_waive": "session_id",
     "nebula.supervisor.recover_stuck_turn": "session_id",
     "nebula.supervisor.request_operator_action": "goal_session_id",
 }
