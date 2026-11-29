@@ -10369,6 +10369,30 @@ class HarnessRuntimeService:
                     exc,
                     stage="startup-recovery",
                 )
+        # A worker that lost its lease mid-failure can save the harness turn
+        # as ended yet fail to save its chat turn. The harness-turn pass above
+        # then never sees the pair again, and the open chat turn keeps the
+        # chat (and its goal and queue) busy forever.
+        async for chat_turn in self.store.iter_readable_entities(
+            ChatTurn,
+            {
+                "status": [
+                    status.value
+                    for status in ChatTurnStatus
+                    if status not in _ENDED_CHAT_TURN_STATUSES
+                ]
+            },
+        ):
+            try:
+                (await self._settle_orphaned_chat_turn(chat_turn))
+            except Exception as exc:
+                record_caught_exception(
+                    "harnesses",
+                    "harnesses.restart_recovery.orphaned_chat_turn_failed",
+                    "An open chat turn whose harness turn had ended could not be settled at startup.",
+                    exc,
+                    stage="startup-recovery",
+                )
         async for run in self.store.iter_readable_entities(
             AgentRun,
             {"backend": RunBackend.HARNESS.value, "status": RunStatus.QUEUED.value},
@@ -17385,6 +17409,20 @@ class HarnessRuntimeService:
                     and not task.done()
                 ):
                     task.cancel()
+            # The harness turn ended without its chat turn being closed (a
+            # lease lost mid-failure). Stop closes the chat turn too, rather
+            # than leaving the chat busy behind a turn nothing will finish.
+            if turn.origin == HarnessTurnOrigin.CHAT and turn.chat_turn_id:
+                await revise_latest(
+                    self.store,
+                    ChatTurn,
+                    turn.chat_turn_id,
+                    lambda latest: (
+                        None
+                        if latest.status in _ENDED_CHAT_TURN_STATUSES
+                        else {"status": ChatTurnStatus.CANCELLED, "error": reason[:1_000]}
+                    ),
+                )
             return await self.store.get(HarnessTurn, turn.id)
         turn = stopped
 
@@ -23713,6 +23751,63 @@ class HarnessRuntimeService:
                 stage="turn-stop",
                 metadata={"entity_type": "harness_turn", "entity_id": turn_id},
             )
+
+    async def _settle_orphaned_chat_turn(self, chat_turn: ChatTurn) -> bool:
+        """Close an open chat turn whose harness turn has already ended.
+
+        Returns whether it was settled. The chat turn becomes interrupted with
+        the harness turn's error, its goal continues as after any runtime stop,
+        and a session still marked running is marked interrupted.
+        """
+
+        if not chat_turn.harness_turn_id or chat_turn.status in _ENDED_CHAT_TURN_STATUSES:
+            return False
+        try:
+            harness_turn = await self.store.get(HarnessTurn, chat_turn.harness_turn_id)
+        except NotFoundError:
+            # diagnostic-expected: a chat turn without its harness turn is left alone.
+            return False
+        if harness_turn.status not in _ENDED_HARNESS_TURN_STATUSES:
+            return False
+        if harness_turn.chat_turn_id != chat_turn.id:
+            return False
+        (await self._interrupt_owner(harness_turn))
+        if chat_turn.goal_id and harness_turn.chat_session_id:
+            (
+                await self._continue_goal_after_stop(
+                    harness_turn.chat_session_id,
+                    chat_turn.id,
+                    "The goal's turn ended with its runtime, but Core had not "
+                    "closed it; Core closed it and the goal continues.",
+                )
+            )
+        session = await self.store.get(HarnessSession, harness_turn.harness_session_id)
+        if session.status == HarnessSessionStatus.RUNNING and (
+            self._active.get(session.id) is None
+        ):
+            await revise_latest(
+                self.store,
+                HarnessSession,
+                session.id,
+                lambda latest: (
+                    {
+                        "status": HarnessSessionStatus.INTERRUPTED,
+                        "last_activity_at": utc_now(),
+                    }
+                    if latest.status == HarnessSessionStatus.RUNNING
+                    else None
+                ),
+            )
+        record_diagnostic(
+            "warning",
+            "harnesses",
+            "harnesses.orphaned_chat_turn_settled",
+            "An open chat turn whose harness turn had already ended was closed.",
+            outcome="repaired",
+            stage="startup-recovery",
+            metadata={"entity_id": chat_turn.id, "kind": "chat-turn"},
+        )
+        return True
 
     async def _interrupt_owner(self, turn: HarnessTurn) -> None:
         if turn.origin == HarnessTurnOrigin.CHAT and turn.chat_turn_id:
