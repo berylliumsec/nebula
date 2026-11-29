@@ -203,7 +203,8 @@ check in a project with Act authority. The check is told to read the saved
 reply of the interrupted turn, resume the goal once if it can continue safely,
 and otherwise leave it paused and raise an operator action request. Core
 resolves the check only when the goal has left that pause; a goal still paused
-marks the check as needing the operator. Goal hygiene never resumes this pause
+leaves the check uncertain, or needing the operator when Butler raised an
+operator action request. Goal hygiene never resumes this pause
 on its own.
 
 ## Independent review flow
@@ -214,7 +215,8 @@ a goal that requires closure review stops as Awaiting closure review, Core's
 project with Act authority. That check is told to run the independent review
 when it is listed and otherwise to leave the goal held for the operator. Core
 resolves the check only when the goal has left review, completed or sent back;
-a goal still held marks the check as needing the operator.
+a goal still held leaves the check uncertain, or needing the operator when
+Butler raised an operator action request.
 
 1. Butler calls `nebula.supervisor.independent_review` with the goal's session
    and its evidence paths. Evidence cited in the held proposal is added automatically.

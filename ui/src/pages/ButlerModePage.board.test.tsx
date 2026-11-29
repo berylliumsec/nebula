@@ -425,7 +425,7 @@ it("shows Butler's case stage on a goal card and offers its Butler check", async
   expect(workStage?.compareDocumentPosition(card.querySelector(".butler-stage")!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
   const stage = within(card).getByText("Butler · Needs you").closest(".butler-stage");
   expect(stage).toHaveAttribute("data-stage", "needs-you");
-  expect(stage).toHaveAttribute("title", expect.stringMatching(/needs your decision/));
+  expect(stage).toHaveAttribute("title", expect.stringMatching(/operator request that needs you/));
   // A card without a case shows no Butler stage.
   const quiet = within(board).getByRole("article", { name: "Paused triage: Paused, Idle" });
   expect(quiet.querySelector(".butler-stage")).toBeNull();

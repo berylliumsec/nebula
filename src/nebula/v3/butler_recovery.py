@@ -2298,6 +2298,15 @@ class ButlerRecoveryService:
     async def _update_case(
         self, case: ButlerRecoveryCase, **changes: Any
     ) -> ButlerRecoveryCase:
+        if changes.get("status") in {"needs_attention", "uncertain", "resolved"}:
+            # "Needs you" means this check left an operator action request
+            # open. Without one, an unsettled check shows as unconfirmed.
+            if await self._operator_request_open(
+                case, changes.get("steps", case.steps)
+            ):
+                changes["status"] = "needs_attention"
+            elif changes["status"] == "needs_attention":
+                changes["status"] = "uncertain"
         updated = await self.store.update(
             ButlerRecoveryCase,
             case.id,
@@ -2322,6 +2331,26 @@ class ButlerRecoveryService:
                 stage="check-summary",
             )
             return await self.store.get(ButlerRecoveryCase, updated.id)
+
+    async def _operator_request_open(
+        self, case: ButlerRecoveryCase, steps: list[dict[str, Any]]
+    ) -> bool:
+        """Whether this check raised an operator action request that is still open."""
+
+        from .operator_action_requests import CREATE_TOOL, list_requests
+
+        if not any(
+            step.get("operation") == CREATE_TOOL and step.get("status") == "applied"
+            for step in steps
+        ):
+            return False
+        # The global check may raise a request for any project it oversees.
+        scope = (
+            None
+            if case.signal == "butler.global_periodic_check"
+            else [case.engagement_id]
+        )
+        return bool(await list_requests(self.store, project_ids=scope, limit=1))
 
     async def _claim_case(
         self, project_id: str, worker_id: str
@@ -3239,16 +3268,16 @@ class ButlerRecoveryService:
                     or "Core saved the scheduled work changes; goal results remain pending."
                 )
             else:
-                status = "needs_attention"
-                outcome = "Butler changed work state, but this case has no confirmed downstream result."
+                status = "uncertain"
+                outcome = (
+                    summary or "Butler changed work state."
+                ) + " Core has not confirmed the downstream result."
             next_check = None
         else:
             read_core = any(step.get("status") == "applied" for step in current.steps)
-            status = (
-                "resolved"
-                if case.trigger == "periodic" and read_core and not idle_goals
-                else "needs_attention"
-            )
+            # Butler read Core and found nothing to repair: the check is done.
+            # Anything left for a person is an operator action request.
+            status = "resolved" if read_core and not idle_goals else "uncertain"
             outcome = (
                 f"No main goal is running; {idle_goals} paused or blocked goals remain. "
                 "Butler read Core but did not repair them."

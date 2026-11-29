@@ -225,7 +225,7 @@ async def test_event_check_with_a_decision_reaches_the_anchor_project(tmp_path):
     await _run(store, other.id, _agent(store, other_butler, reply, CHANGE))
 
     settled = await store.get(ButlerRecoveryCase, case.id)
-    assert settled.status == "needs_attention"
+    assert settled.status == "uncertain"
     # The anchor project's worker owns the target chat; Research only queued it.
     assert not await _summaries(store, other_butler.id)
     assert await _summaries(store, anchor_butler.id) == []
@@ -233,7 +233,7 @@ async def test_event_check_with_a_decision_reaches_the_anchor_project(tmp_path):
     [message] = await _summaries(store, anchor_butler.id)
     assert "**Butler check summary · Project**" in message.content
     assert "project **Research** · signal `goal.blocked`" in message.content
-    assert "Result: Needs your attention" in message.content
+    assert "Result: Uncertain; review before retrying" in message.content
     assert reply in message.content
     assert (
         f"/projects/{other.id}/workbench?view=chat"
