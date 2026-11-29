@@ -1039,3 +1039,37 @@ async def test_goal_supervisor_tools_name_the_route_for_another_projects_goal(ne
         )
         is None
     )
+
+
+async def test_global_goal_action_at_a_stale_revision_is_guided_and_changed_nothing(
+    nebula,
+):
+    # A running goal advances every turn; the Nebula-wide route refused with a
+    # plain "Main goal changed", so the step was recorded "may have taken
+    # effect" and Butler was never told which revision to use.
+    from nebula.v3.tools import GuidedToolError
+
+    butler = await nebula.capabilities()
+    steered = nebula.chats["steered"]
+    goal = await nebula.store.get(ChatGoal, nebula.goals["steered"].id)
+    with pytest.raises(GuidedToolError) as refused:
+        await butler.invoke(
+            {
+                "operation": "nebula.global.goal_action",
+                "arguments": {
+                    "project_id": "steered",
+                    "expected_authority_revision": nebula.policies["steered"].revision,
+                    "session_id": steered.id,
+                    "expected_revision": goal.revision + 5,
+                    "action": "pause",
+                    "reason": "Operator plan.",
+                },
+            },
+            change=True,
+        )
+    assert refused.value.code == "goal_revision_changed"
+    assert f"revision {goal.revision}," in refused.value.problem
+    assert getattr(refused.value, "_nebula_before_execution", False) is True
+    assert (await nebula.store.get(ChatGoal, goal.id)).revision == goal.revision
+    case = await nebula.store.get(ButlerRecoveryCase, nebula.case.id)
+    assert case.steps[-1]["status"] == "failed"
