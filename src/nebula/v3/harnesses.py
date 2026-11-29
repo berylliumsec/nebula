@@ -307,18 +307,8 @@ CLAUDE_ACTIVITY_MINIMUM_VERSION = Version("0.2.118")
 # catalog call, and Settings and Butler accept only advertised models, so the
 # current exact Claude id is listed here: without it a new profile could pick
 # only the moving ``sonnet``/``opus`` aliases.
-CLAUDE_ADVERTISED_MODELS = ("claude-opus-5-5", "claude-sonnet-5-5", "sonnet", "opus")
-# Effort levels the Claude Agent SDK accepts (``ClaudeAgentOptions.effort``,
-# sent to the CLI as ``--effort``). Each advertised model lists them so Core's
-# session check accepts an explicit effort; none is a default, so a session
-# that names no effort keeps the CLI's own default.
-CLAUDE_REASONING_EFFORTS = (
-    ("low", "Low", "Minimal thinking, fastest responses."),
-    ("medium", "Medium", "Moderate thinking."),
-    ("high", "High", "Deep reasoning."),
-    ("xhigh", "Extra high", "Extended reasoning depth where the model supports it."),
-    ("max", "Max", "Maximum effort."),
-)
+from .claude_catalog import CLAUDE_ADVERTISED_MODELS, CLAUDE_REASONING_EFFORTS  # noqa: E402
+
 CODEX_ACTIVITY_MINIMUM_VERSION = Version("0.144.0")
 ACTIVITY_DELTA_FLUSH_SECONDS = 0.1
 ACTIVITY_DELTA_FLUSH_CHARS = 16 * 1024

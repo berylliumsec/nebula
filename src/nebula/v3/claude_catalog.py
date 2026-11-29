@@ -1,0 +1,27 @@
+"""The Claude Agent SDK harness's built-in model and effort lists.
+
+The SDK has no catalog call, so a Claude profile's probe records these code
+constants. A profile checked before they changed keeps an old copy until the
+operator presses Check; ``HarnessProfile`` merges the current lists in on load
+so Core's model and effort checks never refuse what this build supports.
+"""
+
+from __future__ import annotations
+
+CLAUDE_ADVERTISED_MODELS = (
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "sonnet",
+    "opus",
+)
+# Effort levels the Claude Agent SDK accepts (``ClaudeAgentOptions.effort``,
+# sent to the CLI as ``--effort``). Each advertised model lists them so Core's
+# session check accepts an explicit effort; none is a default, so a session
+# that names no effort keeps the CLI's own default.
+CLAUDE_REASONING_EFFORTS = (
+    ("low", "Low", "Minimal thinking, fastest responses."),
+    ("medium", "Medium", "Moderate thinking."),
+    ("high", "High", "Deep reasoning."),
+    ("xhigh", "Extra high", "Extended reasoning depth where the model supports it."),
+    ("max", "Max", "Maximum effort."),
+)
