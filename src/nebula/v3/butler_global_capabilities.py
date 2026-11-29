@@ -17,6 +17,8 @@ from .async_utils import async_first
 import hashlib
 import math
 from pathlib import Path
+import contextlib
+from collections.abc import Iterator
 from typing import Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -119,6 +121,24 @@ async def measured_harness_capacity(
                 return (1, float(amount))
     return None
 
+
+
+@contextlib.contextmanager
+def _refused_before_change() -> Iterator[None]:
+    """Mark a refusal from read-only pre-checks as one that changed nothing.
+
+    Butler then records the step as failed rather than "may have taken
+    effect". Mark only blocks that write nothing: the shared helpers also run
+    after writes elsewhere.
+    """
+
+    from .tools import refused_before_execution
+
+    try:
+        yield
+    except (ValueError, NotFoundError, PermissionError) as exc:
+        refused_before_execution(exc)
+        raise
 
 class ButlerGlobalActions:
     def __init__(
@@ -1038,15 +1058,19 @@ class ButlerGlobalActions:
 
     async def goal_action(self, arguments: dict[str, Any]) -> dict[str, Any]:
         project_id = arguments["project_id"]
-        project = await self._act(project_id, arguments["expected_authority_revision"])
-        if (
-            arguments["action"] in {"start", "resume"}
-            and project.status != EngagementStatus.ACTIVE
-        ):
-            raise ValueError("Activate the project before starting or resuming a goal")
-        await self._main_goal(project_id, arguments)
         expected = arguments["expected_authority_revision"]
-        (await self._act(project_id, expected))
+        # These checks only read; a refusal here changed nothing.
+        with _refused_before_change():
+            project = await self._act(project_id, expected)
+            if (
+                arguments["action"] in {"start", "resume"}
+                and project.status != EngagementStatus.ACTIVE
+            ):
+                raise ValueError(
+                    "Activate the project before starting or resuming a goal"
+                )
+            await self._main_goal(project_id, arguments)
+            (await self._act(project_id, expected))
         return await self._change(
             project_id,
             expected,
@@ -1063,19 +1087,30 @@ class ButlerGlobalActions:
         with global_check_reads():
             current = await self.work.goal_detail(project_id, arguments["session_id"])
         goal = current.get("goal")
-        if (
-            current.get("kind") != "main"
-            or goal is None
-            or goal["revision"] != arguments["expected_revision"]
-        ):
-            raise ValueError("Main goal changed; read it again")
+        if current.get("kind") != "main":
+            raise ValueError(
+                "This chat is not a main goal chat; choose a main goal from the roster"
+            )
+        if goal is None:
+            raise ValueError(
+                "This chat has no Core goal to change (a harness-native goal is "
+                "not one); choose a Core goal from the roster"
+            )
+        if goal["revision"] != arguments["expected_revision"]:
+            from .control_assistant_work import goal_revision_changed
+
+            raise goal_revision_changed(
+                arguments["expected_revision"], goal["revision"], "acting"
+            )
 
     async def update_goal(self, arguments: dict[str, Any]) -> dict[str, Any]:
         project_id = arguments["project_id"]
         expected = arguments["expected_authority_revision"]
-        (await self._act(project_id, expected))
-        await self._main_goal(project_id, arguments)
-        (await self._act(project_id, expected))
+        # These checks only read; a refusal here changed nothing.
+        with _refused_before_change():
+            (await self._act(project_id, expected))
+            await self._main_goal(project_id, arguments)
+            (await self._act(project_id, expected))
         return await self._change(
             project_id,
             expected,
