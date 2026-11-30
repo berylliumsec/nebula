@@ -503,14 +503,14 @@ async def test_claude_butlers_recovery_goal_still_runs_on_the_codex_goal_route(
     created = await actions.create_recovery_goal(arguments)
 
     # Butler itself stays on Claude; every goal it creates runs on Codex
-    # gpt-6-sol with max effort and Daybreak Blue.
+    # gpt-6-sol with medium effort and Daybreak Blue.
     goal = await store.get(ChatGoal, created["goal"]["id"])
     session = await store.get(ChatSession, goal.session_id)
     assert (session.harness_profile_id, session.model) == (codex.id, "gpt-6-sol")
     vendor = await store.get(HarnessSession, session.harness_session_id)
     options = vendor.metadata.get("runtime_options", {})
     assert options.get("cyber_access_program") == "daybreakBlue"
-    assert options.get("reasoning_effort") == "max"
+    assert options.get("reasoning_effort") == "medium"
 
 
 async def test_recovery_goal_keeps_codex_route_when_no_butler_runtime(tmp_path):

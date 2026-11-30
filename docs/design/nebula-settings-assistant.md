@@ -761,7 +761,7 @@ attempt remains visible beside the retry. Quota exhaustion does not trigger this
 The check's linked recovery goals
 show their current Core status and report in that same section. For recovery
 work Butler records the main agent's plan, then creates a linked Codex goal
-on the Codex goal route (`gpt-6-sol`, `max` effort, Daybreak Blue), whatever
+on the Codex goal route (`gpt-6-sol`, `medium` effort, Daybreak Blue), whatever
 runtime Butler itself uses.
 The main agent passes its shared plan to subagents; subagents can also share
 their own plan without a tool gate. Butler can query Codex, Claude or Grok's reported
@@ -1494,9 +1494,13 @@ Asked in plain words to spin up work ("triage the crash logs until there is a
 deduplicated report"), Butler calls `nebula.work.propose_goal_chat` with a
 title, a listed runtime, model and effort, objective, completion criteria, MCP
 tools and limits (time, tokens, steps, subagents). Butler never runs a goal on
-Codex except on `gpt-6-sol` with `max` effort and Daybreak Blue: other Codex
+Codex except on `gpt-6-sol` with Daybreak Blue: other Codex
 models offer no Daybreak Blue, and Codex's cybersecurity filter pauses the
-work without it. A goal Butler creates on a Codex account
+work without it. The goal's effort is `medium` unless the operator asks for
+another effort `gpt-6-sol` advertises; Butler then passes it as
+`harness_reasoning_effort`, and an operator's later effort change in the
+goal chat's Assistant settings is kept. An effort the account does not
+advertise is refused. A goal Butler creates on a Codex account
 (`propose_goal_chat`, `create_goal_conversation`, `nebula.global.create_goal`,
 a child project's initial goal) runs on that route whatever Codex model it
 names, and a goal created without a runtime, like every recovery goal, runs on

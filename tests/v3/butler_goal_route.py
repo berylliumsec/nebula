@@ -1,6 +1,6 @@
 """A Codex account that offers the route every Butler goal runs on.
 
-Butler goals run only on Codex ``gpt-6-sol`` with max effort and Daybreak
+Butler goals run only on Codex ``gpt-6-sol`` (medium effort by default) and Daybreak
 Blue, through an account with confirmed usage or credits. Tests that create
 Butler goals add this account and a measured quota.
 """
@@ -40,7 +40,10 @@ async def butler_goal_codex(
                     ),
                     HarnessModelOptions(
                         model="gpt-6-sol",
-                        reasoning_efforts=[HarnessRuntimeOption(id="max", label="Max")],
+                        reasoning_efforts=[
+                            HarnessRuntimeOption(id="medium", label="Medium"),
+                            HarnessRuntimeOption(id="max", label="Max"),
+                        ],
                         cyber_access_programs=["daybreakBlue"],
                     ),
                 ],

@@ -161,7 +161,7 @@ async def _scheduled_capabilities(tmp_path):
     return store, project, chat, foreign_chat, policy, case, scheduled
 
 
-async def test_global_create_goal_runs_on_gpt_6_sol_max_daybreak_blue(tmp_path):
+async def test_global_create_goal_runs_on_gpt_6_sol_named_effort_daybreak_blue(tmp_path):
     store, project, _, _, policy, _, butler = await _scheduled_capabilities(tmp_path)
     # The first account in the catalog defaults to another model; Butler
     # goals must still land on the pinned route.
@@ -189,7 +189,7 @@ async def test_global_create_goal_runs_on_gpt_6_sol_max_daybreak_blue(tmp_path):
                     "project_id": project.id,
                     "expected_project_revision": project.revision,
                     "expected_authority_revision": policy.revision,
-                    # Butler names the old Codex model; Core runs the route.
+                    # Butler names the old Codex model and an advertised effort; Core keeps the effort.
                     "backend": "harness",
                     "profile_id": profile.id,
                     "model": "gpt-6.1-sol",
@@ -1500,7 +1500,10 @@ async def test_scheduled_recovery_goal_is_typed_linked_and_uses_daybreak_blue(tm
                 model_options=[
                     HarnessModelOptions(
                         model="gpt-6-sol",
-                        reasoning_efforts=[HarnessRuntimeOption(id="max", label="Max")],
+                        reasoning_efforts=[
+                            HarnessRuntimeOption(id="medium", label="Medium"),
+                            HarnessRuntimeOption(id="max", label="Max"),
+                        ],
                         cyber_access_programs=["daybreakBlue"],
                     ),
                 ],
@@ -1580,7 +1583,7 @@ async def test_scheduled_recovery_goal_is_typed_linked_and_uses_daybreak_blue(tm
     assert session.harness_profile_id == profile.id and session.model == "gpt-6-sol"
     assert session.metadata["butler_initiated"] is True
     harness_session = await store.get(HarnessSession, session.harness_session_id)
-    assert harness_session.metadata["runtime_options"]["reasoning_effort"] == "max"
+    assert harness_session.metadata["runtime_options"]["reasoning_effort"] == "medium"
     assert (
         harness_session.metadata["runtime_options"]["cyber_access_program"]
         == "daybreakBlue"
@@ -1597,7 +1600,10 @@ async def test_scheduled_recovery_selects_available_quota_over_butler_profile(tm
         model_options=[
             HarnessModelOptions(
                 model="gpt-6-sol",
-                reasoning_efforts=[HarnessRuntimeOption(id="max", label="Max")],
+                reasoning_efforts=[
+                    HarnessRuntimeOption(id="medium", label="Medium"),
+                    HarnessRuntimeOption(id="max", label="Max"),
+                ],
                 cyber_access_programs=["daybreakBlue"],
             )
         ],
