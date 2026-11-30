@@ -39,6 +39,10 @@ from .domain import (
     utc_now,
 )
 from .model_refusal import PAUSE_PREFIX as MODEL_REFUSAL_PAUSE_PREFIX
+from .recoverable_refusal import (
+    BUDGET_EXHAUSTED_REASON as RECOVERABLE_REFUSAL_BUDGET_EXHAUSTED,
+    NOT_ACTED_ON_PREFIX as RECOVERABLE_REFUSAL_NOT_ACTED_ON,
+)
 from .project_hold_gate import HOLD_MARKER, active_hold
 from .recovery_markers import (
     HARNESS_DEPLOYMENT_STOP_PAUSE_PREFIX,
@@ -141,6 +145,10 @@ _NEVER_PREFIXES = (
     GOAL_COMPLETION_REVIEW_REASON,
     # model_refusal.py - a model refusal waits for the operator's review
     MODEL_REFUSAL_PAUSE_PREFIX,
+    # recoverable_refusal.py - the agent kept hitting the same recoverable
+    # refusal; resuming repeats it until someone opens the remedy.
+    RECOVERABLE_REFUSAL_NOT_ACTED_ON,
+    RECOVERABLE_REFUSAL_BUDGET_EXHAUSTED,
 )
 
 # Free-text fallback for BLOCKED goals (an agent's goal.block reason) and for

@@ -1460,3 +1460,15 @@ def test_product_search_finds_butler_check_ins_list(monkeypatch):
     text = "\n".join(str(item["text"]) for item in matches)
     assert "Butler check-ins" in text
     assert "Butler mode" in text
+
+
+def test_product_search_explains_recoverable_refusals(monkeypatch):
+    monkeypatch.setattr("nebula.v3.product_knowledge._dense_query", lambda _: None)
+    matches = search_product_knowledge(
+        "How do I stop Core blocking a goal when a tool refusal is recoverable?"
+    )
+    assert any(
+        "recoverable_refusal.enabled" in str(item["text"])
+        and "repeat_limit" in str(item["text"])
+        for item in matches
+    )

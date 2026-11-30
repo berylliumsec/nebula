@@ -389,3 +389,66 @@ async def test_butler_tool_lists_and_recovers(tmp_path, monkeypatch):
     # Not stale yet under the real clock: refused, and nothing stopped.
     assert receipt["outcome"] == "refused" and receipt["detail"] == "not_stuck"
     assert work.chat.stopped == []
+
+
+async def test_recover_leaves_a_turn_working_through_a_recoverable_refusal(tmp_path):
+    import sys
+
+    from nebula.v3.domain import Engagement
+    from nebula.v3.recoverable_refusal import GOAL_STATE_KEY
+
+    store = NebulaStore(tmp_path / "core.db")
+    project, profile, session, goal = await _setup(store)
+    turn = await _turn(
+        store, project, profile, session, goal, ChatTurnStatus.WAITING_CALLBACK
+    )
+    now = utc_now() + LATER
+    latest_project = await store.get(Engagement, project.id)
+    await store.update(
+        Engagement,
+        project.id,
+        {
+            "metadata": {
+                **latest_project.metadata,
+                "recoverable_refusal": {
+                    "enabled": True,
+                    "scope": "project",
+                    "verifier": [sys.executable, "-c", "raise SystemExit(0)"],
+                },
+            }
+        },
+        expected_revision=latest_project.revision,
+    )
+    current = await store.get(ChatGoal, goal.id)
+    await store.update(
+        ChatGoal,
+        goal.id,
+        {
+            "metadata": {
+                **current.metadata,
+                GOAL_STATE_KEY: {
+                    "entries": {
+                        "k": {
+                            "last_seen_at": (now - timedelta(minutes=1)).isoformat(),
+                            "repeats": 1,
+                            "turn_ids": [turn.id],
+                        }
+                    }
+                },
+            }
+        },
+        expected_revision=current.revision,
+    )
+    work = FakeWork(store)
+    receipt = await recover_turn(
+        store,
+        work,
+        session_id=session.id,
+        turn_id=turn.id,
+        expected_last_progress_at=turn.updated_at.isoformat(),
+        policy=_policy(tmp_path, [project.id]),
+        now=now,
+    )
+    assert receipt["outcome"] == "refused"
+    assert receipt["detail"] == "recoverable_refusal_active"
+    assert work.chat.stopped == []

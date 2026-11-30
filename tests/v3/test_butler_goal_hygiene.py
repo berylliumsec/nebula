@@ -574,3 +574,18 @@ async def test_real_control_assistant_work_nulls_budgets_and_creates_item(tmp_pa
     assert item.stage == "triage"
     created = [e for e in result["actions"] if e["action"] == "work_item"]
     assert created[0]["item_id"] == item.id
+
+
+def test_a_recoverable_refusal_block_is_not_resumed_blindly():
+    goal = ChatGoal(
+        id="goal-rr",
+        engagement_id="project",
+        session_id="session",
+        objective="Work",
+        completion_criteria=["Done"],
+        status=ChatGoalStatus.BLOCKED,
+        blocked_reason="recoverable refusal not acted on: some-gate",
+    )
+    kind, label = classify_reason(goal)
+    assert kind == "never"
+    assert label.startswith("core_reason_not_transient:recoverable refusal")
