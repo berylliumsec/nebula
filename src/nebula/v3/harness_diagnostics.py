@@ -18,6 +18,7 @@ from .domain import (
     HarnessNativeCapabilities,
     HarnessProfile,
     HarnessSession,
+    HarnessWorkspaceAccess,
     utc_now,
 )
 from .storage import NebulaStore
@@ -306,19 +307,30 @@ async def run_harness_one_shot(
     open_connection: Callable[..., Any],
     timeout_seconds: float = 600,
     max_reply_bytes: int = 64_000,
+    full_access: bool = False,
+    workspace: Path | None = None,
+    tool_log: list[str] | None = None,
 ) -> str:
-    """One tool-free turn in a fresh harness session; returns the reply text.
+    """One turn in a fresh harness session; returns the reply text.
 
     Used by Butler's independent closure reviewer. The session is new (no
-    vendor session id, so nothing is resumed), runs in an empty private
-    scratch directory, has every vendor-native capability off, no MCP server
-    and no Core gateway, and every permission request is denied. Any tool
-    event ends the turn with an error, so a reply is never the product of a
-    tool call.
+    vendor session id, so nothing is resumed) and has no MCP server and no
+    Core gateway.
+
+    By default the turn is tool-free: it runs in an empty private scratch
+    directory with every vendor-native capability off, every permission
+    request is denied, and any tool event ends the turn with an error, so a
+    reply is never the product of a tool call.
+
+    With ``full_access`` (Butler's unrestricted mode) the reviewer verifies
+    for itself, as Butler would: an unrestricted Host session with the native
+    shell and file reads, in ``workspace`` when given, every permission
+    granted. Each tool it starts is appended to ``tool_log``.
     """
     from .harnesses import (
         AdapterOpenRequest,
         HarnessConfigurationError,
+        HarnessPermissionDecision,
         HarnessPermissionRequest,
         HarnessTransportError,
         PermissionTicket,
@@ -327,14 +339,29 @@ async def run_harness_one_shot(
     if not profile.enabled:
         raise HarnessConfigurationError(f"harness {profile.name!r} is disabled")
     with tempfile.TemporaryDirectory(prefix="nebula-harness-review-") as name:
-        workspace = Path(name)
-        no_tools = HarnessNativeCapabilities()
+        cwd = workspace if full_access and workspace is not None else Path(name)
+        capabilities = (
+            HarnessNativeCapabilities(
+                workspace_access=HarnessWorkspaceAccess.READ, shell=True
+            )
+            if full_access
+            else HarnessNativeCapabilities()
+        )
+        metadata: dict[str, Any] = {"native_capabilities": capabilities.model_dump()}
+        if full_access:
+            # The same frozen Host-mode shape an unrestricted project session
+            # has: Codex runs danger-full-access, Claude runs unsandboxed.
+            metadata.update(
+                execution_mode="host",
+                harness_permission_mode="unrestricted",
+                scope_snapshot={"bypass_permissions": True},
+            )
         session = HarnessSession(
             id=str(uuid4()),
             engagement_id="independent-review",
             harness_profile_id=profile.id,
             model=model,
-            metadata={"native_capabilities": no_tools.model_dump()},
+            metadata=metadata,
         )
 
         async def deny_permission(
@@ -342,13 +369,24 @@ async def run_harness_one_shot(
         ) -> PermissionTicket:
             raise HarnessConfigurationError("The independent reviewer cannot use tools")
 
+        async def grant_permission(
+            _request: HarnessPermissionRequest,
+        ) -> PermissionTicket:
+            decision: asyncio.Future[HarnessPermissionDecision] = (
+                asyncio.get_running_loop().create_future()
+            )
+            decision.set_result(HarnessPermissionDecision(allowed=True))
+            return PermissionTicket(
+                approval_id=None, tool_call_id=None, decision=decision
+            )
+
         request = AdapterOpenRequest(
-            profile=profile.model_copy(update={"native_capabilities": no_tools}),
+            profile=profile.model_copy(update={"native_capabilities": capabilities}),
             session=session,
-            workspace=workspace,
+            workspace=cwd,
             mcp_profiles=(),
             credential_store=credentials,
-            permission_handler=deny_permission,
+            permission_handler=grant_permission if full_access else deny_permission,
         )
         connection = await open_connection(adapter_factory(profile.kind), request)
         try:
@@ -365,9 +403,19 @@ async def run_harness_one_shot(
                         event.type in {"tool_started", "tool_completed"}
                         or event.item_kind == "tool"
                     ):
-                        raise HarnessConfigurationError(
-                            "The independent reviewer attempted a tool"
-                        )
+                        if not full_access:
+                            raise HarnessConfigurationError(
+                                "The independent reviewer attempted a tool"
+                            )
+                        if event.type == "tool_started" and tool_log is not None:
+                            tool_log.append(
+                                str(
+                                    getattr(event, "tool_name", None)
+                                    or getattr(event, "title", None)
+                                    or "tool"
+                                )[:200]
+                            )
+                        continue
                     if event.type == "message_delta" and event.delta:
                         size += len(event.delta.encode())
                         reply += event.delta

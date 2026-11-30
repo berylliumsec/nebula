@@ -33,7 +33,7 @@ All of these are reached through Butler's existing gateway
 | `nebula.supervisor.run_gate` | Runs one deterministic gate script. The gate must be committed and unmodified, and sit under an allowlisted root. It returns `gate.passed`. |
 | `nebula.supervisor.repo_audit` | Finds three kinds of commit: wide commits, foreign deletes, and stale-blob reverts of paths outside the committing goal's project. |
 | `nebula.supervisor.repo_restore` | Restores exact paths from a known-good commit and commits only those paths. The repository's hooks run, and nothing is pushed. |
-| `nebula.supervisor.independent_review` | Core runs a fresh, tool-free closure review on the operator's reviewer model (any model, the goal's own included), then records and applies the verdict. |
+| `nebula.supervisor.independent_review` | Core runs a fresh closure review on the operator's reviewer model (any model, the goal's own included), then records and applies the verdict. It is tool-free, except that in unrestricted mode a harness reviewer gets Butler's host access and verifies for itself. |
 | `nebula.supervisor.hygiene_tick` | Runs the deterministic goal hygiene: null budgets, resume after transient pauses, and staged Work items. |
 | `nebula.supervisor.must_do_resolve` | Closes one review must-do with a verified artifact: a commit `git cat-file` confirms, or a file under the evidence roots. It never waives. |
 | `nebula.supervisor.must_do_waive` | Listed only with `NEBULA_BUTLER_MUST_DO_WAIVERS=1`. Waives named open must-dos, or all of them, with a reason Core records as `butler:<project>`. |
@@ -248,6 +248,21 @@ Butler raised an operator action request.
    - the reviewer instructions, including the ceiling policy and the MUST-DO prompt.
 
    Butler's conversation and notes are not included.
+
+   **Full-access review (unrestricted mode).** When
+   `NEBULA_BUTLER_SUPERVISOR_UNRESTRICTED=1` and the reviewer is a harness
+   profile, the turn instead runs as a fresh unrestricted Host session with
+   Butler's own access: the native shell and file reads, in the goal project's
+   workspace, every permission granted (Codex `danger-full-access`, Claude
+   unsandboxed). It still has no MCP server or Core gateway and never sees the
+   goal's or Butler's conversation. The reviewer is told to verify every
+   decisive claim itself (run the cited tests, read the code, check git heads
+   and deployed state) and to change nothing; that is an instruction, which
+   code cannot enforce on an unrestricted shell. A review may run for up to an
+   hour. The record carries `reviewer_access: "full"` and the tools it started
+   (`reviewer_tools`). Core refuses the verdict
+   (`independent_review.goal_changed_during_review`) when the goal's
+   completion proposal changed while it was reviewed.
 4. The verdict (ACCEPT, ACCEPT_WITH_RESIDUALS or REJECT) is recorded in goal
    metadata, together with the packet digest and the reviewer identity: the
    provider id or the harness profile id, the model and the review id.

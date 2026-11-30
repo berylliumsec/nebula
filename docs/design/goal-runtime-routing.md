@@ -188,8 +188,10 @@ paused the goal.
 
 The independent reviewer may be any model, including the goal's current,
 pending or routed main model and its own harness profile. Independence comes
-from the review itself: a fresh, tool-free call that sees only the completion
-criteria, proposal, must-dos and evidence bytes, never the goal's conversation.
+from the review itself: a fresh call that gets only the completion criteria,
+proposal, must-dos and evidence bytes, never the goal's conversation. In
+unrestricted mode a harness reviewer also gets Butler's host access to verify
+those claims itself.
 
 ## Rollout plan
 
