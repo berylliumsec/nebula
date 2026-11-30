@@ -58,6 +58,22 @@ class WorkCreate(NebulaModel):
     source_id: str | None = Field(default=None, max_length=200)
     stage: str | None = Field(default=None, pattern=WORK_STAGE_KEY_PATTERN)
     request_id: str | None = Field(default=None, min_length=1, max_length=200)
+    # Names the work itself (for example one defect's signature), not this
+    # caller's retry: every caller in the project gets the one item it names.
+    dedupe_key: str | None = Field(default=None, min_length=1, max_length=200)
+
+
+WORK_DEDUPE_KEY_DESCRIPTION = (
+    "A project-wide name for this work, such as the defect's error signature. "
+    "When an item with this key exists in the project, Core returns it with "
+    "existing=true instead of creating another; read it and check in there."
+)
+
+
+def work_dedupe_item_id(engagement_id: str, dedupe_key: str) -> str:
+    """The one item ID a project-wide dedupe key names, whoever creates it."""
+
+    return str(uuid5(NAMESPACE_URL, f"nebula:work-dedupe:{engagement_id}:{dedupe_key}"))
 
 
 MAX_CHECK_IN_SUMMARY = 4_000
@@ -722,6 +738,29 @@ class WorkService:
         source_session_id: str | None = None,
         notify: bool = True,
     ) -> WorkItem:
+        item, _created = await self.create_with_outcome(
+            engagement_id,
+            data,
+            actor_id=actor_id,
+            source_session_id=source_session_id,
+            notify=notify,
+        )
+        return item
+
+    async def create_with_outcome(
+        self,
+        engagement_id: str,
+        data: WorkCreate,
+        *,
+        actor_id: str,
+        source_session_id: str | None = None,
+        notify: bool = True,
+    ) -> tuple[WorkItem, bool]:
+        """Create the item, or return the one its request or dedupe key names.
+
+        The flag is False when an existing item was returned.
+        """
+
         (await self.store.get(Engagement, engagement_id))
         (await self._session(engagement_id, data.assignee_session_id))
         (await self._session(engagement_id, source_session_id))
@@ -741,7 +780,9 @@ class WorkService:
                 }
             )
         item_id = (
-            str(
+            work_dedupe_item_id(engagement_id, data.dedupe_key)
+            if data.dedupe_key
+            else str(
                 uuid5(
                     NAMESPACE_URL,
                     f"nebula:work:{engagement_id}:{actor_id}:{data.request_id}",
@@ -752,7 +793,7 @@ class WorkService:
         )
         if item_id:
             try:
-                return await self.get(engagement_id, item_id)
+                return await self.get(engagement_id, item_id), False
             except NotFoundError:
                 # diagnostic-expected: an unused request ID has no existing item.
                 pass
@@ -786,10 +827,10 @@ class WorkService:
             created = await self.store.create(item)
             if notify:
                 self.changes.publish()
-            return created
+            return created, True
         except ConflictError:
             if item_id:
-                return await self.get(engagement_id, item_id)
+                return await self.get(engagement_id, item_id), False
             raise
 
     async def patch(
@@ -1454,7 +1495,7 @@ class WorkBroker:
             data = WorkCreate.model_validate(
                 {k: v for k, v in invocation.arguments.items() if k != "project_name"}
             )
-            item = await self.service.create(
+            item, created = await self.service.create_with_outcome(
                 target_id,
                 data,
                 actor_id=actor_id,
@@ -1464,7 +1505,12 @@ class WorkBroker:
                     else None
                 ),
             )
-            return ToolExecutionResult(output={"item": item.model_dump(mode="json")})
+            return ToolExecutionResult(
+                output={
+                    "item": item.model_dump(mode="json"),
+                    **({"existing": True} if data.dedupe_key and not created else {}),
+                }
+            )
         if invocation.tool_name == "work_check_in":
             item_id = str(invocation.arguments["item_id"])
             target_id = await self.service.agent_item_project(
@@ -1556,6 +1602,12 @@ def work_components(
                     "enum": ["low", "normal", "high", "urgent"],
                 },
                 "request_id": {"type": "string", "minLength": 1, "maxLength": 200},
+                "dedupe_key": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "description": WORK_DEDUPE_KEY_DESCRIPTION,
+                },
                 "project_name": {"type": "string", "minLength": 1, "maxLength": 300},
                 "stage": {
                     "type": "string",

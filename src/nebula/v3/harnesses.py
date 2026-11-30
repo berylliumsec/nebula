@@ -147,7 +147,14 @@ from .harness_instructions import (
     instruction_snapshot,
     snapshot_text,
 )
-from .work import WorkCheckIn, WorkCreate, WorkGetRequest, WorkListRequest, WorkService
+from .work import (
+    WORK_DEDUPE_KEY_DESCRIPTION,
+    WorkCheckIn,
+    WorkCreate,
+    WorkGetRequest,
+    WorkListRequest,
+    WorkService,
+)
 from .automation_runtime import AutomationRuntimeUnavailable
 from .butler_memory import BUTLER_MEMORY_INSTRUCTION
 from .credentials import CredentialError, CredentialStore
@@ -735,6 +742,12 @@ _GATEWAY_WORK_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
                     "enum": ["low", "normal", "high", "urgent"],
                 },
                 "request_id": {"type": "string", "minLength": 1, "maxLength": 200},
+                "dedupe_key": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "description": WORK_DEDUPE_KEY_DESCRIPTION,
+                },
                 "project_name": {"type": "string", "minLength": 1, "maxLength": 300},
             },
             "required": ["title"],
@@ -17430,7 +17443,10 @@ class HarnessRuntimeService:
                     lambda latest: (
                         None
                         if latest.status in _ENDED_CHAT_TURN_STATUSES
-                        else {"status": ChatTurnStatus.CANCELLED, "error": reason[:1_000]}
+                        else {
+                            "status": ChatTurnStatus.CANCELLED,
+                            "error": reason[:1_000],
+                        }
                     ),
                 )
             return await self.store.get(HarnessTurn, turn.id)
@@ -19663,7 +19679,7 @@ class HarnessRuntimeService:
                     data = data.model_copy(
                         update={"source_kind": "mission", "source_id": turn.run_id}
                     )
-                item = await self.work.create(
+                item, created = await self.work.create_with_outcome(
                     target_id,
                     data,
                     actor_id=actor_id,
@@ -19673,7 +19689,10 @@ class HarnessRuntimeService:
                         else None
                     ),
                 )
-                result = {"item": item.model_dump(mode="json")}
+                result = {
+                    "item": item.model_dump(mode="json"),
+                    **({"existing": True} if data.dedupe_key and not created else {}),
+                }
             else:
                 item_id = str(arguments["item_id"])
                 target_id = await self.work.agent_item_project(
@@ -23773,7 +23792,10 @@ class HarnessRuntimeService:
         and a session still marked running is marked interrupted.
         """
 
-        if not chat_turn.harness_turn_id or chat_turn.status in _ENDED_CHAT_TURN_STATUSES:
+        if (
+            not chat_turn.harness_turn_id
+            or chat_turn.status in _ENDED_CHAT_TURN_STATUSES
+        ):
             return False
         try:
             harness_turn = await self.store.get(HarnessTurn, chat_turn.harness_turn_id)
