@@ -19,8 +19,12 @@ from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, field_validator, model_validator
+from sqlalchemy import select, text
 
+from .advisory_keys import per_id_key
 from .chat_subagents import SUBAGENT_LIMIT_CEILING
+from .database import EntityRow
+from .stored_entities import decode_stored
 from .butler_review_gating import (
     REOPEN_HISTORY_KEY,
     MustDoError,
@@ -261,6 +265,9 @@ class GoalConversationCreate(GoalCreate):
         default=None, min_length=1, max_length=200
     )
     butler_initiated: bool = False
+    # Names the work (for example one defect's signature): while a goal with
+    # this key is open in the project, a create returns it instead.
+    dedupe_key: str | None = Field(default=None, min_length=1, max_length=200)
     # A name for the chat; without one the objective names it.
     title: str | None = Field(default=None, min_length=1, max_length=300)
     # A draft Butler proposed for the operator to start, edit or cancel.
@@ -320,6 +327,58 @@ class GoalConversationCreate(GoalCreate):
 class GoalConversationCreated(BaseModel):
     session: ChatSession
     goal: ChatGoal
+    # True when dedupe_key named a goal that was already open.
+    already_exists: bool = False
+
+
+OPEN_GOAL_STATUSES = (
+    ChatGoalStatus.DRAFT.value,
+    ChatGoalStatus.RUNNING.value,
+    ChatGoalStatus.PAUSED.value,
+    ChatGoalStatus.BLOCKED.value,
+)
+
+
+async def open_goal_for_dedupe_key(
+    transaction: StoreTransaction, engagement_id: str, dedupe_key: str
+) -> GoalConversationCreated | None:
+    """Serialize creators of one key, then return its open goal, if any.
+
+    The caller creates the new goal in this same transaction, so two Butler
+    checks racing on one defect cannot both see no goal and both create one.
+    SQLite callers open the transaction with ``immediate=True`` instead.
+    """
+
+    session = transaction.session
+    if session.get_bind().dialect.name == "postgresql":
+        (
+            await session.execute(
+                text(f"SELECT pg_advisory_xact_lock({per_id_key('dedupe_key')})"),
+                {"dedupe_key": f"goal-dedupe:{engagement_id}:{dedupe_key}"},
+            )
+        )
+    row = await session.scalar(
+        select(EntityRow)
+        .where(
+            EntityRow.kind == ChatGoal.entity_kind,
+            EntityRow.engagement_id == engagement_id,
+            EntityRow.payload["metadata"]["dedupe_key"].as_string() == dedupe_key,
+            EntityRow.payload["status"].as_string().in_(OPEN_GOAL_STATUSES),
+        )
+        .order_by(EntityRow.created_at, EntityRow.id)
+        .limit(1)
+    )
+    if row is None:
+        return None
+    goal = decode_stored(ChatGoal, row.payload)
+    session_row = await session.get(EntityRow, goal.session_id)
+    if session_row is None:
+        return None
+    return GoalConversationCreated(
+        session=decode_stored(ChatSession, session_row.payload),
+        goal=goal,
+        already_exists=True,
+    )
 
 
 class GoalHandoffRequest(BaseModel):
@@ -335,7 +394,6 @@ class GoalHandoffRequest(BaseModel):
 
 class GoalHandoffCreated(GoalConversationCreated):
     source_goal: ChatGoal
-    already_exists: bool = False
 
 
 def active_time_changes(goal: ChatGoal, *, working: bool, now: datetime) -> dict:
@@ -525,7 +583,15 @@ class ChatGoalService:
                 raise ConflictError(
                     "this harness does not report token usage; use a step or time limit"
                 )
-            async with self.store.transaction() as transaction:
+            async with self.store.transaction(
+                immediate=body.dedupe_key is not None
+            ) as transaction:
+                if body.dedupe_key and (
+                    existing := await open_goal_for_dedupe_key(
+                        transaction, body.engagement_id, body.dedupe_key
+                    )
+                ):
+                    return existing
                 if body.butler_recovery_case_id:
                     from .butler_oversight import _entity_in_transaction
 
@@ -606,7 +672,10 @@ class ChatGoalService:
                     step_budget=body.step_budget,
                     child_budget=body.child_budget,
                     completion_requires_review=body.completion_requires_review,
-                    metadata=recovery_metadata,
+                    metadata={
+                        **recovery_metadata,
+                        **({"dedupe_key": body.dedupe_key} if body.dedupe_key else {}),
+                    },
                 )
                 (await transaction.add_all([session, goal]))
                 if body.butler_recovery_case_id:
@@ -630,7 +699,15 @@ class ChatGoalService:
                     )
             return GoalConversationCreated(session=session, goal=goal)
         session, goal = await self._provider_conversation_entities(body)
-        async with self.store.transaction() as transaction:
+        async with self.store.transaction(
+            immediate=body.dedupe_key is not None
+        ) as transaction:
+            if body.dedupe_key and (
+                existing := await open_goal_for_dedupe_key(
+                    transaction, body.engagement_id, body.dedupe_key
+                )
+            ):
+                return existing
             (await transaction.add_all([session, goal]))
         return GoalConversationCreated(session=session, goal=goal)
 
@@ -713,6 +790,7 @@ class ChatGoalService:
             step_budget=body.step_budget,
             child_budget=body.child_budget,
             completion_requires_review=body.completion_requires_review,
+            metadata={"dedupe_key": body.dedupe_key} if body.dedupe_key else {},
         )
         return session, goal
 

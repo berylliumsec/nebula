@@ -97,6 +97,7 @@ from .settings_assistant_tools import model_choices
 from .database import EntityRow
 from .storage import NebulaStore, NotFoundError, readable_entities
 from .work import (
+    WORK_DEDUPE_KEY_DESCRIPTION,
     WorkCheckIn,
     WorkCreate,
     WorkPatch,
@@ -618,6 +619,11 @@ WORK_STAGE_KEY_SCHEMA: dict[str, Any] = {
     "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
     "description": "A stage key from nebula.work.work_stages.",
 }
+GOAL_DEDUPE_KEY_DESCRIPTION = (
+    "A project-wide name for this goal's work, such as the defect's error "
+    "signature. While a goal with this key is open in the project, Core returns "
+    "it with already_exists=true instead of creating another; join that goal."
+)
 WORK_ITEM_CREATE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
@@ -632,6 +638,12 @@ WORK_ITEM_CREATE_SCHEMA: dict[str, Any] = {
         "assignee_session_id": {"type": "string", "minLength": 1, "maxLength": 200},
         "stage": WORK_STAGE_KEY_SCHEMA,
         "request_id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "dedupe_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": WORK_DEDUPE_KEY_DESCRIPTION,
+        },
     },
     "required": ["title", "request_id"],
 }
@@ -793,6 +805,12 @@ START_GOAL_CONVERSATION_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
     "properties": {
         **GOAL_CREATE_FIELDS,
+        "dedupe_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": GOAL_DEDUPE_KEY_DESCRIPTION,
+        },
         "backend": {"type": "string", "enum": ["provider", "harness"]},
         "profile_id": {"type": "string", "minLength": 1, "maxLength": 200},
         "model": {
@@ -2440,7 +2458,11 @@ class ControlAssistantWork:
         result = await self._request(
             "POST", "/api/v1/chat/goal-conversations", body.model_dump(mode="json")
         )
-        return await self.goal_detail(project_id, result["session"]["id"])
+        detail = await self.goal_detail(project_id, result["session"]["id"])
+        if result.get("already_exists"):
+            # An open goal already holds this dedupe_key: join it, do not start another.
+            return {**detail, "already_exists": True}
+        return detail
 
     async def _goal_conversation_body(
         self, project_id: str, arguments: dict[str, Any], **extra: Any
@@ -2507,6 +2529,7 @@ class ControlAssistantWork:
                     "subagent_reasoning_effort",
                     "butler_recovery_case_id",
                     "butler_recovery_source_goal_id",
+                    "dedupe_key",
                 }
             },
             **goal.model_dump(),
