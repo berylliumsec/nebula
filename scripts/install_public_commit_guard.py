@@ -11,6 +11,7 @@ from pathlib import Path
 PRIOR_GUARD_SHA256 = {
     "7b366e21a19ecb3f95504abde1c0273930551606dd2fba5b6b09570e88b89248",
     "1c1872cd1d9eba9b70f13e0c99cc8022e1da04d894121d517a7efc2917359d32",
+    "e51db3edf735d39ef825c40d23e671a7652a6fa14eadad28b7f2f437d3be8fd1",
 }
 
 

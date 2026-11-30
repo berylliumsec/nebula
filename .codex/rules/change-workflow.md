@@ -69,6 +69,13 @@ next reviewer runs only when the previous one could not start, timed out,
 failed, or returned an incomplete result. Each passed or bypassed review is
 recorded in `nebula-public-commit-reviews.jsonl` beside the hooks directory.
 
+The guard skips 2 KiB parts that already appear in the public HEAD text, then
+packs the remaining parts into review calls of up to `batch_chars` (default
+24 KiB). It runs the first call alone and then up to `parallel_reviews` calls
+at once (default 4). A `codex` reviewer can also set `reasoning_effort`; Codex's
+default is used when it is omitted. Reinstall with
+`python3 scripts/install_public_commit_guard.py --upgrade` after the guard changes.
+
 The operator gives standing approval to bypass the guard when **every**
 configured reviewer is unavailable: the guard reports `No configured reviewer
 was available`, and a trivial `codex exec` and `claude -p` confirm a usage
