@@ -13,6 +13,8 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from itertools import pairwise
@@ -21,7 +23,12 @@ from pathlib import Path
 MAX_FILES = 80
 MAX_FILE_BYTES = 1000 * 1024
 MAX_TOTAL_BYTES = 1024 * 1024
+# Staged text is divided into small parts so that a part identical to the public
+# HEAD text can be skipped; parts are then packed into larger review calls.
 MAX_REVIEW_CHARS = 2 * 1024
+BATCH_CHARS = 24 * 1024
+PARALLEL_REVIEWS = 4
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
 REVIEW_OVERLAP_CHARS = 256
 TIMEOUT_SECONDS = 240
 CONFIG_FILENAME = "nebula-public-commit-review.json"
@@ -29,7 +36,7 @@ RECEIPTS_FILENAME = "nebula-public-commit-reviews.jsonl"
 MAX_POLICY_BYTES = 16 * 1024
 MAX_REVIEWERS = 4
 REVIEWER_KINDS = ("codex", "claude", "command")
-REVIEWER_KEYS = {"kind", "model", "timeout_seconds", "argv", "label"}
+REVIEWER_KEYS = {"kind", "model", "reasoning_effort", "timeout_seconds", "argv", "label"}
 MAX_COMMAND_ARGS = 16
 # Parent agent sessions export these; inherited, they would change how a nested Claude runs
 # (CLAUDE_CODE_SIMPLE forces bare mode, which never reads the operator's sign-in).
@@ -44,6 +51,8 @@ DEFAULT_CONFIG = {
     "max_total_bytes": MAX_TOTAL_BYTES,
     "reviewers": [{"kind": "codex"}, {"kind": "claude"}],
     "policy_file": None,
+    "batch_chars": BATCH_CHARS,
+    "parallel_reviews": PARALLEL_REVIEWS,
 }
 SCHEMA = {
     "type": "object",
@@ -101,6 +110,12 @@ def load_config() -> dict:
         value = config[key]
         if type(value) is not int or not 1 <= value <= 50 * 1024 * 1024:
             raise GuardError(f"{key} must be a positive integer no greater than 50 MiB.")
+    batch_chars = config["batch_chars"]
+    if type(batch_chars) is not int or not MAX_REVIEW_CHARS <= batch_chars <= 256 * 1024:
+        raise GuardError(f"batch_chars must be an integer from {MAX_REVIEW_CHARS} to 262144.")
+    parallel = config["parallel_reviews"]
+    if type(parallel) is not int or not 1 <= parallel <= 8:
+        raise GuardError("parallel_reviews must be an integer from 1 to 8.")
     config["reviewers"] = validate_reviewers(config["reviewers"])
     config["policy"] = load_policy(config["policy_file"], path.parent)
     return config
@@ -123,6 +138,9 @@ def validate_reviewers(reviewers: object) -> list[dict]:
             or not all(character.isalnum() or character in "._:/[]-" for character in model)
         ):
             raise GuardError("Reviewer model must be a plain model name.")
+        effort = reviewer.get("reasoning_effort")
+        if effort is not None and (reviewer["kind"] != "codex" or effort not in REASONING_EFFORTS):
+            raise GuardError(f"Only a codex reviewer takes reasoning_effort, one of {list(REASONING_EFFORTS)}.")
         timeout = reviewer.get("timeout_seconds", TIMEOUT_SECONDS)
         if type(timeout) is not int or not 10 <= timeout <= 1800:
             raise GuardError("Reviewer timeout_seconds must be an integer from 10 to 1800.")
@@ -151,7 +169,8 @@ def validate_reviewers(reviewers: object) -> list[dict]:
         ):
             raise GuardError("Reviewer label must be 1-60 plain characters.")
         validated.append({
-            "kind": reviewer["kind"], "model": model, "timeout_seconds": timeout,
+            "kind": reviewer["kind"], "model": model, "reasoning_effort": effort,
+            "timeout_seconds": timeout,
             "argv": list(argv) if argv else None, "label": label,
         })
     return validated
@@ -392,9 +411,10 @@ def checked_verdict(verdict: object, batch_ids: list[str]) -> dict:
     return verdict
 
 
-def run_reviewer(reviewer: dict, directory: Path, prompt: str) -> object:
+def run_reviewer(reviewer: dict, directory: Path, prompt: str, call: int = 0) -> object:
     schema_path = directory / "schema.json"
-    result_path = directory / "verdict.json"
+    # Calls run in parallel; each writes its own result file.
+    result_path = directory / f"verdict-{call}.json"
     result_path.unlink(missing_ok=True)
     env = {key: value for key, value in os.environ.items() if not key.startswith(SESSION_ENV_PREFIXES)}
     stdin = prompt
@@ -409,6 +429,8 @@ def run_reviewer(reviewer: dict, directory: Path, prompt: str) -> object:
         ]
         if reviewer["model"]:
             command += ["-m", reviewer["model"]]
+        if reviewer["reasoning_effort"]:
+            command += ["-c", f'model_reasoning_effort="{reviewer["reasoning_effort"]}"']
         command.append("-")
     else:
         command = [
@@ -482,7 +504,7 @@ def review(directory: Path, expected_ids: list[str], config: dict) -> dict:
     current: list[dict] = []
     size = 0
     for part in parts:
-        if current and size + len(part["content"]) > MAX_REVIEW_CHARS:
+        if current and size + len(part["content"]) > config["batch_chars"]:
             batches.append(current)
             current, size = [], 0
         current.append(part)
@@ -492,8 +514,10 @@ def review(directory: Path, expected_ids: list[str], config: dict) -> dict:
     instructions = review_prompt(config["policy"])
     available = list(config["reviewers"])
     unavailable: list[str] = []
-    used: list[str] = []
-    for index, batch in enumerate(batches):
+    lock = threading.Lock()
+
+    def review_batch(index: int) -> tuple[dict, str]:
+        batch = batches[index]
         payload = {
             "files": batch,
             "deleted_paths": manifest["deleted_paths"] if index == 0 else [],
@@ -503,23 +527,33 @@ def review(directory: Path, expected_ids: list[str], config: dict) -> dict:
         prompt = instructions + "\nSTAGED_COMMIT_DATA_JSON:\n" + json.dumps(payload, ensure_ascii=False)
         batch_ids = [item["id"] for item in batch]
         while True:
-            if not available:
-                raise GuardError(
-                    "No configured reviewer was available: " + "; ".join(unavailable) + "."
-                )
-            reviewer = available[0]
+            with lock:
+                if not available:
+                    raise GuardError(
+                        "No configured reviewer was available: " + "; ".join(unavailable) + "."
+                    )
+                reviewer = available[0]
             try:
-                verdict = checked_verdict(run_reviewer(reviewer, directory, prompt), batch_ids)
-                break
+                verdict = checked_verdict(run_reviewer(reviewer, directory, prompt, index), batch_ids)
+                return verdict, reviewer_label(reviewer)
             except ReviewerUnavailable as exc:
                 # An unavailable reviewer stays skipped for the rest of this commit.
-                unavailable.append(f"{reviewer_label(reviewer)} {exc}")
-                available.pop(0)
-        label = reviewer_label(reviewer)
+                with lock:
+                    if available and available[0] is reviewer:
+                        unavailable.append(f"{reviewer_label(reviewer)} {exc}")
+                        available.pop(0)
+
+    # The first call finds an available reviewer before the rest run in parallel.
+    results = [review_batch(0)]
+    if results[0][0]["decision"] == "allow" and len(batches) > 1:
+        with ThreadPoolExecutor(max_workers=config["parallel_reviews"]) as pool:
+            results += list(pool.map(review_batch, range(1, len(batches))))
+    used: list[str] = []
+    for batch, (verdict, label) in zip(batches, results):
         if label not in used:
             used.append(label)
         if verdict["decision"] != "allow":
-            return {**verdict, "review_part_ids": batch_ids, "reviewer": label}
+            return {**verdict, "review_part_ids": [item["id"] for item in batch], "reviewer": label}
     return {"decision": "allow", "category": "none", "reviewed_files": expected_ids, "reviewers": used}
 
 

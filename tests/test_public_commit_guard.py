@@ -180,6 +180,10 @@ def test_local_config_limits_and_unknown_keys_are_enforced(
     assert "review limit" in run_guard(path, env).stderr
     config.write_text(json.dumps({"unknown_setting": True}))
     assert "Unknown local review configuration" in run_guard(path, env).stderr
+    config.write_text(json.dumps({"batch_chars": 100}))
+    assert "batch_chars must be" in run_guard(path, env).stderr
+    config.write_text(json.dumps({"parallel_reviews": 0}))
+    assert "parallel_reviews must be" in run_guard(path, env).stderr
 
 
 def test_bypass_requires_exact_tree_reason_and_matching_commit_trailer(
@@ -383,13 +387,44 @@ def test_fallback_never_overrides_a_block(repo: tuple[Path, dict[str, str]]) -> 
 
 def test_unavailable_reviewer_is_skipped_for_later_parts(repo: tuple[Path, dict[str, str]]) -> None:
     path, env = repo
-    (path / "large.txt").write_text("Public text.\n" * 1_000)
+    (path / "large.txt").write_text("Public text.\n" * 10_000)
     git(path, "add", "large.txt")
     result = run_guard(path, {**env, "FAKE_CODEX": "down"})
     assert result.returncode == 0, result.stderr
     kinds = [call["kind"] for call in reviewer_calls(path)]
     assert kinds[0] == "codex" and kinds.count("codex") == 1
     assert kinds.count("claude") > 1
+
+
+def test_parts_are_packed_into_few_parallel_calls(repo: tuple[Path, dict[str, str]]) -> None:
+    path, env = repo
+    # About 130 KB in 2 KiB parts: one call per 24 KiB, not one per part.
+    (path / "large.txt").write_text("Public text.\n" * 10_000)
+    git(path, "add", "large.txt")
+    result = run_guard(path, env)
+    assert result.returncode == 0, result.stderr
+    calls = reviewer_calls(path)
+    assert 5 <= len(calls) <= 7
+    reviewed = [
+        item["id"]
+        for call in calls
+        for item in json.loads(call["prompt"].split("STAGED_COMMIT_DATA_JSON:\n", 1)[1])["files"]
+    ]
+    assert len(reviewed) == len(set(reviewed)) > len(calls)
+    write_config(path, {"batch_chars": 2048, "parallel_reviews": 1})
+    (path / ".git" / "reviewer-calls.jsonl").unlink()
+    assert run_guard(path, env).returncode == 0
+    assert len(reviewer_calls(path)) == len(reviewed)
+
+
+def test_codex_reasoning_effort_is_passed(repo: tuple[Path, dict[str, str]]) -> None:
+    path, env = repo
+    write_config(path, {"reviewers": [{"kind": "codex", "reasoning_effort": "low"}]})
+    (path / "note.txt").write_text("Public change\n")
+    git(path, "add", "note.txt")
+    assert run_guard(path, env).returncode == 0
+    (call,) = reviewer_calls(path)
+    assert call["args"][call["args"].index("-c") + 1] == 'model_reasoning_effort="low"'
 
 
 def test_every_reviewer_unavailable_blocks(repo: tuple[Path, dict[str, str]]) -> None:
@@ -418,7 +453,8 @@ def test_local_config_orders_reviewers_and_sets_models(repo: tuple[Path, dict[st
 @pytest.mark.parametrize(
     "reviewers",
     [[], [{"kind": "shell"}], [{"kind": "codex", "model": "--yolo"}], [{"kind": "codex", "argv": ["x"]}],
-     [{"kind": "codex", "timeout_seconds": 1}]],
+     [{"kind": "codex", "timeout_seconds": 1}], [{"kind": "codex", "reasoning_effort": "max"}],
+     [{"kind": "claude", "reasoning_effort": "low"}]],
 )
 def test_invalid_reviewer_config_blocks(repo: tuple[Path, dict[str, str]], reviewers: list) -> None:
     path, env = repo
