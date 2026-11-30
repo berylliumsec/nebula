@@ -83,6 +83,10 @@ if TYPE_CHECKING:
 DEFAULT_CHECK_INTERVAL_MINUTES = 5
 
 
+INSTRUCTIONS_ALERT_SUBJECT = "BUTLER.md"
+INSTRUCTIONS_ALERT_ACTOR = "core"
+
+
 def check_interval(state: ButlerGlobalState | None) -> timedelta:
     return timedelta(
         minutes=state.check_interval_minutes
@@ -1508,6 +1512,9 @@ class ButlerRecoveryService:
         self._workers: dict[str, asyncio.Task[None]] = {}
         self._leases: dict[str, asyncio.Task[None]] = {}
         self.wake: Callable[[str], None] | None = None
+        # Last BUTLER.md read result per project: the invalid detail, "" when
+        # usable or absent; unset until this process first reads it.
+        self._instructions_alerts: dict[str, str] = {}
 
     async def shutdown(self) -> None:
         tasks = [*self._workers.values(), *self._leases.values()]
@@ -1812,6 +1819,78 @@ class ButlerRecoveryService:
                 exclude_id=case.id,
             )
         ) is not None
+
+    async def _instructions_alert(self, project_id: str, detail: str) -> None:
+        """Open or close the root project's "BUTLER.md unusable" operator action.
+
+        An unusable BUTLER.md silently takes the operator's mandate away from
+        every Butler, so it is raised where the operator looks. Acts only when
+        the result changes, and never raises.
+        """
+
+        if self._instructions_alerts.get(project_id) == detail:
+            return
+        try:
+            project = await self.store.get(Engagement, project_id)
+            if project.parent_engagement_id is not None:
+                self._instructions_alerts[project_id] = detail
+                return
+            from .operator_action_requests import (
+                close_request,
+                create_request,
+                list_requests,
+            )
+
+            if detail:
+                await create_request(
+                    self.store,
+                    {
+                        "action": "other",
+                        "device_or_host": INSTRUCTIONS_ALERT_SUBJECT,
+                        "reason": (
+                            f"The Nebula-wide BUTLER.md cannot be used: {detail}. "
+                            "Every Butler runs without it: the Nebula-wide check "
+                            "has stopped and project checks use Core's built-in "
+                            "prompt with no supervisor tools. Repair the file in "
+                            "Settings; this closes once Core reads it again."
+                        )[:1000],
+                        "project_id": project_id,
+                        "evidence": [f"Core read: {detail}"[:300]],
+                        "verification": [
+                            "Core's scheduled Butler tick could not read BUTLER.md.",
+                        ],
+                        "urgency": "high",
+                        "created_by": INSTRUCTIONS_ALERT_ACTOR,
+                    },
+                )
+            else:
+                for request in await list_requests(
+                    self.store, project_ids=[project_id]
+                ):
+                    record = request.record
+                    if (
+                        record is None
+                        or record.device_or_host != INSTRUCTIONS_ALERT_SUBJECT
+                        or record.created_by != INSTRUCTIONS_ALERT_ACTOR
+                    ):
+                        continue
+                    await close_request(
+                        self.store,
+                        project_id,
+                        request.id,
+                        outcome="closed",
+                        evidence=["Core reads BUTLER.md again."],
+                        closed_by=INSTRUCTIONS_ALERT_ACTOR,
+                    )
+            self._instructions_alerts[project_id] = detail
+        except Exception as exc:
+            record_caught_exception(
+                "butler",
+                "butler_recovery.instructions_alert_failed",
+                "The BUTLER.md operator action could not be opened or closed.",
+                exc,
+                stage="instructions",
+            )
 
     async def fire_global_periodic_check(self, project_id: str, worker_id: str) -> bool:
         if self.instructions_root is None:
@@ -2968,11 +3047,12 @@ class ButlerRecoveryService:
         (await self.retry_overloaded_cases(project_id, worker_id))
         try:
             (await self.fire_global_periodic_check(project_id, worker_id))
-        except ButlerInstructionsError:
-            # diagnostic-expected: overview exposes invalid global instructions.
-            # The operator can repair the file; the existing project recovery
-            # path continues and the invalid state is visible in overview.
-            pass
+        except ButlerInstructionsError as exc:
+            # diagnostic-expected: an operator action on the Butler board
+            # reports it; the existing project recovery path continues.
+            await self._instructions_alert(project_id, str(exc) or "unreadable")
+        else:
+            await self._instructions_alert(project_id, "")
         (await self.fire_periodic_check(project_id, worker_id))
         for _ in range(5):
             consumed = await self.capture_events(project_id, worker_id)

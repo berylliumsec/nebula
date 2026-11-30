@@ -11,7 +11,7 @@ import {StatusChip} from "./SurfacePrimitives";
 import {logCaughtDiagnostic} from "../diagnostics/logger";
 import styles from "./ButlerInstructionsSettings.module.css";
 
-const MAX_FILE_BYTES = 32_768;
+const MAX_FILE_BYTES = 65_536;
 const EDITOR_START = {line: 1, column: 1, request: 1};
 
 interface Props {
@@ -106,7 +106,7 @@ export function ButlerInstructionsSettings({api, previewMode = false, openEditor
     setError(undefined);
     setNotice(undefined);
     if (file.size > MAX_FILE_BYTES) {
-      setError("BUTLER.md must be at most 32 KiB.");
+      setError("BUTLER.md must be at most 64 KiB.");
       return;
     }
     try {
@@ -171,7 +171,7 @@ export function ButlerInstructionsSettings({api, previewMode = false, openEditor
     <div className={styles.actions}>
       <label className="button secondary" htmlFor="butler-instructions-upload"><Upload size={15} aria-hidden="true" /> Upload Markdown</label>
       <input id="butler-instructions-upload" type="file" accept=".md,text/markdown,text/plain" onChange={(event) => void upload(event)} disabled={!api || previewMode || loading || saving || !saved} aria-label="Upload Butler Markdown file" />
-      <span className={styles.note}>UTF-8 Markdown · 32 KiB maximum · saved only on Core</span>
+      <span className={styles.note}>UTF-8 Markdown · 64 KiB maximum · saved only on Core</span>
     </div>
     {open && saved && createPortal(<ModalSurface className={`${styles.dialog} complex-dialog`} labelledBy="butler-instructions-editor-title" onClose={closeFile}>
       <header className={styles.dialogHeader} role="presentation">

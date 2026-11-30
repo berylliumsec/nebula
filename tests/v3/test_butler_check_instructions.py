@@ -13,6 +13,7 @@ import pytest
 
 from nebula.v3 import butler_recovery
 from nebula.v3.butler_recovery import ButlerRecoveryAgent
+from nebula.v3.butler_instructions import MAX_INSTRUCTIONS_BYTES
 from nebula.v3.diagnostics import configure_diagnostics, shutdown_diagnostics
 
 MANDATE = "Decide and act for the operator."
@@ -72,7 +73,7 @@ def test_event_checks_fall_back_to_core_prompt_when_butler_md_is_unreadable(
     monkeypatch.setenv("NEBULA_BUTLER_CHECK_INSTRUCTIONS", "butler_md")
     root = tmp_path / "state"
     root.mkdir()
-    _write(root, "x" * (32 * 1024 + 1))
+    _write(root, "x" * (MAX_INSTRUCTIONS_BYTES + 1))
     diagnostics = configure_diagnostics(
         tmp_path / "diagnostics", watch_settings=False, level_override="debug"
     )
