@@ -392,6 +392,9 @@ async def test_butler_tool_lists_and_recovers(tmp_path, monkeypatch):
 
 
 async def test_recover_leaves_a_turn_working_through_a_recoverable_refusal(tmp_path):
+    import sys
+
+    from nebula.v3.domain import Engagement
     from nebula.v3.recoverable_refusal import GOAL_STATE_KEY
 
     store = NebulaStore(tmp_path / "core.db")
@@ -400,6 +403,22 @@ async def test_recover_leaves_a_turn_working_through_a_recoverable_refusal(tmp_p
         store, project, profile, session, goal, ChatTurnStatus.WAITING_CALLBACK
     )
     now = utc_now() + LATER
+    latest_project = await store.get(Engagement, project.id)
+    await store.update(
+        Engagement,
+        project.id,
+        {
+            "metadata": {
+                **latest_project.metadata,
+                "recoverable_refusal": {
+                    "enabled": True,
+                    "scope": "project",
+                    "verifier": [sys.executable, "-c", "raise SystemExit(0)"],
+                },
+            }
+        },
+        expected_revision=latest_project.revision,
+    )
     current = await store.get(ChatGoal, goal.id)
     await store.update(
         ChatGoal,

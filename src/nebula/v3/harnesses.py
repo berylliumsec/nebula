@@ -19936,14 +19936,7 @@ class HarnessRuntimeService:
             }
         try:
             chat_turn = await self.store.get(ChatTurn, call.chat_turn_id)
-            await capture(
-                self.store,
-                chat_turn,
-                payload,
-                status="failed" if error is not None else "complete",
-                progress=call.risk_class
-                not in {RiskClass.LOCAL_READ, RiskClass.PASSIVE},
-            )
+            await capture(self.store, chat_turn, payload)
         except Exception as exc:  # diagnostic-expected: the call is already recorded
             record_caught_exception(
                 "harnesses",

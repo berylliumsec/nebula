@@ -9384,8 +9384,18 @@ class ChatService:
                 )
                 prepared.turn = turn
             attempts += 1
-            allowed, delay = await self._may_retry_final_answer(prepared, attempts)
+            allowed, delay, remedy = await self._retry_or_remedy(prepared, attempts)
             if not allowed:
+                if fallback is None and remedy is not None:
+                    # A recoverable refusal keeps the goal running; the turn
+                    # ends on the remedy instead of failing.
+                    answer = current.model_copy(
+                        update={"text": remedy, "tool_calls": []}
+                    )
+                    _record_final_answer_fallback(answer, problem=current_problem)
+                    return answer.model_copy(
+                        update={"reasoning": reasoning, "usage": usage}
+                    )
                 if fallback is None:
                     raise _final_answer_exhausted(current_problem)
                 _record_final_answer_fallback(fallback)
@@ -11868,7 +11878,11 @@ class ChatService:
                                 )
                             else:
                                 recovery_attempts += 1
-                                allowed, delay = await self._may_retry_final_answer(
+                                (
+                                    allowed,
+                                    delay,
+                                    remedy,
+                                ) = await self._retry_or_remedy(
                                     prepared, recovery_attempts
                                 )
                                 if allowed:
@@ -11884,9 +11898,6 @@ class ChatService:
                                         )
                                     )
                                     break
-                                remedy = self._recoverable_stall_remedies.pop(
-                                    turn.id, None
-                                )
                                 if remedy is not None and fallback_answer is None:
                                     # Core keeps the goal running on a
                                     # recoverable refusal; the turn ends on
@@ -12337,10 +12348,6 @@ class ChatService:
                 )
                 self._recoverable_stall_remedies[turn.id] = decision.remedy
                 return False, 0.0
-            if decision is not None:
-                # Counting a pulled refusal saved the goal; block its newest
-                # revision rather than lose to that write.
-                goal = await self.store.get(ChatGoal, goal.id)
             (
                 await self._block_stalled_goal(
                     goal,
@@ -12350,6 +12357,23 @@ class ChatService:
             )
             return False, 0.0
         return True, _final_answer_backoff_seconds(attempts)
+
+    async def _retry_or_remedy(
+        self, prepared: PreparedChat, attempts: int
+    ) -> tuple[bool, float, str | None]:
+        """``_may_retry_final_answer`` plus the remedy a recoverable refusal
+        left for this turn; the remedy never outlives the decision."""
+
+        turn_id = prepared.turn.id if prepared.turn is not None else None
+        try:
+            allowed, delay = await self._may_retry_final_answer(prepared, attempts)
+        finally:
+            remedy = (
+                self._recoverable_stall_remedies.pop(turn_id, None)
+                if turn_id is not None
+                else None
+            )
+        return allowed, delay, remedy
 
     async def _block_stalled_goal(
         self, goal: ChatGoal, attempts: int, *, reason: str | None = None
@@ -12361,28 +12385,63 @@ class ChatService:
             "blocked rather than retrying indefinitely; resume it to try again, "
             "or choose another model."
         )
-        try:
-            (
-                await self.store.update(
-                    ChatGoal,
-                    goal.id,
-                    {
-                        "status": ChatGoalStatus.BLOCKED,
-                        "blocked_reason": reason,
-                        "active_since": None,
-                        "elapsed_seconds": goal.active_elapsed_seconds(),
-                        "consecutive_stalls": max(3, goal.consecutive_stalls),
-                    },
-                    expected_revision=goal.revision,
+        # Usage charges and refusal bookkeeping keep moving a running goal's
+        # revision, so the block is written on a fresh read and retried once.
+        # Only a goal that is no longer running, or is now run by another
+        # claim, was moved by someone else; theirs wins.
+        conflict: ConflictError | None = None
+        for _attempt in range(2):
+            try:
+                latest = await self.store.get(ChatGoal, goal.id)
+            except NotFoundError as exc:
+                # diagnostic-expected: the goal was deleted; nothing to block.
+                record_caught_exception(
+                    "chat",
+                    "chat.chat.goal_block_superseded",
+                    "A stalled goal was removed before Core could block it.",
+                    exc,
+                    stage="chat",
                 )
-            )
-        except (ConflictError, NotFoundError) as exc:
-            # diagnostic-expected: the operator moved the goal first; theirs wins.
+                return
+            if (
+                latest.status != ChatGoalStatus.RUNNING
+                or latest.execution_claim_id != goal.execution_claim_id
+            ):
+                record_diagnostic(
+                    "info",
+                    "chat",
+                    "chat.chat.goal_block_superseded",
+                    "A stalled goal changed before Core could block it.",
+                    outcome="superseded",
+                    stage="chat",
+                    metadata={"goal_status": latest.status.value},
+                )
+                return
+            try:
+                (
+                    await self.store.update(
+                        ChatGoal,
+                        latest.id,
+                        {
+                            "status": ChatGoalStatus.BLOCKED,
+                            "blocked_reason": reason,
+                            "active_since": None,
+                            "elapsed_seconds": latest.active_elapsed_seconds(),
+                            "consecutive_stalls": max(3, latest.consecutive_stalls),
+                        },
+                        expected_revision=latest.revision,
+                    )
+                )
+                return
+            except ConflictError as exc:
+                # diagnostic-expected: a concurrent write moved the revision; read again.
+                conflict = exc
+        if conflict is not None:
             record_caught_exception(
                 "chat",
-                "chat.chat.goal_block_superseded",
-                "A stalled goal changed before Core could block it.",
-                exc,
+                "chat.chat.goal_block_conflict",
+                "A stalled goal kept changing; Core could not block it.",
+                conflict,
                 stage="chat",
             )
 
@@ -14666,11 +14725,7 @@ class ChatService:
             return
         try:
             outcome = await recoverable_refusal.capture(
-                self.store,
-                turn,
-                entry.get("provider_result"),
-                status=entry.get("status"),
-                progress=entry.get("budget_class") == "execution",
+                self.store, turn, entry.get("provider_result")
             )
         except Exception as exc:  # diagnostic-expected: the step stays unchanged
             record_caught_exception(

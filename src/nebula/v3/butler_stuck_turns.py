@@ -356,7 +356,7 @@ async def recover_turn(
         return done("refused", "not_stuck")
     if await is_held(store, turn.engagement_id, session_id):
         return done("refused", "project_held")
-    if recoverable_refusal_active(goal, since=now - threshold):
+    if await recoverable_refusal_active(store, goal, since=now - threshold):
         # The turn is working through a refusal a tool called recoverable;
         # stopping it would only interrupt the remedy.
         return done("refused", "recoverable_refusal_active")
