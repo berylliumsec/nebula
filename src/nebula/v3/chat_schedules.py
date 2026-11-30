@@ -180,8 +180,18 @@ class ChatScheduleService:
 
         session = await self.store.get(ChatSession, session_id)
         saved = session.metadata
-        turns = await self.store.list_session_entities(ChatTurn, session_id)
-        latest = next((item for item in reversed(turns) if item.request_snapshot), None)
+        # Read newest first and stop at the first turn with a snapshot: a long
+        # goal conversation decoded whole blocked the worker past its lease.
+        latest: ChatTurn | None = None
+        before: ChatTurn | None = None
+        while latest is None:
+            page = await self.store.list_session_entities(
+                ChatTurn, session_id, newest_first=True, limit=20, before=before
+            )
+            latest = next((item for item in page if item.request_snapshot), None)
+            if len(page) < 20:
+                break
+            before = page[-1]
         snapshot = (
             (
                 await resolve_request_snapshot(

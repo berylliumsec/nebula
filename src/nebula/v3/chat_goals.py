@@ -1104,13 +1104,19 @@ class ChatGoalService:
                 raise ConflictError(
                     "remove the token limit before resuming; harness usage was unavailable"
                 )
+            # Only interrupted turns can need recovery. Loading the whole
+            # conversation decoded every turn's request snapshot on the event
+            # loop; long goal chats then blocked it past the worker's lease.
             interrupted = [
                 turn
                 for turn in (
-                    await self.store.list_session_entities(ChatTurn, session_id)
+                    await self.store.list_session_entities(
+                        ChatTurn,
+                        session_id,
+                        statuses=[ChatTurnStatus.INTERRUPTED.value],
+                    )
                 )
-                if turn.status == ChatTurnStatus.INTERRUPTED
-                and turn.request_snapshot.get("recovery", {}).get("required")
+                if turn.request_snapshot.get("recovery", {}).get("required")
             ]
             if interrupted and not allow_pending_recovery:
                 raise ConflictError(

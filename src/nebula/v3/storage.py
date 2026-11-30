@@ -1296,9 +1296,14 @@ class NebulaStore:
                 )
             )
         if statuses is not None:
-            statement = statement.where(
-                EntityRow.payload["status"].as_string().in_(list(statuses))
+            # Chat turns keep their status in a column: filtering on it never
+            # parses a turn's payload, which carries its request snapshot.
+            status_column = (
+                EntityRow.chat_turn_status
+                if model.entity_kind == ChatTurn.entity_kind
+                else EntityRow.payload["status"].as_string()
             )
+            statement = statement.where(status_column.in_(list(statuses)))
 
         def records(rows: Sequence[EntityRow]) -> list[EntityT]:
             if readable_only:

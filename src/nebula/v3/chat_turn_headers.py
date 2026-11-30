@@ -141,6 +141,47 @@ def _header(payload: dict[str, Any], revision: int) -> ChatTurnHeader:
     )
 
 
+# Only these payload paths leave the database for a header. A turn's
+# request snapshot can be hundreds of kilobytes, and decoding whole payloads
+# of a long conversation blocked the worker's event loop past its lease.
+_HEADER_FIELDS = (
+    "id",
+    "created_at",
+    "updated_at",
+    "session_id",
+    "engagement_id",
+    "status",
+    "backend",
+    "harness_turn_id",
+    "approval_id",
+    "final_message_id",
+    "error",
+)
+_HEADER_COLUMNS = (
+    *(EntityRow.payload[field].label(f"h_{field}") for field in _HEADER_FIELDS),
+    EntityRow.payload[("request_snapshot", "recovery")].label("h_recovery"),
+    EntityRow.payload[("request_snapshot", "final_answer_recovery", "attempts")].label(
+        "h_attempts"
+    ),
+)
+
+
+def _header_payload(row: Any) -> dict[str, Any]:
+    """The part of a turn payload ``_header`` reads, from projected columns."""
+
+    values = row._mapping
+    payload = {
+        field: values[f"h_{field}"]
+        for field in _HEADER_FIELDS
+        if values[f"h_{field}"] is not None
+    }
+    payload["request_snapshot"] = {
+        "recovery": values["h_recovery"],
+        "final_answer_recovery": {"attempts": values["h_attempts"]},
+    }
+    return payload
+
+
 async def _resolve(
     database: AsyncSession, versions: Sequence[tuple[str, int, Any]]
 ) -> list[ChatTurnHeader]:
@@ -158,12 +199,13 @@ async def _resolve(
     identifiers = list(missing)
     for start in range(0, len(identifiers), _LOOKUP_CHUNK):
         chunk = identifiers[start : start + _LOOKUP_CHUNK]
-        for turn_id, revision, payload in await database.execute(
-            select(EntityRow.id, EntityRow.revision, EntityRow.payload).where(
+        for row in await database.execute(
+            select(EntityRow.id, EntityRow.revision, *_HEADER_COLUMNS).where(
                 EntityRow.id.in_(chunk), EntityRow.kind == ChatTurn.entity_kind
             )
         ):
-            header = _header(payload, revision)
+            turn_id, revision = row.id, row.revision
+            header = _header(_header_payload(row), revision)
             # Only a row still at the listed version may be memoized; a write
             # that landed between the two reads is simply re-read next time.
             if revision == missing[turn_id][1]:
