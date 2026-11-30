@@ -9,7 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-MAX_INSTRUCTIONS_BYTES = 32_768
+MAX_INSTRUCTIONS_BYTES = 65_536
+LIMIT_DETAIL = f"BUTLER.md exceeds the {MAX_INSTRUCTIONS_BYTES // 1024} KiB limit"
 
 
 class ButlerInstructionsError(ValueError):
@@ -58,7 +59,7 @@ def read_butler_instructions(data_root: Path) -> ButlerInstructions | None:
             raise ButlerInstructionsError("BUTLER.md must be a regular file")
         content = os.read(file_fd, MAX_INSTRUCTIONS_BYTES + 1)
         if len(content) > MAX_INSTRUCTIONS_BYTES:
-            raise ButlerInstructionsError("BUTLER.md exceeds the 32 KiB limit")
+            raise ButlerInstructionsError(LIMIT_DETAIL)
         try:
             decoded = content.decode("utf-8")
         except UnicodeDecodeError as exc:

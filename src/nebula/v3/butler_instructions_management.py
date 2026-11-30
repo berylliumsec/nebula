@@ -16,7 +16,11 @@ from pydantic import BaseModel, Field
 
 from .stored_entities import decode_stored
 from .butler_check_summary import summary_target_snapshot, validate_summary_target
-from .butler_instructions import ButlerInstructionsError, MAX_INSTRUCTIONS_BYTES
+from .butler_instructions import (
+    LIMIT_DETAIL,
+    MAX_INSTRUCTIONS_BYTES,
+    ButlerInstructionsError,
+)
 from .butler_recovery import DEFAULT_CHECK_INTERVAL_MINUTES, GLOBAL_STATE_ID
 from .database import EntityRow
 from .domain import ButlerGlobalState
@@ -127,7 +131,7 @@ def butler_instructions_snapshot(data_root: Path) -> dict[str, Any]:
         return {
             **result,
             "status": "invalid",
-            "detail": "BUTLER.md exceeds the 32 KiB limit; upload a shorter file",
+            "detail": f"{LIMIT_DETAIL}; upload a shorter file",
         }
     try:
         content = source.decode("utf-8")
@@ -155,7 +159,7 @@ def write_butler_instructions(
     if not content.strip():
         raise ButlerInstructionsError("BUTLER.md needs non-empty instructions")
     if len(encoded) > MAX_INSTRUCTIONS_BYTES:
-        raise ButlerInstructionsError("BUTLER.md exceeds the 32 KiB limit")
+        raise ButlerInstructionsError(LIMIT_DETAIL)
     with _WRITE_LOCK:
         current = butler_instructions_snapshot(data_root)
         if current["status"] == "invalid" and current["sha256"] is None:

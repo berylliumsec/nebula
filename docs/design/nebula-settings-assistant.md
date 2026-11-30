@@ -668,8 +668,13 @@ opens the editable Markdown code editor directly from its popup catalog entry;
 the full Settings page also accepts a UTF-8 Markdown upload or direct edits and confirms the saved version
 through a fresh Core read. Its path and read state also appear in Butler
 Oversight. Core reads a regular,
-UTF-8 file without following symlinks, limits it to 32 KiB, and reads it again
-for every scheduled run. An edit or removal during a run stops later writes
+UTF-8 file without following symlinks, limits it to 64 KiB, and reads it again
+for every scheduled run. While the file exists but cannot be used (too large,
+not UTF-8, empty or unreadable), every Butler runs without it: the Nebula-wide
+check stops and per-project fallback checks run on Core's built-in prompt.
+Core then opens one high-urgency `BUTLER.md` operator action in each root
+project so the Butler board shows it, and closes it once the file reads
+again. An edit or removal during a run stops later writes
 from that run; a new file version is considered at the next check.
 
 When the file exists, Core records one Nebula-wide periodic check after the

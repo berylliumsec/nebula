@@ -66,7 +66,7 @@ def test_user_owned_instructions_are_optional_fresh_bounded_and_symlink_safe(tmp
     second = read_butler_instructions(tmp_path)
     assert second is not None and second.sha256 != first.sha256
     _write(tmp_path, "a" * (MAX_INSTRUCTIONS_BYTES + 1))
-    with pytest.raises(ButlerInstructionsError, match="32 KiB"):
+    with pytest.raises(ButlerInstructionsError, match="64 KiB"):
         read_butler_instructions(tmp_path)
     (tmp_path / ".butler" / "BUTLER.md").unlink()
     (tmp_path / ".butler" / "BUTLER.md").symlink_to(tmp_path / "outside.md")
@@ -1001,3 +1001,47 @@ async def test_a_store_that_reads_every_project_prefers_a_root_host(tmp_path):
     )
     recovery = ButlerRecoveryService(store, instructions_root=tmp_path)
     assert await recovery._global_anchor() == root.id
+
+
+def test_a_mandate_over_32_kib_is_still_read(tmp_path):
+    # A 34 KiB mandate used to be refused, silently dropping it from every Butler.
+    _write(tmp_path, "rule\n" * 7_000)
+    loaded = read_butler_instructions(tmp_path)
+    assert loaded is not None and len(loaded.text) == 35_000
+
+
+async def test_an_unusable_mandate_opens_one_board_action_until_it_reads_again(
+    tmp_path,
+):
+    from nebula.v3.operator_action_requests import list_requests
+
+    store = NebulaStore(tmp_path / "alert.db")
+    await store.create(Engagement(id="home", name="Home"))
+    await store.create(
+        Engagement(id="child", name="Child", parent_engagement_id="home")
+    )
+    service = ButlerRecoveryService(store, instructions_root=tmp_path)
+
+    async def open_actions(project_id):
+        return [
+            view
+            for view in await list_requests(store, project_ids=[project_id])
+            if view.record and view.record.device_or_host == "BUTLER.md"
+        ]
+
+    detail = "BUTLER.md exceeds the 64 KiB limit"
+    await service._instructions_alert("home", detail)
+    await service._instructions_alert("home", detail)
+    await service._instructions_alert("child", detail)
+    # A fresh process must not open a second one for the same problem.
+    await ButlerRecoveryService(store, instructions_root=tmp_path)._instructions_alert(
+        "home", detail
+    )
+    opened = await open_actions("home")
+    assert len(opened) == 1
+    assert opened[0].record.urgency == "high"
+    assert detail in opened[0].record.reason
+    assert await open_actions("child") == []
+
+    await service._instructions_alert("home", "")
+    assert await open_actions("home") == []
