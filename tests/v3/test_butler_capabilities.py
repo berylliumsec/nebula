@@ -181,8 +181,7 @@ async def test_global_create_goal_runs_on_gpt_6_sol_max_daybreak_blue(tmp_path):
     async def scenario():
         described = await butler.describe({"operation": "nebula.global.create_goal"})
         fields = described["input_schema"]["properties"]
-        assert not {"backend", "profile_id", "model"} & fields.keys()
-        assert "harness_reasoning_effort" not in fields
+        assert "gpt-6-sol" in fields["model"]["description"]
         created = await butler.invoke(
             {
                 "operation": "nebula.global.create_goal",
@@ -190,6 +189,11 @@ async def test_global_create_goal_runs_on_gpt_6_sol_max_daybreak_blue(tmp_path):
                     "project_id": project.id,
                     "expected_project_revision": project.revision,
                     "expected_authority_revision": policy.revision,
+                    # Butler names the old Codex model; Core runs the route.
+                    "backend": "harness",
+                    "profile_id": profile.id,
+                    "model": "gpt-6.1-sol",
+                    "harness_reasoning_effort": "max",
                     "objective": "Verify archive byte reachability",
                     "completion_criteria": ["Report the observed byte path"],
                 },
