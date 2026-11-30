@@ -835,34 +835,56 @@ async def test_new_goal_conversation_is_draft_until_explicit_start(tmp_path):
     project = await store.create(Engagement(name="Selected"))
     # An account that defaults to another model, without Daybreak, is first
     # in the catalog; Butler goals must not land on it.
-    (
-        await store.create(
-            HarnessProfile(
-                name="A default Codex",
-                kind=HarnessKind.CODEX_APP_SERVER,
-                executable="/bin/true",
-                default_model="gpt-6.1",
-                privacy={"local_only": True},
-                capabilities=HarnessCapabilities(models=["gpt-6.1", "gpt-6-sol"]),
-            )
+    default_codex = await store.create(
+        HarnessProfile(
+            name="A default Codex",
+            kind=HarnessKind.CODEX_APP_SERVER,
+            executable="/bin/true",
+            default_model="gpt-6.1",
+            privacy={"local_only": True},
+            capabilities=HarnessCapabilities(models=["gpt-6.1", "gpt-6-sol"]),
         )
     )
     work = app.state.control_assistant_work
     codex = await butler_goal_codex(store, work)
 
     async def scenario():
-        with pytest.raises(ValueError):
-            # Butler cannot choose a goal's runtime.
+        # Codex without the pinned route is refused rather than run off it.
+        with pytest.raises(ValueError, match="does not offer Codex gpt-6-sol"):
             await dispatch_work_tool(
                 work,
                 project.id,
                 "nebula.work.create_goal_conversation",
                 {
+                    "backend": "harness",
+                    "profile_id": default_codex.id,
                     "model": "gpt-6.1",
                     "objective": "Map the files",
                     "completion_criteria": ["Report saved"],
                 },
             )
+        # A Codex model Butler names is moved onto the pinned route.
+        named = await dispatch_work_tool(
+            work,
+            project.id,
+            "nebula.work.create_goal_conversation",
+            {
+                "backend": "harness",
+                "profile_id": codex.id,
+                "model": "gpt-6.1-sol",
+                "objective": "Summarize the notes",
+                "completion_criteria": ["Report saved"],
+            },
+        )
+        named_chat = await store.get(ChatSession, named["session_id"])
+        assert named_chat.model == "gpt-6-sol"
+        options = (
+            await store.get(HarnessSession, named_chat.harness_session_id)
+        ).metadata["runtime_options"]
+        assert (options["reasoning_effort"], options["cyber_access_program"]) == (
+            "max",
+            "daybreakBlue",
+        )
         created = await dispatch_work_tool(
             work,
             project.id,
@@ -875,10 +897,12 @@ async def test_new_goal_conversation_is_draft_until_explicit_start(tmp_path):
         )
         assert created["kind"] == "main"
         assert created["goal"]["status"] == "draft"
-        assert (await work.overview(project.id))["chats"][0]["id"] == created[
-            "session_id"
-        ]
-        assert (await work.goals_overview(project.id))["goals"][0]["status"] == "draft"
+        assert created["session_id"] in {
+            chat["id"] for chat in (await work.overview(project.id))["chats"]
+        }
+        assert {
+            goal["status"] for goal in (await work.goals_overview(project.id))["goals"]
+        } == {"draft"}
         session = await store.get(ChatSession, created["session_id"])
         assert session.metadata["butler_initiated"] is True
         assert (session.harness_profile_id, session.model) == (codex.id, "gpt-6-sol")
@@ -892,6 +916,93 @@ async def test_new_goal_conversation_is_draft_until_explicit_start(tmp_path):
         assert session.metadata["provider_subagent"]["model"] == "gpt-6-sol"
 
     (await scenario())
+
+
+async def test_butler_goal_on_another_runtime_keeps_it(tmp_path):
+    store, app, _ = _app(tmp_path)
+    project = await store.create(Engagement(name="Selected"))
+    provider = await store.create(
+        ProviderProfile(
+            name="Local",
+            provider_type="ollama",
+            is_local=True,
+            model_allowlist=["model-a"],
+        )
+    )
+    work = app.state.control_assistant_work
+    created = await dispatch_work_tool(
+        work,
+        project.id,
+        "nebula.work.create_goal_conversation",
+        {
+            "backend": "provider",
+            "profile_id": provider.id,
+            "model": "model-a",
+            "objective": "Map the files",
+            "completion_criteria": ["Report saved"],
+        },
+    )
+    session = await store.get(ChatSession, created["session_id"])
+    assert (session.provider_profile_id, session.model) == (provider.id, "model-a")
+
+
+async def test_butler_moving_a_goal_to_codex_pins_the_route(tmp_path):
+    store, app, _ = _app(tmp_path)
+    project = await store.create(Engagement(name="Selected"))
+    provider = await store.create(
+        ProviderProfile(
+            name="Local",
+            provider_type="ollama",
+            is_local=True,
+            model_allowlist=["model-a"],
+        )
+    )
+    work = app.state.control_assistant_work
+    codex = await butler_goal_codex(store, work)
+    created = await dispatch_work_tool(
+        work,
+        project.id,
+        "nebula.work.create_goal_conversation",
+        {
+            "backend": "provider",
+            "profile_id": provider.id,
+            "model": "model-a",
+            "objective": "Map the files",
+            "completion_criteria": ["Report saved"],
+        },
+    )
+    chat = await store.get(ChatSession, created["session_id"])
+    plain = await store.create(
+        ChatSession(
+            engagement_id=project.id,
+            title="Plain chat",
+            provider_profile_id=provider.id,
+            model="model-a",
+        )
+    )
+    for target in (chat, plain):
+        saved = await work.set_chat_settings(
+            project.id,
+            {
+                "session_id": target.id,
+                "expected_revision": (await store.get(ChatSession, target.id)).revision,
+                "settings": {
+                    "backend": "harness",
+                    "profile_id": codex.id,
+                    "model": "gpt-6.1-sol",
+                },
+            },
+        )
+        settings = saved["settings"]
+        if target is chat:
+            assert (
+                settings["model"],
+                settings["harness_reasoning_effort"],
+                settings["harness_cyber_access_program"],
+            ) == ("gpt-6-sol", "max", "daybreakBlue")
+        else:
+            # Only goals are pinned; other chats keep the choice.
+            assert settings["model"] == "gpt-6.1-sol"
 
 
 async def test_butler_goal_refuses_without_the_pinned_codex_route(tmp_path):

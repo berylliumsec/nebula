@@ -31,13 +31,18 @@ async def butler_goal_codex(
             default_model="gpt-6-sol",
             privacy={"local_only": True},
             capabilities=HarnessCapabilities(
-                models=["gpt-6-sol"],
+                models=["gpt-6.1-sol", "gpt-6-sol"],
                 model_options=[
+                    HarnessModelOptions(
+                        model="gpt-6.1-sol",
+                        reasoning_efforts=[HarnessRuntimeOption(id="max", label="Max")],
+                        cyber_access_programs=["standard"],
+                    ),
                     HarnessModelOptions(
                         model="gpt-6-sol",
                         reasoning_efforts=[HarnessRuntimeOption(id="max", label="Max")],
                         cyber_access_programs=["daybreakBlue"],
-                    )
+                    ),
                 ],
             ),
         )
