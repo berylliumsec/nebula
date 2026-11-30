@@ -1,0 +1,764 @@
+"""Recoverable refusals: a tool's typed claim that a refusal has a remedy.
+
+A tool, CLI or project hook that refuses work because of a defect in its own
+tooling can say so in a structured signal (schema
+``nebula.recoverable_refusal.v1``). When a project enables the feature, Core
+treats a captured signal as a reason to keep the goal running: it tells the
+agent the remedy instead of blocking the goal, ending the turn on repeated
+hook denials, or accepting the agent's own block.
+
+The signal is a claim, not evidence. Core reads it only from tool results and
+hook output that Core itself recorded, never from assistant text, and a
+project may require a verifier command to confirm each signal. Anything that
+does not parse strictly is ignored, and every failure falls back to the
+behaviour without the feature. See ``docs/design/recoverable-refusals.md``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Iterable, Literal, Mapping
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from .diagnostics import record_caught_exception, record_diagnostic
+from .domain import ChatGoal, ChatGoalStatus, ChatSession, ChatTurn, Engagement, utc_now
+from .storage import NotFoundError, revise_latest
+
+SIGNAL_SCHEMA = "nebula.recoverable_refusal.v1"
+# A hook or CLI prints the signal on one stderr line after this marker.
+STDERR_MARKER = "NEBULA_RECOVERABLE_REFUSAL"
+# Project (Engagement) and conversation (ChatSession) metadata key.
+SETTINGS_KEY = "recoverable_refusal"
+# Where Core keeps what it captured, on the goal and on the turn.
+GOAL_STATE_KEY = "recoverable_refusal"
+TURN_SNAPSHOT_KEY = "recoverable_refusals"
+# The project event the supervisor (Butler) can query and act on.
+EVENT_TYPE = "goal.recoverable_refusal"
+# The block reason when an agent keeps hitting the same refusal.
+NOT_ACTED_ON_PREFIX = "recoverable refusal not acted on: "
+# The key Core adds to a tool result that carried a counted signal.
+RESULT_NOTICE_KEY = "core_recoverable_refusal"
+
+# Fields a result may echo from the model call itself; never a source.
+_MODEL_WRITTEN_KEYS = frozenset({"arguments", "tool_input", "input"})
+_MAX_SIGNALS_PER_RESULT = 8
+_MAX_WALK_NODES = 2_000
+_MAX_WALK_DEPTH = 8
+_MAX_GOAL_ENTRIES = 20
+_MAX_TURN_IDS = 10
+_VERIFIER_OUTPUT_BYTES = 4_096
+
+
+class RefusalRemedy(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, populate_by_name=True)
+
+    kind: str = Field(min_length=1, max_length=200)
+    open: str = Field(min_length=1, max_length=2_000)
+    continue_: str = Field(alias="continue", min_length=1, max_length=2_000)
+
+
+class RecoverableRefusal(BaseModel):
+    """One strictly parsed ``nebula.recoverable_refusal.v1`` signal."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, populate_by_name=True)
+
+    schema_: Literal["nebula.recoverable_refusal.v1"] = Field(alias="schema")
+    gate: str = Field(min_length=1, max_length=200)
+    scope: str = Field(min_length=1, max_length=200)
+    unit: str = Field(min_length=1, max_length=500)
+    class_: Literal["process"] = Field(alias="class")
+    remedy: RefusalRemedy
+    # Required, but may be null: the record that already covers this refusal.
+    covered_by: str | None = Field(max_length=500)
+
+    @property
+    def key(self) -> str:
+        """One refusal: the same gate refusing the same unit in one scope."""
+
+        return hashlib.sha256(
+            "\0".join((self.gate, self.scope, self.unit)).encode("utf-8")
+        ).hexdigest()[:32]
+
+    def as_signal(self) -> dict[str, Any]:
+        return self.model_dump(mode="json", by_alias=True)
+
+
+def parse_signal(value: object) -> RecoverableRefusal | None:
+    """The signal ``value`` holds, or None unless it parses strictly."""
+
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (ValueError, RecursionError):  # diagnostic-expected: not a signal
+            return None
+    if not isinstance(value, dict) or value.get("schema") != SIGNAL_SCHEMA:
+        return None
+    try:
+        return RecoverableRefusal.model_validate(value)
+    except ValidationError:  # diagnostic-expected: a malformed claim is ignored
+        return None
+
+
+def _marker_lines(text: str) -> Iterable[str]:
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(STDERR_MARKER + " "):
+            yield stripped[len(STDERR_MARKER) + 1 :].strip()
+
+
+def extract_signals(tool_result: object) -> list[RecoverableRefusal]:
+    """Every signal in one tool result or hook output Core recorded.
+
+    Pass only results Core captured from a tool or hook, never assistant
+    text: the caller decides the source, this only parses. A result may be
+    the serialized JSON Core stores or its decoded form. Signals are read
+    from structured objects carrying the schema and from marker lines in any
+    string (a hook's or command's stderr). Duplicates collapse to one.
+    """
+
+    root = tool_result
+    if isinstance(root, str):
+        try:
+            root = json.loads(root)
+        except (ValueError, RecursionError):  # diagnostic-expected: plain text output
+            pass
+    found: dict[str, RecoverableRefusal] = {}
+    stack: list[tuple[object, int]] = [(root, 0)]
+    seen = 0
+    while stack and seen < _MAX_WALK_NODES and len(found) < _MAX_SIGNALS_PER_RESULT:
+        value, depth = stack.pop()
+        seen += 1
+        if isinstance(value, dict):
+            if value.get("schema") == SIGNAL_SCHEMA:
+                signal = parse_signal(value)
+                if signal is not None:
+                    found.setdefault(
+                        json.dumps(signal.as_signal(), sort_keys=True), signal
+                    )
+                continue
+            if depth < _MAX_WALK_DEPTH:
+                stack.extend(
+                    (item, depth + 1)
+                    for key, item in value.items()
+                    if key not in _MODEL_WRITTEN_KEYS
+                )
+        elif isinstance(value, list):
+            if depth < _MAX_WALK_DEPTH:
+                stack.extend((item, depth + 1) for item in value)
+        elif isinstance(value, str) and STDERR_MARKER in value:
+            for raw in _marker_lines(value):
+                signal = parse_signal(raw)
+                if signal is not None:
+                    found.setdefault(
+                        json.dumps(signal.as_signal(), sort_keys=True), signal
+                    )
+    return list(found.values())
+
+
+class RecoverableRefusalSettings(BaseModel):
+    """``metadata["recoverable_refusal"]`` on a project or conversation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    # The scope this project's goals belong to. A signal naming another
+    # scope never counts, and the verifier receives this value, never the
+    # signal's own. Read from the project only.
+    scope: str | None = Field(default=None, min_length=1, max_length=200)
+    # argv template run without a shell. "{signal_json}" (or "{signal}"),
+    # "{scope}" and "{goal_id}" in any element are replaced by the signal
+    # JSON, the configured scope and the goal id; the signal JSON is also
+    # written to stdin. Exit 0 confirms. Read from the project only.
+    verifier: list[str] | None = Field(default=None, min_length=1, max_length=32)
+    verifier_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
+    # Refuse the agent's own goal block while a recent refusal is unresolved.
+    refuse_self_block: bool = True
+    # How many of the goal's latest turns the self-block refusal looks at.
+    self_block_lookback_turns: int = Field(default=3, ge=1, le=50)
+    # The same refusal seen more than this many times without progress
+    # blocks the goal as before, naming the gate.
+    repeat_limit: int = Field(default=5, ge=1, le=100)
+
+
+# Conversation metadata may tune these, never the verifier command.
+_SESSION_FIELDS = frozenset(
+    {"enabled", "refuse_self_block", "self_block_lookback_turns", "repeat_limit"}
+)
+DISABLED = RecoverableRefusalSettings()
+
+
+def merge_settings(project: object, session: object) -> RecoverableRefusalSettings:
+    """Project settings, then the conversation's overrides; invalid means off."""
+
+    merged: dict[str, Any] = {}
+    if isinstance(project, Mapping):
+        merged.update(project)
+    if isinstance(session, Mapping):
+        merged.update(
+            {key: value for key, value in session.items() if key in _SESSION_FIELDS}
+        )
+    if not merged:
+        return DISABLED
+    try:
+        return RecoverableRefusalSettings.model_validate(merged)
+    except ValidationError as exc:
+        # diagnostic-expected: an invalid setting keeps today's behaviour.
+        record_caught_exception(
+            "chat",
+            "chat.recoverable_refusal.settings_invalid",
+            "Recoverable refusal settings were invalid; the feature stays off.",
+            exc,
+            stage="chat",
+        )
+        return DISABLED
+
+
+async def load_settings(
+    store: Any, engagement_id: str | None, session_id: str | None
+) -> RecoverableRefusalSettings:
+    project: object = None
+    session: object = None
+    if engagement_id:
+        try:
+            project = (await store.get(Engagement, engagement_id)).metadata.get(
+                SETTINGS_KEY
+            )
+        except NotFoundError:  # diagnostic-expected: no project, no setting
+            project = None
+    if session_id:
+        try:
+            session = (await store.get(ChatSession, session_id)).metadata.get(
+                SETTINGS_KEY
+            )
+        except NotFoundError:  # diagnostic-expected: no conversation, no override
+            session = None
+    return merge_settings(project, session)
+
+
+async def verify_signal(
+    settings: RecoverableRefusalSettings,
+    signal: RecoverableRefusal,
+    *,
+    goal_id: str,
+) -> bool:
+    """Whether the signal counts now: its scope matches and the verifier passes.
+
+    A signal for a scope other than the project's configured scope never
+    counts. A verifier that needs ``{scope}`` while no scope is configured,
+    or that fails, times out or exits non-zero, means the signal does not
+    count, so Core behaves as it would without it. Nothing is cached: each
+    no-block decision verifies again.
+    """
+
+    if settings.scope is not None and signal.scope != settings.scope:
+        record_diagnostic(
+            "info",
+            "chat",
+            "chat.recoverable_refusal.scope_mismatch",
+            "A recoverable refusal named another scope; it does not count.",
+            outcome="fallback",
+            stage="chat",
+            metadata={"gate": signal.gate[:200]},
+        )
+        return False
+    if not settings.verifier:
+        return True
+    if settings.scope is None and any("{scope}" in part for part in settings.verifier):
+        return False
+    payload = json.dumps(signal.as_signal(), sort_keys=True, ensure_ascii=False)
+    values = {
+        "{signal_json}": payload,
+        "{signal}": payload,
+        "{scope}": settings.scope or "",
+        "{goal_id}": goal_id,
+    }
+
+    def fill(part: str) -> str:
+        for placeholder, value in values.items():
+            part = part.replace(placeholder, value)
+        return part
+
+    argv = [fill(part) for part in settings.verifier]
+    process = None
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env={
+                key: value
+                for key, value in os.environ.items()
+                if key in {"PATH", "HOME", "LANG"}
+            },
+        )
+        _stdout, stderr = await asyncio.wait_for(
+            process.communicate(payload.encode("utf-8")),
+            timeout=settings.verifier_timeout_seconds,
+        )
+    except (OSError, ValueError, asyncio.TimeoutError) as exc:
+        if process is not None and process.returncode is None:
+            try:
+                process.kill()
+                await process.wait()
+            except ProcessLookupError:  # diagnostic-expected: it already exited
+                pass
+        record_caught_exception(
+            "chat",
+            "chat.recoverable_refusal.verifier_failed",
+            "The recoverable refusal verifier did not finish; the signal does not count.",
+            exc,
+            stage="chat",
+        )
+        return False
+    if process.returncode != 0:
+        record_diagnostic(
+            "info",
+            "chat",
+            "chat.recoverable_refusal.verifier_rejected",
+            "The recoverable refusal verifier did not confirm the signal.",
+            outcome="fallback",
+            stage="chat",
+            metadata={
+                "gate": signal.gate[:200],
+                "exit_code": process.returncode,
+                "stderr": stderr[:_VERIFIER_OUTPUT_BYTES].decode("utf-8", "ignore")[
+                    :500
+                ],
+            },
+        )
+        return False
+    return True
+
+
+def remedy_text(signal: Mapping[str, Any] | RecoverableRefusal) -> str:
+    """What Core tells the agent: open the remedy, continue, do not block."""
+
+    data = signal.as_signal() if isinstance(signal, RecoverableRefusal) else signal
+    raw = data.get("remedy")
+    remedy: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
+    return (
+        f"Core: the refusal by gate `{data.get('gate')}` for `{data.get('unit')}` "
+        f"is recoverable. Open the remedy: {remedy.get('open')}; then continue "
+        f"with {remedy.get('continue')}. Do not block the goal."
+    )
+
+
+# ---------------------------------------------------------------------------
+# What Core records on the goal.
+# ---------------------------------------------------------------------------
+
+
+def _goal_state(goal: ChatGoal) -> dict[str, Any]:
+    state = goal.metadata.get(GOAL_STATE_KEY)
+    return dict(state) if isinstance(state, Mapping) else {}
+
+
+def _parse_time(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:  # diagnostic-expected: an unreadable time is no time
+        return None
+
+
+def entry_unresolved(state: Mapping[str, Any], entry: Mapping[str, Any]) -> bool:
+    """A refusal is resolved once the goal made tool progress after it."""
+
+    seen = _parse_time(entry.get("last_seen_at"))
+    progress = _parse_time(state.get("progress_at"))
+    return seen is not None and (progress is None or progress < seen)
+
+
+@dataclass(frozen=True)
+class RefusalDecision:
+    """How Core treats a stop that an unresolved refusal may explain."""
+
+    action: Literal["continue", "block"]
+    entry: dict[str, Any]
+
+    @property
+    def gate(self) -> str:
+        return str(self.entry.get("signal", {}).get("gate", ""))
+
+    @property
+    def remedy(self) -> str:
+        return remedy_text(self.entry.get("signal", {}))
+
+    @property
+    def block_reason(self) -> str:
+        return NOT_ACTED_ON_PREFIX + self.gate
+
+
+def decide(
+    goal: ChatGoal,
+    settings: RecoverableRefusalSettings,
+    *,
+    turn_ids: Iterable[str],
+) -> RefusalDecision | None:
+    """The newest unresolved refusal seen in any of ``turn_ids``, if any.
+
+    ``continue`` keeps the goal running with the remedy; ``block`` means the
+    refusal repeated more than the limit and the normal block applies.
+    """
+
+    if not settings.enabled:
+        return None
+    wanted = set(turn_ids)
+    state = _goal_state(goal)
+    entries = state.get("entries")
+    if not isinstance(entries, Mapping):
+        return None
+    candidates = [
+        dict(entry)
+        for entry in entries.values()
+        if isinstance(entry, Mapping)
+        and entry_unresolved(state, entry)
+        and wanted.intersection(entry.get("turn_ids") or ())
+    ]
+    if not candidates:
+        return None
+    entry = max(candidates, key=lambda item: str(item.get("last_seen_at", "")))
+    repeats = entry.get("repeats")
+    if isinstance(repeats, int) and repeats > settings.repeat_limit:
+        return RefusalDecision("block", entry)
+    return RefusalDecision("continue", entry)
+
+
+def counted_signal_keys(result: object) -> set[str]:
+    """Keys of signals Core counted for one tool result (its notice)."""
+
+    decoded = result
+    if isinstance(decoded, str):
+        try:
+            decoded = json.loads(decoded)
+        except ValueError:  # diagnostic-expected: plain text carries no notice
+            return set()
+    if not isinstance(decoded, Mapping):
+        return set()
+    notice = decoded.get(RESULT_NOTICE_KEY)
+    if not isinstance(notice, Mapping) or notice.get("continue") is not True:
+        return set()
+    keys = notice.get("keys")
+    return {str(key) for key in keys} if isinstance(keys, list) else set()
+
+
+@dataclass
+class CaptureOutcome:
+    """What one captured tool result changed."""
+
+    # Verified signals still under the repeat limit: the goal continues.
+    honoured: list[RecoverableRefusal]
+    # Verified signals over the limit: they no longer keep the goal running.
+    exhausted: list[RecoverableRefusal]
+    # The goal entries after the capture, by signal key.
+    entries: dict[str, dict[str, Any]]
+    # What the caller stores on the turn's tool step.
+    recorded: list[dict[str, Any]] | None = None
+
+    @property
+    def notice(self) -> dict[str, Any] | None:
+        if not self.honoured:
+            return None
+        return {
+            "continue": True,
+            "keys": [signal.key for signal in self.honoured],
+            "instruction": " ".join(remedy_text(item) for item in self.honoured),
+        }
+
+
+async def capture(
+    store: Any,
+    turn: ChatTurn,
+    tool_result: object,
+    *,
+    status: str | None,
+    progress: bool,
+) -> CaptureOutcome | None:
+    """Record the signals in one tool result Core captured for a goal turn.
+
+    ``progress`` marks a completed call that changes something (not a read):
+    when it carries no signal it resolves the goal's earlier refusals. Returns
+    None when the feature is off or the turn has no goal. The goal is updated
+    here; the turn is not, because its running loop owns the turn's revision:
+    the caller stores ``recorded`` on the tool step it saves.
+    """
+
+    if not turn.goal_id:
+        return None
+    settings = await load_settings(store, turn.engagement_id, turn.session_id)
+    if not settings.enabled:
+        return None
+    signals = extract_signals(tool_result)
+    if not signals:
+        if progress and status == "complete":
+            await _mark_progress(store, turn.goal_id)
+        return None
+    verified = [
+        signal
+        for signal in signals
+        if await verify_signal(settings, signal, goal_id=turn.goal_id)
+    ]
+    if not verified:
+        return None
+    now = utc_now()
+    stamp = now.isoformat()
+    outcome = CaptureOutcome(honoured=[], exhausted=[], entries={})
+    first_sightings: list[RecoverableRefusal] = []
+
+    def plan(goal: ChatGoal) -> dict[str, Any] | None:
+        outcome.honoured.clear()
+        outcome.exhausted.clear()
+        first_sightings.clear()
+        state = _goal_state(goal)
+        entries = dict(state.get("entries") or {})
+        for signal in verified:
+            saved = entries.get(signal.key)
+            previous: dict[str, Any] = dict(saved) if isinstance(saved, Mapping) else {}
+            fresh = not previous or not entry_unresolved(state, previous)
+            repeats = 1 if fresh else int(previous.get("repeats") or 0) + 1
+            turn_ids = [] if fresh else list(previous.get("turn_ids") or [])
+            if turn.id not in turn_ids:
+                turn_ids.append(turn.id)
+            entries[signal.key] = {
+                "signal": signal.as_signal(),
+                "first_seen_at": stamp if fresh else previous.get("first_seen_at"),
+                "last_seen_at": stamp,
+                "repeats": repeats,
+                "turn_ids": turn_ids[-_MAX_TURN_IDS:],
+                "verified": True,
+            }
+            if fresh:
+                first_sightings.append(signal)
+            if repeats > settings.repeat_limit:
+                outcome.exhausted.append(signal)
+            else:
+                outcome.honoured.append(signal)
+        kept = dict(
+            sorted(
+                entries.items(),
+                key=lambda item: str(item[1].get("last_seen_at", "")),
+            )[-_MAX_GOAL_ENTRIES:]
+        )
+        outcome.entries = kept
+        return {
+            "metadata": {
+                **goal.metadata,
+                GOAL_STATE_KEY: {**state, "entries": kept},
+            }
+        }
+
+    try:
+        goal = await revise_latest(store, ChatGoal, turn.goal_id, plan)
+    except NotFoundError:  # diagnostic-expected: the goal was removed
+        return None
+
+    outcome.recorded = [
+        {"key": signal.key, "signal": signal.as_signal(), "captured_at": stamp}
+        for signal in verified
+    ]
+    for signal in first_sightings:
+        await emit_event(store, goal, signal, turn_id=turn.id, stage="captured")
+    for signal in outcome.exhausted:
+        if (
+            outcome.entries.get(signal.key, {}).get("repeats")
+            == settings.repeat_limit + 1
+        ):
+            await emit_event(store, goal, signal, turn_id=turn.id, stage="not_acted_on")
+    return outcome
+
+
+async def _mark_progress(store: Any, goal_id: str) -> None:
+    def plan(goal: ChatGoal) -> dict[str, Any] | None:
+        state = _goal_state(goal)
+        if not state.get("entries"):
+            return None
+        return {
+            "metadata": {
+                **goal.metadata,
+                GOAL_STATE_KEY: {**state, "progress_at": utc_now().isoformat()},
+            }
+        }
+
+    try:
+        await revise_latest(store, ChatGoal, goal_id, plan)
+    except NotFoundError:  # diagnostic-expected: the goal was removed
+        pass
+
+
+async def reset_after_continue(
+    store: Any, goal: ChatGoal, decision: RefusalDecision
+) -> None:
+    """Keep the goal running: clear its stall streak and tell its agent."""
+
+    from .chat_goal_addenda import guidance_change_fields
+
+    def plan(current: ChatGoal) -> dict[str, Any] | None:
+        if current.status != ChatGoalStatus.RUNNING:
+            return None
+        return {
+            "consecutive_stalls": 0,
+            **guidance_change_fields(current, decision.remedy, author="core"),
+        }
+
+    try:
+        await revise_latest(store, ChatGoal, goal.id, plan)
+    except NotFoundError:  # diagnostic-expected: the goal was removed
+        pass
+
+
+async def emit_event(
+    store: Any,
+    goal: ChatGoal,
+    signal: RecoverableRefusal,
+    *,
+    turn_id: str | None,
+    stage: Literal["captured", "not_acted_on", "self_block_refused"],
+) -> None:
+    """Tell the supervisor: a project event it can query and open a case on."""
+
+    from .butler_oversight import (
+        ButlerEventPayload,
+        ButlerEvidenceRef,
+        _append_project_event,
+    )
+
+    refs = [ButlerEvidenceRef(kind="goal", id=goal.id, project_id=goal.engagement_id)]
+    if turn_id:
+        refs.append(
+            ButlerEvidenceRef(
+                kind="chat_turn", id=turn_id, project_id=goal.engagement_id
+            )
+        )
+    payload = ButlerEventPayload(
+        project_id=goal.engagement_id,
+        goal_id=goal.id,
+        session_id=goal.session_id,
+        source="core",
+        actor_role="core",
+        summary=(
+            f"A tool reported a recoverable refusal ({stage}); Core kept the goal "
+            "running. Open the remedy on the goal's behalf if its agent does not."
+        )[:500],
+        metrics={
+            "stage": stage,
+            "gate": signal.gate[:200],
+            "scope": signal.scope[:200],
+            "unit": signal.unit[:200],
+            "remedy_kind": signal.remedy.kind[:200],
+            "remedy_open": signal.remedy.open[:200],
+            "remedy_continue": signal.remedy.continue_[:200],
+            "covered_by": signal.covered_by[:200] if signal.covered_by else None,
+        },
+        verification_state="core_observed",
+        evidence_refs=refs,
+    )
+    try:
+        async with store.transaction(immediate=True) as transaction:
+            await _append_project_event(
+                transaction,
+                engagement_id=goal.engagement_id,
+                event_type=EVENT_TYPE,
+                payload=payload,
+                idempotency_key=(
+                    f"recoverable-refusal:{goal.id}:{signal.key}:{stage}:"
+                    f"{turn_id or ''}"
+                ),
+                now=utc_now(),
+            )
+    except (
+        Exception
+    ) as exc:  # diagnostic-expected: the goal keeps running without the event
+        record_caught_exception(
+            "chat",
+            "chat.recoverable_refusal.event_failed",
+            "Core could not record a recoverable refusal event.",
+            exc,
+            stage="chat",
+        )
+
+
+async def current_decision(
+    store: Any,
+    goal: ChatGoal,
+    *,
+    turn_ids: Iterable[str],
+    settings: RecoverableRefusalSettings | None = None,
+) -> RefusalDecision | None:
+    """``decide``, with the refusal verified again at the moment of deciding.
+
+    A pass from capture time is never reused: the signal's scope and the
+    verifier are checked again now, and any failure means no decision, so
+    Core behaves as it would without the signal.
+    """
+
+    if settings is None:
+        settings = await load_settings(store, goal.engagement_id, goal.session_id)
+    decision = decide(goal, settings, turn_ids=turn_ids)
+    if decision is None:
+        return None
+    signal = parse_signal(decision.entry.get("signal"))
+    if signal is None or not await verify_signal(settings, signal, goal_id=goal.id):
+        return None
+    return decision
+
+
+async def self_block_refusal(store: Any, goal: ChatGoal) -> str | None:
+    """Why the goal's own block is refused, or None to let it block.
+
+    Refused while one of the goal's latest turns carries a verified,
+    unresolved refusal under the repeat limit and the project keeps
+    ``refuse_self_block`` on. The message gives the agent the remedy.
+    """
+
+    settings = await load_settings(store, goal.engagement_id, goal.session_id)
+    if not settings.enabled or not settings.refuse_self_block:
+        return None
+    turns = await store.find_entities(
+        ChatTurn,
+        {"goal_id": goal.id},
+        session_id=goal.session_id,
+        limit=settings.self_block_lookback_turns,
+        newest_first=True,
+    )
+    decision = await current_decision(
+        store, goal, turn_ids=[turn.id for turn in turns], settings=settings
+    )
+    if decision is None or decision.action != "continue":
+        return None
+    signal = parse_signal(decision.entry.get("signal"))
+    if signal is not None:
+        await emit_event(
+            store,
+            goal,
+            signal,
+            turn_id=turns[0].id if turns else None,
+            stage="self_block_refused",
+        )
+    return (
+        "Core refused to block this goal: a tool reported that its refusal is "
+        "recoverable. " + decision.remedy
+    )
+
+
+def recently_active(goal: ChatGoal, *, since: datetime) -> bool:
+    """Whether an unresolved, uncapped refusal was seen on the goal since then."""
+
+    state = _goal_state(goal)
+    entries = state.get("entries")
+    if not isinstance(entries, Mapping):
+        return False
+    for entry in entries.values():
+        if not isinstance(entry, Mapping) or not entry_unresolved(state, entry):
+            continue
+        seen = _parse_time(entry.get("last_seen_at"))
+        if seen is not None and seen >= since:
+            return True
+    return False

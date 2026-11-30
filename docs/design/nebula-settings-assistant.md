@@ -657,6 +657,22 @@ Claude harness goal that calls `AskUserQuestion` gets the same treatment: a
 research question is answered with "decide this yourself", and an
 operator-only one becomes a request that blocks the goal.
 
+### Recoverable refusals
+
+A tool or project hook can mark a refusal as recoverable with a
+`nebula.recoverable_refusal.v1` signal that names a remedy. When a project
+sets `recoverable_refusal.enabled` in its metadata, Core keeps such a goal
+running instead of blocking it: it gives the agent the remedy, does not count
+the hook denial toward the repeated-denial stop, does not block the goal on
+repeated stalls, and refuses the agent's own goal block. The same refusal
+repeated more than `repeat_limit` times (5 by default) without progress
+blocks the goal as `recoverable refusal not acted on: <gate>`. An optional
+project `scope` rejects signals for another scope, and an optional project
+`verifier` command must confirm each signal again before every decision. The feature is off by
+default; there is no Settings screen for it. See
+[Recoverable refusals](recoverable-refusals.md) for the schema, every key and
+how to enable it for one project.
+
 ## Nebula-wide Butler instructions
 
 An operator may create one `.butler/BUTLER.md` under Core's data directory

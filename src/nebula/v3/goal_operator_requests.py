@@ -429,6 +429,8 @@ class OwnTurnGoalBlocker:
     def __init__(self, store: NebulaStore, chat_turn_id: str) -> None:
         self.store = store
         self.chat_turn_id = chat_turn_id
+        # Why Core refused the block, for the turn's own result.
+        self.refused: str | None = None
 
     async def goal_action(self, project_id: str, arguments: dict[str, Any]) -> None:
         from .chat_goals import ChatGoalService
@@ -448,6 +450,15 @@ class OwnTurnGoalBlocker:
 
                 raise ConflictError("This turn no longer owns a running Core goal")
 
+        from .recoverable_refusal import self_block_refusal
+
+        goal = await ChatGoalService(self.store).get(str(arguments["session_id"]))
+        if goal.id == turn.goal_id:
+            refused = await self_block_refusal(self.store, goal)
+            if refused is not None:
+                # A tool called its refusal recoverable: keep the goal running.
+                self.refused = refused
+                raise ToolNotPermitted(refused, rule="goal.block_recoverable_refusal")
         await ChatGoalService(self.store).write_latest(
             str(arguments["session_id"]),
             "block",
@@ -563,17 +574,22 @@ async def request_from_goal_turn(
         raise InvalidToolArguments(str(exc)[:1000]) from exc
     request = result.get("request")
     block = None
+    block_refusal: str | None = None
     if (
         arguments.get("block_goal")
         and isinstance(request, Mapping)
         and (result.get("created") or result.get("refusal") == "duplicate")
     ):
+        blocker = OwnTurnGoalBlocker(store, chat_turn_id)
         block = await _block_goal(
             store,
-            OwnTurnGoalBlocker(store, chat_turn_id),
+            blocker,
             str(request["id"]),
             _record_of(request, project_id, session_id),
         )
+        if blocker.refused is not None:
+            block = "refused_recoverable_refusal"
+            block_refusal = blocker.refused
     record_diagnostic(
         "info",
         "butler",
@@ -591,7 +607,9 @@ async def request_from_goal_turn(
         },
     )
     output: dict[str, Any] = {**result, "goal_block": block}
-    if block == "blocked":
+    if block_refusal is not None:
+        output["next_action"] = block_refusal
+    elif block == "blocked":
         output["next_action"] = (
             "This goal is blocked until the operator finishes the request; Core "
             "resumes it when the request closes. End this turn with a short "

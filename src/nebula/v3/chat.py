@@ -320,6 +320,7 @@ from .chat_turn_outcomes import (
 )
 from .work_priority import is_high
 from .project_hold_gate import HOLD_MARKER, active_hold, held_detail, is_held
+from . import recoverable_refusal
 from .storage import (
     REVISE_ATTEMPTS,
     ConflictError,
@@ -2525,6 +2526,13 @@ def _repeated_hook_denial(
         refused.setdefault(hook_id, []).append(
             tool[:120] if isinstance(tool, str) and tool else "tool"
         )
+    if recoverable_refusal.counted_signal_keys(result):
+        # The hook said its refusal is recoverable and Core counted the
+        # signal: the result already gives the model the remedy, so the
+        # denial does not move the turn toward the repeated-denial stop.
+        # Past the repeat limit Core adds no notice and denials count again.
+        denials[hook_id] -= 1
+        return None
     return hook_id if denials[hook_id] >= _ROUTING_DEVIATION_LIMIT else None
 
 
@@ -3359,6 +3367,9 @@ class ChatService:
         self._embedding_warmup: threading.Thread | None = None
         # Embedded passages of archived conversation, reused across turns.
         self._conversation_vectors = VectorCache()
+        # A goal turn whose stalls a recoverable refusal explains ends on
+        # this remedy text instead of failing (see _may_retry_final_answer).
+        self._recoverable_stall_remedies: dict[str, str] = {}
         self.artifact_store = artifact_store
         self.workspace_resolver = workspace_resolver or self._workspace_unavailable
         self.managed_skill_root = managed_skill_root
@@ -11863,10 +11874,24 @@ class ChatService:
                                         )
                                     )
                                     break
-                                if fallback_answer is None:
+                                remedy = self._recoverable_stall_remedies.pop(
+                                    turn.id, None
+                                )
+                                if remedy is not None and fallback_answer is None:
+                                    # Core keeps the goal running on a
+                                    # recoverable refusal; the turn ends on
+                                    # the remedy instead of failing.
+                                    synthesis = synthesis.model_copy(
+                                        update={"text": remedy, "tool_calls": []}
+                                    )
+                                    _record_final_answer_fallback(
+                                        synthesis, problem=problem
+                                    )
+                                elif fallback_answer is None:
                                     raise _final_answer_exhausted(problem)
-                                _record_final_answer_fallback(fallback_answer)
-                                synthesis = fallback_answer
+                                else:
+                                    _record_final_answer_fallback(fallback_answer)
+                                    synthesis = fallback_answer
                         try:
                             synthesis = await self._completion_hook_feedback(
                                 prepared, final_request, synthesis
@@ -12288,14 +12313,36 @@ class ChatService:
         ):
             return False, 0.0
         if attempts - _FINAL_ANSWER_RETRY_LIMIT >= _GOAL_FINAL_ANSWER_STALL_LIMIT:
-            (await self._block_stalled_goal(goal, attempts))
+            # Verified again now; a pass from capture time is not reused.
+            decision = await recoverable_refusal.current_decision(
+                self.store, goal, turn_ids=[turn.id]
+            )
+            if decision is not None and decision.action == "continue":
+                # The stalls follow a refusal the tool called recoverable:
+                # the goal keeps running and its next turn hears the remedy.
+                (
+                    await recoverable_refusal.reset_after_continue(
+                        self.store, goal, decision
+                    )
+                )
+                self._recoverable_stall_remedies[turn.id] = decision.remedy
+                return False, 0.0
+            (
+                await self._block_stalled_goal(
+                    goal,
+                    attempts,
+                    reason=decision.block_reason if decision is not None else None,
+                )
+            )
             return False, 0.0
         return True, _final_answer_backoff_seconds(attempts)
 
-    async def _block_stalled_goal(self, goal: ChatGoal, attempts: int) -> None:
+    async def _block_stalled_goal(
+        self, goal: ChatGoal, attempts: int, *, reason: str | None = None
+    ) -> None:
         """Stop a goal whose provider will not answer, saying so in its own terms."""
 
-        reason = (
+        reason = reason or (
             f"The model returned no answer {attempts} times in a row. The goal is "
             "blocked rather than retrying indefinitely; resume it to try again, "
             "or choose another model."
@@ -14543,11 +14590,57 @@ class ChatService:
         status: ChatTurnStatus = ChatTurnStatus.ROUTING,
         approval_id: str | None = None,
     ) -> ChatTurn:
+        await self._capture_recoverable_refusals(turn, entry)
         (await self.turn_ledger.import_legacy(turn))
         sequence = await self.turn_ledger.append(turn.id, entry)
         return await self._project_tool_bookkeeping(
             turn, sequence, status=status, approval_id=approval_id
         )
+
+    async def _capture_recoverable_refusals(
+        self, turn: ChatTurn, entry: dict[str, Any]
+    ) -> None:
+        """Record recoverable refusal signals in a goal turn's tool result.
+
+        Only the tool result or hook output Core recorded is read, never the
+        model's text. A counted signal is stored on the step and its remedy
+        is added to the result the model reads next. Off by default; any
+        failure leaves the step exactly as it was.
+        """
+
+        if not turn.goal_id or entry.get("status") not in {
+            "complete",
+            "denied",
+            "failed",
+        }:
+            return
+        try:
+            outcome = await recoverable_refusal.capture(
+                self.store,
+                turn,
+                entry.get("provider_result"),
+                status=entry.get("status"),
+                progress=entry.get("budget_class") == "execution",
+            )
+        except Exception as exc:  # diagnostic-expected: the step stays unchanged
+            record_caught_exception(
+                "chat",
+                "chat.recoverable_refusal.capture_failed",
+                "Core could not record a recoverable refusal signal.",
+                exc,
+                stage="chat",
+            )
+            return
+        if outcome is None or not outcome.recorded:
+            return
+        entry[recoverable_refusal.TURN_SNAPSHOT_KEY] = outcome.recorded
+        notice = outcome.notice
+        decoded = _decoded_result(entry.get("provider_result"))
+        if notice is not None and decoded is not None:
+            entry["provider_result"] = json.dumps(
+                {**decoded, recoverable_refusal.RESULT_NOTICE_KEY: notice},
+                ensure_ascii=False,
+            )
 
     async def _update_tool_step(
         self,

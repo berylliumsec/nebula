@@ -69,6 +69,7 @@ from .butler_global_capabilities import measured_harness_capacity
 from .butler_instructions import ButlerInstructionsError, read_butler_instructions
 from .butler_precedent import read_precedents
 from .chat_assistant_config import chat_assistant_config
+from .recoverable_refusal import EVENT_TYPE as RECOVERABLE_REFUSAL_EVENT
 from .storage import REVISE_ATTEMPTS, NebulaStore, NotFoundError, RevisionConflict
 from .tools import BudgetExhausted, CapacityReached, InvalidToolArguments, PolicyDenied
 from .harnesses import HarnessConfigurationError
@@ -165,7 +166,23 @@ IMMEDIATE_EVENTS = frozenset(
         "review.question_requested",
         "review.queue_requested",
         "storage.incident_reported",
+        # A tool called its refusal recoverable and Core kept the goal
+        # running; Butler can open the remedy on the goal's behalf.
+        RECOVERABLE_REFUSAL_EVENT,
     }
+)
+_RECOVERABLE_REFUSAL_INSTRUCTIONS = (
+    " This case is a recoverable refusal: a tool or project hook refused the "
+    "goal's work and said the refusal is recoverable, and Core kept the goal "
+    "running instead of blocking it. The packet metrics name the gate, scope, "
+    "unit and the remedy (remedy_open, remedy_continue) as the tool reported "
+    "them (a claim, not evidence). Do not block, pause or cancel the goal for "
+    "this. If the goal's agent has not opened the remedy, open it on the "
+    "goal's behalf with the command named, then add a goal note telling the "
+    "agent to continue with remedy_continue. When stage is not_acted_on, "
+    "the same refusal repeated past its limit and Core no longer keeps the "
+    "goal running on it; open the remedy, and if Core then blocked the goal "
+    "as recoverable refusal not acted on, resume it once."
 )
 _STORAGE_INSTRUCTIONS = (
     " This case is a storage report: a storage source says a volume opened or "
@@ -1405,6 +1422,11 @@ class ButlerRecoveryAgent:
             + (
                 _STORAGE_INSTRUCTIONS
                 if case.signal == "storage.incident_reported"
+                else ""
+            )
+            + (
+                _RECOVERABLE_REFUSAL_INSTRUCTIONS
+                if case.signal == RECOVERABLE_REFUSAL_EVENT
                 else ""
             )
             + (

@@ -19758,6 +19758,22 @@ class HarnessRuntimeService:
         reason = str(arguments["reason"]).strip()
         if not reason:
             raise InvalidToolArguments("A concrete blocker reason is required")
+        from .recoverable_refusal import self_block_refusal
+
+        refused = await self_block_refusal(self.store, goal)
+        if refused is not None:
+            # A tool called its refusal recoverable: the goal keeps running
+            # and the agent reads the remedy instead of blocking.
+            return {
+                "content": [{"type": "text", "text": refused}],
+                "structuredContent": {
+                    "goal_id": goal.id,
+                    "status": goal.status.value,
+                    "blocked": False,
+                    "refused": refused,
+                },
+                "isError": False,
+            }
         call = ToolCall(
             engagement_id=turn.engagement_id,
             run_id=chat_turn.id,
@@ -19892,6 +19908,50 @@ class HarnessRuntimeService:
                 from .butler_recovery import record_subagent_start_failure
 
                 (await record_subagent_start_failure(transaction, saved, error))
+        await self._capture_recoverable_refusals(saved, result=result, error=error)
+
+    async def _capture_recoverable_refusals(
+        self,
+        call: ToolCall,
+        *,
+        result: dict[str, Any] | None,
+        error: BaseException | None,
+    ) -> None:
+        """Record recoverable refusal signals from a goal turn's gateway call.
+
+        Only the result or the hook output Core recorded is read. The goal
+        keeps the signal, so the agent's own block is refused and Butler is
+        told; the result itself was already returned unchanged.
+        """
+
+        if not call.chat_turn_id:
+            return
+        from .recoverable_refusal import capture
+
+        payload: object = result
+        if error is not None:
+            payload = {
+                "error": str(error)[:4_000],
+                "hook_stderr": str(getattr(error, "hook_stderr", "") or ""),
+            }
+        try:
+            chat_turn = await self.store.get(ChatTurn, call.chat_turn_id)
+            await capture(
+                self.store,
+                chat_turn,
+                payload,
+                status="failed" if error is not None else "complete",
+                progress=call.risk_class
+                not in {RiskClass.LOCAL_READ, RiskClass.PASSIVE},
+            )
+        except Exception as exc:  # diagnostic-expected: the call is already recorded
+            record_caught_exception(
+                "harnesses",
+                "harnesses.recoverable_refusal.capture_failed",
+                "Core could not record a recoverable refusal signal.",
+                exc,
+                stage="gateway",
+            )
 
     async def _gateway_action_call(
         self,

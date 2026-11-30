@@ -59,6 +59,7 @@ from .domain import (
     utc_now,
 )
 from .project_hold_gate import is_held
+from .recoverable_refusal import recently_active as recoverable_refusal_active
 from .storage import NebulaStore, NotFoundError, revise_latest
 from .tools import AnalysisTool, IdempotencyBehavior, ToolSpec
 
@@ -355,6 +356,10 @@ async def recover_turn(
         return done("refused", "not_stuck")
     if await is_held(store, turn.engagement_id, session_id):
         return done("refused", "project_held")
+    if recoverable_refusal_active(goal, since=now - threshold):
+        # The turn is working through a refusal a tool called recoverable;
+        # stopping it would only interrupt the remedy.
+        return done("refused", "recoverable_refusal_active")
 
     # Record the attempt before acting, so a failed recovery is recorded too.
     def mark(current: ChatGoal) -> dict[str, Any]:
