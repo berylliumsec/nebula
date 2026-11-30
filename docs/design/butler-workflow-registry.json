@@ -4960,7 +4960,7 @@
     },
     {
       "key": "ui/src/components/RuntimeUsagePanel.tsx::getRuntimeUsage",
-      "count": 2
+      "count": 3
     },
     {
       "key": "ui/src/components/SavedCredentialsSettings.tsx::createSavedCredential",
