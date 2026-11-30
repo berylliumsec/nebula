@@ -1,4 +1,5 @@
 from __future__ import annotations
+from tests.v3.butler_goal_route import butler_goal_codex, measured
 from tests.v3.async_test_support import (
     anyio_backend as anyio_backend,
     close_database_handles as close_database_handles,
@@ -832,27 +833,44 @@ async def test_goal_controls_read_core_state_and_reject_stale_or_foreign_targets
 async def test_new_goal_conversation_is_draft_until_explicit_start(tmp_path):
     store, app, _ = _app(tmp_path)
     project = await store.create(Engagement(name="Selected"))
-    provider = await store.create(
-        ProviderProfile(
-            name="Local",
-            provider_type="ollama",
-            is_local=True,
-            model_allowlist=["model-a"],
+    # An account that defaults to another model, without Daybreak, is first
+    # in the catalog; Butler goals must not land on it.
+    (
+        await store.create(
+            HarnessProfile(
+                name="A default Codex",
+                kind=HarnessKind.CODEX_APP_SERVER,
+                executable="/bin/true",
+                default_model="gpt-6.1",
+                privacy={"local_only": True},
+                capabilities=HarnessCapabilities(models=["gpt-6.1", "gpt-6-sol"]),
+            )
         )
     )
     work = app.state.control_assistant_work
+    codex = await butler_goal_codex(store, work)
 
     async def scenario():
+        with pytest.raises(ValueError):
+            # Butler cannot choose a goal's runtime.
+            await dispatch_work_tool(
+                work,
+                project.id,
+                "nebula.work.create_goal_conversation",
+                {
+                    "model": "gpt-6.1",
+                    "objective": "Map the files",
+                    "completion_criteria": ["Report saved"],
+                },
+            )
         created = await dispatch_work_tool(
             work,
             project.id,
             "nebula.work.create_goal_conversation",
             {
-                "backend": "provider",
-                "profile_id": provider.id,
-                "model": "model-a",
                 "objective": "Map the files",
                 "completion_criteria": ["Report saved"],
+                "allow_subagents": True,
             },
         )
         assert created["kind"] == "main"
@@ -861,11 +879,43 @@ async def test_new_goal_conversation_is_draft_until_explicit_start(tmp_path):
             "session_id"
         ]
         assert (await work.goals_overview(project.id))["goals"][0]["status"] == "draft"
-        assert (await store.get(ChatSession, created["session_id"])).metadata[
-            "butler_initiated"
-        ] is True
+        session = await store.get(ChatSession, created["session_id"])
+        assert session.metadata["butler_initiated"] is True
+        assert (session.harness_profile_id, session.model) == (codex.id, "gpt-6-sol")
+        harness = await store.get(HarnessSession, session.harness_session_id)
+        assert harness.metadata["runtime_options"]["reasoning_effort"] == "max"
+        assert (
+            harness.metadata["runtime_options"]["cyber_access_program"]
+            == "daybreakBlue"
+        )
+        assert session.metadata["provider_subagent"]["harness_profile_id"] == codex.id
+        assert session.metadata["provider_subagent"]["model"] == "gpt-6-sol"
 
     (await scenario())
+
+
+async def test_butler_goal_refuses_without_the_pinned_codex_route(tmp_path):
+    store, app, _ = _app(tmp_path)
+    project = await store.create(Engagement(name="Selected"))
+    (
+        await store.create(
+            ProviderProfile(
+                name="Local",
+                provider_type="ollama",
+                is_local=True,
+                model_allowlist=["model-a"],
+            )
+        )
+    )
+    work = app.state.control_assistant_work
+    measured(work)
+    with pytest.raises(ValueError, match="gpt-6-sol with max effort and Daybreak Blue"):
+        await dispatch_work_tool(
+            work,
+            project.id,
+            "nebula.work.create_goal_conversation",
+            {"objective": "Map the files", "completion_criteria": ["Report saved"]},
+        )
 
 
 async def test_goal_child_creation_keeps_lineage_and_project_scope(tmp_path):

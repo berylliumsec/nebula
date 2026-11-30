@@ -756,7 +756,8 @@ attempt remains visible beside the retry. Quota exhaustion does not trigger this
 The check's linked recovery goals
 show their current Core status and report in that same section. For recovery
 work Butler records the main agent's plan, then creates a linked Codex goal
-using an advertised `gpt-6-sol` route with `max` effort and Daybreak Blue.
+on the Butler goal route (`gpt-6-sol`, `max` effort, Daybreak Blue), whatever
+runtime Butler itself uses.
 The main agent passes its shared plan to subagents; subagents can also share
 their own plan without a tool gate. Butler can query Codex, Claude or Grok's reported
 included quota and credit balance through the profile-scoped `nebula.work.harness_quota`
@@ -1484,10 +1485,21 @@ which stops that answer like Stop in a normal chat; **New thread** still sends.
 
 ### Butler-proposed goal chats
 
-Asked in plain words to spin up work ("triage the crash logs with Claude until
-there is a deduplicated report"), Butler calls `nebula.work.propose_goal_chat`
-with a title, a listed runtime, model and effort, objective, completion
-criteria, MCP tools and limits (time, tokens, steps, subagents). Core saves a
+Asked in plain words to spin up work ("triage the crash logs until there is a
+deduplicated report"), Butler calls `nebula.work.propose_goal_chat` with a
+title, objective, completion criteria, MCP tools and limits (time, tokens,
+steps, subagents). Butler does not choose the runtime: every goal Butler
+creates (`propose_goal_chat`, `create_goal_conversation`,
+`nebula.global.create_goal`, a child project's initial goal and recovery goals)
+runs on Codex `gpt-6-sol` with `max` effort and Daybreak Blue, through an
+enabled Codex account that advertises them, may use gateway tools in the
+project and has confirmed included usage or credits (Butler's own account wins
+a tie). A Butler-supplied backend, profile, model, effort or cyber access is
+refused, and with no such account Core refuses the goal instead of falling back
+to another model. Its harness subagents run on the same account and model, and
+a harness subagent inherits its parent's cyber access when its model advertises
+it, so the Codex cybersecurity filter does not pause delegated research. The
+operator can still change a draft's runtime in Assistant settings. Core saves a
 durable draft goal conversation marked `proposed_by: butler`, visible after
 reload and on every device. The receipt has `state: proposed`,
 `operator_confirmation_required: true` and a `goal_chat_proposal` client

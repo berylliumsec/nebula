@@ -20,6 +20,7 @@ from nebula.v3.butler_capabilities import (
 from nebula.v3.butler_authority import policy_id
 from nebula.v3.butler_instructions import read_butler_instructions
 from nebula.v3.butler_global_capabilities import ButlerGlobalActions
+from tests.v3.butler_goal_route import butler_goal_codex
 from nebula.v3.butler_oversight import ButlerEventPayload, _append_project_event
 from nebula.v3.chat_assistant_config import ChatAssistantConfigPatch
 from nebula.v3.chat_goals import GoalCreate, GoalUpdate
@@ -160,31 +161,28 @@ async def _scheduled_capabilities(tmp_path):
     return store, project, chat, foreign_chat, policy, case, scheduled
 
 
-async def test_global_create_goal_exposes_and_saves_harness_max_effort(tmp_path):
+async def test_global_create_goal_runs_on_gpt_6_sol_max_daybreak_blue(tmp_path):
     store, project, _, _, policy, _, butler = await _scheduled_capabilities(tmp_path)
-    profile = await store.create(
-        HarnessProfile(
-            name="Codex",
-            kind=HarnessKind.CODEX_APP_SERVER,
-            executable="/bin/true",
-            default_model="gpt-6-sol",
-            capabilities=HarnessCapabilities(
-                models=["gpt-6-sol"],
-                model_options=[
-                    HarnessModelOptions(
-                        model="gpt-6-sol",
-                        reasoning_efforts=[HarnessRuntimeOption(id="max", label="Max")],
-                    )
-                ],
-            ),
+    # The first account in the catalog defaults to another model; Butler
+    # goals must still land on the pinned route.
+    (
+        await store.create(
+            HarnessProfile(
+                name="A default Codex",
+                kind=HarnessKind.CODEX_APP_SERVER,
+                executable="/bin/true",
+                default_model="gpt-6.1",
+                capabilities=HarnessCapabilities(models=["gpt-6.1"]),
+            )
         )
     )
+    profile = await butler_goal_codex(store, butler._work)
 
     async def scenario():
         described = await butler.describe({"operation": "nebula.global.create_goal"})
         fields = described["input_schema"]["properties"]
-        assert "harness_reasoning_effort" in fields
-        assert "max" not in fields["reasoning_effort"]["enum"]
+        assert not {"backend", "profile_id", "model"} & fields.keys()
+        assert "harness_reasoning_effort" not in fields
         created = await butler.invoke(
             {
                 "operation": "nebula.global.create_goal",
@@ -192,10 +190,6 @@ async def test_global_create_goal_exposes_and_saves_harness_max_effort(tmp_path)
                     "project_id": project.id,
                     "expected_project_revision": project.revision,
                     "expected_authority_revision": policy.revision,
-                    "backend": "harness",
-                    "profile_id": profile.id,
-                    "model": "gpt-6-sol",
-                    "harness_reasoning_effort": "max",
                     "objective": "Verify archive byte reachability",
                     "completion_criteria": ["Report the observed byte path"],
                 },
@@ -204,8 +198,16 @@ async def test_global_create_goal_exposes_and_saves_harness_max_effort(tmp_path)
         )
         assert created["goal"]["status"] == "draft"
         session = await store.get(ChatSession, created["session_id"])
+        assert (session.harness_profile_id, session.model) == (
+            profile.id,
+            "gpt-6-sol",
+        )
         harness = await store.get(HarnessSession, session.harness_session_id)
         assert harness.metadata["runtime_options"]["reasoning_effort"] == "max"
+        assert (
+            harness.metadata["runtime_options"]["cyber_access_program"]
+            == "daybreakBlue"
+        )
 
     (await scenario())
 
@@ -1946,13 +1948,11 @@ async def test_global_butler_chooses_act_projects_and_deduplicates_new_work(
             await store.find_entity(ButlerAuthorityPolicy, "engagement_id", child.id)
         ) is None
 
+        codex = await butler_goal_codex(store, ordinary._work)
         goal_args = {
             "project_id": other.id,
             "expected_project_revision": other.revision,
             "expected_authority_revision": other_policy.revision,
-            "backend": "provider",
-            "profile_id": own_chat.provider_profile_id,
-            "model": own_chat.model,
             "planning_enabled": True,
             "objective": "Map the files",
             "completion_criteria": ["Report saved"],
@@ -1966,9 +1966,12 @@ async def test_global_butler_chooses_act_projects_and_deduplicates_new_work(
             change=True,
         )
         assert created["goal"]["status"] == "draft"
-        assert (await store.get(ChatSession, created["session_id"])).metadata[
-            "planning_enabled"
-        ] is True
+        goal_chat = await store.get(ChatSession, created["session_id"])
+        assert goal_chat.metadata["planning_enabled"] is True
+        assert (goal_chat.harness_profile_id, goal_chat.model) == (
+            codex.id,
+            "gpt-6-sol",
+        )
         assert duplicate["already_exists"] is True
         assert (await store.count_entities(ChatGoal, engagement_id=other.id)) == 1
 
@@ -2758,8 +2761,8 @@ async def test_closure_review_case_gets_review_tools_for_its_own_goal(
         with pytest.raises(PermissionError, match="its own goal"):
             await review._handler({"session_id": "another-chat"})
         monkeypatch.setenv("NEBULA_BUTLER_SUPERVISOR_ENABLED", "0")
-        assert _closure_review_actions(
-            store, ordinary._work, selected.id, parent.id
-        ) == []
+        assert (
+            _closure_review_actions(store, ordinary._work, selected.id, parent.id) == []
+        )
 
     (await scenario())
