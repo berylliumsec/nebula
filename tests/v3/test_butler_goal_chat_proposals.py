@@ -108,7 +108,7 @@ async def test_proposal_saves_a_draft_and_waits_for_the_operator(tmp_path):
         "backend": "harness",
         "profileId": provider.id,
         "model": "gpt-6-sol",
-        "reasoningEffort": "max",
+        "reasoningEffort": "medium",
     }
     session = await store.get(ChatSession, action["sessionId"])
     harness = await store.get(HarnessSession, session.harness_session_id)
@@ -159,6 +159,58 @@ async def test_proposal_saves_a_draft_and_waits_for_the_operator(tmp_path):
         )
         assert removed.status_code == 204, removed.text
     assert await store.find_entity(ChatGoal, "session_id", session.id) is None
+
+
+async def test_proposal_runs_the_effort_the_operator_names(tmp_path):
+    store, app, _ = _app(tmp_path)
+    measured(app.state.control_assistant_work)
+    project, codex, butler = await _project(store)
+    work = app.state.control_assistant_work
+
+    receipt = await work.propose_goal_chat(
+        project.id,
+        {**SPEC, "harness_reasoning_effort": "max"},
+        caller_session_id=butler.id,
+    )
+
+    assert receipt["client_action"]["runtime"]["reasoningEffort"] == "max"
+    session = await store.get(ChatSession, receipt["client_action"]["sessionId"])
+    harness = await store.get(HarnessSession, session.harness_session_id)
+    assert harness.metadata["runtime_options"]["reasoning_effort"] == "max"
+    assert harness.metadata["runtime_options"]["cyber_access_program"] == "daybreakBlue"
+
+
+async def test_proposal_refuses_an_effort_the_account_does_not_offer(tmp_path):
+    store, app, _ = _app(tmp_path)
+    measured(app.state.control_assistant_work)
+    project, codex, butler = await _project(store)
+    work = app.state.control_assistant_work
+
+    with pytest.raises(ValueError, match="does not offer 'xhigh' effort"):
+        await work.propose_goal_chat(
+            project.id,
+            {
+                **SPEC,
+                "backend": "harness",
+                "profile_id": codex.id,
+                "model": "gpt-6-sol",
+                "harness_reasoning_effort": "xhigh",
+            },
+            caller_session_id=butler.id,
+        )
+    assert not [
+        item
+        async for item in store.iter_readable_entities(ChatGoal)
+        if item.engagement_id == project.id
+    ]
+
+
+def test_goal_tools_tell_butler_the_default_effort():
+    entry = next(
+        item for item in _ALL_WORK_TOOLS if item[0] == "nebula.work.propose_goal_chat"
+    )
+    assert "medium effort unless harness_reasoning_effort" in entry[1]
+    assert "max" not in entry[1]
 
 
 async def test_delegate_authority_starts_the_proposal_at_once(tmp_path, monkeypatch):

@@ -779,15 +779,17 @@ CREATE_GOAL_SCHEMA: dict[str, Any] = {
     "properties": {**CHAT_TARGET_SCHEMA["properties"], **GOAL_CREATE_FIELDS},
     "required": ["session_id", "objective", "completion_criteria"],
 }
-# Butler never runs work on Codex except on this route: other Codex models
-# do not offer Daybreak Blue, and without it Codex's cybersecurity filter
-# pauses the work. A goal Butler creates without naming a runtime
-# also runs on it.
+# Butler never runs work on Codex except on this model and cyber access:
+# other Codex models do not offer Daybreak Blue, and without it Codex's
+# cybersecurity filter pauses the work. A goal Butler creates without naming
+# a runtime also runs on it. Effort is the goal's own choice: medium unless
+# the operator or Butler names another effort the model advertises.
 BUTLER_GOAL_MODEL = "gpt-6-sol"
-BUTLER_GOAL_EFFORT = "max"
+BUTLER_GOAL_EFFORT = "medium"
 BUTLER_GOAL_CYBER_ACCESS = "daybreakBlue"
 BUTLER_GOAL_ROUTE_TEXT = (
-    f"Codex {BUTLER_GOAL_MODEL} with {BUTLER_GOAL_EFFORT} effort and Daybreak Blue"
+    f"Codex {BUTLER_GOAL_MODEL} with Daybreak Blue "
+    f"({BUTLER_GOAL_EFFORT} effort unless harness_reasoning_effort names another)"
 )
 _RUNTIME_SETTINGS = frozenset(
     {
@@ -838,7 +840,9 @@ START_GOAL_CONVERSATION_SCHEMA: dict[str, Any] = {
             "type": "string",
             "minLength": 1,
             "maxLength": 100,
-            "description": "Harness-only reasoning effort advertised for the selected model. A Codex harness always runs max.",
+            "description": "Harness-only reasoning effort advertised for the selected model. A Codex goal runs "
+            + BUTLER_GOAL_EFFORT
+            + " unless this names another effort gpt-6-sol advertises; pass it only when the operator asks for a specific effort.",
         },
         "allow_subagents": {"type": "boolean"},
         "allow_agent_messaging": {"type": "boolean"},
@@ -2472,9 +2476,14 @@ class ControlAssistantWork:
             backend, profile_id, model = await self._runtime(arguments)
         else:
             preferred = arguments.get("preferred_harness_id")
+            requested_effort = arguments.get("harness_reasoning_effort")
             profile_id = (
                 await self.butler_goal_harness(
-                    project_id, preferred if isinstance(preferred, str) else None
+                    project_id,
+                    preferred if isinstance(preferred, str) else None,
+                    effort=(
+                        requested_effort if isinstance(requested_effort, str) else None
+                    ),
                 )
             ).id
             backend, model = "harness", BUTLER_GOAL_MODEL
@@ -2546,11 +2555,12 @@ class ControlAssistantWork:
         return True
 
     async def butler_codex_route(self, selected: dict[str, Any]) -> dict[str, Any]:
-        """Put a Butler-chosen Codex runtime on gpt-6-sol, max effort, Daybreak Blue.
+        """Put a Butler-chosen Codex runtime on gpt-6-sol with Daybreak Blue.
 
         ``selected`` holds Assistant settings keys. A harness or subagent
-        harness that is Codex gets the pinned model, effort and cyber access;
-        any other runtime is returned unchanged.
+        harness that is Codex gets the pinned model and cyber access. Its
+        effort is the one ``selected`` names, when the model advertises it,
+        or ``BUTLER_GOAL_EFFORT``; any other runtime is returned unchanged.
         """
 
         routed = dict(selected)
@@ -2565,21 +2575,27 @@ class ControlAssistantWork:
                     ),
                     None,
                 )
-                if (
-                    option is None
-                    or BUTLER_GOAL_EFFORT
-                    not in {item.id for item in option.reasoning_efforts}
-                    or BUTLER_GOAL_CYBER_ACCESS
-                    not in (option.cyber_access_programs or [])
+                efforts = (
+                    {item.id for item in option.reasoning_efforts} if option else set()
+                )
+                effort = routed.get("harness_reasoning_effort") or BUTLER_GOAL_EFFORT
+                if option is None or BUTLER_GOAL_CYBER_ACCESS not in (
+                    option.cyber_access_programs or []
                 ):
                     raise ValueError(
                         f"Codex harness {profile.name!r} does not offer "
-                        f"{BUTLER_GOAL_ROUTE_TEXT}; Butler goals on Codex run only "
-                        "on that route"
+                        f"{BUTLER_GOAL_MODEL} with Daybreak Blue; Butler goals on "
+                        "Codex run only on that route"
+                    )
+                if effort not in efforts:
+                    raise ValueError(
+                        f"Codex harness {profile.name!r} does not offer {effort!r} "
+                        f"effort for {BUTLER_GOAL_MODEL}; choose one of "
+                        f"{', '.join(sorted(efforts)) or 'none advertised'}"
                     )
                 routed.update(
                     model=BUTLER_GOAL_MODEL,
-                    harness_reasoning_effort=BUTLER_GOAL_EFFORT,
+                    harness_reasoning_effort=effort,
                     harness_cyber_access_program=BUTLER_GOAL_CYBER_ACCESS,
                 )
         child = routed.get("subagent_harness_profile_id")
@@ -2590,11 +2606,16 @@ class ControlAssistantWork:
         return routed
 
     async def butler_goal_harness(
-        self, project_id: str, preferred_id: str | None = None
+        self,
+        project_id: str,
+        preferred_id: str | None = None,
+        *,
+        effort: str | None = None,
     ) -> HarnessProfile:
         """The Codex account a Butler goal runs on.
 
-        It must advertise ``gpt-6-sol`` with max effort and Daybreak Blue, may
+        It must advertise ``gpt-6-sol`` with ``effort`` (default
+        ``BUTLER_GOAL_EFFORT``) and Daybreak Blue, may
         work with gateway tools in this project, and have confirmed included
         usage or credits. Butler's own account is preferred on a tie;
         ``preferred_id`` defaults to the project's newest Butler chat.
@@ -2638,7 +2659,7 @@ class ControlAssistantWork:
             if (
                 option is None
                 or BUTLER_GOAL_MODEL not in profile.capabilities.models
-                or BUTLER_GOAL_EFFORT
+                or (effort or BUTLER_GOAL_EFFORT)
                 not in {item.id for item in option.reasoning_efforts}
                 or BUTLER_GOAL_CYBER_ACCESS not in (option.cyber_access_programs or [])
             ):
@@ -2664,7 +2685,8 @@ class ControlAssistantWork:
             )[2]
         raise ValueError(
             "No authorized Codex harness has confirmed included usage or credits for "
-            f"{BUTLER_GOAL_ROUTE_TEXT} in this project; Butler goals run only on that route"
+            f"Codex {BUTLER_GOAL_MODEL} with {effort or BUTLER_GOAL_EFFORT} effort and "
+            "Daybreak Blue in this project; Butler goals run only on that route"
         )
 
     async def _butler_may_start_goals(self, project_id: str) -> bool:

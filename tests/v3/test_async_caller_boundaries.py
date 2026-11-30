@@ -35,7 +35,10 @@ async def test_recovery_harness_checks_privacy_before_quota_ranking(
         model_options=[
             HarnessModelOptions(
                 model="gpt-6-sol",
-                reasoning_efforts=[HarnessRuntimeOption(id="max", label="Max")],
+                reasoning_efforts=[
+                    HarnessRuntimeOption(id="medium", label="Medium"),
+                    HarnessRuntimeOption(id="max", label="Max"),
+                ],
                 cyber_access_programs=["daybreakBlue"],
             )
         ],

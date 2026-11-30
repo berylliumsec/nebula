@@ -850,7 +850,7 @@ async def test_new_goal_conversation_is_draft_until_explicit_start(tmp_path):
 
     async def scenario():
         # Codex without the pinned route is refused rather than run off it.
-        with pytest.raises(ValueError, match="does not offer Codex gpt-6-sol"):
+        with pytest.raises(ValueError, match="does not offer gpt-6-sol with Daybreak Blue"):
             await dispatch_work_tool(
                 work,
                 project.id,
@@ -882,7 +882,7 @@ async def test_new_goal_conversation_is_draft_until_explicit_start(tmp_path):
             await store.get(HarnessSession, named_chat.harness_session_id)
         ).metadata["runtime_options"]
         assert (options["reasoning_effort"], options["cyber_access_program"]) == (
-            "max",
+            "medium",
             "daybreakBlue",
         )
         created = await dispatch_work_tool(
@@ -907,7 +907,7 @@ async def test_new_goal_conversation_is_draft_until_explicit_start(tmp_path):
         assert session.metadata["butler_initiated"] is True
         assert (session.harness_profile_id, session.model) == (codex.id, "gpt-6-sol")
         harness = await store.get(HarnessSession, session.harness_session_id)
-        assert harness.metadata["runtime_options"]["reasoning_effort"] == "max"
+        assert harness.metadata["runtime_options"]["reasoning_effort"] == "medium"
         assert (
             harness.metadata["runtime_options"]["cyber_access_program"]
             == "daybreakBlue"
@@ -999,10 +999,29 @@ async def test_butler_moving_a_goal_to_codex_pins_the_route(tmp_path):
                 settings["model"],
                 settings["harness_reasoning_effort"],
                 settings["harness_cyber_access_program"],
-            ) == ("gpt-6-sol", "max", "daybreakBlue")
+            ) == ("gpt-6-sol", "medium", "daybreakBlue")
         else:
             # Only goals are pinned; other chats keep the choice.
             assert settings["model"] == "gpt-6.1-sol"
+    # The goal's effort is its own: a named effort is kept, and a later change
+    # to another setting does not reset it to the default.
+    for change, effort in (
+        ({"harness_reasoning_effort": "max"}, "max"),
+        ({"planning_enabled": True}, "max"),
+    ):
+        saved = await work.set_chat_settings(
+            project.id,
+            {
+                "session_id": chat.id,
+                "expected_revision": (await store.get(ChatSession, chat.id)).revision,
+                "settings": change,
+            },
+        )
+        assert (
+            saved["settings"]["model"],
+            saved["settings"]["harness_reasoning_effort"],
+            saved["settings"]["harness_cyber_access_program"],
+        ) == ("gpt-6-sol", effort, "daybreakBlue")
 
 
 async def test_butler_goal_refuses_without_the_pinned_codex_route(tmp_path):
@@ -1020,7 +1039,7 @@ async def test_butler_goal_refuses_without_the_pinned_codex_route(tmp_path):
     )
     work = app.state.control_assistant_work
     measured(work)
-    with pytest.raises(ValueError, match="gpt-6-sol with max effort and Daybreak Blue"):
+    with pytest.raises(ValueError, match="gpt-6-sol with medium effort and Daybreak Blue"):
         await dispatch_work_tool(
             work,
             project.id,

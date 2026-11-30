@@ -726,7 +726,7 @@ class ButlerGlobalActions:
     async def _recovery_harness(self, project_id: str) -> HarnessProfile:
         """The Codex account a recovery goal runs on, preferring Butler's own.
 
-        Every Butler goal runs on Codex ``gpt-6-sol`` with max effort and
+        Every Butler goal runs on Codex ``gpt-6-sol`` with medium effort (by default) and
         Daybreak Blue (see ``ControlAssistantWork.butler_goal_harness``).
         """
 
@@ -1343,7 +1343,7 @@ class ButlerGlobalActions:
             ),
             (
                 "nebula.global.create_goal",
-                "Create one unique main goal conversation in an Act project; optionally start it after saving. Core runs every Butler goal on Codex gpt-6-sol with max effort and Daybreak Blue; you do not choose its runtime.",
+                "Create one unique main goal conversation in an Act project; optionally start it after saving. Core runs every Butler goal on Codex gpt-6-sol with medium effort and Daybreak Blue; you do not choose its runtime.",
                 {
                     "type": "object",
                     "additionalProperties": False,
@@ -1367,7 +1367,7 @@ class ButlerGlobalActions:
             ),
             (
                 "nebula.global.create_recovery_goal",
-                "Create or find one recovery goal for a paused or blocked main goal. Core links its report to this scheduled check and runs it, like every Butler goal, on an authorized Codex gpt-6-sol route with max effort and Daybreak Blue. Use this instead of create_goal for recovery work.",
+                "Create or find one recovery goal for a paused or blocked main goal. Core links its report to this scheduled check and runs it, like every Butler goal, on an authorized Codex gpt-6-sol route with medium effort and Daybreak Blue. Use this instead of create_goal for recovery work.",
                 {
                     "type": "object",
                     "additionalProperties": False,

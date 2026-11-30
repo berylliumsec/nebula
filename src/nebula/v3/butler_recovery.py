@@ -341,7 +341,7 @@ _GLOBAL_INSTRUCTIONS = (
     "When a paused or blocked main goal needs a separate recovery goal, use "
     "nebula.global.create_recovery_goal with the exact source goal ID. That "
     "route runs on Butler's own reserved harness and model (a Codex or provider "
-    "Butler uses Codex gpt-6-sol, max effort, and Daybreak Blue) and links "
+    "Butler uses Codex gpt-6-sol, medium effort, and Daybreak Blue) and links "
     "the recovery result to this scheduled check. Save a concrete main-agent "
     "plan with the goal and pass relevant steps to any delegated subagents. Do not use create_goal for "
     "recovery work. The recovery goal must report an evidence-backed result and "
