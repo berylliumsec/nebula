@@ -291,6 +291,7 @@ def test_a_conversation_may_only_make_settings_stricter():
             "self_block_lookback_turns": 40,
             "verifier_timeout_seconds": 60,
             "refuse_self_block": True,
+            "max_no_block_decisions": 500,
             "verifier": REJECT,
             "scope": "other",
         },
@@ -304,6 +305,7 @@ def test_a_conversation_may_only_make_settings_stricter():
             "self_block_lookback_turns": 1,
             "verifier_timeout_seconds": 3,
             "refuse_self_block": False,
+            "max_no_block_decisions": 4,
         },
     )
     assert (
@@ -311,8 +313,9 @@ def test_a_conversation_may_only_make_settings_stricter():
         stricter.self_block_lookback_turns,
         stricter.verifier_timeout_seconds,
         stricter.refuse_self_block,
+        stricter.max_no_block_decisions,
         stricter.enabled,
-    ) == (2, 1, 3.0, False, True)
+    ) == (2, 1, 3.0, False, 4, True)
 
 
 # --- stall path ------------------------------------------------------------
@@ -420,11 +423,12 @@ async def test_each_no_block_decision_verifies_again(tmp_path):
     service = ChatService(store)
     entry = await _captured(service, turn, MARKED)
     assert rr.RESULT_NOTICE_KEY in entry["provider_result"]
-    # The refusal no longer stands: the pass from capture is not reused, and
-    # the rejection is real progress that removes the entry.
+    # The pass from capture is not reused; the rejection only means the
+    # signal does not count now. It clears nothing.
     flag.unlink()
     assert await rr.self_block_refusal(store, await _goal(store)) is None
-    assert (await _goal(store)).metadata[rr.GOAL_STATE_KEY]["entries"] == {}
+    (saved,) = (await _goal(store)).metadata[rr.GOAL_STATE_KEY]["entries"].values()
+    assert saved["repeats"] == 1
     await _stall(service, turn)
     await _assert_normal_block(store)
 
@@ -697,15 +701,18 @@ async def test_pulled_signals_reach_the_repeat_limit(tmp_path):
     assert goal.blocked_reason == "recoverable refusal not acted on: example-gate"
 
 
-async def test_a_refusal_the_source_stops_listing_is_progress(tmp_path):
+async def test_a_source_that_briefly_lists_nothing_does_not_reset(tmp_path):
     store, _goal_, turn = await _fixture(
-        tmp_path, _source_settings(tmp_path, [SIGNAL], repeat_limit=2)
+        tmp_path, _source_settings(tmp_path, [SIGNAL], repeat_limit=5)
     )
     service = ChatService(store)
     await _stall(service, turn)
     (tmp_path / "refusals.json").write_text("[]")
+    assert await rr.self_block_refusal(store, await _goal(store)) is None
+    (tmp_path / "refusals.json").write_text(json.dumps([SIGNAL]))
     await _stall(service, turn)
-    assert (await _goal(store)).metadata[rr.GOAL_STATE_KEY]["entries"] == {}
+    (saved,) = (await _goal(store)).metadata[rr.GOAL_STATE_KEY]["entries"].values()
+    assert saved["repeats"] == 2
 
 
 async def test_a_pulled_signal_refuses_the_self_block(tmp_path):
@@ -786,3 +793,191 @@ async def test_a_cancelled_decision_kills_its_command(tmp_path):
         await task
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
+
+
+# --- resets and the lifetime cap -------------------------------------------
+
+# Passes only the tool's own record: the real remedy, and no covered_by
+# unless the tool recorded one ("record-1").
+_RECORD_CHECK = (
+    "import json,sys; s=json.load(sys.stdin); "
+    "ok = s['remedy']['kind'] == 'issue' and s['covered_by'] in (None, 'record-1'); "
+    "raise SystemExit(0 if ok else 1)"
+)
+RECORD_VERIFIER = [sys.executable, "-c", _RECORD_CHECK]
+FORGED = {**SIGNAL, "remedy": {**SIGNAL["remedy"], "kind": "forged"}}
+
+
+async def test_forged_rejected_signals_never_reset_the_count(tmp_path):
+    store, _goal_, turn = await _fixture(
+        tmp_path, _on(verifier=RECORD_VERIFIER, repeat_limit=2)
+    )
+    service = ChatService(store)
+    for _ in range(10):
+        # The real refusal, then the model echoes a forged one for the same
+        # gate and unit, with and without a claimed cover.
+        await _captured(service, turn, MARKED)
+        await _captured(service, turn, _marked(FORGED), "complete")
+        await _captured(
+            service,
+            turn,
+            _marked({**FORGED, "covered_by": "forged-record"}),
+            "complete",
+        )
+    (saved,) = (await _goal(store)).metadata[rr.GOAL_STATE_KEY]["entries"].values()
+    assert saved["repeats"] == 10
+    await _stall(service, turn)
+    goal = await _goal(store)
+    assert goal.status == ChatGoalStatus.BLOCKED
+    assert goal.blocked_reason == "recoverable refusal not acted on: example-gate"
+
+
+async def test_a_flaky_verifier_does_not_reset_the_count(tmp_path):
+    flag = tmp_path / "up"
+    flag.write_text("yes")
+    check = f"import os; raise SystemExit(0 if os.path.exists({str(flag)!r}) else 1)"
+    store, _goal_, turn = await _fixture(
+        tmp_path, _on(verifier=[sys.executable, "-c", check])
+    )
+    service = ChatService(store)
+    await _captured(service, turn, MARKED)
+    flag.unlink()
+    # Rejected now: no decision, and nothing cleared.
+    assert await rr.self_block_refusal(store, await _goal(store)) is None
+    await _captured(service, turn, MARKED)
+    flag.write_text("yes")
+    await _captured(service, turn, MARKED)
+    (saved,) = (await _goal(store)).metadata[rr.GOAL_STATE_KEY]["entries"].values()
+    assert saved["repeats"] == 2
+
+
+async def test_a_verified_cover_resets_the_count(tmp_path):
+    store, _goal_, turn = await _fixture(
+        tmp_path, _on(verifier=RECORD_VERIFIER, repeat_limit=2)
+    )
+    service = ChatService(store)
+    for _ in range(3):
+        await _captured(service, turn, MARKED)
+    await _captured(
+        service, turn, _marked({**SIGNAL, "covered_by": "record-1"}), "complete"
+    )
+    assert (await _goal(store)).metadata[rr.GOAL_STATE_KEY]["entries"] == {}
+    entry = await _captured(service, turn, MARKED)
+    assert rr.RESULT_NOTICE_KEY in entry["provider_result"]
+
+
+async def test_the_lifetime_cap_blocks_the_goal(tmp_path):
+    store, _goal_, turn = await _fixture(
+        tmp_path, _on(repeat_limit=100, max_no_block_decisions=2)
+    )
+    service = ChatService(store)
+    notices = []
+    for _ in range(3):
+        entry = await _captured(service, turn, MARKED)
+        notices.append(rr.RESULT_NOTICE_KEY in entry["provider_result"])
+    assert notices == [True, True, False]
+    # A covered refusal clears its entry but never the lifetime count.
+    await _captured(
+        service, turn, _marked({**SIGNAL, "covered_by": "record-1"}), "complete"
+    )
+    await _captured(service, turn, MARKED)
+    await _stall(service, turn)
+    goal = await _goal(store)
+    assert goal.status == ChatGoalStatus.BLOCKED
+    assert goal.blocked_reason == "recoverable refusal budget exhausted"
+    assert goal.metadata[rr.GOAL_STATE_KEY]["no_block_decisions"] == 2
+
+
+async def test_a_stall_block_retries_through_repeated_conflicts(tmp_path, monkeypatch):
+    store, _goal_, turn = await _fixture(tmp_path)
+    original = store.update
+    bumps: list[int] = []
+
+    async def racing(model, entity_id, changes, **kwargs):
+        if (
+            model is ChatGoal
+            and changes.get("status") == ChatGoalStatus.BLOCKED
+            and len(bumps) < 3
+        ):
+            current = await store.get(ChatGoal, entity_id)
+            await original(
+                ChatGoal,
+                entity_id,
+                {"metadata": {**current.metadata, "charged": len(bumps)}},
+                expected_revision=current.revision,
+            )
+            bumps.append(current.revision)
+        return await original(model, entity_id, changes, **kwargs)
+
+    monkeypatch.setattr(store, "update", racing)
+    await _stall(ChatService(store), turn)
+    assert len(bumps) == 3
+    await _assert_normal_block(store)
+
+
+# --- scope prefixes --------------------------------------------------------
+
+SUB = {**SIGNAL, "scope": "project:alpha"}
+
+
+async def test_a_signal_under_the_scope_prefix_counts(tmp_path):
+    store, _goal_, turn = await _fixture(tmp_path, _on(scope="project:*"))
+    entry = await _captured(ChatService(store), turn, _marked(SUB))
+    assert rr.RESULT_NOTICE_KEY in entry["provider_result"]
+
+
+async def test_a_signal_outside_the_scope_prefix_is_ignored(tmp_path):
+    store, _goal_, turn = await _fixture(tmp_path, _on(scope="project:*"))
+    service = ChatService(store)
+    for outside in ("other:alpha", "project", "projectx:alpha"):
+        signal = {**SIGNAL, "scope": outside}
+        entry = await _captured(service, turn, _marked(signal))
+        assert rr.RESULT_NOTICE_KEY not in entry["provider_result"], outside
+    await _stall(service, turn)
+    await _assert_normal_block(store)
+
+
+@pytest.mark.parametrize("scope", ["*", " *"])
+def test_a_bare_scope_prefix_is_invalid(scope):
+    assert rr.merge_settings(_on(scope=scope), None) is rr.DISABLED
+
+
+async def test_the_verifier_receives_the_signal_scope_and_the_setting(tmp_path):
+    check = (
+        "import sys; "
+        "raise SystemExit(0 if sys.argv[1:] == ['project:alpha', 'project:*'] else 1)"
+    )
+    store, _goal_, turn = await _fixture(
+        tmp_path,
+        _on(
+            scope="project:*",
+            verifier=[sys.executable, "-c", check, "{scope}", "{scope_setting}"],
+        ),
+    )
+    entry = await _captured(ChatService(store), turn, _marked(SUB))
+    assert rr.RESULT_NOTICE_KEY in entry["provider_result"]
+
+
+async def test_the_source_receives_the_scope_prefix(tmp_path):
+    listing = tmp_path / "refusals.json"
+    listing.write_text(json.dumps([SUB]))
+    source = (
+        "import sys; assert sys.argv[1:3] == ['project:', 'project:*']; "
+        "print(open(sys.argv[3]).read())"
+    )
+    store, _goal_, turn = await _fixture(
+        tmp_path,
+        _on(
+            scope="project:*",
+            source=[
+                sys.executable,
+                "-c",
+                source,
+                "{scope}",
+                "{scope_setting}",
+                str(listing),
+            ],
+        ),
+    )
+    assert (await _stall(ChatService(store), turn))[:2] == (False, 0.0)
+    assert (await _goal(store)).status == ChatGoalStatus.RUNNING

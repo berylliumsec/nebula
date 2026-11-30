@@ -12375,6 +12375,8 @@ class ChatService:
             )
         return allowed, delay, remedy
 
+    _STALL_BLOCK_ATTEMPTS = 5
+
     async def _block_stalled_goal(
         self, goal: ChatGoal, attempts: int, *, reason: str | None = None
     ) -> None:
@@ -12386,11 +12388,12 @@ class ChatService:
             "or choose another model."
         )
         # Usage charges and refusal bookkeeping keep moving a running goal's
-        # revision, so the block is written on a fresh read and retried once.
-        # Only a goal that is no longer running, or is now run by another
-        # claim, was moved by someone else; theirs wins.
+        # revision, so the block is written on a fresh read, and a lost write
+        # reads again and retries, up to _STALL_BLOCK_ATTEMPTS times. Only a
+        # goal that is no longer running, or is now run by another claim, was
+        # moved by someone else; theirs wins.
         conflict: ConflictError | None = None
-        for _attempt in range(2):
+        for _attempt in range(self._STALL_BLOCK_ATTEMPTS):
             try:
                 latest = await self.store.get(ChatGoal, goal.id)
             except NotFoundError as exc:
@@ -14673,11 +14676,13 @@ class ChatService:
     async def _hook_denial_recoverable(
         self, turn: ChatTurn, hook_id: str, denials: dict[str, int]
     ) -> bool:
-        """Whether the project's refusal source keeps a denied turn routing.
+        """Whether a recoverable refusal keeps a denied turn routing.
 
         Reached only when repeated denials by one hook would stop the turn
-        and no captured signal applied. A verified pulled signal keeps the
-        turn going: the denial is not counted and the goal hears the remedy.
+        and the denial carried no counted signal. A refusal verified now
+        (captured earlier in the turn, or pulled from the project's source)
+        keeps the turn going, spending one of the goal's lifetime no-block
+        decisions: the denial is not counted and the goal hears the remedy.
         Any failure keeps today's stop.
         """
 
@@ -14688,8 +14693,12 @@ class ChatService:
             settings = await recoverable_refusal.load_settings(
                 self.store, goal.engagement_id, goal.session_id
             )
-            decision = await recoverable_refusal.pulled_decision(
-                self.store, goal, settings, turn_id=turn.id, since=turn.created_at
+            decision = await recoverable_refusal.current_decision(
+                self.store,
+                goal,
+                turn_ids=[turn.id],
+                settings=settings,
+                since=turn.created_at,
             )
         except Exception as exc:  # diagnostic-expected: the usual stop applies
             record_caught_exception(

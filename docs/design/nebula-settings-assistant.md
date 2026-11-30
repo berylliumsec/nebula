@@ -668,8 +668,10 @@ toward the repeated-denial stop, does not block the goal on repeated stalls,
 and refuses the agent's own goal block (never a block that waits on an
 operator action). The verifier must check a record the tool wrote itself and
 runs again before every decision. The same refusal repeated more than
-`repeat_limit` times (5 by default) without real progress blocks the goal as
-`recoverable refusal not acted on: <gate>`. For refusals inside commands Core
+`repeat_limit` times (5 by default) without a verified `covered_by` blocks
+the goal as `recoverable refusal not acted on: <gate>`, and a goal kept
+running more than `max_no_block_decisions` times (20 by default) blocks as
+`recoverable refusal budget exhausted`. For refusals inside commands Core
 never sees, such as a harness's own shell, a project `source` command lists
 recent refusals; Core asks it at a stall, self-block or repeated hook denial
 when no captured signal applies. Only the project enables the feature; a
