@@ -36,7 +36,7 @@ RECEIPTS_FILENAME = "nebula-public-commit-reviews.jsonl"
 MAX_POLICY_BYTES = 16 * 1024
 MAX_REVIEWERS = 4
 REVIEWER_KINDS = ("codex", "claude", "command")
-REVIEWER_KEYS = {"kind", "model", "reasoning_effort", "timeout_seconds", "argv", "label"}
+REVIEWER_KEYS = {"kind", "model", "reasoning_effort", "codex_home", "timeout_seconds", "argv", "label"}
 MAX_COMMAND_ARGS = 16
 # Parent agent sessions export these; inherited, they would change how a nested Claude runs
 # (CLAUDE_CODE_SIMPLE forces bare mode, which never reads the operator's sign-in).
@@ -141,6 +141,15 @@ def validate_reviewers(reviewers: object) -> list[dict]:
         effort = reviewer.get("reasoning_effort")
         if effort is not None and (reviewer["kind"] != "codex" or effort not in REASONING_EFFORTS):
             raise GuardError(f"Only a codex reviewer takes reasoning_effort, one of {list(REASONING_EFFORTS)}.")
+        codex_home = reviewer.get("codex_home")
+        if codex_home is not None and (
+            reviewer["kind"] != "codex"
+            or not isinstance(codex_home, str)
+            or not codex_home.startswith("/")
+            or len(codex_home) > 4096
+            or "\0" in codex_home
+        ):
+            raise GuardError("Only a codex reviewer takes codex_home, an absolute Codex home folder.")
         timeout = reviewer.get("timeout_seconds", TIMEOUT_SECONDS)
         if type(timeout) is not int or not 10 <= timeout <= 1800:
             raise GuardError("Reviewer timeout_seconds must be an integer from 10 to 1800.")
@@ -170,6 +179,7 @@ def validate_reviewers(reviewers: object) -> list[dict]:
             raise GuardError("Reviewer label must be 1-60 plain characters.")
         validated.append({
             "kind": reviewer["kind"], "model": model, "reasoning_effort": effort,
+            "codex_home": codex_home,
             "timeout_seconds": timeout,
             "argv": list(argv) if argv else None, "label": label,
         })
@@ -431,6 +441,9 @@ def run_reviewer(reviewer: dict, directory: Path, prompt: str, call: int = 0) ->
             command += ["-m", reviewer["model"]]
         if reviewer["reasoning_effort"]:
             command += ["-c", f'model_reasoning_effort="{reviewer["reasoning_effort"]}"']
+        if reviewer["codex_home"]:
+            # Another signed-in Codex account, such as a second login folder.
+            env["CODEX_HOME"] = reviewer["codex_home"]
         command.append("-")
     else:
         command = [

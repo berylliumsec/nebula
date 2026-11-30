@@ -36,7 +36,8 @@ repo = Path(os.environ['TEST_REPO'])
 prompt = sys.stdin.read()
 with (repo / '.git' / 'reviewer-calls.jsonl').open('a') as calls:
     calls.write(json.dumps({{'kind': KIND, 'args': args, 'prompt': prompt,
-                            'simple': os.environ.get('CLAUDE_CODE_SIMPLE')}}) + '\\n')
+                            'simple': os.environ.get('CLAUDE_CODE_SIMPLE'),
+                            'codex_home': os.environ.get('CODEX_HOME')}}) + '\\n')
 if os.environ.get('FAKE_' + KIND.upper()) == 'down':
     sys.exit(3)
 payload = json.loads(prompt.split('STAGED_COMMIT_DATA_JSON:\\n', 1)[1])
@@ -427,6 +428,16 @@ def test_codex_reasoning_effort_is_passed(repo: tuple[Path, dict[str, str]]) -> 
     assert call["args"][call["args"].index("-c") + 1] == 'model_reasoning_effort="low"'
 
 
+def test_codex_home_selects_another_codex_login(repo: tuple[Path, dict[str, str]]) -> None:
+    path, env = repo
+    write_config(path, {"reviewers": [{"kind": "codex", "codex_home": "/home/reviewer/.codex-2"}]})
+    (path / "note.txt").write_text("Public change\n")
+    git(path, "add", "note.txt")
+    assert run_guard(path, {**env, "CODEX_HOME": "/home/reviewer/.codex"}).returncode == 0
+    (call,) = reviewer_calls(path)
+    assert call["codex_home"] == "/home/reviewer/.codex-2"
+
+
 def test_every_reviewer_unavailable_blocks(repo: tuple[Path, dict[str, str]]) -> None:
     path, env = repo
     (path / "note.txt").write_text("Public change\n")
@@ -454,7 +465,8 @@ def test_local_config_orders_reviewers_and_sets_models(repo: tuple[Path, dict[st
     "reviewers",
     [[], [{"kind": "shell"}], [{"kind": "codex", "model": "--yolo"}], [{"kind": "codex", "argv": ["x"]}],
      [{"kind": "codex", "timeout_seconds": 1}], [{"kind": "codex", "reasoning_effort": "max"}],
-     [{"kind": "claude", "reasoning_effort": "low"}]],
+     [{"kind": "claude", "reasoning_effort": "low"}], [{"kind": "codex", "codex_home": "relative"}],
+     [{"kind": "claude", "codex_home": "/home/reviewer/.codex-2"}]],
 )
 def test_invalid_reviewer_config_blocks(repo: tuple[Path, dict[str, str]], reviewers: list) -> None:
     path, env = repo
