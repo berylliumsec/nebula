@@ -1534,7 +1534,7 @@ def _harness_goal_retryable_failure(error: BaseException) -> bool:
     Transient failures qualify: the vendor's process, pipe or socket ending
     mid-turn, an app-server that stopped answering or lost the turn, a torn
     connection, and a rate limit, connection failure or server fault the
-    vendor reports. Sign-in, spent quota, bad requests, context overflow,
+    vendor reports, and a full Core database pool. Sign-in, spent quota, bad requests, context overflow,
     policy denials, Nebula's own errors and anything unrecognised do not.
     Operator stops and Core shutdown never reach this check.
     """
@@ -1545,6 +1545,8 @@ def _harness_goal_retryable_failure(error: BaseException) -> bool:
         # A model refusal waits for the operator (model_refusal).
         return False
     if isinstance(error, (HarnessUnresponsiveError, HarnessTransportClosedError)):
+        return True
+    if isinstance(error, DatabaseBusyError):
         return True
     if isinstance(error, HarnessProviderError):
         return error.http_status in _RETRYABLE_STATUS_CODES
