@@ -1946,10 +1946,11 @@ def create_execution_kernel(
     from .harness_diagnostics import run_harness_one_shot
 
     async def review_on_harness(
-        profile: HarnessProfile, model: str, prompt: str
+        profile: HarnessProfile, model: str, prompt: str, **access: Any
     ) -> str:
-        # Butler's independent reviewer on a harness profile: one fresh,
-        # tool-free turn through the same adapters and memory controls.
+        # Butler's independent reviewer on a harness profile: one fresh turn
+        # through the same adapters and memory controls; tool-free unless the
+        # review asks for Butler's full access.
         return await run_harness_one_shot(
             profile,
             model,
@@ -1957,6 +1958,7 @@ def create_execution_kernel(
             credentials=harness_runtime.credential_store,
             adapter_factory=harness_runtime.adapter_factory,
             open_connection=harness_runtime._open_memory_managed,
+            **access,
         )
 
     set_review_harness_runner(review_on_harness)
