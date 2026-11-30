@@ -66,13 +66,19 @@ from .domain import (
 from .stored_entities import decode_stored
 from .storage import ConflictError, NebulaStore, NotFoundError
 from .tools import AnalysisTool, IdempotencyBehavior, ToolSpec
-from .work import WorkCheckIn, WorkCreate, WorkPatch, WorkService
+from .work import (
+    NEEDS_YOU_TITLE_PREFIX,
+    WorkCheckIn,
+    WorkCreate,
+    WorkPatch,
+    WorkService,
+)
 
 CREATE_TOOL = "nebula.supervisor.request_operator_action"
 LIST_TOOL = "nebula.supervisor.list_operator_actions"
 CLOSE_TOOL = "nebula.supervisor.close_operator_action"
 
-TITLE_PREFIX = "Needs you:"
+TITLE_PREFIX = NEEDS_YOU_TITLE_PREFIX
 PAYLOAD_FENCE = "nebula-operator-action"
 SCHEMA_VERSION = "nebula.operator-action/v1"
 # A board Cancel posts a Work check-in whose summary starts with this.

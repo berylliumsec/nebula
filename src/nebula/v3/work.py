@@ -77,6 +77,17 @@ def work_dedupe_item_id(engagement_id: str, dedupe_key: str) -> str:
 
 
 MAX_CHECK_IN_SUMMARY = 4_000
+# Work items with this title are operator action requests ("Needs you").
+NEEDS_YOU_TITLE_PREFIX = "Needs you:"
+NEEDS_YOU_REOPEN_REFUSAL = (
+    "This Needs-you request is closed, and an agent cannot reopen it. Post "
+    "progress on your own Work item; if the operator is needed again, open a "
+    "new request."
+)
+
+
+def is_needs_you_title(title: str) -> bool:
+    return title.strip().casefold().startswith(NEEDS_YOU_TITLE_PREFIX.casefold())
 
 
 class WorkCheckIn(NebulaModel):
@@ -1016,6 +1027,15 @@ class WorkService:
             ):
                 raise ConflictError("work item changed; read its current revision")
             status = "blocked" if data.blocker else (data.status or item.status)
+            if (
+                actor_kind == "agent"
+                and item.status == "done"
+                and status != "done"
+                and is_needs_you_title(item.title)
+            ):
+                # A goal that used a closed request as its progress log put it
+                # back on the operator's Needs-you list with nothing to do.
+                raise ConflictError(NEEDS_YOU_REOPEN_REFUSAL)
             stage = data.stage or item.stage
             update = (
                 WorkUpdate(

@@ -1212,3 +1212,65 @@ async def test_agent_roster_leaves_out_butler_check_chats(tmp_path):
     assert roster == {goal.id}
     activity = {item.session_id for item in await service.active_agents(project.id)}
     assert activity == {goal.id, butler.id}
+
+
+async def test_agent_check_in_cannot_reopen_a_closed_needs_you_request(tmp_path):
+    store = NebulaStore(tmp_path / "core.db")
+    project = await store.create(Engagement(name="Release planning"))
+    service = WorkService(store)
+    request = await service.create(
+        project.id,
+        WorkCreate(title="Needs you: approve the release order", status="blocked"),
+        actor_id="butler",
+    )
+    (
+        await service.check_in(
+            project.id,
+            request.id,
+            WorkCheckIn(summary="Operator action done", status="done"),
+            actor_kind="agent",
+            actor_id="butler",
+        )
+    )
+    with pytest.raises(ConflictError, match="cannot reopen"):
+        await service.check_in(
+            project.id,
+            request.id,
+            WorkCheckIn(summary="Goal resumed", status="in_progress"),
+            actor_kind="agent",
+            actor_id="goal-agent",
+        )
+    # A note that leaves it closed, and the operator reopening it, still work.
+    (
+        await service.check_in(
+            project.id,
+            request.id,
+            WorkCheckIn(summary="Follow-up recorded"),
+            actor_kind="agent",
+            actor_id="goal-agent",
+        )
+    )
+    assert (await service.get(project.id, request.id)).status == "done"
+    (
+        await service.check_in(
+            project.id,
+            request.id,
+            WorkCheckIn(summary="Reopening", status="in_progress"),
+            actor_kind="operator",
+            actor_id="operator",
+        )
+    )
+    assert (await service.get(project.id, request.id)).status == "in_progress"
+    # Ordinary items still reopen from an agent.
+    plain = await service.create(
+        project.id, WorkCreate(title="Ship notes", status="done"), actor_id="b"
+    )
+    (
+        await service.check_in(
+            project.id,
+            plain.id,
+            WorkCheckIn(summary="More to do", status="in_progress"),
+            actor_kind="agent",
+            actor_id="goal-agent",
+        )
+    )
