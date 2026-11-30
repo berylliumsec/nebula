@@ -12,6 +12,7 @@ from collections.abc import AsyncIterator, Callable
 import pytest
 
 from nebula.v3 import harnesses
+from nebula.v3.database import DatabaseBusyError
 from nebula.v3.chat_goals import ChatGoalService, GoalConversationCreate, GoalWrite
 from nebula.v3.domain import (
     ChatBackend,
@@ -147,6 +148,7 @@ def _drop() -> BaseException:
         ),
         (HarnessTransportError("Codex returned malformed JSON"), False),
         (HarnessTransportError("uncertain transport loss"), False),
+        (DatabaseBusyError("Database connection capacity is busy"), True),
         (RuntimeError("Nebula defect"), False),
         (OSError("No such file or directory"), False),
     ],
