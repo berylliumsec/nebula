@@ -11205,6 +11205,12 @@ class ChatService:
                                 or repeated_hook
                             )
                     prepared.turn = turn
+                    if repeated_hook is not None and (
+                        await self._hook_denial_recoverable(
+                            turn, repeated_hook, hook_denials
+                        )
+                    ):
+                        repeated_hook = None
                     if repeated_hook is not None:
                         # The queue never ran, so abandoning it is safe.
                         deviations = _ROUTING_DEVIATION_LIMIT
@@ -11552,6 +11558,10 @@ class ChatService:
                 denied_hook = _repeated_hook_denial(
                     hook_denials, entry.get("provider_result"), hook_refused_tools
                 )
+                if denied_hook is not None and (
+                    await self._hook_denial_recoverable(turn, denied_hook, hook_denials)
+                ):
+                    denied_hook = None
                 if denied_hook is not None:
                     # The model keeps rewording a command the same hook routes
                     # elsewhere. Stop as at the deviation limit; the queued
@@ -12315,7 +12325,7 @@ class ChatService:
         if attempts - _FINAL_ANSWER_RETRY_LIMIT >= _GOAL_FINAL_ANSWER_STALL_LIMIT:
             # Verified again now; a pass from capture time is not reused.
             decision = await recoverable_refusal.current_decision(
-                self.store, goal, turn_ids=[turn.id]
+                self.store, goal, turn_ids=[turn.id], since=turn.created_at
             )
             if decision is not None and decision.action == "continue":
                 # The stalls follow a refusal the tool called recoverable:
@@ -12327,6 +12337,10 @@ class ChatService:
                 )
                 self._recoverable_stall_remedies[turn.id] = decision.remedy
                 return False, 0.0
+            if decision is not None:
+                # Counting a pulled refusal saved the goal; block its newest
+                # revision rather than lose to that write.
+                goal = await self.store.get(ChatGoal, goal.id)
             (
                 await self._block_stalled_goal(
                     goal,
@@ -14596,6 +14610,42 @@ class ChatService:
         return await self._project_tool_bookkeeping(
             turn, sequence, status=status, approval_id=approval_id
         )
+
+    async def _hook_denial_recoverable(
+        self, turn: ChatTurn, hook_id: str, denials: dict[str, int]
+    ) -> bool:
+        """Whether the project's refusal source keeps a denied turn routing.
+
+        Reached only when repeated denials by one hook would stop the turn
+        and no captured signal applied. A verified pulled signal keeps the
+        turn going: the denial is not counted and the goal hears the remedy.
+        Any failure keeps today's stop.
+        """
+
+        if not turn.goal_id:
+            return False
+        try:
+            goal = await self.store.get(ChatGoal, turn.goal_id)
+            settings = await recoverable_refusal.load_settings(
+                self.store, goal.engagement_id, goal.session_id
+            )
+            decision = await recoverable_refusal.pulled_decision(
+                self.store, goal, settings, turn_id=turn.id, since=turn.created_at
+            )
+        except Exception as exc:  # diagnostic-expected: the usual stop applies
+            record_caught_exception(
+                "chat",
+                "chat.recoverable_refusal.pull_failed",
+                "Core could not ask the recoverable refusal source.",
+                exc,
+                stage="chat",
+            )
+            return False
+        if decision is None or decision.action != "continue":
+            return False
+        denials[hook_id] -= 1
+        await recoverable_refusal.reset_after_continue(self.store, goal, decision)
+        return True
 
     async def _capture_recoverable_refusals(
         self, turn: ChatTurn, entry: dict[str, Any]

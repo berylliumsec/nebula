@@ -21,7 +21,7 @@ import hashlib
 import json
 import os
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Iterable, Literal, Mapping
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -48,6 +48,8 @@ RESULT_NOTICE_KEY = "core_recoverable_refusal"
 # Fields a result may echo from the model call itself; never a source.
 _MODEL_WRITTEN_KEYS = frozenset({"arguments", "tool_input", "input"})
 _MAX_SIGNALS_PER_RESULT = 8
+_MAX_PULLED_SIGNALS = 50
+_SOURCE_OUTPUT_BYTES = 1_000_000
 _MAX_WALK_NODES = 2_000
 _MAX_WALK_DEPTH = 8
 _MAX_GOAL_ENTRIES = 20
@@ -176,6 +178,12 @@ class RecoverableRefusalSettings(BaseModel):
     # JSON, the configured scope and the goal id; the signal JSON is also
     # written to stdin. Exit 0 confirms. Read from the project only.
     verifier: list[str] | None = Field(default=None, min_length=1, max_length=32)
+    # argv template run without a shell that lists recent refusals the
+    # project's own tooling recorded, for refusals inside commands Core never
+    # sees (a harness's own shell). "{scope}", "{goal_id}" and "{since}" (ISO
+    # UTC) are replaced. It prints a JSON array of v1 signals on stdout and
+    # shares the verifier's timeout. Read from the project only.
+    source: list[str] | None = Field(default=None, min_length=1, max_length=32)
     verifier_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
     # Refuse the agent's own goal block while a recent refusal is unresolved.
     refuse_self_block: bool = True
@@ -241,6 +249,93 @@ async def load_settings(
     return merge_settings(project, session)
 
 
+async def _run(
+    argv: list[str],
+    *,
+    stdin: bytes,
+    timeout: float,
+    event_code: str,
+    message: str,
+) -> tuple[int, bytes, bytes] | None:
+    """Run one configured command without a shell; None when it did not finish."""
+
+    process = None
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env={
+                key: value
+                for key, value in os.environ.items()
+                if key in {"PATH", "HOME", "LANG"}
+            },
+        )
+        stdout, stderr = await asyncio.wait_for(
+            process.communicate(stdin), timeout=timeout
+        )
+    except (OSError, ValueError, asyncio.TimeoutError) as exc:
+        if process is not None and process.returncode is None:
+            try:
+                process.kill()
+                await process.wait()
+            except ProcessLookupError:  # diagnostic-expected: it already exited
+                pass
+        record_caught_exception("chat", event_code, message, exc, stage="chat")
+        return None
+    return int(process.returncode or 0), stdout, stderr
+
+
+async def pull_signals(
+    settings: RecoverableRefusalSettings, *, goal_id: str, since: datetime
+) -> list[RecoverableRefusal]:
+    """Verified signals the project's ``source`` reports for this goal now.
+
+    Only signals for the project's configured scope are kept, and each is
+    verified right here. A missing scope or source, a failed or timed out
+    command, output that is not a JSON array, or a malformed signal yields
+    nothing, so Core behaves as it would without the feature.
+    """
+
+    if not settings.enabled or not settings.source or settings.scope is None:
+        return []
+    stamp = since.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    values = {"{scope}": settings.scope, "{goal_id}": goal_id, "{since}": stamp}
+
+    def fill(part: str) -> str:
+        for placeholder, value in values.items():
+            part = part.replace(placeholder, value)
+        return part
+
+    ran = await _run(
+        [fill(part) for part in settings.source],
+        stdin=b"",
+        timeout=settings.verifier_timeout_seconds,
+        event_code="chat.recoverable_refusal.source_failed",
+        message="The recoverable refusal source did not finish; nothing was pulled.",
+    )
+    if ran is None or ran[0] != 0 or len(ran[1]) > _SOURCE_OUTPUT_BYTES:
+        return []
+    try:
+        listed = json.loads(ran[1])
+    except (
+        ValueError,
+        RecursionError,
+    ):  # diagnostic-expected: unreadable output pulls nothing
+        return []
+    if not isinstance(listed, list):
+        return []
+    pulled: list[RecoverableRefusal] = []
+    for item in listed[:_MAX_PULLED_SIGNALS]:
+        signal = parse_signal(item) if isinstance(item, dict) else None
+        if signal is None or signal.scope != settings.scope:
+            continue
+        if await verify_signal(settings, signal, goal_id=goal_id):
+            pulled.append(signal)
+    return pulled
+
+
 async def verify_signal(
     settings: RecoverableRefusalSettings,
     signal: RecoverableRefusal,
@@ -285,39 +380,17 @@ async def verify_signal(
         return part
 
     argv = [fill(part) for part in settings.verifier]
-    process = None
-    try:
-        process = await asyncio.create_subprocess_exec(
-            *argv,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env={
-                key: value
-                for key, value in os.environ.items()
-                if key in {"PATH", "HOME", "LANG"}
-            },
-        )
-        _stdout, stderr = await asyncio.wait_for(
-            process.communicate(payload.encode("utf-8")),
-            timeout=settings.verifier_timeout_seconds,
-        )
-    except (OSError, ValueError, asyncio.TimeoutError) as exc:
-        if process is not None and process.returncode is None:
-            try:
-                process.kill()
-                await process.wait()
-            except ProcessLookupError:  # diagnostic-expected: it already exited
-                pass
-        record_caught_exception(
-            "chat",
-            "chat.recoverable_refusal.verifier_failed",
-            "The recoverable refusal verifier did not finish; the signal does not count.",
-            exc,
-            stage="chat",
-        )
+    ran = await _run(
+        argv,
+        stdin=payload.encode("utf-8"),
+        timeout=settings.verifier_timeout_seconds,
+        event_code="chat.recoverable_refusal.verifier_failed",
+        message="The recoverable refusal verifier did not finish; the signal does not count.",
+    )
+    if ran is None:
         return False
-    if process.returncode != 0:
+    returncode, _stdout, stderr = ran
+    if returncode != 0:
         record_diagnostic(
             "info",
             "chat",
@@ -327,7 +400,7 @@ async def verify_signal(
             stage="chat",
             metadata={
                 "gate": signal.gate[:200],
-                "exit_code": process.returncode,
+                "exit_code": returncode,
                 "stderr": stderr[:_VERIFIER_OUTPUT_BYTES].decode("utf-8", "ignore")[
                     :500
                 ],
@@ -421,6 +494,8 @@ def decide(
         for entry in entries.values()
         if isinstance(entry, Mapping)
         and entry_unresolved(state, entry)
+        # A pulled refusal is asked for again (and counted) at each decision.
+        and entry.get("origin") != "source"
         and wanted.intersection(entry.get("turn_ids") or ())
     ]
     if not candidates:
@@ -508,6 +583,22 @@ async def capture(
     ]
     if not verified:
         return None
+    return await _record(
+        store, turn.goal_id, turn.id, verified, settings, origin="capture"
+    )
+
+
+async def _record(
+    store: Any,
+    goal_id: str,
+    turn_id: str,
+    verified: list[RecoverableRefusal],
+    settings: RecoverableRefusalSettings,
+    *,
+    origin: Literal["capture", "source"],
+) -> CaptureOutcome | None:
+    """Count verified signals on the goal and tell the supervisor."""
+
     now = utc_now()
     stamp = now.isoformat()
     outcome = CaptureOutcome(honoured=[], exhausted=[], entries={})
@@ -525,8 +616,8 @@ async def capture(
             fresh = not previous or not entry_unresolved(state, previous)
             repeats = 1 if fresh else int(previous.get("repeats") or 0) + 1
             turn_ids = [] if fresh else list(previous.get("turn_ids") or [])
-            if turn.id not in turn_ids:
-                turn_ids.append(turn.id)
+            if turn_id not in turn_ids:
+                turn_ids.append(turn_id)
             entries[signal.key] = {
                 "signal": signal.as_signal(),
                 "first_seen_at": stamp if fresh else previous.get("first_seen_at"),
@@ -534,6 +625,7 @@ async def capture(
                 "repeats": repeats,
                 "turn_ids": turn_ids[-_MAX_TURN_IDS:],
                 "verified": True,
+                "origin": origin,
             }
             if fresh:
                 first_sightings.append(signal)
@@ -556,7 +648,7 @@ async def capture(
         }
 
     try:
-        goal = await revise_latest(store, ChatGoal, turn.goal_id, plan)
+        goal = await revise_latest(store, ChatGoal, goal_id, plan)
     except NotFoundError:  # diagnostic-expected: the goal was removed
         return None
 
@@ -565,13 +657,27 @@ async def capture(
         for signal in verified
     ]
     for signal in first_sightings:
-        await emit_event(store, goal, signal, turn_id=turn.id, stage="captured")
+        await emit_event(
+            store,
+            goal,
+            signal,
+            turn_id=turn_id,
+            stage="captured" if origin == "capture" else "pulled",
+            origin=origin,
+        )
     for signal in outcome.exhausted:
         if (
             outcome.entries.get(signal.key, {}).get("repeats")
             == settings.repeat_limit + 1
         ):
-            await emit_event(store, goal, signal, turn_id=turn.id, stage="not_acted_on")
+            await emit_event(
+                store,
+                goal,
+                signal,
+                turn_id=turn_id,
+                stage="not_acted_on",
+                origin=origin,
+            )
     return outcome
 
 
@@ -620,7 +726,8 @@ async def emit_event(
     signal: RecoverableRefusal,
     *,
     turn_id: str | None,
-    stage: Literal["captured", "not_acted_on", "self_block_refused"],
+    stage: Literal["captured", "pulled", "not_acted_on", "self_block_refused"],
+    origin: str = "capture",
 ) -> None:
     """Tell the supervisor: a project event it can query and open a case on."""
 
@@ -649,6 +756,9 @@ async def emit_event(
         )[:500],
         metrics={
             "stage": stage,
+            # "capture": Core recorded it in a tool result or hook output;
+            # "source": Core pulled it from the project's refusal source.
+            "origin": origin,
             "gate": signal.gate[:200],
             "scope": signal.scope[:200],
             "unit": signal.unit[:200],
@@ -669,7 +779,8 @@ async def emit_event(
                 payload=payload,
                 idempotency_key=(
                     f"recoverable-refusal:{goal.id}:{signal.key}:{stage}:"
-                    f"{turn_id or ''}"
+                    f"{origin}:{turn_id or ''}:"
+                    f"{utc_now().isoformat() if origin == 'source' else ''}"
                 ),
                 now=utc_now(),
             )
@@ -691,8 +802,13 @@ async def current_decision(
     *,
     turn_ids: Iterable[str],
     settings: RecoverableRefusalSettings | None = None,
+    since: datetime | None = None,
 ) -> RefusalDecision | None:
     """``decide``, with the refusal verified again at the moment of deciding.
+
+    When no captured signal applies and ``since`` is given, the project's
+    ``source`` is asked for refusals since then (see ``pulled_decision``);
+    the first of ``turn_ids`` is the turn the pulled signal is counted on.
 
     A pass from capture time is never reused: the signal's scope and the
     verifier are checked again now, and any failure means no decision, so
@@ -701,13 +817,59 @@ async def current_decision(
 
     if settings is None:
         settings = await load_settings(store, goal.engagement_id, goal.session_id)
+    turn_ids = list(turn_ids)
     decision = decide(goal, settings, turn_ids=turn_ids)
-    if decision is None:
+    if decision is not None:
+        signal = parse_signal(decision.entry.get("signal"))
+        if signal is not None and await verify_signal(
+            settings, signal, goal_id=goal.id
+        ):
+            return decision
+    if since is None or not turn_ids:
         return None
-    signal = parse_signal(decision.entry.get("signal"))
-    if signal is None or not await verify_signal(settings, signal, goal_id=goal.id):
+    try:
+        return await pulled_decision(
+            store, goal, settings, turn_id=turn_ids[0], since=since
+        )
+    except Exception as exc:  # diagnostic-expected: the usual decision applies
+        record_caught_exception(
+            "chat",
+            "chat.recoverable_refusal.pull_failed",
+            "Core could not ask the recoverable refusal source.",
+            exc,
+            stage="chat",
+        )
         return None
-    return decision
+
+
+async def pulled_decision(
+    store: Any,
+    goal: ChatGoal,
+    settings: RecoverableRefusalSettings,
+    *,
+    turn_id: str,
+    since: datetime,
+) -> RefusalDecision | None:
+    """Ask the project's ``source`` when no captured signal applies.
+
+    One verified signal is enough. It is counted on the goal like a captured
+    one (keyed by gate and unit in the configured scope), so repeated pulls
+    reach the repeat limit and the normal block.
+    """
+
+    pulled = await pull_signals(settings, goal_id=goal.id, since=since)
+    if not pulled:
+        return None
+    outcome = await _record(
+        store, goal.id, turn_id, pulled[:1], settings, origin="source"
+    )
+    if outcome is None:
+        return None
+    entry = outcome.entries.get(pulled[0].key)
+    if entry is None:
+        return None
+    action: Literal["continue", "block"] = "block" if outcome.exhausted else "continue"
+    return RefusalDecision(action, dict(entry))
 
 
 async def self_block_refusal(store: Any, goal: ChatGoal) -> str | None:
@@ -729,7 +891,11 @@ async def self_block_refusal(store: Any, goal: ChatGoal) -> str | None:
         newest_first=True,
     )
     decision = await current_decision(
-        store, goal, turn_ids=[turn.id for turn in turns], settings=settings
+        store,
+        goal,
+        turn_ids=[turn.id for turn in turns],
+        settings=settings,
+        since=min((turn.created_at for turn in turns), default=None),
     )
     if decision is None or decision.action != "continue":
         return None
@@ -741,6 +907,7 @@ async def self_block_refusal(store: Any, goal: ChatGoal) -> str | None:
             signal,
             turn_id=turns[0].id if turns else None,
             stage="self_block_refused",
+            origin=str(decision.entry.get("origin") or "capture"),
         )
     return (
         "Core refused to block this goal: a tool reported that its refusal is "

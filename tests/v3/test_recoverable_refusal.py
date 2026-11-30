@@ -433,3 +433,118 @@ async def test_a_harness_goal_block_is_refused_while_a_refusal_is_recoverable(
         assert goal.blocked_reason != "Tool refused"
     finally:
         await runtime.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# Pulled signals: the project's source reports refusals Core never captured.
+# ---------------------------------------------------------------------------
+
+_SOURCE = (
+    "import json,sys; "
+    "assert sys.argv[1:3] == ['project', 'goal-1'] and sys.argv[3].endswith('Z'); "
+    "print(open(sys.argv[4]).read())"
+)
+
+
+def _source_settings(tmp_path, signals, *, verifier_exit=0, **extra) -> dict:
+    listing = tmp_path / "refusals.json"
+    listing.write_text(json.dumps(signals))
+    return {
+        "enabled": True,
+        "scope": "project",
+        "source": [
+            sys.executable,
+            "-c",
+            _SOURCE,
+            "{scope}",
+            "{goal_id}",
+            "{since}",
+            str(listing),
+        ],
+        "verifier": [
+            sys.executable,
+            "-c",
+            f"raise SystemExit({verifier_exit})",
+            "{scope}",
+            "{signal_json}",
+        ],
+        **extra,
+    }
+
+
+PULLED = {**SIGNAL, "scope": "project"}
+
+
+async def test_a_verified_pulled_signal_keeps_a_stalled_goal_running(tmp_path):
+    store, _goal, turn = await _fixture(tmp_path, _source_settings(tmp_path, [PULLED]))
+    service = ChatService(store)
+    assert await _stall(service, turn) == (False, 0.0)
+    goal = await store.get(ChatGoal, "goal-1")
+    assert goal.status == ChatGoalStatus.RUNNING
+    assert "tool issue open --unit unit-7" in goal.guidance_changes[-1].summary
+    (entry,) = goal.metadata[rr.GOAL_STATE_KEY]["entries"].values()
+    assert entry["origin"] == "source"
+    metrics = [
+        e.payload["metrics"]
+        for e in await store.replay_operation_events(project_stream_id("project"))
+        if e.event_type == rr.EVENT_TYPE
+    ]
+    assert [(m["stage"], m["origin"]) for m in metrics] == [("pulled", "source")]
+
+
+async def test_a_pulled_signal_for_another_scope_is_ignored(tmp_path):
+    other = {**SIGNAL, "scope": "other-project"}
+    store, _goal, turn = await _fixture(tmp_path, _source_settings(tmp_path, [other]))
+    await _stall(ChatService(store), turn)
+    goal = await store.get(ChatGoal, "goal-1")
+    assert goal.status == ChatGoalStatus.BLOCKED
+    assert "no answer" in (goal.blocked_reason or "")
+
+
+async def test_a_failing_source_means_the_old_behaviour(tmp_path):
+    settings = _source_settings(tmp_path, [PULLED])
+    settings["source"] = [sys.executable, "-c", "raise SystemExit(2)"]
+    store, _goal, turn = await _fixture(tmp_path, settings)
+    await _stall(ChatService(store), turn)
+    goal = await store.get(ChatGoal, "goal-1")
+    assert goal.status == ChatGoalStatus.BLOCKED
+    assert "no answer" in (goal.blocked_reason or "")
+
+
+async def test_a_pulled_signal_the_verifier_rejects_has_no_effect(tmp_path):
+    store, goal, turn = await _fixture(
+        tmp_path, _source_settings(tmp_path, [PULLED], verifier_exit=1)
+    )
+    assert await rr.self_block_refusal(store, goal) is None
+    await _stall(ChatService(store), turn)
+    goal = await store.get(ChatGoal, "goal-1")
+    assert goal.status == ChatGoalStatus.BLOCKED
+    assert rr.GOAL_STATE_KEY not in goal.metadata
+
+
+async def test_pulled_signals_reach_the_repeat_limit(tmp_path):
+    store, _goal, turn = await _fixture(
+        tmp_path, _source_settings(tmp_path, [PULLED], repeat_limit=2)
+    )
+    service = ChatService(store)
+    for _ in range(2):
+        await _stall(service, turn)
+        assert (await store.get(ChatGoal, "goal-1")).status == ChatGoalStatus.RUNNING
+    await _stall(service, turn)
+    goal = await store.get(ChatGoal, "goal-1")
+    assert goal.status == ChatGoalStatus.BLOCKED
+    assert goal.blocked_reason == "recoverable refusal not acted on: lane-gate"
+
+
+async def test_a_pulled_signal_refuses_the_self_block(tmp_path):
+    store, goal, _turn = await _fixture(tmp_path, _source_settings(tmp_path, [PULLED]))
+    refused = await rr.self_block_refusal(store, goal)
+    assert refused is not None and "tool issue open --unit unit-7" in refused
+
+
+async def test_a_pulled_signal_keeps_repeated_hook_denials_routing(tmp_path):
+    store, _goal, turn = await _fixture(tmp_path, _source_settings(tmp_path, [PULLED]))
+    service = ChatService(store)
+    denials = {"guard": 3}
+    assert await service._hook_denial_recoverable(turn, "guard", denials) is True
+    assert denials == {"guard": 2}

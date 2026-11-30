@@ -90,11 +90,41 @@ scope, unit, remedy, `covered_by`, first and last time seen, repeats, turns).
   resolves the goal's earlier refusals. The next signal for the same unit
   starts a new count.
 
+## Pulled signals (`source`)
+
+Many refusals happen inside commands an agent harness runs in its own shell,
+where Core never sees the output. A project can name a `source` command that
+lists the refusals its own tooling recorded. Core asks it only at a decision
+point, and only when no captured signal applies:
+
+- a stall that would block the goal (`{since}` is the start of the turn);
+- the agent's own goal block (`{since}` is the start of the oldest of the
+  last `self_block_lookback_turns` turns);
+- repeated denials by one project hook that would stop the turn (`{since}` is
+  the start of the turn).
+
+The command runs without a shell, with `{scope}`, `{goal_id}` and `{since}`
+(ISO 8601 UTC, for example `2026-01-01T00:00:00Z`) filled in, and must print a
+JSON array of v1 signals on stdout within `verifier_timeout_seconds`. Core
+parses each element strictly, keeps only signals whose `scope` equals the
+project's configured `scope` (a project without a `scope` pulls nothing), and
+runs the `verifier` on each, right then. One verified signal is enough to take
+the no-block path. A failed or timed out command, output that is not a JSON
+array, or no verified signal means today's behaviour.
+
+A pulled signal is counted on the goal like a captured one, keyed by gate and
+unit within the configured scope, with `origin: "source"`. It is asked for
+again, and counted again, at each decision, so a refusal that keeps coming back
+reaches `repeat_limit` and the normal block. For a hook-denial stop, the remedy
+reaches the agent as a guidance change on the goal.
+
 ## Supervisor visibility
 
 Core appends a project event `goal.recoverable_refusal` with the gate, scope,
-unit, remedy and `covered_by`, and the stage: `captured` (first sighting),
-`not_acted_on` (the repeat limit was passed) or `self_block_refused`. Butler
+unit, remedy and `covered_by`, the stage, `captured` (first sighting in a
+tool result), `pulled` (first sighting from `source`), `not_acted_on` (the
+repeat limit was passed) or `self_block_refused`, and the `origin`: `capture`
+when Core recorded the signal itself, `source` when it was pulled. Butler
 takes the event up immediately and can open the remedy on the goal's behalf.
 Butler's goal hygiene does not auto-resume a goal blocked as
 `recoverable refusal not acted on`, and its stuck-turn recovery does not stop
@@ -103,14 +133,15 @@ a turn that saw an unresolved refusal within its stuck threshold.
 ## Settings
 
 Set `recoverable_refusal` in a project's metadata. A conversation's metadata may
-override every key except `scope` and `verifier`.
+override every key except `scope`, `verifier` and `source`.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `enabled` | `false` | Turn the feature on. |
 | `scope` | none | The scope this project's goals belong to. Signals for another scope never count. Project only. |
 | `verifier` | none | argv template run without a shell. In any element, `{signal_json}` (or `{signal}`) becomes the signal JSON, `{scope}` the configured `scope`, and `{goal_id}` the goal's id. The signal JSON is also written to stdin. Exit 0 confirms. Project only. The verifier gets only `PATH`, `HOME` and `LANG` from Core's environment. |
-| `verifier_timeout_seconds` | `10` | Up to 60. |
+| `source` | none | argv template run without a shell. `{scope}`, `{goal_id}` and `{since}` (ISO UTC) are filled in. Prints a JSON array of v1 signals on stdout. Asked only at decision points when no captured signal applies. Project only. |
+| `verifier_timeout_seconds` | `10` | Up to 60. Applies to `verifier` and `source`. |
 | `refuse_self_block` | `true` | Refuse the agent's own goal block. |
 | `self_block_lookback_turns` | `3` | How many of the goal's latest turns the self-block check reads. |
 | `repeat_limit` | `5` | Repeats of one refusal without progress before the normal block applies. |
@@ -126,6 +157,8 @@ curl -X PATCH "$CORE/api/v1/engagements/$PROJECT" \
   -d '{"expected_revision": 12, "changes": {"metadata": {
         "...": "existing keys",
         "recoverable_refusal": {"enabled": true, "scope": "my-scope",
+                                "source": ["/usr/local/bin/refusal-list",
+                                           "--scope", "{scope}", "--since", "{since}"],
                                 "verifier": ["/usr/local/bin/refusal-verify",
                                              "--scope", "{scope}", "--goal", "{goal_id}",
                                              "{signal_json}"]}}}}'

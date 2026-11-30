@@ -668,7 +668,10 @@ repeated stalls, and refuses the agent's own goal block. The same refusal
 repeated more than `repeat_limit` times (5 by default) without progress
 blocks the goal as `recoverable refusal not acted on: <gate>`. An optional
 project `scope` rejects signals for another scope, and an optional project
-`verifier` command must confirm each signal again before every decision. The feature is off by
+`verifier` command must confirm each signal again before every decision.
+For refusals inside commands Core never sees, such as a harness's own shell,
+a project `source` command lists recent refusals; Core asks it at a stall,
+self-block or repeated hook denial when no captured signal applies. The feature is off by
 default; there is no Settings screen for it. See
 [Recoverable refusals](recoverable-refusals.md) for the schema, every key and
 how to enable it for one project.
