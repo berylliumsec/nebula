@@ -553,6 +553,8 @@ class ExecutionSQLScope:
                 "memory_budget_audit",
                 "project_view_leases",
                 "project_admission_holds",
+                "state_audit_observations",
+                "state_audit_workers",
             }:
                 raise CoordinationConflict(
                     "execution workers cannot mutate host coordination state"
