@@ -17,7 +17,11 @@ from nebula.v3.database import Database, EntityRow, ProjectHandoffRow
 from nebula.v3.database_pool import PoolSettings
 from nebula.v3.domain import ChatTurn, Engagement, ProviderProfile, utc_now
 from nebula.v3.execution_scope import ReadOnlyExecutionWrite, execution_context
-from nebula.v3.runtime_coordination import LeaseLost, RuntimeCoordination
+from nebula.v3.runtime_coordination import (
+    CoordinationConflict,
+    LeaseLost,
+    RuntimeCoordination,
+)
 from nebula.v3.runtime_work_batches import RuntimeWorkBatches
 from nebula.v3.storage import NebulaStore, NotFoundError
 from tests.v3.test_deployment_lifecycle import host as host
@@ -426,7 +430,20 @@ async def test_handoff_waits_for_an_in_flight_source_write(host, location):
                 await asyncio.wait_for(target_store.list_entities(Engagement), SETTLE)
                 == []
             )
-        moved = await asyncio.wait_for(transfer, SETTLE)
+        # The write committed after the transfer's snapshot, so that transfer
+        # refuses its stale checkpoint (#1114) and moves nothing: the source
+        # keeps the project and its fencing token, and the write is kept.
+        with pytest.raises(CoordinationConflict):
+            await asyncio.wait_for(transfer, SETTLE)
+        assert (await control.get(Engagement, "one")).description == "from source"
+        with execution_context(lease):
+            assert (
+                await source_store.get(Engagement, "one")
+            ).description == "from source"
+        # The source checkpoints again, as it does each second while a handoff
+        # is pending, and the supervisor's retry moves the project with it.
+        await coordinator.checkpoint(lease, checkpoint={}, blockers=[])
+        moved = await asyncio.wait_for(coordinator.transfer("one"), SETTLE)
         assert (moved.runtime_id, moved.fencing_token) == (
             target,
             lease.fencing_token + 1,
