@@ -15331,6 +15331,12 @@ class HarnessRuntimeService:
             )
         async with AsyncExitStack() as held_locks:
             await held_locks.enter_async_context(lock)
+            from .harness_runtime_resources import harness_turn_resource
+
+            # Durable proof that this turn runs here, closed on every exit.
+            resource = await held_locks.enter_async_context(
+                harness_turn_resource(self, turn)
+            )
             from .harness_hooks import (
                 HarnessHookBlocked,
                 finish_terminal_hooks,
@@ -15503,6 +15509,7 @@ class HarnessRuntimeService:
                     )
                 )
                 return
+            await resource.record_vendor_process(connection)
             active = _ActiveTurn(
                 turn_id=turn.id,
                 connection=connection,
@@ -16540,7 +16547,16 @@ class HarnessRuntimeService:
             await self.startup_complete.wait()
         if not await self._wait_while_held(run_id):
             return
+        from .harness_runtime_resources import (
+            begin_mission_run_resource,
+            close_resource,
+        )
+
+        run_resource = None
         try:
+            run_resource = await begin_mission_run_resource(
+                self, await self.store.get(AgentRun, run_id)
+            )
             run = await self.store.get(AgentRun, run_id)
             first_turn = await self.store.get(HarnessTurn, turn_ids[0])
             raw_context = first_turn.metadata.get("diagnostic_context")
@@ -16596,6 +16612,7 @@ class HarnessRuntimeService:
                     )
                 )
         finally:
+            await close_resource(run_resource)
             self._mission_tasks.pop(run_id, None)
             latest = await self.store.get(AgentRun, run_id)
             if latest.status == RunStatus.COMPLETE and not self._closed:
