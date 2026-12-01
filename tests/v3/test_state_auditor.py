@@ -267,3 +267,57 @@ async def test_a_running_goal_needs_live_work_unless_its_project_is_held(host):
             await session.get(StateAuditObservationRow, ("goal", "stalled-goal"))
             is None
         )
+
+
+async def test_many_violations_log_one_error_line_per_kind_and_project(
+    host, monkeypatch
+):
+    coordinator, store = host
+    runtime_id = await worker(host, "v1")
+    await coordinator.coordination.claim_project("one", runtime_id)
+    await store.create(
+        ChatSession(
+            id="chat",
+            engagement_id="one",
+            title="Synthetic chat",
+            model="synthetic-model",
+            provider_profile_id="synthetic-provider",
+        )
+    )
+    await store.create(_turn("settled", ChatTurnStatus.COMPLETE))
+    for index in range(7):
+        await store.create(_call(f"orphan-{index}", "settled"))
+    lines = []
+
+    def record(level, _feature, code, _message, **fields):
+        lines.append((level, code, fields.get("metadata") or {}))
+
+    monkeypatch.setattr("nebula.v3.state_auditor.record_diagnostic", record)
+
+    async def worker_status(_identity, _timeout):
+        return {"state": "ready"}
+
+    auditor = StateAuditor(
+        coordinator.database, worker_status=worker_status, grace_seconds=0
+    )
+    report = await auditor.run_pass()
+    assert len(report.reported) == 7
+    errors = [meta for level, _code, meta in lines if level == "error"]
+    assert [(meta["claim_kind"], meta["violations"]) for meta in errors] == [
+        ("tool_call", 7)
+    ]
+    assert len(errors[0]["sample_entity_ids"]) == 5
+    assert {code for level, code, _meta in lines if level == "debug"} == {
+        "runtime.state_audit.violation_entity"
+    }
+    async with coordinator.database.session() as session:
+        rows = list(await session.scalars(select(StateAuditObservationRow)))
+    assert len(rows) == 7 and all(row.reported_at_ms is not None for row in rows)
+
+    # Already reported: a later pass, even by a restarted auditor, logs nothing.
+    lines.clear()
+    again = await StateAuditor(
+        coordinator.database, worker_status=worker_status, grace_seconds=0
+    ).run_pass()
+    assert again.reported == []
+    assert [line for line in lines if line[0] in {"error", "debug"}] == []

@@ -33,8 +33,10 @@ status has no projection yet).
 
 Durable observations live in ``state_audit_observations``. Grace runs from
 ``first_seen_at_ms``; an observation is replaced only when the claim's proof
-inputs or outcome change, never on a revision bump. A violation past its
-grace is recorded once at error level with its evidence.
+inputs or outcome change, never on a revision bump. Violations past their
+grace are reported once each (``reported_at_ms``), as one error line per
+claim kind and project with the count and sample IDs; each entity's evidence
+goes to debug level.
 """
 
 from __future__ import annotations
@@ -68,7 +70,7 @@ from .database import (
     StateAuditWorkerRow,
 )
 from .diagnostics import record_caught_exception, record_diagnostic
-from .query_predicates import open_claim_row
+from .query_predicates import open_claim_row, payload_key_text
 
 PROVEN, UNKNOWN, VIOLATION = "proven", "unknown", "violation"
 CLAIM_KINDS = ("project_execution", "provider_turn", "chat_turn", "tool_call", "goal")
@@ -76,6 +78,10 @@ CLAIM_KINDS = ("project_execution", "provider_turn", "chat_turn", "tool_call", "
 DEFAULT_INTERVAL_SECONDS = 30
 DEFAULT_GRACE_SECONDS = 120
 STATUS_TIMEOUT_SECONDS = 2.0
+# An unchanged observation refreshes last_seen_at_ms at most this often.
+LAST_SEEN_REFRESH_MS = 5 * 60_000
+# Sample entity IDs carried by one violation summary line.
+VIOLATION_SAMPLES = 5
 
 # Claim kinds whose entities cannot be listed from an index yet, and why. A
 # kind listed here is reported once per pass instead of per entity.
@@ -814,9 +820,19 @@ class StateAuditor:
         turn_claims: Mapping[str, Claim],
         active_status: Mapping[str, str],
     ) -> list[Claim]:
+        # Only the fields a verdict needs: projected columns, plus two
+        # top-level payload strings selected (never filtered) so a call's
+        # arguments and result are not loaded.
         rows = list(
             await session.execute(
-                select(EntityRow.id, EntityRow.payload).where(
+                select(
+                    EntityRow.id,
+                    EntityRow.tool_call_origin,
+                    EntityRow.tool_call_harness_turn_id,
+                    EntityRow.chat_session_id,
+                    payload_key_text(EntityRow.payload, "chat_turn_id").label("turn"),
+                    payload_key_text(EntityRow.payload, "tool_name").label("tool"),
+                ).where(
                     EntityRow.kind == "tool_calls",
                     EntityRow.tool_call_status == "running",
                     EntityRow.engagement_id == owner.project_id,
@@ -825,7 +841,19 @@ class StateAuditor:
         )
         if not rows:
             return []
-        calls = [(row.id, _payload(row.payload)) for row in rows]
+        calls = [
+            (
+                row.id,
+                {
+                    "origin": row.tool_call_origin,
+                    "tool_name": row.tool,
+                    "chat_turn_id": row.turn,
+                    "chat_session_id": row.chat_session_id,
+                    "metadata": {"harness_turn_id": row.tool_call_harness_turn_id},
+                },
+            )
+            for row in rows
+        ]
         other_turns = {
             str(payload["chat_turn_id"])
             for _id, payload in calls
@@ -1079,10 +1107,18 @@ class StateAuditor:
                     )
                     session.add(row)
                 else:
-                    row.last_seen_at_ms = now
-                    row.runtime_id = claim.runtime_id
-                    row.reason = claim.reason[:_REASON_LIMIT]
-                    row.evidence = evidence
+                    # Same proof inputs: write only what changed, and refresh
+                    # last_seen at most every LAST_SEEN_REFRESH_MS, so a
+                    # standing violation costs no write on most passes.
+                    reason = claim.reason[:_REASON_LIMIT]
+                    if row.runtime_id != claim.runtime_id:
+                        row.runtime_id = claim.runtime_id
+                    if row.reason != reason:
+                        row.reason = reason
+                    if row.evidence != evidence:
+                        row.evidence = evidence
+                    if now - row.last_seen_at_ms >= LAST_SEEN_REFRESH_MS:
+                        row.last_seen_at_ms = now
                 if (
                     claim.outcome == VIOLATION
                     and row.reported_at_ms is None
@@ -1120,21 +1156,61 @@ class StateAuditor:
                 else:
                     for name, value in values.items():
                         setattr(row, name, value)
-        for claim in reported:
+        _log_violations(reported)
+        return reported
+
+
+def _log_violations(reported: list[Claim]) -> None:
+    """One error line per (claim kind, project) per pass; entities at debug.
+
+    A first pass past grace can report thousands of standing violations (tool
+    calls the ledger keeps running after a crash, say). One line each would
+    push every other error out of the bounded recent-errors window, so the
+    error carries the count and a few sample IDs; the per-entity evidence
+    stays in ``state_audit_observations`` and at debug level.
+    """
+
+    groups: dict[tuple[str, str], list[Claim]] = {}
+    for claim in reported:
+        groups.setdefault((claim.kind, claim.project_id), []).append(claim)
+    for (kind, project_id), group in groups.items():
+        samples = [claim.entity_id for claim in group[:VIOLATION_SAMPLES]]
+        reasons = Counter(claim.reason for claim in group)
+        label = kind.replace("_", " ")
+        record_diagnostic(
+            "error",
+            "runtime",
+            "runtime.state_audit.violation",
+            f"{len(group)} unproven {label} claim(s) past grace: "
+            + reasons.most_common(1)[0][0],
+            outcome="failure",
+            stage="state-audit",
+            project_id=project_id or None,
+            execution_id=group[0].runtime_id,
+            metadata={
+                "claim_kind": kind,
+                "violations": len(group),
+                "sample_entity_ids": samples,
+                "reasons": dict(reasons.most_common(VIOLATION_SAMPLES)),
+                "sample_evidence": {
+                    **dict(group[0].evidence),
+                    "proof": dict(group[0].proof),
+                },
+            },
+        )
+        for claim in group:
             record_diagnostic(
-                "error",
+                "debug",
                 "runtime",
-                "runtime.state_audit.violation",
-                f"Unproven {claim.kind.replace('_', ' ')} claim: {claim.reason}",
-                outcome="failure",
+                "runtime.state_audit.violation_entity",
+                f"Unproven {label} claim: {claim.reason}",
                 stage="state-audit",
-                project_id=claim.project_id or None,
+                project_id=project_id or None,
                 session_id=claim.session_id,
                 execution_id=claim.runtime_id,
                 metadata={
-                    "claim_kind": claim.kind,
+                    "claim_kind": kind,
                     "entity_id": claim.entity_id,
                     "evidence": {**dict(claim.evidence), "proof": dict(claim.proof)},
                 },
             )
-        return reported
