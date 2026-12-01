@@ -58,7 +58,9 @@ from nebula.v3.harnesses import (
     HarnessGoalSnapshot,
     HarnessTurnFailedError,
 )
+from nebula.v3.execution_scope import execution_context
 from nebula.v3.host_load import HostLoadGate, HostLoadMonitor, HostLoadSnapshot
+from nebula.v3.runtime_coordination import ProjectLease
 from nebula.v3.storage import ConflictError
 from tests.v3.test_harnesses import FakeConnection, _runtime
 
@@ -607,6 +609,56 @@ async def test_slow_goal_dispatch_does_not_hold_back_other_idle_goals(tmp_path):
         assert counted["goal_reconcile.harness.continued"] == 2
     finally:
         release_slow.set()
+        await runtime.shutdown()
+        await store.event_history.close()
+        await store.database.dispose()
+
+
+async def test_goal_whose_turn_completed_under_an_earlier_owner_continues_at_once(
+    tmp_path,
+):
+    # A deployment evicted the worker after a goal turn completed but before
+    # its settle started the next turn. Only the idle-goal pass of the new
+    # owner can continue the goal; it must not wait a second pass for a
+    # settle that died with the earlier process. A turn the current owner
+    # completed still waits, so its own settle wins.
+    store, _engagement, _profile, _mcp, _adapter, runtime = await _runtime(tmp_path)
+    goals = ChatGoalService(store, runtime)
+    lease = ProjectLease("eng-a", "runtime-new", 5)
+    earlier, current = (await _new_goal(goals), await _new_goal(goals))
+    for created, token in ((earlier, 4), (current, 5)):
+        await goals.write(
+            created.session.id,
+            GoalWrite(expected_revision=created.goal.revision, action="start"),
+        )
+        await store.create(
+            ChatTurn(
+                engagement_id="eng-a",
+                session_id=created.session.id,
+                goal_id=created.goal.id,
+                backend=ChatBackend.HARNESS,
+                model="test-model",
+                status=ChatTurnStatus.COMPLETE,
+                created_runtime_id="runtime-old" if token == 4 else "runtime-new",
+                created_fencing_token=token,
+            )
+        )
+    dispatched: list[str] = []
+
+    async def dispatch(session_id: str, instruction: str) -> str:
+        dispatched.append(session_id)
+        return "turn-" + session_id
+
+    runtime.dispatch_running_goal = dispatch
+    try:
+        with execution_context(lease):
+            assert await runtime.reconcile_idle_running_goals() == [earlier.goal.id]
+            assert dispatched == [earlier.session.id]
+            assert await runtime.reconcile_idle_running_goals() == [
+                earlier.goal.id,
+                current.goal.id,
+            ]
+    finally:
         await runtime.shutdown()
         await store.event_history.close()
         await store.database.dispose()
