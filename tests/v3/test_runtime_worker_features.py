@@ -362,3 +362,100 @@ async def test_actual_worker_rides_out_refused_heartbeats_until_its_lease_bound(
     finally:
         worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
+
+
+async def test_actual_worker_renews_while_its_coordinator_pool_is_exhausted(
+    worker_host, monkeypatch
+):
+    """Fenced writes waiting behind the project's open transactions once held
+    every coordinator connection, and the renewal waited for one until the
+    lease could no longer be proven. The renewal has its own connection."""
+    value = worker_host
+    release = await value.stage("exhausted-pool")
+    reference = str(uuid4())
+    endpoint = value.host.socket_root / (uuid4().hex + ".pool.sock")
+    runtime_id = await value.coordinator.reserve_worker(
+        release.manifest.version,
+        role="execution",
+        endpoint="unix://" + str(endpoint),
+        credential_reference=reference,
+    )
+    value.host.credentials.create(reference=reference)
+    identity = WorkerIdentity(
+        runtime_id=runtime_id,
+        role="execution",
+        version=release.manifest.version,
+        pid=os.getpid(),
+        process_birth=process_birth(os.getpid()),
+        endpoint="unix://" + str(endpoint),
+    )
+    await value.coordinator.bind_spawn(identity)
+    bootstrap = WorkerBootstrap(
+        identity=identity,
+        data_root=str(value.host.data_root),
+        release_root=str(release.installed),
+        manifest_sha256=release.digest,
+        database=value.database.url,
+        credential_reference=reference,
+        credential_directory=str(value.host.credentials.directory),
+        process_origin=value.host.launch_origin,
+        pool_settings=asdict(SETTINGS),
+        operator_token=SecretStr(TOKEN),
+    )
+    # Short leases: renew every 0.1 s, 6 s leases, a 3 s local bound.
+    monkeypatch.setattr(runtime_worker, "HEARTBEAT_SECONDS", 0.1)
+    monkeypatch.setattr(runtime_coordination, "LEASE_MS", 6_000)
+    monkeypatch.setattr(runtime_coordination, "LEASE_SAFETY_MS", 3_000, raising=False)
+    monkeypatch.setattr(
+        "nebula.v3.diagnostics.configure_diagnostics",
+        lambda *_args, **_kwargs: SimpleNamespace(close=lambda: None),
+    )
+    original = RuntimeCoordination.heartbeat
+    renewed = []
+
+    async def counted(self, runtime):
+        await original(self, runtime)
+        renewed.append(asyncio.get_running_loop().time())
+
+    monkeypatch.setattr(RuntimeCoordination, "heartbeat", counted)
+    exhausted = asyncio.Event()
+    release_pool = asyncio.Event()
+
+    @asynccontextmanager
+    async def holding_every_connection(context):
+        # Stand-ins for fenced writes parked on the ownership row lock.
+        async def hold():
+            async with context.database.session() as session:
+                await session.connection()
+                await release_pool.wait()
+
+        holders = [
+            asyncio.create_task(hold()) for _ in range(context.database.pool_size)
+        ]
+        await asyncio.sleep(0.2)
+        exhausted.set()
+
+        async def application(_scope, _receive, _send):
+            raise AssertionError("No request reaches this inert worker")
+
+        try:
+            yield application
+        finally:
+            release_pool.set()
+            await asyncio.gather(*holders, return_exceptions=True)
+
+    worker = asyncio.create_task(
+        runtime_worker.run_worker(bootstrap, execution_factory=holding_every_connection)
+    )
+    try:
+        async with asyncio.timeout(20):
+            await exhausted.wait()
+        seen = len(renewed)
+        # Twice the local lease bound with every coordinator connection held.
+        await asyncio.sleep(6)
+        assert not worker.done(), worker
+        assert len(renewed) > seen + 10
+    finally:
+        release_pool.set()
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)

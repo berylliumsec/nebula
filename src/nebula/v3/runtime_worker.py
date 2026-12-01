@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import os
 from pathlib import Path
@@ -37,7 +37,12 @@ from .deployments import DeploymentCoordinator
 from .diagnostics import record_caught_exception, record_diagnostic
 from .loop_watchdog import EventLoopWatchdog
 from .release_store import ReleaseStore
-from .runtime_coordination import HEARTBEAT_SECONDS, LeaseLost, LeaseRenewal
+from .runtime_coordination import (
+    HEARTBEAT_SECONDS,
+    LeaseLost,
+    LeaseRenewal,
+    RuntimeCoordination,
+)
 from .runtime_coordination import STORAGE_REPORT_COMMAND as STORAGE_REPORT_FEATURE
 from .stored_entities import (
     ENTITY_FIELD_ADDITION_FEATURE,
@@ -322,6 +327,23 @@ async def run_worker(
     # Sessions wait out a short SQL outage only while the leases are provable.
     database.ride_out_outages(renewal.remaining)
     coordinator = DeploymentCoordinator(database)
+    # The lease renewal and its lock probe each get one connection of their
+    # own. On the shared pool, fenced writes waiting behind the project's
+    # open transactions took every connection, and the renewal waited for
+    # one until the lease could no longer be proven.
+    lease_databases = [
+        Database(
+            bootstrap.database,
+            bootstrap=False,
+            pool_settings=replace(settings, requested_size=1) if settings else None,
+        )
+        for _ in range(2)
+    ]
+    for lease_database in lease_databases:
+        lease_database.ride_out_outages(renewal.remaining)
+    lease_coordination = RuntimeCoordination(
+        lease_databases[0], probe_database=lease_databases[1]
+    )
     heartbeat = None
     server = None
     diagnostics = None
@@ -474,12 +496,12 @@ async def run_worker(
         async def pulse():
             try:
                 await keep_lease(
-                    lambda: coordinator.coordination.heartbeat(
+                    lambda: lease_coordination.heartbeat(
                         bootstrap.identity.runtime_id
                     ),
                     renewal,
                     interval=HEARTBEAT_SECONDS,
-                    lock_wait=lambda: coordinator.coordination.renewal_wait,
+                    lock_wait=lambda: lease_coordination.renewal_wait,
                     stall_report=loop_watchdog.describe_last_stall,
                 )
             except BaseException:
@@ -539,6 +561,8 @@ async def run_worker(
             await asyncio.gather(heartbeat, return_exceptions=True)
         if watchdog is not None:
             watchdog.stop()
+        for lease_database in lease_databases:
+            await lease_database.dispose()
         await database.dispose()
         if diagnostics is not None:
             await asyncio.to_thread(diagnostics.close)
