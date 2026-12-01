@@ -1283,12 +1283,38 @@ describe("ApiClient", () => {
       "http://127.0.0.1:8765/api/v1/approvals?engagement_id=engagement%2Fone&limit=1000&offset=0",
       "http://127.0.0.1:8765/api/v1/assets?engagement_id=engagement%2Fone&limit=1000&offset=0",
       "http://127.0.0.1:8765/api/v1/findings?engagement_id=engagement%2Fone&limit=1000&offset=0",
-      "http://127.0.0.1:8765/api/v1/evidence?engagement_id=engagement%2Fone&limit=1000&offset=0",
+      "http://127.0.0.1:8765/api/v1/evidence?engagement_id=engagement%2Fone&limit=200&offset=0&newest_first=true",
       "http://127.0.0.1:8765/api/v1/reports?engagement_id=engagement%2Fone&limit=1000&offset=0",
       "http://127.0.0.1:8765/api/v1/providers?limit=1000&offset=0",
       "http://127.0.0.1:8765/api/v1/knowledge?engagement_id=engagement%2Fone&limit=1000&offset=0",
       "http://127.0.0.1:8765/api/v1/chat-sessions?engagement_id=engagement%2Fone&limit=1000&offset=0",
     ]);
+  });
+
+  it("reads one newest-first evidence page and hands back a cursor for the next", async () => {
+    const wire = (index: number) => ({ id: `evidence-${index}`, engagement_id: "engagement-1", evidence_type: "note", title: `Record ${index}`, captured_at: "2026-12-01T00:00:00Z", created_at: "2026-12-01T00:00:00Z", updated_at: "2026-12-01T00:00:00Z", revision: 1 });
+    let served = 0;
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      const limit = Number(url.searchParams.get("limit"));
+      const offset = Number(url.searchParams.get("offset"));
+      served += 1;
+      // A large project: every page Core is asked for is full, for three pages.
+      const rows = served > 3 ? [] : Array.from({ length: limit }, (_, index) => wire(offset + index));
+      return new Response(JSON.stringify(rows), { status: 200 });
+    });
+    const client = new ApiClient({ baseUrl: "http://127.0.0.1:8765", fetch: fetchMock });
+
+    const first = await client.listEvidence("engagement-1");
+    const second = await client.listEvidence("engagement-1", undefined, first.nextCursor);
+
+    expect(fetchMock.mock.calls.map(([input]) => String(input))).toEqual([
+      "http://127.0.0.1:8765/api/v1/evidence?engagement_id=engagement-1&limit=200&offset=0&newest_first=true",
+      "http://127.0.0.1:8765/api/v1/evidence?engagement_id=engagement-1&limit=200&offset=200&newest_first=true",
+    ]);
+    expect(first.items).toHaveLength(200);
+    expect(second.items[0].id).toBe("evidence-200");
+    expect(second.nextCursor).toBe("400");
   });
 
   it("paginates generic lists past Core's 1000-record page boundary", async () => {

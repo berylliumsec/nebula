@@ -75,6 +75,8 @@
 /* Evidence and knowledge */
 .evidence-callout { margin-bottom: 13px; }
 .evidence-callout > span { padding: 4px 7px; border: 1px solid var(--border); border-radius: var(--radius-control); color: var(--green); font: 11px var(--font-mono); }
+.evidence-load-more { display: flex; justify-content: center; padding: 12px 0 4px; }
+.evidence-load-more .button { min-height: 44px; gap: 6px; }
 .artifact-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 11px; padding: 12px; }
 .artifact-grid > .empty-state:only-child { grid-column: 1 / -1; }
 .artifact-card { min-width: 0; overflow: hidden; border: 1px solid var(--border-soft); border-radius: 8px; background: var(--surface-raised); }

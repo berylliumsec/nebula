@@ -1,6 +1,7 @@
 import { IconAction } from "../components/IconAction";
 import { Eye, Download } from "lucide-react";
-import { useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useParams } from "react-router-dom";
 import { FileCode2, FileSearch, Image, LoaderCircle, LockKeyhole, Search, Upload, X } from "lucide-react";
 import type { EvidenceSummary } from "../api/types";
 import { PageHeader, PageHeaderAction } from "../components/PageHeader";
@@ -35,7 +36,8 @@ function evidenceIcon(item: EvidenceSummary) {
 }
 
 export function EvidencePage() {
-  const { activeOperator, api, assets, engagement, evidence, findings, operatorProfiles, uploadEvidence } = useWorkspace();
+  const { activeOperator, api, assets, engagement, evidence, evidenceHasMore = false, findings, loadMoreEvidence, operatorProfiles, uploadEvidence } = useWorkspace();
+  const { resourceId } = useParams();
   const [query, setQuery] = useState("");
   const [adding, setAdding] = useState(false);
   const [file, setFile] = useState<File>();
@@ -49,8 +51,37 @@ export function EvidencePage() {
   const [message, setMessage] = useState<string>();
   const [busyId, setBusyId] = useState<string>();
   const [selected, setSelected] = useState<EvidenceSummary>();
-  const { closeResource, missingResourceId, openResource } = useCanonicalResourceSelection("evidence", evidence, selected, setSelected, { followUpdates: true });
-  const items = evidence;
+  const [loadingMore, setLoadingMore] = useState(false);
+  // A linked record can be older than the pages loaded so far; Core reads it on its own.
+  const [linked, setLinked] = useState<EvidenceSummary>();
+  const [lookingUp, setLookingUp] = useState<string>();
+  const items = useMemo(() => linked && linked.engagementId === engagement?.id && !evidence.some((item) => item.id === linked.id)
+    ? [...evidence, linked]
+    : evidence, [engagement?.id, evidence, linked]);
+  useEffect(() => {
+    if (!api || !engagement || !resourceId || linked?.id === resourceId || evidence.some((item) => item.id === resourceId)) return;
+    let active = true;
+    setLookingUp(resourceId);
+    void api.getEvidence(resourceId).then((found) => {
+      if (active && found.engagementId === engagement.id) setLinked(found);
+    }, () => {
+      // diagnostic-expected: the client recorded this read; a missing or other-project record shows "Evidence unavailable".
+    }).finally(() => { if (active) setLookingUp(undefined); });
+    return () => { active = false; };
+  }, [api, engagement, evidence, linked?.id, resourceId]);
+  const { closeResource, missingResourceId, openResource } = useCanonicalResourceSelection("evidence", items, selected, setSelected, { followUpdates: true });
+  const loadMore = async () => {
+    if (!loadMoreEvidence) return;
+    setLoadingMore(true);
+    try {
+      await loadMoreEvidence();
+    } catch (loadError) {
+      void logCaughtDiagnostic("interface.evidence.load_more_failed", "Older evidence could not be loaded.", loadError, "evidence");
+      setError(loadError instanceof Error ? loadError.message : "Could not load older evidence.");
+    } finally {
+      setLoadingMore(false);
+    }
+  };
   const operatorLabel = (value?: string) => value
     ? operatorProfiles.find((profile) => profile.id === value)?.displayName ?? value
     : "Unattributed";
@@ -125,10 +156,11 @@ export function EvidencePage() {
       {error && <DiagnosticErrorNotice error={error} fallback="The evidence operation could not be completed." />}
       <section className="panel data-panel evidence-panel" aria-labelledby="evidence-items-heading">
         <h2 id="evidence-items-heading" className="sr-only">Evidence artifacts</h2>
-        <header className="data-toolbar"><label className="search-field"><Search size={16} /><span className="sr-only">Search evidence</span><input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search artifact, hash, source…" /></label><span className="toolbar-summary">{visibleItems.length} artifact{visibleItems.length === 1 ? "" : "s"}</span></header>
-        <div className="artifact-grid">{visibleItems.map((item) => { const Icon = evidenceIcon(item); return <article className="artifact-card" key={item.id}><div className="artifact-preview"><Icon size={31} strokeWidth={1.4} /><span>{item.evidenceType.replaceAll("_", " ")}</span></div><div className="artifact-body"><h3 title={item.title}>{item.title}</h3><p>{formatSize(item.metadata.size)} · <code>{item.sha256 ? `${item.sha256.slice(0, 10)}…` : "hash unavailable"}</code></p><dl><div><dt>Captured by</dt><dd>{operatorLabel(item.capturedBy)}</dd></div><div><dt>Assets</dt><dd>{item.assetIds.length || "Not linked"}</dd></div></dl></div><footer><span><LockKeyhole size={13} /> {item.sha256 ? "Hash recorded" : "Metadata only"}</span><span className="artifact-actions"><IconAction icon={Eye} label="Inspect" title={`Inspect ${item.title}`} onClick={() => openResource(item)} /><IconAction icon={busyId === item.id ? LoaderCircle : Download} label={busyId === item.id ? "Downloading…" : "Download"} title={`Download ${item.title}`} disabled={!item.artifactId || busyId === item.id} onClick={() => void download(item)} /></span></footer></article>; })}{visibleItems.length === 0 && <StandardEmptyState compact icon={<LockKeyhole size={23} />} title={query ? "No matching evidence" : "No evidence loaded"} explanation={query ? "Try another artifact name, source, or hash." : "Upload an artifact to create an immutable evidence record."} />}</div>
+        <header className="data-toolbar"><label className="search-field"><Search size={16} /><span className="sr-only">Search evidence</span><input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search artifact, hash, source…" /></label><span className="toolbar-summary">{visibleItems.length} artifact{visibleItems.length === 1 ? "" : "s"}{evidenceHasMore ? " loaded" : ""}</span></header>
+        <div className="artifact-grid">{visibleItems.map((item) => { const Icon = evidenceIcon(item); return <article className="artifact-card" key={item.id}><div className="artifact-preview"><Icon size={31} strokeWidth={1.4} /><span>{item.evidenceType.replaceAll("_", " ")}</span></div><div className="artifact-body"><h3 title={item.title}>{item.title}</h3><p>{formatSize(item.metadata.size)} · <code>{item.sha256 ? `${item.sha256.slice(0, 10)}…` : "hash unavailable"}</code></p><dl><div><dt>Captured by</dt><dd>{operatorLabel(item.capturedBy)}</dd></div><div><dt>Assets</dt><dd>{item.assetIds.length || "Not linked"}</dd></div></dl></div><footer><span><LockKeyhole size={13} /> {item.sha256 ? "Hash recorded" : "Metadata only"}</span><span className="artifact-actions"><IconAction icon={Eye} label="Inspect" title={`Inspect ${item.title}`} onClick={() => openResource(item)} /><IconAction icon={busyId === item.id ? LoaderCircle : Download} label={busyId === item.id ? "Downloading…" : "Download"} title={`Download ${item.title}`} disabled={!item.artifactId || busyId === item.id} onClick={() => void download(item)} /></span></footer></article>; })}{visibleItems.length === 0 && <StandardEmptyState compact icon={<LockKeyhole size={23} />} title={query ? "No matching evidence" : "No evidence loaded"} explanation={query ? evidenceHasMore ? "Search covers loaded artifacts. Load older evidence to search further." : "Try another artifact name, source, or hash." : "Upload an artifact to create an immutable evidence record."} />}</div>
+        {evidenceHasMore && <div className="evidence-load-more"><button className="button quiet" type="button" disabled={loadingMore} onClick={() => void loadMore()}>{loadingMore ? <LoaderCircle size={15} aria-hidden="true" /> : null}{loadingMore ? "Loading…" : "Load older evidence"}</button></div>}
       </section>
-      {missingResourceId && <div className="workspace-state-banner degraded" role="alert"><span><strong>Evidence unavailable</strong><small>The linked evidence was deleted, is inaccessible, or belongs to another project.</small></span><button className="button quiet" type="button" onClick={closeResource}>Return to evidence</button></div>}
+      {missingResourceId && lookingUp !== missingResourceId && <div className="workspace-state-banner degraded" role="alert"><span><strong>Evidence unavailable</strong><small>The linked evidence was deleted, is inaccessible, or belongs to another project.</small></span><button className="button quiet" type="button" onClick={closeResource}>Return to evidence</button></div>}
       {selected && <aside className="resource-inspector" role="complementary" aria-labelledby="evidence-detail-title"><header><div><small>{selected.evidenceType.replaceAll("_", " ")}</small><h2 id="evidence-detail-title">{selected.title}</h2></div><button className="icon-button subtle" type="button" aria-label="Close evidence details" onClick={closeResource}><X size={17} /></button></header><p className="resource-description">{selected.description || "No description recorded."}</p><dl className="resource-details"><div><dt>SHA-256</dt><dd><code>{selected.sha256 || "Not recorded"}</code></dd></div><div><dt>Captured by</dt><dd>{operatorLabel(selected.capturedBy)}</dd></div><div><dt>Captured</dt><dd>{new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(selected.capturedAt))}</dd></div><div><dt>Size</dt><dd>{formatSize(selected.metadata.size)}</dd></div><div><dt>Assets</dt><dd>{selected.assetIds.length || "Not linked"}</dd></div></dl>{engagement && <ResourceRelationsPanel resource={{ projectId: engagement.id, kind: "evidence", id: selected.id }} actionAdapters={selected.artifactId ? { download: () => download(selected) } : undefined} />}{selected.artifactId && <div className="inspector-actions"><button className="button primary full" type="button" disabled={busyId === selected.id} onClick={() => void download(selected)}>{busyId === selected.id ? "Downloading…" : "Download original"}</button></div>}</aside>}
       {adding && <ModalSurface as="form" className="provider-dialog resource-dialog" labelledBy="evidence-dialog-title" onClose={closeUpload} onSubmit={(event) => void submit(event)}><header><div><small>Immutable artifact</small><h2 id="evidence-dialog-title">Add evidence</h2></div><button className="icon-button subtle" type="button" aria-label="Close evidence dialog" onClick={closeUpload}><X size={17} /></button></header><label>File<input required type="file" onChange={(event) => { const selected = event.target.files?.[0]; setFile(selected); if (selected && !title) setTitle(selected.name); }} /></label><label>Title<input required value={title} onChange={(event) => setTitle(event.target.value)} /></label><label>Evidence type<select value={evidenceType} onChange={(event) => setEvidenceType(event.target.value)}><option value="operator_upload">Operator upload</option><option value="scanner_output">Scanner output</option><option value="http_exchange">HTTP exchange</option><option value="certificate">Certificate</option><option value="image">Image</option><option value="other">Other</option></select></label><label>Description<textarea rows={3} value={description} onChange={(event) => setDescription(event.target.value)} /></label><label>Finding<select value={findingId} onChange={(event) => setFindingId(event.target.value)}><option value="">Not linked</option>{findings.map((finding) => <option value={finding.id} key={finding.id}>{finding.title}</option>)}</select></label><fieldset className="resource-checklist"><legend>Linked assets</legend>{assets.length ? assets.map((asset) => <label key={asset.id}><input type="checkbox" checked={assetIds.includes(asset.id)} onChange={(event) => setAssetIds(event.target.checked ? [...assetIds, asset.id] : assetIds.filter((id) => id !== asset.id))} />{asset.displayName}</label>) : <p>No assets available.</p>}</fieldset><p className="provider-dialog-note">{activeOperator ? `Captured by ${activeOperator.displayName}.` : "No active operator profile; this upload will be stored without operator attribution. You can create one in Settings."}</p>{file && file.size > MAX_EVIDENCE_BYTES && <p className="form-error" role="alert">The selected file exceeds 25 MB.</p>}{error && <DiagnosticErrorNotice error={error} fallback="The evidence could not be stored." compact />}<footer><button className="button secondary" type="button" onClick={closeUpload}>Cancel</button><button className="button primary" type="submit" disabled={saving || !file || file.size > MAX_EVIDENCE_BYTES}>{saving ? "Uploading…" : "Store evidence"}</button></footer></ModalSurface>}
     </div>
