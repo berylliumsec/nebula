@@ -74,9 +74,11 @@ STATUS_TIMEOUT_SECONDS = 2.0
 
 # Claim kinds whose proof is not readable yet, and why. A kind listed here is
 # reported once per pass instead of per entity.
-# TODO(state-verification phase 1): when the goal status projection lands
-# (agent 1's ``chat_goal_status`` column and its open-goals index), read
-# running goals through it in ``_goal_claims`` and drop this entry.
+# TODO(state-verification phase 1): when the open-claim index for goals lands
+# (migration 0057, "open rows" partial indexes for chat_goals, harness turns
+# and sessions, subagents and runs, with their predicates in
+# query_predicates), read running goals through that indexed predicate in
+# ``_goal_claims`` and drop this entry. Never a payload scan.
 PENDING_KINDS = {"goal": "projection pending"}
 
 _ACTIVE_TURN_STATUSES = (
@@ -210,8 +212,10 @@ def _turn_claim(
         # Owned by Core recovery or by the operator's Stop; it claims no work.
         return None
     if header.backend == "harness":
-        # TODO(state-verification phase 1): prove harness turns from their
-        # runtime resource rows (agent 1) instead of reporting them unknown.
+        # TODO(state-verification phase 1): prove harness turns from the
+        # harness runtime_resources rows (an active row whose runtime holds a
+        # live lease, read by (runtime_id, state) like provider_turn) once
+        # they are written, instead of reporting them unknown.
         return Claim(
             kind="chat_turn",
             outcome=UNKNOWN,
@@ -346,8 +350,9 @@ def _tool_call_claim(
         "hook_running": hook_running,
     }
     if origin in {"mission", "harness"}:
-        # TODO(state-verification phase 1): prove mission calls from the run's
-        # status projection and harness calls from runtime resource rows.
+        # TODO(state-verification phase 1): prove mission calls from the
+        # 0057 open-run index and harness calls from harness runtime_resources
+        # rows once both exist.
         return Claim(
             outcome=UNKNOWN,
             reason=f"Proof for {origin} tool calls is pending its projection",
@@ -884,8 +889,8 @@ class StateAuditor:
         # Goal status has no projection on this release, and the auditor never
         # filters payloads, so running goals cannot be listed: the whole kind
         # is reported as pending (PENDING_KINDS) instead of per goal.
-        # TODO(state-verification phase 1): once agent 1's goal status
-        # projection exists, list running goals here and prove each from a
+        # TODO(state-verification phase 1): once the 0057 open-goal index and
+        # its predicate exist, list running goals here and prove each from a
         # proven non-settled turn, a queued turn or claimed follow-up, a
         # working subagent or a due scheduled wake. A held project's goals are
         # paused by the hold and are never claims.
