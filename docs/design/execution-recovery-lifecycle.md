@@ -46,7 +46,7 @@ settles them after a restart but never replays them.
 
 | Entity | Durable owner | Current states | Restart action |
 | --- | --- | --- | --- |
-| Conversation goal | `ChatGoal` | draft, running, paused, blocked, completed, cancelled | Startup pauses a running goal whose worker held its claim or whose turn awaits restart recovery. The recovery pass resumes that goal with its turn, or settles the turn when the goal is cancelled, completed, blocked or out of time. A running goal with nothing running is continued or paused by the recovery tick. |
+| Conversation goal | `ChatGoal` | draft, running, paused, blocked, completed, cancelled | Startup pauses a running goal whose worker held its claim or whose turn awaits restart recovery. The recovery pass resumes that goal with its turn, or settles the turn when the goal is cancelled, completed, blocked or out of time. A running goal with nothing running is continued or paused by the idle-goal pass, which runs on its own task beside the recovery tick. |
 | Provider turn | `ChatTurn` plus its `provider_turn_queue` row | queued, routing, waiting_approval, waiting_callback, finalizing, complete, failed, cancelled, interrupted | A routing or finalizing turn is fenced and interrupted; receipts are adopted, unknowns are materialized, and Core starts it again. Queued rows (new turns and accepted resumes) are restored in the state they were queued in. Parked turns stay parked. |
 | Subagent round | `ChatSubagent` plus its child `ChatTurn` | running, completed, failed, stopped, interrupted; the list API projects `recovering` while the child turn awaits restart recovery | A child whose turn Core recovers stays running; one parked on an approval or a question stays; a settled child turn is reported; any other running child becomes interrupted and is reported. Delivery and goal charging are repaired idempotently. |
 | Tool call | `ToolCall` ledger | proposed, waiting_approval, approved, running, denied, cancelled, failed, complete | The ledger remains authoritative. Only a call whose result never reached provider history is uncertain; an interrupted retrieval read is rerunnable. Missing receipts create an explicit observation without rewriting the call. |
@@ -71,7 +71,7 @@ restart uncertainty itself is not one.
 | Subagent startup reconciliation | Running children parked on an approval or a question are retained; a child whose turn Core is recovering stays running; a settled child turn is reported; any other running child is marked interrupted and reported. Terminal records re-run delivery and goal charging. | This is a child-record policy, separate from whether the child turn itself has a recoverable effect. |
 | Harness startup | Queued, running and waiting harness turns become interrupted with their chat turn; pending approval deliveries fail; pending questions are cancelled; scheduled harness Missions are restored. | The vendor may have acted on the last request; a retry is a new linked turn. |
 | Mission startup reconciliation | Stale API-owned runs are queued for checkpoint continuation under a new recovery generation; a `cancelling` run is finalized `cancelled`; scheduled queued runs are restored. | Run state and effect outcome remain separate; ambiguous ledger rows refuse the deterministic repeated invocation. |
-| Periodic recovery tick (15 s) | `recovery_tick` runs its scans off the event loop: resume interrupted turns Core owns, close settled callback rows, wake callback waits whose producer is terminal, settle approved calls whose owners ended, close admissions of turns that ended while queued or parked, and continue or pause idle running goals. Due schedules are dispatched first through `start_provider_turn` and never hold the tick. | Each scan reads only rows that can still need recovery, filtered in SQL. |
+| Periodic recovery tick (15 s) | `recovery_tick` runs its scans off the event loop: resume interrupted turns Core owns, close settled callback rows, wake callback waits whose producer is terminal, settle approved calls whose owners ended, and close admissions of turns that ended while queued or parked. Due schedules are dispatched first through `start_provider_turn` and never hold the tick. Idle running goals are continued or paused by their own 15 s task, so a slow scan here cannot delay them. | Each scan reads only rows that can still need recovery, filtered in SQL. |
 
 ## State machines
 
@@ -287,8 +287,9 @@ stateDiagram-v2
 
 A running goal always has work or a reason: a claimed turn, a pending turn
 (queued, parked or awaiting recovery), a running subagent, or a continuation
-being prepared. The recovery tick looks for a running provider goal with no
-claim, no pending turn and no running subagent. When two consecutive passes see
+being prepared. A periodic pass on its own task, separate from the recovery
+tick, looks for a running provider goal with no claim, no pending turn and no
+running subagent. When two consecutive passes see
 the same goal revision and latest turn, so a continuation still being prepared
 wins, it dispatches the next turn if the latest turn completed (or none exists)
 and otherwise pauses the goal with "The goal's latest response ended … and

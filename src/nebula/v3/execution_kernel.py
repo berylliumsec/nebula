@@ -33,6 +33,7 @@ from .diagnostic_requests import (
 )
 
 from .diagnostics import create_diagnostic_task, record_caught_exception
+from .idle_goal_reconcile import run_idle_goal_reconcile
 from .code_completion import complete as complete_code
 import asyncio
 import base64
@@ -2602,17 +2603,9 @@ def create_execution_kernel(
                         await holds.tick_all()
                     # Its scans run asynchronously and read only rows
                     # that can still need recovery; each step fails alone.
+                    # Idle running goals are reconciled on their own task
+                    # below, so a slow scan here cannot strand them.
                     await provider_chat.recovery_tick()
-                    try:
-                        await harness_runtime.reconcile_idle_running_goals()
-                    except Exception as exc:
-                        record_caught_exception(
-                            "harnesses",
-                            "harnesses.goal_recovery_tick_failed",
-                            "A running harness goal reconciliation pass failed; the next pass retries.",
-                            exc,
-                            stage="goal-recovery",
-                        )
 
             schedule_loop = create_diagnostic_task(
                 _chat_schedule_loop(),
@@ -2621,12 +2614,22 @@ def create_execution_kernel(
                 failure_message="Provider chat scheduling stopped unexpectedly.",
                 name="nebula-chat-schedules",
             )
+            goal_reconcile_loop = create_diagnostic_task(
+                run_idle_goal_reconcile(
+                    provider_chat, harness_runtime, started=startup_complete
+                ),
+                feature="chat",
+                event_code="chat.goal_reconcile_loop",
+                failure_message="Idle running-goal reconciliation stopped unexpectedly.",
+                name="nebula-idle-goal-reconcile",
+            )
 
             def _stop_chat_schedules() -> None:
                 # Marked before the loop is cancelled, so work the cancellation
                 # reaches is parked for the next boot as Core stopping, not
                 # recorded as an operator stop.
                 mark_core_stopping()
+                goal_reconcile_loop.cancel()
                 schedule_loop.cancel()
 
             started.append(("chat", "schedules", _stop_chat_schedules))

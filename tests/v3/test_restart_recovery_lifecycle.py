@@ -400,6 +400,67 @@ async def test_idle_running_goal_after_a_failed_turn_pauses_with_the_reason(tmp_
     assert "ended failed" in (paused.blocked_reason or "")
 
 
+async def test_idle_goal_is_paused_while_a_recovery_scan_is_stuck(
+    tmp_path, monkeypatch
+):
+    """A slow recovery tick scan cannot strand a running goal.
+
+    The idle-goal pass ran after the recovery tick's scans in one loop; when
+    a scan outlasted the loop's period, goals stayed running with nothing
+    running for them. It now runs on its own task.
+    """
+
+    from nebula.v3.idle_goal_reconcile import run_idle_goal_reconcile
+
+    store, engagement, profile, session = await _conversation(tmp_path, "starved")
+    goal = await _running_goal(store, engagement, session)
+    (
+        await store.create(
+            ChatTurn(
+                engagement_id=engagement.id,
+                session_id=session.id,
+                goal_id=goal.id,
+                provider_profile_id=profile.id,
+                model="model-a",
+                status=ChatTurnStatus.FAILED,
+                request_snapshot={"model_request": _model_request()},
+            )
+        )
+    )
+    service = ChatService(store)
+    scan_entered = asyncio.Event()
+
+    async def stuck_scan():
+        scan_entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(service, "_reconcile_settled_callback_tool_calls", stuck_scan)
+
+    async def no_harness_goals():
+        return []
+
+    harness = SimpleNamespace(reconcile_idle_running_goals=no_harness_goals)
+    started = asyncio.Event()
+    started.set()
+    tick = asyncio.create_task(service.recovery_tick())
+    goals = asyncio.create_task(
+        run_idle_goal_reconcile(service, harness, started=started, period=0.01)
+    )
+    try:
+        await asyncio.wait_for(scan_entered.wait(), 5)
+        async with asyncio.timeout(5):
+            while (await store.get(ChatGoal, goal.id)).status != ChatGoalStatus.PAUSED:
+                await asyncio.sleep(0.01)
+        assert not tick.done()
+    finally:
+        for task in (tick, goals):
+            task.cancel()
+        await asyncio.gather(tick, goals, return_exceptions=True)
+
+    paused = await store.get(ChatGoal, goal.id)
+    assert "ended failed" in (paused.blocked_reason or "")
+
+
 async def test_running_goal_waiting_for_a_subagent_is_left_running(tmp_path):
     store, engagement, profile, session = await _conversation(tmp_path, "child-goal")
     goal = await _running_goal(store, engagement, session)
