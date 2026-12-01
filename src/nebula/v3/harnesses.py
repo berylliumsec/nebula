@@ -10019,6 +10019,11 @@ class _TurnActivityState:
 class HarnessRuntimeService:
     """Own live harness connections and independent parallel sessions."""
 
+    # Set by the execution kernel once its startup has finished. Detached chat
+    # turns and missions started while a worker is still activating wait for
+    # it, so restored work cannot starve that startup. None: no gate.
+    startup_complete: asyncio.Event | None = None
+
     def __init__(
         self,
         store: NebulaStore,
@@ -13993,6 +13998,8 @@ class HarnessRuntimeService:
 
     async def _drive_chat_turn(self, turn_id: str) -> None:
         try:
+            if self.startup_complete is not None:
+                await self.startup_complete.wait()
             turn = await self.store.get(HarnessTurn, turn_id)
             raw_context = turn.metadata.get("diagnostic_context")
             context = raw_context if isinstance(raw_context, dict) else {}
@@ -16509,6 +16516,8 @@ class HarnessRuntimeService:
         return True
 
     async def _execute_mission(self, run_id: str, turn_ids: list[str]) -> None:
+        if self.startup_complete is not None:
+            await self.startup_complete.wait()
         if not await self._wait_while_held(run_id):
             return
         try:
