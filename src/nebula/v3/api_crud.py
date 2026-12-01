@@ -399,12 +399,16 @@ def _register_crud_routes(
             offset: int = Query(default=0, ge=0),
             limit: int = Query(default=100, ge=1, le=1000),
             recent_first: bool = False,
+            newest_first: bool = False,
         ) -> list[Entity]:
+            # ``newest_first`` pages by creation, newest first, so a client can
+            # show the latest records of a large collection without reading it all.
             entities = await store.list_entities(
                 model,
                 engagement_id=engagement_id,
                 offset=offset,
                 limit=limit,
+                newest_first=newest_first,
                 recent_first=recent_first and model is ChatSession,
             )
             if model is ChatSession:

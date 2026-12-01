@@ -2131,6 +2131,8 @@ function page<T>(items: T[]): Page<T> {
 }
 
 const MAX_LIST_LIMIT = 1_000;
+/** Evidence records read per page; Evidence lists load further pages on request. */
+export const EVIDENCE_PAGE_SIZE = 200;
 /** Longest provider call Core may make while preparing a turn before it answers. */
 const CHAT_ACCEPTANCE_TIMEOUT_MS = 15 * 60_000;
 const CHAT_RECONNECT_HEADER_TIMEOUT_MS = 45_000;
@@ -7742,13 +7744,30 @@ export class ApiClient {
     }).then(mapFinding);
   }
 
-  listEvidence(
+  /**
+   * One page of a project's evidence, newest first. A project can hold
+   * hundreds of thousands of records, so callers read further pages only on
+   * request, passing back `nextCursor`; it is absent on the last page.
+   */
+  async listEvidence(
     engagementId: string,
     signal?: AbortSignal,
+    cursor?: string,
   ): Promise<Page<EvidenceSummary>> {
-    return this.listAll<WireEvidence>("evidence", signal, engagementId).then(
-      (items) => page(items.map(mapEvidence)),
-    );
+    const offset = cursor ? Number.parseInt(cursor, 10) || 0 : 0;
+    const query = new URLSearchParams({
+      engagement_id: engagementId,
+      limit: String(EVIDENCE_PAGE_SIZE),
+      offset: String(offset),
+      newest_first: "true",
+    });
+    const batch = await this.request<WireEvidence[]>(`evidence?${query}`, { signal });
+    const items = batch.map(mapEvidence);
+    return {
+      items,
+      total: items.length,
+      nextCursor: batch.length < EVIDENCE_PAGE_SIZE ? undefined : String(offset + batch.length),
+    };
   }
 
   getEvidence(id: string, signal?: AbortSignal): Promise<EvidenceSummary> {

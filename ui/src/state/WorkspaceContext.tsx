@@ -111,7 +111,12 @@ interface WorkspaceContextValue {
   approvals: ApprovalSummary[];
   assets: AssetSummary[];
   findings: FindingSummary[];
+  /** The newest Evidence page plus any further pages the operator loaded. */
   evidence: EvidenceSummary[];
+  /** True while Core has older Evidence than `evidence` holds. */
+  evidenceHasMore?: boolean;
+  /** Read the next, older Evidence page into `evidence`. */
+  loadMoreEvidence?: () => Promise<void>;
   observations: ObservationSummary[];
   reports: ReportSummary[];
   providers: ProviderHealth[];
@@ -210,7 +215,13 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
   const [approvals, setApprovals] = useState<ApprovalSummary[]>([]);
   const [assets, setAssets] = useState<AssetSummary[]>([]);
   const [findings, setFindings] = useState<FindingSummary[]>([]);
-  const [evidence, setEvidence] = useState<EvidenceSummary[]>([]);
+  // Evidence loads one page at a time: a project can hold hundreds of
+  // thousands of records, and reading them all held the project's worker.
+  const [evidenceState, setEvidenceState] = useState<{ items: EvidenceSummary[]; cursor?: string }>({ items: [] });
+  const evidence = evidenceState.items;
+  const evidenceStateRef = useRef(evidenceState);
+  evidenceStateRef.current = evidenceState;
+  const evidenceMoreLoad = useRef<Promise<void> | undefined>(undefined);
   const [observations, setObservations] = useState<ObservationSummary[]>([]);
   const [reports, setReports] = useState<ReportSummary[]>([]);
   const [providers, setProviders] = useState<ProviderHealth[]>([]);
@@ -396,7 +407,7 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
         setApprovals([]);
         setAssets([]);
         setFindings([]);
-        setEvidence([]);
+        setEvidenceState({ items: [] });
         setObservations([]);
         setKnowledgeSources([]);
         setReports([]);
@@ -469,7 +480,7 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
           if (approvalResult.status === "fulfilled") setApprovals(approvalResult.value.items);
           if (assetResult.status === "fulfilled") setAssets(assetResult.value.items);
           if (findingResult.status === "fulfilled") setFindings(findingResult.value.items);
-          if (evidenceResult.status === "fulfilled") setEvidence(evidenceResult.value.items);
+          if (evidenceResult.status === "fulfilled") setEvidenceState({ items: evidenceResult.value.items, cursor: evidenceResult.value.nextCursor });
           if (knowledgeResult.status === "fulfilled") setKnowledgeSources(knowledgeResult.value.items);
           if (reportResult.status === "fulfilled") setReports(reportResult.value.items);
         }
@@ -566,7 +577,13 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
         }
         if (event.kind === "evidence.created") {
           void api.listEvidence(projectId, controller.signal)
-            .then((page) => { if (!controller.signal.aborted) setEvidence(page.items); })
+            .then((page) => {
+              if (controller.signal.aborted) return;
+              // Keep the older pages the operator loaded; a new record only adds to the newest page.
+              setEvidenceState((current) => current.items.length
+                ? { items: mergeEvidencePages(page.items, current.items), cursor: current.cursor }
+                : { items: page.items, cursor: page.nextCursor });
+            })
             .catch((caughtError) => {
               if (!controller.signal.aborted) void logCaughtDiagnostic("interface.workspace_context.caught_failure_03", "A handled interface operation failed.", caughtError, "workspace_context");
             });
@@ -690,7 +707,7 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
         else if (resource === "approvals") { const value = await api.listApprovals(engagement.id); setApprovals(value.items); count = value.items.length; }
         else if (resource === "assets") { const value = await api.listAssets(engagement.id); setAssets(value.items); count = value.items.length; }
         else if (resource === "findings") { const value = await api.listFindings(engagement.id); setFindings(value.items); count = value.items.length; }
-        else if (resource === "evidence") { const value = await api.listEvidence(engagement.id); setEvidence(value.items); count = value.items.length; }
+        else if (resource === "evidence") { const value = await api.listEvidence(engagement.id); setEvidenceState({ items: value.items, cursor: value.nextCursor }); count = value.items.length; }
         else if (resource === "notes") { const value = await api.listObservations(engagement.id); setObservations(value.items); count = value.items.length; }
         else if (resource === "sources") { const value = await api.listKnowledgeSources(engagement.id); setKnowledgeSources(value.items); count = value.items.length; }
         else if (resource === "reports") { const value = await api.listReports(engagement.id); setReports(value.items); count = value.items.length; }
@@ -728,7 +745,7 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
       setApprovals([]);
       setAssets([]);
       setFindings([]);
-      setEvidence([]);
+      setEvidenceState({ items: [] });
       setObservations([]);
       setKnowledgeSources([]);
       setReports([]);
@@ -965,12 +982,26 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
     return updated;
   }, [api, coreState]);
 
+  const loadMoreEvidence = useCallback(async () => {
+    if (evidenceMoreLoad.current) return evidenceMoreLoad.current;
+    const cursor = evidenceStateRef.current.cursor;
+    const projectId = engagement?.id;
+    if (!api || !projectId || cursor === undefined) return;
+    const load = api.listEvidence(projectId, undefined, cursor).then((page) => {
+      setEvidenceState((current) => current.cursor !== cursor
+        ? current
+        : { items: mergeEvidencePages(current.items, page.items), cursor: page.nextCursor });
+    }).finally(() => { evidenceMoreLoad.current = undefined; });
+    evidenceMoreLoad.current = load;
+    return load;
+  }, [api, engagement?.id]);
+
   const uploadEvidence = useCallback(async (request: EvidenceUploadRequest) => {
     if (coreState !== "online" || !api) {
       throw new Error("Nebula Core must be online to add evidence.");
     }
     const created = await api.uploadEvidence(request);
-    setEvidence((current) => [created, ...current.filter((item) => item.id !== created.id)]);
+    setEvidenceState((current) => ({ ...current, items: [created, ...current.items.filter((item) => item.id !== created.id)] }));
     if (request.findingId) {
       setFindings((current) => current.map((finding) => {
         if (finding.id !== request.findingId) return finding;
@@ -1247,6 +1278,8 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
       assets,
       findings,
       evidence,
+      evidenceHasMore: evidenceState.cursor !== undefined,
+      loadMoreEvidence,
       observations,
       reports,
       providers,
@@ -1316,6 +1349,8 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
       operatorProfiles,
       findings,
       evidence,
+      evidenceState.cursor,
+      loadMoreEvidence,
       observations,
       reports,
       health,
@@ -1379,6 +1414,12 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
 
   const missions = useMemo(() => ({ run, runs, selectMission, streamState }), [run, runs, selectMission, streamState]);
   return <WorkspaceContext.Provider value={value}><WorkspaceMissionsContext.Provider value={missions}><WorkspaceEventsContext.Provider value={events}>{children}</WorkspaceEventsContext.Provider></WorkspaceMissionsContext.Provider></WorkspaceContext.Provider>;
+}
+
+/** `first` followed by the records of `rest` it does not already hold. */
+function mergeEvidencePages(first: EvidenceSummary[], rest: EvidenceSummary[]): EvidenceSummary[] {
+  const seen = new Set(first.map((item) => item.id));
+  return [...first, ...rest.filter((item) => !seen.has(item.id))];
 }
 
 export function useWorkspace(): WorkspaceContextValue {

@@ -2,7 +2,7 @@ import { IconAction } from "../components/IconAction";
 import { Pencil } from "lucide-react";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Bug, CheckCircle2, FilePlus2, Link2, LoaderCircle, MessageSquareQuote, Paperclip, Plus, Save, Search, ShieldAlert, X } from "lucide-react";
-import type { FindingStatus, FindingSummary } from "../api/types";
+import type { EvidenceSummary, FindingStatus, FindingSummary } from "../api/types";
 import { ModalSurface, useConfirmation } from "../components/DialogSystem";
 import { PageHeader, PageHeaderAction } from "../components/PageHeader";
 import { StandardEmptyState } from "../components/SurfacePrimitives";
@@ -99,6 +99,17 @@ function validateFindingEdit(draft: FindingEditDraft): { value?: ValidatedFindin
   };
 }
 
+/**
+ * The loaded evidence, followed by linked records older than the loaded pages,
+ * so a linked record always stays visible and can be detached.
+ */
+function evidenceChoices(loaded: EvidenceSummary[], linkedIds: string[]): Array<Pick<EvidenceSummary, "id" | "title">> {
+  const loadedIds = new Set(loaded.map((item) => item.id));
+  const unloaded = [...new Set(linkedIds)].filter((id) => !loadedIds.has(id))
+    .map((id) => ({ id, title: `Evidence ${id.slice(0, 8)}` }));
+  return [...loaded, ...unloaded];
+}
+
 function sameIdentifiers(left: string[], right: string[]): boolean {
   const normalizedLeft = [...new Set(left)].sort();
   const normalizedRight = [...new Set(right)].sort();
@@ -121,7 +132,7 @@ function findingEditMatches(value: ValidatedFindingEdit, finding: FindingSummary
 export function FindingsPage() {
   const confirm = useConfirmation();
   const { clearFindingDraft, findingDraft, requestNebulaDraft } = useWorkbenchDrafts();
-  const { assets, createFinding, engagement, evidence, findings, reports, retryResource, updateFinding, updateReport } = useWorkspace();
+  const { assets, createFinding, engagement, evidence, evidenceHasMore = false, findings, loadMoreEvidence, reports, retryResource, updateFinding, updateReport } = useWorkspace();
   const [query, setQuery] = useState("");
   const [severity, setSeverity] = useState<"all" | FindingSummary["severity"]>("all");
   const [status, setStatus] = useState<"all" | FindingStatus>("all");
@@ -159,6 +170,10 @@ export function FindingsPage() {
   const remediated = findings.filter((finding) => ["remediated", "retest_passed"].includes(finding.status)).length;
   const advisoryLinked = findings.filter((finding) => finding.cveIds.length > 0).length;
   const activeFilters = Number(severity !== "all") + Number(status !== "all");
+  const attachableEvidence = useMemo(
+    () => evidenceChoices(evidence, [...(selected?.evidenceIds ?? []), ...(editDraft?.evidenceIds ?? [])]),
+    [editDraft?.evidenceIds, evidence, selected?.evidenceIds],
+  );
   const validatedEdit = useMemo(() => editDraft ? validateFindingEdit(editDraft) : {}, [editDraft]);
   const findingDirty = Boolean(selected && editDraft && (
     !validatedEdit.value || !findingEditMatches(validatedEdit.value, selected)
@@ -381,7 +396,7 @@ export function FindingsPage() {
               <label>CVE identifiers<input value={editDraft.cveText} onChange={(event) => updateEditDraft("cveText", event.target.value)} placeholder="CVE-2026-1234, …" autoCapitalize="characters" spellCheck={false} /></label>
               <label>CWE identifiers<input value={editDraft.cweText} onChange={(event) => updateEditDraft("cweText", event.target.value)} placeholder="CWE-79, …" autoCapitalize="characters" spellCheck={false} /></label>
             </div>
-            <fieldset className="resource-checklist finding-link-checklist"><legend><Paperclip size={13} /> Attached evidence</legend>{evidence.length ? evidence.map((item) => <label key={item.id}><input type="checkbox" checked={editDraft.evidenceIds.includes(item.id)} onChange={(event) => updateEditDraft("evidenceIds", event.target.checked ? [...new Set([...editDraft.evidenceIds, item.id])] : editDraft.evidenceIds.filter((id) => id !== item.id))} /><span>{item.title}</span></label>) : <p>No evidence is available yet. Preserve a file or terminal screenshot first.</p>}</fieldset>
+            <fieldset className="resource-checklist finding-link-checklist"><legend><Paperclip size={13} /> Attached evidence</legend>{attachableEvidence.length ? attachableEvidence.map((item) => <label key={item.id}><input type="checkbox" checked={editDraft.evidenceIds.includes(item.id)} onChange={(event) => updateEditDraft("evidenceIds", event.target.checked ? [...new Set([...editDraft.evidenceIds, item.id])] : editDraft.evidenceIds.filter((id) => id !== item.id))} /><span>{item.title}</span></label>) : <p>No evidence is available yet. Preserve a file or terminal screenshot first.</p>}{evidenceHasMore && loadMoreEvidence && <button className="button quiet" type="button" onClick={() => void loadMoreEvidence().catch((loadError: unknown) => { void logCaughtDiagnostic("interface.findings.load_more_evidence_failed", "Older evidence could not be loaded for linking.", loadError, "findings"); })}>Load older evidence</button>}</fieldset>
           </fieldset>
           {findingEditError && <DiagnosticErrorNotice error={findingEditError} fallback="The finding could not be updated." compact />}
           <footer className="finding-edit-footer"><span aria-live="polite">{findingActionSaving ? "Saving…" : findingDirty ? "Unsaved changes" : `Saved · revision ${selected.revision}`}</span><button className="button primary" type="submit" disabled={findingActionSaving || !findingDirty || !validatedEdit.value}>{findingActionSaving ? <LoaderCircle className="spin" size={14} /> : <Save size={14} />} {findingActionSaving ? "Saving…" : "Save finding"}</button></footer>

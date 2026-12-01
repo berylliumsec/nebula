@@ -739,3 +739,31 @@ async def test_upload_linked_to_a_finding_is_visible_on_every_read_path(
 
 
 pytestmark = pytest.mark.anyio
+
+
+async def test_evidence_list_pages_newest_first_on_request(evidence_api):
+    client, store, _artifacts, engagement, _asset, _finding = evidence_api
+    created = [
+        await store.create(
+            Evidence(
+                engagement_id=engagement.id,
+                title=f"Record {index}",
+                evidence_type="note",
+            )
+        )
+        for index in range(3)
+    ]
+
+    first = await client.get(
+        f"/api/v1/evidence?engagement_id={engagement.id}&limit=2&newest_first=true",
+        headers=_auth(),
+    )
+    rest = await client.get(
+        f"/api/v1/evidence?engagement_id={engagement.id}&limit=2&offset=2&newest_first=true",
+        headers=_auth(),
+    )
+
+    assert first.status_code == 200 and rest.status_code == 200
+    assert [item["id"] for item in first.json() + rest.json()] == [
+        item.id for item in reversed(created)
+    ]

@@ -75,11 +75,20 @@ function matchingLinkOptions(options: LinkOption[], query: string, selectedIds: 
   const selectedMatches: LinkOption[] = [];
   const otherMatches: LinkOption[] = [];
   let total = 0;
+  const listed = new Set<string>();
   for (const option of options) {
+    listed.add(option.id);
     if (query && !option.label.toLowerCase().includes(query)) continue;
     total += 1;
     if (selected.has(option.id)) selectedMatches.push(option);
     else if (otherMatches.length < LINK_RESULT_LIMIT) otherMatches.push(option);
+  }
+  // Evidence loads newest first, a page at a time: a linked record older than
+  // the loaded pages stays listed so it can still be unlinked.
+  for (const id of selected) {
+    if (listed.has(id) || (query && !id.toLowerCase().includes(query))) continue;
+    total += 1;
+    selectedMatches.push({ id, label: id });
   }
   return { total, items: [...selectedMatches, ...otherMatches].slice(0, LINK_RESULT_LIMIT) };
 }
