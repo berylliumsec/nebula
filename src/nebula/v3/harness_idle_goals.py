@@ -19,8 +19,9 @@ interrupted turn and arms its retry, so an interrupted or failed turn keeps
 the two passes.
 
 A goal whose subagent reports were posted to the conversation but never
-reached the harness model is continued on its first pass too, with the
-reports instruction its delivery would have sent. The latest turn ended
+reached the harness model is continued on its first pass too. It uses the
+ordinary continue instruction, so the pause after repeated tool-free
+continuations still applies. The latest turn ended
 before those reports arrived, so the delivery that posted the last of them
 owned the continuation, and it tries once: a start refused by a busy
 database or a concurrent writer, or lost with its process, leaves nothing
@@ -45,6 +46,7 @@ reconciler's are: they are not errors, and production records only errors.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from .domain import (
@@ -74,12 +76,6 @@ _LIVE_HARNESS_TURN_STATUSES = frozenset(
         HarnessTurnStatus.RUNNING,
         HarnessTurnStatus.WAITING_APPROVAL,
     }
-)
-
-
-# What a goal continuation started for delivered subagent reports asks.
-SUBAGENT_REPORTS_READY_INSTRUCTION = (
-    "Subagent reports are ready. Review them and continue the active Nebula goal."
 )
 
 
@@ -128,23 +124,30 @@ async def reconcile_idle_harness_goals(runtime: HarnessRuntimeService) -> list[s
             latest.id if latest is not None else None,
             latest.revision if latest is not None else None,
         )
-        instruction = _HARNESS_GOAL_CONTINUE_INSTRUCTION
         if runtime._idle_goal_observations.get(goal.id) != key:
             if _completed_under_earlier_owner(latest, lease):
                 _count(runtime, "first_pass.earlier_owner")
-            elif (
-                latest is not None
-                and latest.status == ChatTurnStatus.COMPLETE
-                and await _owes_posted_reports(runtime, goal)
-            ):
-                instruction = SUBAGENT_REPORTS_READY_INSTRUCTION
-                _count(runtime, "first_pass.posted_reports")
+            elif latest is not None and latest.status == ChatTurnStatus.COMPLETE:
+                # Read with the other goals' actions, not before them.
+                actions.append(
+                    _continue_if_reports_owed(
+                        runtime,
+                        goal,
+                        _HARNESS_GOAL_CONTINUE_INSTRUCTION,
+                        lambda goal_id=goal.id, key=key: observed.__setitem__(
+                            goal_id, key
+                        ),
+                    )
+                )
+                continue
             else:
                 observed[goal.id] = key
                 _count(runtime, "awaiting_second_pass")
                 continue
         if latest is None or latest.status == ChatTurnStatus.COMPLETE:
-            actions.append(_dispatch(runtime, goal, instruction, "continue"))
+            actions.append(
+                _dispatch(runtime, goal, _HARNESS_GOAL_CONTINUE_INSTRUCTION, "continue")
+            )
         elif _goal_retry_armed(goal, latest):
             actions.append(_retry(runtime, goal, _HARNESS_GOAL_RETRY_INSTRUCTION))
         else:
@@ -180,6 +183,22 @@ async def _owes_posted_reports(runtime: HarnessRuntimeService, goal: ChatGoal) -
             engagement_id=goal.engagement_id,
         )
     )
+
+
+async def _continue_if_reports_owed(
+    runtime: HarnessRuntimeService,
+    goal: ChatGoal,
+    instruction: str,
+    observe: Callable[[], None],
+) -> str | None:
+    """Continue now a goal that owes posted reports; otherwise observe it."""
+
+    if await _owes_posted_reports(runtime, goal):
+        _count(runtime, "first_pass.posted_reports")
+        return await _dispatch(runtime, goal, instruction, "continue")
+    observe()
+    _count(runtime, "awaiting_second_pass")
+    return None
 
 
 async def _dispatch(

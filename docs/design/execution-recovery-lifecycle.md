@@ -305,7 +305,7 @@ next turn. Interrupted and failed turns keep the two passes, because this
 owner's startup recovery settles them and arms their retry. A harness goal
 whose latest turn completed and whose conversation holds a posted subagent
 report the harness has not received (`reported_at` unset) is also continued on
-the first pass, with the reports instruction: the delivery that posted the
+the first pass: the delivery that posted the
 report tried to continue the goal once, and a start refused by a busy
 database or a concurrent writer, or lost with its process, leaves nothing else
 to do it. The next turn receives the report whichever way it starts. It starts

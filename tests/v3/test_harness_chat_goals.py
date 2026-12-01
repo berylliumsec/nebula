@@ -59,7 +59,6 @@ from nebula.v3.harnesses import (
     HarnessTurnFailedError,
 )
 from nebula.v3.execution_scope import execution_context
-from nebula.v3.harness_idle_goals import SUBAGENT_REPORTS_READY_INSTRUCTION
 from nebula.v3.host_load import HostLoadGate, HostLoadMonitor, HostLoadSnapshot
 from nebula.v3.runtime_coordination import ProjectLease
 from nebula.v3.storage import ConflictError
@@ -670,7 +669,7 @@ async def test_goal_owed_posted_subagent_reports_continues_at_once(tmp_path):
     # when it finished, and that delivery's one attempt to continue the goal
     # did not start a turn (a busy database, a concurrent writer, or its
     # process ended). The report has not reached the harness, so the idle
-    # pass continues the goal at once with the reports instruction. A goal
+    # pass continues the goal at once. A goal
     # whose harness already received its reports waits the second pass.
     store, _engagement, _profile, _mcp, _adapter, runtime = await _runtime(tmp_path)
     goals = ChatGoalService(store, runtime)
@@ -706,16 +705,16 @@ async def test_goal_owed_posted_subagent_reports_continues_at_once(tmp_path):
                 reported_at=None if created is owed else utc_now(),
             )
         )
-    dispatched: list[tuple[str, str]] = []
+    dispatched: list[str] = []
 
     async def dispatch(session_id: str, instruction: str) -> str:
-        dispatched.append((session_id, instruction))
+        dispatched.append(session_id)
         return "turn-" + session_id
 
     runtime.dispatch_running_goal = dispatch
     try:
         assert await runtime.reconcile_idle_running_goals() == [owed.goal.id]
-        assert dispatched == [(owed.session.id, SUBAGENT_REPORTS_READY_INSTRUCTION)]
+        assert dispatched == [owed.session.id]
         assert await runtime.reconcile_idle_running_goals() == [
             owed.goal.id,
             received.goal.id,

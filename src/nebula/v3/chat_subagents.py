@@ -5237,11 +5237,10 @@ class SubagentService:
                 # goal dispatch waits the same way.
                 return
             if session.backend == ChatBackend.HARNESS:
-                from .harness_idle_goals import SUBAGENT_REPORTS_READY_INSTRUCTION
-
                 if self.harness_runtime is not None:
                     await self.harness_runtime.dispatch_running_goal(
-                        record.parent_session_id, SUBAGENT_REPORTS_READY_INSTRUCTION
+                        record.parent_session_id,
+                        "Subagent reports are ready. Review them and continue the active Nebula goal.",
                     )
                 return
             # Like every turn Core starts for a goal, this one runs with what
