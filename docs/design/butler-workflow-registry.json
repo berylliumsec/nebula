@@ -5631,6 +5631,10 @@
       "count": 1
     },
     {
+      "key": "ui/src/pages/EvidencePage.tsx::getEvidence",
+      "count": 1
+    },
+    {
       "key": "ui/src/pages/KnowledgePage.tsx::getArtifactContent",
       "count": 1
     },
@@ -6212,7 +6216,7 @@
     },
     {
       "key": "ui/src/state/WorkspaceContext.tsx::listEvidence",
-      "count": 3
+      "count": 4
     },
     {
       "key": "ui/src/state/WorkspaceContext.tsx::listFindings",
