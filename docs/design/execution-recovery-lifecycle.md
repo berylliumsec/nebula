@@ -302,12 +302,18 @@ first pass: a harness turn completes only in the process that ran it, so the
 settle that would start its next turn ran or died with that process, for
 example when a deployment evicted the worker between the completion and the
 next turn. Interrupted and failed turns keep the two passes, because this
-owner's startup recovery settles them and arms their retry. It starts
+owner's startup recovery settles them and arms their retry. A harness goal
+whose latest turn completed and whose conversation holds a posted subagent
+report the harness has not received (`reported_at` unset) is also continued on
+the first pass: the delivery that posted the
+report tried to continue the goal once, and a start refused by a busy
+database or a concurrent writer, or lost with its process, leaves nothing else
+to do it. The next turn receives the report whichever way it starts. It starts
 every goal's action at once and then waits for all of them, so a goal never
 waits for another goal's slow turn start (after a deployment a pass may retry
 many interrupted goals). Both passes count each skip and outcome under
 `goal_reconcile.provider.*` and `goal_reconcile.harness.*` (including
-`first_pass.earlier_owner`) in
+`first_pass.earlier_owner` and `first_pass.posted_reports`) in
 `/diagnostics/performance`.
 
 A goal turn that completes continues its goal whichever way it ran: a new

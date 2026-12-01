@@ -18,6 +18,17 @@ qualifies: this process's own startup recovery settles an earlier owner's
 interrupted turn and arms its retry, so an interrupted or failed turn keeps
 the two passes.
 
+A goal whose subagent reports were posted to the conversation but never
+reached the harness model is continued on its first pass too. It uses the
+ordinary continue instruction, so the pause after repeated tool-free
+continuations still applies. The latest turn ended
+before those reports arrived, so the delivery that posted the last of them
+owned the continuation, and it tries once: a start refused by a busy
+database or a concurrent writer, or lost with its process, leaves nothing
+else to continue the goal. ``reported_at`` stays unset until a vendor accepts
+the prompt carrying a report, so a posted report without it is owed to the
+next turn, which receives it whichever way it starts.
+
 The pass starts every goal's action at once and then waits for all of them.
 Starting a harness turn reads and writes many rows; on a busy database one
 start can take a minute. Taken one after another, a pass that retried many
@@ -35,14 +46,17 @@ reconciler's are: they are not errors, and production records only errors.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from .domain import (
+    CHAT_SUBAGENT_TERMINAL_STATUSES,
     ChatBackend,
     ChatGoal,
     ChatGoalStatus,
     ChatQueue,
     ChatSession,
+    ChatSubagent,
     ChatTurn,
     ChatTurnStatus,
     HarnessTurn,
@@ -88,8 +102,8 @@ def _completed_under_earlier_owner(
 async def reconcile_idle_harness_goals(runtime: HarnessRuntimeService) -> list[str]:
     """One pass: act on each goal idle for two passes, all at once.
 
-    A goal whose latest turn completed under an earlier owner is continued on
-    its first pass.
+    A goal whose latest turn completed under an earlier owner, or that owes
+    its harness posted subagent reports, is continued on its first pass.
     """
 
     from .harnesses import (
@@ -110,12 +124,26 @@ async def reconcile_idle_harness_goals(runtime: HarnessRuntimeService) -> list[s
             latest.id if latest is not None else None,
             latest.revision if latest is not None else None,
         )
-        if _completed_under_earlier_owner(latest, lease):
-            _count(runtime, "first_pass.earlier_owner")
-        elif runtime._idle_goal_observations.get(goal.id) != key:
-            observed[goal.id] = key
-            _count(runtime, "awaiting_second_pass")
-            continue
+        if runtime._idle_goal_observations.get(goal.id) != key:
+            if _completed_under_earlier_owner(latest, lease):
+                _count(runtime, "first_pass.earlier_owner")
+            elif latest is not None and latest.status == ChatTurnStatus.COMPLETE:
+                # Read with the other goals' actions, not before them.
+                actions.append(
+                    _continue_if_reports_owed(
+                        runtime,
+                        goal,
+                        _HARNESS_GOAL_CONTINUE_INSTRUCTION,
+                        lambda goal_id=goal.id, key=key: observed.__setitem__(
+                            goal_id, key
+                        ),
+                    )
+                )
+                continue
+            else:
+                observed[goal.id] = key
+                _count(runtime, "awaiting_second_pass")
+                continue
         if latest is None or latest.status == ChatTurnStatus.COMPLETE:
             actions.append(
                 _dispatch(runtime, goal, _HARNESS_GOAL_CONTINUE_INSTRUCTION, "continue")
@@ -131,6 +159,46 @@ async def reconcile_idle_harness_goals(runtime: HarnessRuntimeService) -> list[s
         # The caller records a failed pass; every other goal was still acted on.
         raise failure
     return [goal_id for goal_id in results if isinstance(goal_id, str)]
+
+
+async def _owes_posted_reports(runtime: HarnessRuntimeService, goal: ChatGoal) -> bool:
+    """Whether a finished child's posted report has not reached the harness.
+
+    Called only for a goal with no working subagent, so every child here
+    has finished. A provider parent reads a posted report from its history,
+    and a report the operator retracted is never delivered.
+    """
+
+    from .chat_subagents import _retracted
+
+    return any(
+        record.status in CHAT_SUBAGENT_TERMINAL_STATUSES
+        and record.result_message_id is not None
+        and record.reported_at is None
+        and record.parent_backend == ChatBackend.HARNESS
+        and not _retracted(record)
+        for record in await runtime.store.find_entities(
+            ChatSubagent,
+            {"parent_session_id": goal.session_id},
+            engagement_id=goal.engagement_id,
+        )
+    )
+
+
+async def _continue_if_reports_owed(
+    runtime: HarnessRuntimeService,
+    goal: ChatGoal,
+    instruction: str,
+    observe: Callable[[], None],
+) -> str | None:
+    """Continue now a goal that owes posted reports; otherwise observe it."""
+
+    if await _owes_posted_reports(runtime, goal):
+        _count(runtime, "first_pass.posted_reports")
+        return await _dispatch(runtime, goal, instruction, "continue")
+    observe()
+    _count(runtime, "awaiting_second_pass")
+    return None
 
 
 async def _dispatch(

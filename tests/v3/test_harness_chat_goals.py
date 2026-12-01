@@ -664,6 +664,67 @@ async def test_goal_whose_turn_completed_under_an_earlier_owner_continues_at_onc
         await store.database.dispose()
 
 
+async def test_goal_owed_posted_subagent_reports_continues_at_once(tmp_path):
+    # The goal turn completed while a subagent worked. Its report was posted
+    # when it finished, and that delivery's one attempt to continue the goal
+    # did not start a turn (a busy database, a concurrent writer, or its
+    # process ended). The report has not reached the harness, so the idle
+    # pass continues the goal at once. A goal
+    # whose harness already received its reports waits the second pass.
+    store, _engagement, _profile, _mcp, _adapter, runtime = await _runtime(tmp_path)
+    goals = ChatGoalService(store, runtime)
+    owed, received = (await _new_goal(goals), await _new_goal(goals))
+    for created in (owed, received):
+        await goals.write(
+            created.session.id,
+            GoalWrite(expected_revision=created.goal.revision, action="start"),
+        )
+        turn = await store.create(
+            ChatTurn(
+                engagement_id="eng-a",
+                session_id=created.session.id,
+                goal_id=created.goal.id,
+                backend=ChatBackend.HARNESS,
+                model="test-model",
+                status=ChatTurnStatus.COMPLETE,
+            )
+        )
+        await store.create(
+            ChatSubagent(
+                engagement_id="eng-a",
+                parent_session_id=created.session.id,
+                parent_turn_id=turn.id,
+                parent_backend=ChatBackend.HARNESS,
+                child_session_id="child-" + created.session.id,
+                name="Worker",
+                task="Inspect the evidence",
+                status=ChatSubagentStatus.COMPLETED,
+                finished_at=utc_now(),
+                result="Done.",
+                result_message_id="report-" + created.session.id,
+                reported_at=None if created is owed else utc_now(),
+            )
+        )
+    dispatched: list[str] = []
+
+    async def dispatch(session_id: str, instruction: str) -> str:
+        dispatched.append(session_id)
+        return "turn-" + session_id
+
+    runtime.dispatch_running_goal = dispatch
+    try:
+        assert await runtime.reconcile_idle_running_goals() == [owed.goal.id]
+        assert dispatched == [owed.session.id]
+        assert await runtime.reconcile_idle_running_goals() == [
+            owed.goal.id,
+            received.goal.id,
+        ]
+    finally:
+        await runtime.shutdown()
+        await store.event_history.close()
+        await store.database.dispose()
+
+
 async def test_queued_operator_follow_up_takes_priority_over_goal_dispatch(tmp_path):
     async def scenario() -> None:
         store, _engagement, _profile, _mcp, _adapter, runtime = await _runtime(tmp_path)
