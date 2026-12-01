@@ -21,17 +21,22 @@ recorded and never stops the work it describes.
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 import hashlib
 import os
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Callable
 from weakref import WeakKeyDictionary
 
 from sqlalchemy import select
 
 from .async_utils import finish_cleanup
-from .database import RuntimeResourceRow
+from .database import (
+    OUTAGE_RETRY_MAX_SECONDS,
+    RuntimeResourceRow,
+    transient_database_error,
+)
 from .diagnostics import record_caught_exception
 from .execution_scope import current_execution_lease
 from .process_identity import process_birth
@@ -50,14 +55,27 @@ DEAD_OWNER_DETAIL = (
     "owner and its vendor process, if any, is recorded here."
 )
 
-# The host coordination store of each harness runtime, set by the execution
-# kernel. Keyed weakly so a discarded service is not kept alive.
-_COORDINATION: WeakKeyDictionary[Any, Any] = WeakKeyDictionary()
+# The host coordination store of each harness runtime, and the seconds its
+# worker may still wait for unreachable SQL, set by the execution kernel.
+# Keyed weakly so a discarded service is not kept alive.
+_COORDINATION: WeakKeyDictionary[Any, tuple[Any, Callable[[], float] | None]] = (
+    WeakKeyDictionary()
+)
 
 
-def bind_harness_resources(service: Any, coordination: Any) -> None:
-    """Let ``service`` record its work under the worker's project lease."""
-    _COORDINATION[service] = coordination
+def bind_harness_resources(
+    service: Any,
+    coordination: Any,
+    *,
+    outage_remaining: Callable[[], float] | None = None,
+) -> None:
+    """Let ``service`` record its work under the worker's project lease.
+
+    ``outage_remaining`` is the worker's provable lease window, as the chat
+    stream journal uses it: closing a row is retried through a SQL outage
+    while it lasts.
+    """
+    _COORDINATION[service] = (coordination, outage_remaining)
 
 
 def resource_id(lease: ProjectLease, kind: str, identity: str) -> str:
@@ -98,6 +116,7 @@ class HarnessResource:
     id: str | None = None
     kind: str = HARNESS_TURN
     process_ids: set[int] = field(default_factory=set)
+    outage_remaining: Callable[[], float] | None = None
 
     async def record_vendor_process(self, connection: Any) -> None:
         if self.id is None or self.lease is None:
@@ -141,25 +160,61 @@ class HarnessResource:
             )
 
     async def close(self) -> None:
+        """Close the row, retrying a SQL outage while the lease is provable.
+
+        A row left active on a live owner would pin its project (retirement,
+        quiescence and the roller all wait on it) until that worker dies, so
+        a connection-level failure is retried, as chat stream publication
+        is, for as long as the worker may still act without SQL. Past that
+        window the worker loses its lease, and expired-owner reconciliation
+        closes the row with the rest of its work.
+        """
         if self.id is None or self.lease is None:
             return
-        try:
-            async with self.coordination.fenced(self.lease) as session:
-                row = await session.get(RuntimeResourceRow, self.id)
-                if row is not None and _owned(row, self.lease):
-                    row.state = "closed"
-                    row.updated_at_ms = await self.coordination._clock_ms(session)
-            self.id = None
-        except Exception as error:
-            # An owner that lost its lease cannot close the row; expired-owner
-            # reconciliation closes it with the rest of that owner's work.
-            record_caught_exception(
-                "harnesses",
-                "harnesses.runtime_resource.close_failed",
-                "A finished harness work item's runtime resource could not be closed.",
-                error,
-                stage="runtime-resource",
-            )
+        delay, retried = 0.1, False
+        while True:
+            try:
+                async with self.coordination.fenced(self.lease) as session:
+                    row = await session.get(RuntimeResourceRow, self.id)
+                    if row is not None and _owned(row, self.lease):
+                        row.state = "closed"
+                        row.updated_at_ms = await self.coordination._clock_ms(
+                            session
+                        )
+                self.id = None
+                return
+            except Exception as error:
+                remaining = self.outage_remaining
+                if (
+                    remaining is not None
+                    and transient_database_error(error)
+                    and remaining() > delay
+                ):
+                    if not retried:
+                        retried = True
+                        record_caught_exception(
+                            "harnesses",
+                            "harnesses.runtime_resource.close_retrying",
+                            "A finished harness work item's runtime resource lost its SQL "
+                            "connection while closing; it is retried while the project "
+                            "lease is provable.",
+                            error,
+                            stage="runtime-resource",
+                        )
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, OUTAGE_RETRY_MAX_SECONDS)
+                    continue
+                # An owner that lost its lease cannot close the row;
+                # expired-owner reconciliation closes it with the rest of
+                # that owner's work.
+                record_caught_exception(
+                    "harnesses",
+                    "harnesses.runtime_resource.close_failed",
+                    "A finished harness work item's runtime resource could not be closed.",
+                    error,
+                    stage="runtime-resource",
+                )
+                return
 
 
 def _owned(row: RuntimeResourceRow, lease: ProjectLease) -> bool:
@@ -178,7 +233,7 @@ async def begin_resource(
     checkpoint: dict[str, Any],
 ) -> HarnessResource:
     """Record ``identity`` as active work of this owner, or return a no-op."""
-    coordination = _COORDINATION.get(service)
+    coordination, outage_remaining = _COORDINATION.get(service, (None, None))
     lease = current_execution_lease()
     if coordination is None or lease is None or lease.project_id != engagement_id:
         return HarnessResource()
@@ -215,7 +270,13 @@ async def begin_resource(
             stage="runtime-resource",
         )
         return HarnessResource()
-    return HarnessResource(coordination=coordination, lease=lease, id=key, kind=kind)
+    return HarnessResource(
+        coordination=coordination,
+        lease=lease,
+        id=key,
+        kind=kind,
+        outage_remaining=outage_remaining,
+    )
 
 
 @asynccontextmanager

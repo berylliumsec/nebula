@@ -1,9 +1,11 @@
 """Harness turns hold durable runtime resources that name their live owner."""
 
 import asyncio
+from contextlib import asynccontextmanager
 import sys
 
 import pytest
+from sqlalchemy.exc import OperationalError
 
 from nebula.v3.credentials import CredentialStore
 from nebula.v3.database import RuntimeResourceRow
@@ -11,6 +13,7 @@ from nebula.v3.domain import HarnessKind, HarnessProfile, HarnessTurn
 from nebula.v3.execution_scope import execution_context
 from nebula.v3.harness_runtime_resources import (
     HARNESS_TURN,
+    begin_resource,
     bind_harness_resources,
     resource_id,
 )
@@ -183,3 +186,43 @@ async def test_harness_turn_resource_is_live_while_it_runs_and_closed_on_every_e
                 process.kill()
                 await process.wait()
         await runtime.shutdown()
+
+
+class _FlakyCoordination:
+    """The worker's coordination store, losing its connection on demand."""
+
+    def __init__(self, real):
+        self.real = real
+        self.failures = 0
+
+    def fenced(self, lease):
+        if self.failures:
+            self.failures -= 1
+            return self._lost()
+        return self.real.fenced(lease)
+
+    @asynccontextmanager
+    async def _lost(self):
+        raise OperationalError("COMMIT", {}, ConnectionResetError("reset"))
+        yield  # pragma: no cover
+
+    async def _clock_ms(self, session):
+        return await self.real._clock_ms(session)
+
+
+async def test_a_close_that_loses_its_connection_is_retried_until_closed(orphan):
+    value = orphan
+    coordination = _FlakyCoordination(value.coordinator.coordination)
+    service = object.__new__(HarnessRuntimeService)
+    bind_harness_resources(service, coordination, outage_remaining=lambda: 30.0)
+    with execution_context(value.lease):
+        resource = await begin_resource(
+            service, HARNESS_TURN, "turn-flaky", "one", {"harness_turn_id": "x"}
+        )
+    key = resource_id(value.lease, HARNESS_TURN, "turn-flaky")
+    assert (await _row(value.coordinator, key)).state == "active"
+    coordination.failures = 2
+    with execution_context(value.lease):
+        await resource.close()
+    assert coordination.failures == 0
+    assert (await _row(value.coordinator, key)).state == "closed"
