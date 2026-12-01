@@ -7,7 +7,11 @@ from typing import AsyncIterator
 from .advisory_keys import per_id_key
 from .diagnostics import record_caught_exception
 from .async_utils import call_async, finish_cleanup
-from .query_predicates import visible_harness_chat_title
+from .query_predicates import (
+    TOOL_CALL_CHAT_TURN_KEY,
+    tool_call_chat_turn,
+    visible_harness_chat_title,
+)
 
 import asyncio
 
@@ -2126,6 +2130,15 @@ class NebulaStore:
                 raise ValueError(f"{model.entity_kind} has no conversation lookup")
             statement = statement.where(EntityRow.chat_session_id == session_id)
         for field, value in filters.items():
+            if (
+                model.entity_kind == ToolCall.entity_kind
+                and field == TOOL_CALL_CHAT_TURN_KEY
+                and isinstance(value, str)
+            ):
+                # The partial expression index (0056) needs literal key and
+                # kind, so a prepared plan can match it.
+                statement = statement.where(tool_call_chat_turn(EntityRow, value))
+                continue
             projected = {
                 (
                     Artifact.entity_kind,
