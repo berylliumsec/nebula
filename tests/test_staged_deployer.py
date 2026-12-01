@@ -1184,6 +1184,41 @@ def test_a_stopped_source_frees_its_handoff_slot_while_core_recovers():
     assert handed_off_at["project-1"] < evicted_at + 20
 
 
+def test_a_draining_handoff_is_held_from_its_receipt_without_a_status_read():
+    # Core's handoff receipt carries the project's row; a transfer still
+    # draining there is held without reading the whole deployment again.
+    host = _draining_host(3, drain_reads={index: 4 for index in range(3)})
+    post = host.post
+
+    def post_with_summary(path, request):
+        receipt = post(path, request)
+        if request["action"] == "handoff":
+            row = next(
+                item
+                for item in host.state["projects"]
+                if item["project_id"] == request["parameters"]["project_id"]
+            )
+            receipt["result"] = {"project": copy.deepcopy(row)}
+        return receipt
+
+    host.post = post_with_summary
+    record, clock = {"active": "v1", "pending": "v2"}, Clock()
+    deployer = _concurrent_deployer(host, record, clock, concurrency=3)
+    reads = []
+    get = deployer.get
+    deployer.get = lambda path: reads.append(path) or get(path)
+
+    first = deployer._move_projects(deployer._journal("promote", "v2"), "v2")
+
+    assert first["status"] == "waiting_for_handoffs"
+    assert [action for action, _ in host.calls].count("handoff") == 3
+    # One read to start, one before each later project, one for the report.
+    assert len(reads) == 4
+
+    deployer._sent.clear()
+    assert deployer.promote("v2")["status"] == "promoted"
+
+
 def test_handoff_concurrency_must_be_positive():
     host, record = Host(), {"active": "v1", "pending": "v2"}
     with pytest.raises(ValueError):
