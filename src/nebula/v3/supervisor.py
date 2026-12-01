@@ -199,6 +199,11 @@ class RuntimeSupervisor:
         self._push_dispatcher = None
         self._push_task: asyncio.Task | None = None
         self._handoff_serial = asyncio.Lock()
+        # One advancement of a project's transfer or recovery at a time. The
+        # host loop also holds _handoff_serial; recover_project takes only its
+        # project's lock, so one slow recovery no longer holds up another
+        # project's recovery.
+        self._project_advance: dict[str, asyncio.Lock] = {}
         self._next_process_reconciliation = 0.0
         self._activated_handoffs: set[str] = set()
         # The last waiting reason logged per project, so a transfer that keeps
@@ -527,55 +532,70 @@ class RuntimeSupervisor:
                     )
                 rows = list(await session.scalars(query.limit(64)))
             for row in rows:
-                checkpoint_format = row.checkpoint.get("format")
-                if checkpoint_format not in {
-                    "nebula.project-checkpoint/v1",
-                    "nebula.project-recovery/v1",
-                }:
-                    continue
-                try:
-                    if checkpoint_format == "nebula.project-recovery/v1":
-                        await self._advance_project_recovery(row)
-                    else:
-                        await self._advance_project_handoff(row)
-                    self._restore_waiting.pop(row.project_id, None)
-                except Exception as error:
-                    # A blocked target must not starve transfers for other projects.
-                    signature = (
-                        row.phase,
-                        row.target_runtime_id,
-                        type(error).__name__,
-                        str(error),
-                    )
-                    if self._restore_waiting.get(row.project_id) != signature:
-                        self._restore_waiting[row.project_id] = signature
-                        record_caught_exception(
-                            "runtime",
-                            "runtime.project_restore.waiting",
-                            "This project remains held pending target restoration."
-                            if row.phase == "transferred"
-                            else "A project transfer is waiting to continue.",
-                            error,
-                            stage="handoff",
-                        )
-                    if row.phase != "transferred":
-                        continue
-                    if await self._relinquish_failed_restoration(row):
-                        continue
-                    blockers = [
-                        "Target runtime "
-                        + row.target_runtime_id
-                        + " has not verified restoration; queued work remains held"
-                    ]
-                    async with self.coordinator.coordination._write() as session:
-                        pending = await session.get(ProjectHandoffRow, row.project_id)
-                        if (
-                            pending is not None
-                            and pending.phase == "transferred"
-                            and pending.blockers != blockers
-                        ):
-                            pending.blockers = blockers
-                            pending.revision += 1
+                # The same per-project lock as recover_project: one
+                # advancement of a project at a time, others unaffected.
+                async with self._project_serial(row.project_id):
+                    await self._advance_saved_transfer(row)
+
+    async def _advance_saved_transfer(self, row) -> None:
+        """Advance one saved transfer or recovery; hold the project's lock."""
+        checkpoint_format = row.checkpoint.get("format")
+        if checkpoint_format not in {
+            "nebula.project-checkpoint/v1",
+            "nebula.project-recovery/v1",
+        }:
+            return
+        try:
+            if checkpoint_format == "nebula.project-recovery/v1":
+                await self._advance_project_recovery(row)
+            else:
+                await self._advance_project_handoff(row)
+            self._restore_waiting.pop(row.project_id, None)
+        except Exception as error:
+            # A blocked target must not starve transfers for other projects.
+            signature = (
+                row.phase,
+                row.target_runtime_id,
+                type(error).__name__,
+                str(error),
+            )
+            if self._restore_waiting.get(row.project_id) != signature:
+                self._restore_waiting[row.project_id] = signature
+                record_caught_exception(
+                    "runtime",
+                    "runtime.project_restore.waiting",
+                    "This project remains held pending target restoration."
+                    if row.phase == "transferred"
+                    else "A project transfer is waiting to continue.",
+                    error,
+                    stage="handoff",
+                )
+            if row.phase != "transferred":
+                return
+            if await self._relinquish_failed_restoration(row):
+                return
+            blockers = [
+                "Target runtime "
+                + row.target_runtime_id
+                + " has not verified restoration; queued work remains held"
+            ]
+            async with self.coordinator.coordination._write() as session:
+                pending = await session.get(ProjectHandoffRow, row.project_id)
+                if (
+                    pending is not None
+                    and pending.phase == "transferred"
+                    and pending.blockers != blockers
+                ):
+                    pending.blockers = blockers
+                    pending.revision += 1
+
+    def _project_serial(self, project_id: str) -> asyncio.Lock:
+        """The lock that orders every advancement of one project's transfer."""
+        locks = self.__dict__.setdefault("_project_advance", {})
+        lock = locks.get(project_id)
+        if lock is None:
+            lock = locks[project_id] = asyncio.Lock()
+        return lock
 
     async def _relinquish_failed_restoration(self, row) -> bool:
         """Give back the grant of a target that failed before activation.
@@ -1248,7 +1268,10 @@ class RuntimeSupervisor:
                     if isinstance(error, (CoordinationConflict, RuntimeIpcError))
                     else f"The recovery target did not answer ({type(error).__name__})"
                 ) from error
-        async with self._handoff_serial:
+        # Only this project's advancement is excluded: recoveries of other
+        # projects proceed while this one restores, and the host loop takes
+        # the same per-project lock before it advances this row.
+        async with self._project_serial(project_id):
             async with self.coordinator.database.session() as session:
                 row = await session.get(ProjectHandoffRow, project_id)
             if row is None or row.checkpoint.get("operation_id") != operation_id:

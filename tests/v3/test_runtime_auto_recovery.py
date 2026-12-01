@@ -794,6 +794,57 @@ async def test_recovery_initiation_is_bounded_to_sixteen_projects(recovery):
     assert sum(call[0] == "recover_project" for call in recovery.management.calls) == 17
 
 
+async def test_owners_of_different_dead_sources_recover_concurrently(recovery):
+    """One project's slow recovery does not hold up another's."""
+    import asyncio
+
+    await recovery.store.create(Engagement(id="other", name="Synthetic other"))
+    await recovery.store.create(
+        ChatSession(
+            engagement_id="other",
+            title="Open recovery fixture other",
+            provider_profile_id="synthetic-provider",
+            model="synthetic-model",
+        )
+    )
+    await recovery.coordinator.coordination.register_runtime("source-two", "v1")
+    await recovery.coordinator.coordination.claim_project("other", "source-two")
+    async with recovery.coordinator.database.session() as session:
+        owner = await session.get(ProjectOwnershipRow, "other")
+        owner.lease_expires_at_ms = recovery.clock[0] - 1
+        session.add(process("source-two"))
+    recovery.observed.append(
+        SimpleNamespace(
+            runtime_id="source-two",
+            process_state="gone",
+            identity=SimpleNamespace(version="v1"),
+        )
+    )
+    recovery.management.prepare_ids = ["target-a", "target-b"]
+    entered, both = [], asyncio.Event()
+    dispatch = recovery.management.dispatch
+
+    async def overlapping(action, values, operation_id, actor_id):
+        if action == "prepare_execution":
+            entered.append(operation_id)
+            if len(entered) == 2:
+                both.set()
+            # A sequential pass never starts the second preparation while
+            # the first one waits here.
+            async with asyncio.timeout(5):
+                await both.wait()
+        return await dispatch(action, values, operation_id, actor_id)
+
+    recovery.management.dispatch = overlapping
+    await recovery.automatic.reconcile()
+    recovered = [
+        call[1]["project_id"]
+        for call in recovery.management.calls
+        if call[0] == "recover_project"
+    ]
+    assert sorted(recovered) == ["one", "other"]
+
+
 async def test_aborted_recovery_spawn_is_retried_with_backoff(recovery):
     recovery.management.abort_starts = 2
     await recovery.automatic.reconcile()

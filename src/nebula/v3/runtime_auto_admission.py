@@ -196,6 +196,10 @@ class RuntimeAutoAdmission:
         # when they may be asked again (loop clock).
         self._capacity_refused: dict[str, float] = {}
         self._serial = asyncio.Lock()
+        # Expired-owner recoveries in flight, one task per dead source
+        # runtime. Independent projects recover at the same time; a later
+        # pass skips a source whose recovery is still running.
+        self._recovering: dict[str, asyncio.Task] = {}
 
     def _note_api_hold(self, reason: str | None) -> None:
         """Let health tell a refused API admission from a start in progress."""
@@ -215,11 +219,18 @@ class RuntimeAutoAdmission:
             self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
             self.task = None
+        recovering = list(self._recovering.values())
+        for task in recovering:
+            task.cancel()
+        await asyncio.gather(*recovering, return_exceptions=True)
+        self._recovering.clear()
 
     async def _run(self):
         while True:
             try:
-                await self.reconcile()
+                # Recoveries run in the background so a long one never holds
+                # up another project's recovery or the next admission pass.
+                await self.reconcile(wait_for_recovery=False)
             except asyncio.CancelledError:
                 raise
             except Exception as error:
@@ -232,7 +243,7 @@ class RuntimeAutoAdmission:
                 )
             await asyncio.sleep(0.5)
 
-    async def reconcile(self):
+    async def reconcile(self, *, wait_for_recovery: bool = True):
         async with self._serial:
             supervisor = self.supervisor
             await self._recover_legacy_chat_starts()
@@ -588,7 +599,7 @@ class RuntimeAutoAdmission:
                         stage="admission",
                     )
                 return
-            await self._recover_expired()
+            await self._recover_expired(wait=wait_for_recovery)
             runtime_host = getattr(supervisor, "host", None)
             if runtime_host is not None:
                 reconcile_retirements = getattr(
@@ -1602,7 +1613,20 @@ class RuntimeAutoAdmission:
             self._legacy_chat_scan_complete = True
             self._legacy_chat_next_scan_at = loop.time() + 30.0
 
-    async def _recover_expired(self):
+    async def _recover_expired(self, *, wait: bool = True):
+        """Recover or release every expired owner that is due.
+
+        Owners of different dead source runtimes are recovered at the same
+        time. Every safety property of a recovery is per project and durable:
+        each step is a ledgered operation whose identity derives from the
+        exact expired owner (so it is dispatched at most once, even across
+        controllers), reconciliation and the recovery claim are fenced on
+        that owner's token and refuse a live or changed owner, the memory
+        reservation is taken inside each preparation, and the supervisor
+        orders each project's advancement. Owners sharing one dead source are
+        still recovered one after another. With ``wait`` the pass returns
+        once the recoveries it started end; the admission loop does not wait.
+        """
         supervisor = self.supervisor
         async with supervisor.coordinator.database.session() as session:
             host = await session.get(DeploymentHostRow, "host")
@@ -1719,14 +1743,44 @@ class RuntimeAutoAdmission:
                     stage="recovery",
                     metadata={"entity_id": worker.runtime_id, "kind": "runtime"},
                 )
+        groups: dict[str, list] = {}
         for owner, has_project_work, has_demand in owners:
             worker = observed.get(owner.runtime_id)
             if worker is None:
+                continue
+            running = self._recovering.get(owner.runtime_id)
+            if running is not None and not running.done():
+                # Its source's recovery is still running; a later pass
+                # considers this owner again from fresh state.
                 continue
             blocked = self._recovery_blocked.get(owner.project_id)
             if blocked and blocked[:2] == (owner.runtime_id, owner.fencing_token):
                 if blocked[2] > now:
                     continue
+            groups.setdefault(owner.runtime_id, []).append(
+                (owner, has_project_work, has_demand, worker)
+            )
+        started = []
+        for runtime_id, group in groups.items():
+            # diagnostic-expected: each owner's failure is recorded inside _recover_owners; close cancels and joins these tasks.
+            task = asyncio.create_task(
+                self._recover_owners(group, observed, target_version, now),
+                name="nebula-project-recovery",
+            )
+            self._recovering[runtime_id] = task
+            task.add_done_callback(
+                lambda done, key=runtime_id: self._recovering.pop(key, None)
+                if self._recovering.get(key) is done
+                else None
+            )
+            started.append(task)
+        if wait and started:
+            await asyncio.gather(*started)
+
+    async def _recover_owners(self, group, observed, target_version, now) -> None:
+        """Recover the due expired owners of one dead source, in order."""
+        supervisor = self.supervisor
+        for owner, has_project_work, has_demand, worker in group:
             try:
                 # As in admission: an archived project's chats keep no
                 # worker, but its delete or unarchive request does. A project
