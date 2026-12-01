@@ -11,7 +11,7 @@ from fastapi import FastAPI, Request
 import httpx
 from pydantic import SecretStr
 import pytest
-from sqlalchemy import event, update
+from sqlalchemy import event, text, update
 from sqlalchemy.exc import OperationalError
 
 from nebula.v3 import execution_worker
@@ -641,3 +641,25 @@ async def test_lease_watcher_keeps_a_provable_lease_through_an_sql_outage(
     bound[0] = 0.0
     down[0] = True
     await until(lambda: runtime.execution.state == "fenced")
+
+
+async def test_reads_are_admitted_while_the_project_has_an_open_transaction(runtime):
+    if runtime.coordination.database.engine.dialect.name != "postgresql":
+        pytest.skip("row lock modes are PostgreSQL's")
+    await attach(runtime)
+    # One of the project's execution transactions, still open: it holds the
+    # ownership row FOR KEY SHARE until it commits.
+    async with runtime.coordination.database.session() as execution:
+        await execution.execute(
+            text(
+                "SELECT project_id FROM project_ownership "
+                "WHERE project_id = 'project' FOR KEY SHARE"
+            )
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=runtime.execution.app),
+            base_url="http://fixture",
+        ) as client:
+            response = await asyncio.wait_for(client.get("/api/v1/fixture"), 5)
+        assert response.json() == ["project"]
+        await execution.rollback()
