@@ -120,6 +120,15 @@ async def test_reconcile_reads_open_turns_through_their_indexes(location):
                     for item in harness
                 ],
             )
+        # An open turn whose status projection was never written, as a
+        # worker older than 0027 left it during a rolling deploy, is still
+        # found by its payload.
+        with engine.begin() as connection:
+            connection.execute(
+                entities.update()
+                .where(entities.c.id == "turn-00300")
+                .values(chat_turn_status=None)
+            )
         dialect = engine.dialect.name
         open_ids = [f"{{}}-{index:05d}" for index in range(0, 1500, 300)]
 
