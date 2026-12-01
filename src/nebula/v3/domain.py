@@ -3561,6 +3561,9 @@ class HarnessTurn(Entity):
     completed_at: datetime | None = None
     error: str | None = Field(default=None, max_length=1_000)
     metadata: dict[str, Any] = Field(default_factory=dict)
+    # The creating project worker incarnation, as on ChatTurn.
+    created_runtime_id: str | None = Field(default=None, max_length=200)
+    created_fencing_token: int | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
     def origin_binding_is_coherent(self) -> "HarnessTurn":
@@ -4541,6 +4544,11 @@ class ChatTurn(Entity):
     execution_owner_id: str | None = Field(default=None, max_length=200)
     execution_claim_id: str | None = Field(default=None, max_length=200)
     execution_claimed_at: datetime | None = None
+    # The project worker incarnation that created the turn (its runtime and
+    # project fencing token). Storage stamps them when a worker saves the
+    # turn; None for turns saved outside a worker or before this was kept.
+    created_runtime_id: str | None = Field(default=None, max_length=200)
+    created_fencing_token: int | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
     def backend_binding_is_coherent(self) -> "ChatTurn":

@@ -14,6 +14,7 @@ from .query_predicates import (
     tool_call_chat_turn,
     visible_harness_chat_title,
 )
+from .turn_incarnation import stamp_creating_incarnation
 
 import asyncio
 
@@ -699,6 +700,7 @@ class StoreTransaction:
     async def add(self, entity: Entity) -> Entity:
         if isinstance(entity, ChatSession):
             await self._guard_project_chat_start(entity.engagement_id)
+        stamp_creating_incarnation(entity)
         row = EntityRow(
             id=entity.id,
             kind=entity.entity_kind,
@@ -1615,6 +1617,7 @@ class NebulaStore:
         connection = await self.database.connect()
         try:
             (await self._begin_run_write(connection, run_id))
+            stamp_creating_incarnation(entity)
             if project_workspace_binding is not None:
                 project_id, expected_path = project_workspace_binding
                 project_row = (
@@ -1712,6 +1715,7 @@ class NebulaStore:
         connection = await self.database.connect()
         try:
             (await self._begin_run_write(connection, f"operation:{operation_id}"))
+            stamp_creating_incarnation(entity)
             (
                 await connection.execute(
                     insert(EntityRow).values(
