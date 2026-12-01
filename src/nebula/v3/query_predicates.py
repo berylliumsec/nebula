@@ -38,6 +38,29 @@ STORAGE_OPEN_ROWS: dict[str, tuple[str, tuple[str, ...], bool]] = {
     "storage_actions": ("status", ("expired", "complete", "failed"), False),
 }
 
+# Claims that name live work: a running goal, a harness turn or session that is
+# still active, a running subagent, a Mission run that is not settled. Restart
+# recovery and the state auditor read these by status, and settled history
+# grows without bound, so each kind has a partial index over only these rows
+# (0057_open_claim_rows). The database maintains it from the payload on every
+# write, so no writer needs to keep a projection in sync.
+OPEN_CLAIM_ROWS: dict[str, tuple[str, ...]] = {
+    "chat_goals": ("running",),
+    "harness_turns": ("queued", "running", "waiting_approval"),
+    "harness_sessions": ("starting", "running", "waiting_approval"),
+    "chat_subagents": ("running",),
+    "runs": ("queued", "planning", "running", "waiting_approval", "cancelling"),
+}
+
+
+def open_claim_row(row, kind: str, dialect: str):
+    """A row of ``kind`` whose status is an open claim, as its index states it."""
+    values = OPEN_CLAIM_ROWS[kind]
+    value = storage_payload_text(row, "status", dialect)
+    literals = [literal(item, literal_execute=True) for item in values]
+    test = value == literals[0] if len(literals) == 1 else value.in_(literals)
+    return and_(row.kind == literal(kind, literal_execute=True), test)
+
 
 def storage_payload_text(row, key: str, dialect: str):
     """A top-level payload string in the exact form the storage indexes use."""

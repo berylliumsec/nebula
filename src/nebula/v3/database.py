@@ -55,7 +55,9 @@ from .database_pool import ConnectionBudget, PoolSettings, connection_budget
 from .async_utils import finish_cleanup
 from .diagnostics import record_caught_exception, record_diagnostic
 from .query_predicates import (
+    OPEN_CLAIM_ROWS,
     STORAGE_OPEN_ROWS,
+    open_claim_row,
     open_storage_row,
     visible_harness_chat_title,
 )
@@ -751,6 +753,16 @@ for _kind in STORAGE_OPEN_ROWS:
         EntityRow.id,
         sqlite_where=open_storage_row(EntityRow, _kind, "sqlite"),
         postgresql_where=open_storage_row(EntityRow, _kind, "postgresql"),
+    )
+# Only claims that still name live work (0057_open_claim_rows).
+for _kind in OPEN_CLAIM_ROWS:
+    Index(
+        "ix_entities_" + _kind + "_open",
+        EntityRow.kind,
+        EntityRow.created_at,
+        EntityRow.id,
+        sqlite_where=open_claim_row(EntityRow, _kind, "sqlite"),
+        postgresql_where=open_claim_row(EntityRow, _kind, "postgresql"),
     )
 
 

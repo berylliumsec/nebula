@@ -8,6 +8,8 @@ from .advisory_keys import per_id_key
 from .diagnostics import record_caught_exception
 from .async_utils import call_async, finish_cleanup
 from .query_predicates import (
+    OPEN_CLAIM_ROWS,
+    open_claim_row,
     TOOL_CALL_CHAT_TURN_KEY,
     tool_call_chat_turn,
     visible_harness_chat_title,
@@ -2100,8 +2102,15 @@ class NebulaStore:
         automation_session_id: str | None = None,
         automation_status: str | Sequence[str] | None = None,
         session_id: str | None = None,
+        dialect: str | None = None,
     ) -> Select[tuple[EntityRow]] | None:
-        """The ``find_entities`` query, or None when a filter accepts no value."""
+        """The ``find_entities`` query, or None when a filter accepts no value.
+
+        With ``dialect``, a status filter that accepts only open claims of a
+        kind in ``OPEN_CLAIM_ROWS`` also states that kind's open-claim
+        predicate, which the filter already implies, so both planners can use
+        the partial index instead of reading the kind's settled history.
+        """
 
         statement = select(EntityRow).where(EntityRow.kind == model.entity_kind)
         if model.entity_kind == "engagements":
@@ -2198,6 +2207,16 @@ class NebulaStore:
                 if not accepted:
                     return None
                 statement = statement.where(column.in_(accepted))
+        open_claims = OPEN_CLAIM_ROWS.get(model.entity_kind)
+        status = filters.get("status")
+        if dialect is not None and open_claims is not None and status is not None:
+            accepted = [status] if isinstance(status, str) else list(status)
+            if accepted and all(
+                isinstance(item, str) and item in open_claims for item in accepted
+            ):
+                statement = statement.where(
+                    open_claim_row(EntityRow, model.entity_kind, dialect)
+                )
         return statement
 
     async def find_entities(
@@ -2243,6 +2262,7 @@ class NebulaStore:
             automation_session_id=automation_session_id,
             automation_status=automation_status,
             session_id=session_id,
+            dialect=self.database.engine.dialect.name,
         )
         if statement is None:
             return []
@@ -2443,7 +2463,10 @@ class NebulaStore:
         """Count payload-filtered records without materializing a project list."""
 
         statement = self._entity_statement(
-            model, filters or {}, engagement_id=engagement_id
+            model,
+            filters or {},
+            engagement_id=engagement_id,
+            dialect=self.database.engine.dialect.name,
         )
         if statement is None:
             return 0
@@ -2518,7 +2541,11 @@ class NebulaStore:
         if not 1 <= page_size <= 1000:
             raise ValueError("page_size must be between 1 and 1000")
         statement = self._entity_statement(
-            model, filters or {}, engagement_id=engagement_id, session_id=session_id
+            model,
+            filters or {},
+            engagement_id=engagement_id,
+            session_id=session_id,
+            dialect=self.database.engine.dialect.name,
         )
         if statement is None:
             return
