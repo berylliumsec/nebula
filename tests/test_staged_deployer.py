@@ -797,6 +797,53 @@ def test_idle_unrestorable_sessions_are_stopped_without_waiting_out_grace():
     assert stopped[0][1] - 1_000.0 < 180
 
 
+@pytest.mark.parametrize(
+    ("blockers", "earliest", "latest"),
+    [
+        (
+            [
+                "More than 100 active project records need reconciliation; "
+                "retain their runtime for review"
+            ],
+            0,
+            30,
+        ),
+        (
+            [
+                "tool_calls tool-call-1 remains running; its restoration is unavailable",
+                "tool_calls tool-call-2 remains running; its restoration is unavailable",
+                "Project changed during handoff inventory; retry",
+            ],
+            30,
+            60,
+        ),
+    ],
+)
+def test_structural_blockers_stop_the_source_without_the_full_grace(
+    blockers, earliest, latest
+):
+    """Blockers that never clear while the source runs are stopped early: an
+    over-bound inventory at once, an unchanged unrestorable record once it
+    has stayed the same for the settle period."""
+    host, record, clock = Host(), {"active": "v1", "pending": "v2"}, Clock()
+    host.pinned = True
+    original = host.post
+
+    def post(path, request):
+        receipt = original(path, request)
+        if request["action"] == "handoff":
+            host.state["projects"][0]["blockers"] = list(blockers)
+        return receipt
+
+    host.post = post
+    deployer = _grace_deployer(host, record, clock, grace=180)
+    stopped = _evict_then_recover(host, deployer, clock)
+
+    assert deployer.promote("v2")["status"] == "promoted"
+    assert [owner["runtime_id"] for owner, _ in stopped] == ["old"]
+    assert earliest <= stopped[0][1] - 1_000.0 < latest
+
+
 def test_other_blockers_still_get_their_grace():
     host, record, clock = Host(), {"active": "v1", "pending": "v2"}, Clock()
     host.pinned = True

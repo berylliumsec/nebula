@@ -21,6 +21,32 @@ IDLE_UNRESTORABLE_SESSION = re.compile(
     r"harness_sessions \S+ remains idle; its restoration is unavailable"
 )
 
+# Handoff blockers that never clear while the source runs. Core refuses the
+# whole inventory past these bounds, and only a bulk settlement (which
+# expired-owner recovery performs) brings the count back under them.
+STRUCTURAL_BLOCKERS = (
+    IDLE_UNRESTORABLE_SESSION,
+    re.compile(
+        r"More than 100 active project records need reconciliation; .*"
+    ),
+    re.compile(r"More than 100 resident resources require this project; .*"),
+)
+
+# A durable record Core cannot move to another worker. It clears only when the
+# work it describes ends on the source (a tool call of a turn still running),
+# and a record left by work that already stopped never clears. One that stays
+# exactly the same for STRUCTURAL_SETTLE_SECONDS is treated as structural.
+UNRESTORABLE_RECORD = re.compile(
+    r"\S+ \S+ remains \S+; its restoration is unavailable"
+)
+STRUCTURAL_SETTLE_SECONDS = 30
+
+# Core's notes that one inventory pass raced a write; the next pass reruns it.
+# They say nothing about whether the project can drain.
+INVENTORY_RETRY = re.compile(
+    r"(Project|Compute jobs) changed during handoff inventory; retry"
+)
+
 
 class StagedDeployer:
     def __init__(
@@ -988,14 +1014,44 @@ class StagedDeployer:
             self.save(self.record)
             return True
 
-        def only_idle_unrestorable_sessions(project):
-            # Idle harness sessions that cannot be restored never hand off
-            # by themselves; waiting out the grace only delays the stop.
-            blockers = project.get("blockers") or []
-            return bool(blockers) and all(
-                isinstance(item, str) and IDLE_UNRESTORABLE_SESSION.fullmatch(item)
+        def only_structural_blockers(project):
+            """Whether every blocker is one that never drains by itself.
+
+            Waiting out the grace for these only delays the stop. A blocker
+            that can drain (a turn finishing, a terminal, an approval) keeps
+            the full grace. Unrestorable records count only once they have
+            stayed unchanged for STRUCTURAL_SETTLE_SECONDS, so a running
+            turn's short tool calls still get to finish.
+            """
+            project_id = project["project_id"]
+            blockers = [
+                item
+                for item in project.get("blockers") or []
+                if not (isinstance(item, str) and INVENTORY_RETRY.fullmatch(item))
+            ]
+            seen = journal.setdefault("unrestorable_blockers_seen", {})
+            if not blockers or not all(isinstance(item, str) for item in blockers):
+                seen.pop(project_id, None)
+                return False
+            if all(
+                any(pattern.fullmatch(item) for pattern in STRUCTURAL_BLOCKERS)
                 for item in blockers
-            )
+            ):
+                return True
+            if not all(
+                UNRESTORABLE_RECORD.fullmatch(item)
+                or any(pattern.fullmatch(item) for pattern in STRUCTURAL_BLOCKERS)
+                for item in blockers
+            ):
+                seen.pop(project_id, None)
+                return False
+            signature = sorted(blockers)
+            first = seen.get(project_id)
+            if not isinstance(first, dict) or first.get("blockers") != signature:
+                seen[project_id] = {"blockers": signature, "since": self.clock()}
+                self.save(self.record)
+                return False
+            return self.clock() - first["since"] >= STRUCTURAL_SETTLE_SECONDS
 
         def evict_overdue(value, project):
             """Stop a journaled source that has not handed off within grace."""
@@ -1017,7 +1073,7 @@ class StagedDeployer:
                 self.save(self.record)
             if (
                 self.clock() - started[project_id] < self.handoff_grace_seconds
-                and not only_idle_unrestorable_sessions(project)
+                and not only_structural_blockers(project)
             ):
                 return False
             owner = {
