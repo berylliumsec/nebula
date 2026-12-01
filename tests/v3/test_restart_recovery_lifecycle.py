@@ -526,6 +526,65 @@ async def test_goal_claim_no_live_turn_holds_is_released_and_reconciled(tmp_path
     assert live.execution_claim_id == f"claim-{live_chat.id}"
 
 
+async def test_idle_goal_pass_outcomes_are_counted_and_failures_recorded(
+    tmp_path, monkeypatch
+):
+    """Reconcile outcomes are visible where production looks.
+
+    Production records only errors, so a pass that skipped or acted left no
+    trace and a pass that failed with a conflict was a dropped warning.
+    """
+
+    import nebula.v3.idle_goal_reconcile as reconcile_module
+    from nebula.v3.storage import ConflictError
+
+    store, engagement, profile, session = await _conversation(tmp_path, "counted")
+    goal = await _running_goal(store, engagement, session)
+    (
+        await store.create(
+            ChatTurn(
+                engagement_id=engagement.id,
+                session_id=session.id,
+                goal_id=goal.id,
+                provider_profile_id=profile.id,
+                model="model-a",
+                status=ChatTurnStatus.FAILED,
+                request_snapshot={"model_request": _model_request()},
+            )
+        )
+    )
+    service = ChatService(store)
+
+    async def one_harness_goal_acted():
+        return ["harness-goal"]
+
+    harness = SimpleNamespace(reconcile_idle_running_goals=one_harness_goal_acted)
+    for _ in range(2):
+        await reconcile_module.reconcile_idle_goals(service, harness)
+
+    counts = {
+        item["operation"]: item["count"]
+        for item in store.database.performance.snapshot()["operations"]
+    }
+    assert counts["goal_reconcile.pass"] == 2
+    assert counts["goal_reconcile.provider.awaiting_second_pass"] == 1
+    assert counts["goal_reconcile.provider.paused"] == 1
+    assert counts["goal_reconcile.harness.acted"] == 2
+
+    failures: list[tuple[str, bool]] = []
+
+    def recording(feature, event_code, message, exception, **kwargs):
+        failures.append((event_code, kwargs.get("operation_failed", False)))
+
+    async def conflicting():
+        raise ConflictError("subagent descendant chain is invalid")
+
+    monkeypatch.setattr(reconcile_module, "record_caught_exception", recording)
+    monkeypatch.setattr(service, "reconcile_idle_running_goals", conflicting)
+    await reconcile_module.reconcile_idle_goals(service, harness)
+    assert failures == [("chat.goal_recovery_tick_failed", True)]
+
+
 async def test_running_goal_waiting_for_a_subagent_is_left_running(tmp_path):
     store, engagement, profile, session = await _conversation(tmp_path, "child-goal")
     goal = await _running_goal(store, engagement, session)

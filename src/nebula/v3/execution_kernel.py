@@ -2604,8 +2604,12 @@ def create_execution_kernel(
                     # Its scans run asynchronously and read only rows
                     # that can still need recovery; each step fails alone.
                     # Idle running goals are reconciled on their own task
-                    # below, so a slow scan here cannot strand them.
-                    await provider_chat.recovery_tick()
+                    # below, so a slow scan here cannot strand them. Its
+                    # duration is in /diagnostics/performance.
+                    with provider_chat.store.database.performance.span(
+                        "chat_schedule.recovery_tick"
+                    ):
+                        await provider_chat.recovery_tick()
 
             schedule_loop = create_diagnostic_task(
                 _chat_schedule_loop(),
