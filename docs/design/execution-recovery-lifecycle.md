@@ -294,6 +294,13 @@ the same goal revision and latest turn, so a continuation still being prepared
 wins, it dispatches the next turn if the latest turn completed (or none exists)
 and otherwise pauses the goal with "The goal's latest response ended … and
 nothing is running for it". Archived and harness conversations are skipped.
+The harness pass applies the same rules to harness conversations, also
+skipping a goal with a live harness turn or a queued follow-up. It starts
+every goal's action at once and then waits for all of them, so a goal never
+waits for another goal's slow turn start (after a deployment a pass may retry
+many interrupted goals). Both passes count each skip and outcome under
+`goal_reconcile.provider.*` and `goal_reconcile.harness.*` in
+`/diagnostics/performance`.
 
 A goal turn that completes continues its goal whichever way it ran: a new
 request, a restart recovery, an approval, a callback, a subagent wake, or a

@@ -14505,117 +14505,18 @@ class HarnessRuntimeService:
         )
 
     async def reconcile_idle_running_goals(self) -> list[str]:
-        """Recover harness goals whose turn handoff no longer has an owner.
+        """Continue, retry or pause idle running harness goals (harness_idle_goals)."""
 
-        A queued follow-up may have owned the next turn when the prior turn
-        settled, then become paused for review. Its request must not be sent,
-        but the still-running goal must continue. This pass also repairs that
-        state after Core restarts.
-        """
+        from .harness_idle_goals import reconcile_idle_harness_goals
 
-        candidates = await self._idle_running_goal_candidates()
-        observed: dict[str, tuple[int, str | None, int | None]] = {}
-        acted: list[str] = []
-        for goal, latest in candidates:
-            if goal.session_id in self._dispatching_goal_sessions:
-                continue
-            key = (
-                goal.revision,
-                latest.id if latest is not None else None,
-                latest.revision if latest is not None else None,
-            )
-            if self._idle_goal_observations.get(goal.id) != key:
-                observed[goal.id] = key
-                continue
-            if latest is None or latest.status == ChatTurnStatus.COMPLETE:
-                if await self.dispatch_running_goal(
-                    goal.session_id, _HARNESS_GOAL_CONTINUE_INSTRUCTION
-                ):
-                    acted.append(goal.id)
-                continue
-            if _goal_retry_armed(goal, latest):
-                if await is_held(self.store, goal.engagement_id, goal.session_id):
-                    # The hold pauses the goal; its release resumes it.
-                    continue
-                if await self.dispatch_running_goal(
-                    goal.session_id, _HARNESS_GOAL_RETRY_INSTRUCTION
-                ):
-                    acted.append(goal.id)
-                continue
-            (
-                await self._pause_goal(
-                    goal.session_id,
-                    f"The goal's latest response ended {latest.status.value} and "
-                    "nothing is running for it. Review that response, then resume the goal.",
-                )
-            )
-            acted.append(goal.id)
-        self._idle_goal_observations = observed
-        return acted
+        return await reconcile_idle_harness_goals(self)
 
     async def _idle_running_goal_candidates(
         self,
     ) -> list[tuple[ChatGoal, ChatTurn | None]]:
-        """Find harness goals with no turn, child, or queued follow-up to await."""
+        from .harness_idle_goals import idle_harness_goal_candidates
 
-        from .chat_goals import ChatGoalService
-
-        goals = ChatGoalService(self.store)
-        found: list[tuple[ChatGoal, ChatTurn | None]] = []
-        async for goal in self.store.iter_readable_entities(
-            ChatGoal, {"status": ChatGoalStatus.RUNNING.value}
-        ):
-            if (
-                goal.execution_claim_id is not None
-                or goal.session_id in self._dispatching_goal_sessions
-            ):
-                continue
-            try:
-                session = await self.store.get(ChatSession, goal.session_id)
-                if (
-                    session.backend != ChatBackend.HARNESS
-                    or "archived_at" in session.metadata
-                ):
-                    continue
-                (await self._assert_chat_turn_available(goal.session_id))
-                if await goals.has_working_subagents(goal.session_id):
-                    continue
-                try:
-                    queue = await self.store.get(
-                        ChatQueue, "chat-queue-" + goal.session_id
-                    )
-                except (
-                    NotFoundError
-                ):  # diagnostic-expected: most chats have no follow-up queue
-                    queue = None
-                if queue and any(
-                    item["status"] in {"claiming", "sending"}
-                    or (item["status"] == "queued" and not queue.paused)
-                    for item in queue.items
-                ):
-                    continue
-                latest = await self.store.list_session_entities(
-                    ChatTurn, goal.session_id, newest_first=True, limit=1
-                )
-                if latest and latest[0].harness_turn_id:
-                    harness_turn_id = latest[0].harness_turn_id
-                    task = self._chat_turn_tasks.get(harness_turn_id)
-                    if task is not None and not task.done():
-                        continue
-                    harness_turn = await self.store.get(HarnessTurn, harness_turn_id)
-                    if harness_turn.status in {
-                        HarnessTurnStatus.QUEUED,
-                        HarnessTurnStatus.RUNNING,
-                        HarnessTurnStatus.WAITING_APPROVAL,
-                    }:
-                        continue
-            except (NotFoundError, ChatHistoryConflict, ConflictError):
-                # diagnostic-expected: a concurrent writer or missing record is not evidence of an idle goal.
-                # A concurrent send, removed record, or inconsistent child
-                # graph needs its own recovery path; never infer an idle goal.
-                continue
-            found.append((goal, latest[0] if latest else None))
-        return found
+        return await idle_harness_goal_candidates(self)
 
     async def _mark_failover_turn(
         self, harness_turn: HarnessTurn, failover_of: str
