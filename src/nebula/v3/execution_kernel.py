@@ -2119,6 +2119,13 @@ def create_execution_kernel(
     )
     provider_chat.runtime_switcher.harness_runtime = harness_runtime
     provider_chat.butler_memory = butler_memory_service
+    # Set when the lifespan startup below has finished. Restoring a large
+    # project starts its queued, goal and subagent turns during startup; those
+    # turns and the schedule loop wait for this, so they cannot starve the
+    # startup steps the worker needs before it serves the project.
+    startup_complete = asyncio.Event()
+    provider_chat.startup_complete = startup_complete
+    harness_runtime.startup_complete = startup_complete
     if automation_runtime is not None:
         automation_runtime.bind_process_terminal_observer(
             provider_chat.continue_after_tool_callback
@@ -2564,6 +2571,7 @@ def create_execution_kernel(
             )
 
             async def _chat_schedule_loop() -> None:
+                await startup_complete.wait()
                 while True:
                     await asyncio.sleep(15)
                     try:
@@ -2715,6 +2723,7 @@ def create_execution_kernel(
 
             await finish_cleanup(stop_components())
             raise
+        startup_complete.set()
         try:
             yield
         finally:

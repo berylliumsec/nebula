@@ -3324,6 +3324,11 @@ _AUTOMATIC_RESUME_PROMISES = (
 class ChatService:
     """Resolve profiles, isolate retrieval, and persist completed exchanges."""
 
+    # Set by the execution kernel once its startup has finished. Turns started
+    # while a worker is still activating wait for it, so restored work cannot
+    # starve the startup that makes the project ready. None: no gate.
+    startup_complete: asyncio.Event | None = None
+
     def __init__(
         self,
         store: NebulaStore,
@@ -5537,6 +5542,8 @@ class ChatService:
         producing = False
         cancelled = False
         try:
+            if self.startup_complete is not None:
+                await self.startup_complete.wait()
             assert prepared.turn is not None
             # Turns resumed after a restart were already running together, so
             # they share ordinary provider admission. Holding a separate slot
