@@ -801,8 +801,14 @@ class StagedDeployer:
         held: set[str] = set()
         in_flight: set[str] = set()
 
-        def hold(project_id, row):
-            in_flight.add(project_id)
+        def hold(project_id, row, *, counts=True):
+            # A project whose source was stopped, or that Core is recovering,
+            # no longer needs a deployer slot: Core's expired-owner recovery
+            # does the rest on its own worker, and the target this deployment
+            # prepared for it waits idle (~256 MiB) until it is retired.
+            # Counting it held the next projects back for the whole recovery.
+            if counts:
+                in_flight.add(project_id)
             if project_id not in held:
                 held.add(project_id)
                 pending.append(row)
@@ -1216,6 +1222,7 @@ class StagedDeployer:
                             **project,
                             "detail": "Core is recovering the project onto a new worker",
                         },
+                        counts=False,
                     )
                     continue
                 # An owner this deployment cannot explain stops every move
@@ -1323,6 +1330,7 @@ class StagedDeployer:
                         "project_id": project_id,
                         "detail": "The source did not hand off within its grace period and was stopped; waiting for Core to recover the project",
                     },
+                    counts=False,
                 )
                 continue
             if project.get("runtime_version") == version:
