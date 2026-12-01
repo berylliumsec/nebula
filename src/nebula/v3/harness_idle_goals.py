@@ -6,6 +6,18 @@ passes see the same goal revision and latest turn, the pass continues it
 after a completed turn (or none), retries it once after an armed transient
 failure, and otherwise pauses it with the reason.
 
+The second pass lets a continuation this process is still preparing win.
+A goal whose latest turn completed under an earlier owner of the project
+has none: a harness turn completes only in the process that ran it, and
+its settle, which dispatches the next turn, ran or was lost with that
+process (a deployment eviction or a crash between the completion and the
+next turn's insert). Nothing else would continue such a goal, so the pass
+continues it on the first pass. The turn's creating fencing token
+(``turn_incarnation``) tells which owner that was. Only a completed turn
+qualifies: this process's own startup recovery settles an earlier owner's
+interrupted turn and arms its retry, so an interrupted or failed turn keeps
+the two passes.
+
 The pass starts every goal's action at once and then waits for all of them.
 Starting a harness turn reads and writes many rows; on a busy database one
 start can take a minute. Taken one after another, a pass that retried many
@@ -36,7 +48,10 @@ from .domain import (
     HarnessTurn,
     HarnessTurnStatus,
 )
+from .execution_scope import current_execution_lease
+from .runtime_coordination import ProjectLease
 from .storage import ConflictError, NotFoundError
+from .turn_incarnation import created_by_earlier_owner
 
 if TYPE_CHECKING:
     from .harnesses import HarnessRuntimeService
@@ -54,8 +69,28 @@ def _count(runtime: HarnessRuntimeService, name: str) -> None:
     runtime.store.database.performance.record(f"goal_reconcile.harness.{name}", 0.0)
 
 
+def _completed_under_earlier_owner(
+    latest: ChatTurn | None, lease: ProjectLease | None
+) -> bool:
+    """Whether ``latest`` completed in an earlier owner's process.
+
+    A single-process Core has no lease and no earlier owner, so its goals
+    keep the two passes.
+    """
+    return (
+        lease is not None
+        and latest is not None
+        and latest.status == ChatTurnStatus.COMPLETE
+        and created_by_earlier_owner(latest, lease)
+    )
+
+
 async def reconcile_idle_harness_goals(runtime: HarnessRuntimeService) -> list[str]:
-    """One pass: act on each goal idle for two passes, all at once."""
+    """One pass: act on each goal idle for two passes, all at once.
+
+    A goal whose latest turn completed under an earlier owner is continued on
+    its first pass.
+    """
 
     from .harnesses import (
         _HARNESS_GOAL_CONTINUE_INSTRUCTION,
@@ -63,6 +98,7 @@ async def reconcile_idle_harness_goals(runtime: HarnessRuntimeService) -> list[s
         _goal_retry_armed,
     )
 
+    lease = current_execution_lease()
     observed: dict[str, tuple[int, str | None, int | None]] = {}
     actions = []
     for goal, latest in await idle_harness_goal_candidates(runtime):
@@ -74,7 +110,9 @@ async def reconcile_idle_harness_goals(runtime: HarnessRuntimeService) -> list[s
             latest.id if latest is not None else None,
             latest.revision if latest is not None else None,
         )
-        if runtime._idle_goal_observations.get(goal.id) != key:
+        if _completed_under_earlier_owner(latest, lease):
+            _count(runtime, "first_pass.earlier_owner")
+        elif runtime._idle_goal_observations.get(goal.id) != key:
             observed[goal.id] = key
             _count(runtime, "awaiting_second_pass")
             continue
