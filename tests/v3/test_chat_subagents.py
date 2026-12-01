@@ -2801,10 +2801,54 @@ async def test_restart_replays_only_subagents_with_unfinished_delivery(
                 )
             )
 
+        async def turn(turn_id: str, session_id: str, status, recovery=None):
+            return await store.create(
+                ChatTurn(
+                    id=turn_id,
+                    engagement_id=project.id,
+                    session_id=session_id,
+                    provider_profile_id="provider",
+                    model="model-a",
+                    status=status,
+                    error="Core restarted during this response.",
+                    request_snapshot={"recovery": recovery} if recovery else {},
+                )
+            )
+
         unposted = await unfinished(64, result_message_id=None)
         uncharged = await unfinished(65, pending_goal_charge_turn_id="child-turn")
         nested = await unfinished(66, parent_session_id=settled[0].child_session_id)
-        interrupted = await unfinished(67, status=ChatSubagentStatus.INTERRUPTED)
+        # An interrupted child whose report is posted to an idle parent and
+        # whose turn owns no restart recovery has nothing left to repair.
+        (await turn("idle-child-turn", "child-67", ChatTurnStatus.INTERRUPTED))
+        await unfinished(
+            67,
+            status=ChatSubagentStatus.INTERRUPTED,
+            child_turn_id="idle-child-turn",
+        )
+        (
+            await turn(
+                "recovering-child-turn",
+                "child-101",
+                ChatTurnStatus.INTERRUPTED,
+                {"required": True, "cause": "core_restarted"},
+            )
+        )
+        restorable = await unfinished(
+            101,
+            status=ChatSubagentStatus.INTERRUPTED,
+            child_turn_id="recovering-child-turn",
+        )
+        # A parent with an unfinished turn is delivered to once.
+        (await turn("busy-parent-turn", "parent-102", ChatTurnStatus.WAITING_CALLBACK))
+        busy_parent = await unfinished(102, status=ChatSubagentStatus.INTERRUPTED)
+        (
+            await unfinished(
+                103,
+                status=ChatSubagentStatus.INTERRUPTED,
+                parent_session_id="parent-102",
+            )
+        )
         pending_message = await unfinished(68)
         (
             await store.create(
@@ -2827,20 +2871,28 @@ async def test_restart_replays_only_subagents_with_unfinished_delivery(
 
         repaired = []
 
-        async def record_repair(record):
+        async def record_repair(record, *, deliver=True):
             repaired.append(record.id)
 
         monkeypatch.setattr(
             chat.subagents, "_repair_settled_after_restart", record_repair
         )
         await chat.subagents.reconcile_after_restart()
-        assert set(repaired) == {
-            unposted.id,
-            uncharged.id,
-            nested.id,
-            interrupted.id,
-            pending_message.id,
-        }
+        assert sorted(repaired) == sorted(
+            [
+                unposted.id,
+                uncharged.id,
+                nested.id,
+                restorable.id,
+                busy_parent.id,
+                pending_message.id,
+            ]
+        )
+        # A second pass in the same process skips what the first repaired;
+        # the parent with a pending message is delivered to again.
+        repaired.clear()
+        await chat.subagents.reconcile_after_restart()
+        assert [(await store.get(ChatSubagent, i)).name for i in repaired] == ["Child 68"]
 
     (await scenario())
 

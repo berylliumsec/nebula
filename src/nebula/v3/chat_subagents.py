@@ -1118,6 +1118,9 @@ class SubagentService:
         # Subagents being stopped, with the reason their report gives. A round
         # never starts for one, and its stopped round records the reason.
         self._stopping: dict[str, str | None] = {}
+        # Terminal children a restart pass of this process repaired, with the
+        # revision it left: a later pass skips them while they are unchanged.
+        self._restart_repaired: dict[str, int] = {}
         # Child turn -> (subagent, parent goal) for charging usage as it
         # accrues. A settle rereads the parent turn, so a stale entry can only
         # delay a debit, never lose one.
@@ -5327,33 +5330,64 @@ class SubagentService:
                 },
             )
         }
+        recovering_turn_ids, busy_session_ids = await self._restart_repair_hints()
         delivered_pending_parents: set[str] = set()
         for record in records:
             if record.status not in CHAT_SUBAGENT_TERMINAL_STATUSES:
                 continue
+            # Repaired by an earlier pass of this process and unchanged
+            # since: its own writes are done and its parent was delivered
+            # to. The parent gets one more delivery only while a message to
+            # it is pending.
+            if self._restart_repaired.get(record.id) == record.revision and (
+                record.parent_session_id not in pending_parent_ids
+                or record.parent_session_id in delivered_pending_parents
+            ):
+                delivered_pending_parents.add(record.parent_session_id)
+                continue
+            # Only an interrupted child whose turn may still own a restart
+            # recovery has to be restored; the indexed turn columns name
+            # every such turn without reading any turn.
+            restorable = (
+                record.status == ChatSubagentStatus.INTERRUPTED
+                and record.child_turn_id in recovering_turn_ids
+            )
             # A posted root-child report with no unfinished goal charge or
             # message has nothing to repair. Replaying delivery for every such
             # historical child scans all siblings repeatedly on large stores.
-            # Nested children still need ancestor propagation, and interrupted
-            # children may carry a restart recovery marker.
+            # Nested children still need ancestor propagation. An interrupted
+            # child's parent is also delivered to while it has an unfinished
+            # turn, once per parent.
             if (
-                record.status != ChatSubagentStatus.INTERRUPTED
+                not restorable
                 and record.result_message_id is not None
                 and record.pending_goal_charge_turn_id is None
                 and record.parent_session_id not in child_session_ids
                 and (
-                    record.parent_session_id not in pending_parent_ids
-                    or record.parent_session_id in delivered_pending_parents
+                    record.parent_session_id in delivered_pending_parents
+                    or (
+                        record.parent_session_id not in pending_parent_ids
+                        and (
+                            record.status != ChatSubagentStatus.INTERRUPTED
+                            or record.parent_session_id not in busy_session_ids
+                        )
+                    )
                 )
             ):
                 continue
             try:
-                delivered = await self._repair_settled_after_restart(record)
+                delivered = await self._repair_settled_after_restart(
+                    record,
+                    deliver=record.parent_session_id not in delivered_pending_parents,
+                )
                 # One successful delivery pass handles every pending message
                 # for the parent. Keep trying another terminal child only if
                 # this one was restored without reaching delivery or failed.
                 if delivered is not False:
                     delivered_pending_parents.add(record.parent_session_id)
+                    self._restart_repaired[record.id] = (
+                        await self.get(record.id)
+                    ).revision
             except Exception as exc:
                 record_caught_exception(
                     "chat",
@@ -5379,8 +5413,60 @@ class SubagentService:
                     stage="startup-recovery",
                 )
 
-    async def _repair_settled_after_restart(self, record: ChatSubagent) -> bool:
-        """Re-run one finished child's settlement, delivery and goal charge."""
+    async def _restart_repair_hints(self) -> tuple[set[str], set[str]]:
+        """Turns that may own a restart recovery, and conversations still busy.
+
+        Read from the indexed chat-turn projections only, never a turn's
+        payload. Both are supersets: a turn whose projection is unknown is
+        counted in.
+        """
+
+        from sqlalchemy import and_, or_, select
+
+        from .database import EntityRow
+
+        interrupted = EntityRow.chat_turn_status == ChatTurnStatus.INTERRUPTED.value
+        recovering = and_(
+            interrupted, EntityRow.chat_turn_recovery_visible.is_not(False)
+        )
+        unfinished = [
+            status.value
+            for status in ChatTurnStatus
+            if status not in _TERMINAL_TURN_STATUS
+        ]
+        async with self.store.database.session() as session:
+            recovering_turn_ids = set(
+                await session.scalars(
+                    select(EntityRow.id).where(
+                        EntityRow.kind == ChatTurn.entity_kind,
+                        or_(recovering, EntityRow.chat_turn_status.is_(None)),
+                    )
+                )
+            )
+            busy_session_ids = set(
+                await session.scalars(
+                    select(EntityRow.chat_session_id)
+                    .where(
+                        EntityRow.kind == ChatTurn.entity_kind,
+                        or_(
+                            EntityRow.chat_turn_status.in_(unfinished),
+                            recovering,
+                            EntityRow.chat_turn_status.is_(None),
+                        ),
+                    )
+                    .distinct()
+                )
+            )
+        return recovering_turn_ids, busy_session_ids
+
+    async def _repair_settled_after_restart(
+        self, record: ChatSubagent, *, deliver: bool = True
+    ) -> bool:
+        """Re-run one finished child's settlement, delivery and goal charge.
+
+        ``deliver`` is False when this pass already delivered to the parent:
+        delivery depends only on the parent, so once is enough.
+        """
 
         turn = await self._child_turn(record)
         if (
@@ -5397,7 +5483,8 @@ class SubagentService:
             return False
         if turn is not None and turn.id == record.pending_goal_charge_turn_id:
             (await self._charge_parent_goal(record, turn))
-        await self._deliver(record)
+        if deliver:
+            await self._deliver(record)
         await self._propagate_descendant_report(record)
         return True
 

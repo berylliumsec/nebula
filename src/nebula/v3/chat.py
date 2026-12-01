@@ -16648,7 +16648,21 @@ class ChatService:
     async def reconcile_recorded_effects(self, turn_id: str) -> ChatTurn:
         """Repair interrupted turn projections from durable tool and hook facts."""
 
-        await self._reconcile_tool_bookkeeping(await self.store.get(ChatTurn, turn_id))
+        turn = await self._reconcile_tool_bookkeeping(
+            await self.store.get(ChatTurn, turn_id)
+        )
+        recovery = turn.request_snapshot.get("recovery")
+        if (
+            turn.status != ChatTurnStatus.INTERRUPTED
+            or not isinstance(recovery, dict)
+            or not (
+                recovery.get("unknown_tool_call_ids")
+                or recovery.get("unknown_hook_execution_ids")
+            )
+        ):
+            # Neither step below changes such a turn; each would only read
+            # the whole turn again to find that out.
+            return turn
         (await self._reconcile_recorded_tool_results(turn_id))
         return await self._reconcile_recorded_hook_outcomes(turn_id)
 
