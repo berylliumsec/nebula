@@ -13649,6 +13649,20 @@ class HarnessRuntimeService:
         prior_messages = await self._chat_messages(
             engagement_id, chat.id, include_replaced=True
         )
+        # The turn is rewritten on every step; its MCP snapshots are not.
+        from .chat_snapshot_parts import (
+            HARNESS_REQUEST_SNAPSHOT_PART_KEYS,
+            split_request_snapshot,
+            stage_snapshot_parts,
+        )
+
+        compact_snapshot, snapshot_parts = split_request_snapshot(
+            chat_turn.request_snapshot,
+            engagement_id=engagement_id,
+            session_id=chat.id,
+            keys=HARNESS_REQUEST_SNAPSHOT_PART_KEYS,
+        )
+        chat_turn = chat_turn.model_copy(update={"request_snapshot": compact_snapshot})
         async with self.store.transaction(immediate=True) as transaction:
             (
                 await transaction.assert_project_workspace(
@@ -13700,6 +13714,7 @@ class HarnessRuntimeService:
                         expected_revision=goal.revision,
                     )
                 )
+            (await stage_snapshot_parts(transaction, snapshot_parts))
             (await transaction.add(chat_turn))
             (await transaction.add(harness_turn))
             from .chat_queue import link_queue_turn

@@ -37,6 +37,13 @@ REQUEST_SNAPSHOT_PART_KEYS = (
 )
 """Write-once request-snapshot keys that only turn resume reads back."""
 
+HARNESS_REQUEST_SNAPSHOT_PART_KEYS = ("mcp_snapshot", "mcp_catalog_snapshot")
+"""A harness turn's split-out keys: its MCP profile snapshots, the bulk of it.
+
+Its other snapshot keys stay inline, where harness hooks and tool gateways
+read them.
+"""
+
 REASONING_PARTS_KEY = "reasoning_parts"
 """Request-snapshot entry listing a turn's sealed reasoning, oldest first.
 
@@ -89,11 +96,16 @@ def snapshot_part(
 
 
 def split_request_snapshot(
-    snapshot: Mapping[str, Any], *, engagement_id: str, session_id: str
+    snapshot: Mapping[str, Any],
+    *,
+    engagement_id: str,
+    session_id: str,
+    keys: Iterable[str] = REQUEST_SNAPSHOT_PART_KEYS,
 ) -> tuple[dict[str, Any], list[ChatSnapshotPart]]:
     """Return ``snapshot`` with its large write-once values replaced by part ids.
 
-    The parts must be stored with (or before) the row that references them.
+    Only ``keys`` are split out. The parts must be stored with (or before)
+    the row that references them.
     """
 
     compact = dict(snapshot)
@@ -107,7 +119,7 @@ def split_request_snapshot(
         compact[TOOLS_OWNERSHIP_KEY] = proof.version
     references = dict(compact.get(SNAPSHOT_PARTS_KEY) or {})
     parts: list[ChatSnapshotPart] = []
-    for key in REQUEST_SNAPSHOT_PART_KEYS:
+    for key in keys:
         if key not in compact:
             continue
         encoded = _canonical(compact[key])
@@ -227,6 +239,7 @@ async def stage_snapshot_parts(
 
 
 __all__ = [
+    "HARNESS_REQUEST_SNAPSHOT_PART_KEYS",
     "MIN_PART_BYTES",
     "REASONING_PARTS_KEY",
     "REQUEST_SNAPSHOT_PART_KEYS",
