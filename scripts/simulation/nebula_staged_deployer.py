@@ -1243,6 +1243,15 @@ class StagedDeployer:
                 )
                 continue
             if source_id not in owner_ids(status):
+                listed = status.get("processes")
+                if isinstance(listed, list) and not any(
+                    isinstance(row, dict) and row.get("runtime_id") == source_id
+                    for row in listed
+                ):
+                    # Core already ended the source: an evicted source whose
+                    # project Core recovered onto this deployment's own
+                    # prepared target. Nothing is left to retire.
+                    continue
                 resolved = None
                 try:
                     _, status = retire_ownerless(source_id, status)

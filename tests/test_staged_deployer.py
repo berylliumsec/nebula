@@ -577,6 +577,34 @@ def test_stalled_handoff_adopts_core_recovery_onto_the_new_version():
     assert adopted["source_runtime_id"] == "old"
 
 
+def test_recovery_onto_the_prepared_target_completes_without_retiring_it():
+    host, record = Host(), {"active": "v1", "pending": "v2"}
+    host.hold_unverified = True
+    deployer = _recovery_deployer(host, record)
+    deployer.post, stalled = _stall_then_recover(host)
+    assert deployer.promote("v2")["status"] == "waiting_for_handoffs"
+    target = stalled[0]
+
+    # Core stopped the stalled source and recovered the project onto the idle
+    # target this deployer prepared; the source process is already gone.
+    _recover(host, runtime_version="v2")
+    project = host.state["projects"][0]
+    host.live_runtimes[target] = host.live_runtimes.pop("recovered")
+    project["runtime_id"] = project["recovery"]["target_runtime_id"] = target
+    host.hold_unverified = False
+    result = _recovery_deployer(host, record).promote("v2")
+
+    assert result["status"] == "promoted"
+    assert host.state["projects"][0]["runtime_id"] == target
+    assert target in host.live_runtimes
+    retired = [
+        parameters["runtime_id"]
+        for action, parameters in host.calls
+        if action == "retire"
+    ]
+    assert target not in retired and "old" not in retired
+
+
 def test_recovery_from_an_older_grant_is_not_adopted():
     host, record = Host(), {"active": "v1", "pending": "v2"}
     host.hold_unverified = True
