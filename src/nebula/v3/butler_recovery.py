@@ -1641,6 +1641,13 @@ class ButlerRecoveryAgent:
 class ButlerRecoveryService:
     """Dispatch durable Act cases to independent, project-lease-owned workers."""
 
+    # Set by the execution kernel once its startup has finished. Investigations
+    # claimed while a worker is still activating wait for it before they start
+    # or reattach a model turn, so they cannot starve that startup. Startup
+    # never awaits an investigation, so waiting here cannot deadlock it.
+    # None: no gate.
+    startup_complete: asyncio.Event | None = None
+
     def __init__(
         self,
         store: NebulaStore,
@@ -3248,6 +3255,10 @@ class ButlerRecoveryService:
 
         assert self.agent is not None
         project_id = case.engagement_id
+        if self.startup_complete is not None:
+            # Before the try: a stop while waiting leaves the claimed case as
+            # a crash would, for the next boot to reattach or requeue.
+            await self.startup_complete.wait()
         try:
             summary, backend, profile_id, model, turn_id = await (
                 self.agent.resume(case) if resume else self.agent.run(case)
