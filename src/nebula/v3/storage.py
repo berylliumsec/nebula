@@ -2107,6 +2107,22 @@ class NebulaStore:
                     ToolCall.entity_kind,
                     "metadata.harness_turn_id",
                 ): EntityRow.tool_call_harness_turn_id,
+                # Every write keeps this column equal to the payload field
+                # (``_entity_lookup_fields``; migration 0028 backfilled it), and
+                # it leads ``ix_entities_kind_harness_session_created``. Matching
+                # the JSON field instead scans every turn of the project.
+                (
+                    HarnessTurn.entity_kind,
+                    "harness_session_id",
+                ): EntityRow.harness_session_id,
+                (
+                    ChatSession.entity_kind,
+                    "harness_session_id",
+                ): EntityRow.harness_session_id,
+                (
+                    AgentRun.entity_kind,
+                    "harness_session_id",
+                ): EntityRow.harness_session_id,
             }.get((model.entity_kind, field))
             # Keep JSON's type/null semantics for arbitrary metadata values.
             # These string-only projections accelerate exact string lookups.

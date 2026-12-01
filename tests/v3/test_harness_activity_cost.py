@@ -590,3 +590,40 @@ async def test_frozen_gateway_reuses_the_unpacked_core_only_for_the_same_binary(
 
 
 pytestmark = pytest.mark.anyio
+
+
+async def test_session_activity_seeks_the_reservation_by_the_indexed_session_column(
+    tmp_path,
+):
+    from sqlalchemy import event
+
+    store, engagement, profile, _mcp, _adapter, runtime = await _runtime(tmp_path)
+    _chat, _chat_turn, turn = await _prepare(runtime, engagement, profile)
+    plans: list[tuple[str, str]] = []
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        # The reservation read: a turn lookup bound to this session's id.
+        if (
+            statement.startswith("SELECT")
+            and "harness_turns" in parameters
+            and turn.harness_session_id in parameters
+        ):
+            plan = conn.exec_driver_sql(
+                "EXPLAIN QUERY PLAN " + statement, parameters
+            ).fetchall()
+            plans.append((statement, " ".join(str(row[-1]) for row in plan)))
+
+    engine = store.database.engine.sync_engine
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        activity = await runtime.session_activity(turn.harness_session_id)
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+
+    assert activity.busy is True and activity.turn_id == turn.id
+    # The UI polls this: the reservation read must seek the session's turns
+    # through the index, not match the JSON field across every project turn.
+    assert len(plans) == 1, plans
+    sql, plan = plans[0]
+    assert "entities.harness_session_id = ?" in sql, sql
+    assert "USING INDEX" in plan and "harness_session_id=?" in plan, plan
