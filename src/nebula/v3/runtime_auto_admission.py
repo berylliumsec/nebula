@@ -77,6 +77,11 @@ def _attempt_stage(action: str, attempt: int) -> str:
     return action if attempt == 1 else f"{action}#{attempt}"
 
 
+def _adopted_stage(target_runtime_id: str) -> str:
+    # A claim of a deployment-prepared target has its own operation identity.
+    return f"recover_project@{target_runtime_id}"
+
+
 # A project worker stays this long after the project's last routed request
 # before it retires for lack of open chats or work, so a rename, archive or
 # second action on a quiet project does not pay another cold start. Bounded;
@@ -1153,9 +1158,11 @@ class RuntimeAutoAdmission:
         """An unowned execution process that may hold this project's effects.
 
         Recovery attaches only the worker its own ledgered preparation
-        returned, and that deterministic operation is never dispatched twice,
-        so an idle unowned worker (a prepared deployment target, a source not
-        yet retired) neither competes with nor duplicates it. Recovery of a
+        returned, or the idle target a deployment prepared for exactly this
+        dead owner (``_deployment_target``), and each deterministic claim is
+        never dispatched twice, so any other idle unowned worker (a source not
+        yet retired, another project's target) neither competes with nor
+        duplicates it. Recovery of a
         project waits only while an unowned process holds what its retirement
         would also wait for, for that project: an open resource, an unfinished
         command or held capacity. Another project's leftovers stay with that
@@ -1237,17 +1244,106 @@ class RuntimeAutoAdmission:
         await self._clear_hold(owner["project_id"])
         return True
 
+    async def _deployment_target(
+        self, owner: dict, version: str, gone: dict
+    ) -> str | None:
+        """The idle target a deployment prepared for exactly this dead owner.
+
+        A deployment prepares a target for a project and requests its handoff
+        before it stops a source that did not hand off in time. That target
+        is unowned, ready, on the recovery version and holds nothing, so
+        recovery claims it instead of preparing another. The link is the
+        project's handoff row naming this exact source grant, still before
+        any transfer. Once adopted, the claim's own ledgered operation (named
+        for that target) is authoritative; a refused claim falls back to a
+        recovery-prepared target, and an own preparation, once started, is
+        never abandoned for an adoption.
+        """
+        prepared_id = self._recovery_operation_id(owner, "prepare_execution")
+        async with self.supervisor.coordinator.database.session() as session:
+            if await session.get(DeploymentOperationRow, prepared_id) is not None:
+                return None
+            handoff = await session.get(ProjectHandoffRow, owner["project_id"])
+            if (
+                handoff is None
+                or handoff.source_runtime_id != owner["runtime_id"]
+                or handoff.source_fencing_token != owner["fencing_token"]
+                or handoff.phase not in ("requested", "finishing")
+                or handoff.target_runtime_id == owner["runtime_id"]
+            ):
+                return None
+            target_id = handoff.target_runtime_id
+            claim = await session.get(
+                DeploymentOperationRow,
+                self._recovery_operation_id(owner, _adopted_stage(target_id)),
+            )
+            if claim is not None:
+                # The saved claim decides: continue it, or prepare instead
+                # once it was refused without effect.
+                return None if claim.state == "failed" else target_id
+            if target_id in gone:
+                return None
+            process = await session.get(RuntimeProcessRow, target_id)
+            if (
+                process is None
+                or process.role != "execution"
+                or process.state != "ready"
+                or process.version != version
+            ):
+                return None
+            held = await session.scalar(
+                select(func.count()).select_from(
+                    select(ProjectOwnershipRow.project_id)
+                    .where(ProjectOwnershipRow.runtime_id == target_id)
+                    .union_all(
+                        select(RuntimeResourceRow.project_id).where(
+                            RuntimeResourceRow.runtime_id == target_id,
+                            RuntimeResourceRow.state != "closed",
+                        ),
+                        select(RuntimeCommandRow.project_id).where(
+                            RuntimeCommandRow.runtime_id == target_id,
+                            RuntimeCommandRow.state.in_(
+                                ("queued", "running", "uncertain")
+                            ),
+                        ),
+                        select(RuntimeCapacityReservationRow.project_id).where(
+                            RuntimeCapacityReservationRow.runtime_id == target_id,
+                            RuntimeCapacityReservationRow.state == "held",
+                        ),
+                        select(RuntimeRecoveryRow.project_id).where(
+                            RuntimeRecoveryRow.target_runtime_id == target_id,
+                            RuntimeRecoveryRow.phase.in_(
+                                ("held", "prepared", "verified")
+                            ),
+                        ),
+                    )
+                    .subquery()
+                )
+            )
+        if held:
+            return None
+        # Another unowned worker holding this project's effects keeps the
+        # recovery waiting, exactly as before its own preparation.
+        if await self._unassigned_execution_with_effects(owner["project_id"]):
+            return None
+        return target_id
+
     async def _recovery_target(
         self, owner: dict, version: str, gone: dict
-    ) -> tuple[str, int]:
-        """The prepared target recovery claims, and its preparation attempt.
+    ) -> tuple[str, str]:
+        """The target recovery claims, and the stage of its claim operation.
 
-        Each preparation is a ledgered operation dispatched at most once. A
-        prepared target that ended before it took the project (its process
-        is gone or no longer attachable) can never be claimed, so the next
-        attempt, under its own operation identity, prepares a fresh one; a
-        target that is still usable is always kept.
+        A target the deployment already prepared for this owner is claimed
+        first (see ``_deployment_target``). Otherwise each preparation is a
+        ledgered operation dispatched at most once. A prepared target that
+        ended before it took the project (its process is gone or no longer
+        attachable) can never be claimed, so the next attempt, under its own
+        operation identity, prepares a fresh one; a target that is still
+        usable is always kept.
         """
+        adopted = await self._deployment_target(owner, version, gone)
+        if adopted is not None:
+            return adopted, _adopted_stage(adopted)
         for attempt in range(1, _PREPARE_ATTEMPTS + 1):
             prepared = await self._recovery_operation(
                 owner,
@@ -1264,7 +1360,7 @@ class RuntimeAutoAdmission:
                 async with self.supervisor.coordinator.database.session() as session:
                     process = await session.get(RuntimeProcessRow, runtime_id)
                 if process is not None and process.state in _ATTACHABLE:
-                    return runtime_id, attempt
+                    return runtime_id, _attempt_stage("recover_project", attempt)
             record_diagnostic(
                 "warning",
                 "runtime",
@@ -1844,7 +1940,7 @@ class RuntimeAutoAdmission:
                 )
                 if idle and await self._release_dead_owner(expected_owner):
                     continue
-                target_runtime_id, attempt = await self._recovery_target(
+                target_runtime_id, claim_stage = await self._recovery_target(
                     expected_owner,
                     target_version or worker.identity.version,
                     observed,
@@ -1861,7 +1957,7 @@ class RuntimeAutoAdmission:
                         "expected_owner": expected_owner,
                         "expected_handoff_revision": revision,
                     },
-                    stage=_attempt_stage("recover_project", attempt),
+                    stage=claim_stage,
                 )
                 self._recovery_blocked.pop(owner.project_id, None)
                 self._recovery_backoff_noted.pop(owner.project_id, None)

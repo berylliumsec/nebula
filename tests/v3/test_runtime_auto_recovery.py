@@ -845,6 +845,36 @@ async def test_owners_of_different_dead_sources_recover_concurrently(recovery):
     assert sorted(recovered) == ["one", "other"]
 
 
+async def test_recovery_claims_the_target_the_deployment_prepared(recovery):
+    """An evicted source's project moves to the deployment's idle target."""
+    async with recovery.coordinator.database.session() as session:
+        session.add(process("deployment-target", "v2"))
+        session.add(
+            ProjectHandoffRow(
+                project_id="one",
+                revision=3,
+                source_runtime_id="source",
+                source_fencing_token=recovery.lease.fencing_token,
+                target_runtime_id="deployment-target",
+                target_version="v2",
+                phase="requested",
+                admission_held=False,
+                blockers=["A turn is still running"],
+                checkpoint={},
+                updated_at_ms=recovery.clock[0],
+            )
+        )
+    await recovery.automatic.reconcile()
+    calls = recovery.management.calls
+    assert [call[0] for call in calls] == ["reconcile_project", "recover_project"]
+    assert calls[1][1] == {
+        "project_id": "one",
+        "target_runtime_id": "deployment-target",
+        "expected_owner": expected_owner(recovery),
+        "expected_handoff_revision": 3,
+    }
+
+
 async def test_aborted_recovery_spawn_is_retried_with_backoff(recovery):
     recovery.management.abort_starts = 2
     await recovery.automatic.reconcile()
