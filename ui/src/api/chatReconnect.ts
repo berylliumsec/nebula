@@ -1,10 +1,17 @@
-/** Viewer recovery never retries a submission. These waits are abortable on detach. */
+/** Longest wait between viewer reconnect attempts; attempts never stop. */
+export const CHAT_RECONNECT_MAX_DELAY_MS = 10_000;
+
+/**
+ * Wait before the next viewer reconnect attempt: 0.5 s, doubling to at most
+ * 10 s, and at once when the browser comes back online or into view. Viewer
+ * recovery never retries a submission. These waits are abortable on detach.
+ */
 export function waitForChatReconnect(attempt: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     const finish = () => { cleanup(); resolve(); };
     const abort = () => { cleanup(); reject(new DOMException("Viewer detached", "AbortError")); };
     const visible = () => { if (document.visibilityState === "visible") finish(); };
-    const timer = setTimeout(finish, Math.min(10_000, 500 * 2 ** attempt) + Math.random() * 250);
+    const timer = setTimeout(finish, Math.min(CHAT_RECONNECT_MAX_DELAY_MS, 500 * 2 ** Math.min(attempt, 5)) + Math.random() * 250);
     const cleanup = () => {
       clearTimeout(timer);
       signal?.removeEventListener("abort", abort);
