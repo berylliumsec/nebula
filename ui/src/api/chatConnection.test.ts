@@ -63,6 +63,38 @@ describe("chat viewer reconnection", () => {
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
+  it("keeps reattaching an accepted stream through a long outage without resubmitting", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(stream([started], true))
+      .mockRejectedValueOnce(new TypeError("offline"));
+    for (let attempt = 0; attempt < 20; attempt += 1) fetch.mockRejectedValueOnce(new TypeError("offline"));
+    fetch.mockResolvedValueOnce(stream([done]));
+    const client = new ApiClient({baseUrl: "http://localhost:8765", fetch});
+    const events: ChatStreamEvent[] = [];
+    const pending = client.streamChat(request, event => events.push(event));
+    // About four minutes of failed reconnects, well past the old 8-attempt limit.
+    await vi.advanceTimersByTimeAsync(240_000);
+    expect((await pending)?.message.content).toBe("First tail");
+    expect(fetch).toHaveBeenCalledTimes(23);
+    expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+    expect(events.filter(event => event.type === "connection").at(-1)).toMatchObject({state: "connected"});
+  });
+
+  it("keeps reopening a harness activity socket through a long outage", async () => {
+    const client = new ApiClient({baseUrl: "http://localhost:8765"});
+    const failure = vi.fn(), connection = vi.fn(), complete = vi.fn();
+    const detach = client.followHarnessTurnEvents("turn", 0, () => {}, complete, failure, connection);
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      Socket.instances.at(-1)!.closed();
+      await vi.advanceTimersByTimeAsync(11_000);
+    }
+    expect(failure).not.toHaveBeenCalled();
+    expect(Socket.instances).toHaveLength(21);
+    expect(connection).toHaveBeenLastCalledWith("reconnecting");
+    Socket.instances.at(-1)!.sendFrame({kind: "complete"});
+    expect(complete).toHaveBeenCalledOnce();
+    detach();
+  });
+
   it("follows restored provider work without calling POST resume", async () => {
     const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(stream([done]));
     const client = new ApiClient({baseUrl: "http://localhost:8765", fetch});

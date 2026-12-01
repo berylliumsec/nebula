@@ -6753,7 +6753,8 @@ export class ApiClient {
     const retry = () => {
       if (stopped || recovery) return;
       closeSocket();
-      if (attempts >= 8) { fail(new Error("Could not reconnect to harness activity. The turn has not been resubmitted.")); return; }
+      // Keep reconnecting while the viewer is attached: Core owns the turn,
+      // and a long outage (a deployment, a busy worker) must not end the view.
       onConnection?.("reconnecting");
       recovery = new AbortController();
       void waitForChatReconnect(attempts++, recovery.signal).then(() => {
@@ -10959,7 +10960,8 @@ export class ApiClient {
           if (!turnId && error instanceof ApiError) throw error;
           // A lost initial acceptance response is uncertain: never POST again.
           if (!turnId && (!pending || !this.getContinuityScope().persistent)) throw new Error("The chat connection was lost before acceptance was confirmed. Reload the conversation to check whether the message was accepted before sending it again.");
-          if (attempts >= 8) throw new Error("Could not reconnect to this turn. Reload the conversation to read its saved state; the message has not been resubmitted.");
+          // An accepted turn keeps reconnecting until it answers or the viewer
+          // detaches; reconnecting never resubmits the message.
           recovering = true;
           onEvent({type: "connection", state: "reconnecting"});
         } finally {
