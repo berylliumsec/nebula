@@ -42,6 +42,9 @@ from .domain import (
     ToolCallStatus,
     utc_now,
 )
+from .harness_runtime_resources import (
+    close_dead_owner_rows as close_dead_harness_rows,
+)
 from .process_identity import process_origin, same_process
 from .runtime_chat_stream import RuntimeChatJournal
 from .runtime_capacity import RuntimeCapacity
@@ -349,6 +352,7 @@ async def reconcile_dead_project(
                 session, transaction, expected_owner.project_id
             )
             closed = await _close_dead_resident_handles(session, expected_owner, now)
+            closed += await close_dead_harness_rows(session, expected_owner, now)
             for resource in resources:
                 turn_id = resource.checkpoint.get("turn_id")
                 segment = resource.checkpoint.get("segment")
