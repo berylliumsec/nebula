@@ -181,7 +181,24 @@ class ProcessDeploymentStatus(NebulaModel):
     version: str
     role: str
     state: str
+    # The process row's readiness: bound, live lease, same OS process. It
+    # says nothing about whether its project execution finished activating.
     ready_verified: bool = False
+    # The state auditor's last reading of an execution worker's live project
+    # execution (``execution.status/v1``), next to the process row's state.
+    # None where no reading exists (an API process, an older host, or before
+    # the first audit pass). ``execution_verified`` is True when the reading
+    # proves the execution (``ready``, or ``prepared`` as a staged handoff or
+    # recovery target or with recovery blockers), False when it does not,
+    # and None when the worker owns no project to execute.
+    execution_state: str | None = None
+    execution_reason: str | None = None
+    execution_verified: bool | None = None
+    execution_observed_at_ms: int | None = None
+    # Claims of this worker's project the auditor found unproven (violations)
+    # or could not prove (unknown) in that pass.
+    unproven_claims: int | None = None
+    unknown_claims: int | None = None
 
 
 class RollMovingProject(NebulaModel):
