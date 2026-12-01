@@ -528,6 +528,42 @@ async def _clock_ms(session: AsyncSession) -> int:
     return int(now)
 
 
+# A reading older than this is not shown: the auditor stopped or was turned
+# off, so it neither proves nor disproves the claim any more.
+STALE_OBSERVATION_MS = 10 * 60_000
+_TURN_CLAIM_KINDS = ("provider_turn", "chat_turn")
+
+
+async def unconfirmed_turns(
+    session: AsyncSession, project_id: str, turn_ids: Iterable[str]
+) -> dict[str, int]:
+    """Turns whose active claim the auditor could not prove past its grace.
+
+    Maps each such turn to ``first_seen_at_ms``: the claim was last proven
+    before then. Reads the project's open observations through their
+    ``(project_id, claim_kind)`` index; an empty table costs one probe.
+    """
+
+    wanted = set(turn_ids)
+    if not wanted:
+        return {}
+    now = await _clock_ms(session)
+    found: dict[str, int] = {}
+    for row in await session.scalars(
+        select(StateAuditObservationRow).where(
+            StateAuditObservationRow.project_id == project_id,
+            StateAuditObservationRow.claim_kind.in_(_TURN_CLAIM_KINDS),
+        )
+    ):
+        if (
+            row.entity_id in wanted
+            and now - row.first_seen_at_ms >= row.grace_ms
+            and now - row.last_seen_at_ms < STALE_OBSERVATION_MS
+        ):
+            found[row.entity_id] = row.first_seen_at_ms
+    return found
+
+
 def _payload(value: Any) -> dict[str, Any]:
     if isinstance(value, str):
         value = json.loads(value)

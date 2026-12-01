@@ -696,6 +696,8 @@ kbd { font-size: 11px; }
 .session-list-item > .session-select > .conversation-activity-marker.working { border-color: var(--blue); background: var(--blue); animation: conversation-working-pulse 2s ease-in-out infinite; }
 .session-list-item > .session-select > .conversation-activity-marker.waiting { border-color: currentColor; border-radius: 2px; background: currentColor; opacity: 1; transform: rotate(45deg) scale(.78); }
 .session-list-item > .session-select > .conversation-activity-marker.idle { background: transparent; }
+/* Working, but Core could not prove it: a still, dashed blue ring. */
+.session-list-item > .session-select > .conversation-activity-marker.unconfirmed { border-color: var(--blue); border-style: dashed; background: transparent; opacity: .9; }
 @keyframes conversation-working-pulse {
   0%, 100% { opacity: .58; transform: scale(.82); }
   50% { opacity: 1; transform: scale(1.32); }

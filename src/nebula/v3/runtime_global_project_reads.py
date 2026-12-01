@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextvars import ContextVar
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
@@ -39,6 +39,7 @@ from .domain import (
     message_is_replaced,
 )
 from .project_execution_status import project_execution_waiting
+from .state_auditor import unconfirmed_turns
 from .project_reads import (
     ChatGoalRead,
     active_control_assistant_session,
@@ -176,13 +177,18 @@ def mount_global_project_reads(
             headers = await pending_engagement_turn_headers(
                 database, engagement_id, statuses=_UNFINISHED_TURN_STATUSES
             )
+            # "Working" is shown only for a claim the state auditor has not
+            # found unproven past its grace (docs/design/state-verification.md).
+            unconfirmed = await unconfirmed_turns(
+                database, engagement_id, (header.id for header in headers)
+            )
         session_ids = await store.chat_session_ids(engagement_id)
         pending = {}
         for header in visible_pending(headers):
             if header.session_id in pending:
                 raise HTTPException(409, "chat session has multiple active turns")
             pending[header.session_id] = header
-        activity: list[dict[str, str | None]] = []
+        activity: list[dict[str, Any]] = []
         for session_id in session_ids:
             turn = pending.get(session_id)
             state = "idle"
@@ -190,13 +196,17 @@ def mount_global_project_reads(
                 state = await session_state(
                     store, await store.get(ChatSession, session_id), turn
                 )
-            activity.append(
-                {
-                    "session_id": session_id,
-                    "state": state,
-                    "turn_id": turn.id if turn else None,
-                }
-            )
+            item: dict[str, Any] = {
+                "session_id": session_id,
+                "state": state,
+                "turn_id": turn.id if turn else None,
+            }
+            if state == "working" and turn is not None and turn.id in unconfirmed:
+                item["confirmed"] = False
+                item["unconfirmed_since"] = datetime.fromtimestamp(
+                    unconfirmed[turn.id] / 1000, tz=timezone.utc
+                ).isoformat()
+            activity.append(item)
         if unchanged := conditional(
             request, response, content_etag("activity", activity)
         ):

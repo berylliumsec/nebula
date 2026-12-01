@@ -4073,6 +4073,26 @@ function mapHarnessSession(value: WireHarnessSession): HarnessSessionSummary {
   };
 }
 
+interface WireChatSessionActivity {
+  session_id: string;
+  state: ChatSessionActivity["state"];
+  turn_id?: string | null;
+  confirmed?: boolean;
+  unconfirmed_since?: string | null;
+}
+
+/** Core reports ``confirmed: false`` only for a working turn its auditor could not prove. */
+export function mapChatSessionActivity(item: WireChatSessionActivity): ChatSessionActivity {
+  return {
+    sessionId: item.session_id,
+    state: item.state,
+    turnId: item.turn_id ?? undefined,
+    ...(item.state === "working" && item.confirmed === false && item.unconfirmed_since
+      ? { unconfirmedSince: item.unconfirmed_since }
+      : {}),
+  };
+}
+
 function mapHarnessSessionActivity(
   value: WireHarnessSessionActivity,
 ): HarnessSessionActivity {
@@ -9818,10 +9838,10 @@ export class ApiClient {
     engagementId: string,
     signal?: AbortSignal,
   ): Promise<ChatSessionActivity[]> {
-    return this.request<Array<{ session_id: string; state: ChatSessionActivity["state"]; turn_id?: string | null }>>(
+    return this.request<WireChatSessionActivity[]>(
       `chat/session-activity?engagement_id=${encodeURIComponent(engagementId)}`,
       { signal },
-    ).then(items => items.map(item => ({ sessionId: item.session_id, state: item.state, turnId: item.turn_id ?? undefined })));
+    ).then(items => items.map(mapChatSessionActivity));
   }
 
   listChatAttention(signal?: AbortSignal): Promise<ChatAttentionItem[]> {
@@ -9882,13 +9902,13 @@ export class ApiClient {
     etag: string | undefined,
     signal?: AbortSignal,
   ): Promise<{ items: ChatSessionActivity[]; etag?: string } | undefined> {
-    const answer = await this.requestIfChanged<Array<{ session_id: string; state: ChatSessionActivity["state"]; turn_id?: string | null }>>(
+    const answer = await this.requestIfChanged<WireChatSessionActivity[]>(
       `chat/session-activity?engagement_id=${encodeURIComponent(engagementId)}`,
       etag,
       { signal },
     );
     return answer && {
-      items: answer.value.map(item => ({ sessionId: item.session_id, state: item.state, turnId: item.turn_id ?? undefined })),
+      items: answer.value.map(mapChatSessionActivity),
       etag: answer.etag,
     };
   }

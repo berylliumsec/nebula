@@ -35,6 +35,7 @@ from .database import (
     RuntimeResourceRow,
     RuntimeRecoveryRow,
     SchemaVersionRow,
+    StateAuditWorkerRow,
 )
 from .deployment_protocol import (
     DeploymentStatus,
@@ -123,6 +124,31 @@ def checkpoint_digest(value: dict) -> str:
             value, sort_keys=True, separators=(",", ":"), allow_nan=False
         ).encode()
     ).hexdigest()
+
+
+def _audited_execution(row: StateAuditWorkerRow | None) -> dict:
+    """Deployment status fields from the state auditor's worker reading.
+
+    The process row's ``ready`` says the worker bound; only the worker's own
+    status says its project execution activated. A ``prepared`` staged
+    handoff or recovery target, or one with recovery blockers, is proven by
+    the auditor, so it reads as verified here.
+    """
+
+    if row is None:
+        return {}
+    claim = (row.counts or {}).get("project_execution") or {}
+    checked = claim.get("checked") or 0
+    return {
+        "execution_state": row.execution_state,
+        "execution_reason": row.reason,
+        "execution_verified": (claim.get("proven") or 0) >= checked
+        if checked
+        else None,
+        "execution_observed_at_ms": row.observed_at_ms,
+        "unproven_claims": row.unproven,
+        "unknown_claims": row.unknown,
+    }
 
 
 class DeploymentCoordinator:
@@ -3267,6 +3293,12 @@ class DeploymentCoordinator:
                     )
                 )
             )
+            # The state auditor's last reading of each execution worker: its
+            # live project execution beside the process row's state.
+            audited = {
+                row.runtime_id: row
+                for row in await session.scalars(select(StateAuditWorkerRow))
+            }
 
             def replaced_api(row: RuntimeProcessRow) -> bool:
                 return (
@@ -3313,6 +3345,7 @@ class DeploymentCoordinator:
                             and row.runtime_id in live_runtimes
                             and same_process(row.pid, row.process_birth)
                         ),
+                        **_audited_execution(audited.get(row.runtime_id)),
                     )
                     for row in sorted(
                         processes.values(), key=lambda row: row.runtime_id

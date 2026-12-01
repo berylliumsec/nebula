@@ -2481,6 +2481,8 @@ export interface ChatSessionActivity {
   sessionId: Identifier;
   state: "working" | "waiting" | "idle";
   turnId?: Identifier;
+  /** Core's state auditor has not proven this working turn since then (ISO time). */
+  unconfirmedSince?: string;
 }
 
 /** A chat owned by a project linked under the one being viewed. */
