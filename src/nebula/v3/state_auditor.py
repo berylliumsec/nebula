@@ -21,11 +21,15 @@ Covered now, from indexed proof on ``main``:
   provider admission queue, the durable start command and the approval.
 * ``tool_call``: running chat tool calls, from ``tool_call_status`` and their
   turn's proof, with the background command and native hook exceptions.
+* ``goal``: running goals, listed through the 0057 open-claim index, from a
+  proven turn, a turn awaiting Core recovery or a running subagent of the
+  goal's chats. A goal whose chats hold schedules or follow-ups (due times
+  not indexed) is ``unknown``; one with none of these is a violation.
 
-Reported ``unknown`` until their proof lands (see the TODOs below): goals
-(no status projection yet), harness turns (no runtime resource rows yet),
-callback waits, mission and harness tool calls, and command tool calls whose
-turn has settled (command execution status has no projection yet).
+Reported ``unknown`` until their proof lands (see the TODOs below): harness
+turns (no runtime resource rows yet), callback waits, mission and harness
+tool calls, and command tool calls whose turn has settled (command execution
+status has no projection yet).
 
 Durable observations live in ``state_audit_observations``. Grace runs from
 ``first_seen_at_ms``; an observation is replaced only when the claim's proof
@@ -64,6 +68,7 @@ from .database import (
     StateAuditWorkerRow,
 )
 from .diagnostics import record_caught_exception, record_diagnostic
+from .query_predicates import open_claim_row
 
 PROVEN, UNKNOWN, VIOLATION = "proven", "unknown", "violation"
 CLAIM_KINDS = ("project_execution", "provider_turn", "chat_turn", "tool_call", "goal")
@@ -72,14 +77,16 @@ DEFAULT_INTERVAL_SECONDS = 30
 DEFAULT_GRACE_SECONDS = 120
 STATUS_TIMEOUT_SECONDS = 2.0
 
-# Claim kinds whose proof is not readable yet, and why. A kind listed here is
-# reported once per pass instead of per entity.
-# TODO(state-verification phase 1): when the open-claim index for goals lands
-# (migration 0057, "open rows" partial indexes for chat_goals, harness turns
-# and sessions, subagents and runs, with their predicates in
-# query_predicates), read running goals through that indexed predicate in
-# ``_goal_claims`` and drop this entry. Never a payload scan.
-PENDING_KINDS = {"goal": "projection pending"}
+# Claim kinds whose entities cannot be listed from an index yet, and why. A
+# kind listed here is reported once per pass instead of per entity.
+# TODO(state-verification phase 1): cover harness sessions, subagents and
+# Mission runs through their 0057 open-claim indexes (query_predicates
+# open_claim_row) once harness runtime_resources rows can prove them.
+PENDING_KINDS = {
+    "harness_session": "runtime resource rows pending",
+    "subagent": "runtime resource rows pending",
+    "agent_run": "runtime resource rows pending",
+}
 
 _ACTIVE_TURN_STATUSES = (
     "queued",
@@ -653,7 +660,7 @@ class StateAuditor:
                     )
                 audited.update(
                     (kind, owner.project_id)
-                    for kind in ("provider_turn", "chat_turn", "tool_call")
+                    for kind in ("provider_turn", "chat_turn", "tool_call", "goal")
                 )
             except Exception as error:
                 # One unreadable project keeps its observations; the rest go on.
@@ -773,7 +780,11 @@ class StateAuditor:
                 session, owner, turn_claims, {h.id: h.status for h in headers}
             )
         )
-        claims.extend(await self._goal_claims(session, owner))
+        claims.extend(
+            await self._goal_claims(
+                session, owner, headers, turn_claims, held_project, held_sessions
+            )
+        )
         return claims
 
     async def _holds(
@@ -885,17 +896,137 @@ class StateAuditor:
                 turns.add(hook["chat_turn_id"])
         return turns
 
-    async def _goal_claims(self, session: AsyncSession, owner: _Owner) -> list[Claim]:
-        # Goal status has no projection on this release, and the auditor never
-        # filters payloads, so running goals cannot be listed: the whole kind
-        # is reported as pending (PENDING_KINDS) instead of per goal.
-        # TODO(state-verification phase 1): once the 0057 open-goal index and
-        # its predicate exist, list running goals here and prove each from a
-        # proven non-settled turn, a queued turn or claimed follow-up, a
-        # working subagent or a due scheduled wake. A held project's goals are
-        # paused by the hold and are never claims.
-        del session, owner
-        return []
+    async def _goal_claims(
+        self,
+        session: AsyncSession,
+        owner: _Owner,
+        headers: list[ChatTurnHeader],
+        turn_claims: Mapping[str, Claim],
+        held_project: bool,
+        held_sessions: set[str],
+    ) -> list[Claim]:
+        """Running goals, read through the 0057 open-claim index."""
+
+        if held_project:
+            # A hold pauses every running goal; none is a claim meanwhile.
+            return []
+        dialect = session.bind.dialect.name
+        goals = [
+            (row.id, row.chat_session_id, _payload(row.payload))
+            for row in await session.execute(
+                select(EntityRow.id, EntityRow.chat_session_id, EntityRow.payload)
+                .where(
+                    open_claim_row(EntityRow, "chat_goals", dialect),
+                    EntityRow.engagement_id == owner.project_id,
+                )
+                .order_by(EntityRow.created_at, EntityRow.id)
+            )
+        ]
+        if not goals:
+            return []
+        subagent_parents = {
+            str(_payload(payload).get("parent_session_id"))
+            for (payload,) in await session.execute(
+                select(EntityRow.payload).where(
+                    open_claim_row(EntityRow, "chat_subagents", dialect),
+                    EntityRow.engagement_id == owner.project_id,
+                )
+            )
+        }
+        by_session: dict[str, list[ChatTurnHeader]] = {}
+        for header in headers:
+            by_session.setdefault(header.session_id, []).append(header)
+        claims = []
+        for goal_id, session_id, payload in goals:
+            if session_id in held_sessions:
+                continue
+            chats = {str(session_id)} | {
+                str(item) for item in payload.get("child_session_ids") or ()
+            }
+            turns = [
+                header for chat in sorted(chats) for header in by_session.get(chat, ())
+            ]
+            verdicts = Counter(
+                turn_claims[header.id].outcome
+                for header in turns
+                if header.id in turn_claims
+            )
+            recovering = [h.id for h in turns if h.status == "interrupted"]
+            working = sorted(chats & subagent_parents)
+            proof = {
+                "turns": sorted(f"{h.id}:{h.status}" for h in turns),
+                "turn_outcomes": dict(sorted(verdicts.items())),
+                "subagent_chats": working,
+                "claim": bool(payload.get("execution_claim_id")),
+            }
+            base = {
+                "kind": "goal",
+                "entity_id": goal_id,
+                "project_id": owner.project_id,
+                "runtime_id": owner.runtime_id,
+                "session_id": session_id,
+                "proof": proof,
+            }
+            if verdicts[PROVEN] or recovering or working:
+                reason = (
+                    "A proven turn of its chats is active"
+                    if verdicts[PROVEN]
+                    else "Its turn awaits Core recovery"
+                    if recovering
+                    else "A subagent of its chats is running"
+                )
+                claims.append(Claim(outcome=PROVEN, reason=reason, **base))
+                continue
+            if verdicts[UNKNOWN]:
+                claims.append(
+                    Claim(
+                        outcome=UNKNOWN,
+                        reason="Its only active turns have no readable proof yet",
+                        durable=False,
+                        **base,
+                    )
+                )
+                continue
+            if await self._has_deferred_work(session, chats):
+                # A schedule or follow-up of its chats may wake it; their due
+                # times are not indexed yet, so this is not proven either way.
+                claims.append(
+                    Claim(
+                        outcome=UNKNOWN,
+                        reason="Its chats hold schedules or follow-ups whose due time is not indexed",
+                        durable=False,
+                        **base,
+                    )
+                )
+                continue
+            claims.append(
+                Claim(
+                    outcome=VIOLATION,
+                    reason=(
+                        "Goal is running with no proven turn, subagent, schedule or follow-up"
+                        + (
+                            " (its execution claim names no proven turn)"
+                            if proof["claim"]
+                            else ""
+                        )
+                    ),
+                    evidence={"chats": sorted(chats)},
+                    **base,
+                )
+            )
+        return claims
+
+    @staticmethod
+    async def _has_deferred_work(session: AsyncSession, chats: set[str]) -> bool:
+        found = await session.scalar(
+            select(EntityRow.id)
+            .where(
+                EntityRow.kind.in_(("chat_schedules", "chat_queues")),
+                EntityRow.chat_session_id.in_(sorted(chats)),
+            )
+            .limit(1)
+        )
+        return found is not None
 
     async def _record(
         self,

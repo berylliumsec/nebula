@@ -18,9 +18,12 @@ from nebula.v3.database import (
 )
 from nebula.v3.domain import (
     ChatBackend,
+    ChatGoal,
+    ChatGoalStatus,
     ChatSession,
     ChatTurn,
     ChatTurnStatus,
+    ProjectHold,
     RiskClass,
     ToolCall,
     ToolCallOrigin,
@@ -131,7 +134,7 @@ async def test_auditor_proves_and_records_claims_without_repairing(host):
         UNKNOWN: 0,
         VIOLATION: 1,
     }
-    assert first.pending == {"goal": "projection pending"}
+    assert "goal" not in first.pending
     assert {(c.kind, c.entity_id) for c in first.reported} == {
         ("project_execution", runtime_id),
         ("provider_turn", "silent"),
@@ -211,3 +214,56 @@ async def test_an_unanswered_worker_is_unknown_never_a_violation(host):
         ("project_execution", UNKNOWN)
     ]
     assert report.reported == []
+
+
+async def test_a_running_goal_needs_live_work_unless_its_project_is_held(host):
+    coordinator, store = host
+    runtime_id = await worker(host, "v1")
+    lease = await coordinator.coordination.claim_project("one", runtime_id)
+    for chat in ("chat", "idle"):
+        await store.create(
+            ChatSession(
+                id=chat,
+                engagement_id="one",
+                title="Synthetic " + chat,
+                model="synthetic-model",
+                provider_profile_id="synthetic-provider",
+            )
+        )
+    await store.create(_turn("streaming", ChatTurnStatus.ROUTING))
+    async with coordinator.database.session() as session:
+        session.add(_resource(runtime_id, lease.fencing_token, "streaming"))
+    for goal_id, chat in (("busy-goal", "chat"), ("stalled-goal", "idle")):
+        await store.create(
+            ChatGoal(
+                id=goal_id,
+                engagement_id="one",
+                session_id=chat,
+                objective="Synthetic objective",
+                completion_criteria=["Synthetic evidence is saved"],
+                status=ChatGoalStatus.RUNNING,
+            )
+        )
+
+    async def worker_status(_identity, _timeout):
+        return {"state": "ready"}
+
+    auditor = StateAuditor(
+        coordinator.database, worker_status=worker_status, grace_seconds=0
+    )
+    report = await auditor.run_pass()
+    goals = {c.entity_id: c.outcome for c in report.claims if c.kind == "goal"}
+    assert goals == {"busy-goal": PROVEN, "stalled-goal": VIOLATION}
+
+    # A project hold pauses its goals: none is a claim, and the stalled
+    # goal's observation is cleared rather than reported again.
+    await store.create(
+        ProjectHold(engagement_id="one", reason="Synthetic deployment hold")
+    )
+    held = await auditor.run_pass()
+    assert [c for c in held.claims if c.kind == "goal"] == []
+    async with coordinator.database.session() as session:
+        assert (
+            await session.get(StateAuditObservationRow, ("goal", "stalled-goal"))
+            is None
+        )
