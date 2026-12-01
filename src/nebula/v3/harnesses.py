@@ -10365,6 +10365,8 @@ class HarnessRuntimeService:
     async def startup(self) -> None:
         """Mark uncertain in-flight work interrupted; never replay objectives."""
 
+        from .harness_startup_scope import startup_may_settle
+
         for approval in await pending_deliveries(self.store):
             try:
                 turn = await approval_harness_turn(self.store, approval)
@@ -10394,6 +10396,9 @@ class HarnessRuntimeService:
             },
         ):
             try:
+                # Only turns an earlier owner left: never this worker's own.
+                if not await startup_may_settle(self, turn):
+                    continue
                 (await self._settle_turn_after_restart(turn))
             except Exception as exc:
                 record_caught_exception(
