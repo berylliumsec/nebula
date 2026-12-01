@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 
-from sqlalchemy import and_, delete, or_, select, update
+from sqlalchemy import and_, delete, or_, select, union_all, update
 
 from .stored_entities import decode_stored
 from .database import (
@@ -35,7 +35,6 @@ from .domain import (
     ChatSubagent,
     ChatSubagentStatus,
     HarnessTurn,
-    HarnessTurnStatus,
     NativeHookExecution,
     RiskClass,
     ToolCall,
@@ -46,6 +45,7 @@ from .harness_runtime_resources import (
     close_dead_owner_rows as close_dead_harness_rows,
 )
 from .process_identity import process_origin, same_process
+from .query_predicates import open_claim_row
 from .runtime_chat_stream import RuntimeChatJournal
 from .runtime_capacity import RuntimeCapacity
 from .runtime_coordination import (
@@ -65,6 +65,90 @@ from .storage import NebulaStore, NotFoundError, StoreTransaction
 
 MAX_ORPHAN_ROWS = 100
 MAX_HARNESS_CLAIMS = 1000
+
+
+# Turn statuses whose dead owner can leave a provider response unfinished.
+ORPHANED_TURN_STATUSES = (
+    ChatTurnStatus.ROUTING,
+    ChatTurnStatus.FINALIZING,
+    ChatTurnStatus.WAITING_CALLBACK,
+    ChatTurnStatus.WAITING_APPROVAL,
+)
+
+
+def orphaned_turn_rows(project_id: str):
+    """Provider turns a dead owner may have left mid-response.
+
+    The payload stays authoritative; ``chat_turn_status`` (kept equal to the
+    payload status on every write, NULL only where no projection reached)
+    only lets the index skip the project's settled history. Without it, a project with many turns parsed every turn
+    payload while recovery held the supervisor's operation lock.
+    """
+    project_turns = select(EntityRow.id).where(
+        EntityRow.engagement_id == project_id,
+        EntityRow.kind == ChatTurn.entity_kind,
+    )
+    candidates = union_all(
+        project_turns.where(
+            EntityRow.chat_turn_status.in_(
+                [status.value for status in ORPHANED_TURN_STATUSES]
+            )
+        ),
+        # A row no projection reached (a worker older than 0027 writing
+        # across a rolling deploy) is judged by its payload, as the other
+        # readers of this column do; missing it would hold its claim forever.
+        # A separate arm, because an OR here makes Postgres drop the index.
+        project_turns.where(EntityRow.chat_turn_status.is_(None)),
+    )
+    return (
+        select(EntityRow)
+        .where(
+            EntityRow.id.in_(candidates),
+            EntityRow.engagement_id == project_id,
+            EntityRow.kind == ChatTurn.entity_kind,
+            EntityRow.payload["backend"].as_string() == ChatBackend.PROVIDER.value,
+            or_(
+                EntityRow.payload["status"]
+                .as_string()
+                .in_(
+                    (
+                        ChatTurnStatus.ROUTING.value,
+                        ChatTurnStatus.FINALIZING.value,
+                    )
+                ),
+                and_(
+                    EntityRow.payload["status"]
+                    .as_string()
+                    .in_(
+                        (
+                            ChatTurnStatus.WAITING_CALLBACK.value,
+                            ChatTurnStatus.WAITING_APPROVAL.value,
+                        )
+                    ),
+                    EntityRow.payload["execution_claim_id"].as_string().is_not(None),
+                ),
+            ),
+        )
+        .order_by(EntityRow.id)
+    )
+
+
+def unfinished_harness_turn_rows(project_id: str, dialect: str):
+    """A project's queued, running or approval-waiting harness turns.
+
+    Rendered as the open-claim partial index states it (0057), so the read
+    skips the project's settled harness history.
+    """
+    return (
+        select(EntityRow)
+        .where(
+            EntityRow.engagement_id == project_id,
+            open_claim_row(EntityRow, HarnessTurn.entity_kind, dialect),
+        )
+        .order_by(EntityRow.id)
+    )
+
+
 # Claims the harness runtime stamps on a goal turn and its goal. Its own
 # restart settlement (HarnessRuntimeService.startup) interrupts the turn and
 # pauses the goal, but only once the project activates; a claim left here
@@ -191,38 +275,9 @@ async def reconcile_dead_project(
                 return previous.result
             rows = list(
                 await session.scalars(
-                    select(EntityRow)
-                    .where(
-                        EntityRow.engagement_id == expected_owner.project_id,
-                        EntityRow.kind == ChatTurn.entity_kind,
-                        EntityRow.payload["backend"].as_string()
-                        == ChatBackend.PROVIDER.value,
-                        or_(
-                            EntityRow.payload["status"]
-                            .as_string()
-                            .in_(
-                                (
-                                    ChatTurnStatus.ROUTING.value,
-                                    ChatTurnStatus.FINALIZING.value,
-                                )
-                            ),
-                            and_(
-                                EntityRow.payload["status"]
-                                .as_string()
-                                .in_(
-                                    (
-                                        ChatTurnStatus.WAITING_CALLBACK.value,
-                                        ChatTurnStatus.WAITING_APPROVAL.value,
-                                    )
-                                ),
-                                EntityRow.payload["execution_claim_id"]
-                                .as_string()
-                                .is_not(None),
-                            ),
-                        ),
+                    orphaned_turn_rows(expected_owner.project_id).limit(
+                        MAX_ORPHAN_ROWS + 1
                     )
-                    .order_by(EntityRow.id)
-                    .limit(MAX_ORPHAN_ROWS + 1)
                 )
             )
             # A turn parked for a decision nobody has made yet keeps waiting:
@@ -1061,22 +1116,9 @@ async def _mark_runtime_stopped_harness_turns(
     await session.flush()
     rows = list(
         await session.scalars(
-            select(EntityRow)
-            .where(
-                EntityRow.engagement_id == expected_owner.project_id,
-                EntityRow.kind == HarnessTurn.entity_kind,
-                EntityRow.payload["status"]
-                .as_string()
-                .in_(
-                    (
-                        HarnessTurnStatus.QUEUED.value,
-                        HarnessTurnStatus.RUNNING.value,
-                        HarnessTurnStatus.WAITING_APPROVAL.value,
-                    )
-                ),
-            )
-            .order_by(EntityRow.id)
-            .limit(MAX_HARNESS_CLAIMS + 1)
+            unfinished_harness_turn_rows(
+                expected_owner.project_id, session.bind.dialect.name
+            ).limit(MAX_HARNESS_CLAIMS + 1)
         )
     )
     if len(rows) > MAX_HARNESS_CLAIMS:
