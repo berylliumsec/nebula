@@ -945,6 +945,64 @@ async def test_recovery_tick_reads_only_turns_that_can_need_recovery(
     assert scans and all(filters for filters in scans)
 
 
+async def test_settled_callback_scan_skips_unchanged_turns_without_hydrating_them(
+    tmp_path, monkeypatch
+):
+    """A settled turn's leftover running calls cost an indexed read per pass.
+
+    Thousands of such turns were each fully read on every 15 s pass, so the
+    pass outlasted its period and starved the idle-goal reconcile after it.
+    """
+
+    store, engagement, profile, session = await _conversation(tmp_path, "scan")
+    service = ChatService(store)
+    settled = []
+    for index in range(3):
+        turn = await store.create(
+            ChatTurn(
+                engagement_id=engagement.id,
+                session_id=session.id,
+                provider_profile_id=profile.id,
+                model="model-a",
+                status=ChatTurnStatus.COMPLETE,
+                tools_enabled=True,
+                queued_at=utc_now(),
+            )
+        )
+        (
+            await _tool_call(
+                store, turn, f"left-{index}", "run_command", ToolCallStatus.RUNNING, 0
+            )
+        )
+        settled.append(turn)
+    hydrated: list[str] = []
+    get = store.get
+
+    async def counting_get(model, entity_id):
+        if model is ChatTurn:
+            hydrated.append(entity_id)
+        return await get(model, entity_id)
+
+    monkeypatch.setattr(store, "get", counting_get)
+
+    await service._reconcile_settled_callback_tool_calls()
+    assert sorted(hydrated) == sorted(turn.id for turn in settled)
+
+    hydrated.clear()
+    await service._reconcile_settled_callback_tool_calls()
+    assert hydrated == []
+
+    # A turn that changes is read again.
+    changed = await store.update(
+        ChatTurn,
+        settled[0].id,
+        {"error": "edited"},
+        expected_revision=settled[0].revision,
+    )
+    await service._reconcile_settled_callback_tool_calls()
+    assert hydrated == [changed.id]
+
+
 async def test_due_schedule_is_dispatched_without_holding_the_recovery_tick(tmp_path):
     async def scenario():
         store, engagement, profile, session = await _conversation(tmp_path, "schedule")

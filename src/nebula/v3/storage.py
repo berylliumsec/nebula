@@ -102,6 +102,7 @@ from .domain import (
     RunBackend,
     ToolCall,
     ToolCallOrigin,
+    ToolCallStatus,
     RunEvent,
     ScopePolicy,
     entity_engagement_id,
@@ -122,6 +123,20 @@ class ChatTurnStatusRow:
     status: ChatTurnStatus
     recovery_visible: bool
     core_resume_pending: bool
+
+
+@dataclass(frozen=True, slots=True)
+class RunningChatCallTurn:
+    """A running chat tool call and its turn's indexed fields.
+
+    ``turn_revision`` and ``turn_status`` are None when the turn is gone;
+    ``turn_status`` is also None for a turn written before its projection.
+    """
+
+    call_id: str
+    turn_id: str
+    turn_revision: int | None
+    turn_status: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2271,6 +2286,52 @@ class NebulaStore:
                 )
                 for row in rows
             ]
+
+    async def running_chat_call_turns(self) -> list[RunningChatCallTurn]:
+        """List running chat tool calls with their turn's revision and status.
+
+        Reads the calls' indexed status columns and their small payloads, then
+        the turns' revision and projected status by primary key. A turn's
+        payload, which can be large, is never read, so a periodic pass can
+        skip a turn that has not changed without hydrating it.
+        """
+
+        turn_id = EntityRow.payload["chat_turn_id"].as_string()
+        async with self.database.session(bulk=True) as session:
+            calls = (
+                await session.execute(
+                    select(EntityRow.id, turn_id.label("turn_id"))
+                    .where(
+                        EntityRow.kind == ToolCall.entity_kind,
+                        EntityRow.tool_call_status == ToolCallStatus.RUNNING.value,
+                        EntityRow.tool_call_origin == ToolCallOrigin.CHAT.value,
+                    )
+                    .order_by(*_entity_order(False))
+                )
+            ).all()
+        turn_ids = sorted({row.turn_id for row in calls if row.turn_id})
+        turns: dict[str, tuple[int, str | None]] = {}
+        for start in range(0, len(turn_ids), 1000):
+            async with self.database.session(bulk=True) as session:
+                for row in await session.execute(
+                    select(
+                        EntityRow.id, EntityRow.revision, EntityRow.chat_turn_status
+                    ).where(
+                        EntityRow.kind == ChatTurn.entity_kind,
+                        EntityRow.id.in_(turn_ids[start : start + 1000]),
+                    )
+                ):
+                    turns[row.id] = (row.revision, row.chat_turn_status)
+        return [
+            RunningChatCallTurn(
+                call_id=row.id,
+                turn_id=row.turn_id,
+                turn_revision=turns.get(row.turn_id, (None, None))[0],
+                turn_status=turns.get(row.turn_id, (None, None))[1],
+            )
+            for row in calls
+            if row.turn_id
+        ]
 
     async def iter_chat_turn_recovery_candidates(self) -> AsyncIterator[ChatTurn]:
         """Hydrate only interrupted turns whose recovery may still be pending.
