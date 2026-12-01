@@ -2008,6 +2008,26 @@ class NebulaStore:
                 _row_to_entity(row, model) for row in (await session.scalars(statement))
             ]
 
+    async def chat_session_ids(self, engagement_id: str) -> list[str]:
+        """The IDs of a project's listed chats, in ``list_entities`` order.
+
+        Same visibility as ``list_entities(ChatSession, ...)``: temporary
+        popup and side-pane chats are left out. Only the ID column is read,
+        so a poll over thousands of chats decodes none of them.
+        """
+
+        statement = (
+            select(EntityRow.id)
+            .where(
+                EntityRow.kind == ChatSession.entity_kind,
+                EntityRow.engagement_id == engagement_id,
+                not_temporary_chat_session(),
+            )
+            .order_by(*_entity_order(False))
+        )
+        async with self.database.session(bulk=True) as session:
+            return list(await session.scalars(statement))
+
     async def harness_session_title_sources(
         self,
         session_ids: Sequence[str],

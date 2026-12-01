@@ -1210,3 +1210,68 @@ async def test_butler_check_ins_list_posted_checks_across_projects(project_reads
     assert body["counts"]["all"] == 6 and body["total"] == 6
     assert len(body["items"]) == 1
     assert old.id not in [item["id"] for item in body["items"]]
+
+
+async def test_session_activity_decodes_only_chats_with_unfinished_turns(
+    project_reads,
+):
+    from sqlalchemy import event
+
+    store = project_reads.store
+    project = await store.create(Engagement(name="Many chats"))
+
+    async def chat(title, **metadata):
+        return await store.create(
+            ChatSession(
+                engagement_id=project.id,
+                title=title,
+                provider_profile_id="provider",
+                model="model",
+                metadata=metadata,
+            )
+        )
+
+    idle = await chat("Idle")
+    busy = await chat("Busy")
+    await chat("Popup", temporary_assistant=True)
+    await chat("Side", side_chat=True)
+    turn = await store.create(
+        ChatTurn(
+            engagement_id=project.id,
+            session_id=busy.id,
+            provider_profile_id="provider",
+            model="model",
+            status=ChatTurnStatus.QUEUED,
+        )
+    )
+    session_rows: list[str] = []
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        values = (
+            parameters.values() if isinstance(parameters, dict) else parameters or ()
+        )
+        if (
+            statement.lstrip().startswith("SELECT")
+            and "entities.payload" in statement.partition("FROM")[0]
+            and "chat_sessions" in list(values)
+        ):
+            session_rows.append(statement)
+
+    engine = project_reads.database.engine.sync_engine
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        activity = await project_reads.client.get(
+            "/api/v1/chat/session-activity",
+            params={"engagement_id": project.id},
+            headers=AUTH,
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+
+    assert activity.status_code == 200, activity.text
+    assert activity.json() == [
+        {"session_id": idle.id, "state": "idle", "turn_id": None},
+        {"session_id": busy.id, "state": "working", "turn_id": turn.id},
+    ]
+    # The poll lists every chat; it must not read and decode each chat record.
+    assert session_rows == []
