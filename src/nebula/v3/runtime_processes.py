@@ -34,7 +34,7 @@ from .deployment_recovery import checkpoint as operation_checkpoint
 from .deployment_protocol import IPC_PROTOCOL, ReleaseManifest, WorkerIdentity
 from .deployments import DeploymentCoordinator
 from .domain import NebulaModel
-from .diagnostics import record_diagnostic
+from .diagnostics import record_caught_exception, record_diagnostic
 from .process_identity import (
     ProcessIdentityUnavailable,
     birth_boot,
@@ -1494,6 +1494,24 @@ class RuntimeProcessHost:
                 # diagnostic-expected: a later rediscovery reaps it; the original process is already gone.
                 pass
         self.reap_exited_children()
+        # The exact incarnation is gone, so its grant can never be used
+        # again: end its leases now and recovery starts on its next pass
+        # instead of after the rest of the lease. A failure here only leaves
+        # the leases to lapse by themselves.
+        try:
+            await self.coordinator.expire_stopped_execution(
+                runtime_id, process.pid, process.process_birth
+            )
+        except Exception as error:
+            record_caught_exception(
+                "runtime",
+                "runtime.worker.deployment_stop_lease",
+                "A stopped project worker's leases could not be ended early; "
+                "recovery starts once they lapse.",
+                error,
+                stage="deployment",
+                metadata={"entity_id": runtime_id, "entity_type": "execution_worker"},
+            )
         record_diagnostic(
             "warning",
             "runtime",

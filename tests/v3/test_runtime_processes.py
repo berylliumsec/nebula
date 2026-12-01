@@ -695,6 +695,27 @@ async def test_exited_worker_is_reaped_and_reported_gone(managed, pidfd_mode):
     assert identity.runtime_id not in managed.host.children
 
 
+async def test_stopped_overdue_source_ends_its_leases_at_once(managed, pidfd_mode):
+    from nebula.v3.database import ProjectOwnershipRow, RuntimeInstanceRow
+
+    await managed.stage("v1")
+    execution = await managed.host.spawn("v1", "execution")
+    lease = await managed.coordinator.coordination.claim_project(
+        "synthetic-project", execution.runtime_id
+    )
+    await managed.host.stop_overdue_source(execution.runtime_id)
+    async with managed.database.session() as session:
+        owner = await session.get(ProjectOwnershipRow, "synthetic-project")
+        instance = await session.get(RuntimeInstanceRow, execution.runtime_id)
+    # Recovery may start now; the grant it reconciles is unchanged.
+    assert owner.lease_expires_at_ms == 0
+    assert (owner.runtime_id, owner.fencing_token) == (
+        lease.runtime_id,
+        lease.fencing_token,
+    )
+    assert instance.lease_expires_at_ms == 0
+
+
 async def test_overdue_source_is_stopped_and_the_api_worker_never_is(
     managed, pidfd_mode
 ):
