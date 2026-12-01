@@ -1944,7 +1944,11 @@ def create_execution_kernel(
 
         # Harness turns and Mission runs record durable runtime resources
         # under this worker's project lease, as provider turns do.
-        bind_harness_resources(harness_runtime, stream_journal.coordination)
+        bind_harness_resources(
+            harness_runtime,
+            stream_journal.coordination,
+            outage_remaining=stream_journal.outage_remaining,
+        )
     from .butler_independent_review import (
         set_review_harness_runner,
         set_review_workspace_resolver,
