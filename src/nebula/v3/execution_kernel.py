@@ -2821,6 +2821,7 @@ def create_execution_kernel(
         instructions_root=butler_instructions_root,
     )
     butler_oversight.recovery_service.wake = butler_oversight.notify
+    butler_oversight.recovery_service.startup_complete = startup_complete
     if tool_platform is not None:
         tool_platform.bind_settings_assistant_api(settings_assistant_api)
         tool_platform.bind_control_assistant_work(control_assistant_work)
