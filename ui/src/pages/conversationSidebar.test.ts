@@ -1,6 +1,21 @@
 import { describe, expect, it } from "vitest";
 import type { ChatSessionSummary } from "../api/types";
-import { groupSidebarConversations, sidebarActivity } from "./conversationSidebar";
+import { mapChatSessionActivity } from "../api/client";
+import { activityMarker, groupSidebarConversations, sidebarActivity } from "./conversationSidebar";
+
+describe("activityMarker", () => {
+  it("shows working only for a proven turn and a distinct marker for an unproven one", () => {
+    const unproven = mapChatSessionActivity({ session_id: "s", state: "working", turn_id: "t", confirmed: false, unconfirmed_since: "2026-12-01T10:42:00Z" });
+    const proven = mapChatSessionActivity({ session_id: "p", state: "working", turn_id: "u" });
+    expect(proven.unconfirmedSince).toBeUndefined();
+    expect(activityMarker(proven.state, proven.unconfirmedSince)).toEqual({ className: "working", label: "Working" });
+    const marker = activityMarker(unproven.state, unproven.unconfirmedSince);
+    expect(marker.className).toBe("unconfirmed");
+    expect(marker.label).toMatch(/^Working, not confirmed since /);
+    // A waiting or idle chat never carries the unproven marker.
+    expect(activityMarker("waiting", unproven.unconfirmedSince)).toEqual({ className: "waiting", label: "Waiting for you" });
+  });
+});
 
 const now = Date.parse("2026-09-22T15:00:00Z");
 

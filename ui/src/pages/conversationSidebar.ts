@@ -25,6 +25,23 @@ export interface ConversationSidebarGroup {
 }
 
 /**
+ * A conversation's activity marker. "Working" is shown only for a claim Core
+ * has proven; a working turn Core's state auditor could not prove gets a
+ * distinct, quieter marker with the time since it went unproven.
+ */
+export function activityMarker(
+  state: ActivityState,
+  unconfirmedSince?: string,
+): { className: string; label: string } {
+  if (state === "working" && unconfirmedSince) {
+    const since = new Date(unconfirmedSince);
+    const time = Number.isNaN(since.getTime()) ? "" : ` since ${since.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+    return { className: "unconfirmed", label: `Working, not confirmed${time}` };
+  }
+  return { className: state, label: state === "working" ? "Working" : state === "waiting" ? "Waiting for you" : "Idle" };
+}
+
+/**
  * The list's activity per chat: Core's turn state, plus a Butler case chat
  * whose case needs the operator counts as waiting for them.
  */
