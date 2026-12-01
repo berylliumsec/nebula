@@ -461,6 +461,71 @@ async def test_idle_goal_is_paused_while_a_recovery_scan_is_stuck(
     assert "ended failed" in (paused.blocked_reason or "")
 
 
+async def test_goal_claim_no_live_turn_holds_is_released_and_reconciled(tmp_path):
+    """A leaked claim no longer keeps a goal running with nothing running."""
+
+    from nebula.v3.idle_goal_reconcile import LeakedGoalClaims, reconcile_idle_goals
+
+    store, engagement, profile, leaked_chat = await _conversation(tmp_path, "leak")
+    live_chat = await store.create(
+        ChatSession(
+            engagement_id=engagement.id,
+            title="Live",
+            provider_profile_id=profile.id,
+            model="model-a",
+        )
+    )
+    goals = {}
+    for chat, status in (
+        (leaked_chat, ChatTurnStatus.FAILED),
+        (live_chat, ChatTurnStatus.WAITING_APPROVAL),
+    ):
+        goal = await _running_goal(store, engagement, chat)
+        turn = await store.create(
+            ChatTurn(
+                engagement_id=engagement.id,
+                session_id=chat.id,
+                goal_id=goal.id,
+                provider_profile_id=profile.id,
+                model="model-a",
+                status=status,
+                execution_owner_id="gone",
+                execution_claim_id=f"claim-{chat.id}",
+                execution_claimed_at=utc_now(),
+                request_snapshot={"model_request": _model_request()},
+            )
+        )
+        goals[chat.id] = await store.update(
+            ChatGoal,
+            goal.id,
+            {
+                "execution_owner_id": "gone",
+                "execution_claim_id": f"claim-{chat.id}",
+                "execution_claimed_at": utc_now(),
+            },
+            expected_revision=goal.revision,
+        )
+        assert turn.execution_claim_id == goals[chat.id].execution_claim_id
+    service = ChatService(store)
+
+    async def no_harness_goals():
+        return []
+
+    harness = SimpleNamespace(reconcile_idle_running_goals=no_harness_goals)
+    claims = LeakedGoalClaims(store)
+    for _ in range(4):
+        await reconcile_idle_goals(service, harness, claims)
+
+    leaked = await store.get(ChatGoal, goals[leaked_chat.id].id)
+    assert leaked.status == ChatGoalStatus.PAUSED
+    assert leaked.execution_claim_id is None
+    assert "ended failed" in (leaked.blocked_reason or "")
+    # A claim a live turn holds is left alone.
+    live = await store.get(ChatGoal, goals[live_chat.id].id)
+    assert live.status == ChatGoalStatus.RUNNING
+    assert live.execution_claim_id == f"claim-{live_chat.id}"
+
+
 async def test_running_goal_waiting_for_a_subagent_is_left_running(tmp_path):
     store, engagement, profile, session = await _conversation(tmp_path, "child-goal")
     goal = await _running_goal(store, engagement, session)
