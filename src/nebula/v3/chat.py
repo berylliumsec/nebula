@@ -2541,6 +2541,14 @@ _REFUSED_BUDGET_CLASS = "refused"
 # An approved chat tool call whose turn ended is settled only after this long
 # without a change, so a late start report from its runtime still wins.
 _STALE_APPROVED_CALL_AGE = timedelta(minutes=10)
+# Turns that own their in-flight calls; the settled-callback scan skips them.
+_CALLBACK_SCAN_ACTIVE_TURN_STATUSES = frozenset(
+    {
+        ChatTurnStatus.QUEUED.value,
+        ChatTurnStatus.ROUTING.value,
+        ChatTurnStatus.FINALIZING.value,
+    }
+)
 # A provider turn parked on a callback wait (a background command, its
 # subagents, or a reply) that shows no progress for this long is interrupted
 # and resumed once by the recovery tick. Operators can tune it within bounds.
@@ -4191,19 +4199,24 @@ class ChatService:
 
         Starts from the tool calls still marked running, filtered in SQL,
         instead of every turn's history. A settled turn found to hold no
-        closable callback step is not reread until it changes.
+        closable callback step is not reread until it changes. Which turns
+        changed is decided from their indexed revision and status: a settled
+        turn's call can stay running for good, and hydrating thousands of
+        large turns on every pass made the pass outlast its 15 s period.
         """
 
         by_turn: dict[str, set[str]] = {}
-        async for call in self.store.iter_readable_entities(
-            ToolCall,
-            {
-                "status": ToolCallStatus.RUNNING.value,
-                "origin": ToolCallOrigin.CHAT.value,
-            },
-        ):
-            if call.chat_turn_id:
-                by_turn.setdefault(call.chat_turn_id, set()).add(call.id)
+        for row in await self.store.running_chat_call_turns():
+            if row.turn_revision is None:
+                # The turn was deleted with its conversation.
+                continue
+            if row.turn_status in _CALLBACK_SCAN_ACTIVE_TURN_STATUSES or (
+                self._settled_callback_scans.get(row.turn_id) == row.turn_revision
+            ):
+                # An actively driven turn owns its in-flight calls; an
+                # unchanged settled turn was already found to hold none.
+                continue
+            by_turn.setdefault(row.turn_id, set()).add(row.call_id)
         for turn_id, call_ids in by_turn.items():
             try:
                 (await self._reconcile_settled_callback_turn(turn_id, call_ids))
@@ -4232,12 +4245,7 @@ class ChatService:
         ):  # diagnostic-expected: the turn was deleted with its conversation
             return
         if (
-            turn.status
-            in {
-                ChatTurnStatus.QUEUED,
-                ChatTurnStatus.ROUTING,
-                ChatTurnStatus.FINALIZING,
-            }
+            turn.status.value in _CALLBACK_SCAN_ACTIVE_TURN_STATUSES
             or self._settled_callback_scans.get(turn.id) == turn.revision
         ):
             # An actively driven turn owns its in-flight calls.
