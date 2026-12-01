@@ -18,6 +18,15 @@ pytestmark = pytest.mark.anyio
 
 async def test_harness_turn_stores_its_mcp_snapshots_as_parts(tmp_path):
     store, engagement, profile, mcp, _, runtime = await _runtime(tmp_path)
+    try:
+        await _assert_snapshot_parts(store, engagement, profile, mcp, runtime)
+    finally:
+        await runtime.shutdown()
+        await store.event_history.close()
+        await store.database.dispose()
+
+
+async def _assert_snapshot_parts(store, engagement, profile, mcp, runtime):
     tools = [
         McpToolSnapshot(
             name=f"tool_{index}",
@@ -53,4 +62,3 @@ async def test_harness_turn_stores_its_mcp_snapshots_as_parts(tmp_path):
     resolved = await resolve_request_snapshot(store, stored, session_id=chat.id)
     assert [item["id"] for item in resolved["mcp_snapshot"]] == [mcp.id]
     assert len(resolved["mcp_snapshot"][0]["capabilities"]["tools"]) == 40
-    await runtime.shutdown()
