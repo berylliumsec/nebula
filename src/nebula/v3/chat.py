@@ -6031,16 +6031,8 @@ class ChatService:
                 stage="tool-call-recovery",
             )
         await self._settle_ended_admissions()
-        try:
-            await self.reconcile_idle_running_goals()
-        except Exception as exc:
-            record_caught_exception(
-                "chat",
-                "chat.goal_recovery_tick_failed",
-                "A running-goal reconciliation pass failed; the next pass retries.",
-                exc,
-                stage="goal-recovery",
-            )
+        # Idle running goals are reconciled on their own task
+        # (idle_goal_reconcile), so these scans cannot delay them.
 
     async def reconcile_stale_approved_tool_calls(self) -> list[str]:
         """Settle chat tool calls approved for a turn that ended before they started.
