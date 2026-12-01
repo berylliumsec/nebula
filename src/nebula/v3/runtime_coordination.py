@@ -865,25 +865,41 @@ class RuntimeCoordination:
         return await self.write_after_owners(attempt)
 
     @staticmethod
-    async def _lock_owner(session: AsyncSession, project_id: str) -> None:
+    async def _lock_owner(
+        session: AsyncSession, project_id: str, *, own_transactions: bool = False
+    ) -> None:
         """Lock one ownership row against the owner's in-flight transactions.
 
         Project-scoped execution transactions hold their ownership rows
         ``FOR KEY SHARE`` until they commit (see ``execution_scope``). Only
         ``FOR UPDATE`` waits for them; a plain UPDATE of non-key columns, like
         the heartbeat's renewal, does not.
+
+        ``own_transactions``: the owner's own write that need not wait for
+        its other in-flight transactions takes ``FOR NO KEY UPDATE``. That
+        still conflicts with every ownership change (an UPDATE, ``FOR SHARE``
+        or ``FOR UPDATE``), so a new owner, a handoff or a retirement waits
+        for it, and it waits for them; only ``FOR KEY SHARE`` does not wait.
         """
         await session.execute(
             select(ProjectOwnershipRow.project_id)
             .where(ProjectOwnershipRow.project_id == project_id)
-            .with_for_update()
+            # key_share without read renders FOR NO KEY UPDATE on PostgreSQL.
+            .with_for_update(key_share=own_transactions)
         )
 
     async def _check(
-        self, session: AsyncSession, lease: ProjectLease, *, lock: bool
+        self,
+        session: AsyncSession,
+        lease: ProjectLease,
+        *,
+        lock: bool,
+        own_transactions: bool = False,
     ) -> None:
         if lock:
-            await self._lock_owner(session, lease.project_id)
+            await self._lock_owner(
+                session, lease.project_id, own_transactions=own_transactions
+            )
         now = await self._clock_ms(session)
         now = await self._live_execution(session, lease.runtime_id, now)
         found = await session.scalar(
@@ -898,10 +914,20 @@ class RuntimeCoordination:
             raise LeaseLost("project ownership changed or expired")
 
     @asynccontextmanager
-    async def fenced(self, lease: ProjectLease) -> AsyncIterator[AsyncSession]:
-        """Commit short SQL changes only while this exact owner is authoritative."""
+    async def fenced(
+        self, lease: ProjectLease, *, own_transactions: bool = False
+    ) -> AsyncIterator[AsyncSession]:
+        """Commit short SQL changes only while this exact owner is authoritative.
+
+        ``own_transactions=True`` is for the owner's own command claim and
+        finish: they need not wait for its other in-flight transactions (see
+        ``_lock_owner``). Handoff, quiesce and retirement steps keep the
+        default, which waits for them.
+        """
         async with self._write() as session:
-            await self._check(session, lease, lock=True)
+            await self._check(
+                session, lease, lock=True, own_transactions=own_transactions
+            )
             yield session
             await session.flush()
             await self._check(session, lease, lock=False)
@@ -1161,7 +1187,7 @@ class RuntimeCoordination:
         *,
         lane: Literal["work", "control", "report"] | None = None,
     ) -> ClaimedCommand | None:
-        async with self.fenced(lease) as session:
+        async with self.fenced(lease, own_transactions=True) as session:
             if lane is not None and lane not in COMMAND_LANES:
                 raise ValueError("unknown command lane")
             handoff = await session.get(ProjectHandoffRow, lease.project_id)
@@ -1360,7 +1386,7 @@ class RuntimeCoordination:
         """
         if state not in {"succeeded", "failed", "uncertain"}:
             raise ValueError("invalid command outcome")
-        async with self.fenced(lease) as session:
+        async with self.fenced(lease, own_transactions=True) as session:
             changed = await session.execute(
                 update(RuntimeCommandRow)
                 .where(

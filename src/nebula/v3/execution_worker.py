@@ -1044,7 +1044,11 @@ class ProjectExecution:
             return
         with execution_context(self.lease):
             try:
-                async with self.context.coordinator.coordination.fenced(self.lease):
+                # Admission only proves this owner is current; it need not
+                # wait for the project's open transactions.
+                async with self.context.coordinator.coordination.fenced(
+                    self.lease, own_transactions=True
+                ):
                     pass
             except LeaseLost:
                 # diagnostic-expected: ordinary lease loss fences admission and returns the existing reconnect response.
