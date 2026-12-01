@@ -79,3 +79,5 @@ async def test_butler_investigation_waits_for_startup_to_finish(tmp_path):
         await asyncio.wait_for(service._workers[case.id], 5)
     finally:
         await service.shutdown()
+        await store.event_history.close()
+        await store.database.dispose()
