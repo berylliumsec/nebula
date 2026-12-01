@@ -5994,7 +5994,10 @@ class ChatService:
                 stage="restart-recovery",
             )
         try:
-            await self._reconcile_settled_callback_tool_calls()
+            with self.store.database.performance.span(
+                "chat_recovery.settled_callbacks"
+            ):
+                await self._reconcile_settled_callback_tool_calls()
             waiting = await self._callback_wait_candidates()
             if waiting:
                 (await self.reconcile_waiting_callbacks(waiting))
@@ -6169,8 +6172,16 @@ class ChatService:
         candidates = await self._idle_running_goal_candidates()
         observed: dict[str, tuple[int, str | None, int | None]] = {}
         acted: list[str] = []
+        performance = self.store.database.performance
+
+        def outcome(name: str) -> None:
+            # Always-on counters (diagnostics/performance): these outcomes
+            # are not errors, and production records only errors.
+            performance.record(f"goal_reconcile.provider.{name}", 0.0)
+
         for goal, latest in candidates:
             if latest is not None and self.has_active_provider_turn(latest.id):
+                outcome("active_turn")
                 continue
             key = (
                 goal.revision,
@@ -6179,6 +6190,7 @@ class ChatService:
             )
             if self._idle_goal_observations.get(goal.id) != key:
                 observed[goal.id] = key
+                outcome("awaiting_second_pass")
                 continue
             retry = goal.metadata.get(GOAL_PROVIDER_RETRY)
             retry_armed = (
@@ -6191,6 +6203,7 @@ class ChatService:
                 self.store, goal.engagement_id, goal.session_id
             ):
                 # The hold pauses the goal; its release resumes it.
+                outcome("held")
                 continue
             if (
                 latest is None
@@ -6202,6 +6215,9 @@ class ChatService:
                 )
                 if dispatched is not None:
                     acted.append(goal.id)
+                    outcome("continued")
+                else:
+                    outcome("continue_not_started")
                 continue
             (
                 await self._pause_running_session_goal(
@@ -6212,6 +6228,7 @@ class ChatService:
                 )
             )
             acted.append(goal.id)
+            outcome("paused")
         self._idle_goal_observations = observed
         return acted
 
@@ -6224,18 +6241,27 @@ class ChatService:
 
         goals = ChatGoalService(self.store)
         found: list[tuple[ChatGoal, ChatTurn | None]] = []
+        performance = self.store.database.performance
+
+        def skipped(reason: str) -> None:
+            performance.record(f"goal_reconcile.provider.skip.{reason}", 0.0)
+
         async for goal in self.store.iter_readable_entities(
             ChatGoal, {"status": ChatGoalStatus.RUNNING.value}
         ):
             if goal.execution_claim_id is not None:
+                skipped("claimed")
                 continue
             try:
                 session = await self.store.get(ChatSession, goal.session_id)
                 if (
                     session.backend != ChatBackend.PROVIDER
                     or "archived_at" in session.metadata
-                    or (await self.pending_turn(goal.session_id)) is not None
                 ):
+                    skipped("not_provider_or_archived")
+                    continue
+                if (await self.pending_turn(goal.session_id)) is not None:
+                    skipped("pending_turn")
                     continue
             except (NotFoundError, ChatHistoryConflict) as exc:
                 # diagnostic-expected: a removed conversation or an
@@ -6247,9 +6273,11 @@ class ChatService:
                     exc,
                     stage="goal-recovery",
                 )
+                skipped("unreadable")
                 continue
             if await goals.has_working_subagents(goal.session_id):
                 # Working subagents report back and continue the goal.
+                skipped("working_subagents")
                 continue
             latest = await self.store.list_session_entities(
                 ChatTurn, goal.session_id, newest_first=True, limit=1

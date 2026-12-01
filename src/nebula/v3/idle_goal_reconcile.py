@@ -22,7 +22,7 @@ import asyncio
 from typing import Any
 
 from .chat_goals import _ENDED_TURN_STATUSES, ChatGoalService, active_time_changes
-from .diagnostics import record_caught_exception
+from .diagnostics import record_caught_exception, record_diagnostic
 from .domain import ChatGoal, ChatGoalStatus, ChatTurnStatus, utc_now
 from .storage import ConflictError, NebulaStore
 
@@ -115,40 +115,73 @@ async def reconcile_idle_goals(
     harness_runtime: Any,
     claims: LeakedGoalClaims | None = None,
 ) -> None:
-    """Run one pass of both reconcilers; each fails alone and the next pass retries."""
+    """Run one pass of both reconcilers; each fails alone and the next pass retries.
 
-    if claims is not None and not provider_chat.shutting_down:
+    Outcomes are counted in the always-on performance telemetry
+    (``/diagnostics/performance``): they are not errors, and production
+    records only errors. A failed pass leaves goals unreconciled, so its
+    failure is recorded as an operation failure whatever its cause.
+    """
+
+    performance = provider_chat.store.database.performance
+
+    def count(name: str, amount: int = 1) -> None:
+        for _ in range(amount):
+            performance.record(f"goal_reconcile.{name}", 0.0)
+
+    with performance.span("goal_reconcile.pass"):
+        if claims is not None and not provider_chat.shutting_down:
+            try:
+                released = await claims.release()
+            except Exception as exc:
+                count("claims.failed")
+                record_caught_exception(
+                    "chat",
+                    "chat.goal_claim_release_failed",
+                    "Leaked goal claims could not be released; the next pass retries.",
+                    exc,
+                    stage="goal-recovery",
+                    operation_failed=True,
+                )
+            else:
+                count("claims.released", len(released))
+                for goal_id in released:
+                    record_diagnostic(
+                        "warning",
+                        "chat",
+                        "chat.goal.leaked_claim_released",
+                        "A running goal's claim that no live turn held was released.",
+                        outcome="recovered",
+                        stage="goal-recovery",
+                        metadata={"goal_id": goal_id},
+                    )
+        if not provider_chat.shutting_down:
+            try:
+                await provider_chat.reconcile_idle_running_goals()
+            except Exception as exc:
+                count("provider.failed")
+                record_caught_exception(
+                    "chat",
+                    "chat.goal_recovery_tick_failed",
+                    "A running-goal reconciliation pass failed; the next pass retries.",
+                    exc,
+                    stage="goal-recovery",
+                    operation_failed=True,
+                )
         try:
-            await claims.release()
+            acted = await harness_runtime.reconcile_idle_running_goals()
         except Exception as exc:
+            count("harness.failed")
             record_caught_exception(
-                "chat",
-                "chat.goal_claim_release_failed",
-                "Leaked goal claims could not be released; the next pass retries.",
+                "harnesses",
+                "harnesses.goal_recovery_tick_failed",
+                "A running harness goal reconciliation pass failed; the next pass retries.",
                 exc,
                 stage="goal-recovery",
+                operation_failed=True,
             )
-    if not provider_chat.shutting_down:
-        try:
-            await provider_chat.reconcile_idle_running_goals()
-        except Exception as exc:
-            record_caught_exception(
-                "chat",
-                "chat.goal_recovery_tick_failed",
-                "A running-goal reconciliation pass failed; the next pass retries.",
-                exc,
-                stage="goal-recovery",
-            )
-    try:
-        await harness_runtime.reconcile_idle_running_goals()
-    except Exception as exc:
-        record_caught_exception(
-            "harnesses",
-            "harnesses.goal_recovery_tick_failed",
-            "A running harness goal reconciliation pass failed; the next pass retries.",
-            exc,
-            stage="goal-recovery",
-        )
+        else:
+            count("harness.acted", len(acted or []))
 
 
 async def run_idle_goal_reconcile(
