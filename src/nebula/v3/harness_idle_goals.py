@@ -1,0 +1,202 @@
+"""Continue or pause idle running goals on harness conversations.
+
+A running harness goal with no claim, no live turn, no working subagent and
+no queued follow-up has nothing that will move it again. When two consecutive
+passes see the same goal revision and latest turn, the pass continues it
+after a completed turn (or none), retries it once after an armed transient
+failure, and otherwise pauses it with the reason.
+
+The pass starts every goal's action at once and then waits for all of them.
+Starting a harness turn reads and writes many rows; on a busy database one
+start can take a minute. Taken one after another, a pass that retried many
+goals interrupted by a deployment kept every later goal waiting for the sum
+of those starts, so goals whose turns had completed stayed idle for twenty
+minutes. Each goal is a separate conversation, and ``dispatch_running_goal``
+still refuses a second start for a conversation already starting one, so a
+goal is never dispatched twice.
+
+Every skip and outcome is counted in the always-on performance telemetry
+(``/diagnostics/performance``, ``goal_reconcile.harness.*``), as the provider
+reconciler's are: they are not errors, and production records only errors.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import TYPE_CHECKING
+
+from .domain import (
+    ChatBackend,
+    ChatGoal,
+    ChatGoalStatus,
+    ChatQueue,
+    ChatSession,
+    ChatTurn,
+    ChatTurnStatus,
+    HarnessTurn,
+    HarnessTurnStatus,
+)
+from .storage import ConflictError, NotFoundError
+
+if TYPE_CHECKING:
+    from .harnesses import HarnessRuntimeService
+
+_LIVE_HARNESS_TURN_STATUSES = frozenset(
+    {
+        HarnessTurnStatus.QUEUED,
+        HarnessTurnStatus.RUNNING,
+        HarnessTurnStatus.WAITING_APPROVAL,
+    }
+)
+
+
+def _count(runtime: HarnessRuntimeService, name: str) -> None:
+    runtime.store.database.performance.record(f"goal_reconcile.harness.{name}", 0.0)
+
+
+async def reconcile_idle_harness_goals(runtime: HarnessRuntimeService) -> list[str]:
+    """One pass: act on each goal idle for two passes, all at once."""
+
+    from .harnesses import (
+        _HARNESS_GOAL_CONTINUE_INSTRUCTION,
+        _HARNESS_GOAL_RETRY_INSTRUCTION,
+        _goal_retry_armed,
+    )
+
+    observed: dict[str, tuple[int, str | None, int | None]] = {}
+    actions = []
+    for goal, latest in await idle_harness_goal_candidates(runtime):
+        if goal.session_id in runtime._dispatching_goal_sessions:
+            _count(runtime, "dispatching")
+            continue
+        key = (
+            goal.revision,
+            latest.id if latest is not None else None,
+            latest.revision if latest is not None else None,
+        )
+        if runtime._idle_goal_observations.get(goal.id) != key:
+            observed[goal.id] = key
+            _count(runtime, "awaiting_second_pass")
+            continue
+        if latest is None or latest.status == ChatTurnStatus.COMPLETE:
+            actions.append(
+                _dispatch(runtime, goal, _HARNESS_GOAL_CONTINUE_INSTRUCTION, "continue")
+            )
+        elif _goal_retry_armed(goal, latest):
+            actions.append(_retry(runtime, goal, _HARNESS_GOAL_RETRY_INSTRUCTION))
+        else:
+            actions.append(_pause(runtime, goal, latest))
+    results = await asyncio.gather(*actions, return_exceptions=True)
+    runtime._idle_goal_observations = observed
+    failure = next((item for item in results if isinstance(item, BaseException)), None)
+    if failure is not None:
+        # The caller records a failed pass; every other goal was still acted on.
+        raise failure
+    return [goal_id for goal_id in results if isinstance(goal_id, str)]
+
+
+async def _dispatch(
+    runtime: HarnessRuntimeService, goal: ChatGoal, instruction: str, name: str
+) -> str | None:
+    if await runtime.dispatch_running_goal(goal.session_id, instruction):
+        _count(runtime, f"{name}d")
+        return goal.id
+    # Not an error: a concurrent sender, a busy database, a pending runtime
+    # switch or a queued follow-up won. The goal stays idle and the next
+    # passes see it again.
+    _count(runtime, f"{name}_not_started")
+    return None
+
+
+async def _retry(
+    runtime: HarnessRuntimeService, goal: ChatGoal, instruction: str
+) -> str | None:
+    from .harnesses import is_held  # read at call time, as the runtime does
+
+    if await is_held(runtime.store, goal.engagement_id, goal.session_id):
+        # The hold pauses the goal; its release resumes it.
+        _count(runtime, "held")
+        return None
+    return await _dispatch(runtime, goal, instruction, "retrie")
+
+
+async def _pause(
+    runtime: HarnessRuntimeService, goal: ChatGoal, latest: ChatTurn
+) -> str:
+    await runtime._pause_goal(
+        goal.session_id,
+        f"The goal's latest response ended {latest.status.value} and "
+        "nothing is running for it. Review that response, then resume the goal.",
+    )
+    _count(runtime, "paused")
+    return goal.id
+
+
+async def idle_harness_goal_candidates(
+    runtime: HarnessRuntimeService,
+) -> list[tuple[ChatGoal, ChatTurn | None]]:
+    """Harness goals with no turn, child, or queued follow-up to await."""
+
+    from .chat_goals import ChatGoalService
+    from .chat import ChatHistoryConflict
+
+    store = runtime.store
+    goals = ChatGoalService(store)
+    found: list[tuple[ChatGoal, ChatTurn | None]] = []
+    async for goal in store.iter_readable_entities(
+        ChatGoal, {"status": ChatGoalStatus.RUNNING.value}
+    ):
+        if goal.execution_claim_id is not None:
+            _count(runtime, "skip.claimed")
+            continue
+        if goal.session_id in runtime._dispatching_goal_sessions:
+            _count(runtime, "skip.dispatching")
+            continue
+        try:
+            session = await store.get(ChatSession, goal.session_id)
+            if (
+                session.backend != ChatBackend.HARNESS
+                or "archived_at" in session.metadata
+            ):
+                _count(runtime, "skip.not_harness_or_archived")
+                continue
+            await runtime._assert_chat_turn_available(goal.session_id)
+            if await goals.has_working_subagents(goal.session_id):
+                # Working subagents report back and continue the goal.
+                _count(runtime, "skip.working_subagents")
+                continue
+            try:
+                queue = await store.get(ChatQueue, "chat-queue-" + goal.session_id)
+            except (
+                NotFoundError
+            ):  # diagnostic-expected: most chats have no follow-up queue
+                queue = None
+            if queue and any(
+                item["status"] in {"claiming", "sending"}
+                or (item["status"] == "queued" and not queue.paused)
+                for item in queue.items
+            ):
+                _count(runtime, "skip.queued_follow_up")
+                continue
+            latest = await store.list_session_entities(
+                ChatTurn, goal.session_id, newest_first=True, limit=1
+            )
+            if latest and latest[0].harness_turn_id:
+                harness_turn_id = latest[0].harness_turn_id
+                task = runtime._chat_turn_tasks.get(harness_turn_id)
+                if task is not None and not task.done():
+                    _count(runtime, "skip.turn_task_running")
+                    continue
+                harness_turn = await store.get(HarnessTurn, harness_turn_id)
+                if harness_turn.status in _LIVE_HARNESS_TURN_STATUSES:
+                    _count(runtime, "skip.live_harness_turn")
+                    continue
+        except (NotFoundError, ChatHistoryConflict, ConflictError):
+            # diagnostic-expected: a concurrent writer or missing record is not evidence of an idle goal.
+            # A concurrent send, removed record, or inconsistent child
+            # graph needs its own recovery path; never infer an idle goal.
+            # An active response in the conversation is the usual cause.
+            _count(runtime, "skip.busy_or_unreadable")
+            continue
+        found.append((goal, latest[0] if latest else None))
+    return found

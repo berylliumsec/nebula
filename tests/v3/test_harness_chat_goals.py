@@ -570,6 +570,48 @@ async def test_competing_dispatches_claim_only_one_harness_goal_turn(tmp_path):
     (await scenario())
 
 
+async def test_slow_goal_dispatch_does_not_hold_back_other_idle_goals(tmp_path):
+    # After a deployment the idle-goal pass may start many goals at once, and
+    # on a busy database each start can take a minute. A goal later in the
+    # pass must not wait for an earlier goal's slow start.
+    store, _engagement, _profile, _mcp, _adapter, runtime = await _runtime(tmp_path)
+    goals = ChatGoalService(store, runtime)
+    slow, fast = (await _new_goal(goals), await _new_goal(goals))
+    for created in (slow, fast):
+        await goals.write(
+            created.session.id,
+            GoalWrite(expected_revision=created.goal.revision, action="start"),
+        )
+    release_slow = asyncio.Event()
+    fast_started = asyncio.Event()
+
+    async def dispatch(session_id: str, instruction: str) -> str:
+        if session_id == slow.session.id:
+            await release_slow.wait()
+        else:
+            fast_started.set()
+        return "turn-" + session_id
+
+    runtime.dispatch_running_goal = dispatch
+    try:
+        assert await runtime.reconcile_idle_running_goals() == []
+        second = asyncio.create_task(runtime.reconcile_idle_running_goals())
+        await asyncio.wait_for(fast_started.wait(), timeout=5)
+        release_slow.set()
+        assert sorted(await second) == sorted([slow.goal.id, fast.goal.id])
+        counted = {
+            item["operation"]: item["count"]
+            for item in store.database.performance.snapshot()["operations"]
+        }
+        assert counted["goal_reconcile.harness.awaiting_second_pass"] == 2
+        assert counted["goal_reconcile.harness.continued"] == 2
+    finally:
+        release_slow.set()
+        await runtime.shutdown()
+        await store.event_history.close()
+        await store.database.dispose()
+
+
 async def test_queued_operator_follow_up_takes_priority_over_goal_dispatch(tmp_path):
     async def scenario() -> None:
         store, _engagement, _profile, _mcp, _adapter, runtime = await _runtime(tmp_path)
