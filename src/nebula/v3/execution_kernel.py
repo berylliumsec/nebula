@@ -12298,43 +12298,33 @@ def create_execution_kernel(
     ) -> Any:
         activity: list[ChatSessionActivity] = []
         pending = await chat_service().pending_turns(engagement_id)
-        offset = 0
-        while page := (
-            await store.list_entities(
-                ChatSession, engagement_id=engagement_id, offset=offset, limit=1_000
-            )
-        ):
-            offset += len(page)
-            for session in page:
-                if (
-                    session.metadata.get("temporary_assistant") is True
-                    or session.metadata.get("side_chat") is True
-                ):
-                    continue
-                turn = pending.get(session.id)
+        # A project can hold thousands of chats, nearly all idle. Read only
+        # their IDs and decode just the chats with an unfinished turn.
+        for session_id in await store.chat_session_ids(engagement_id):
+            turn = pending.get(session_id)
+            if turn is None:
                 activity.append(
-                    ChatSessionActivity(
-                        session_id=session.id,
-                        state=(
-                            "idle"
-                            if turn is None
-                            else "waiting"
-                            if not is_subagent_session(session)
-                            and (
-                                turn.status == ChatTurnStatus.WAITING_APPROVAL
-                                # Core resumes a recoverable interrupted turn
-                                # itself; any other one waits for a stop. Only
-                                # an interrupted turn's full record is read.
-                                or turn.status == ChatTurnStatus.INTERRUPTED
-                                and not core_resumes_interrupted_turn(
-                                    (await store.get(ChatTurn, turn.id))
-                                )
-                            )
-                            else "working"
-                        ),
-                        turn_id=turn.id if turn else None,
-                    )
+                    ChatSessionActivity(session_id=session_id, state="idle")
                 )
+                continue
+            session = await store.get(ChatSession, session_id)
+            waiting = not is_subagent_session(session) and (
+                turn.status == ChatTurnStatus.WAITING_APPROVAL
+                # Core resumes a recoverable interrupted turn itself; any
+                # other one waits for a stop. Only an interrupted turn's full
+                # record is read.
+                or turn.status == ChatTurnStatus.INTERRUPTED
+                and not core_resumes_interrupted_turn(
+                    await store.get(ChatTurn, turn.id)
+                )
+            )
+            activity.append(
+                ChatSessionActivity(
+                    session_id=session_id,
+                    state="waiting" if waiting else "working",
+                    turn_id=turn.id,
+                )
+            )
         # The conversation list polls this; an unchanged answer is a 304.
         unchanged = conditional(request, response, content_etag("activity", activity))
         return unchanged or activity

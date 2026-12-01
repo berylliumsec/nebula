@@ -169,34 +169,31 @@ def mount_global_project_reads(
     ) -> Any:
         response.headers["Cache-Control"] = "no-store"
         await store.get(Engagement, engagement_id)
+        # A project can hold thousands of chats, nearly all idle. Read only
+        # their IDs and decode just the chats with an unfinished turn: an idle
+        # chat's state needs nothing else.
         async with store.database.session() as database:
             headers = await pending_engagement_turn_headers(
                 database, engagement_id, statuses=_UNFINISHED_TURN_STATUSES
             )
+        session_ids = await store.chat_session_ids(engagement_id)
         pending = {}
         for header in visible_pending(headers):
             if header.session_id in pending:
                 raise HTTPException(409, "chat session has multiple active turns")
             pending[header.session_id] = header
-        sessions: list[ChatSession] = []
-        offset = 0
-        while page := await store.list_entities(
-            ChatSession, engagement_id=engagement_id, offset=offset, limit=1000
-        ):
-            sessions.extend(page)
-            offset += len(page)
         activity: list[dict[str, str | None]] = []
-        for session in sessions:
-            if (
-                session.metadata.get("temporary_assistant") is True
-                or session.metadata.get("side_chat") is True
-            ):
-                continue
-            turn = pending.get(session.id)
+        for session_id in session_ids:
+            turn = pending.get(session_id)
+            state = "idle"
+            if turn is not None:
+                state = await session_state(
+                    store, await store.get(ChatSession, session_id), turn
+                )
             activity.append(
                 {
-                    "session_id": session.id,
-                    "state": await session_state(store, session, turn),
+                    "session_id": session_id,
+                    "state": state,
                     "turn_id": turn.id if turn else None,
                 }
             )
