@@ -32,6 +32,21 @@ their search documents) are the exception: the first statement that may write
 one takes the shared-row writer key until commit, so execution transactions
 write those rows one at a time and cannot deadlock on them with each other.
 Host and API connections never take these keys.
+
+Read-only transactions are the exception to one-at-a-time. A request task that
+enters ``Database.read_only()`` opens its own new transactions with the
+``READ_ONLY_OPTION`` execution option. On PostgreSQL such a transaction holds
+only ``EXECUTION_SQL_KEY`` shared (so a Work batch still excludes it), runs
+``REPEATABLE READ, READ ONLY``, and checks its leases and fencing token from
+that one snapshot without locking the ownership rows. It therefore reads one
+consistent state of its project, as the exclusive key gave it, and that state
+is one in which this runtime owned the project. It takes no per-runtime key, so
+it neither waits for this runtime's writers nor delays them, and it takes no
+row lock, so overlapping reads can never starve a claim, transfer or
+retirement. PostgreSQL refuses any write in it, and ``_execute`` refuses every
+INSERT, UPDATE, DELETE and row-locking SELECT on both dialects first, so a
+write can never run there without its runtime key. A reader's next
+transaction after its project moved is fenced as before.
 """
 
 from __future__ import annotations
@@ -255,6 +270,23 @@ def lock_global_writes(connection) -> None:
     connection.info["execution_global_writes"] = True
 
 
+# A read-only transaction: the shared SQL key only, one snapshot, no writes.
+_BEGIN_READ_ONLY = (
+    "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+    f"SELECT pg_advisory_xact_lock_shared({EXECUTION_SQL_KEY})",
+)
+# Execution option ``Database.read_only()`` sets on a new session's connection.
+READ_ONLY_OPTION = "nebula_execution_read_only"
+
+
+class ReadOnlyExecutionWrite(CoordinationConflict):
+    """A write or row lock was attempted in a read-only execution transaction.
+
+    It holds no per-runtime key, so it may never write. Code that writes must
+    not run inside ``Database.read_only()``.
+    """
+
+
 class ExecutionSQLScope:
     def __init__(self, runtime_id: str):
         self.runtime_id = runtime_id
@@ -275,12 +307,23 @@ class ExecutionSQLScope:
     def _begin(self, connection) -> None:
         dialect = connection.dialect.name
         placeholder = "%s" if dialect == "postgresql" else "?"
+        # Set on every begin: info belongs to the pooled driver connection, so
+        # a flag left from an earlier checkout must never reach a writer.
+        read_only = bool(connection.get_execution_options().get(READ_ONLY_OPTION))
+        connection.info["execution_read_only"] = read_only
         cursor = connection.connection.cursor()
         try:
             if dialect == "sqlite":
                 cursor.execute("BEGIN IMMEDIATE")
             else:
-                cursor.execute(_BEGIN_LOCKS, (self.runtime_id,))
+                if read_only:
+                    # The lock statement takes the snapshot. Ownership and
+                    # leases below are read from it, so this transaction
+                    # reads one state in which this runtime owned the project.
+                    for statement in _BEGIN_READ_ONLY:
+                        cursor.execute(statement)
+                else:
+                    cursor.execute(_BEGIN_LOCKS, (self.runtime_id,))
                 bound = EXECUTION_TRANSACTION_SECONDS
                 if bound > 0:
                     milliseconds = str(int(bound * 1000))
@@ -291,12 +334,19 @@ class ExecutionSQLScope:
                     )
             # Key share: claims and transfers (FOR UPDATE) wait for this
             # transaction; heartbeat renewal and command submission do not.
+            # A read-only transaction locks no row: it cannot write, so a
+            # claim or transfer has nothing to wait for, and overlapping
+            # readers' key-share locks would starve its FOR UPDATE.
             cursor.execute(
                 "SELECT project_id, fencing_token, lease_expires_at_ms "
                 "FROM project_ownership WHERE runtime_id = "
                 + placeholder
                 + " ORDER BY project_id"
-                + (" FOR KEY SHARE" if dialect == "postgresql" else ""),
+                + (
+                    " FOR KEY SHARE"
+                    if dialect == "postgresql" and not read_only
+                    else ""
+                ),
                 (self.runtime_id,),
             )
             rows = cursor.fetchall()
@@ -325,7 +375,10 @@ class ExecutionSQLScope:
             connection.info["execution_dirty"] = False
             connection.info["execution_began"] = time.monotonic()
             # SQLite's BEGIN IMMEDIATE already admits one writer at a time.
-            connection.info["execution_global_writes"] = dialect != "postgresql"
+            # A read-only transaction never writes, so it never takes the key.
+            connection.info["execution_global_writes"] = (
+                dialect != "postgresql" or read_only
+            )
         finally:
             cursor.close()
 
@@ -432,6 +485,13 @@ class ExecutionSQLScope:
         ):
             raise LeaseLost("execution task lost its project fencing token")
         projects = (context.project_id,) if context is not None else tuple(owned)
+        if connection.info.get("execution_read_only") and (
+            isinstance(statement, (Insert, Update, Delete))
+            or (isinstance(statement, Select) and statement._for_update_arg is not None)
+        ):
+            raise ReadOnlyExecutionWrite(
+                "a read-only execution transaction cannot write or lock rows"
+            )
         observing = _observer_reads.get()
         if (
             observing
@@ -983,5 +1043,6 @@ class ExecutionSQLScope:
         if connection.invalidated:
             return
         connection.info.pop("execution_owned", None)
+        connection.info.pop("execution_read_only", None)
         connection.info.pop("execution_dirty", None)
         connection.info.pop("execution_began", None)
