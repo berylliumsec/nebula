@@ -477,8 +477,14 @@ def _renewal_tag(runtime_id: str) -> str:
 
 
 class RuntimeCoordination:
-    def __init__(self, database: Database) -> None:
+    def __init__(
+        self, database: Database, *, probe_database: Database | None = None
+    ) -> None:
         self.database = database
+        # Where a slow renewal's lock probe runs. A worker gives its lease
+        # renewal its own connections, so the probe needs one besides the
+        # renewal's; None: this database.
+        self.probe_database = probe_database
         # What the current lease renewal waits on, when it waits on a lock.
         self.renewal_wait: str | None = None
 
@@ -661,7 +667,7 @@ class RuntimeCoordination:
         """Describe the sessions a waiting renewal of ``runtime_id`` waits on."""
         if self.database.engine.dialect.name != "postgresql":
             return None
-        async with self.database.session() as session:
+        async with (self.probe_database or self.database).session() as session:
             rows = (
                 await session.execute(
                     text(
