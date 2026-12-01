@@ -125,6 +125,38 @@ def write_build_metadata(
     return metadata
 
 
+def run_pyinstaller_builds(builds: dict[str, list[str]], *, root: Path) -> None:
+    """Run independent PyInstaller builds at the same time.
+
+    Each build already has its own spec file (``--name``), work directory
+    (``build/<name>``) and output (``dist/<name>``). ``--clean`` also empties
+    PyInstaller's binary cache, which is shared per user by default, so each
+    build gets a private cache directory: one build's clean can then never
+    delete a file the other is reading or writing. Every build is waited for;
+    the first failure is raised after both have ended.
+    """
+
+    processes: dict[str, subprocess.Popen] = {}
+    try:
+        for name, arguments in builds.items():
+            cache = root / "build" / "pyinstaller-cache" / name
+            cache.mkdir(parents=True, exist_ok=True)
+            environment = {**os.environ, "PYINSTALLER_CONFIG_DIR": str(cache)}
+            processes[name] = subprocess.Popen(arguments, cwd=root, env=environment)
+    except BaseException:
+        for process in processes.values():
+            process.kill()
+            process.wait()
+        raise
+    failures = []
+    for name, process in processes.items():
+        returncode = process.wait()
+        if returncode:
+            failures.append(subprocess.CalledProcessError(returncode, builds[name]))
+    if failures:
+        raise failures[0]
+
+
 def stage_runtime_payload(root: Path) -> tuple[Path, Path]:
     """Create clean allowlisted data trees instead of freezing live build residue."""
 
@@ -312,11 +344,6 @@ def main() -> None:
         )
     )
     arguments.append(str(root / "scripts" / "nebula_core_entry.py"))
-    subprocess.run(arguments, cwd=root, check=True)
-
-    suffix = ".exe" if sys.platform == "win32" else ""
-    source = root / "dist" / f"nebula-core{suffix}"
-    audit = inspect_pyinstaller_binary(source)
     # A onefile executable has an extraction parent and a separate Python PID.
     # Keep it only as the compatibility connector. Retained supervisors/workers
     # need onedir so Popen.pid is the actual process checked by the host.
@@ -324,7 +351,14 @@ def main() -> None:
     runtime_arguments[runtime_arguments.index("--onefile")] = "--onedir"
     runtime_arguments[runtime_arguments.index("--name") + 1] = "nebula-runtime"
     runtime_arguments[-1:-1] = ["--contents-directory", "_internal"]
-    subprocess.run(runtime_arguments, cwd=root, check=True)
+    # The two freezes share no work, spec or output path, so they run at once.
+    run_pyinstaller_builds(
+        {"nebula-core": arguments, "nebula-runtime": runtime_arguments}, root=root
+    )
+
+    suffix = ".exe" if sys.platform == "win32" else ""
+    source = root / "dist" / f"nebula-core{suffix}"
+    audit = inspect_pyinstaller_binary(source)
     runtime_directory = root / "dist" / "nebula-runtime"
     runtime_name = f"nebula-runtime{suffix}"
     runtime_executable = runtime_directory / runtime_name
