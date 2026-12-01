@@ -1470,6 +1470,8 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
   }, [updateSearchParams]);
 
   const [sessions, setSessions] = useState<ChatSessionSummary[]>([]);
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
   const [sessionNextOffset, setSessionNextOffset] = useState<number>();
   const [loadingOlderSessions, setLoadingOlderSessions] = useState(false);
   const [loadingAllSessions, setLoadingAllSessions] = useState(false);
@@ -2964,16 +2966,21 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
 
   const sideRequestedSessionId = embeddedSideChat ? requestedSessionId : "";
   useEffect(() => {
-    if (!api || coreState !== "online" || !engagement) {
+    if (!api || !engagement) {
       setSessions([]);
       setSessionNextOffset(undefined);
       return;
     }
+    // The chat list is durable and globally readable. While Core reconnects,
+    // keep showing this project's last list instead of blanking it.
+    if (coreState !== "online") return;
     const controller = new AbortController();
     const projectId = engagement.id;
     fullListProjectRef.current = "";
-    setSessions([]);
-    setSessionNextOffset(undefined);
+    // Keep this project's list visible while it reloads. The reload replaces
+    // it as a fresh read would; only chats added meanwhile are kept.
+    const shown = new Set(sessionsRef.current.filter(item => item.engagementId === projectId).map(item => item.id));
+    setSessions(current => current.filter(item => item.engagementId === projectId));
     void (async () => {
       if (!embeddedSideChat) return listWorkbenchConversationPage(api, projectId, 0, controller.signal);
       if (!sideRequestedSessionId) return { items: [], nextOffset: undefined };
@@ -2990,7 +2997,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
         if (controller.signal.aborted || activeEngagementIdRef.current !== projectId || fullListProjectRef.current === projectId) return;
         setSessions((current) => embeddedSideChat
           ? page.items
-          : mergeRecentListedSessions(current.filter(item => item.engagementId === projectId), page.items, !page.nextOffset));
+          : mergeRecentListedSessions(current.filter(item => item.engagementId === projectId && !shown.has(item.id)), page.items, !page.nextOffset));
         setSessionNextOffset(page.nextOffset);
       })
       .catch((error) => {
@@ -7519,6 +7526,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
               ? <DiagnosticErrorNotice error={bulkActionNotice.error} title={bulkActionNotice.text} compact />
               : <p role={bulkActionNotice.kind === "error" ? "alert" : "status"} className={bulkActionNotice.kind}>{bulkActionNotice.text}</p>)}
           </div>}
+          {coreState !== "online" && savedConversations.length > 0 && <p className="session-list-reconnecting" role="status"><LoaderCircle className="spin" size={13} aria-hidden="true" /> Reconnecting…</p>}
           <nav>
             {sidebarConversations.groups.map(group => <section className="session-list-group" aria-labelledby={`conversation-group-${group.label.replaceAll(" ", "-").toLowerCase()}`} key={group.label}><h3 id={`conversation-group-${group.label.replaceAll(" ", "-").toLowerCase()}`}>{group.label === "Archived" ? <button className="session-list-group-toggle" type="button" aria-expanded={archivedGroupOpen || Boolean(sessionQuery)} onClick={() => setArchivedGroupOpen((current) => !current)}><ChevronDown size={12} aria-hidden="true" className={archivedGroupOpen || sessionQuery ? undefined : "collapsed"} /> Archived <span>{group.rootCount}</span></button> : group.label}</h3>{(group.label !== "Archived" || archivedGroupOpen || sessionQuery) && group.rows.map(({ session, depth, childCount, childKind, waitingChildren, workingChildren, expanded, searchRevealed, archiveToggle, archivedChildren }) => {
               if (archiveToggle) return <button className="session-butler-archive-toggle" type="button" key={`archive-${session.id}`} aria-label={`${expanded ? "Hide" : "Show"} ${archivedChildren} archived Butler chats`} aria-expanded={expanded} disabled={searchRevealed} onClick={() => setExpandedButlerArchives(current => { const next = new Set(current); if (next.has(session.id)) next.delete(session.id); else next.add(session.id); return next; })}><ChevronDown size={14} className={expanded ? undefined : "collapsed"} aria-hidden="true" /> Archived <span>{archivedChildren}</span></button>;
