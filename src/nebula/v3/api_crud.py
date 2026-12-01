@@ -401,6 +401,20 @@ def _register_crud_routes(
             recent_first: bool = False,
             newest_first: bool = False,
         ) -> list[Entity]:
+            # Every read below is pure, so none waits for the project's
+            # writers in an execution worker (Database.read_only).
+            with store.database.read_only():
+                return await presented(
+                    engagement_id, offset, limit, recent_first, newest_first
+                )
+
+        async def presented(
+            engagement_id: str | None,
+            offset: int,
+            limit: int,
+            recent_first: bool,
+            newest_first: bool,
+        ) -> list[Entity]:
             # ``newest_first`` pages by creation, newest first, so a client can
             # show the latest records of a large collection without reading it all.
             entities = await store.list_entities(

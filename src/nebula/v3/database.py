@@ -8,11 +8,11 @@ import fcntl
 import os
 import sqlite3
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, cast
+from typing import Any, AsyncIterator, Callable, Iterator, cast
 
 from alembic import command
 from alembic.config import Config
@@ -1333,6 +1333,9 @@ class Database:
         self._bulk_owner: ContextVar[asyncio.Task | None] = ContextVar(
             "nebula_database_bulk_reader", default=None
         )
+        self._read_only_task: ContextVar[asyncio.Task | None] = ContextVar(
+            "nebula_database_read_only", default=None
+        )
         self.budget: ConnectionBudget | None = None
         self.pool_size = (
             1
@@ -1588,12 +1591,49 @@ class Database:
             connection.rollback()
             raise
 
+    @contextmanager
+    def read_only(self) -> Iterator[None]:
+        """Open this task's new sessions and connections as read-only.
+
+        In an execution worker each such transaction reads one snapshot
+        without its runtime's exclusive key and refuses every write (see
+        ``execution_scope``). Only the task that entered applies it: tasks it
+        starts inherit the context but keep the ordinary path, so a background
+        write never runs unlocked. A session already open in this task is
+        reused unchanged. Elsewhere it changes nothing.
+        """
+        token = self._read_only_task.set(asyncio.current_task())
+        try:
+            yield
+        finally:
+            self._read_only_task.reset(token)
+
+    def _reading_only(self) -> dict[str, Any] | None:
+        task = self._read_only_task.get()
+        if (
+            self.execution_runtime_id is None
+            or task is None
+            or task is not asyncio.current_task()
+        ):
+            return None
+        from .execution_scope import READ_ONLY_OPTION
+
+        return {READ_ONLY_OPTION: True}
+
     async def connect(self) -> AsyncConnection:
         """Acquire a ledger connection with the same bounded runtime budget."""
         await self.initialize()
         self.pool_state["waiters"] += 1
         started = time.perf_counter()
         try:
+            options = self._reading_only()
+            if options is not None:
+                connection = await self.engine.connect()
+                try:
+                    return await connection.execution_options(**options)
+                except BaseException:
+                    await finish_cleanup(connection.close())
+                    raise
             return await self.engine.connect()
         except PoolTimeoutError as exc:
             self.pool_state["timeouts"] += 1
@@ -1647,12 +1687,13 @@ class Database:
             return
         await self.initialize()
         session = self._session_factory()
+        options = self._reading_only()
         owner = self._active_session.set((asyncio.current_task(), session))
         self.pool_state["waiters"] += 1
         started = time.perf_counter()
         try:
             try:
-                await self._connect(session)
+                await self._connect(session, options)
             finally:
                 self.pool_state["waiters"] -= 1
                 self.performance.record(
@@ -1689,7 +1730,9 @@ class Database:
         remaining = self._outage_remaining
         return max(0.0, remaining()) if remaining is not None else 0.0
 
-    async def _connect(self, session: AsyncSession) -> None:
+    async def _connect(
+        self, session: AsyncSession, options: dict[str, Any] | None = None
+    ) -> None:
         delay = 0.1
         waiting_since: float | None = None
         while True:
@@ -1699,9 +1742,9 @@ class Database:
                     # A silently dropped server must not hold a connect past
                     # the bound; past it this process may no longer wait.
                     async with asyncio.timeout(bound):
-                        await session.connection()
+                        await session.connection(execution_options=options)
                 else:
-                    await session.connection()
+                    await session.connection(execution_options=options)
                 if waiting_since is not None and self._outage_reported:
                     self._outage_reported = False
                     record_diagnostic(

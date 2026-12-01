@@ -11790,9 +11790,9 @@ def create_execution_kernel(
     ) -> Any:
         from .session_state import session_state
 
-        state = await session_state(
-            store, (await store.get(ChatSession, session_id)), harness_runtime
-        )
+        with store.database.read_only():
+            session = await store.get(ChatSession, session_id)
+        state = await session_state(store, session, harness_runtime)
         # The display revision advances exactly when the projection changes,
         # so it validates the whole snapshot for an unchanged poll.
         unchanged = conditional(
@@ -12753,9 +12753,11 @@ def create_execution_kernel(
                 raise HTTPException(
                     status_code=422, detail="Paged history requires include_replaced"
                 )
-            page = await chat_service().session_messages_page(
-                session_id, limit=limit, before_message_id=before_message_id
-            )
+            # Pure reads: none waits for the project's writers (Database.read_only).
+            with store.database.read_only():
+                page = await chat_service().session_messages_page(
+                    session_id, limit=limit, before_message_id=before_message_id
+                )
             return [
                 item.model_copy(
                     update={
@@ -12767,9 +12769,10 @@ def create_execution_kernel(
                 else item
                 for item in page
             ]
-        messages = await chat_service().session_messages(
-            session_id, include_replaced=include_replaced
-        )
+        with store.database.read_only():
+            messages = await chat_service().session_messages(
+                session_id, include_replaced=include_replaced
+            )
         if len(messages) <= OFF_LOOP_ITEMS:
             return messages
         # A full transcript of hundreds of thousands of messages is hundreds
@@ -12858,25 +12861,18 @@ def create_execution_kernel(
         dependencies=[Depends(require_auth)],
     )
     async def get_chat_task_plans(session_id: str) -> dict[str, Any]:
-        session = await store.get(ChatSession, session_id)
+        with store.database.read_only():
+            session = await store.get(ChatSession, session_id)
+            plans = await store.list_session_entities(
+                ChatTaskPlan, session.id, newest_first=True, limit=50
+            )
+            directives = await store.list_session_entities(
+                ChatPlanDirective, session.id, newest_first=True, limit=50
+            )
         return {
             "session_id": session.id,
-            "plans": [
-                item.model_dump(mode="json")
-                for item in (
-                    await store.list_session_entities(
-                        ChatTaskPlan, session.id, newest_first=True, limit=50
-                    )
-                )
-            ],
-            "directives": [
-                item.model_dump(mode="json")
-                for item in (
-                    await store.list_session_entities(
-                        ChatPlanDirective, session.id, newest_first=True, limit=50
-                    )
-                )
-            ],
+            "plans": [item.model_dump(mode="json") for item in plans],
+            "directives": [item.model_dump(mode="json") for item in directives],
         }
 
     @app.patch(

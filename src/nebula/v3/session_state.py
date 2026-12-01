@@ -49,16 +49,19 @@ async def session_state(
     store: NebulaStore, session: ChatSession, runtime=None
 ) -> dict[str, Any]:
     # Most callers poll an unchanged snapshot. Keep that common path read-only so
-    # it does not queue behind (or block) harness event writes in SQLite.
-    async with store.database.session() as database:
-        projected = await _project(database, session.id, runtime)
-        digest = hashlib.sha256(
-            json.dumps(projected, sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest()
-        cached = await database.get(SessionProjectionRow, session.id)
-        if cached is not None and cached.digest == digest:
-            projected["revision"] = cached.revision
-            return projected
+    # it does not queue behind (or block) harness event writes in SQLite, nor
+    # behind the project's writers in an execution worker. Only this block is
+    # read-only: the watermark write below keeps the writer path.
+    with store.database.read_only():
+        async with store.database.session() as database:
+            projected = await _project(database, session.id, runtime)
+            digest = hashlib.sha256(
+                json.dumps(projected, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest()
+            cached = await database.get(SessionProjectionRow, session.id)
+            if cached is not None and cached.digest == digest:
+                projected["revision"] = cached.revision
+                return projected
 
     # Serialize the snapshot and watermark together. SQLite uses BEGIN IMMEDIATE;
     # PostgreSQL uses the existing per-key transaction advisory-lock boundary.

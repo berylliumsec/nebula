@@ -10,13 +10,13 @@ import asyncio
 from contextlib import asynccontextmanager
 
 import pytest
-from sqlalchemy import text, update
+from sqlalchemy import select, text, update
 from sqlalchemy.exc import OperationalError
 
 from nebula.v3.database import Database, EntityRow, ProjectHandoffRow
 from nebula.v3.database_pool import PoolSettings
 from nebula.v3.domain import ChatTurn, Engagement, ProviderProfile, utc_now
-from nebula.v3.execution_scope import execution_context
+from nebula.v3.execution_scope import ReadOnlyExecutionWrite, execution_context
 from nebula.v3.runtime_coordination import LeaseLost, RuntimeCoordination
 from nebula.v3.runtime_work_batches import RuntimeWorkBatches
 from nebula.v3.storage import NebulaStore, NotFoundError
@@ -770,3 +770,88 @@ async def test_two_anchor_projects_record_the_global_butler_check_once(
         assert len(arrived) == 1
     finally:
         await _close(*runtimes.values(), control)
+
+
+async def test_a_read_only_read_runs_while_its_runtime_holds_a_write(fleet):
+    control, _, runtimes, leases = fleet
+    alpha = runtimes["alpha"]
+    async with _held(alpha, leases["alpha"], _rename("alpha", "open")):
+        # The writer holds alpha's runtime key; a read-only read does not
+        # queue behind it and sees the last committed state. (Before Python
+        # 3.12 wait_for runs its own task, which would take the writer path.)
+        with execution_context(leases["alpha"]), alpha.database.read_only():
+            async with asyncio.timeout(SETTLE):
+                read = await alpha.get(Engagement, "alpha")
+        assert read.description != "open"
+    assert (await control.get(Engagement, "alpha")).description == "open"
+
+
+async def test_a_write_in_a_read_only_scope_is_refused(fleet, location):
+    control, _, _, leases = fleet
+    # One pooled connection: the read-only flag must not reach the next writer.
+    alpha = NebulaStore(
+        Database(
+            location,
+            bootstrap=False,
+            execution_runtime_id="runtime-alpha",
+            pool_settings=PoolSettings(5, 12, 2, 1),
+        )
+    )
+    try:
+        with execution_context(leases["alpha"]):
+            with alpha.database.read_only():
+                async with alpha.database.session() as session:
+                    assert tuple(
+                        (
+                            await session.execute(
+                                text(
+                                    "SELECT current_setting('transaction_read_only'), "
+                                    "current_setting('transaction_isolation')"
+                                )
+                            )
+                        ).one()
+                    ) == ("on", "repeatable read")
+                with pytest.raises(ReadOnlyExecutionWrite):
+                    await alpha.update(Engagement, "alpha", {"description": "no"})
+                # A task the scope starts keeps the ordinary writer path.
+                await asyncio.wait_for(
+                    asyncio.create_task(
+                        alpha.update(Engagement, "alpha", {"description": "child"})
+                    ),
+                    SETTLE,
+                )
+            await alpha.update(Engagement, "alpha", {"tags": ["after"]})
+        saved = await control.get(Engagement, "alpha")
+        assert (saved.description, saved.tags) == ("child", ["after"])
+    finally:
+        await _close(alpha)
+
+
+async def test_an_ownership_change_does_not_wait_for_a_read_and_fences_after(fleet):
+    control, _, runtimes, leases = fleet
+    alpha = runtimes["alpha"]
+    payload = select(EntityRow.payload).where(EntityRow.id == "alpha")
+    with execution_context(leases["alpha"]), alpha.database.read_only():
+        async with alpha.database.session() as reading:
+            before = await reading.scalar(payload)
+            # Readers lock no ownership row, so overlapping polls can never
+            # starve a claim, transfer or retirement.
+            async with control.database.session() as session:
+                await session.execute(
+                    text(
+                        "SELECT project_id FROM project_ownership "
+                        "WHERE project_id = 'alpha' FOR UPDATE NOWAIT"
+                    )
+                )
+                await session.execute(
+                    text(
+                        "UPDATE project_ownership SET lease_expires_at_ms = 0 "
+                        "WHERE project_id = 'alpha'"
+                    )
+                )
+            await control.update(Engagement, "alpha", {"description": "moved"})
+            # The read in flight keeps the snapshot it was admitted with.
+            assert await reading.scalar(payload) == before
+        # Its next transaction is fenced, as every reader's is.
+        with pytest.raises(LeaseLost):
+            await alpha.get(Engagement, "alpha")

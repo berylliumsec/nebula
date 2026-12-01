@@ -21,7 +21,7 @@ from nebula.v3.credentials import CredentialStore
 from nebula.v3.database import Database
 from nebula.v3.database_pool import PoolSettings
 from nebula.v3.deployments import DeploymentCoordinator
-from nebula.v3.domain import Engagement
+from nebula.v3.domain import ChatSession, Engagement
 from nebula.v3.execution_scope import execution_context
 from nebula.v3.storage import NebulaStore
 from tests.v3.test_runtime_coordination import location as location
@@ -172,3 +172,51 @@ async def test_kernel_mutation_fenced_by_quiescence_is_never_offered_for_resendi
     assert response.json()["retryable"] is False
     assert "retry-after" not in response.headers
     assert (await worker.control.get(Engagement, "project")).name == "Synthetic project"
+
+
+async def test_kernel_pure_reads_do_not_wait_for_the_projects_open_write(
+    worker, location
+):
+    if not isinstance(location, str):
+        pytest.skip("SQLite admits one transaction at a time with BEGIN IMMEDIATE")
+    chat = await worker.control.create(
+        ChatSession(
+            engagement_id="project",
+            title="Synthetic",
+            provider_profile_id="inert-fixture",
+            model="fixture",
+        )
+    )
+    base = f"/api/v1/chat/sessions/{chat.id}"
+    reads = [
+        f"{base}/messages",
+        f"{base}/messages?include_replaced=true&limit=50",
+        f"{base}/task-plans",
+        f"{base}/state",
+        "/api/v1/findings?engagement_id=project",
+        "/api/v1/evidence?engagement_id=project",
+        "/api/v1/knowledge?engagement_id=project",
+    ]
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def write():
+        async with worker.runtime.transaction() as transaction:
+            await transaction.update(Engagement, "project", {"description": "open"})
+            entered.set()
+            await release.wait()
+
+    async with kernel_client(worker.kernel) as client:
+        with execution_context(worker.lease):
+            # The first poll saves the display watermark on the writer path.
+            assert (await client.get(f"{base}/state", headers=AUTH)).status_code == 200
+            writing = asyncio.create_task(write())
+            try:
+                await asyncio.wait_for(entered.wait(), 20)
+                async with asyncio.timeout(20):
+                    for path in reads:
+                        response = await client.get(path, headers=AUTH)
+                        assert response.status_code == 200, (path, response.text)
+                assert not writing.done()
+            finally:
+                release.set()
+                await asyncio.wait_for(writing, 20)
