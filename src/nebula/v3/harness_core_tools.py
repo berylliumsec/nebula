@@ -76,7 +76,12 @@ async def core_components(
     if not profile.privacy.local_only and not profile.privacy.permits_sensitive_data:
         return None
     turn = await store.get(ChatTurn, harness_turn.chat_turn_id)
-    snapshot = turn.request_snapshot
+    from .chat_snapshot_parts import resolve_request_snapshot
+
+    # The MCP catalog snapshot is kept in a snapshot part on newer turns.
+    snapshot = await resolve_request_snapshot(
+        store, turn.request_snapshot, session_id=turn.session_id
+    )
     if not profile.privacy.local_only and not snapshot.get("remote_mcp_confirmed"):
         return None
     project = await store.get(Engagement, turn.engagement_id)
