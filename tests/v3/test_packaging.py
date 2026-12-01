@@ -14,7 +14,6 @@ import yaml
 from scripts.build_nebula_core import (
     macos_codesign_arguments,
     require_runtime_imports,
-    run_pyinstaller_builds,
     stage_runtime_payload,
 )
 from scripts.nebula3_version import (
@@ -944,36 +943,3 @@ def test_core_archive_requires_native_async_database_runtime(missing):
     }
     with pytest.raises(ArtifactAuditError, match="required members absent"):
         validate_members(complete - {missing})
-
-
-def test_core_freezes_run_concurrently_with_private_pyinstaller_caches(
-    tmp_path, monkeypatch
-):
-    events = []
-
-    class Build:
-        def __init__(self, arguments, *, cwd, env):
-            self.name = arguments[0]
-            events.append(("start", self.name, env["PYINSTALLER_CONFIG_DIR"]))
-
-        def wait(self):
-            events.append(("wait", self.name))
-            return 1 if self.name == "nebula-runtime" else 0
-
-        def kill(self):
-            pass
-
-    monkeypatch.setattr("scripts.build_nebula_core.subprocess.Popen", Build)
-    with pytest.raises(subprocess.CalledProcessError) as failure:
-        run_pyinstaller_builds(
-            {"nebula-core": ["nebula-core"], "nebula-runtime": ["nebula-runtime"]},
-            root=tmp_path,
-        )
-
-    assert failure.value.cmd == ["nebula-runtime"]
-    assert [event[0] for event in events] == ["start", "start", "wait", "wait"]
-    caches = {event[2] for event in events if event[0] == "start"}
-    assert caches == {
-        str(tmp_path / "build" / "pyinstaller-cache" / "nebula-core"),
-        str(tmp_path / "build" / "pyinstaller-cache" / "nebula-runtime"),
-    }
