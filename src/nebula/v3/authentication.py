@@ -182,7 +182,9 @@ class CoreAuthentication:
         ):
             actor = _runtime_principal.get()
             if actor is not None and actor.startswith("device:"):
-                device = await self.device_for_token(None)
+                # A pure lookup; the cookie path below may write its last use.
+                with self.store.database.read_only():
+                    device = await self.device_for_token(None)
                 if device is None:
                     raise HTTPException(
                         status_code=401,
