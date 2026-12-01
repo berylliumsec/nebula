@@ -51,6 +51,7 @@ from .runtime_routing import RuntimeRouting
 from .runtime_memory import RuntimeMemoryAdmission
 from .runtime_host_services import HostSharedServices, create_host_knowledge_index
 from .runtime_management import RuntimeManagement
+from .state_auditor import StateAuditor, audit_interval_seconds
 from .storage import NebulaStore
 
 
@@ -198,6 +199,12 @@ class RuntimeSupervisor:
         self._prune_task: asyncio.Task | None = None
         self._push_dispatcher = None
         self._push_task: asyncio.Task | None = None
+        # Observe-only claim auditor: its own task, never a slot in the
+        # handoff loop or the process reconcile (state-verification.md).
+        self.state_auditor = StateAuditor(
+            self.coordinator.database, worker_status=self._audited_worker_status
+        )
+        self._audit_task: asyncio.Task | None = None
         self._handoff_serial = asyncio.Lock()
         # One advancement of a project's transfer or recovery at a time. The
         # host loop also holds _handoff_serial; recover_project takes only its
@@ -449,6 +456,22 @@ class RuntimeSupervisor:
                 self._push_dispatcher, self._push_task = start_push_dispatcher(
                     self.store, name="nebula-host-butler-push"
                 )
+                interval = audit_interval_seconds()
+                if interval > 0:
+                    self._audit_task = create_diagnostic_task(
+                        self.state_auditor.run_forever(interval),
+                        feature="runtime",
+                        event_code="runtime.state_audit.stopped",
+                        failure_message="The state auditor stopped; claims are no longer checked.",
+                        name="nebula-host-state-audit",
+                    )
+
+    async def _audited_worker_status(self, runtime_id: str, timeout: float) -> dict:
+        client = await self.host.rpc(runtime_id)
+        try:
+            return await client.call("execution.status/v1", {}, timeout=timeout)
+        finally:
+            await client.close()
 
     async def select_recovery_release(self, version: str) -> None:
         async with self._operations:
@@ -1375,6 +1398,12 @@ class RuntimeSupervisor:
                 failures.append(error)
         if self._push_dispatcher is not None:
             await self._push_dispatcher.close()
+        if self._audit_task is not None:
+            try:
+                await cancel_and_join(self._audit_task)
+            except BaseException as error:
+                # diagnostic-expected: preserve this cleanup failure for the BaseExceptionGroup after every resource is attempted.
+                failures.append(error)
         self._prune_stop.set()
         if self._prune_task is not None:
             try:

@@ -553,6 +553,47 @@ class RuntimeResourceRow(Base):
     updated_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
 
+class StateAuditObservationRow(Base):
+    """A claim the state auditor could not prove, kept across restarts.
+
+    Grace runs from ``first_seen_at_ms``. The row is replaced only when the
+    claim's proof inputs (``proof_digest``) or outcome change, never on a
+    revision bump of the claimed record.
+    """
+
+    __tablename__ = "state_audit_observations"
+    __table_args__ = (
+        Index("ix_state_audit_observation_project", "project_id", "claim_kind"),
+    )
+    claim_kind: Mapped[str] = mapped_column(String(40), primary_key=True)
+    entity_id: Mapped[str] = mapped_column(String(200), primary_key=True)
+    project_id: Mapped[str] = mapped_column(String(200), nullable=False)
+    runtime_id: Mapped[str | None] = mapped_column(String(200))
+    outcome: Mapped[str] = mapped_column(String(20), nullable=False)
+    reason: Mapped[str] = mapped_column(String(1000), nullable=False)
+    proof_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    first_seen_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    last_seen_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    grace_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    reported_at_ms: Mapped[int | None] = mapped_column(BigInteger)
+    evidence: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+
+
+class StateAuditWorkerRow(Base):
+    """The state auditor's last reading of one execution worker."""
+
+    __tablename__ = "state_audit_workers"
+    runtime_id: Mapped[str] = mapped_column(String(200), primary_key=True)
+    project_id: Mapped[str | None] = mapped_column(String(200))
+    # None when the worker's status RPC could not be read.
+    execution_state: Mapped[str | None] = mapped_column(String(40))
+    reason: Mapped[str] = mapped_column(String(1000), nullable=False)
+    observed_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    unproven: Mapped[int] = mapped_column(Integer, nullable=False)
+    unknown: Mapped[int] = mapped_column(Integer, nullable=False)
+    counts: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+
+
 class DeploymentReceiptRow(Base):
     __tablename__ = "deployment_receipts"
     __table_args__ = (
