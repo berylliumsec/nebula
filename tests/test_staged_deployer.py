@@ -1087,6 +1087,28 @@ def test_a_stalled_project_does_not_hold_back_the_others():
     ] * 3
 
 
+def test_a_stopped_source_frees_its_handoff_slot_while_core_recovers():
+    # project-0 never drains and is stopped after its grace; Core recovers it
+    # 20 s later. Its slot must go to project-1 at once, not after recovery.
+    host = _draining_host(2, drain_reads={0: None, 1: 1})
+    record, clock = {"active": "v1", "pending": "v2"}, Clock()
+    deployer = _concurrent_deployer(host, record, clock, concurrency=1, grace=60)
+    stopped = _evict_then_recover(host, deployer, clock)
+    handed_off_at = {}
+    post = deployer.post
+
+    def recording_post(path, request):
+        if request["action"] == "handoff":
+            handed_off_at.setdefault(request["parameters"]["project_id"], clock.now)
+        return post(path, request)
+
+    deployer.post = recording_post
+
+    assert deployer.promote("v2")["status"] == "promoted"
+    _, evicted_at = stopped[0]
+    assert handed_off_at["project-1"] < evicted_at + 20
+
+
 def test_handoff_concurrency_must_be_positive():
     host, record = Host(), {"active": "v1", "pending": "v2"}
     with pytest.raises(ValueError):
