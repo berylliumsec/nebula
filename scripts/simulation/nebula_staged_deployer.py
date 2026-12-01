@@ -1499,6 +1499,7 @@ class StagedDeployer:
 
             project_key = step_key(project_id)
             target_id = target_by_project.get(project_id)
+            handed_off = None
             try:
                 if target_id is None:
                     worker = self._operation(
@@ -1516,7 +1517,7 @@ class StagedDeployer:
                     target_by_project[project_id] = target_id
                     self.save(self.record)
                 fence = source_fence_by_project[project_id]
-                self._operation(
+                handed_off = self._operation(
                     journal,
                     "handoff/" + project_key,
                     "handoff",
@@ -1622,6 +1623,30 @@ class StagedDeployer:
                     in_flight.discard(project_id)
                     pinned.append({**project, "deployment_blocker": str(error)[:1000]})
                     continue
+
+            # Core's handoff receipt carries the project's row as read right
+            # after the request committed. A transfer that is not verified
+            # there (the source still drains admitted work) is only held
+            # until a later pass, so it needs no full status read now: that
+            # read lists every project and cost seconds per handoff.
+            summary = (
+                handed_off.get("project") if isinstance(handed_off, dict) else None
+            )
+            if (
+                isinstance(summary, dict)
+                and summary.get("project_id") == project_id
+                and not verified_target(
+                    summary, target_id, source_fence_by_project[project_id]
+                )
+            ):
+                hold(
+                    project_id,
+                    {
+                        **summary,
+                        "detail": "Waiting for verified target ownership and a newer fencing token",
+                    },
+                )
+                continue
 
             status = self._status()
             transferred = next(
