@@ -569,6 +569,65 @@ class DeploymentCoordinator:
             )
             return True
 
+    async def expire_stopped_execution(
+        self, runtime_id: str, pid: int, process_birth: str
+    ) -> list[str]:
+        """End the leases of an execution incarnation that was stopped.
+
+        Called once the deployment's grace stop has proven the exact
+        incarnation (PID and kernel birth) gone. A gone process can never
+        renew or act on its grant again, so waiting out the rest of its lease
+        only delays expired-owner recovery. Ownership rows keep the runtime
+        and fencing token: recovery still reconciles exactly that grant and
+        claims with a higher token. Returns the projects whose lease ended.
+        """
+        async with self.coordination._write() as session:
+            host = await self._host(session)
+            row = await session.get(RuntimeProcessRow, runtime_id, with_for_update=True)
+            if (
+                row is None
+                or row.role != "execution"
+                or (row.pid, row.process_birth) != (pid, process_birth)
+            ):
+                return []
+            if same_process(pid, process_birth):
+                raise CoordinationConflict(
+                    "the stopped worker must exit before its leases end"
+                )
+            now = await self.coordination._clock_ms(session)
+            await session.execute(
+                update(RuntimeInstanceRow)
+                .where(RuntimeInstanceRow.id == runtime_id)
+                .values(lease_expires_at_ms=0)
+            )
+            projects = list(
+                await session.scalars(
+                    select(ProjectOwnershipRow.project_id)
+                    .where(
+                        ProjectOwnershipRow.runtime_id == runtime_id,
+                        ProjectOwnershipRow.lease_expires_at_ms > now,
+                    )
+                    .order_by(ProjectOwnershipRow.project_id)
+                    .with_for_update()
+                )
+            )
+            if projects:
+                await session.execute(
+                    update(ProjectOwnershipRow)
+                    .where(
+                        ProjectOwnershipRow.runtime_id == runtime_id,
+                        ProjectOwnershipRow.project_id.in_(projects),
+                    )
+                    .values(lease_expires_at_ms=0)
+                )
+            host.revision += 1
+            await self._receipt(
+                session,
+                "worker.stopped_leases_ended",
+                {"runtime_id": runtime_id, "project_ids": projects},
+            )
+            return projects
+
     async def abort_start(self, runtime_id: str) -> None:
         async with self.coordination._write() as session:
             host = await self._host(session)
