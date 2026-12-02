@@ -502,6 +502,68 @@ async def test_repeated_escalation_updates_existing_concern_without_duplicate(tm
     assert event_types.count("incident.updated") == 1
 
 
+async def test_slow_review_runs_beside_oversight_and_keeps_its_lease(
+    tmp_path, monkeypatch
+):
+    import anyio
+
+    # A review that outlasts the oversight lease must neither stall the
+    # project loop nor lose the lease its decision is written under.
+    monkeypatch.setattr(oversight, "LEASE_DURATION", timedelta(seconds=1.5))
+    monkeypatch.setattr(oversight, "PROJECT_RECHECK_SECONDS", 0.05)
+    _, store, goals, goal, worker = await _setup(tmp_path)
+    await _plan_edit(goals, goal)
+    started = anyio.Event()
+    release = anyio.Event()
+    finished = anyio.Event()
+
+    class SlowReviewer(CitingReviewer):
+        async def review(self, packet):
+            started.set()
+            await release.wait()
+            try:
+                return await super().review(packet)
+            finally:
+                finished.set()
+
+    class CountingAuthority:
+        passes = 0
+
+        async def process_project(self, project_id, worker_id):
+            CountingAuthority.passes += 1
+
+    worker.reviewer = SlowReviewer(choice="steer")
+    worker.authority_service = CountingAuthority()
+    await worker.startup()
+    try:
+        with anyio.fail_after(5):
+            await started.wait()
+        passes_at_start = CountingAuthority.passes
+        await anyio.sleep(3.0)
+        assert CountingAuthority.passes > passes_at_start
+        release.set()
+        with anyio.fail_after(5):
+            while not await store.count_entities(
+                ButlerDecision, engagement_id="project"
+            ):
+                await anyio.sleep(0.05)
+    finally:
+        release.set()
+        if started.is_set():
+            # Let the review settle so shutdown never cancels it mid-write.
+            with anyio.fail_after(5):
+                await finished.wait()
+            await anyio.sleep(0.2)
+        await worker.shutdown()
+    [saved] = [
+        item
+        async for item in store.iter_readable_entities(ButlerDecision)
+        if item.engagement_id == "project"
+    ]
+    assert saved.choice == "steer"
+    assert len(worker.reviewer.calls) == 1
+
+
 async def test_expired_review_lease_cannot_record_escalation(tmp_path):
     _, store, goals, goal, worker = await _setup(tmp_path)
     await _plan_edit(goals, goal)

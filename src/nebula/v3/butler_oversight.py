@@ -1140,6 +1140,7 @@ class ButlerOversightService:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._issue_tasks: dict[str, asyncio.Task[None]] = {}
+        self._review_tasks: dict[str, asyncio.Task[None]] = {}
         self._signals: dict[str, asyncio.Event] = {}
         self.store.on_project_oversight_change(self.notify)
 
@@ -1171,7 +1172,11 @@ class ButlerOversightService:
 
     async def shutdown(self) -> None:
         self._loop = None
-        tasks = list(self._tasks.values()) + list(self._issue_tasks.values())
+        tasks = (
+            list(self._tasks.values())
+            + list(self._issue_tasks.values())
+            + list(self._review_tasks.values())
+        )
         for task in tasks:
             task.cancel()
         for task in tasks:
@@ -1181,6 +1186,7 @@ class ButlerOversightService:
             await self.recovery_service.shutdown()
         self._tasks.clear()
         self._issue_tasks.clear()
+        self._review_tasks.clear()
         self._signals.clear()
 
     async def reconcile_watches(self) -> None:
@@ -1361,6 +1367,43 @@ class ButlerOversightService:
                 stage="issue-review",
             )
 
+    async def _run_review(self, engagement_id: str) -> None:
+        from .butler_review import review_pending
+
+        try:
+            decision = await review_pending(
+                self.store,
+                engagement_id,
+                self.worker_id,
+                self.reviewer,
+                self.memory_service,
+            )
+        except Exception as exc:
+            record_caught_exception(
+                "butler",
+                "butler.semantic_review_failed",
+                "Butler semantic review will retry on the next project check.",
+                exc,
+                stage="semantic-review",
+            )
+            return
+        if decision is not None:
+            # More events may be waiting, and authority acts on the new
+            # decision: run the next project pass now rather than at recheck.
+            self._signals.setdefault(engagement_id, asyncio.Event()).set()
+
+    def _schedule_review(self, engagement_id: str) -> None:
+        task = self._review_tasks.get(engagement_id)
+        if task is not None and not task.done():
+            return
+        self._review_tasks[engagement_id] = create_diagnostic_task(
+            self._run_review(engagement_id),
+            feature="butler",
+            event_code="butler.review_worker_failed",
+            failure_message="Butler semantic review stopped unexpectedly.",
+            name=f"nebula-butler-review-{engagement_id[:32]}",
+        )
+
     def _schedule_improvements(self, engagement_id: str) -> None:
         if self.improvement_service is None:
             return
@@ -1386,15 +1429,10 @@ class ButlerOversightService:
                 if owned and await is_held(self.store, engagement_id):
                     owned = False
                 if owned:
-                    from .butler_review import review_pending
-
-                    await review_pending(
-                        self.store,
-                        engagement_id,
-                        self.worker_id,
-                        self.reviewer,
-                        self.memory_service,
-                    )
+                    # The semantic review waits on a model, so it runs beside
+                    # this loop: authority, recovery and memory work never wait
+                    # for it, and each pass here renews the lease it writes under.
+                    self._schedule_review(engagement_id)
                     if self.authority_service is not None:
                         await self.authority_service.process_project(
                             engagement_id, self.worker_id
