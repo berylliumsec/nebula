@@ -3194,10 +3194,11 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
     return () => window.clearInterval(timer);
   }, [api, engagement, sessions]);
 
-  const createGoalConversation = async (draft: ProviderGoalDraft): Promise<ChatGoal> => {
+  // A new conversation for a goal, with the composer's assistant settings.
+  const startGoalConversation = async (draft: ProviderGoalDraft) => {
     if (!api || !engagement) throw new Error("Select a project before adding a goal.");
     if (!runtimeModel.trim() || (runtimeKind === "provider" ? !runtimeProviderId : !harnessId)) throw new Error("Choose an assistant and model before adding a goal.");
-    const created = await api.createChatGoalConversation({
+    return api.createChatGoalConversation({
       engagementId: engagement.id,
       backend: runtimeKind,
       providerId: runtimeKind === "provider" ? runtimeProviderId : undefined,
@@ -3223,9 +3224,32 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
       subagentReasoningEffort: allowSubagents ? subagentReasoningEffort : undefined,
       ...draft,
     });
+  };
+
+  const createGoalConversation = async (draft: ProviderGoalDraft): Promise<ChatGoal> => {
+    const created = await startGoalConversation(draft);
     setProviderGoal(created.goal);
     await refreshSessions(created.session.id);
     return created.goal;
+  };
+
+  // Clone: the open chat keeps its goal; the copy starts at once in its own
+  // new chat, which then opens. A failed start leaves the new chat with the
+  // goal as a draft the operator can start there.
+  const cloneGoalToConversation = async (draft: ProviderGoalDraft): Promise<void> => {
+    if (!api) throw new Error("Nebula Core is not connected.");
+    const created = await startGoalConversation(draft);
+    let goal = created.goal;
+    let startError: unknown;
+    try {
+      goal = await api.writeChatGoal(created.session.id, { expectedRevision: created.goal.revision, action: "start" });
+    } catch (error) {
+      startError = error;
+      void logCaughtDiagnostic("interface.sessions_page.goal_clone_start_failed", "A cloned goal was saved in a new chat but could not start.", error, "sessions_page");
+    }
+    await refreshSessions(created.session.id);
+    setProviderGoal(goal);
+    if (startError) setChatError(`The goal was copied to this new chat but did not start: ${startError instanceof Error ? startError.message : "try Start again"}.`);
   };
 
   // Core answers 304 while the project's activity is unchanged, and the page
@@ -7052,7 +7076,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
     liveTokenEstimate={liveGoalTokenEstimate}
     tokenBudgetAvailable={runtimeKind === "provider" || selectedHarness?.capabilities?.detailedUsage === true}
     settingsBusy={assistantSettingsBusy} showFullGoal={studioGoalOpen}
-    onCreate={createGoalConversation} onChange={setProviderGoal}
+    onCreate={createGoalConversation} onClone={cloneGoalToConversation} onChange={setProviderGoal}
     onWorkDispatched={async () => { if (sessionId) await selectSession(sessionId, false); }} />;
   const conversationActions = (
         <div className="session-toolbar-actions" role="toolbar" aria-label="Conversation actions">

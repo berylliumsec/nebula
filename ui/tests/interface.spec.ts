@@ -4377,6 +4377,69 @@ reloadTest("assistant upgrade conversation menu holds a chat and marks it high p
   expect(accessibility.violations).toEqual([]);
 });
 
+reloadTest("assistant upgrade Clone goal starts a copy of a finished goal in a new chat", async ({ page }) => {
+  test.setTimeout(180_000);
+  const source = { ...entity, id: "clone-source", engagement_id: "scratch-project", title: "Upload parser audit", backend: "provider", provider_profile_id: "provider-a", model: "model-a", metadata: {} };
+  const copy = { ...entity, id: "clone-copy", engagement_id: "scratch-project", title: "Download parser audit", backend: "provider", provider_profile_id: "provider-a", model: "model-a", metadata: {} };
+  const goalOf = (sessionId: string, objective: string, status: string) => ({
+    ...entity, id: `goal-${sessionId}`, engagement_id: "scratch-project", session_id: sessionId, objective,
+    completion_criteria: ["Every length field is checked"], plan: ["Map entry points"], current_step: status === "completed" ? 9 : 0, status,
+    step_budget: 40, usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 }, elapsed_seconds: 0, children_started: 0,
+    linked_turn_ids: [], completion_evidence: [], skill_snapshots: [],
+  });
+  const sourceGoal = goalOf(source.id, "Audit the upload parser", "completed");
+  let copyGoal: ReturnType<typeof goalOf> | undefined;
+  const items = [source];
+  const created: Array<Record<string, unknown>> = [];
+  const actions: Array<Record<string, unknown>> = [];
+  const sourceWrites: string[] = [];
+  await page.route("**/api/v1/**", async route => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (path.endsWith("/chat-sessions") && request.method() === "GET") return route.fulfill({ json: items });
+    if (path.endsWith("/chat/goal-conversations") && request.method() === "POST") {
+      const body = request.postDataJSON() as Record<string, unknown>;
+      created.push(body);
+      copyGoal = goalOf(copy.id, String(body.objective), "draft");
+      items.unshift(copy);
+      return route.fulfill({ status: 201, json: { session: copy, goal: copyGoal } });
+    }
+    if (path.endsWith(`/chat/sessions/${copy.id}/goal/actions`) && request.method() === "POST") {
+      actions.push(request.postDataJSON() as Record<string, unknown>);
+      copyGoal = { ...copyGoal!, status: "running", revision: copyGoal!.revision + 1 };
+      return route.fulfill({ json: copyGoal });
+    }
+    if (path.includes(`/chat/sessions/${source.id}/goal`) && request.method() !== "GET") sourceWrites.push(path);
+    if (path.endsWith(`/chat/sessions/${source.id}/goal`)) return route.fulfill({ json: sourceGoal });
+    if (path.endsWith(`/chat/sessions/${copy.id}/goal`)) return copyGoal ? route.fulfill({ json: copyGoal }) : route.fulfill({ status: 404, json: { detail: "No goal" } });
+    const selected = items.find(item => path.endsWith(`/chat-sessions/${item.id}`));
+    if (selected && request.method() === "GET") return route.fulfill({ json: selected });
+    if (/\/chat\/sessions\/clone-[^/]+\/messages$/.test(path)) return route.fulfill({ json: [] });
+    if (/\/chat\/sessions\/clone-[^/]+\/pending-turn$/.test(path)) return route.fulfill({ json: null });
+    await route.fallback();
+  });
+  await openWorkspace(page, `/?view=chat&session=${source.id}`, "Workbench");
+  const panel = await openConversationGoal(page);
+  await expect(panel).toContainText("completed");
+  await activateControl(panel.getByRole("button", { name: "Clone goal" }));
+  const form = panel.getByRole("group", { name: "New chat with this goal" });
+  await expect(form.getByLabel("Objective")).toHaveValue("Audit the upload parser");
+  await form.getByLabel("Objective").fill("Audit the download parser");
+  await activateControl(form.getByRole("button", { name: "Start in new chat" }));
+
+  // The copy opens as its own chat with its goal running; the source is untouched.
+  await expect(page).toHaveURL(/session=clone-copy/);
+  const copyPanel = await openConversationGoal(page);
+  await expect(copyPanel).toContainText("Audit the download parser");
+  await expect(copyPanel).toContainText("running");
+  expect(created).toHaveLength(1);
+  expect(created[0]).toMatchObject({ engagement_id: "scratch-project", provider_id: "provider-a", model: "model-a", objective: "Audit the download parser", completion_criteria: ["Every length field is checked"], plan: ["Map entry points"], step_budget: 40 });
+  expect(actions).toHaveLength(1);
+  expect(actions[0]).toMatchObject({ expected_revision: 1, action: "start" });
+  expect(sourceWrites).toEqual([]);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
 reloadTest("assistant upgrade a working chat can be renamed and flagged from the conversation menu", async ({ page }) => {
   test.setTimeout(180_000);
   const working = { ...entity, id: "busy-main", engagement_id: "scratch-project", title: "Upload parser audit", backend: "provider", provider_profile_id: "provider-a", model: "model-a", metadata: {} };
