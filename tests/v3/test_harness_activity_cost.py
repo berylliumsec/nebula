@@ -23,6 +23,7 @@ from pathlib import Path
 
 import pytest
 
+from nebula.v3 import harness_activity_deltas as activity_deltas
 from nebula.v3 import harnesses as harness_module
 from nebula.v3 import mcp as mcp_module
 from nebula.v3.domain import (
@@ -192,11 +193,78 @@ async def test_coalescing_keeps_distinct_streams_apart_and_flushes_before_others
     ]
 
 
+def _command_output(item_id: str, delta: str) -> HarnessEvent:
+    return HarnessEvent(
+        type="output_delta",
+        item_id=item_id,
+        item_kind="command",
+        stream="terminal",
+        delta=delta,
+        external_turn_id="turn-1",
+    )
+
+
+async def test_interleaved_command_output_coalesces_per_command():
+    # Three parallel commands deliver their output round-robin, all already
+    # queued, then the turn completes. Joining only consecutive fragments wrote
+    # one ledger row per fragment and kept the completion behind all of them.
+    chunk = "x" * 300
+    rounds = 600
+
+    async def source() -> AsyncIterator[HarnessEvent]:
+        for _ in range(rounds):
+            for item_id in ("a", "b", "c"):
+                yield _command_output(item_id, chunk)
+                await asyncio.sleep(0)
+        yield HarnessEvent(type="completed", message="done")
+
+    events = [event async for event in _coalesce_activity_deltas(source())]
+
+    assert events[-1].type == "completed"
+    deltas = events[:-1]
+    assert len(deltas) <= 3 * (
+        rounds * len(chunk) // activity_deltas.ACTIVITY_DELTA_FLUSH_CHARS + 1
+    )
+    for item_id in ("a", "b", "c"):
+        text = "".join(
+            event.delta or "" for event in deltas if event.item_id == item_id
+        )
+        assert text == chunk * rounds
+
+
+async def test_command_output_is_capped_per_command_with_a_note():
+    limit = activity_deltas.HARNESS_COMMAND_OUTPUT_LIMIT
+    note = activity_deltas.HARNESS_COMMAND_OUTPUT_TRUNCATED.format(limit=limit)
+
+    async def source() -> AsyncIterator[HarnessEvent]:
+        for _ in range(limit // 1000 + 5):
+            yield _command_output("big", "y" * 1000)
+            yield _command_output("small", "z")
+        yield HarnessEvent(
+            type="output_delta",
+            item_id="patch",
+            item_kind="file_change",
+            stream="patch",
+            delta="p" * (limit + 10),
+        )
+        yield HarnessEvent(type="tool_completed", item_id="big")
+
+    events = [event async for event in activity_deltas._cap_command_output(source())]
+
+    big = "".join(event.delta or "" for event in events if event.item_id == "big")
+    assert big == "y" * limit + note
+    small = [event for event in events if event.item_id == "small"]
+    assert len(small) == limit // 1000 + 5
+    patch = [event for event in events if event.item_id == "patch"]
+    assert len(patch[0].delta or "") == limit + 10
+    assert events[-1].type == "tool_completed"
+
+
 async def test_stop_inside_the_coalescing_window_keeps_the_last_text(
     tmp_path, monkeypatch
 ):
     # A window long enough that nothing is flushed before Stop lands.
-    monkeypatch.setattr(harness_module, "ACTIVITY_DELTA_FLUSH_SECONDS", 30.0)
+    monkeypatch.setattr(activity_deltas, "ACTIVITY_DELTA_FLUSH_SECONDS", 30.0)
 
     async def script(connection):
         yield HarnessEvent(type="message_delta", delta="Partial ", item_id="msg")

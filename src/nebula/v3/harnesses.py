@@ -316,12 +316,18 @@ CLAUDE_ACTIVITY_MINIMUM_VERSION = Version("0.2.118")
 from .claude_catalog import CLAUDE_ADVERTISED_MODELS, CLAUDE_REASONING_EFFORTS  # noqa: E402
 
 CODEX_ACTIVITY_MINIMUM_VERSION = Version("0.144.0")
-ACTIVITY_DELTA_FLUSH_SECONDS = 0.1
-ACTIVITY_DELTA_FLUSH_CHARS = 16 * 1024
-# Streamed fragments that share one durable activity row per flush window.
-# Assistant text arrives a few characters per token; one row per token made
-# each fragment cost a synchronous ledger insert and a full event envelope.
-COALESCED_DELTA_TYPES = frozenset({"message_delta", "output_delta"})
+# Streamed activity fragments are capped and joined in their own module.
+from .harness_activity_deltas import (  # noqa: E402
+    ACTIVITY_DELTA_FLUSH_CHARS as ACTIVITY_DELTA_FLUSH_CHARS,
+    ACTIVITY_DELTA_FLUSH_SECONDS as ACTIVITY_DELTA_FLUSH_SECONDS,
+    COALESCED_DELTA_TYPES as COALESCED_DELTA_TYPES,
+    HARNESS_COMMAND_OUTPUT_LIMIT as HARNESS_COMMAND_OUTPUT_LIMIT,
+    HARNESS_COMMAND_OUTPUT_TRUNCATED as HARNESS_COMMAND_OUTPUT_TRUNCATED,
+    _cap_command_output as _cap_command_output,
+    _coalesce_activity_deltas as _coalesce_activity_deltas,
+    _UndeliveredDelta as _UndeliveredDelta,
+)
+
 # A follower wakes on each durable activity event and each owner exit. This
 # fallback only bounds status changes written without either, such as a turn
 # settled by another code path while nothing streams.
@@ -1818,110 +1824,6 @@ class HarnessEvent(NebulaModel):
 class HarnessActivityEventList(NebulaModel):
     events: list[HarnessEvent]
     next_sequence: int = Field(ge=0)
-
-
-@dataclass
-class _UndeliveredDelta:
-    """The coalesced fragment a consumer has not received yet, if any."""
-
-    event: HarnessEvent | None = None
-
-
-async def _coalesce_activity_deltas(
-    source: AsyncIterator[HarnessEvent],
-    undelivered: _UndeliveredDelta | None = None,
-) -> AsyncGenerator[HarnessEvent, None]:
-    """Bound write amplification while keeping live output perceptibly immediate.
-
-    Consecutive text and output fragments of one stream are joined for at most
-    ``ACTIVITY_DELTA_FLUSH_SECONDS`` or ``ACTIVITY_DELTA_FLUSH_CHARS``; any other
-    event flushes first, so ordering and the joined text are unchanged. The
-    fragment being joined stays in ``undelivered`` until it is yielded, so a
-    consumer that is cancelled mid-window can still keep it.
-    """
-
-    held = undelivered if undelivered is not None else _UndeliveredDelta()
-    held.event = None
-    iterator = source.__aiter__()
-    pending_since = 0.0
-    # diagnostic-expected: this iterator-owned task is cancelled and awaited in finally.
-    next_event: asyncio.Future[HarnessEvent] | None = asyncio.ensure_future(
-        anext(iterator)
-    )
-    try:
-        while next_event is not None:
-            timeout: float | None = None
-            if held.event is not None:
-                timeout = max(
-                    0.0,
-                    ACTIVITY_DELTA_FLUSH_SECONDS
-                    - (asyncio.get_running_loop().time() - pending_since),
-                )
-            done, _ = await asyncio.wait({next_event}, timeout=timeout)
-            if not done:
-                if held.event is not None:
-                    flushed, held.event = held.event, None
-                    yield flushed
-                continue
-            try:
-                event = next_event.result()
-            except (
-                StopAsyncIteration
-            ):  # diagnostic-expected: normal async iterator exhaustion
-                next_event = None
-                break
-            # diagnostic-expected: this iterator-owned task is cancelled and awaited in finally.
-            next_event = asyncio.ensure_future(anext(iterator))
-            if event.type not in COALESCED_DELTA_TYPES or not event.delta:
-                if held.event is not None:
-                    flushed, held.event = held.event, None
-                    yield flushed
-                yield event
-                continue
-            pending: HarnessEvent | None = held.event
-            same_stream = pending is not None and (
-                pending.type,
-                pending.vendor,
-                pending.item_id,
-                pending.parent_item_id,
-                pending.stream,
-                pending.external_turn_id,
-            ) == (
-                event.type,
-                event.vendor,
-                event.item_id,
-                event.parent_item_id,
-                event.stream,
-                event.external_turn_id,
-            )
-            if pending is not None and same_stream:
-                held.event = pending.model_copy(
-                    update={"delta": (pending.delta or "") + event.delta}
-                )
-            else:
-                held.event = event
-                pending_since = asyncio.get_running_loop().time()
-                if pending is not None:
-                    yield pending
-            if (
-                held.event is not None
-                and len(held.event.delta or "") >= ACTIVITY_DELTA_FLUSH_CHARS
-            ):
-                flushed, held.event = held.event, None
-                yield flushed
-        if held.event is not None:
-            flushed, held.event = held.event, None
-            yield flushed
-    finally:
-        if next_event is not None and not next_event.done():
-            next_event.cancel()
-            with suppress(asyncio.CancelledError, StopAsyncIteration):
-                await next_event
-        elif next_event is not None and not next_event.cancelled():
-            # A consumer that stops after the last event leaves the eager read
-            # finished (usually StopAsyncIteration). Retrieve it so the loop
-            # never reports it as an unhandled task exception.
-            next_event.exception()
 
 
 def _activity_event_from_ledger(
@@ -15547,7 +15449,9 @@ class HarnessRuntimeService:
                         **turn_options,
                     )
                 )
-                coalesced = _coalesce_activity_deltas(turn_events, undelivered)
+                coalesced = _coalesce_activity_deltas(
+                    _cap_command_output(turn_events), undelivered
+                )
                 async for event in coalesced:
                     await self._mark_instruction_channel(session.id, connection)
                     event = event.model_copy(
@@ -15840,13 +15744,13 @@ class HarnessRuntimeService:
                     caught_error,
                     stage="harnesses",
                 )
-                tail = undelivered.event
-                if tail is not None and tail.type == "message_delta" and tail.delta:
+                tail = undelivered.message_text()
+                if tail:
                     # Text still inside the coalescing window when Stop landed
                     # was already produced; keep it in the stopped answer.
                     remaining = MAX_NORMALIZED_TEXT - len(final_message)
                     if remaining > 0:
-                        final_message += tail.delta[:remaining]
+                        final_message += tail[:remaining]
                 if not guarded_answer:
                     (await self._keep_stopped_answer(turn.id, final_message, usage))
                 await self._interrupt_connection(
