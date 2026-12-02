@@ -7,7 +7,6 @@ import { useChrome } from "./state/ChromeContext";
 import { isNebulaShell } from "./hooks/useCompactLayout";
 import { shellButlerPath } from "./components/shellPaths";
 import { MemoryBudgetSettings } from "./components/MemoryBudgetSettings";
-import { RuntimeContinuityNotice } from "./components/RuntimeContinuityNotice";
 import { NavigationContinuity } from "./state/NavigationContinuityBoundary";
 
 const SessionsPage = lazy(() => import("./pages/SessionsPage").then((module) => ({ default: module.SessionsPage })));
@@ -153,7 +152,6 @@ export function App() {
     <p>Core needs a memory budget before the workspace can start. Saved work remains available after recovery.</p>
     <Link className="button primary" to="/settings#memory-budget-settings">Memory Settings</Link>
     <button className="button quiet" type="button" onClick={reconnect}>Check workspace availability</button>
-    <RuntimeContinuityNotice api={api} />
     {location.pathname === "/settings" && <MemoryBudgetSettings api={api} />}
   </main>;
   return <NavigationContinuity><ApplicationRoutes /></NavigationContinuity>;
