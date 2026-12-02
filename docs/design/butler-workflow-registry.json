@@ -3705,15 +3705,10 @@
     },
     {
       "id": "ui.request_continuity",
-      "entry_point": "Authenticated startup and the Saved requests recovery notice",
+      "entry_point": "Authenticated startup and the chat composer's saved-draft scope",
       "ui_calls": [
         "ui/src/state/WorkspaceContext.tsx::initializeContinuity",
-        "ui/src/pages/SessionsPage.tsx::getContinuityScope",
-        "ui/src/components/RuntimeContinuityNotice.tsx::getContinuityScope",
-        "ui/src/components/RuntimeContinuityNotice.tsx::getPendingRequests",
-        "ui/src/components/RuntimeContinuityNotice.tsx::reconcilePendingRequests",
-        "ui/src/components/RuntimeContinuityNotice.tsx::subscribeContinuity",
-        "ui/src/components/RuntimeContinuityNotice.tsx::dismissCompletedRequest"
+        "ui/src/pages/SessionsPage.tsx::getContinuityScope"
       ],
       "core_owner": "The requesting browser owns local submission records and scoped drafts. Core remains authoritative for receipt, turn and approval status. Reopening only reads; no draft, decision or resume is automatically submitted. Only a request verified succeeded can be dismissed.",
       "butler": {
@@ -4936,26 +4931,6 @@
     },
     {
       "key": "ui/src/components/ResourceRelationsPanel.tsx::resolveResource",
-      "count": 1
-    },
-    {
-      "key": "ui/src/components/RuntimeContinuityNotice.tsx::dismissCompletedRequest",
-      "count": 1
-    },
-    {
-      "key": "ui/src/components/RuntimeContinuityNotice.tsx::getContinuityScope",
-      "count": 1
-    },
-    {
-      "key": "ui/src/components/RuntimeContinuityNotice.tsx::getPendingRequests",
-      "count": 1
-    },
-    {
-      "key": "ui/src/components/RuntimeContinuityNotice.tsx::reconcilePendingRequests",
-      "count": 2
-    },
-    {
-      "key": "ui/src/components/RuntimeContinuityNotice.tsx::subscribeContinuity",
       "count": 1
     },
     {

@@ -17,7 +17,6 @@ import { BrowserAutomationWorker } from "./BrowserAutomationWorker";
 import { SettingsLens } from "./SettingsLens";
 import { NebulaControlAssistant } from "./NebulaControlAssistant";
 import { HandoffRecoveryNotice } from "./HandoffRecoveryNotice";
-import { RuntimeContinuityNotice } from "./RuntimeContinuityNotice";
 import { ProjectRuntimeNotice } from "./ProjectRuntimeNotice";
 import { ProjectHoldNotice } from "./ProjectHoldNotice";
 import { useProjectViewLease } from "../hooks/useProjectViewLease";
@@ -300,7 +299,6 @@ export function AppShell() {
                 {workspaceState === "degraded" && <div className="workspace-state-banner degraded" role="status"><strong>Some Core features are unavailable.</strong>{coreError && <small>{coreError}</small>}<button className="button quiet" type="button" onClick={reconnect}>Retry</button></div>}
                 {workspaceState !== "failed" && <ProjectRuntimeNotice api={api} />}
                 {workspaceState !== "failed" && <ProjectHoldNotice api={api} projectId={engagement?.id} />}
-                <RuntimeContinuityNotice api={api} />
                 {api && <ShellPushRegistration api={api} />}
                 <Outlet />
               </main>
@@ -347,7 +345,6 @@ export function AppShell() {
                 <UpdateBanner />
                 <HandoffRecoveryNotice />
                 </div>
-                <RuntimeContinuityNotice api={api} />
                 <Outlet />
               </main>
               <ActivityCenter open={activityOpen} onClose={() => setActivityOpen(false)} view={activityView} onViewChange={setActivityView} />

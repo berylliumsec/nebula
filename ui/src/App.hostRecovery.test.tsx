@@ -9,7 +9,6 @@ const workspace = vi.hoisted(() => ({health: {apiReady: false} as Partial<Health
 vi.mock("./state/WorkspaceContext", () => ({useWorkspace: () => workspace}));
 vi.mock("./components/AppShell", () => ({AppShell: () => { throw new Error("Catalog-dependent shell must not mount during host recovery"); }}));
 vi.mock("./components/MemoryBudgetSettings", () => ({MemoryBudgetSettings: () => <section aria-label="Memory budgets">Memory budget controls</section>}));
-vi.mock("./components/RuntimeContinuityNotice", () => ({RuntimeContinuityNotice: () => null}));
 
 beforeEach(() => {
   workspace.health = {apiReady: false};
