@@ -234,7 +234,13 @@ from .chat_subagents import core_resumes_interrupted_turn, is_subagent_session
 from .chat_media import MAX_CHAT_IMAGE_BYTES, ChatImageError, validate_chat_image
 from .live_voice import create_live_session
 from .chat_schedules import ChatScheduleService, ScheduleCreate, ScheduleWrite
-from .conditional_reads import conditional, content_etag, revision_etag
+from .conditional_reads import (
+    conditional,
+    content_etag,
+    etag_matches,
+    not_modified,
+    revision_etag,
+)
 from .container_terminal import (
     ContainerTerminalCapacity,
     ContainerTerminalCapabilities,
@@ -12051,16 +12057,25 @@ def create_execution_kernel(
     ) -> Any:
         (await store.get(ChatSession, session_id))
         subagents = chat_service().subagents
+        # The subagent rail polls this while a response runs; a list that
+        # has not changed since the last poll answers 304 with no body. A list
+        # of finished subagents is validated from its record revisions, before
+        # any record is read.
+        version = await subagents.listing_version(session_id)
+        if version is not None and etag_matches(request, version):
+            return not_modified(version)
         listing = {
             "session_id": session_id,
-            "subagents": [
-                (await subagents.view(item))
-                for item in (await subagents.for_session(session_id))
-            ],
+            "subagents": await subagents.views(await subagents.for_session(session_id)),
         }
-        # The subagent rail polls this while a response runs; a list that
-        # has not changed since the last poll answers 304 with no body.
-        unchanged = conditional(request, response, content_etag("subagents", listing))
+        unchanged = conditional(
+            request,
+            response,
+            version
+            if version is not None
+            and version == await subagents.listing_version(session_id)
+            else content_etag("subagents", listing),
+        )
         return unchanged or listing
 
     @app.post(
@@ -12087,10 +12102,7 @@ def create_execution_kernel(
             await subagents.stop(record.id)
         return {
             "session_id": session_id,
-            "subagents": [
-                (await subagents.view(item))
-                for item in (await subagents.for_session(session_id))
-            ],
+            "subagents": await subagents.views(await subagents.for_session(session_id)),
         }
 
     from .native_checkpoints import NativeCheckpointError, NativeCheckpointService
