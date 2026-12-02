@@ -65,7 +65,12 @@ MEANINGFUL_EVENTS = frozenset(
 )
 REVIEW_INTERVAL = timedelta(seconds=30)
 REVIEW_TIMEOUT_SECONDS = 20.0
-HARNESS_REVIEW_TIMEOUT_SECONDS = 45.0
+# A harness review starts a fresh vendor session inside the project's
+# execution worker. Under goal load that setup alone can take 20 s or more,
+# so this only bounds a hung review. The review runs beside the oversight
+# loop, which keeps renewing the lease the decision is written under.
+HARNESS_REVIEW_TIMEOUT_SECONDS = 300.0
+PERSIST_ATTEMPTS = 3
 MAX_SCAN_PAGES = 5
 MAX_PACKET_BYTES = 16_000
 
@@ -894,15 +899,25 @@ async def review_pending(
                 if memory_service is not None and packet.precedent_digest is None
                 else "model_unavailable"
             )
-        return await _persist_decision(
-            store,
-            project_id,
-            worker_id,
-            candidate,
-            packet,
-            result,
-            unavailable_reason,
-        )
+        # The oversight loop renews the lease while the model runs, so the
+        # project state can move on between our read and write. Retry with a
+        # fresh read instead of discarding a finished review: the write itself
+        # re-checks the lease owner and the review cursor.
+        for attempt in range(PERSIST_ATTEMPTS):
+            try:
+                return await _persist_decision(
+                    store,
+                    project_id,
+                    worker_id,
+                    candidate,
+                    packet,
+                    result,
+                    unavailable_reason,
+                )
+            except ConflictError:
+                # diagnostic-expected: a concurrent lease renewal; re-read and retry.
+                if attempt == PERSIST_ATTEMPTS - 1:
+                    raise
     return None
 
 
