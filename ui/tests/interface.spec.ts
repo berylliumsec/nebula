@@ -4377,6 +4377,66 @@ reloadTest("assistant upgrade conversation menu holds a chat and marks it high p
   expect(accessibility.violations).toEqual([]);
 });
 
+reloadTest("assistant upgrade a working chat can be renamed and flagged from the conversation menu", async ({ page }) => {
+  test.setTimeout(180_000);
+  const working = { ...entity, id: "busy-main", engagement_id: "scratch-project", title: "Upload parser audit", backend: "provider", provider_profile_id: "provider-a", model: "model-a", metadata: {} };
+  const items = [working];
+  const patches: Array<Record<string, unknown>> = [];
+  await page.route("**/api/v1/**", async route => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (path.endsWith("/chat-sessions") && request.method() === "GET") return route.fulfill({ json: items });
+    if (path.endsWith("/chat/session-activity")) return route.fulfill({ json: [{ session_id: working.id, state: "working", turn_id: "busy-turn" }] });
+    if (path.endsWith(`/chat-sessions/${working.id}`) && request.method() === "PATCH") {
+      const change = request.postDataJSON() as { title?: string; flag_color?: string | null; expected_revision?: number };
+      patches.push(change);
+      if (change.expected_revision !== undefined && change.expected_revision !== working.revision) return route.fulfill({ status: 409, json: { detail: "Conversation changed" } });
+      const metadata: Record<string, unknown> = { ...working.metadata };
+      if (change.flag_color) metadata.flag_color = change.flag_color;
+      Object.assign(working, { revision: working.revision + 1, metadata, ...(change.title ? { title: change.title } : {}) });
+      return route.fulfill({ json: working });
+    }
+    if (path.endsWith(`/chat-sessions/${working.id}`) && request.method() === "GET") return route.fulfill({ json: working });
+    if (path.endsWith(`/chat/sessions/${working.id}/messages`)) return route.fulfill({ json: [] });
+    if (path.endsWith(`/chat/sessions/${working.id}/pending-turn`)) return route.fulfill({ json: null });
+    await route.fallback();
+  });
+  await openWorkspace(page, `/?view=chat&session=${working.id}`, "Workbench");
+  const sidebar = page.getByRole("complementary", { name: "Conversations" });
+  const mobile = (page.viewportSize()?.width ?? 1440) <= 760;
+  const show = page.getByRole("button", { name: mobile ? "Open conversations" : "Show conversations" });
+  if (await show.isVisible()) await show.click();
+  const row = sidebar.locator(".session-list-item").filter({ has: page.locator(`[data-session-id="${working.id}"]`) });
+  await expect(row.getByRole("img", { name: "Working" })).toBeVisible();
+  // The running turn advanced the conversation after the list was read.
+  working.revision += 1;
+  const openActions = async (title: string) => {
+    await row.hover();
+    const trigger = sidebar.getByRole("button", { name: `More actions for ${title}` });
+    await expect(trigger).toBeEnabled();
+    await trigger.click();
+    return page.getByRole("menu", { name: `Actions for ${title}` });
+  };
+
+  let menu = await openActions("Upload parser audit");
+  // Archive and delete still wait for the response; naming does not.
+  await expect(menu.getByRole("menuitem", { name: "Archive" })).toBeDisabled();
+  await expect(menu.getByRole("menuitem", { name: "Delete" })).toBeDisabled();
+  await menu.getByRole("menuitem", { name: "Rename" }).click();
+  const input = page.getByRole("textbox", { name: "Rename conversation Upload parser audit" });
+  await input.fill("Parser overflow audit");
+  await page.getByRole("button", { name: "Save conversation name" }).click();
+  await expect(row.locator('[data-session-id="busy-main"]')).toContainText("Parser overflow audit");
+
+  menu = await openActions("Parser overflow audit");
+  await menu.getByRole("menuitem", { name: "Set red flag for Parser overflow audit" }).click();
+  await expect(row.getByRole("img", { name: "red flag" })).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  // The stale rename was retried once against the conversation's current revision.
+  expect(patches.filter(change => change.title).map(change => change.expected_revision)).toEqual([1, 2]);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
 reloadTest("assistant upgrade Butler initiated chats stay grouped and reachable in the conversation pane", async ({ page }) => {
   test.setTimeout(270_000);
   const butler = { ...entity, id: "group-butler", engagement_id: "scratch-project", title: "Butler", backend: "provider", provider_profile_id: "provider-a", model: "model-a", metadata: { control_assistant: true } };

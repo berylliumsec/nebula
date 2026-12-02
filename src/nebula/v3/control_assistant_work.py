@@ -5238,7 +5238,7 @@ _ALL_WORK_TOOLS: tuple[tuple[str, str, dict[str, Any], bool], ...] = (
     ),
     (
         "nebula.work.update_chat",
-        "Rename, archive, restore, pin, unpin, or flag one listed assistant chat. Use flag_color=null to clear a flag. Read nebula.work.chat first and pass its revision. Active turns must finish or stop before changing title or archive state.",
+        "Rename, archive, restore, pin, unpin, or flag one listed assistant chat. Use flag_color=null to clear a flag. Read nebula.work.chat first and pass its revision. Active turns must finish or stop before changing archive state.",
         UPDATE_CHAT_SCHEMA,
         False,
     ),
