@@ -3708,15 +3708,16 @@
       "entry_point": "Authenticated startup and the chat composer's saved-draft scope",
       "ui_calls": [
         "ui/src/state/WorkspaceContext.tsx::initializeContinuity",
-        "ui/src/pages/SessionsPage.tsx::getContinuityScope"
+        "ui/src/pages/SessionsPage.tsx::getContinuityScope",
+        "ui/src/state/WorkspaceContext.tsx::reconcilePendingRequests"
       ],
-      "core_owner": "The requesting browser owns local submission records and scoped drafts. Core remains authoritative for receipt, turn and approval status. Reopening only reads; no draft, decision or resume is automatically submitted. Only a request verified succeeded can be dismissed.",
+      "core_owner": "The requesting browser owns local submission records and scoped drafts. Core remains authoritative for receipt, turn and approval status. Reopening only reads; no draft, decision or resume is automatically submitted. Startup clears records Core reports settled and records Core never received within an hour.",
       "butler": {
         "discover": "not model-callable",
         "read": "not model-callable",
         "change": "not model-callable"
       },
-      "authority": "The requesting browser owns local submission records and scoped drafts. Core remains authoritative for receipt, turn and approval status. Reopening only reads; no draft, decision or resume is automatically submitted. Only a request verified succeeded can be dismissed.",
+      "authority": "The requesting browser owns local submission records and scoped drafts. Core remains authoritative for receipt, turn and approval status. Reopening only reads; no draft, decision or resume is automatically submitted. Startup clears records Core reports settled and records Core never received within an hour.",
       "observed_result_test": "ui/src/api/client.durableRequests.test.ts::reconciles an unanswered submission on reopen using only authenticated reads",
       "result": "The client contract preserves immutable submission identity, reconciles by authenticated GET, and exposes an exact saved-conversation link. Local tests cover the contract; production LAN and packaged continuity evidence is recorded separately. No new model action is granted.",
       "status": "supporting_transport",
@@ -3729,7 +3730,7 @@
           "chat.turn_control",
           "settings.memory_budgets"
         ],
-        "reason": "The requesting browser owns local submission records and scoped drafts. Core remains authoritative for receipt, turn and approval status. Reopening only reads; no draft, decision or resume is automatically submitted. Only a request verified succeeded can be dismissed."
+        "reason": "The requesting browser owns local submission records and scoped drafts. Core remains authoritative for receipt, turn and approval status. Reopening only reads; no draft, decision or resume is automatically submitted. Startup clears records Core reports settled and records Core never received within an hour."
       }
     },
     {
@@ -6236,6 +6237,10 @@
     {
       "key": "ui/src/state/WorkspaceContext.tsx::listRuns",
       "count": 3
+    },
+    {
+      "key": "ui/src/state/WorkspaceContext.tsx::reconcilePendingRequests",
+      "count": 1
     },
     {
       "key": "ui/src/state/WorkspaceContext.tsx::refreshProviderHealth",

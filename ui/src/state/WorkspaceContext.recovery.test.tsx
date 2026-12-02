@@ -78,7 +78,7 @@ beforeEach(() => {
     "listApprovals", "listAssets", "listFindings", "listEvidence", "listObservations", "listKnowledgeSources", "listReports", "listLibraryItems", "listProviders",
   ].map((name) => [name, vi.fn().mockResolvedValue({ items: [] })]));
   Object.assign(fixture.methods, {
-    getToken: vi.fn(), initializeContinuity: vi.fn().mockResolvedValue({key: "core:operator", persistent: true}),
+    getToken: vi.fn(), initializeContinuity: vi.fn().mockResolvedValue({key: "core:operator", persistent: true}), reconcilePendingRequests: vi.fn().mockResolvedValue([]),
     health: vi.fn().mockResolvedValue({ status: "ok" }),
     listEngagements: vi.fn().mockResolvedValue({ items: [{ id: "project", name: "Project", status: "active" }] }),
     listHarnesses: vi.fn().mockResolvedValue([]), listProviderCatalog: vi.fn().mockResolvedValue([]),

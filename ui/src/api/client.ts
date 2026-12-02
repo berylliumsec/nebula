@@ -2,7 +2,7 @@ import { readChatChunk, waitForChatReconnect } from "./chatReconnect";
 import { pairedCsrfToken } from "./pairedCsrf";
 import { ProjectHoldWatch } from "./projectHold";
 import { ProjectRuntimeRecovery, isProjectRuntimeUnavailable, parseRetryAfter, projectRuntimeDetail, projectRuntimeReason, type ProjectRuntimeProbeResult } from "./projectRuntime";
-import { PendingRequestError, PendingRequestStore, encodedBytes, ephemeralScope, identityScope,
+import { FINAL_REQUEST_STATES, PendingRequestError, PendingRequestStore, encodedBytes, ephemeralScope, identityScope,
   receiptId, receiptPending, requestIntent, waitForReceipt, type ContinuityScope, type PendingRequest, type RuntimeIdentity,
   type RuntimeRequestStatus } from "./durableRequests";
 import { mapTerminalSessionList, type TerminalSessionList, type WireTerminalSessionList } from "./terminalTypes";
@@ -2136,6 +2136,8 @@ export const EVIDENCE_PAGE_SIZE = 200;
 /** Longest provider call Core may make while preparing a turn before it answers. */
 const CHAT_ACCEPTANCE_TIMEOUT_MS = 15 * 60_000;
 const CHAT_RECONNECT_HEADER_TIMEOUT_MS = 45_000;
+/** A request Core never received after this long reached nobody; its local record is cleared. */
+const UNRECEIVED_REQUEST_RETENTION_MS = 60 * 60_000;
 /**
  * Core queues every provider turn before it admits it, and a free slot admits
  * it within milliseconds. A wait is reported only once it lasts this long, so
@@ -5300,20 +5302,35 @@ export class ApiClient {
     catch (error) { if (error instanceof ApiError && error.status === 404) return undefined; throw error; }
   }
 
-  /** Reopening only reads saved work. It never submits a draft, decision, or resume. */
+  /**
+   * Reopening only reads saved work. It never submits a draft, decision, or resume.
+   * Records Core has settled, and records Core never received that are past
+   * UNRECEIVED_REQUEST_RETENTION_MS, are cleared; the rest are kept.
+   */
   async reconcilePendingRequests(signal?: AbortSignal): Promise<PendingRequest[]> {
     const records = await this.pendingStore.list();
+    const settled: string[] = [];
     for (const record of records) {
       if (signal?.aborted) break;
-      const status = record.commandId
-        ? await this.request<RuntimeRequestStatus>(`runtime/requests/${encodeURIComponent(record.commandId)}`, {signal})
-        : await this.lookupRuntimeRequest(record.key, signal);
-      if (!status) continue;
+      let status: RuntimeRequestStatus | undefined;
+      try {
+        status = record.commandId
+          ? await this.request<RuntimeRequestStatus>(`runtime/requests/${encodeURIComponent(record.commandId)}`, {signal})
+          : await this.lookupRuntimeRequest(record.key, signal);
+      } catch (error) {
+        if (!(error instanceof ApiError && error.status === 404)) throw error;
+      }
+      if (!status) {
+        if (record.state !== "sending" && Date.now() - record.createdAt > UNRECEIVED_REQUEST_RETENTION_MS) settled.push(record.key);
+        continue;
+      }
+      if (FINAL_REQUEST_STATES.has(status.state)) { settled.push(record.key); continue; }
       record.commandId = status.command_id;
       record.status = status;
-      record.state = status.state === "failed" || status.state === "uncertain" ? status.state : "accepted";
+      record.state = "accepted";
       await this.pendingStore.save(record);
     }
+    await this.pendingStore.removeAll(settled);
     this.notifyContinuity();
     return this.pendingStore.list();
   }
@@ -5350,7 +5367,7 @@ export class ApiClient {
       await this.saveReceipt(record, response, body);
       if (!receiptPending(response, body)) return response;
       if (!record.commandId || Date.now() >= deadline) {
-        throw new PendingRequestError("Your request is saved. Check saved requests to follow its outcome; it has not been submitted again.", record);
+        throw new PendingRequestError("Core has not confirmed this request yet. It was not sent again; check the conversation before retrying.", record);
       }
       await waitForReceipt(response, signal ?? undefined);
       const headers = this.authorizeHeaders(new Headers({Accept: new Headers(record.headers).get("Accept") ?? "application/json"}));
@@ -10911,7 +10928,7 @@ export class ApiClient {
           const recoverReceipt = recovering && pending && (!turnId || (resumeTurnId && !resumeFrameReceived));
           if (recoverReceipt && pending && !pending.commandId) {
             const status = await this.lookupRuntimeRequest(pending.key, attemptController.signal);
-            if (!status) throw new PendingRequestError("The request has not been found yet. Check saved requests before sending it again.", pending);
+            if (!status) throw new PendingRequestError("Core has not received this request yet. Check the conversation before sending it again.", pending);
             pending.commandId = status.command_id;
             pending.status = status;
             pending.state = "accepted";

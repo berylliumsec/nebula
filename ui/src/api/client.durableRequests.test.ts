@@ -105,6 +105,26 @@ describe("durable client transport", () => {
     expect(fetch.mock.calls.filter(([, init]) => init?.method === "PUT")).toHaveLength(1);
   });
 
+  it.each(["succeeded", "failed", "uncertain"])("clears a saved record on reopen once Core reports it %s", async (state) => {
+    const firstFetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(json(identity)).mockRejectedValueOnce(new TypeError("lost"));
+    const first = new ApiClient({fetch: firstFetch}); await first.initializeContinuity();
+    await expect(first.request("settings", {method: "PUT", body: "{}"})).rejects.toThrow();
+    const reopenedFetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(json(identity))
+      .mockResolvedValueOnce(json({command_id: "command", project_id: "project", state}));
+    const reopened = new ApiClient({fetch: reopenedFetch}); await reopened.initializeContinuity();
+    expect(await reopened.reconcilePendingRequests()).toEqual([]);
+    expect(reopenedFetch.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(true);
+  });
+
+  it("clears a record Core never received once an hour has passed", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(json(identity)).mockRejectedValueOnce(new TypeError("lost"))
+      .mockResolvedValueOnce(json({detail: "unavailable"}, 404));
+    const client = new ApiClient({fetch}); await client.initializeContinuity();
+    await expect(client.request("settings", {method: "PUT", body: "{}"})).rejects.toThrow();
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 61 * 60_000);
+    expect(await client.reconcilePendingRequests()).toEqual([]);
+  });
+
   it("rejects before sending when durable persistence is unavailable", async () => {
     const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(json(identity));
     const client = new ApiClient({fetch}); await client.initializeContinuity();

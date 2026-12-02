@@ -320,6 +320,10 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
           if (!active) return;
           continuityScopeRef.current = scope;
           setContinuityScope(scope);
+          // Clear local request records Core has finished; failures only leave them for the next start.
+          if (scope.persistent) void nextApi.reconcilePendingRequests(controller.signal).catch((caught) => {
+            if (!controller.signal.aborted) logCaughtDiagnostic("interface.continuity.saved_requests_reconcile_failed", "Saved request records could not be cleared.", caught, "saved-requests-reconcile");
+          });
           setCoreDiagnosticsHealth(nextHealth);
           setHealth(nextHealth);
           if (nextHealth.apiReady === false) {
