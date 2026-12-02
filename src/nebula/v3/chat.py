@@ -936,6 +936,30 @@ class ChatRuntimeSwitchPreflightRequest(NebulaModel):
     expected_session_revision: int = Field(ge=1)
 
 
+def _preflight_request_fields(
+    request: ChatRuntimeSwitchPreflightRequest,
+) -> dict[str, Any]:
+    """What a runtime switch review was asked, without the apply-only fields."""
+
+    return request.model_dump(
+        mode="json", include=set(ChatRuntimeSwitchPreflightRequest.model_fields)
+    )
+
+
+@dataclass
+class _ContextReads:
+    """What ``context_status`` reads of one conversation, kept for a second
+    estimate of it: a runtime switch review sizes the conversation for the
+    selected runtime and, when that is over its target, for its own."""
+
+    session: ChatSession | None = None
+    messages: list[ChatMessage] | None = None
+    base_instructions: str | None = None
+    # Per-message estimate forms and the history's token count, by whether
+    # images are sent to the model.
+    histories: dict[bool, tuple[dict[str, Any], int]] = field(default_factory=dict)
+
+
 class ChatRuntimeSwitchPreflight(NebulaModel):
     session_id: str
     session_revision: int
@@ -956,6 +980,31 @@ class ChatRuntimeSwitchPreflight(NebulaModel):
     target_input_tokens: int | None = Field(default=None, ge=1)
     target_max_output_tokens: int | None = Field(default=None, ge=1)
     metadata_revision: str | None = None
+    # Set on a compatible review: its request, confirmation revision and the
+    # revisions of the records it read. Never sent to a client.
+    _review: tuple[dict[str, Any], int | None, dict[str, int]] | None = PrivateAttr(
+        default=None
+    )
+
+    def reviewed(
+        self,
+        request: ChatRuntimeSwitchPreflightRequest,
+        confirmation_revision: int | None,
+        revisions: Mapping[str, int],
+    ) -> bool:
+        """Whether this is the review of ``request`` with the records unchanged.
+
+        ``revisions`` are the record revisions the caller is about to fence.
+        """
+
+        if self._review is None:
+            return False
+        reviewed, reviewed_revision, read = self._review
+        return (
+            reviewed == _preflight_request_fields(request)
+            and reviewed_revision == confirmation_revision
+            and all(revisions.get(key) == value for key, value in read.items())
+        )
 
 
 class ChatRuntimeSwitchRequest(ChatRuntimeSwitchPreflightRequest):
@@ -18183,6 +18232,7 @@ class ChatService:
         *,
         images_supported: bool | None = None,
         runtime: tuple[str, str | None] | None = None,
+        _reads: _ContextReads | None = None,
     ) -> ContextStatus:
         """Estimate the conversation's active context as the model receives it.
 
@@ -18191,10 +18241,15 @@ class ChatService:
         conversation's calibration for the provider and model, as the turn's
         own compaction decision is. ``images_supported`` and ``runtime``
         (provider profile id, model) size it for a runtime other than the
-        conversation's own, as a runtime switch preflight does.
+        conversation's own, as a runtime switch preflight does. A caller that
+        sizes the same conversation for two runtimes passes one ``_reads`` to
+        both, so its messages are read and estimated once.
         """
 
-        session = await self.store.get(ChatSession, session_id)
+        reads = _reads if _reads is not None else _ContextReads()
+        if reads.session is None:
+            reads.session = await self.store.get(ChatSession, session_id)
+        session = reads.session
         provider_id, model = runtime or (session.provider_profile_id, session.model)
         if provider_id is None:
             raise ChatConfigurationError("chat session does not identify a provider")
@@ -18207,7 +18262,9 @@ class ChatService:
             model,
         )
         reserved = _context_reserve(session.metadata)
-        messages = await self._session_messages(session)
+        if reads.messages is None:
+            reads.messages = await self._session_messages(session)
+        messages = reads.messages
         last_provider_request = next(
             (
                 message.metadata.get("last_provider_request")
@@ -18218,9 +18275,11 @@ class ChatService:
             None,
         )
         limits = resolve_context_limits(profile, model=model)
-        base_instructions = await self._estimated_base_instructions(
-            session.engagement_id
-        )
+        if reads.base_instructions is None:
+            reads.base_instructions = await self._estimated_base_instructions(
+                session.engagement_id
+            )
+        base_instructions = reads.base_instructions
 
         def estimate_history() -> tuple[dict[str, Any], int]:
             forms = {
@@ -18235,9 +18294,11 @@ class ChatService:
             return forms, estimate_messages(forms.values(), base_instructions)
 
         # Seconds of work for a conversation of hundreds of thousands of messages.
-        estimated_forms, history_tokens = await off_loop(
-            len(messages), estimate_history
-        )
+        if images_supported not in reads.histories:
+            reads.histories[images_supported] = await off_loop(
+                len(messages), estimate_history
+            )
+        estimated_forms, history_tokens = reads.histories[images_supported]
         estimated = calibrated_estimate(history_tokens + reserved, calibration)
         active_estimated = estimated
         latest = (
@@ -18460,15 +18521,17 @@ class ChatService:
             )
         # Size stored images the way the target model will receive them: the
         # image reserve for a vision model, a text placeholder otherwise.
+        reads = _ContextReads()
         active_tokens = (
             await self.context_status(
                 session.id,
                 images_supported=profile.capabilities.vision,
                 runtime=(profile.id, request.model),
+                _reads=reads,
             )
         ).estimated_input_tokens
         requires_confirmation = active_tokens > limits.target_input_tokens and not (
-            await self._current_runtime_compacts_too(session, request, limits)
+            await self._current_runtime_compacts_too(session, request, limits, reads)
         )
         confirmation = (
             self._runtime_switch_token(
@@ -18485,7 +18548,7 @@ class ChatService:
             if requires_confirmation
             else None
         )
-        return ChatRuntimeSwitchPreflight(
+        reviewed = ChatRuntimeSwitchPreflight(
             **current,
             compatible=True,
             requires_compaction_confirmation=requires_confirmation,
@@ -18501,12 +18564,25 @@ class ChatService:
             target_max_output_tokens=limits.max_output_tokens,
             metadata_revision=limits.metadata_revision,
         )
+        # What this review read, so the switch it approves can be applied
+        # without reviewing again (``RuntimeSwitchService.select``).
+        reviewed._review = (
+            _preflight_request_fields(request),
+            _confirmation_revision,
+            {
+                session.id: session.revision,
+                profile.id: profile.revision,
+                engagement.id: engagement.revision,
+            },
+        )
+        return reviewed
 
     async def _current_runtime_compacts_too(
         self,
         session: ChatSession,
         request: ChatRuntimeSwitchPreflightRequest,
         target: ContextLimits,
+        reads: _ContextReads | None = None,
     ) -> bool:
         """Whether the conversation's own runtime would compact it as well.
 
@@ -18539,7 +18615,7 @@ class ChatService:
             return False
         if target.target_input_tokens < current.target_input_tokens:
             return False
-        own = await self.context_status(session.id)
+        own = await self.context_status(session.id, _reads=reads)
         return own.estimated_input_tokens > current.target_input_tokens
 
     async def _harness_to_provider_blocker(self, session: ChatSession) -> str | None:
@@ -18615,6 +18691,8 @@ class ChatService:
             expected_revision=request.expected_session_revision,
             confirmation_token=request.confirmation_token,
             max_output_tokens=request.max_output_tokens,
+            # Reviewed above; select reviews again only if what it read changed.
+            reviewed=switch,
         )
 
     @staticmethod
