@@ -867,6 +867,94 @@ class ChatServerTimingMiddleware:
         await self.app(scope, receive, send_with_timing)
 
 
+# Commands that only read, though the client sends them as POST.
+_READ_ONLY_POST_PATHS = re.compile(
+    rf"^{re.escape(API_PREFIX)}/chat/sessions/[^/]+/runtime-switch/preflight$"
+)
+
+
+class _WriterPathRetry(Exception):
+    """A read-only attempt wrote before its response started; run it again."""
+
+
+class ReadOnlyRequestMiddleware:
+    """Serve reads without waiting for the project's writers.
+
+    A GET or HEAD (and the read-only commands above) runs in
+    ``Database.read_only()``: each of its transactions reads one snapshot
+    without the runtime's exclusive key, so a busy project's writers no longer
+    queue its viewers. A write in it is refused before anything is written; if
+    that happens before the response starts, the whole request runs once more
+    on the ordinary writer path, so routes that write keep their behaviour.
+    Sending the response, and anything the route does after it starts, keeps
+    the writer path.
+    """
+
+    def __init__(self, app: ASGIApp, database: Database) -> None:
+        self.app = app
+        self.database = database
+
+    def _applies(self, scope: Scope) -> bool:
+        if scope["type"] != "http" or self.database.execution_runtime_id is None:
+            return False
+        method = scope.get("method")
+        if method in {"GET", "HEAD"}:
+            return True
+        return method == "POST" and bool(
+            _READ_ONLY_POST_PATHS.match(str(scope.get("path", "")))
+        )
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if not self._applies(scope):
+            await self.app(scope, receive, send)
+            return
+        from .execution_scope import (
+            is_read_only_refusal,
+            recording_read_only_refusals,
+        )
+
+        database = self.database
+        received: list[Message] = []
+        started = False
+
+        async def recording_receive() -> Message:
+            message = await receive()
+            if message["type"] == "http.request":
+                received.append(message)
+            return message
+
+        with recording_read_only_refusals() as refusals:
+
+            async def guarded_send(message: Message) -> None:
+                nonlocal started
+                if message["type"] == "http.response.start" and not started:
+                    if refusals:
+                        raise _WriterPathRetry()
+                    started = True
+                    database.end_read_only()
+                with database.writing():
+                    await send(message)
+
+            try:
+                with database.read_only():
+                    await self.app(scope, recording_receive, guarded_send)
+                return
+            except _WriterPathRetry:
+                pass
+            except Exception as error:
+                if started or not (refusals or is_read_only_refusal(error)):
+                    raise
+        database.performance.record("http.read_only.writer_retry", 0.0)
+        replay = list(received)
+
+        async def replaying_receive() -> Message:
+            if replay:
+                return replay.pop(0)
+            return await receive()
+
+        await self.app(scope, replaying_receive, send)
+
+
 _CHAT_MESSAGES_JSON = TypeAdapter(list[ChatMessage])
 
 
@@ -2921,6 +3009,9 @@ def create_execution_kernel(
     app.state.scope_import_service = scope_imports
     app.state.terminal_command_history = terminal_commands
     app.state.executable_missions_enabled = executable_missions_enabled
+    # Innermost, so routes run in the task that enters read_only(): an HTTP
+    # middleware added later runs the app below it in a task of its own.
+    app.add_middleware(ReadOnlyRequestMiddleware, database=store.database)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cors_origins

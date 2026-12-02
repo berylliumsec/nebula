@@ -338,16 +338,18 @@ class RuntimeSwitchService:
             workspace_resolver=self.chat.workspace_resolver,
         )
         if binding["backend"] == ChatBackend.PROVIDER:
-            preflight = await self.chat.runtime_switch_preflight(
-                session.id,
-                ChatRuntimeSwitchPreflightRequest(
-                    provider_id=binding["provider_profile_id"],
-                    model=binding["model"],
-                    tools_enabled=bool(metadata.get("tools_enabled")),
-                    expected_session_revision=expected_revision,
-                    max_output_tokens=max_output_tokens,
-                ),
-                _confirmation_revision=confirmation_revision,
+            preflight = await self.store.database.read_only_or_write(
+                lambda: self.chat.runtime_switch_preflight(
+                    session.id,
+                    ChatRuntimeSwitchPreflightRequest(
+                        provider_id=binding["provider_profile_id"],
+                        model=binding["model"],
+                        tools_enabled=bool(metadata.get("tools_enabled")),
+                        expected_session_revision=expected_revision,
+                        max_output_tokens=max_output_tokens,
+                    ),
+                    _confirmation_revision=confirmation_revision,
+                )
             )
             if not preflight.compatible:
                 raise ChatConfigurationError(

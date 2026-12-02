@@ -12,7 +12,7 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Iterator, cast
+from typing import Any, AsyncIterator, Awaitable, Callable, Iterator, TypeVar, cast
 
 from alembic import command
 from alembic.config import Config
@@ -65,6 +65,8 @@ from .query_predicates import (
 
 from .domain import utc_now
 from .performance import PerformanceTelemetry, install_sql_timing
+
+_T = TypeVar("_T")
 
 CURRENT_SCHEMA_VERSION = 5
 SCRATCH_PROJECT_BOOTSTRAP_KEY = "scratch_project_v1"
@@ -1658,6 +1660,54 @@ class Database:
             yield
         finally:
             self._read_only_task.reset(token)
+
+    @contextmanager
+    def writing(self) -> Iterator[None]:
+        """Open this task's new sessions on the ordinary writer path again.
+
+        For work a read-only caller hands on, such as a response sender that
+        records delivery, which must write under its runtime key.
+        """
+        token = self._read_only_task.set(None)
+        try:
+            yield
+        finally:
+            self._read_only_task.reset(token)
+
+    def end_read_only(self) -> None:
+        """Put the rest of this task's ``read_only()`` block on the writer path.
+
+        The enclosing block's exit still restores what came before it.
+        """
+        self._read_only_task.set(None)
+
+    async def read_only_or_write(self, call: Callable[[], Awaitable[_T]]) -> _T:
+        """Run ``call`` read-only, and again on the writer path if it wrote.
+
+        A pure read then neither waits for nor delays its runtime's writers.
+        A write is refused before anything is written, so running the call
+        again with the runtime key has the effects it always had. A refusal the
+        call caught and dropped still sends it to the writer path.
+        """
+        if self.execution_runtime_id is None:
+            return await call()
+        from .execution_scope import (
+            is_read_only_refusal,
+            recording_read_only_refusals,
+        )
+
+        with recording_read_only_refusals() as refusals:
+            try:
+                with self.read_only():
+                    result = await call()
+            except Exception as error:
+                if not (refusals or is_read_only_refusal(error)):
+                    raise
+            else:
+                if not refusals:
+                    return result
+        self.performance.record("db.read_only.writer_retry", 0.0)
+        return await call()
 
     def _reading_only(self) -> dict[str, Any] | None:
         task = self._read_only_task.get()
