@@ -371,6 +371,131 @@ async def test_runtime_switch_requires_revision_bound_compaction_confirmation(
     )
 
 
+async def test_runtime_switch_apply_reviews_once_and_reads_only_its_subagent_tree(
+    tmp_path, monkeypatch
+):
+    """Applying a reviewed switch reviews it once, reads the conversation's
+    history once for both runtimes' estimates, and checks busy subagents in
+    this conversation's own tree, not every subagent of the project."""
+
+    from sqlalchemy import event
+
+    from nebula.v3.chat import ChatRuntimeSwitchRequest
+    from nebula.v3.domain import ChatSubagent, ChatSubagentStatus
+
+    store = NebulaStore(tmp_path / "chat-runtime-switch-once.db")
+    engagement = await store.create(Engagement(id="eng-once", name="Switch once"))
+    descriptor = {"context_window": 4_000, "max_input_tokens": 3_500}
+    payload = _profile(local=True).model_dump(mode="python")
+    payload["metadata"] = {
+        "default_model": "model-a",
+        "model_descriptors": [
+            {"id": "model-a", **descriptor, "max_output_tokens": 500}
+        ],
+    }
+    profile = await store.create(ProviderProfile.model_validate(payload))
+    twin = await store.create(
+        ProviderProfile.model_validate(
+            {**payload, "id": "provider-twin", "name": "Provider twin"}
+        )
+    )
+    session = await store.create(
+        ChatSession(
+            id="session-once",
+            engagement_id=engagement.id,
+            title="Switch once",
+            provider_profile_id=profile.id,
+            model="model-a",
+        )
+    )
+    await store.create_many(
+        [
+            ChatMessage(
+                engagement_id=engagement.id,
+                session_id=session.id,
+                sequence=index + 1,
+                role=ChatRole.USER if index % 2 == 0 else ChatRole.ASSISTANT,
+                content=(f"history-{index} " + "evidence " * 90),
+            )
+            for index in range(20)
+        ]
+    )
+    now = utc_now()
+
+    async def subagent(parent: str, child: str, status: ChatSubagentStatus):
+        await store.create(
+            ChatSubagent(
+                engagement_id=engagement.id,
+                parent_session_id=parent,
+                parent_turn_id="turn",
+                child_session_id=child,
+                name=child,
+                task="Synthetic task.",
+                status=status,
+                finished_at=None if status == ChatSubagentStatus.RUNNING else now,
+            )
+        )
+
+    # This conversation's finished tree, and another conversation's busy one.
+    await subagent(session.id, "child-1", ChatSubagentStatus.COMPLETED)
+    await subagent("child-1", "grandchild-1", ChatSubagentStatus.COMPLETED)
+    for index in range(5):
+        await subagent("elsewhere", f"other-{index}", ChatSubagentStatus.RUNNING)
+    provider = FakeProvider(profile.id, local=True)
+    monkeypatch.setattr(chat_module, "provider_from_profile", lambda _: provider)
+    service = ChatService(store)
+    # Over its own runtime's target: the review sizes it for both runtimes.
+    own = await service.context_status(session.id)
+    assert own.estimated_input_tokens > own.target_input_tokens
+
+    reviews: list[str] = []
+    histories: list[str] = []
+    real_review = service._review_runtime_switch
+    real_history = service._session_messages
+
+    async def counting_review(reviewed, *args, **kwargs):
+        reviews.append(reviewed.id)
+        return await real_review(reviewed, *args, **kwargs)
+
+    async def counting_history(read, *args, **kwargs):
+        histories.append(read.id)
+        return await real_history(read, *args, **kwargs)
+
+    monkeypatch.setattr(service, "_review_runtime_switch", counting_review)
+    monkeypatch.setattr(service, "_session_messages", counting_history)
+    subagent_reads: list[str] = []
+
+    def record(_conn, _cursor, statement, parameters, *_args):
+        if (
+            "chat_subagents" in f"{statement} {parameters}"
+            and statement.lstrip().startswith("SELECT")
+        ):
+            subagent_reads.append(f"{statement} {parameters}")
+
+    engine = store.database.engine.sync_engine
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        saved = await service.apply_runtime_switch(
+            session.id,
+            ChatRuntimeSwitchRequest(
+                provider_id=twin.id,
+                model="model-a",
+                expected_session_revision=session.revision,
+            ),
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+
+    assert saved.provider_profile_id == twin.id
+    assert saved.metadata.get("pending_runtime_switch") is None
+    assert reviews == [session.id]
+    assert histories == [session.id]
+    assert subagent_reads
+    assert all("parent_session_id" in statement for statement in subagent_reads), (
+        subagent_reads
+    )
+
+
 @pytest.fixture(params=["sqlite", "postgresql"])
 def equal_switch_store_url(request, tmp_path):
     if request.param == "sqlite":

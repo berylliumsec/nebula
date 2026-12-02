@@ -86,26 +86,34 @@ class RuntimeSwitchService:
         )
         if any(payload.get("execution_claim_id") for payload in goal_payloads):
             return "Waiting for the current goal turn to release its claim."
-        children = await database.scalars(
-            select(EntityRow.payload).where(
-                EntityRow.kind == "chat_subagents",
-                EntityRow.engagement_id == session.engagement_id,
-            )
-        )
-        descendants: dict[str, list[dict]] = {}
-        for child in children:
-            descendants.setdefault(child.get("parent_session_id"), []).append(child)
-        pending, seen = [session.id], {session.id}
-        while pending:
-            for child in descendants.get(pending.pop(), []):
-                if child.get("status") == "running":
-                    return "Waiting for this conversation’s subagents to finish."
-                child_id = child.get("child_session_id")
-                if child_id in seen:
-                    return "Review this conversation’s inconsistent subagent ancestry."
-                if child_id:
-                    seen.add(child_id)
-                    pending.append(child_id)
+        # Only this conversation's subagent tree, a generation per read, and
+        # only the two fields the walk needs: never every payload of the
+        # project's subagents.
+        status = EntityRow.payload["status"].as_string()
+        child_session = EntityRow.payload["child_session_id"].as_string()
+        parent_session = EntityRow.payload["parent_session_id"].as_string()
+        generation, seen = [session.id], {session.id}
+        while generation:
+            parents, generation = generation, []
+            # Keep SQLite's bind count bounded for a wide generation.
+            for start in range(0, len(parents), 500):
+                rows = await database.execute(
+                    select(status, child_session).where(
+                        EntityRow.kind == "chat_subagents",
+                        EntityRow.engagement_id == session.engagement_id,
+                        parent_session.in_(parents[start : start + 500]),
+                    )
+                )
+                for child_status, child_id in rows:
+                    if child_status == "running":
+                        return "Waiting for this conversation’s subagents to finish."
+                    if child_id in seen:
+                        return (
+                            "Review this conversation’s inconsistent subagent ancestry."
+                        )
+                    if child_id:
+                        seen.add(child_id)
+                        generation.append(child_id)
         queues = await database.scalars(
             select(EntityRow.payload).where(
                 EntityRow.kind == "chat_queues", EntityRow.chat_session_id == session.id
@@ -306,7 +314,14 @@ class RuntimeSwitchService:
         max_output_tokens=None,
         confirmation_revision=None,
         preserve_selection=False,
+        reviewed=None,
     ) -> ChatSession:
+        """Save a runtime selection, or keep it pending while the chat is busy.
+
+        ``reviewed`` is a preflight the caller just ran for this selection. It
+        stands in for the review here only when it reviewed the same request
+        and every record it read still has the revision fenced at commit.
+        """
         from .chat import ChatConfigurationError, ChatRuntimeSwitchPreflightRequest
 
         if session.metadata.get("side_chat") or session.metadata.get(
@@ -338,19 +353,25 @@ class RuntimeSwitchService:
             workspace_resolver=self.chat.workspace_resolver,
         )
         if binding["backend"] == ChatBackend.PROVIDER:
-            preflight = await self.store.database.read_only_or_write(
-                lambda: self.chat.runtime_switch_preflight(
-                    session.id,
-                    ChatRuntimeSwitchPreflightRequest(
-                        provider_id=binding["provider_profile_id"],
-                        model=binding["model"],
-                        tools_enabled=bool(metadata.get("tools_enabled")),
-                        expected_session_revision=expected_revision,
-                        max_output_tokens=max_output_tokens,
-                    ),
-                    _confirmation_revision=confirmation_revision,
-                )
+            proposed = ChatRuntimeSwitchPreflightRequest(
+                provider_id=binding["provider_profile_id"],
+                model=binding["model"],
+                tools_enabled=bool(metadata.get("tools_enabled")),
+                expected_session_revision=expected_revision,
+                max_output_tokens=max_output_tokens,
             )
+            if reviewed is not None and reviewed.reviewed(
+                proposed, confirmation_revision, dependencies
+            ):
+                preflight = reviewed
+            else:
+                preflight = await self.store.database.read_only_or_write(
+                    lambda: self.chat.runtime_switch_preflight(
+                        session.id,
+                        proposed,
+                        _confirmation_revision=confirmation_revision,
+                    )
+                )
             if not preflight.compatible:
                 raise ChatConfigurationError(
                     preflight.reason or "The selected provider is incompatible."

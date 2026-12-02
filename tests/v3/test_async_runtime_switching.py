@@ -760,6 +760,48 @@ async def test_target_revision_change_between_preflight_and_commit_is_rejected(
 ):
     async def exercise():
         async with fixture(tmp_path) as (store, chat, session, provider):
+            original = store.transaction
+            raced = False
+
+            def racing_transaction(*args, **kwargs):
+                nonlocal raced
+                if kwargs.get("immediate") and not raced:
+                    raced = True
+
+                    @asynccontextmanager
+                    async def after_change():
+                        # After the review, before the commit's fenced reads.
+                        await store.update(
+                            ProviderProfile,
+                            provider.id,
+                            {"enabled": False},
+                            expected_revision=provider.revision,
+                        )
+                        async with original(*args, **kwargs) as transaction:
+                            yield transaction
+
+                    return after_change()
+                return original(*args, **kwargs)
+
+            monkeypatch.setattr(store, "transaction", racing_transaction)
+            with pytest.raises(ConflictError, match="during validation"):
+                await chat.apply_runtime_switch(session.id, request(session, provider))
+            assert raced
+            assert (
+                await store.get(ChatSession, session.id)
+            ).backend == ChatBackend.HARNESS
+
+    (await exercise())
+
+
+async def test_target_change_after_the_apply_review_is_reviewed_again(
+    tmp_path, monkeypatch
+):
+    """Apply's review stands in for select's only while the records it read
+    keep their revisions; a provider saved after it is reviewed again."""
+
+    async def exercise():
+        async with fixture(tmp_path) as (store, chat, session, provider):
             original = chat.runtime_switch_preflight
             calls = 0
 
@@ -767,21 +809,21 @@ async def test_target_revision_change_between_preflight_and_commit_is_rejected(
                 nonlocal calls
                 result = await original(*args, **kwargs)
                 calls += 1
-                if calls == 2:
+                if calls == 1:
                     await store.update(
                         ProviderProfile,
                         provider.id,
-                        {"enabled": False},
+                        {"name": "Renamed provider"},
                         expected_revision=provider.revision,
                     )
                 return result
 
             monkeypatch.setattr(chat, "runtime_switch_preflight", racing_preflight)
-            with pytest.raises(ConflictError, match="during validation"):
-                await chat.apply_runtime_switch(session.id, request(session, provider))
-            assert (
-                await store.get(ChatSession, session.id)
-            ).backend == ChatBackend.HARNESS
+            saved = await chat.apply_runtime_switch(
+                session.id, request(session, provider)
+            )
+            assert calls == 2
+            assert saved.backend == ChatBackend.PROVIDER
 
     (await exercise())
 
