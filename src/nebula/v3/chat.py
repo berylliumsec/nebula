@@ -18558,7 +18558,10 @@ class ChatService:
         harness conversations must be idle before changing backend.
         """
 
-        switch = await self.runtime_switch_preflight(session_id, request)
+        # Its many reads need not queue behind the project's writers.
+        switch = await self.store.database.read_only_or_write(
+            lambda: self.runtime_switch_preflight(session_id, request)
+        )
         if not switch.compatible:
             raise ChatConfigurationError(
                 switch.reason or "the selected provider/model is incompatible"
