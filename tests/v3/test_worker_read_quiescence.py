@@ -220,3 +220,60 @@ async def test_kernel_pure_reads_do_not_wait_for_the_projects_open_write(
             finally:
                 release.set()
                 await asyncio.wait_for(writing, 20)
+
+
+async def test_kernel_reads_skip_the_writer_key_and_writing_reads_retry_with_it(
+    worker, location
+):
+    if not isinstance(location, str):
+        pytest.skip("SQLite admits one transaction at a time with BEGIN IMMEDIATE")
+    chat = await worker.control.create(
+        ChatSession(
+            engagement_id="project",
+            title="Synthetic",
+            provider_profile_id="inert-fixture",
+            model="fixture",
+        )
+    )
+    base = f"/api/v1/chat/sessions/{chat.id}"
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def writing_read() -> dict:
+        # A GET that also writes, as some reads do: it must still write.
+        await worker.runtime.update(Engagement, "project", {"description": "seen"})
+        return {"ok": True}
+
+    worker.kernel.add_api_route("/api/v1/test-writing-read", writing_read)
+
+    async def write():
+        async with worker.runtime.transaction() as transaction:
+            await transaction.update(Engagement, "project", {"description": "open"})
+            entered.set()
+            await release.wait()
+
+    async with kernel_client(worker.kernel) as client:
+        with execution_context(worker.lease):
+            writing = asyncio.create_task(write())
+            try:
+                await asyncio.wait_for(entered.wait(), 20)
+                # Routes that never opted into read_only() themselves.
+                async with asyncio.timeout(20):
+                    for path in (
+                        f"{base}/subagents",
+                        f"{base}/pending-turn?view=status",
+                    ):
+                        response = await client.get(path, headers=AUTH)
+                        assert response.status_code == 200, (path, response.text)
+                assert not writing.done()
+            finally:
+                release.set()
+                await asyncio.wait_for(writing, 20)
+            response = await client.get("/api/v1/test-writing-read", headers=AUTH)
+    assert response.status_code == 200, response.text
+    assert (await worker.control.get(Engagement, "project")).description == "seen"
+    retried = [
+        item
+        for item in worker.runtime.database.performance.snapshot()["operations"]
+        if item["operation"] == "http.read_only.writer_retry"
+    ]
+    assert retried and retried[0]["count"] == 1
