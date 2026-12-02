@@ -2278,6 +2278,59 @@ class NebulaStore:
                 _row_to_entity(row, model) for row in (await session.scalars(statement))
             ]
 
+    async def find_entity_versions(
+        self,
+        model: type[Entity],
+        filters: Mapping[str, PayloadFilterValue],
+        fields: Sequence[str] = (),
+    ) -> list[tuple[str, int, tuple[str | None, ...]]]:
+        """``(id, revision, field values)`` of the rows ``find_entities`` matches.
+
+        Each top-level payload field in ``fields`` comes back as text (None
+        when absent), and no payload is decoded: a poll can tell whether
+        anything it shows changed before it reads the records themselves.
+        Every write raises a row's revision, so equal versions mean equal rows.
+        """
+
+        statement = self._entity_statement(
+            model, filters, dialect=self.database.engine.dialect.name
+        )
+        if statement is None:
+            return []
+        statement = statement.with_only_columns(
+            EntityRow.id,
+            EntityRow.revision,
+            *(EntityRow.payload[field].as_string() for field in fields),
+        ).order_by(*_entity_order(False))
+        async with self.database.session() as session:
+            return [
+                (str(row[0]), int(row[1]), tuple(row[2:]))
+                for row in (await session.execute(statement))
+            ]
+
+    async def get_many(
+        self, model: type[EntityT], entity_ids: Iterable[str]
+    ) -> dict[str, EntityT]:
+        """The ``model`` records with these IDs, by ID, in one transaction.
+
+        An ID with no record of the kind is left out, where ``get`` raises.
+        """
+
+        ids = sorted({entity_id for entity_id in entity_ids if entity_id})
+        found: dict[str, EntityT] = {}
+        if not ids:
+            return found
+        async with self.database.session(bulk=True) as session:
+            # Keep SQLite's bind count bounded.
+            for start in range(0, len(ids), 500):
+                statement = select(EntityRow).where(
+                    EntityRow.kind == model.entity_kind,
+                    EntityRow.id.in_(ids[start : start + 500]),
+                )
+                for row in await session.scalars(statement):
+                    found[row.id] = _row_to_entity(row, model)
+        return found
+
     async def chat_turn_status_rows(
         self,
         statuses: Sequence[ChatTurnStatus],

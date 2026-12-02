@@ -306,6 +306,226 @@ async def test_subagents_route_answers_not_modified_until_a_child_changes(tmp_pa
     assert other.json()["subagents"] == []
 
 
+async def test_subagents_route_reads_a_long_list_in_a_few_transactions(
+    tmp_path, monkeypatch
+):
+    import contextvars
+    import sys
+
+    from nebula.v3 import chat_subagents
+    from nebula.v3.chat import ChatService
+    from nebula.v3.chat_turn_ledger import ChatTurnLedger
+    from nebula.v3.domain import (
+        Approval,
+        ChatSubagent,
+        ChatSubagentMessage,
+        ChatSubagentMessageDirection,
+        ChatSubagentStatus,
+        RiskClass,
+    )
+
+    store, engagement, profile, parent, _ = await _conversation(tmp_path, turns=1)
+    ledger = ChatTurnLedger(store.database)
+    now = utc_now()
+    # Elapsed time of a running child is read from the clock.
+    monkeypatch.setattr(chat_subagents, "utc_now", lambda: now)
+
+    async def child_turn(steps: int, **fields) -> ChatTurn:
+        turn = await store.create(
+            ChatTurn(
+                engagement_id=engagement.id,
+                session_id="child",
+                provider_profile_id=profile.id,
+                model="model-a",
+                next_step=steps,
+                **fields,
+            )
+        )
+        for step in range(steps):
+            # A step updated after its intent keeps the latest row.
+            for status in ("running", "complete"):
+                await ledger.append(
+                    turn.id,
+                    {
+                        "step": step,
+                        "name": "run_command",
+                        "arguments": {"command": f"probe {turn.id[:6]} {step}"},
+                        "status": status,
+                        "reasoning_state": {"r": "x" * 200},
+                    },
+                    idempotency_key=f"{step}:{status}",
+                )
+        return turn
+
+    async def delegate(parent_session, name: str, turn=None, **fields):
+        fields.setdefault("model", "model-a")
+        return await store.create(
+            ChatSubagent(
+                engagement_id=engagement.id,
+                parent_session_id=parent_session.id,
+                parent_turn_id="turn",
+                child_session_id=fields.pop("child_session_id", f"child-{name}"),
+                child_turn_id=turn.id if turn is not None else None,
+                provider_profile_id=profile.id,
+                name=name,
+                task=f"{name}.",
+                started_at=now - timedelta(seconds=30),
+                **fields,
+            )
+        )
+
+    for index in range(24):
+        await delegate(
+            parent,
+            f"Done {index}",
+            # Some children never ran a tool; one never started a turn.
+            await child_turn(index % 7, status=ChatTurnStatus.COMPLETE)
+            if index
+            else None,
+            status=ChatSubagentStatus.COMPLETED,
+            finished_at=now,
+            result=f"Result {index}.",
+        )
+    approval = await store.create(
+        Approval(
+            engagement_id=engagement.id,
+            run_id="run",
+            risk_class=RiskClass.NETWORK_ACTION,
+            exact_request={},
+            policy_rationale="Scans need approval.",
+            requested_by="child",
+        )
+    )
+    await delegate(
+        parent,
+        "Waiting",
+        await child_turn(
+            3, status=ChatTurnStatus.WAITING_APPROVAL, approval_id=approval.id
+        ),
+    )
+    asking = await delegate(
+        parent, "Asking", await child_turn(2, status=ChatTurnStatus.ROUTING)
+    )
+    await store.create(
+        ChatSubagentMessage(
+            engagement_id=engagement.id,
+            subagent_id=asking.id,
+            parent_session_id=parent.id,
+            direction=ChatSubagentMessageDirection.TO_PARENT,
+            content="Which host first?",
+            expects_reply=True,
+            awaiting_reply=True,
+        )
+    )
+    await delegate(
+        parent,
+        "Interrupted",
+        await child_turn(1, status=ChatTurnStatus.INTERRUPTED),
+        status=ChatSubagentStatus.INTERRUPTED,
+        finished_at=now,
+    )
+    legacy_child = await store.create(
+        ChatSession(
+            engagement_id=engagement.id,
+            title="Legacy child",
+            provider_profile_id=profile.id,
+            model="model-legacy",
+        )
+    )
+    await delegate(
+        parent,
+        "Legacy",
+        model=None,
+        child_session_id=legacy_child.id,
+        status=ChatSubagentStatus.COMPLETED,
+        finished_at=now,
+    )
+
+    # Each record viewed on its own, by a service with nothing cached.
+    reference = ChatService(store, provider_factory=lambda _: None, worker_id="ref")
+    expected = [
+        await reference.subagents.view(item)
+        for item in await reference.subagents.for_session(parent.id)
+    ]
+    assert {view["status"] for view in expected} >= {
+        "completed",
+        "waiting_approval",
+        "running",
+        "interrupted",
+    }
+    assert any(view["question"] for view in expected)
+    assert any(view["model"] == "model-legacy" for view in expected)
+
+    counting: contextvars.ContextVar[list[int] | None] = contextvars.ContextVar(
+        "transactions", default=None
+    )
+    real_session = store.database.session
+
+    def session(*args, **kwargs):
+        opened = counting.get()
+        # A bulk session opens its plain session inside; count it once.
+        if opened is not None and not sys._getframe(1).f_code.co_filename.endswith(
+            "database.py"
+        ):
+            opened.append(1)
+        return real_session(*args, **kwargs)
+
+    monkeypatch.setattr(store.database, "session", session)
+    client = TestClient(create_app(store, auth_token="test-token"))
+    path = f"/api/v1/chat/sessions/{parent.id}/subagents"
+    await client.get(f"/api/v1/chat/sessions/{parent.id}", headers=_auth())
+
+    opened: list[int] = []
+    token = counting.set(opened)
+    try:
+        listed = await client.get(path, headers=_auth())
+    finally:
+        counting.reset(token)
+    assert listed.status_code == 200
+    # Byte for byte what the per-record views give.
+    assert listed.json()["subagents"] == expected
+    # Not several transactions per subagent.
+    assert len(opened) <= 10, len(opened)
+
+    # Every child finished: an unchanged poll is answered from the record
+    # revisions, without reading a record.
+    finished = await store.create(
+        ChatSession(
+            engagement_id=engagement.id,
+            title="Finished supervisor",
+            provider_profile_id=profile.id,
+            model="model-a",
+        )
+    )
+    for index in range(12):
+        await delegate(
+            finished,
+            f"Finished {index}",
+            await child_turn(3, status=ChatTurnStatus.COMPLETE),
+            status=ChatSubagentStatus.COMPLETED,
+            finished_at=now,
+            result="Done.",
+        )
+    path = f"/api/v1/chat/sessions/{finished.id}/subagents"
+    first = await client.get(path, headers=_auth())
+    assert first.status_code == 200
+    etag = first.headers["etag"]
+
+    async def unread(*_args, **_kwargs):
+        raise AssertionError("an unchanged list was read again")
+
+    monkeypatch.setattr(ChatSubagent, "model_validate", unread)
+    opened.clear()
+    token = counting.set(opened)
+    try:
+        unchanged = await client.get(path, headers={**_auth(), "If-None-Match": etag})
+    finally:
+        counting.reset(token)
+    assert unchanged.status_code == 304
+    assert unchanged.headers["etag"] == etag
+    assert len(opened) <= 2, len(opened)
+
+
 async def test_catch_up_reads_headers_and_links_only_failures(
     tmp_path, parsed_turns, monkeypatch
 ):
