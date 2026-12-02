@@ -230,13 +230,14 @@ export const guideCatalog: GuideDefinition[] = [
     summary: "Objectives with completion criteria, budgets and a verified finish.",
     category: "assistant",
     pages: ["workbench"],
-    keywords: "goal objective budget criteria plan autonomous continue complete /goal usage",
+    keywords: "goal objective budget criteria plan autonomous continue complete /goal usage clone copy rerun new chat",
     steps: [
       {
         title: "Add a goal to a provider conversation",
         body: [
           "Add goal takes an objective, completion criteria (one per line) and an optional plan. Limits set token, time, step and child-goal budgets.",
           "Start, Pause, Block and Complete control it. Completing asks for a summary and the evidence you verified.",
+          "Clone goal copies a goal, even a finished one, into a new chat with this chat's assistant and starts it there. This chat keeps its own goal.",
         ],
         route: context => workbench(context, { view: "chat" }),
         target: "goal-panel",
