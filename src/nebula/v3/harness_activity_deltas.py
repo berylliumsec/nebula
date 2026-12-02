@@ -113,9 +113,9 @@ async def _coalesce_activity_deltas(
     commands deliver their output interleaved, and joining only consecutive
     fragments of one stream turned each vendor fragment into its own ledger
     write, and the turn's ``turn/completed`` queued behind every one of those
-    serial inserts. Any other event
-    flushes every held stream first, in the order the streams started, so each
-    stream's text and its order relative to other events are unchanged. Held
+    serial inserts. Any other event flushes every held stream first, in the
+    order the streams started, so each stream's text and its order relative to
+    other events are unchanged. Held
     fragments stay in ``undelivered`` until yielded, so a consumer that is
     cancelled mid-window can still keep them.
     """
