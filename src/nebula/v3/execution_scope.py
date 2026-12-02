@@ -287,6 +287,46 @@ class ReadOnlyExecutionWrite(CoordinationConflict):
     """
 
 
+# Refusals seen by the current read-only attempt. A caller may catch and drop a
+# refused write, so ``Database.read_only_or_write`` checks this list rather
+# than the exception alone before it trusts the read-only result.
+_read_only_refusals: ContextVar[list[str] | None] = ContextVar(
+    "nebula_read_only_refusals", default=None
+)
+
+
+@contextmanager
+def recording_read_only_refusals() -> Iterator[list[str]]:
+    """Collect every write refused in read-only transactions of this context."""
+    refusals: list[str] = []
+    token = _read_only_refusals.set(refusals)
+    try:
+        yield refusals
+    finally:
+        _read_only_refusals.reset(token)
+
+
+def is_read_only_refusal(error: BaseException | None) -> bool:
+    """Whether an error, or one it was raised from, refused a read-only write.
+
+    The execution scope refuses ORM writes itself; PostgreSQL refuses a raw
+    SQL write in a READ ONLY transaction with SQLSTATE 25006.
+    """
+    seen: set[int] = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error, ReadOnlyExecutionWrite):
+            return True
+        original = getattr(error, "orig", None)
+        if "25006" in (
+            getattr(original, "sqlstate", None),
+            getattr(original, "pgcode", None),
+        ):
+            return True
+        error = error.__cause__ or error.__context__
+    return False
+
+
 class ExecutionSQLScope:
     def __init__(self, runtime_id: str):
         self.runtime_id = runtime_id
@@ -489,6 +529,9 @@ class ExecutionSQLScope:
             isinstance(statement, (Insert, Update, Delete))
             or (isinstance(statement, Select) and statement._for_update_arg is not None)
         ):
+            refusals = _read_only_refusals.get()
+            if refusals is not None:
+                refusals.append(type(statement).__name__)
             raise ReadOnlyExecutionWrite(
                 "a read-only execution transaction cannot write or lock rows"
             )
