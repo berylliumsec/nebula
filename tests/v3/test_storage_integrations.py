@@ -1026,6 +1026,54 @@ async def test_a_trickling_source_callback_has_one_overall_deadline(
         server.server_close()
 
 
+async def test_a_volume_draining_at_one_severity_wakes_butler_each_time_it_halves(
+    tmp_path,
+):
+    client, store = await setup(tmp_path)
+    created = await enroll(client)
+    source = created["source"]
+    (
+        await client.patch(
+            f"/api/v1/storage/sources/{source['id']}",
+            headers=AUTH,
+            json={"expected_revision": source["revision"], "enabled": True},
+        )
+    )
+    sender = {"Authorization": "Bearer " + created["token"]}
+    start = utc_now()
+
+    async def report(index, state, free):
+        reading = event(
+            f"drain-{index}",
+            state=state,
+            observed_at=start + timedelta(minutes=index),
+            free=free,
+        )
+        response = await client.post(
+            "/api/v1/storage/events", headers=sender, json=reading
+        )
+        assert response.status_code == 202, response.text
+        [incident] = await store.list_entities(StorageIncident)
+        return await store.count(StorageDispatch), incident.wake_free_bytes
+
+    assert await report(0, "warning", 40) == (1, 40)  # opened
+    assert await report(1, "critical", 30) == (2, 30)  # worse severity
+    assert await report(2, "critical", 20) == (2, 30)  # lost a third: quiet
+    assert await report(3, "critical", 15) == (3, 15)  # lost half: wake again
+    assert await report(4, "critical", 40) == (3, 40)  # cleaned: mark rises
+    assert await report(5, "critical", 21) == (3, 40)
+    assert await report(6, "critical", 20) == (4, 20)  # refilled: wake again
+    assert await report(7, "critical", 0) == (5, 0)
+    assert await report(8, "critical", 0) == (5, 0)  # empty stays one wake
+
+    # An incident opened before the mark existed takes its first reading as
+    # the mark instead of waking Butler.
+    [incident] = await store.list_entities(StorageIncident)
+    (await store.update(StorageIncident, incident.id, {"wake_free_bytes": None}))
+    assert await report(9, "critical", 10) == (5, 10)
+    assert await report(10, "critical", 5) == (6, 5)
+
+
 async def test_storage_incidents_reach_butler_as_immediate_signals(tmp_path):
     from nebula.v3.butler_oversight import (
         STORAGE_INCIDENT_EVENT,
