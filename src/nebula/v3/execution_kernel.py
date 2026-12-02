@@ -12933,10 +12933,11 @@ def create_execution_kernel(
     ) -> ChatSession:
         current = await store.get(ChatSession, session_id)
         # Reasoning effort is read when a turn starts, so changing it while a
-        # response runs is safe and applies to the next turn.
+        # response runs is safe and applies to the next turn. A title, pin,
+        # flag or priority is safe too: the turn re-reads the conversation
+        # before each save, and naming never replaces an operator title.
         if (await chat_service().pending_turn(session_id)) is not None and (
-            request.title is not None
-            or request.archived is not None
+            request.archived is not None
             or (
                 current.backend != ChatBackend.PROVIDER
                 and (

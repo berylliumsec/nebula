@@ -1275,7 +1275,7 @@ async def test_cloud_tool_turn_without_consent_is_a_typed_refusal_before_accepta
     assert (await store.list_entities(ChatTurn)) == []
 
 
-async def test_chat_delete_rejects_an_active_response(tmp_path):
+async def test_active_response_allows_rename_but_not_delete_or_archive(tmp_path):
     store = NebulaStore(tmp_path / "active-chat-delete.db")
     engagement = await store.create(Engagement(name="Active chat"))
     profile = await store.create(
@@ -1308,17 +1308,29 @@ async def test_chat_delete_rejects_an_active_response(tmp_path):
     response = await client.delete(
         f"/api/v1/chat-sessions/{session.id}", headers=_auth()
     )
+    archive_response = await client.patch(
+        f"/api/v1/chat-sessions/{session.id}",
+        headers=_auth(),
+        json={"archived": True},
+    )
+    # Naming and flagging a working conversation never touches its turn.
     rename_response = await client.patch(
         f"/api/v1/chat-sessions/{session.id}",
         headers=_auth(),
-        json={"title": "Still active"},
+        json={"title": "Still active", "flag_color": "red", "pinned": True},
     )
 
     assert response.status_code == 409
-    assert rename_response.status_code == 409
-    assert "response is active" in rename_response.json()["detail"]
+    assert archive_response.status_code == 409
+    assert "response is active" in archive_response.json()["detail"]
     assert "response is active" in response.json()["detail"]
-    assert (await store.get(ChatSession, session.id)).id == session.id
+    assert rename_response.status_code == 200, rename_response.text
+    saved = await store.get(ChatSession, session.id)
+    assert saved.title == "Still active"
+    assert saved.metadata["initial_title_state"] == "operator"
+    assert saved.metadata["flag_color"] == "red"
+    assert saved.metadata["pinned"] is True
+    assert "archived_at" not in saved.metadata
 
 
 async def test_model_and_effort_change_while_a_response_is_active(tmp_path):
