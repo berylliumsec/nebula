@@ -38,12 +38,21 @@ describe("bounded immutable pending requests", () => {
     await expect(store.prepare(await requestIntent("approvals/exact/decision", "POST", new Headers(), '{"decision":"reject"}'))).rejects.toThrow("earlier decision");
   });
 
-  it("refuses an overfull store without evicting unresolved records", async () => {
+  it("makes room by evicting the oldest records instead of refusing new work", async () => {
     const store = new PendingRequestStore(scope);
     const entry = await intent();
     for (let index = 0; index < 8; index++) await store.prepare({...entry, fingerprint: String(index), body: "x".repeat(MAX_PENDING_RECORD_BYTES - 16_384)});
-    await expect(store.prepare({...entry, fingerprint: "too-many", body: "y".repeat(MAX_PENDING_RECORD_BYTES - 16_384)})).rejects.toThrow("storage is full");
-    expect(await store.list()).toHaveLength(8);
+    const newest = await store.prepare({...entry, fingerprint: "newest", body: "y".repeat(MAX_PENDING_RECORD_BYTES - 16_384)});
+    const kept = await store.list();
+    expect(kept.map(record => record.fingerprint)).not.toContain("0");
+    expect(kept.map(record => record.key)).toContain(newest.key);
+  });
+
+  it("keeps more than 128 small records without refusing", async () => {
+    const store = new PendingRequestStore(scope);
+    const entry = await intent();
+    for (let index = 0; index < 150; index++) await store.prepare({...entry, fingerprint: `small-${index}`});
+    expect(await store.list()).toHaveLength(150);
   });
 
   it("marks oversized content as non-replayable without retaining it", async () => {

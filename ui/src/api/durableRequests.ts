@@ -34,7 +34,6 @@ export interface PendingRequest {
 
 export const MAX_PENDING_BYTES = 8 * 1024 * 1024;
 export const MAX_PENDING_RECORD_BYTES = 1024 * 1024;
-const MAX_PENDING_RECORDS = 128;
 const database = createStore("nebula-pending-requests", "requests");
 const recordsKey = "immutable-attempts/v1";
 const encoder = new TextEncoder();
@@ -77,7 +76,12 @@ function validRecord(value: unknown): value is PendingRequest {
     && encodedBytes(JSON.stringify(record)) <= MAX_PENDING_RECORD_BYTES;
 }
 
-/** An atomic device-wide cap: unresolved attempts are never evicted to make room. */
+/** Core settles these; the local record has nothing left to recover. */
+export const FINAL_REQUEST_STATES: ReadonlySet<string> = new Set(["succeeded", "failed", "uncertain", "cancelled", "interrupted"]);
+
+const overBudget = (records: PendingRequest[]) => encodedBytes(JSON.stringify(records)) > MAX_PENDING_BYTES;
+
+/** Device-wide storage. When the byte budget is exceeded, the oldest other records make room. */
 export class PendingRequestStore {
   private memory: PendingRequest[] = [];
   constructor(readonly scope: ContinuityScope) {}
@@ -95,12 +99,21 @@ export class PendingRequestStore {
       if (raw !== undefined && (!Array.isArray(raw) || !raw.every(validRecord))) {
         throw new RequestNotSentError("Pending request storage is unreadable. No new request was sent.");
       }
-      const records = transform((raw ?? []) as PendingRequest[]);
-      if (records.length > MAX_PENDING_RECORDS || encodedBytes(JSON.stringify(records)) > MAX_PENDING_BYTES
-        || records.some(record => encodedBytes(JSON.stringify(record)) > MAX_PENDING_RECORD_BYTES)) {
-        throw new RequestNotSentError("Pending request storage is full. Check saved requests before sending more work.");
+      const before = (raw ?? []) as PendingRequest[];
+      const records = transform(before);
+      if (records.some(record => encodedBytes(JSON.stringify(record)) > MAX_PENDING_RECORD_BYTES)) {
+        throw new RequestNotSentError("This request is too large to save for recovery. Nothing was sent.");
       }
-      return records;
+      // Records the transform added or changed stay; untouched older ones are evicted, oldest first.
+      const untouched = new Set(before);
+      const evictable = records.filter(record => untouched.has(record)).sort((a, b) => a.createdAt - b.createdAt);
+      let kept = records;
+      while (overBudget(kept) && evictable.length) {
+        const oldest = evictable.shift();
+        kept = kept.filter(record => record !== oldest);
+      }
+      if (overBudget(kept)) throw new RequestNotSentError("This request is too large to save for recovery. Nothing was sent.");
+      return kept;
     };
     try {
       if (this.scope.persistent) await update(recordsKey, apply, database);
@@ -123,7 +136,7 @@ export class PendingRequestStore {
       }
       if (/^approvals\/[^/]+\/decision(?:\?|$)/.test(input.path)
         && records.some(record => record.scope === this.scope.key && record.path === input.path)) {
-        throw new RequestNotSentError("An earlier decision is still unconfirmed. Check saved requests before changing it.");
+        throw new RequestNotSentError("An earlier decision is still being confirmed by Core. Wait for it to finish before changing it.");
       }
       prepared = { ...input, key: key ?? newRequestKey(), scope: this.scope.key, createdAt: Date.now(), state: "sending" };
       return [...records, prepared];
@@ -137,7 +150,12 @@ export class PendingRequestStore {
           sessionId: record.status?.session_id ?? current.sessionId } : current));
   }
   async remove(key: string): Promise<void> {
-    await this.change(records => records.filter(record => record.scope !== this.scope.key || record.key !== key));
+    await this.removeAll([key]);
+  }
+  async removeAll(keys: Iterable<string>): Promise<void> {
+    const drop = new Set(keys);
+    if (!drop.size) return;
+    await this.change(records => records.filter(record => record.scope !== this.scope.key || !drop.has(record.key)));
   }
 }
 

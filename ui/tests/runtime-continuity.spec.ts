@@ -250,8 +250,6 @@ test("accepted provider work survives a lost response, API replacement and reloa
   await expect.poll(async () => (await control.control("inspect")).events.filter((item: {event: string}) => item.event === "provider-start").length).toBe(1);
   await control.control("api", {version: "acceptance-v2"});
   await control.control("release", {name: "hold-provider"});
-  const retry = page.getByRole("button", {name: "Check saved requests", exact: true});
-  if (await retry.isVisible()) await retry.click();
   await expect(page.locator(".chat-message.assistant .assistant-markdown").filter({hasText: "First last"})).toHaveText("First last", {timeout: 60_000});
   await composer.fill("Unsent draft remains on this device.");
   await page.reload();
