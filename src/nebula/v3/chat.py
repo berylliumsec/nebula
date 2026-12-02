@@ -13524,6 +13524,9 @@ class ChatService:
             if owner is None:
                 raise ChatError("provider tool context is missing its durable session")
             base = apply_tools_context(prepared.model_request, candidate)
+            # The whole request, serialised before the transaction takes the
+            # runtime's writer key.
+            base_payload = base.model_dump(mode="json")
             async with self.store.transaction(immediate=True) as transaction:
                 latest = await self.store.get(ChatTurn, current_turn.id)
                 if (
@@ -13544,7 +13547,7 @@ class ChatService:
                             ),
                             candidate.reference(),
                         ],
-                        "model_request": base.model_dump(mode="json"),
+                        "model_request": base_payload,
                     },
                     engagement_id=latest.engagement_id,
                     session_id=latest.session_id,
