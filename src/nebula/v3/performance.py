@@ -95,14 +95,20 @@ class PerformanceTelemetry:
         *,
         include_recent: bool = True,
         http_status: int | None = None,
+        source: str | None = None,
     ) -> None:
         # Callers supply code-defined labels, never request paths or SQL values.
+        # ``source`` names the code a slow record came from, when the caller
+        # knows it better than this call's own stack.
         operation = operation[:192]
         duration_ms = max(0.0, duration_ms)
         current = _current.get()
         request = current[1] if current is not None and current[0] is self else None
         slow = include_recent and duration_ms >= self.slow_ms
-        source = _source_location() if slow and operation.startswith("db.") else None
+        if not slow:
+            source = None
+        elif source is None and operation.startswith("db."):
+            source = _source_location()
         with self._lock:
             key = operation
             if (
@@ -230,6 +236,49 @@ def _source_location() -> str | None:
                 ("/performance.py", "/database.py")
             ):
                 return f"nebula/{filename.rsplit('/nebula/', 1)[1]}:{frame.f_lineno}:{frame.f_code.co_name}"
+            if frame.f_back is None:
+                break
+            frame = frame.f_back
+        return None
+    finally:
+        del frame
+
+
+# The storage layer every transaction passes through; a call site is the
+# first frame outside it.
+_STORAGE_LAYER = (
+    "/performance.py",
+    "/database.py",
+    "/execution_scope.py",
+    "/storage.py",
+    "/stored_entities.py",
+    "/async_utils.py",
+)
+
+
+# The call site of the unit of work this task has open. Set on the async side
+# (``Database.session``): SQLAlchemy runs the transaction's begin and commit in
+# a greenlet whose stack does not reach the code that opened it.
+transaction_site: ContextVar[tuple[str, str] | None] = ContextVar(
+    "nebula_transaction_site", default=None
+)
+
+
+def call_site() -> tuple[str, str] | None:
+    """The Nebula code that is opening a transaction, outside storage.
+
+    Returns ``(file:function, file:line:function)``: the first is a bounded
+    label to aggregate under, the second locates one slow sample.
+    """
+
+    frame = sys._getframe(1)
+    try:
+        for _ in range(96):
+            filename = frame.f_code.co_filename.replace("\\", "/")
+            if "/nebula/v3/" in filename and not filename.endswith(_STORAGE_LAYER):
+                path = filename.rsplit("/nebula/v3/", 1)[1]
+                name = frame.f_code.co_name
+                return f"{path}:{name}", f"nebula/v3/{path}:{frame.f_lineno}:{name}"
             if frame.f_back is None:
                 break
             frame = frame.f_back

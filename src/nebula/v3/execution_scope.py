@@ -76,6 +76,7 @@ from .database import (
     SearchDocumentRow,
 )
 from .deployment_protocol import BUTLER_HOME_PROJECT
+from .performance import transaction_site
 from .projection_write import SearchProjectionWrite
 from .runtime_coordination import (
     CoordinationConflict,
@@ -270,6 +271,10 @@ def lock_global_writes(connection) -> None:
     connection.info["execution_global_writes"] = True
 
 
+# connection.info entry: when this transaction took the writer key, and the
+# call site that opened it.
+_KEY_HELD = "execution_key_held"
+
 # A read-only transaction: the shared SQL key only, one snapshot, no writes.
 _BEGIN_READ_ONLY = (
     "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
@@ -328,8 +333,11 @@ def is_read_only_refusal(error: BaseException | None) -> bool:
 
 
 class ExecutionSQLScope:
-    def __init__(self, runtime_id: str):
+    def __init__(self, runtime_id: str, performance: Any = None):
         self.runtime_id = runtime_id
+        # PerformanceTelemetry: how long each transaction waited for and held
+        # the runtime's writer key, by the code that opened it.
+        self.performance = performance
 
     def install(self, engine) -> None:
         event.listen(engine, "begin", self._begin)
@@ -351,10 +359,15 @@ class ExecutionSQLScope:
         # a flag left from an earlier checkout must never reach a writer.
         read_only = bool(connection.get_execution_options().get(READ_ONLY_OPTION))
         connection.info["execution_read_only"] = read_only
+        # A pooled connection reset without a rollback event keeps the last
+        # transaction's entry; it never describes this one.
+        connection.info.pop(_KEY_HELD, None)
         cursor = connection.connection.cursor()
         try:
             if dialect == "sqlite":
+                waited = time.perf_counter()
                 cursor.execute("BEGIN IMMEDIATE")
+                self._key_taken(connection, waited)
             else:
                 if read_only:
                     # The lock statement takes the snapshot. Ownership and
@@ -363,7 +376,9 @@ class ExecutionSQLScope:
                     for statement in _BEGIN_READ_ONLY:
                         cursor.execute(statement)
                 else:
+                    waited = time.perf_counter()
                     cursor.execute(_BEGIN_LOCKS, (self.runtime_id,))
+                    self._key_taken(connection, waited)
                 bound = EXECUTION_TRANSACTION_SECONDS
                 if bound > 0:
                     milliseconds = str(int(bound * 1000))
@@ -982,7 +997,52 @@ class ExecutionSQLScope:
             raise LeaseLost("execution insert belongs to an unowned project")
         return project
 
+    def _key_taken(self, connection, waited: float) -> None:
+        """Record the wait for the writer key and start timing its hold."""
+        if self.performance is None:
+            return
+        taken = time.perf_counter()
+        site = transaction_site.get()
+        connection.info[_KEY_HELD] = (taken, site)
+        self.performance.record(
+            "db.runtime_key.wait",
+            (taken - waited) * 1000,
+            source=site[1] if site is not None else None,
+        )
+
+    def _key_released(self, connection, outcome: str) -> None:
+        """Record how long this transaction held the writer key, by call site.
+
+        The aggregate keeps slow samples with their exact line; the per-site
+        operation (file and function) shows which code holds it longest.
+        """
+        held = connection.info.pop(_KEY_HELD, None)
+        if held is None or self.performance is None:
+            return
+        taken, site = held
+        duration_ms = (time.perf_counter() - taken) * 1000
+        self.performance.record(
+            "db.runtime_key.hold",
+            duration_ms,
+            outcome,
+            source=site[1] if site is not None else None,
+        )
+        self.performance.record(
+            "db.runtime_key.hold." + (site[0] if site is not None else "unknown"),
+            duration_ms,
+            outcome,
+            include_recent=False,
+        )
+
     def _commit(self, connection) -> None:
+        try:
+            self._verify_commit(connection)
+        except BaseException:
+            self._key_released(connection, "error")
+            raise
+        self._key_released(connection, "ok")
+
+    def _verify_commit(self, connection) -> None:
         if not connection.info.get("execution_dirty"):
             return
         cursor = connection.connection.cursor()
@@ -1076,8 +1136,7 @@ class ExecutionSQLScope:
         finally:
             cursor.close()
 
-    @staticmethod
-    def _rollback(connection) -> None:
+    def _rollback(self, connection) -> None:
         # A statement interrupted by cancellation, a timeout or a lost backend
         # leaves the connection invalidated. Its driver connection is discarded,
         # the pool clears .info when it reconnects and _begin rebuilds ownership
@@ -1085,6 +1144,7 @@ class ExecutionSQLScope:
         # PendingRollbackError in place of the original exception.
         if connection.invalidated:
             return
+        self._key_released(connection, "rolled_back")
         connection.info.pop("execution_owned", None)
         connection.info.pop("execution_read_only", None)
         connection.info.pop("execution_dirty", None)
