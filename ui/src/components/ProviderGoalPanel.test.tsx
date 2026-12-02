@@ -576,3 +576,60 @@ it("adds a supervisor note to a running goal and says when the agent hears it", 
   await waitFor(() => expect(removeChatGoalNote).toHaveBeenCalledWith("session", "note-1"));
   expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ supervisorNotes: [] }));
 });
+
+it("clones a finished goal into a new chat with its guidance and limits but not its progress", async () => {
+  const completed: ChatGoal = {
+    ...draft,
+    status: "completed",
+    objective: "Audit the upload parser",
+    completionCriteria: ["Every length field is checked", "Each fix has a test"],
+    plan: ["Map entry points", "Fuzz lengths"],
+    stepBudget: 40,
+    timeBudgetSeconds: 7_200,
+    completionRequiresReview: true,
+    usage: { inputTokens: 900, outputTokens: 100, totalTokens: 1_000 },
+    currentStep: 12,
+  };
+  let finish: () => void = () => {};
+  const onClone = vi.fn(() => new Promise<void>(resolve => { finish = resolve; }));
+  const onChange = vi.fn();
+  render(<DialogProvider><ProviderGoalPanel api={{} as ApiClient} sessionId="session" goal={completed} onClone={onClone} onChange={onChange} /></DialogProvider>);
+
+  // A finished goal offers no other utilities, but it can still be rerun.
+  expect(screen.queryByRole("button", { name: "Edit goal" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Clone goal" }));
+  const form = screen.getByRole("group", { name: "New chat with this goal" });
+  expect(within(form).getByLabelText("Objective")).toHaveValue("Audit the upload parser");
+  expect(within(form).getByLabelText("Completion criteria")).toHaveValue("Every length field is checked\nEach fix has a test");
+  expect(within(form).getByLabelText("Step budget")).toHaveValue(40);
+  expect(within(form).getByRole("checkbox", { name: /Hold completion for review/ })).toBeChecked();
+
+  fireEvent.change(within(form).getByLabelText("Objective"), { target: { value: "Audit the download parser" } });
+  fireEvent.click(within(form).getByRole("button", { name: "Start in new chat" }));
+  expect(within(form).getByRole("button", { name: "Start in new chat" })).toBeDisabled();
+  expect(onClone).toHaveBeenCalledWith({
+    objective: "Audit the download parser",
+    completionCriteria: ["Every length field is checked", "Each fix has a test"],
+    plan: ["Map entry points", "Fuzz lengths"],
+    timeBudgetSeconds: 7_200,
+    stepBudget: 40,
+    completionRequiresReview: true,
+  });
+  finish();
+  await waitFor(() => expect(screen.queryByRole("group", { name: "New chat with this goal" })).toBeNull());
+  // The source goal is never written.
+  expect(onChange).not.toHaveBeenCalled();
+});
+
+it("keeps the clone form and its edits when the new chat cannot be created", async () => {
+  const running: ChatGoal = { ...draft, status: "running" };
+  const onClone = vi.fn().mockRejectedValue(new Error("Choose an assistant and model before adding a goal."));
+  render(<DialogProvider><ProviderGoalPanel api={{} as ApiClient} sessionId="session" goal={running} onClone={onClone} onChange={vi.fn()} /></DialogProvider>);
+
+  fireEvent.click(screen.getByRole("button", { name: "Clone goal" }));
+  const form = screen.getByRole("group", { name: "New chat with this goal" });
+  fireEvent.change(within(form).getByLabelText("Objective"), { target: { value: "Inspect again" } });
+  fireEvent.click(within(form).getByRole("button", { name: "Start in new chat" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Choose an assistant and model");
+  expect(within(form).getByLabelText("Objective")).toHaveValue("Inspect again");
+});

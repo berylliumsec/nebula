@@ -5935,6 +5935,10 @@
       "count": 1
     },
     {
+      "key": "ui/src/pages/SessionsPage.tsx::writeChatGoal",
+      "count": 1
+    },
+    {
       "key": "ui/src/pages/SettingsPage.tsx::cancelSetupImage",
       "count": 1
     },

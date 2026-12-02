@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Check, ChevronDown, CirclePause, CirclePlay, Flag, LoaderCircle, MessageSquarePlus, OctagonX, Pencil, RotateCcw, X } from "lucide-react";
+import { Check, ChevronDown, CirclePause, CirclePlay, Copy, Flag, LoaderCircle, MessageSquarePlus, OctagonX, Pencil, RotateCcw, X } from "lucide-react";
 import { ApiError, type ApiClient } from "../api/client";
 import type { ChatGoal, GoalGuidanceDelivery, HarnessSkillSummary } from "../api/types";
 import { logCaughtDiagnostic } from "../diagnostics";
@@ -97,7 +97,7 @@ function ReviewChoice({ checked, onChange }: { checked: boolean; onChange(value:
   </label>;
 }
 
-export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstimate, tokenBudgetAvailable = true, settingsBusy = false, showFullGoal = false, onCreate, onChange, onWorkDispatched }: {
+export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstimate, tokenBudgetAvailable = true, settingsBusy = false, showFullGoal = false, onCreate, onClone, onChange, onWorkDispatched }: {
   api: ApiClient;
   sessionId?: string;
   goal?: ChatGoal;
@@ -107,6 +107,8 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
   settingsBusy?: boolean;
   showFullGoal?: boolean;
   onCreate?(draft: ProviderGoalDraft): Promise<ChatGoal>;
+  /** Start a copy of this goal in a new conversation; this one is untouched. */
+  onClone?(draft: ProviderGoalDraft): Promise<void>;
   onChange(goal: ChatGoal): void;
   onWorkDispatched?(): Promise<void>;
 }) {
@@ -131,6 +133,7 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
   const [evidence, setEvidence] = useState("");
   const [editingSkills, setEditingSkills] = useState(false);
   const [editingGoal, setEditingGoal] = useState(false);
+  const [cloningGoal, setCloningGoal] = useState(false);
   const [addingNote, setAddingNote] = useState(false);
   const [noteText, setNoteText] = useState("");
   const [noteStatus, setNoteStatus] = useState<string>();
@@ -140,7 +143,7 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
   const [error, setError] = useState<string>();
   const confirm = useConfirmation();
   useLayoutEffect(() => {
-    if (!editingGoal) return;
+    if (!editingGoal && !cloningGoal) return;
     const form = editFormRef.current;
     const objective = form?.querySelector<HTMLTextAreaElement>("textarea");
     if (!form || !objective) return;
@@ -151,7 +154,7 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
       form.scrollIntoView?.({ block: "start", inline: "nearest" });
     }
     objective.focus({ preventScroll: true });
-  }, [editingGoal]);
+  }, [editingGoal, cloningGoal]);
   // The active stretch advances between reads, so the panel ticks it locally.
   const [tick, setTick] = useState(() => Date.now());
   useEffect(() => {
@@ -225,23 +228,29 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
     if (approved) await act("cancel");
   };
 
-  const create = async () => {
+  // The form's values as a new goal: what Add goal saves and a clone starts.
+  const formDraft = (): ProviderGoalDraft | undefined => {
     const completionCriteria = criteria.split("\n").map(item => item.trim()).filter(Boolean);
-    if (!objective.trim() || !completionCriteria.length || invalidTimeBudget || busy) return;
+    if (!objective.trim() || !completionCriteria.length || invalidTimeBudget) return undefined;
+    return {
+      objective: objective.trim(),
+      completionCriteria,
+      plan: plan.split("\n").map(item => item.trim()).filter(Boolean),
+      ...(resumeInstruction.trim() !== DEFAULT_GOAL_RESUME_INSTRUCTION
+        ? { resumeInstruction: resumeInstruction.trim() } : {}),
+      ...(tokenBudget ? { tokenBudget: Number(tokenBudget) } : {}),
+      ...(timeBudget ? { timeBudgetSeconds: Number(timeBudget) * 60 } : {}),
+      ...(stepBudget ? { stepBudget: Number(stepBudget) } : {}),
+      ...(childBudget ? { childBudget: Number(childBudget) } : {}),
+      ...(requiresReview ? { completionRequiresReview: true } : {}),
+    };
+  };
+
+  const create = async () => {
+    const draft = formDraft();
+    if (!draft || busy) return;
     setBusy(true); setError(undefined);
     try {
-      const draft: ProviderGoalDraft = {
-        objective: objective.trim(),
-        completionCriteria,
-        plan: plan.split("\n").map(item => item.trim()).filter(Boolean),
-        ...(resumeInstruction.trim() !== DEFAULT_GOAL_RESUME_INSTRUCTION
-          ? { resumeInstruction: resumeInstruction.trim() } : {}),
-        ...(tokenBudget ? { tokenBudget: Number(tokenBudget) } : {}),
-        ...(timeBudget ? { timeBudgetSeconds: Number(timeBudget) * 60 } : {}),
-        ...(stepBudget ? { stepBudget: Number(stepBudget) } : {}),
-        ...(childBudget ? { childBudget: Number(childBudget) } : {}),
-        ...(requiresReview ? { completionRequiresReview: true } : {}),
-      };
       let created: ChatGoal;
       if (sessionId) created = await api.createChatGoal(sessionId, draft);
       else if (onCreate) created = await onCreate(draft);
@@ -253,8 +262,7 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
     } finally { setBusy(false); }
   };
 
-  const beginGoalEdit = () => {
-    if (!goal) return;
+  const fillFormFromGoal = (goal: ChatGoal) => {
     setObjective(goal.objective);
     setCriteria(goal.completionCriteria.join("\n"));
     setPlan(goal.plan.join("\n"));
@@ -265,9 +273,39 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
     setChildBudget(goal.childBudget?.toString() ?? "");
     setRequiresReview(goal.completionRequiresReview === true);
     setEditingSkills(false);
+    setAddingNote(false);
     setTransition(undefined);
-    setEditingGoal(true);
     setError(undefined);
+  };
+
+  const beginGoalEdit = () => {
+    if (!goal) return;
+    fillFormFromGoal(goal);
+    setCloningGoal(false);
+    setEditingGoal(true);
+  };
+
+  // A clone copies the goal's guidance, limits and review choice, never its
+  // progress, usage or notes; the operator can change any of it first.
+  const beginGoalClone = () => {
+    if (!goal) return;
+    fillFormFromGoal(goal);
+    setEditingGoal(false);
+    setDetailsOpen(true);
+    setCloningGoal(true);
+  };
+
+  const startClone = async () => {
+    const draft = formDraft();
+    if (!draft || !onClone || busy || invalidResumeInstruction) return;
+    setBusy(true); setError(undefined);
+    try {
+      await onClone(draft);
+      setCloningGoal(false);
+    } catch (caught) {
+      void logCaughtDiagnostic("interface.goal.clone_failed", "A goal could not be started in a new conversation.", caught, "goal");
+      setError(caught instanceof Error ? caught.message : "The goal could not be started in a new chat. Your changes are still here; try again.");
+    } finally { setBusy(false); }
   };
 
   const saveGoal = async () => {
@@ -351,6 +389,7 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
 
   const beginSkillEdit = () => {
     setSelectedSkillPaths(goal?.skillSnapshots.map(skill => skill.path) ?? []);
+    setCloningGoal(false);
     setEditingSkills(true);
     setError(undefined);
   };
@@ -412,6 +451,24 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
   </section>;
 
   const terminal = goal.status === "completed" || goal.status === "cancelled";
+  const formIncomplete = invalidTimeBudget || invalidResumeInstruction || !objective.trim() || !criteria.trim();
+  const cloneButton = onClone && <button className="button quiet chat-goal-clone" type="button" aria-expanded={cloningGoal} disabled={busy} onClick={beginGoalClone}><Copy size={14} aria-hidden="true" /> Clone goal</button>;
+  const goalFields = <>
+      <label>Objective<textarea value={objective} maxLength={20_000} required onChange={event => setObjective(event.target.value)} /></label>
+      <label>Completion criteria<textarea value={criteria} required placeholder="One criterion per line" onChange={event => setCriteria(event.target.value)} /></label>
+      <label>Plan<textarea value={plan} placeholder="One optional step per line" onChange={event => setPlan(event.target.value)} /></label>
+      <label>Resume instruction<textarea value={resumeInstruction} maxLength={4_000} required onChange={event => setResumeInstruction(event.target.value)} /></label>
+      <small>Sent when you resume this goal.</small>
+      <div><button className="button quiet chat-goal-resume-default" type="button" disabled={resumeInstruction === DEFAULT_GOAL_RESUME_INSTRUCTION} onClick={() => setResumeInstruction(DEFAULT_GOAL_RESUME_INSTRUCTION)}>Use default</button></div>
+      <details><summary>Limits</summary><div className="chat-goal-limits">
+        {(tokenBudgetAvailable || goal.tokenBudget !== undefined) && <label>Token budget<input type="number" min="1" value={tokenBudget} onChange={event => setTokenBudget(event.target.value)} /></label>}
+        {!tokenBudgetAvailable && <small>Token tracking is unavailable for this harness. Remove an existing token limit to resume.</small>}
+        <label>Active time limit (minutes, 30 minimum)<input type="number" min="30" step="1" value={timeBudget} onChange={event => setTimeBudget(event.target.value)} /></label>
+        <label>Step budget<input type="number" min="1" value={stepBudget} onChange={event => setStepBudget(event.target.value)} /></label>
+        <label>Child budget<input type="number" min="0" value={childBudget} onChange={event => setChildBudget(event.target.value)} /></label>
+      </div></details>
+      <ReviewChoice checked={requiresReview} onChange={setRequiresReview} />
+  </>;
   const proposal = goal.status === "blocked" ? goal.completionProposal : undefined;
   const skillOptions = [...new Map([
     ...(skills ?? []).map(skill => [skill.path, skill] as const),
@@ -472,23 +529,17 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
       {goal.status === "draft" && <button className="button primary" type="button" disabled={busy || settingsBusy} onClick={() => void act("start")}><CirclePlay size={14} /> Start</button>}
       {goal.status === "running" && <><button className="button secondary chat-goal-pause" type="button" disabled={busy || settingsBusy} onClick={() => void act("pause")}><CirclePause size={14} /> Pause</button><div className="chat-goal-outcomes" role="group" aria-label="Set goal outcome"><button className="button quiet" type="button" disabled={busy || settingsBusy} onClick={() => setTransition("block")}>Block</button><button className="button quiet" type="button" disabled={busy || settingsBusy} onClick={() => setTransition("complete")}><Check size={14} aria-hidden="true" /> Complete</button></div></>}
       {(goal.status === "paused" || goal.status === "blocked") && !proposal && !goal.handoffTargetSessionId && !goal.heldByProject && <button className="button primary" type="button" disabled={busy || settingsBusy} onClick={() => void act("resume")}><CirclePlay size={14} /> Resume</button>}
-      <div className="chat-goal-utilities"><button className="button quiet" type="button" disabled={busy || settingsBusy} onClick={beginGoalEdit}><Pencil size={14} aria-hidden="true" /> Edit goal</button><button className="button quiet chat-goal-add-note" type="button" aria-expanded={addingNote} disabled={busy || settingsBusy} onClick={() => { setAddingNote(true); setEditingGoal(false); setTransition(undefined); setNoteStatus(undefined); setError(undefined); }}><MessageSquarePlus size={14} aria-hidden="true" /> Add note</button><button className="button quiet" type="button" disabled={busy || settingsBusy} onClick={beginSkillEdit}>Edit skills</button><button className="button quiet" type="button" disabled={busy || settingsBusy} onClick={() => void cancelGoal()}><OctagonX size={14} /> Cancel goal</button></div>
+      <div className="chat-goal-utilities"><button className="button quiet" type="button" disabled={busy || settingsBusy} onClick={beginGoalEdit}><Pencil size={14} aria-hidden="true" /> Edit goal</button><button className="button quiet chat-goal-add-note" type="button" aria-expanded={addingNote} disabled={busy || settingsBusy} onClick={() => { setAddingNote(true); setEditingGoal(false); setCloningGoal(false); setTransition(undefined); setNoteStatus(undefined); setError(undefined); }}><MessageSquarePlus size={14} aria-hidden="true" /> Add note</button><button className="button quiet" type="button" disabled={busy || settingsBusy} onClick={beginSkillEdit}>Edit skills</button>{cloneButton}<button className="button quiet" type="button" disabled={busy || settingsBusy} onClick={() => void cancelGoal()}><OctagonX size={14} /> Cancel goal</button></div>
+    </div>}
+    {terminal && cloneButton && <div className="chat-goal-actions"><div className="chat-goal-utilities">{cloneButton}</div></div>}
+    {cloningGoal && <div className="chat-goal-form chat-goal-clone-form" role="group" aria-label="New chat with this goal" data-selection-actions-disabled ref={editFormRef}>
+      <strong>New chat with this goal</strong>
+      {goalFields}
+      <small>Runs in a new chat with this chat's assistant, model and tools.</small>
+      <div><button className="button quiet" type="button" disabled={busy} onClick={() => setCloningGoal(false)}>Back</button><button className="button primary" type="button" disabled={busy || formIncomplete} onClick={() => void startClone()}>{busy ? <LoaderCircle className="spin" size={14} aria-hidden="true" /> : <CirclePlay size={14} aria-hidden="true" />} Start in new chat</button></div>
     </div>}
     {editingGoal && !terminal && <div className="chat-goal-form" data-selection-actions-disabled ref={editFormRef}>
-      <label>Objective<textarea value={objective} maxLength={20_000} required onChange={event => setObjective(event.target.value)} /></label>
-      <label>Completion criteria<textarea value={criteria} required placeholder="One criterion per line" onChange={event => setCriteria(event.target.value)} /></label>
-      <label>Plan<textarea value={plan} placeholder="One optional step per line" onChange={event => setPlan(event.target.value)} /></label>
-      <label>Resume instruction<textarea value={resumeInstruction} maxLength={4_000} required onChange={event => setResumeInstruction(event.target.value)} /></label>
-      <small>Sent when you resume this goal.</small>
-      <div><button className="button quiet chat-goal-resume-default" type="button" disabled={resumeInstruction === DEFAULT_GOAL_RESUME_INSTRUCTION} onClick={() => setResumeInstruction(DEFAULT_GOAL_RESUME_INSTRUCTION)}>Use default</button></div>
-      <details><summary>Limits</summary><div className="chat-goal-limits">
-        {(tokenBudgetAvailable || goal.tokenBudget !== undefined) && <label>Token budget<input type="number" min="1" value={tokenBudget} onChange={event => setTokenBudget(event.target.value)} /></label>}
-        {!tokenBudgetAvailable && <small>Token tracking is unavailable for this harness. Remove an existing token limit to resume.</small>}
-        <label>Active time limit (minutes, 30 minimum)<input type="number" min="30" step="1" value={timeBudget} onChange={event => setTimeBudget(event.target.value)} /></label>
-        <label>Step budget<input type="number" min="1" value={stepBudget} onChange={event => setStepBudget(event.target.value)} /></label>
-        <label>Child budget<input type="number" min="0" value={childBudget} onChange={event => setChildBudget(event.target.value)} /></label>
-      </div></details>
-      <ReviewChoice checked={requiresReview} onChange={setRequiresReview} />
+      {goalFields}
       <div><button className="button quiet" type="button" disabled={busy} onClick={() => setEditingGoal(false)}>Back</button><button className="button primary" type="button" disabled={busy || invalidTimeBudget || invalidResumeInstruction || !objective.trim() || !criteria.trim()} onClick={() => void saveGoal()}>{busy ? <LoaderCircle className="spin" size={14} aria-hidden="true" /> : null} Save changes</button></div>
     </div>}
     {addingNote && !terminal && <div className="chat-goal-form chat-goal-note-form" data-selection-actions-disabled>
