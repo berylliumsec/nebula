@@ -38,6 +38,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.ext.asyncio import (
     AsyncConnection,
+    AsyncEngine,
     AsyncSession,
     async_sessionmaker,
     create_async_engine,
@@ -1300,6 +1301,43 @@ def transient_database_error(error: BaseException) -> bool:
     return isinstance(error, (DisconnectionError, OSError, TimeoutError))
 
 
+class _WriterSlotConnection(AsyncConnection):
+    """A writer connection that returns its writer slot when it is closed."""
+
+    __slots__ = ("_release_slot",)
+
+    def __init__(self, engine: AsyncEngine, release: Callable[[], None]):
+        super().__init__(engine)
+        self._release_slot: Callable[[], None] | None = release
+
+    def _return_slot(self) -> None:
+        release, self._release_slot = self._release_slot, None
+        if release is not None:
+            release()
+
+    async def close(self) -> None:
+        try:
+            await super().close()
+        finally:
+            self._return_slot()
+
+
+# An execution worker's writers all wait for one per-runtime advisory key, so
+# only one makes progress at a time. Each waiting writer still holds a pooled
+# connection, and without a cap the queue filled the whole pool: read-only
+# transactions, which never take that key, then waited for a connection behind
+# the entire writer queue. Writers may hold at most half the pool (and at
+# least two, so a writer that briefly needs a second connection still gets
+# one); the rest stays free for readers.
+WRITER_SLOTS_MIN_POOL = 4
+
+
+def writer_slot_count(pool_size: int) -> int | None:
+    if pool_size < WRITER_SLOTS_MIN_POOL:
+        return None
+    return max(2, pool_size // 2)
+
+
 class Database:
     """One async engine per Core process and task-owned units of work."""
 
@@ -1354,6 +1392,9 @@ class Database:
             self.engine, expire_on_commit=False, autoflush=False
         )
         self.bulk_slots = asyncio.Semaphore(max(1, min(4, self.pool_size - 1)))
+        # Set once an execution worker on PostgreSQL knows its pool size.
+        self.writer_slots: asyncio.Semaphore | None = None
+        self.writer_slot_limit: int | None = None
         self.performance.database_snapshot = self.pool_snapshot
 
     def _engine(self, size: int):
@@ -1469,6 +1510,16 @@ class Database:
                     self._session_factory.configure(bind=self.engine)
                     self.bulk_slots = asyncio.Semaphore(
                         max(1, min(4, self.pool_size - 1))
+                    )
+                    self.writer_slot_limit = (
+                        writer_slot_count(self.pool_size)
+                        if self.execution_runtime_id is not None
+                        else None
+                    )
+                    self.writer_slots = (
+                        asyncio.Semaphore(self.writer_slot_limit)
+                        if self.writer_slot_limit is not None
+                        else None
                     )
                 else:
                     database = self.engine.url.database
@@ -1620,19 +1671,51 @@ class Database:
 
         return {READ_ONLY_OPTION: True}
 
+    async def _writer_slot(
+        self, options: dict[str, Any] | None
+    ) -> Callable[[], None] | None:
+        """Wait for a writer slot; return its release, or None when uncapped.
+
+        The wait has no timeout of its own: a writer holding a slot waits for
+        the runtime key anyway, and that wait is unbounded. Read-only
+        transactions never take a slot.
+        """
+        slots = self.writer_slots
+        if slots is None or options is not None:
+            return None
+        if slots.locked():
+            self.pool_state["writer_slot_waits"] = (
+                self.pool_state.get("writer_slot_waits", 0) + 1
+            )
+            with self.performance.span("db.writer_slot.wait"):
+                await slots.acquire()
+        else:
+            await slots.acquire()
+        return slots.release
+
     async def connect(self) -> AsyncConnection:
         """Acquire a ledger connection with the same bounded runtime budget."""
         await self.initialize()
+        options = self._reading_only()
+        release = await self._writer_slot(options)
         self.pool_state["waiters"] += 1
         started = time.perf_counter()
         try:
-            options = self._reading_only()
             if options is not None:
                 connection = await self.engine.connect()
                 try:
                     return await connection.execution_options(**options)
                 except BaseException:
                     await finish_cleanup(connection.close())
+                    raise
+            if release is not None:
+                # Closing it returns the slot, on every path that closes it.
+                gated = _WriterSlotConnection(self.engine, release)
+                release = None
+                try:
+                    return await gated
+                except BaseException:
+                    gated._return_slot()
                     raise
             return await self.engine.connect()
         except PoolTimeoutError as exc:
@@ -1642,6 +1725,8 @@ class Database:
             self.pool_state["connection_failures"] += 1
             raise
         finally:
+            if release is not None:
+                release()
             self.pool_state["waiters"] -= 1
             self.performance.record(
                 "db.pool.acquire", (time.perf_counter() - started) * 1000
@@ -1686,8 +1771,20 @@ class Database:
             yield current[1]
             return
         await self.initialize()
-        session = self._session_factory()
         options = self._reading_only()
+        release = await self._writer_slot(options)
+        try:
+            async with self._unit_of_work(options) as session:
+                yield session
+        finally:
+            if release is not None:
+                release()
+
+    @asynccontextmanager
+    async def _unit_of_work(
+        self, options: dict[str, Any] | None
+    ) -> AsyncIterator[AsyncSession]:
+        session = self._session_factory()
         owner = self._active_session.set((asyncio.current_task(), session))
         self.pool_state["waiters"] += 1
         started = time.perf_counter()
@@ -1818,6 +1915,7 @@ class Database:
             "budget": self.budget.snapshot() if self.budget else None,
             "configured_size": self.pool_size,
             "max_overflow": 0,
+            "writer_slots": self.writer_slot_limit,
             **self.pool_state,
         }
 
