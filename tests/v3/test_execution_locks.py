@@ -872,3 +872,58 @@ async def test_an_ownership_change_does_not_wait_for_a_read_and_fences_after(fle
         # Its next transaction is fenced, as every reader's is.
         with pytest.raises(LeaseLost):
             await alpha.get(Engagement, "alpha")
+
+
+async def test_writer_key_wait_and_hold_are_recorded_by_call_site(fleet, monkeypatch):
+    """/diagnostics/performance names the code that held a runtime's writer
+    key, and how long the next writer waited for it."""
+    from nebula.v3.chat_turn_ledger import ChatTurnLedger
+
+    control, _, runtimes, leases = fleet
+    alpha = runtimes["alpha"]
+    turn = await control.create(
+        ChatTurn(
+            engagement_id="alpha",
+            session_id="synthetic-chat",
+            provider_profile_id="shared-a",
+            model="model-a",
+        )
+    )
+    ledger = ChatTurnLedger(alpha.database)
+    real = ChatTurnLedger._stored_payload
+
+    async def slow(*args):
+        # Work inside append's transaction, after it took the key.
+        await asyncio.sleep(0.3)
+        return await real(*args)
+
+    monkeypatch.setattr(ChatTurnLedger, "_stored_payload", staticmethod(slow))
+    with execution_context(leases["alpha"]):
+        first = asyncio.create_task(
+            ledger.append(turn.id, {"step": 0, "name": "probe", "status": "complete"})
+        )
+        await asyncio.sleep(0.05)
+        second = asyncio.create_task(
+            ledger.append(turn.id, {"step": 1, "name": "probe", "status": "complete"})
+        )
+        await asyncio.wait_for(asyncio.gather(first, second), SETTLE)
+
+    snapshot = alpha.database.performance.snapshot()
+    operations = {item["operation"]: item for item in snapshot["operations"]}
+    held = operations["db.runtime_key.hold.chat_turn_ledger.py:append"]
+    assert held["count"] >= 2
+    assert held["max_ms"] >= 300
+    assert operations["db.runtime_key.hold"]["count"] >= held["count"]
+    # The second append waited for the first to commit.
+    assert operations["db.runtime_key.wait"]["max_ms"] >= 150
+    slow_holds = [
+        record
+        for record in snapshot["recent_slow"]
+        if record["operation"] == "db.runtime_key.hold"
+    ]
+    assert slow_holds
+    assert all(
+        record["source"].startswith("nebula/v3/chat_turn_ledger.py:")
+        and record["source"].endswith(":append")
+        for record in slow_holds
+    )

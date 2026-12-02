@@ -451,10 +451,14 @@ class ChatTurnLedger:
     ) -> int:
         entry = _without_callback_key(entry)
         step = int(entry.get("step", 0))
+        # Serialised once, before the session opens: in a worker the session
+        # holds the runtime's writer key, and an entry carries its tool result.
+        canonical = _canonical(entry)
         key = idempotency_key or (
             f"step:{step}:{event_type or _event_type(entry)}:"
-            f"{hashlib.sha256(_canonical(entry)).hexdigest()[:24]}"
+            f"{hashlib.sha256(canonical).hexdigest()[:24]}"
         )
+        stored = json.loads(canonical)
         async with self.database.session() as session:
             await self._lock_turn(session, turn_id)
             existing = await session.scalar(
@@ -494,11 +498,7 @@ class ChatTurnLedger:
                 tool_call_id=(
                     str(entry["tool_call_id"]) if entry.get("tool_call_id") else None
                 ),
-                payload=(
-                    await self._stored_payload(
-                        session, turn_id, step, json.loads(_canonical(entry))
-                    )
-                ),
+                payload=(await self._stored_payload(session, turn_id, step, stored)),
                 occurred_at=utc_now(),
                 idempotency_key=key,
             )

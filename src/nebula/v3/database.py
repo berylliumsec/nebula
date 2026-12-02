@@ -64,7 +64,12 @@ from .query_predicates import (
 )
 
 from .domain import utc_now
-from .performance import PerformanceTelemetry, install_sql_timing
+from .performance import (
+    PerformanceTelemetry,
+    call_site,
+    install_sql_timing,
+    transaction_site,
+)
 
 _T = TypeVar("_T")
 
@@ -1431,7 +1436,9 @@ class Database:
         if self.execution_runtime_id is not None:
             from .execution_scope import ExecutionSQLScope
 
-            ExecutionSQLScope(self.execution_runtime_id).install(engine.sync_engine)
+            ExecutionSQLScope(
+                self.execution_runtime_id, performance=self.performance
+            ).install(engine.sync_engine)
         return engine
 
     @staticmethod
@@ -1836,6 +1843,12 @@ class Database:
     ) -> AsyncIterator[AsyncSession]:
         session = self._session_factory()
         owner = self._active_session.set((asyncio.current_task(), session))
+        # Names the code holding the runtime's writer key in its telemetry.
+        site = transaction_site.set(
+            call_site()
+            if self.execution_runtime_id is not None and options is None
+            else None
+        )
         self.pool_state["waiters"] += 1
         started = time.perf_counter()
         try:
@@ -1858,6 +1871,7 @@ class Database:
             await session.rollback()
             raise
         finally:
+            transaction_site.reset(site)
             self._active_session.reset(owner)
             # Repeated caller cancellation must still join connection cleanup.
             await finish_cleanup(session.close())
