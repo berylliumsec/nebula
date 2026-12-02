@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping
 from uuid import uuid4
 
-from sqlalchemy import func, select, text
+from sqlalchemy import and_, func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -700,6 +700,68 @@ class ChatTurnLedger:
             self._resolved(row.payload, by_sequence)
             for row in sorted(latest.values(), key=lambda row: row.sequence)
         ]
+
+    async def tails(
+        self, turn_ids: Iterable[str], count: int
+    ) -> dict[str, tuple[int, list[dict[str, Any]]]]:
+        """``tail`` of each turn, by turn, read in one query per 500 turns.
+
+        A turn with no ledger rows is left out, where ``tail`` returns None.
+        """
+
+        ids = sorted({turn_id for turn_id in turn_ids if turn_id})
+        found: dict[str, tuple[int, list[dict[str, Any]]]] = {}
+        if not ids or count < 1:
+            return found
+        turn, step = ChatTurnStepEventRow.turn_id, ChatTurnStepEventRow.step
+        grouped: dict[str, tuple[int, list[ChatTurnStepEventRow]]] = {}
+        async with self.database.session() as session:
+            for start in range(0, len(ids), 500):
+                # Each turn's last ``count`` distinct steps, as ``tail`` reads
+                # them one turn at a time.
+                ranked = (
+                    select(
+                        turn.label("turn_id"),
+                        step.label("step"),
+                        func.dense_rank()
+                        .over(partition_by=turn, order_by=step.desc())
+                        .label("rank"),
+                    )
+                    .where(turn.in_(ids[start : start + 500]))
+                    .subquery()
+                )
+                bounds = (
+                    select(
+                        ranked.c.turn_id,
+                        func.min(ranked.c.step).label("low"),
+                        func.max(ranked.c.step).label("high"),
+                    )
+                    .where(ranked.c.rank <= count)
+                    .group_by(ranked.c.turn_id)
+                    .subquery()
+                )
+                for row, high in await session.execute(
+                    select(ChatTurnStepEventRow, bounds.c.high)
+                    .join(
+                        bounds,
+                        and_(turn == bounds.c.turn_id, step >= bounds.c.low),
+                    )
+                    .order_by(turn, ChatTurnStepEventRow.sequence)
+                ):
+                    grouped.setdefault(row.turn_id, (int(high), []))[1].append(row)
+        for turn_id, (high, rows) in grouped.items():
+            by_sequence = {row.sequence: row for row in rows}
+            latest: dict[int, ChatTurnStepEventRow] = {}
+            for row in rows:
+                latest[row.step] = row
+            found[turn_id] = (
+                high + 1,
+                [
+                    self._resolved(row.payload, by_sequence)
+                    for row in sorted(latest.values(), key=lambda row: row.sequence)
+                ],
+            )
+        return found
 
     async def tool_call_ids(self, turn: ChatTurn) -> list[str]:
         ids = [

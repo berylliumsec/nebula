@@ -1091,6 +1091,13 @@ def _update_of(items: Iterable[DeliveryItem]) -> ParentUpdate:
     return update
 
 
+class _Unread:
+    """Marks an argument the caller did not read."""
+
+
+_UNREAD = _Unread()
+
+
 class SubagentService:
     """Start, observe, message, stop and deliver provider-chat subagents."""
 
@@ -1255,6 +1262,69 @@ class SubagentService:
             and record.result_message_id is not None
         )
 
+    @staticmethod
+    def _finished_steps_key(record: ChatSubagent) -> tuple[str, str, str] | None:
+        """The step cache key of a finished round, None while it may change."""
+
+        # An interrupted round may still be recovering, and so still working.
+        if (
+            not record.child_turn_id
+            or record.status not in CHAT_SUBAGENT_TERMINAL_STATUSES
+            or record.status == ChatSubagentStatus.INTERRUPTED
+        ):
+            return None
+        return (
+            record.child_turn_id,
+            record.status.value,
+            record.finished_at.isoformat() if record.finished_at else "",
+        )
+
+    def _cached_steps(
+        self, record: ChatSubagent
+    ) -> tuple[int, list[dict[str, Any]]] | None:
+        key = self._finished_steps_key(record)
+        if key is None or key not in self._finished_steps:
+            return None
+        self._finished_steps.move_to_end(key)
+        return self._finished_steps[key]
+
+    async def _steps_from_tail(
+        self,
+        record: ChatSubagent,
+        turn: ChatTurn | None,
+        tail: tuple[int, list[dict[str, Any]]] | None,
+        child_turn: ChatTurn | None | _Unread = _UNREAD,
+    ) -> tuple[int, list[dict[str, Any]]]:
+        """``_steps`` once the end of the round's ledger has been read.
+
+        ``child_turn`` is the round's turn when the caller already read it.
+        """
+
+        if tail is None:
+            # No ledger rows: a turn from before the ledger keeps its steps
+            # on itself, and a turn without tool steps has none.
+            if turn is None:
+                turn = (
+                    (await self._child_turn(record))
+                    if isinstance(child_turn, _Unread)
+                    else child_turn
+                )
+            history = (
+                (await self.chat._turn_history(turn))
+                # With no ledger rows, a turn that kept no steps has none.
+                if turn is not None and turn.tool_history
+                else []
+            )
+            tail = (turn.next_step if turn is not None else 0, history[-RECENT_STEPS:])
+        elif turn is not None:
+            tail = (turn.next_step, tail[1])
+        key = self._finished_steps_key(record)
+        if key is not None:
+            self._finished_steps[key] = tail
+            while len(self._finished_steps) > FINISHED_STEP_CACHE:
+                self._finished_steps.popitem(last=False)
+        return tail
+
     async def _steps(
         self, record: ChatSubagent, turn: ChatTurn | None = None
     ) -> tuple[int, list[dict[str, Any]]]:
@@ -1267,34 +1337,54 @@ class SubagentService:
 
         if not record.child_turn_id:
             return 0, []
-        # An interrupted round may still be recovering, and so still working.
-        key = (
-            (
-                record.child_turn_id,
-                record.status.value,
-                record.finished_at.isoformat() if record.finished_at else "",
-            )
-            if record.status in CHAT_SUBAGENT_TERMINAL_STATUSES
-            and record.status != ChatSubagentStatus.INTERRUPTED
-            else None
-        )
-        if key is not None and key in self._finished_steps:
-            self._finished_steps.move_to_end(key)
-            return self._finished_steps[key]
+        cached = self._cached_steps(record)
+        if cached is not None:
+            return cached
         tail = await self.chat.turn_ledger.tail(record.child_turn_id, RECENT_STEPS)
-        if tail is None:
-            # No ledger rows: a turn from before the ledger keeps its steps
-            # on itself, and a turn without tool steps has none.
-            turn = turn or (await self._child_turn(record))
-            history = (await self.chat._turn_history(turn)) if turn is not None else []
-            tail = (turn.next_step if turn is not None else 0, history[-RECENT_STEPS:])
-        elif turn is not None:
-            tail = (turn.next_step, tail[1])
-        if key is not None:
-            self._finished_steps[key] = tail
-            while len(self._finished_steps) > FINISHED_STEP_CACHE:
-                self._finished_steps.popitem(last=False)
-        return tail
+        return await self._steps_from_tail(record, turn, tail)
+
+    @staticmethod
+    def _overlays_child_turn(record: ChatSubagent) -> bool:
+        """Whether the view reads the child turn: a running or interrupted round."""
+
+        return record.status in {
+            ChatSubagentStatus.RUNNING,
+            ChatSubagentStatus.INTERRUPTED,
+        }
+
+    @staticmethod
+    def _shows_approval_and_question(
+        record: ChatSubagent, turn: ChatTurn | None
+    ) -> bool:
+        return record.status == ChatSubagentStatus.RUNNING and turn is not None
+
+    @staticmethod
+    def _waiting_approval_id(record: ChatSubagent, turn: ChatTurn | None) -> str | None:
+        if (
+            SubagentService._shows_approval_and_question(record, turn)
+            and turn is not None
+            and turn.status == ChatTurnStatus.WAITING_APPROVAL
+            and turn.approval_id
+        ):
+            return turn.approval_id
+        return None
+
+    @staticmethod
+    def _open_question_of(
+        messages: Iterable[ChatSubagentMessage],
+    ) -> ChatSubagentMessage | None:
+        for message in reversed(list(messages)):
+            if message.awaiting_reply:
+                return message
+        return None
+
+    async def _pending_approval(self, approval_id: str) -> Approval | None:
+        try:
+            return await self.store.get(Approval, approval_id)
+        except (
+            NotFoundError
+        ):  # diagnostic-expected: approval deleted; the view reports it as pending
+            return None
 
     async def view(self, record: ChatSubagent) -> dict[str, Any]:
         """Return the operator-facing state, overlaying the live child turn.
@@ -1305,11 +1395,176 @@ class SubagentService:
 
         turn = (
             (await self._child_turn(record))
-            if record.status
-            in {ChatSubagentStatus.RUNNING, ChatSubagentStatus.INTERRUPTED}
+            if self._overlays_child_turn(record)
             else None
         )
-        step_count, steps = await self._steps(record, turn)
+        steps = await self._steps(record, turn)
+        approval_id = self._waiting_approval_id(record, turn)
+        approval = (
+            (await self._pending_approval(approval_id))
+            if approval_id is not None
+            else None
+        )
+        question = (
+            (await self.open_question(record.id))
+            if self._shows_approval_and_question(record, turn)
+            else None
+        )
+        child: ChatSession | None = None
+        if record.model is None:
+            # Records from before children could run on another model.
+            try:
+                child = await self.store.get(ChatSession, record.child_session_id)
+            except NotFoundError:  # diagnostic-expected: child conversation deleted; the view omits its model
+                child = None
+        return self._render_view(record, turn, steps, approval, question, child)
+
+    async def views(self, records: Sequence[ChatSubagent]) -> list[dict[str, Any]]:
+        """``view`` of each record, with what they need read in a few queries.
+
+        The subagent rail polls a conversation's whole list while a response
+        runs; reading each record's child turn, ledger tail, approval, question
+        and child conversation separately cost several transactions per
+        subagent. The views are the ones ``view`` returns for the same data.
+        """
+
+        live = [
+            record
+            for record in records
+            if self._overlays_child_turn(record) and record.child_turn_id
+        ]
+        turns = await self.store.get_many(
+            ChatTurn, [str(record.child_turn_id) for record in live]
+        )
+
+        def turn_of(record: ChatSubagent) -> ChatTurn | None:
+            if not self._overlays_child_turn(record) or not record.child_turn_id:
+                return None
+            return turns.get(record.child_turn_id)
+
+        steps: dict[str, tuple[int, list[dict[str, Any]]]] = {}
+        unread: list[ChatSubagent] = []
+        for record in records:
+            if not record.child_turn_id:
+                steps[record.id] = (0, [])
+                continue
+            cached = self._cached_steps(record)
+            if cached is not None:
+                steps[record.id] = cached
+            else:
+                unread.append(record)
+        tails = await self.chat.turn_ledger.tails(
+            [str(record.child_turn_id) for record in unread], RECENT_STEPS
+        )
+        # A round with no ledger rows is described by its turn.
+        turns.update(
+            await self.store.get_many(
+                ChatTurn,
+                [
+                    str(record.child_turn_id)
+                    for record in unread
+                    if record.child_turn_id not in tails
+                    and record.child_turn_id not in turns
+                ],
+            )
+        )
+        for record in unread:
+            steps[record.id] = await self._steps_from_tail(
+                record,
+                turn_of(record),
+                tails.get(str(record.child_turn_id)),
+                turns.get(str(record.child_turn_id)),
+            )
+
+        approvals = await self.store.get_many(
+            Approval,
+            [
+                approval_id
+                for record in records
+                if (approval_id := self._waiting_approval_id(record, turn_of(record)))
+                is not None
+            ],
+        )
+        asking = [
+            record.id
+            for record in records
+            if self._shows_approval_and_question(record, turn_of(record))
+        ]
+        messages: dict[str, list[ChatSubagentMessage]] = {}
+        if asking:
+            for message in await self.store.find_entities(
+                ChatSubagentMessage,
+                {
+                    "subagent_id": asking,
+                    "direction": ChatSubagentMessageDirection.TO_PARENT.value,
+                },
+            ):
+                messages.setdefault(message.subagent_id, []).append(message)
+        children = await self.store.get_many(
+            ChatSession,
+            [record.child_session_id for record in records if record.model is None],
+        )
+        views: list[dict[str, Any]] = []
+        for record in records:
+            turn = turn_of(record)
+            approval_id = self._waiting_approval_id(record, turn)
+            views.append(
+                self._render_view(
+                    record,
+                    turn,
+                    steps[record.id],
+                    approvals.get(approval_id) if approval_id is not None else None,
+                    self._open_question_of(messages.get(record.id, ()))
+                    if self._shows_approval_and_question(record, turn)
+                    else None,
+                    children.get(record.child_session_id)
+                    if record.model is None
+                    else None,
+                )
+            )
+        return views
+
+    async def listing_version(self, parent_session_id: str) -> str | None:
+        """A validator for this conversation's list, read without the records.
+
+        Only a list whose every subagent finished (not interrupted) with a
+        recorded model has one: its views follow from the records alone, so
+        the same record revisions give the same list. Anything still running
+        changes its elapsed time on every read, and returns None.
+        """
+
+        versions = await self.store.find_entity_versions(
+            ChatSubagent,
+            {"parent_session_id": parent_session_id},
+            ("status", "model"),
+        )
+        settled = {
+            status.value
+            for status in CHAT_SUBAGENT_TERMINAL_STATUSES
+            if status != ChatSubagentStatus.INTERRUPTED
+        }
+        if any(
+            status not in settled or model is None for _, _, (status, model) in versions
+        ):
+            return None
+        digest = hashlib.sha256(
+            json.dumps(
+                [parent_session_id, sorted([item[0], item[1]] for item in versions)],
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest()[:32]
+        return f'"subagents-v-{digest}"'
+
+    @staticmethod
+    def _render_view(
+        record: ChatSubagent,
+        turn: ChatTurn | None,
+        step_tail: tuple[int, list[dict[str, Any]]],
+        pending: Approval | None,
+        open_question: ChatSubagentMessage | None,
+        child: ChatSession | None,
+    ) -> dict[str, Any]:
+        step_count, steps = step_tail
         recent = [
             {
                 "tool": str(entry.get("name") or ""),
@@ -1325,10 +1580,6 @@ class SubagentService:
         if record.status == ChatSubagentStatus.RUNNING and turn is not None:
             if turn.status == ChatTurnStatus.WAITING_APPROVAL and turn.approval_id:
                 state = "waiting_approval"
-                try:
-                    pending = await self.store.get(Approval, turn.approval_id)
-                except NotFoundError:  # diagnostic-expected: approval deleted; the view reports it as pending
-                    pending = None
                 pending_entry = steps[-1] if steps else {}
                 approval = {
                     "id": turn.approval_id,
@@ -1338,7 +1589,6 @@ class SubagentService:
                     "risk_class": pending.risk_class.value if pending else None,
                     "rationale": pending.policy_rationale if pending else None,
                 }
-            open_question = await self.open_question(record.id)
             if open_question is not None:
                 question = {"id": open_question.id, "content": open_question.content}
         usage = (
@@ -1348,13 +1598,9 @@ class SubagentService:
         )
         finished = record.finished_at or utc_now()
         provider_profile_id, model = record.provider_profile_id, record.model
-        if model is None:
+        if model is None and child is not None:
             # Records from before children could run on another model.
-            try:
-                child = await self.store.get(ChatSession, record.child_session_id)
-                provider_profile_id, model = child.provider_profile_id, child.model
-            except NotFoundError:  # diagnostic-expected: child conversation deleted; the view omits its model
-                pass
+            provider_profile_id, model = child.provider_profile_id, child.model
         return {
             "id": record.id,
             "name": record.name,
