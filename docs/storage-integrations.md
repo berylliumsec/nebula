@@ -16,7 +16,10 @@ automatically change storage.
    disabled. Enable the source, then send its inventory and reports.
 3. Open the global **Storage** page. A warning, critical, or unavailable report
    opens one incident and queues one assistant conversation. Worsening reports
-   enter the same conversation; healthy reports resolve the incident. A stale
+   enter the same conversation. A report worsens an incident when its state is
+   more severe, or when the volume has lost half the free space it had when it
+   last woke the assistant; space that recovers in between raises that mark.
+   Healthy reports resolve the incident. A stale
    volume keeps its last state and displays the stale marker.
    Butler hears it too. Each opened or worsened incident becomes an open
    Butler incident and an immediate `storage.incident_reported` signal in the

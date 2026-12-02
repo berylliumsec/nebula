@@ -5604,6 +5604,9 @@ class StorageIncident(Entity):
     dispatch_status: Literal["pending", "queued", "failed"] = "pending"
     dispatch_error: str | None = Field(default=None, max_length=1000)
     callback_error: str | None = Field(default=None, max_length=1000)
+    # Free bytes when Butler was last woken, raised as space recovers. A
+    # volume that stays at one level wakes Butler again once it loses half.
+    wake_free_bytes: int | None = Field(default=None, ge=0)
 
 
 class StorageEventReceipt(Entity):

@@ -63,6 +63,21 @@ MAX_CALLBACK_BYTES = 64 * 1024
 # One bound for a whole callback exchange, not each socket operation.
 CALLBACK_DEADLINE_SECONDS = 15.0
 SEVERITY = {"healthy": 0, "warning": 1, "critical": 2, "unavailable": 3}
+
+
+def _lost_half_since_wake(wake_free_bytes: int | None, free_bytes: int | None) -> bool:
+    """Whether an open volume has lost half its free space since Butler last looked.
+
+    A volume can stay at one severity while it drains to empty. Halving wakes
+    Butler more often as the volume nears full.
+    """
+
+    if not wake_free_bytes or free_bytes is None:
+        # An empty volume already woke Butler on its way down.
+        return False
+    return free_bytes * 2 <= wake_free_bytes
+
+
 _SOURCE_GONE = "The storage source no longer exists; this alert cannot be dispatched"
 # Pending dispatches are read in pages of this size.
 DISPATCH_PAGE = 100
@@ -533,22 +548,32 @@ class StorageIntegrationService:
                             opened_at=event.observed_at,
                             last_observed_at=event.observed_at,
                             chat_session_id=chat_id,
+                            wake_free_bytes=event.free_bytes,
                         )
                         (await tx.add(incident))
                         dispatch_needed = True
                     else:
-                        dispatch_needed = (
-                            SEVERITY[event.state] > SEVERITY[incident.state]
+                        dispatch_needed = SEVERITY[event.state] > SEVERITY[
+                            incident.state
+                        ] or _lost_half_since_wake(
+                            incident.wake_free_bytes, event.free_bytes
                         )
-                        (
-                            await tx.update(
-                                StorageIncident,
-                                incident.id,
-                                {
-                                    "state": event.state,
-                                    "last_observed_at": event.observed_at,
-                                },
+                        if dispatch_needed or event.free_bytes is None:
+                            wake_free_bytes = event.free_bytes
+                        else:
+                            # Recovered space raises the mark, so a volume that
+                            # was cleaned and then refills wakes Butler again.
+                            wake_free_bytes = max(
+                                incident.wake_free_bytes or 0, event.free_bytes
                             )
+                        incident = await tx.update(
+                            StorageIncident,
+                            incident.id,
+                            {
+                                "state": event.state,
+                                "last_observed_at": event.observed_at,
+                                "wake_free_bytes": wake_free_bytes,
+                            },
                         )
                     if dispatch_needed:
                         from .butler_oversight import record_storage_incident
