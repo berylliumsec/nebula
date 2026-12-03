@@ -17,6 +17,7 @@ from nebula.v3.domain import (
     ProviderProfile,
 )
 from nebula.v3.storage import NebulaStore, ConflictError
+from tests.v3.test_runtime_coordination import location as location
 
 
 async def setup_queue(tmp_path):
@@ -1118,3 +1119,108 @@ async def test_send_now_moves_a_waiting_follow_up_first_and_resumes(tmp_path):
                 ),
             )
         )
+
+
+async def test_postgres_follow_up_scan_reads_only_actionable_queue_revisions(location):
+    from sqlalchemy import event, insert, text
+
+    from nebula.v3.database import Database, EntityRow
+    from nebula.v3.database_pool import PoolSettings
+    from nebula.v3.execution_scope import READ_ONLY_OPTION
+    from nebula.v3.runtime_coordination import RuntimeCoordination
+
+    options = PoolSettings(5, 12, 2, 5)
+    host = Database(location, pool_settings=options)
+    if host.engine.dialect.name != "postgresql":
+        await host.dispose()
+        pytest.skip("PostgreSQL actionable-queue index")
+    worker = Database(
+        location, bootstrap=False, pool_settings=options, execution_runtime_id="worker"
+    )
+    store = NebulaStore(worker)
+    host_store = NebulaStore(host)
+    try:
+        await host_store.create(Engagement(id="p", name="Follow-up project"))
+        coordinator = RuntimeCoordination(host)
+        await coordinator.register_runtime("worker", "fixture")
+        await coordinator.claim_project("p", "worker")
+
+        def queue(key, statuses, *, paused=False):
+            return ChatQueue(
+                id=key,
+                session_id=key,
+                engagement_id="p",
+                items=statuses,
+                paused=paused,
+            )
+
+        queued = {"status": "queued"}
+        review = {"status": "needs_review"}
+        queues = [
+            queue(f"settled-{i}", [{"status": "complete"}]) for i in range(1300)
+        ] + [
+            queue("paused", [queued], paused=True),
+            queue("review-first", [review, queued]),
+            queue("ready", [queued, review]),
+            queue("escaped-text", [{**queued, "request": {"content": "\x00"}}]),
+            queue("linked-review", [{**review, "turn_id": "turn"}], paused=True),
+            queue("claiming", [{"status": "claiming"}], paused=True),
+            queue("sending", [{"status": "sending"}], paused=True),
+        ]
+        # Old writers know only the normal entity envelope.
+        async with host.session() as session:
+            await session.execute(
+                insert(EntityRow.__table__),
+                [
+                    dict(
+                        id=item.id,
+                        engagement_id=item.engagement_id,
+                        kind=item.entity_kind,
+                        payload=item.model_dump(mode="json"),
+                        revision=item.revision,
+                        created_at=item.created_at,
+                        updated_at=item.updated_at,
+                    )
+                    for item in queues
+                ],
+            )
+            await session.execute(text("ANALYZE entities"))
+
+        await worker.initialize()
+        scanned = []
+
+        def observe(connection, _cursor, statement, parameters, _context, _many):
+            if "nebula_chat_queue_has_work" in statement:
+                assert connection.get_execution_options()[READ_ONLY_OPTION] is True
+                scanned.append((statement, parameters))
+
+        event.listen(worker.engine.sync_engine, "before_cursor_execute", observe)
+        service = ChatQueueService(store, None, None)
+        found = await service.queues(skip_dormant=True)
+        assert {item.id for item in found} == {
+            "claiming",
+            "escaped-text",
+            "linked-review",
+            "ready",
+            "sending",
+        }
+
+        # A parked entry is skipped until an older writer bumps its revision.
+        service._parked["ready"] = (1, "ready")
+        assert "ready" not in {
+            item.id for item in await service.queues(skip_dormant=True)
+        }
+        await host_store.update(
+            ChatQueue, "ready", {"items": [queued]}, expected_revision=1
+        )
+        assert "ready" in {item.id for item in await service.queues(skip_dormant=True)}
+
+        async with host.connection() as connection:
+            statement, parameters = scanned[0]
+            plan = await connection.exec_driver_sql("EXPLAIN " + statement, parameters)
+            assert "ix_entities_chat_queues_actionable" in "\n".join(plan.scalars())
+    finally:
+        await store.event_history.close()
+        await host_store.event_history.close()
+        await worker.dispose()
+        await host.dispose()
