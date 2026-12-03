@@ -8,14 +8,22 @@ from tests.v3.async_test_support import (
 )
 
 import asyncio
+import ipaddress
+import secrets
+import socket
 from collections.abc import AsyncIterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
+import uvicorn
 
+from nebula.v3.api import create_app
 from nebula.v3.chat import ChatService
 from nebula.v3.chat_assistant_config import chat_assistant_config
+from nebula.v3.chat_goals import ChatGoalService, GoalConversationCreate
 from nebula.v3.credentials import CredentialStore
 from nebula.v3.domain import (
     AssistantDefaults,
@@ -41,7 +49,9 @@ from nebula.v3.harnesses import (
     HarnessRuntimeService,
     HarnessTurnFailedError,
     _claude_turn_failure,
+    _harness_goal_retryable_failure,
 )
+from nebula.v3.recovery_markers import GOAL_PROVIDER_RETRY
 from nebula.v3.storage import NebulaStore
 
 CODEX_MODEL = "gpt-6-sol"
@@ -273,16 +283,10 @@ async def test_codex_usage_limit_continues_on_claude_sonnet(tmp_path):
 
 def _claude_limit() -> BaseException:
     return _claude_turn_failure(
-        type(
-            "Result",
-            (),
-            {
-                "is_error": True,
-                "subtype": "success",
-                "result": "You've hit your limit · resets 3pm",
-                "errors": None,
-            },
-        )()
+        SimpleNamespace(
+            result="You've hit your weekly limit · resets Dec 5, 7am (UTC) · out of usage credits",
+            api_error_status=429,
+        )
     )
 
 
@@ -341,20 +345,19 @@ async def test_claude_limit_with_no_other_claude_account_stays_off_codex(tmp_pat
         await env.close()
 
 
-def test_claude_plan_limit_text_is_spent_quota():
+@pytest.mark.parametrize(
+    ("message", "status"),
+    [
+        ("You've hit your limit · resets 3pm (America/New_York)", None),
+        ("You've hit your weekly limit · resets Dec 5, 7am (UTC)", 429),
+    ],
+)
+def test_claude_plan_limit_text_is_spent_quota(message, status):
     failure = _claude_turn_failure(
-        type(
-            "Result",
-            (),
-            {
-                "is_error": True,
-                "subtype": "success",
-                "result": "You've hit your limit · resets 3pm (America/New_York)",
-                "errors": None,
-            },
-        )()
+        SimpleNamespace(result=message, api_error_status=status)
     )
     assert failure.reason_code == "quota_exhausted"
+    assert not _harness_goal_retryable_failure(failure)
 
 
 def test_claude_workspace_out_of_credits_is_spent_quota():
@@ -371,6 +374,91 @@ def test_claude_workspace_out_of_credits_is_spent_quota():
         )()
     )
     assert failure.reason_code == "quota_exhausted"
+
+
+def test_claude_transient_429_remains_retryable():
+    failure = _claude_turn_failure(
+        SimpleNamespace(
+            result="Too many requests. Try again shortly.", api_error_status=429
+        )
+    )
+    assert failure.reason_code == "rate_limited"
+    assert _harness_goal_retryable_failure(failure)
+
+
+@pytest.mark.anyio
+async def test_claude_weekly_quota_pauses_goal_on_lan_core(tmp_path):
+    token = secrets.token_urlsafe(32)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.connect(("192.0.2.1", 9))
+        host = probe.getsockname()[0]
+    assert not ipaddress.ip_address(host).is_loopback
+    env = await _env(tmp_path)
+    claude = env.adapters[HarnessKind.CLAUDE_AGENT_SDK]
+    claude.failures.append(_claude_limit())
+    created = await ChatGoalService(env.store, env.runtime).create_conversation(
+        GoalConversationCreate(
+            engagement_id="project",
+            backend=ChatBackend.HARNESS,
+            harness_profile_id="claude",
+            model=CLAUDE_MODEL,
+            tools_enabled=False,
+            objective="Summarize the fixture notes",
+            completion_criteria=["The summary is saved"],
+        )
+    )
+    app = create_app(
+        env.store,
+        auth_token=token,
+        harness_runtime_service=env.runtime,
+        execution_data_root=tmp_path,
+    )
+    with socket.socket() as listener:
+        listener.bind((host, 0))
+        listener.listen()
+        origin = f"http://{host}:{listener.getsockname()[1]}"
+        server = uvicorn.Server(uvicorn.Config(app, log_level="error"))
+        serving = asyncio.create_task(server.serve(sockets=[listener]))
+        try:
+            async with asyncio.timeout(15):
+                while not server.started:
+                    if serving.done():
+                        await serving
+                        pytest.fail("Synthetic LAN Core did not start")
+                    await asyncio.sleep(0.01)
+            path = f"/api/v1/chat/sessions/{created.session.id}/goal"
+            async with httpx.AsyncClient(base_url=origin, trust_env=False) as client:
+                assert (await client.get(path)).status_code == 401
+                headers = {"Authorization": f"Bearer {token}"}
+                started = await client.post(
+                    f"{path}/actions",
+                    headers=headers,
+                    json={
+                        "action": "start",
+                        "expected_revision": created.goal.revision,
+                    },
+                )
+                assert started.status_code == 200, started.text
+                await env.settled()
+                assert await env.runtime.reconcile_idle_running_goals() == []
+                assert await env.runtime.reconcile_idle_running_goals() == []
+                refreshed = await client.get(path, headers=headers)
+                assert refreshed.status_code == 200, refreshed.text
+                goal = refreshed.json()
+                assert goal["status"] == "paused"
+                assert "weekly limit" in goal["blocked_reason"]
+                assert GOAL_PROVIDER_RETRY not in goal["metadata"]
+            [turn] = await env.store.list_session_entities(ChatTurn, created.session.id)
+            harness_turn = await env.store.get(HarnessTurn, turn.harness_turn_id)
+            assert (
+                harness_turn.metadata["diagnostic"]["reason_code"] == "quota_exhausted"
+            )
+            assert len(claude.turns) == 1
+            print(f"Disposable authenticated LAN Core: {origin}")
+        finally:
+            server.should_exit = True
+            await asyncio.wait_for(serving, timeout=15)
+            await env.close()
 
 
 @pytest.mark.anyio
