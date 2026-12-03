@@ -17,12 +17,14 @@ from nebula.v3.database import Database, EntityRow, ProjectHandoffRow
 from nebula.v3.database_pool import PoolSettings
 from nebula.v3.domain import (
     ChatTurn,
+    ChatTurnStatus,
     Engagement,
     OperationEvent,
     ProviderProfile,
     utc_now,
 )
 from nebula.v3.execution_scope import ReadOnlyExecutionWrite, execution_context
+from nebula.v3.provider_scheduler import ProviderScheduler
 from nebula.v3.runtime_coordination import (
     CoordinationConflict,
     LeaseLost,
@@ -807,6 +809,176 @@ async def test_a_read_only_read_runs_while_its_runtime_holds_a_write(fleet):
                 read = await alpha.get(Engagement, "alpha")
         assert read.description != "open"
     assert (await control.get(Engagement, "alpha")).description == "open"
+
+
+async def test_turn_history_reads_committed_steps_while_a_writer_is_open(fleet):
+    from nebula.v3.chat_turn_ledger import ChatTurnLedger
+
+    control, _, runtimes, leases = fleet
+    alpha = runtimes["alpha"]
+    lease = leases["alpha"]
+    turn = await control.create(
+        ChatTurn(
+            engagement_id="alpha",
+            session_id="synthetic-chat",
+            provider_profile_id="shared-a",
+            model="model-a",
+        )
+    )
+    ledger = ChatTurnLedger(alpha.database)
+    first = {"step": 0, "name": "first", "status": "complete"}
+    second = {"step": 1, "name": "second", "status": "complete"}
+
+    async def append_second(_transaction):
+        assert await ledger.append(turn.id, second) == 2
+
+    with execution_context(lease):
+        assert await ledger.append(turn.id, first) == 1
+        async with _held(alpha, lease, append_second):
+            async with asyncio.timeout(2):
+                assert await ledger.history_snapshot(turn) == (1, [first])
+        assert await ledger.history_snapshot(turn) == (2, [first, second])
+
+
+@pytest.mark.parametrize("operator_rename", [False, True])
+async def test_conversation_naming_reads_bypass_writer_lock(
+    fleet, monkeypatch, operator_rename
+):
+    from unittest.mock import AsyncMock
+
+    from nebula.v3.chat import ChatService, PreparedChat
+    from nebula.v3.domain import ChatMessage, ChatSession
+    from nebula.v3.providers import ModelProvider, ModelRequest, ModelResponse
+
+    control, _, runtimes, leases = fleet
+    alpha = runtimes["alpha"]
+    lease = leases["alpha"]
+    session = await control.create(
+        ChatSession(
+            engagement_id="alpha",
+            title="Fallback title",
+            provider_profile_id="shared-a",
+            model="model-a",
+        )
+    )
+    await control.create(
+        ChatMessage(
+            engagement_id="alpha",
+            session_id=session.id,
+            sequence=1,
+            role="user",
+            content="Review the synthetic document.",
+        )
+    )
+    provider = AsyncMock(spec=ModelProvider)
+    provider.complete.return_value = ModelResponse(
+        provider_id="shared-a", model="model-a", text="Synthetic Document Review"
+    )
+    prepared = PreparedChat(
+        provider=provider,
+        provider_profile=await control.get(ProviderProfile, "shared-a"),
+        model_request=ModelRequest(messages=[]),
+        resolved_model="model-a",
+        citations=[],
+        engagement_id="alpha",
+        session=session,
+        pending_session=None,
+        stored_messages=[],
+        new_messages=[],
+    )
+    service = ChatService(alpha)
+    saving = asyncio.Event()
+    update_session = alpha.update
+
+    async def observe_save(*args, **kwargs):
+        saving.set()
+        return await update_session(*args, **kwargs)
+
+    monkeypatch.setattr(alpha, "update", observe_save)
+    changes = {"metadata": {"updated_elsewhere": True}}
+    if operator_rename:
+        changes["title"] = "Operator title"
+        changes["metadata"]["initial_title_state"] = "operator"
+
+    async def change_session(transaction):
+        await transaction.update(ChatSession, session.id, changes)
+
+    try:
+        with execution_context(lease):
+            async with _held(alpha, lease, change_session) as holder:
+                async with asyncio.timeout(2):
+                    await service._start_initial_naming(prepared)
+                    await saving.wait()
+                    naming = next(iter(service._naming_tasks))
+                    await _until_blocked(control, holder, "advisory", naming)
+            await asyncio.wait_for(naming, SETTLE)
+    finally:
+        await service.shutdown()
+
+    provider.complete.assert_awaited_once()
+    request = provider.complete.await_args.args[0]
+    assert "Review the synthetic document." in request.messages[0].content
+    saved = await control.get(ChatSession, session.id)
+    assert saved.metadata["updated_elsewhere"] is True
+    assert saved.title == (
+        "Operator title" if operator_rename else "Synthetic Document Review"
+    )
+    assert saved.metadata["initial_title_state"] == (
+        "operator" if operator_rename else "generated"
+    )
+
+
+@pytest.mark.parametrize("operation", ["queue_position", "admission_preflight"])
+async def test_provider_queue_reads_run_during_an_open_write(
+    fleet, monkeypatch, operation
+):
+    control, _, runtimes, leases = fleet
+    alpha = runtimes["alpha"]
+    lease = leases["alpha"]
+    turn = await control.create(
+        ChatTurn(
+            engagement_id="alpha",
+            session_id="synthetic-chat",
+            provider_profile_id="shared-a",
+            model="model-a",
+            status=ChatTurnStatus.QUEUED,
+        )
+    )
+    scheduler = ProviderScheduler(alpha, worker_id=lease.runtime_id)
+    preflight_done = asyncio.Event()
+    commit = scheduler._commit_admission
+
+    async def observe_commit(*args):
+        preflight_done.set()
+        return await commit(*args)
+
+    if operation == "admission_preflight":
+        monkeypatch.setattr(scheduler, "_commit_admission", observe_commit)
+
+    with execution_context(lease):
+        await scheduler.enqueue(turn)
+        pending = None
+        try:
+            async with _held(alpha, lease, _rename("alpha", "open")) as holder:
+                async with asyncio.timeout(2):
+                    if operation == "queue_position":
+                        assert await scheduler.position(turn.id) == 1
+                    else:
+                        pending = asyncio.create_task(scheduler.admit(turn.id))
+                        await preflight_done.wait()
+                        await _until_blocked(control, holder, "advisory", pending)
+            if pending is not None:
+                admission = await asyncio.wait_for(pending, SETTLE)
+                try:
+                    assert (await control.get(ChatTurn, turn.id)).status == (
+                        ChatTurnStatus.ROUTING
+                    )
+                finally:
+                    await admission.release(turn.id)
+        finally:
+            if pending is not None and not pending.done():
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
 
 
 async def test_a_write_in_a_read_only_scope_is_refused(fleet, location):

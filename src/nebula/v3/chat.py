@@ -3529,7 +3529,8 @@ class ChatService:
         if not session_id:
             return
         try:
-            (await self.store.get(ChatSession, session_id))
+            with self.store.database.read_only():
+                await self.store.get(ChatSession, session_id)
         except NotFoundError:  # diagnostic-expected: a pending new session is not durable until completion persistence
             return
         self.start_optional_naming(
@@ -20195,17 +20196,16 @@ class ChatService:
         session_id = self._session_id(prepared)
         if not session_id or not prepared.engagement_id:
             return
-        session = await self.store.get(ChatSession, session_id)
         from .chat_naming import should_name, substantive_prompt
 
-        if not should_name(session):
-            return
+        database = self.store.database
+        with database.read_only():
+            session = await self.store.get(ChatSession, session_id)
+            if not should_name(session):
+                return
+            messages = await self.session_messages(session_id)
         first_prompt = substantive_prompt(
-            [
-                message.content
-                for message in await self.session_messages(session_id)
-                if message.role == ChatRole.USER
-            ]
+            [message.content for message in messages if message.role == ChatRole.USER]
         )
         if not first_prompt:
             return
@@ -20262,7 +20262,8 @@ class ChatService:
                 "metadata": {**session.metadata, "initial_title_state": "failed"}
             }
         for _ in range(3):
-            latest = await self.store.get(ChatSession, session.id)
+            with database.read_only():
+                latest = await self.store.get(ChatSession, session.id)
             if not should_name(latest):
                 return
             try:
