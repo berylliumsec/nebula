@@ -14564,6 +14564,8 @@ class HarnessRuntimeService:
         try:
             goal = await goals.get(session_id)
             chat = await self.store.get(ChatSession, session_id)
+            if chat.metadata.get("butler_recovery_case_id"):
+                return None
             if (
                 chat.backend != ChatBackend.HARNESS
                 or goal.status != ChatGoalStatus.RUNNING
