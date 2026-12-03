@@ -168,12 +168,12 @@ def test_compatibility_requires_review_of_exact_migration_tree(tmp_path, monkeyp
 
 
 def test_compatibility_reviews_the_storage_open_row_indexes():
-    # 0051, 0055, 0056 and 0057 only add indexes (no column or payload change),
+    # 0051, 0055, 0056, 0057 and 0059 only add indexes (no payload change),
     # and 0058 only adds tables older releases never read, so the schema family
     # is unchanged and an older release can keep serving.
     compatibility = runtime_bundle.load_compatibility()
 
-    assert compatibility["migration_head"] == "0058_state_audit_observations"
+    assert compatibility["migration_head"] == "0059_subagent_message_lookup"
     assert compatibility["schema_family"] == 5
     assert compatibility["schema_min"] == 5
     assert compatibility["schema_max"] == 5

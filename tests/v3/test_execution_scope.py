@@ -39,6 +39,10 @@ from nebula.v3.domain import (
     ChatGoalStatus,
     ChatMessage,
     ChatSession,
+    ChatSubagent,
+    ChatSubagentMessage,
+    ChatSubagentMessageDirection,
+    ChatSubagentMessageStatus,
     ChatTurn,
     ChatTurnStatus,
     Engagement,
@@ -125,6 +129,65 @@ async def execution(location):
             await runtime.database.dispose()
         await control.event_history.close()
         await control.database.dispose()
+
+
+async def test_subagent_message_batch_and_wait_bypass_writer_lock(execution):
+    control, runtime, _, lease = execution
+    if runtime.database.engine.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL uses the runtime advisory lock")
+
+    for child_id in ("child-one", "child-two"):
+        await control.create(
+            ChatSubagent(
+                id=child_id,
+                engagement_id="mine",
+                parent_session_id="chat-mine",
+                parent_turn_id="turn-mine",
+                child_session_id=f"chat-{child_id}",
+                name=child_id,
+                task="Synthetic child",
+            )
+        )
+    incoming = ChatSubagentMessageDirection.TO_PARENT
+    outgoing = ChatSubagentMessageDirection.TO_CHILD
+    delivered = ChatSubagentMessageStatus.DELIVERED
+    for msg_id, project, child_id, direction, awaiting in (
+        ("closed", "mine", "child-one", incoming, False),
+        ("open", "mine", "child-two", incoming, True),
+        ("outgoing", "mine", "child-two", outgoing, False),
+        ("other-project", "other", "child-two", incoming, True),
+    ):
+        await control.create(
+            ChatSubagentMessage(
+                id=msg_id,
+                engagement_id=project,
+                subagent_id=child_id,
+                parent_session_id="chat-mine",
+                direction=direction,
+                status=delivered,
+                expects_reply=awaiting,
+                awaiting_reply=awaiting,
+                content="Synthetic message",
+            )
+        )
+
+    subagents = ChatService(runtime).subagents
+    await runtime.database.initialize()
+    with execution_context(lease):
+        async with control.database.session() as writer:
+            await writer.execute(
+                text(
+                    "SELECT pg_advisory_xact_lock(hashtext(current_schema()), "
+                    "hashtext('nebula:execution-runtime:v1:execution'))"
+                )
+            )
+            async with asyncio.timeout(3):
+                assert not await subagents.wait_satisfied(["child-one"], "all")
+                assert await subagents.wait_satisfied(["child-one", "child-two"], "all")
+                messages = await subagents.messages_for(
+                    ["child-one", "child-two"], incoming, delivered
+                )
+                assert [item.id for item in messages] == ["closed", "open"]
 
 
 async def test_existing_read_helpers_only_see_owned_projects(execution):
