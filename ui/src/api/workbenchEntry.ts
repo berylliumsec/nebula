@@ -38,7 +38,9 @@ export function startWorkbenchEntry(api: ApiClient, projectId: string, sessionId
     return {session, ...ready};
   });
   const summary = read.then(entry => entry.session);
-  void summary.catch(() => { /* A mounted Workbench owns lookup errors and retries. */ });
+  void summary.catch(() => {
+    // diagnostic-expected: the mounted Workbench handles lookup errors on the original promise.
+  });
   let available = true;
   return {
     api, projectId, sessionId, summary,

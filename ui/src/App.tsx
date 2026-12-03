@@ -160,8 +160,9 @@ function useWorkbenchEntry() {
   useEffect(() => {
     if (!initialChat || !projectId || !sessionId) return;
     // Start downloading the Workbench while the project boundary resolves.
-    // React's normal route loader owns any import error.
-    void loadSessionsPage().catch(() => undefined);
+    void loadSessionsPage().catch(() => {
+      // diagnostic-expected: the route's lazy loader reports any import error on render.
+    });
   }, [initialChat, projectId, sessionId]);
 
   useEffect(() => {
