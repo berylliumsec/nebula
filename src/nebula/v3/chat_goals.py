@@ -58,8 +58,6 @@ from .domain import (
     ChatQueue,
     ChatMessage,
     ChatRole,
-    ChatSubagent,
-    ChatSubagentStatus,
     ChatTurn,
     ChatTurnStatus,
     Engagement,
@@ -90,6 +88,7 @@ from .storage import (
     NotFoundError,
     RevisionConflict,
     StoreTransaction,
+    has_running_subagent_descendant,
 )
 from .skill_catalog import SkillSelection, SkillSnapshot
 
@@ -440,23 +439,14 @@ class ChatGoalService:
     async def has_working_subagents(self, session_id: str) -> bool:
         """Whether this conversation has a running child at any depth."""
 
-        project_id = (await self.store.get(ChatSession, session_id)).engagement_id
-        children_by_parent: dict[str, list[ChatSubagent]] = {}
-        for child in await self.store.find_entities(
-            ChatSubagent, {}, engagement_id=project_id
-        ):
-            children_by_parent.setdefault(child.parent_session_id, []).append(child)
-        pending = [session_id]
-        seen = {session_id}
-        while pending:
-            for child in children_by_parent.get(pending.pop(), []):
-                if child.status == ChatSubagentStatus.RUNNING:
-                    return True
-                if child.child_session_id in seen:
-                    raise ConflictError("subagent descendant chain is invalid")
-                seen.add(child.child_session_id)
-                pending.append(child.child_session_id)
-        return False
+        with self.store.database.read_only():
+            async with self.store.database.session() as database:
+                project_id = (
+                    await self.store.get(ChatSession, session_id)
+                ).engagement_id
+                return await has_running_subagent_descendant(
+                    database, project_id, session_id
+                )
 
     async def settle_active_time(self, session_id: str) -> None:
         """Bank or reopen active time after a conversation's work changed.

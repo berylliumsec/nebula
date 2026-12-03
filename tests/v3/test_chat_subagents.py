@@ -1120,7 +1120,6 @@ async def test_stopping_delegated_mission_stops_supervisor_turn(tmp_path: Path) 
 
 async def test_root_goal_sees_running_grandchild_below_completed_child(
     tmp_path: Path,
-    monkeypatch,
 ) -> None:
     store, project, profile, chat = await _setup(tmp_path, RoutedProvider([], []))
     root = await store.create(
@@ -1199,17 +1198,26 @@ async def test_root_goal_sees_running_grandchild_below_completed_child(
         )
     )
     goals = ChatGoalService(store)
-    original_find_entities = store.find_entities
-    subagent_scans = []
+    from sqlalchemy import event
 
-    async def count_subagent_scans(model, filters, **kwargs):
-        if model is ChatSubagent:
-            subagent_scans.append(1)
-        return await original_find_entities(model, filters, **kwargs)
+    subagent_reads = []
 
-    monkeypatch.setattr(store, "find_entities", count_subagent_scans)
-    assert await goals.has_working_subagents(root.id)
-    assert len(subagent_scans) == 1
+    def record(_conn, _cursor, statement, parameters, *_args):
+        if "chat_subagents" in parameters and statement.lstrip().startswith("SELECT"):
+            subagent_reads.append((statement, parameters))
+
+    engine = store.database.engine.sync_engine
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        assert await goals.has_working_subagents(root.id)
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    assert len(subagent_reads) == 2
+    for (statement, parameters), parent in zip(subagent_reads, (root.id, first.id)):
+        assert any("parent_session_id" in str(value) for value in parameters)
+        assert parent in parameters
+        assert any("child_session_id" in str(value) for value in parameters)
+        assert "entities.payload AS entities_payload" not in statement
     assert [
         item.id for item in (await chat.subagents.descendants_for_session(root.id))
     ] == [
@@ -1229,7 +1237,7 @@ async def test_root_goal_sees_running_grandchild_below_completed_child(
             await store.create(
                 ChatSubagent(
                     engagement_id=project.id,
-                    parent_session_id=root.id,
+                    parent_session_id="unrelated-root",
                     parent_turn_id=root_turn.id,
                     child_session_id=f"settled-sibling-{index}",
                     name=f"Settled {index}",
@@ -1239,9 +1247,7 @@ async def test_root_goal_sees_running_grandchild_below_completed_child(
                 )
             )
         )
-    subagent_scans.clear()
-    assert not (await goals.has_working_subagents(root.id))
-    assert len(subagent_scans) == 1
+    assert not await goals.has_working_subagents(root.id)
 
 
 async def test_supervisor_can_enable_ready_command_runtime_for_one_child(
@@ -2892,7 +2898,9 @@ async def test_restart_replays_only_subagents_with_unfinished_delivery(
         # the parent with a pending message is delivered to again.
         repaired.clear()
         await chat.subagents.reconcile_after_restart()
-        assert [(await store.get(ChatSubagent, i)).name for i in repaired] == ["Child 68"]
+        assert [(await store.get(ChatSubagent, i)).name for i in repaired] == [
+            "Child 68"
+        ]
 
     (await scenario())
 

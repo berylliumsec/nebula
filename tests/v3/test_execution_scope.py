@@ -34,6 +34,7 @@ from nebula.v3.database_pool import PoolSettings
 from nebula.v3.deployments import DeploymentCoordinator
 from nebula.v3.domain import (
     ChatGoal,
+    ChatGoalStatus,
     ChatMessage,
     ChatSession,
     ChatTurn,
@@ -799,6 +800,58 @@ async def test_worker_settles_only_its_projects_ended_admissions(
     }
     assert "Provider turn turn-mine is admitted or queued" not in blockers
     assert "Provider turn turn-mine-waiting is admitted or queued" in blockers
+
+
+async def test_idle_goal_observation_bypasses_writer_lock(execution):
+    from nebula.v3.idle_goal_reconcile import LeakedGoalClaims
+
+    control, runtime, _, lease = execution
+    if runtime.database.engine.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL uses the runtime advisory lock")
+    await control.create(
+        ChatSession(
+            id="chat-mine",
+            engagement_id="mine",
+            title="Idle goal",
+            provider_profile_id="provider",
+            model="inert",
+        )
+    )
+    goal = await control.create(
+        ChatGoal(
+            engagement_id="mine",
+            session_id="chat-mine",
+            status=ChatGoalStatus.RUNNING,
+            objective="Finish the synthetic task",
+            completion_criteria=["Task done"],
+        )
+    )
+    turn = await control.get(ChatTurn, "turn-mine")
+    await control.update(
+        ChatTurn,
+        turn.id,
+        {"status": ChatTurnStatus.FAILED, "goal_id": goal.id},
+        expected_revision=turn.revision,
+    )
+    chat = ChatService(runtime)
+    claims = LeakedGoalClaims(runtime)
+    await runtime.database.initialize()
+    with execution_context(lease):
+        async with control.database.session() as writer:
+            await writer.execute(
+                text(
+                    "SELECT pg_advisory_xact_lock(hashtext(current_schema()), "
+                    "hashtext('nebula:execution-runtime:v1:execution'))"
+                )
+            )
+            async with asyncio.timeout(3):
+                assert await claims.release() == []
+                assert await chat.reconcile_idle_running_goals() == []
+        assert await chat.reconcile_idle_running_goals() == [goal.id]
+
+    saved = await control.get(ChatGoal, goal.id)
+    assert saved.status == ChatGoalStatus.PAUSED
+    assert "ended failed" in saved.blocked_reason
 
 
 async def test_interrupted_worker_statements_keep_their_own_exception(execution):

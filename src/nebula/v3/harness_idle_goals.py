@@ -115,7 +115,9 @@ async def reconcile_idle_harness_goals(runtime: HarnessRuntimeService) -> list[s
     lease = current_execution_lease()
     observed: dict[str, tuple[int, str | None, int | None]] = {}
     actions = []
-    for goal, latest in await idle_harness_goal_candidates(runtime):
+    with runtime.store.database.read_only():
+        candidates = await idle_harness_goal_candidates(runtime)
+    for goal, latest in candidates:
         if goal.session_id in runtime._dispatching_goal_sessions:
             _count(runtime, "dispatching")
             continue
@@ -193,7 +195,9 @@ async def _continue_if_reports_owed(
 ) -> str | None:
     """Continue now a goal that owes posted reports; otherwise observe it."""
 
-    if await _owes_posted_reports(runtime, goal):
+    with runtime.store.database.read_only():
+        owes_reports = await _owes_posted_reports(runtime, goal)
+    if owes_reports:
         _count(runtime, "first_pass.posted_reports")
         return await _dispatch(runtime, goal, instruction, "continue")
     observe()
@@ -219,7 +223,9 @@ async def _retry(
 ) -> str | None:
     from .harnesses import is_held  # read at call time, as the runtime does
 
-    if await is_held(runtime.store, goal.engagement_id, goal.session_id):
+    with runtime.store.database.read_only():
+        held = await is_held(runtime.store, goal.engagement_id, goal.session_id)
+    if held:
         # The hold pauses the goal; its release resumes it.
         _count(runtime, "held")
         return None

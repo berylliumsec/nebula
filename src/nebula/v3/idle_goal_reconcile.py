@@ -54,20 +54,21 @@ class LeakedGoalClaims:
     async def release(self) -> list[str]:
         """Release the claims seen leaked on two passes; return their goal ids."""
 
-        claimed = [
-            goal
-            async for goal in self.store.iter_readable_entities(
-                ChatGoal, {"status": ChatGoalStatus.RUNNING.value}
-            )
-            if goal.execution_claim_id is not None
-        ]
-        live_sessions: set[str] = set()
-        for project in sorted({goal.engagement_id for goal in claimed}):
-            # Indexed status columns only; no turn payload is read.
-            rows = await self.store.chat_turn_status_rows(
-                _LIVE_TURN_STATUSES, engagement_id=project
-            )
-            live_sessions.update(row.session_id for row in rows)
+        with self.store.database.read_only():
+            claimed = [
+                goal
+                async for goal in self.store.iter_readable_entities(
+                    ChatGoal, {"status": ChatGoalStatus.RUNNING.value}
+                )
+                if goal.execution_claim_id is not None
+            ]
+            live_sessions: set[str] = set()
+            for project in sorted({goal.engagement_id for goal in claimed}):
+                # Indexed status columns only; no turn payload is read.
+                rows = await self.store.chat_turn_status_rows(
+                    _LIVE_TURN_STATUSES, engagement_id=project
+                )
+                live_sessions.update(row.session_id for row in rows)
         observed: dict[str, tuple[int, str]] = {}
         held: dict[str, tuple[int, str]] = {}
         released: list[str] = []
@@ -84,10 +85,11 @@ class LeakedGoalClaims:
                 continue
             # A turn without a projected status (written before the column)
             # is found only by its payload; confirm before releasing.
-            if await goals._claim_held_by_live_turn(goal):
-                held[goal.id] = key
-                continue
-            working = await goals.has_working_subagents(goal.session_id)
+            with self.store.database.read_only():
+                if await goals._claim_held_by_live_turn(goal):
+                    held[goal.id] = key
+                    continue
+                working = await goals.has_working_subagents(goal.session_id)
             try:
                 await self.store.update(
                     ChatGoal,

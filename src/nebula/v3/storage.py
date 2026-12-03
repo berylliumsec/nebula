@@ -97,6 +97,8 @@ from .domain import (
     ChatMessage,
     ChatQueue,
     ChatSession,
+    ChatSubagent,
+    ChatSubagentStatus,
     ChatTurn,
     ChatTurnStatus,
     ENTITY_MODEL_BY_KIND,
@@ -241,6 +243,36 @@ _SOURCE_OWNED_STORAGE_KINDS = (
 
 class ConflictError(StorageError):
     pass
+
+
+async def has_running_subagent_descendant(
+    session: AsyncSession, project_id: str, session_id: str
+) -> bool:
+    """Walk one conversation's descendants without hydrating their payloads."""
+    status = EntityRow.payload["status"].as_string()
+    child_session = EntityRow.payload["child_session_id"].as_string()
+    parent_session = EntityRow.payload["parent_session_id"].as_string()
+    generation, seen = [session_id], {session_id}
+    while generation:
+        parents, generation = generation, []
+        # Keep SQLite's bind count bounded for a wide generation.
+        for start in range(0, len(parents), 500):
+            rows = await session.execute(
+                select(status, child_session).where(
+                    EntityRow.kind == ChatSubagent.entity_kind,
+                    EntityRow.engagement_id == project_id,
+                    parent_session.in_(parents[start : start + 500]),
+                )
+            )
+            for child_status, child_id in rows:
+                if child_status in (None, ChatSubagentStatus.RUNNING):
+                    # A saved record that predates explicit status defaults to running.
+                    return True
+                if not child_id or child_id in seen:
+                    raise ConflictError("subagent descendant chain is invalid")
+                seen.add(child_id)
+                generation.append(child_id)
+    return False
 
 
 class ModelSafeConflict(ConflictError):
