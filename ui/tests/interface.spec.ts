@@ -14581,10 +14581,11 @@ test("tool suggestions key settings gate the project opt-in", async ({ page }, t
   await expect(page.getByText("Unavailable while Local only is on.")).toBeVisible();
 });
 
-reloadTest("tool suggestions chip shows the live turn and survives reload", async ({ page }, testInfo) => {
+reloadTest("assistant upgrade tool suggestions chip shows the live turn and survives reload", async ({ page }, testInfo) => {
+  const longName = `mcp.tracker.${"long_tool_identifier_".repeat(8)}`;
   const suggestions = {
     status: "suggested", preloaded: ["mcp.tracker.search_issues"], suggested: ["mcp.tracker.get_issue", "mcp.tracker.link_issues"],
-    used: ["mcp.tracker.get_issue"], loaded_by_model: [], unloaded_count: 38, on_demand_count: 41, model: "jev-1.13.0", latency_ms: 412, error: null,
+    used: ["mcp.tracker.get_issue"], loaded_by_model: [longName], unloaded_count: 38, on_demand_count: 41, model: "jev-1.13.0", latency_ms: 412, error: null,
   };
   const provider = {
     ...entity, id: "provider-jev", name: "Jev chip provider", provider_type: "vllm", endpoint: "http://127.0.0.1:8000/v1", enabled: true, is_local: true,
@@ -14649,10 +14650,20 @@ reloadTest("tool suggestions chip shows the live turn and survives reload", asyn
   await page.getByPlaceholder("Ask about this project…").fill("Is there a ticket for the login redirect bug?");
   await page.getByRole("button", { name: "Send message" }).click();
   const chip = page.locator(".tool-suggestion-chip");
-  await expect(chip.locator("summary")).toHaveText("3 tools suggested · 1 preloaded");
+  await expect(chip.locator("summary")).toHaveText(/Tool suggestions\s*2 suggested · 1 preloaded · 1 loaded/);
   await chip.locator("summary").click();
-  await expect(chip.getByRole("listitem")).toHaveText([/search_issues\s*Preloaded/, /get_issue\s*Suggested · used/, /link_issues\s*Suggested · not used/]);
-  await expect(chip.getByText("38 more on-demand tools stayed unloaded · Jev 1.13.0 · 412 ms")).toBeVisible();
+  await expect(chip.getByRole("list", {name: "Suggested and used"})).toContainText("mcp.tracker.get_issue");
+  await expect(chip.getByRole("list", {name: "Preloaded"})).toContainText("mcp.tracker.search_issues");
+  await expect(chip.getByRole("list", {name: "Suggested · unused"})).toContainText("mcp.tracker.link_issues");
+  await expect(chip.getByText("38 on-demand tools stayed unloaded.")).toBeVisible();
+  await expect(chip.getByText("Jev 1.13.0 · 412 ms")).toBeVisible();
+  await expect(chip.getByRole("list", {name: "Loaded by the model"})).toContainText(longName);
+  expect(await chip.locator(".tool-suggestion-body").evaluate(panel => panel.scrollWidth - panel.clientWidth)).toBeLessThanOrEqual(1);
+  expect((await new AxeBuilder({page}).include(".tool-suggestion-chip").analyze()).violations).toEqual([]);
+  expect(await chip.evaluate(node => {
+    const answer = node.closest("article")?.querySelector(".assistant-markdown");
+    return Boolean(answer && answer.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING);
+  })).toBe(true);
   await expect(page.getByText("Yes, TRK-412 tracks it.")).toBeVisible();
   await expect(page.getByText("Response status could not sync")).toHaveCount(0);
   await chip.locator("xpath=ancestor::article").screenshot({ path: testInfo.outputPath("tool-suggestion-chip.png") });
@@ -14666,7 +14677,7 @@ reloadTest("tool suggestions chip shows the live turn and survives reload", asyn
   restored = true;
   await page.goto("/?view=chat&session=jev-session");
   const restoredChip = page.locator(".tool-suggestion-chip");
-  await expect(restoredChip.locator("summary")).toHaveText("3 tools suggested · 1 preloaded");
+  await expect(restoredChip.locator("summary")).toHaveText(/Tool suggestions\s*2 suggested · 1 preloaded · 1 loaded/);
   await restoredChip.locator("summary").focus();
   await page.keyboard.press("Enter");
   await expect(restoredChip.getByText("mcp.tracker.get_issue")).toBeVisible();
