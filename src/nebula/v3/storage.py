@@ -4035,6 +4035,60 @@ class NebulaStore:
             rows = (await session.scalars(statement)).all()
             return [self._row_to_event(row) for row in rows]
 
+    async def append_prepared_events(
+        self, events: Sequence[OperationEvent | RunEvent]
+    ) -> list[OperationEvent | RunEvent]:
+        """Allocate and append a prepared, non-idempotent batch in one stream."""
+
+        if not events:
+            return []
+        first = events[0]
+        table: type[OperationEventRow] | type[RunEventRow]
+        if isinstance(first, OperationEvent):
+            table = OperationEventRow
+            stream = {
+                "operation_id": first.operation_id,
+                "operation_kind": first.operation_kind,
+                "engagement_id": first.engagement_id,
+            }
+            stream_filter = table.operation_id == first.operation_id
+            write_key = f"operation:{first.operation_id}"
+        else:
+            table = RunEventRow
+            stream = {"run_id": first.run_id}
+            stream_filter = table.run_id == first.run_id
+            write_key = first.run_id
+        rows = [item.model_dump(mode="python") for item in events]
+        if any(
+            not row["event_type"]
+            or row["idempotency_key"] is not None
+            or any(row.get(key) != value for key, value in stream.items())
+            for row in rows
+        ):
+            raise ValueError(
+                "prepared events require an event type, one stream, and no idempotency keys"
+            )
+
+        connection = await self.database.connect()
+        try:
+            await self._begin_run_write(connection, write_key)
+            last_sequence = await connection.scalar(
+                select(func.max(table.sequence)).where(stream_filter)
+            )
+            for sequence, row in enumerate(rows, start=int(last_sequence or 0) + 1):
+                row["sequence"] = sequence
+            # Named execution parameters keep every row subject to the
+            # execution worker's existing per-row ownership validation.
+            await connection.execute(insert(table), rows)
+            await connection.commit()
+        finally:
+            # Closing rolls back an uncommitted batch and releases its slot.
+            await connection.close()
+        return [
+            item.model_copy(update={"sequence": row["sequence"]})
+            for item, row in zip(events, rows, strict=True)
+        ]
+
     async def append_operation_event(
         self,
         operation_id: str,
