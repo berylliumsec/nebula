@@ -927,3 +927,40 @@ async def test_writer_key_wait_and_hold_are_recorded_by_call_site(fleet, monkeyp
         and record["source"].endswith(":append")
         for record in slow_holds
     )
+
+
+async def test_direct_writer_key_uses_the_frozen_connection_call_site(fleet):
+    _, _, runtimes, leases = fleet
+    database = runtimes["alpha"].database
+    namespace = {"select": select, "EntityRow": EntityRow}
+    exec(
+        compile(
+            """async def open_writer(database):
+    return await database.connect()
+
+async def read_after_reuse(database):
+    async with database.session() as session:
+        await session.execute(select(EntityRow.id).limit(1))
+""",
+            "nebula/v3/lock_fixture.py",
+            "exec",
+        ),
+        namespace,
+    )
+    with execution_context(leases["alpha"]):
+        connection = await namespace["open_writer"](database)
+        try:
+            await connection.execute(select(EntityRow.id).limit(1))
+            await connection.commit()
+        finally:
+            await connection.close()
+        await namespace["read_after_reuse"](database)
+
+    operations = {
+        item["operation"]: item
+        for item in database.performance.snapshot()["operations"]
+    }
+    assert operations["db.runtime_key.hold.lock_fixture.py:open_writer"]["count"] == 1
+    assert (
+        operations["db.runtime_key.hold.lock_fixture.py:read_after_reuse"]["count"] == 1
+    )
