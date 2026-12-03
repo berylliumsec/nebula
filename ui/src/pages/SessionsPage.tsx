@@ -907,7 +907,6 @@ const ChatTranscriptRow = memo(function ChatTranscriptRow({
   >
     <div className="chat-message-body">
       <header>{message.role === "assistant" && <><strong title={shared.runtimeConfiguration || undefined}>{shared.assistantSource}</strong>{shared.runtimeConfiguration && !runtimeLabelRepeatsSource(shared.assistantSource, shared.runtimeConfiguration) && <span>{shared.runtimeConfiguration}</span>}</>}{agentMessage && <><strong>Message from {agentMessageSender}</strong><span>main agent</span></>}<span className="chat-message-time">{timeLabel(message.createdAt)}</span></header>
-      {message.role === "assistant" && message.toolSuggestions && <ToolSuggestionChip summary={message.toolSuggestions} />}
       {taskPlan && <details className="chat-task-plan" open={taskPlan.phase !== "execution"}>
         <summary><ListTodo size={15} aria-hidden="true" /> Task plan <span>{taskPlan.phase === "execution" ? "shared" : taskPlan.phase === "discovery" ? "requested" : taskPlan.phase.replaceAll("_", " ")} · version {taskPlan.plan_version}</span></summary>
         {taskPlan.reason && <p role="status">{taskPlan.reason}</p>}
@@ -972,6 +971,7 @@ const ChatTranscriptRow = memo(function ChatTranscriptRow({
       {message.state === "cancelled" && <small className="muted" role="status">Stopped{message.elapsedMs !== undefined ? ` · ${formatTurnElapsed(message.elapsedMs)}` : ""}</small>}
       {message.detail && message.state === "error" && <DiagnosticErrorNotice error={message.detail} fallback="The response could not be completed." compact />}
       {shared.runtimeKind === "harness" && ["error", "cancelled"].includes(message.state) && message.harnessTurnId && <button className="button quiet" type="button" disabled={shared.runtimeProfilesLoading || shared.harnessControlBusy} onClick={() => void actions.retryHarnessMessage(message)}>Retry as linked turn</button>}
+      {message.role === "assistant" && message.toolSuggestions && <ToolSuggestionChip summary={message.toolSuggestions} />}
       {shared.api && shared.sessionId && message.durable && message.role === "assistant" && <ChatEvidence key={message.id} api={shared.api} sessionId={shared.sessionId} messageId={message.id} onResults={actions.openResultsDrawer} />}
       {message.citations.map((citation) => <Link className="citation-chip" to={`/knowledge?source=${encodeURIComponent(citation.sourceId)}`} title={citation.excerpt} key={`${citation.sourceId}-${citation.chunkId}`}><Braces size={13} /> {citation.name}{citation.page ? ` · p. ${citation.page}` : ""}</Link>)}
       {message.role === "assistant" && ["streaming", "waiting_approval"].includes(message.state) && !activityNode && <LiveTurnElapsed startedAt={message.createdAt} />}
