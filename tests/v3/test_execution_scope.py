@@ -18,6 +18,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.orm import aliased
 
 from nebula.v3.api_crud import _register_crud_routes
 from nebula.v3.api_validation import ApiEntityValidator
@@ -467,6 +468,40 @@ async def test_task_context_narrows_an_existing_transaction(execution):
                 .values(revision=77)
             )
             assert changed.rowcount == 0
+
+
+async def test_select_criteria_reuse_requires_the_same_project_scope(
+    execution, monkeypatch
+):
+    from nebula.v3 import execution_scope
+
+    _, runtime, coordinator, mine = execution
+    other = await coordinator.claim_project("other", "execution")
+    build_criteria = Mock(wraps=execution_scope.with_loader_criteria)
+    monkeypatch.setattr(execution_scope, "with_loader_criteria", build_criteria)
+    turns = aliased(EntityRow)
+    statement = select(turns.id).where(turns.kind == "chat_turns")
+
+    async with runtime.database.session() as session:
+        assert set(await session.scalars(statement)) == {"turn-mine", "turn-other"}
+        with execution_context(mine):
+            assert list(await session.scalars(statement)) == ["turn-mine"]
+            constructed = build_criteria.call_count
+            assert constructed > 0
+            assert list(await session.scalars(statement)) == ["turn-mine"]
+            assert build_criteria.call_count == constructed
+        with execution_context(other):
+            assert list(await session.scalars(statement)) == ["turn-other"]
+        assert set(await session.scalars(statement)) == {"turn-mine", "turn-other"}
+
+    with runtime.database.read_only(), execution_context(mine):
+        async with runtime.database.session() as session:
+            assert list(await session.scalars(statement)) == ["turn-mine"]
+    constructed = build_criteria.call_count
+    with execution_context(mine):
+        async with runtime.database.session() as session:
+            assert list(await session.scalars(statement)) == ["turn-mine"]
+    assert build_criteria.call_count == constructed
 
 
 @pytest.mark.parametrize(
