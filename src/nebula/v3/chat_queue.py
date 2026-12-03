@@ -7,7 +7,7 @@ from hashlib import sha256
 from uuid import uuid4
 from fastapi import APIRouter, Request, Response, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, literal, select
 from .stored_entities import decode_stored
 from .project_hold_gate import is_held
 from .async_utils import cancel_and_join
@@ -339,14 +339,16 @@ class ChatQueueService:
     async def latest_turn(self, session_id):
         """The conversation's newest turn, as a header: the worker asks every
         half second and needs only its identity and status."""
-        async with self.store.database.session() as database:
-            latest = await latest_turn_header(database, session_id)
+        with self.store.database.read_only():
+            async with self.store.database.session() as database:
+                latest = await latest_turn_header(database, session_id)
         self._latest_seen[session_id] = latest
         return latest
 
     async def turn(self, session_id, turn_id):
-        async with self.store.database.session() as database:
-            header = await turn_header(database, session_id, turn_id)
+        with self.store.database.read_only():
+            async with self.store.database.session() as database:
+                header = await turn_header(database, session_id, turn_id)
         if header is None:
             raise NotFoundError(f"chat turn not found: {turn_id}")
         return header
@@ -928,48 +930,47 @@ class ChatQueueService:
         Row versions are read without payloads; a queue last seen dormant at
         its current revision is not parsed again until a write changes it.
         """
-        async with self.store.database.session() as database:
-            versions = dict(
-                (
-                    await database.execute(
-                        select(EntityRow.id, EntityRow.revision).where(
-                            EntityRow.kind == "chat_queues"
-                        )
+        database = self.store.database
+        candidates = select(EntityRow).where(
+            EntityRow.kind == literal(ChatQueue.entity_kind, literal_execute=True)
+        )
+        with database.read_only():
+            async with database.session() as session:
+                # Startup still validates every saved queue. Recurring PostgreSQL
+                # passes can seek straight to queues that could need reconciliation.
+                if not skip_dormant:
+                    return readable_entities(
+                        await session.scalars(candidates), ChatQueue
                     )
-                ).all()
-            )
-            # Forget queues that were deleted.
-            self._dormant = {
-                key: revision
-                for key, revision in self._dormant.items()
-                if key in versions
-            }
-            self._parked = {
-                key: seen for key, seen in self._parked.items() if key in versions
-            }
-            wanted = [
-                key
-                for key, revision in versions.items()
-                if not skip_dormant
-                or (
-                    self._dormant.get(key) != revision
-                    and self._parked.get(key, (None,))[0] != revision
+                versions_query = candidates.with_only_columns(
+                    EntityRow.id, EntityRow.revision
                 )
-            ]
-            if not wanted:
-                return []
-            # An unreadable queue is skipped and recorded; it must not stop
-            # Core starting or every other conversation's follow-ups.
-            return readable_entities(
-                (
-                    await database.scalars(
-                        select(EntityRow).where(
-                            EntityRow.kind == "chat_queues", EntityRow.id.in_(wanted)
-                        )
+                if database.engine.dialect.name == "postgresql":
+                    versions_query = versions_query.where(
+                        func.nebula_chat_queue_has_work(EntityRow.payload)
                     )
-                ),
-                ChatQueue,
-            )
+                versions = dict((await session.execute(versions_query)).all())
+                self._dormant = {
+                    key: revision
+                    for key, revision in self._dormant.items()
+                    if key in versions
+                }
+                self._parked = {
+                    key: seen for key, seen in self._parked.items() if key in versions
+                }
+                wanted = [
+                    key
+                    for key, revision in versions.items()
+                    if self._dormant.get(key) != revision
+                    and self._parked.get(key, (None,))[0] != revision
+                ]
+                if not wanted:
+                    return []
+                # Keep corrupt payloads isolated; a bad queue cannot stop others.
+                return readable_entities(
+                    await session.scalars(candidates.where(EntityRow.id.in_(wanted))),
+                    ChatQueue,
+                )
 
     def _remember_dormancy(self, queue):
         """True, and remembered, when only a write to the queue gives it work."""
