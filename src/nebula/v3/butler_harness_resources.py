@@ -417,6 +417,18 @@ async def record_harness_quota(
     return saved
 
 
+def _rate_limit_transition_needed(
+    prior: ButlerIncident | None, observed_at: datetime, *, recovered: bool
+) -> bool:
+    if prior is None:
+        return not recovered
+    if recovered:
+        return prior.status != "resolved" and observed_at >= prior.observed_at
+    return prior.status == "resolved" and (
+        prior.resolved_at is None or observed_at > prior.resolved_at
+    )
+
+
 async def record_harness_rate_limit(
     store: NebulaStore,
     *,
@@ -433,26 +445,40 @@ async def record_harness_rate_limit(
     project before a project-scoped incident is written.
     """
 
-    try:
-        turn = await store.get(HarnessTurn, turn_id)
-        session = await store.get(HarnessSession, turn.harness_session_id)
-        profile = await store.get(HarnessProfile, profile_id)
-    except NotFoundError:
-        # diagnostic-expected: a stale activity callback has no surviving
-        # turn/session/profile to cite, so no incident can be attributed.
-        return False
-    if (
-        turn.engagement_id != session.engagement_id
-        or session.harness_profile_id != profile_id
-        or not profile.enabled
-    ):
-        return False
-    engagement_id = turn.engagement_id
+    with store.database.read_only():
+        try:
+            turn = await store.get(HarnessTurn, turn_id)
+            session = await store.get(HarnessSession, turn.harness_session_id)
+            profile = await store.get(HarnessProfile, profile_id)
+        except NotFoundError:
+            # diagnostic-expected: a stale activity callback has no surviving
+            # turn/session/profile to cite, so no incident can be attributed.
+            return False
+        if (
+            turn.engagement_id != session.engagement_id
+            or session.harness_profile_id != profile_id
+            or not profile.enabled
+        ):
+            return False
+        engagement_id = turn.engagement_id
+        key = _rate_limit_incident_key(profile_id)
+        record_id = incident_id(engagement_id, key)
+        prior = None
+        with suppress(NotFoundError):
+            prior = await store.get(ButlerIncident, record_id)
+        if not _rate_limit_transition_needed(prior, observed_at, recovered=recovered):
+            return False
+
     watch_ids = (await _candidate_watches(store, profile_id)).get(engagement_id, [])
     if not watch_ids:
         return False
     async with store.transaction(immediate=True) as transaction:
-        (await transaction.lock_operation_stream(project_stream_id(engagement_id)))
+        await transaction.lock_operation_stream(project_stream_id(engagement_id))
+        # An intervening report can settle or reopen the incident while the
+        # candidate watches are read. Decide again under the project lock.
+        prior = await _entity_in_transaction(transaction, ButlerIncident, record_id)
+        if not _rate_limit_transition_needed(prior, observed_at, recovered=recovered):
+            return False
         goal_ids, session_ids = await _current_binding(
             store,
             transaction,
@@ -463,16 +489,8 @@ async def record_harness_rate_limit(
         )
         if not session_ids:
             return False
-        key = _rate_limit_incident_key(profile_id)
-        record_id = incident_id(engagement_id, key)
-        prior = await _entity_in_transaction(transaction, ButlerIncident, record_id)
         if recovered:
-            if (
-                prior is None
-                or prior.status == "resolved"
-                or observed_at < prior.observed_at
-            ):
-                return False
+            assert prior is not None
             incident = await transaction.update(
                 ButlerIncident,
                 prior.id,
@@ -482,12 +500,6 @@ async def record_harness_rate_limit(
             event_type = "incident.resolved"
             summary = "Harness usage succeeded after a rate-limit rejection."
         else:
-            if prior is not None and (
-                prior.status != "resolved"
-                or prior.resolved_at is not None
-                and observed_at <= prior.resolved_at
-            ):
-                return False
             if prior is None:
                 incident = ButlerIncident(
                     id=record_id,

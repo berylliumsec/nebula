@@ -12,10 +12,12 @@ import time
 import warnings
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock
 
 from tests.v3.async_test_support import AsyncTestClient as TestClient
 
 from nebula.v3.api import create_app
+from nebula.v3 import butler_harness_resources
 from nebula.v3.butler_harness_resources import (
     quota_state_id,
     record_harness_quota,
@@ -454,6 +456,60 @@ async def test_saved_rate_limit_rejection_opens_separate_incident_and_usage_reso
         )
     )
     assert (await store.get(ButlerIncident, incidents[0].id)).status == "open"
+
+
+async def test_rate_limit_noops_skip_watch_lookup_and_writer(tmp_path, monkeypatch):
+    store = NebulaStore(tmp_path / "rate-limit-noops.db")
+    await _profile(store, "claude", HarnessKind.CLAUDE_AGENT_SDK)
+    await _watched_project(store, "project", "claude")
+    await store.create(
+        HarnessTurn(
+            id="turn",
+            engagement_id="project",
+            harness_session_id="harness-project",
+            origin=HarnessTurnOrigin.ANALYSIS,
+            prompt="Check work",
+        )
+    )
+
+    watches = AsyncMock(wraps=butler_harness_resources._candidate_watches)
+    monkeypatch.setattr(butler_harness_resources, "_candidate_watches", watches)
+    enter_transaction = store.transaction
+    writer_entries = []
+
+    @asynccontextmanager
+    async def tracked_transaction(*, immediate=False):
+        writer_entries.append(immediate)
+        async with enter_transaction(immediate=immediate) as transaction:
+            yield transaction
+
+    monkeypatch.setattr(store, "transaction", tracked_transaction)
+
+    async def report(event_id, seconds, *, recovered=False):
+        return await record_harness_rate_limit(
+            store,
+            profile_id="claude",
+            turn_id="turn",
+            activity_event_id=event_id,
+            observed_at=OBSERVED + timedelta(seconds=seconds),
+            recovered=recovered,
+        )
+
+    assert not await report("usage-before-rejection", 0, recovered=True)
+    assert await report("opened", 2)
+    assert not await report("opened", 2)
+    assert not await report("stale-usage", 1, recovered=True)
+    assert await report("resolved", 3, recovered=True)
+    assert not await report("duplicate-usage", 4, recovered=True)
+    assert not await report("stale-rejection", 3)
+    assert await report("reopened", 4)
+    assert writer_entries == [True, True, True]
+    assert watches.await_count == 3
+    assert [
+        event
+        for event in await _events(store, "project")
+        if event.startswith("incident.")
+    ] == ["incident.opened", "incident.resolved", "incident.reopened"]
 
 
 async def test_manual_codex_quota_refresh_persists_project_resource(
