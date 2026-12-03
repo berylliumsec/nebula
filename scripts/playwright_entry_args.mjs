@@ -3,6 +3,7 @@ import {pathToFileURL} from "node:url";
 
 /** Audited cases with a separate database, server, port and browser per test. */
 export const parallelCoreSpecs = [
+  "tests/assistant-settings-real-core.spec.ts",
   "tests/authentication-real-core.spec.ts",
   "tests/first-user-real-core.spec.ts",
   "tests/runtime-settings-real-core.spec.ts",

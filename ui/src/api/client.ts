@@ -3554,8 +3554,15 @@ function mapPendingRuntimeSwitch(value: unknown): import("./types").PendingRunti
       || typeof pending.id !== "string" || typeof binding.model !== "string") return undefined;
   const profileId = binding.backend === "provider" ? binding.provider_profile_id : binding.harness_profile_id;
   if (typeof profileId !== "string") return undefined;
+  const settings = Object.fromEntries((Array.isArray(pending.metadata_changes) ? pending.metadata_changes : []).flatMap(change => {
+    if (!change || typeof change !== "object" || !Array.isArray(change.path)
+      || change.path.length !== 2 || change.path[0] !== "assistant_config"
+      || typeof change.path[1] !== "string" || change.after_present !== true) return [];
+    return [[change.path[1].replace(/_([a-z])/g, (_: string, letter: string) => letter.toUpperCase()), change.after]];
+  }));
   return {id: pending.id, status: pending.status, backend: binding.backend,
-    profileId, model: binding.model, reason: typeof pending.reason === "string" ? pending.reason : undefined};
+    profileId, model: binding.model, reason: typeof pending.reason === "string" ? pending.reason : undefined,
+    ...(Object.keys(settings).length ? {settings} : {})};
 }
 
 function mapChatSession(value: WireChatSession): ChatSessionSummary {
@@ -9767,13 +9774,18 @@ export class ApiClient {
     );
   }
 
-  updateChatAssistantConfig(sessionId: string, expectedRevision: number, settings: Record<string, unknown>): Promise<{sessionId: string; revision: number; settings: ChatAssistantConfig}> {
+  updateChatAssistantConfig(sessionId: string, expectedRevision: number, settings: Record<string, unknown>, options?: {confirmationToken?: string; preserveSelection?: boolean}): Promise<{sessionId: string; revision: number; settings: ChatAssistantConfig; session?: ChatSessionSummary}> {
     const wire: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(settings)) wire[key.replace(/[A-Z]/g, letter => `_${letter.toLowerCase()}`)] = value;
-    return this.request<{session_id: string; revision: number; settings: JsonObject}>(
+    return this.request<{session_id: string; revision: number; settings: JsonObject; session?: WireChatSession}>(
       `chat-sessions/${encodeURIComponent(sessionId)}/assistant-config`,
-      {method: "PATCH", body: JSON.stringify({expected_revision: expectedRevision, settings: wire})},
-    ).then(value => ({sessionId: value.session_id, revision: value.revision, settings: mapChatAssistantConfig(value.settings)!}));
+      {method: "PATCH", body: JSON.stringify({expected_revision: expectedRevision, settings: wire, confirmation_token: options?.confirmationToken, preserve_selection: options?.preserveSelection})},
+    ).then(value => ({
+      sessionId: value.session_id,
+      revision: value.revision,
+      settings: mapChatAssistantConfig(value.settings)!,
+      ...(value.session ? {session: {...mapChatSession(value.session), assistantConfig: mapChatAssistantConfig(value.settings)}} : {}),
+    }));
   }
 
   getControlAssistantSession(engagementId: string, signal?: AbortSignal): Promise<ChatSessionSummary | undefined> {

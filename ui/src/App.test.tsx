@@ -459,6 +459,8 @@ describe("Nebula workspace", () => {
     expect(screen.getByRole("group", { name: "More OpenRouter models · adds to allowed" })).toBeInTheDocument();
     expect(screen.getByRole("option", { name: "model-2" })).toBeInTheDocument();
     await user.selectOptions(modelSelect, "model-3");
+    expect(allowlist).toEqual(["model-1"]);
+    await user.click(screen.getByRole("button", {name: "Save changes"}));
 
     await waitFor(() => expect(modelSelect).toHaveValue("model-3"));
     await waitFor(() => expect(within(screen.getByRole("group", { name: "Allowed models" })).getByRole("option", { name: "Model Three (model-3) · 200,000 context" })).toBeInTheDocument());
@@ -503,23 +505,31 @@ describe("Nebula workspace", () => {
         models: ["codex-model"],
       },
     };
-    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input) => {
+    const json = (value: unknown) => new Response(JSON.stringify(value), {status: 200});
+    let session = {
+      ...entity,
+      id: "session-provider",
+      engagement_id: "engagement-1",
+      title: "Provider conversation",
+      backend: "provider",
+      provider_profile_id: "provider-1",
+      model: "provider-model",
+      metadata: { message_count: 0 },
+    };
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
       const path = new URL(String(input)).pathname;
       if (path.endsWith("/health")) return new Response(JSON.stringify({ status: "ok", version: "3.0.0", mode: "local", runner: "unavailable" }), { status: 200 });
       if (path.endsWith("/engagements")) return new Response(JSON.stringify([{ ...entity, id: "engagement-1", name: "Runtime switch", status: "active", metadata: {} }]), { status: 200 });
       if (path.endsWith("/providers/provider-1/health")) return new Response(JSON.stringify({ provider_id: "provider-1", healthy: true, models: ["provider-model"], detail: null }), { status: 200 });
       if (path.endsWith("/providers")) return new Response(JSON.stringify([provider]), { status: 200 });
       if (path.endsWith("/harnesses")) return new Response(JSON.stringify([harness]), { status: 200 });
-      if (path.endsWith("/chat-sessions")) return new Response(JSON.stringify([{
-        ...entity,
-        id: "session-provider",
-        engagement_id: "engagement-1",
-        title: "Provider conversation",
-        backend: "provider",
-        provider_profile_id: "provider-1",
-        model: "provider-model",
-        metadata: { message_count: 0 },
-      }]), { status: 200 });
+      if (path.endsWith("/chat-sessions")) return json([session]);
+      if (path.endsWith("/chat-sessions/session-provider")) return json(session);
+      if (path.endsWith("/chat-sessions/session-provider/assistant-config") && init?.method === "PATCH") {
+        const settings = JSON.parse(String(init.body)).settings;
+        session = {...session, revision: 2, backend: settings.backend, provider_profile_id: "", model: settings.model};
+        return json({session_id: session.id, revision: 2, settings, session: {...session, harness_profile_id: settings.profile_id}});
+      }
       if (path.endsWith("/chat/sessions/session-provider/messages")) return new Response(JSON.stringify([]), { status: 200 });
       if (path.endsWith("/chat/sessions/session-provider/pending-turn")) return new Response(JSON.stringify({ detail: "No pending turn" }), { status: 404 });
       return unmatchedCoreResponse(input);
@@ -536,7 +546,9 @@ describe("Nebula workspace", () => {
 
     expect(screen.getByRole("combobox", { name: "Chat harness" })).toHaveValue("harness-1");
     expect(screen.getByRole("combobox", { name: "Chat harness model" })).toHaveValue("codex-model");
-    expect(screen.getByRole("button", { name: "Assistant settings" })).toHaveTextContent("Codex");
+    expect(screen.getByRole("button", { name: "Assistant settings" })).toHaveTextContent("Cloud analyst");
+    await user.click(screen.getByRole("button", {name: "Save changes"}));
+    await waitFor(() => expect(screen.getByRole("button", {name: "Assistant settings"})).toHaveTextContent("Codex"));
   });
 
   // A full App render, the lazy Workbench and typed input take 3-5 s under

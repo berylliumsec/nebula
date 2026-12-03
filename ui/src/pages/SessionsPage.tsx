@@ -141,13 +141,14 @@ import { isElectronRuntime } from "../api/runtime";
 import { ElectronBrowser } from "../components/ElectronBrowser";
 import { SecurityDashboard } from "../components/SecurityDashboard";
 import { emptyAssistantDefaults, preferredAssistantRuntime } from "../api/assistantDefaults";
-import { isAssistantSelectionRevisionConflict, rebaseAssistantSelections } from "./rebaseAssistantSelections";
+import { rebaseAssistantSelections } from "./rebaseAssistantSelections";
 import {
   prepareProviderCredential,
   runWithProviderCredentialRecovery,
 } from "./providerCredentialRecovery";
 import type {
   ChatCompletionRequest,
+  ChatAssistantConfig,
   AssistantDefaults,
   ChatGoal,
   ChatTaskPlan,
@@ -293,6 +294,35 @@ type SessionView = "chat" | "code" | "terminal" | "browser" | "missions" | "acti
 const sessionViews = new Set<string>(["chat", "code", "terminal", "browser", "missions", "activity", "workspace", "notes", "notebook"] satisfies SessionView[]);
 const screenFitViews = new Set<SessionView>(["terminal", "code", "workspace", "browser", "notes", "notebook"]);
 const focusedWorkbenchViews = new Set<SessionView>(["chat", "code", "browser", "workspace", "notebook"]);
+
+type AssistantSettingsPatch = {
+  [Key in keyof ChatAssistantConfig]?: ChatAssistantConfig[Key] | null;
+} & {harnessSessionId?: string};
+
+interface AssistantSettingsDraft {
+  owner: string;
+  revision?: number;
+  baseline: Parameters<typeof rebaseAssistantSelections>[0];
+  settings: AssistantSettingsPatch;
+}
+
+function assistantSettingsDefaults(patch: AssistantSettingsPatch, backend: "provider" | "harness"): Partial<AssistantDefaults> {
+  const {
+    profileId, model, reasoningEffort, harnessReasoningEffort, harnessServiceTier, harnessMode,
+    mcpServerIds, mcpContextMode, hookIds, allowSubagents,
+    subagentProviderId, subagentHarnessProfileId, subagentModel, maxActiveSubagents, subagentReasoningEffort,
+  } = patch;
+  const defaults = {
+    backend: patch.backend ?? undefined,
+    providerId: backend === "provider" ? profileId : undefined,
+    harnessId: backend === "harness" ? profileId : undefined,
+    model, reasoningEffort, harnessReasoningEffort, harnessServiceTier, harnessMode,
+    mcpServerIds: mcpServerIds ?? undefined, mcpContextMode: mcpContextMode ?? undefined,
+    hookIds: hookIds ?? undefined, allowSubagents: allowSubagents ?? undefined,
+    subagentProviderId, subagentHarnessId: subagentHarnessProfileId, subagentModel, maxActiveSubagents, subagentReasoningEffort,
+  };
+  return Object.fromEntries(Object.entries(defaults).filter(([, value]) => value !== undefined));
+}
 
 function sessionViewFromParam(value: string | null): SessionView | undefined {
   const view = value === "executions" ? "activity" : value === "files" ? "workspace" : value;
@@ -1411,8 +1441,8 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     };
   }
 
-  const rememberAssistantDefaults = (changes: Partial<AssistantDefaults>): Promise<void> => {
-    if (!api || !engagement) return Promise.resolve();
+  const rememberAssistantDefaults = (changes: Partial<AssistantDefaults>, requireSave = false): Promise<void> => {
+    if (!api || !engagement || !Object.keys(changes).length) return Promise.resolve();
     const projectId = engagement.id;
     const current = assistantDefaultsRef.current?.projectId === projectId
       ? assistantDefaultsRef.current.value : engagement.assistantDefaults ?? emptyAssistantDefaults();
@@ -1426,12 +1456,17 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
         assistantDefaultsRef.current = { projectId, value: saved };
       }
     }).catch(async (error) => {
-      if (assistantDefaultsRef.current?.projectId !== projectId || assistantDefaultsGenerationRef.current !== generation) return;
+      if (assistantDefaultsRef.current?.projectId !== projectId || assistantDefaultsGenerationRef.current !== generation) {
+        if (requireSave) throw error;
+        return;
+      }
+      assistantDefaultsRef.current = {projectId, value: current};
       try {
         assistantDefaultsRef.current = { projectId, value: await api.getEngagementAssistantDefaults(projectId) };
       } catch (reloadError) {
         void logCaughtDiagnostic("interface.sessions.assistant_defaults_reload_failed", "Assistant defaults could not be reloaded.", reloadError, "assistant_settings");
       }
+      if (requireSave) throw error;
       setAssistantSettingsError(`Could not remember this choice for new chats: ${error instanceof Error ? error.message : "try again."}`);
     });
   };
@@ -1526,9 +1561,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
   // Delegation is opt-in per conversation; Core remembers the choice. A
   // harness chat also picks the provider model its subagents run on.
   const [allowSubagents, setAllowSubagents] = useState(false);
-  const pendingSubagentSaveSessionRef = useRef<string | undefined>(undefined);
   const [allowAgentMessaging, setAllowAgentMessaging] = useState(true);
-  const pendingAgentMessagingSaveSessionRef = useRef<string | undefined>(undefined);
   const [subagentProviderId, setSubagentProviderId] = useState("");
   const [subagentHarnessId, setSubagentHarnessId] = useState("");
   const [subagentModel, setSubagentModel] = useState("");
@@ -1574,7 +1607,6 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
   // when the chat or its settings come back into view instead of trusting the first load.
   const [hookExecutions, setHookExecutions] = useState<NativeHookExecution[]>([]);
   const [model, setModel] = useState("");
-  const runtimeSwitchGenerationRef = useRef(0);
   const [toolCards, setToolCards] = useState<ToolLifecycleCard[]>([]);
   const [activityItems, setActivityItems] = useState<HarnessActivityItem[]>([]);
   const [harnessInteractions, setHarnessInteractions] = useState<HarnessInteraction[]>([]);
@@ -1803,6 +1835,15 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
   const [assistantSettingsStatus, setAssistantSettingsStatus] = useState("");
   const [assistantSettingsError, setAssistantSettingsError] = useState<string>();
   const [assistantSettingsBusy, setAssistantSettingsBusy] = useState(false);
+  const assistantSettingsSaveRef = useRef(false);
+  const assistantSettingsOwner = JSON.stringify([engagement?.id, sessionId || requestedSessionId || null]);
+  const [assistantSettingsDraft, setAssistantSettingsDraft] = useState<AssistantSettingsDraft>();
+  const settingsChanges = assistantSettingsDraft?.owner === assistantSettingsOwner ? assistantSettingsDraft.settings : undefined;
+  useEffect(() => {
+    setAssistantSettingsDraft(current => current?.owner === assistantSettingsOwner ? current : undefined);
+    setAssistantSettingsError(undefined);
+    setAssistantSettingsStatus("");
+  }, [assistantSettingsOwner]);
   const [discoveringProviderId, setDiscoveringProviderId] = useState<string>();
   const abortRef = useRef<AbortController | undefined>(undefined);
   const streamBackendRef = useRef<ChatCompletionRequest["backend"] | undefined>(undefined);
@@ -2205,6 +2246,13 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
           setHarnessId(saved.harnessProfileId ?? "");
           setHarnessSessionId(saved.harnessSessionId ?? "");
           setModel(saved.model ?? "");
+          setHarnessMode(saved.assistantConfig?.harnessMode ?? "");
+        }
+        if (saved.pendingRuntimeSwitch?.status !== "waiting_for_idle") {
+          const status = saved.pendingRuntimeSwitch
+            ? "Review the saved runtime selection."
+            : "Assistant settings saved. Applies to your next message.";
+          setAssistantSettingsStatus(current => current === "Saved · applies after current work." ? status : current);
         }
       } catch (error) {
         if (!controller.signal.aborted) {
@@ -2253,12 +2301,9 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
   };
   useEffect(() => {
     if (!activeChatSession) return;
-    if (pendingSubagentSaveSessionRef.current === activeChatSession.id) return;
     const next = activeChatSession.assistantConfig;
     setPlanningEnabled(next?.planningEnabled ?? activeChatSession.planningEnabled === true);
-    if (pendingAgentMessagingSaveSessionRef.current !== activeChatSession.id) {
-      setAllowAgentMessaging(next?.allowAgentMessaging ?? activeChatSession.allowAgentMessaging === true);
-    }
+    setAllowAgentMessaging(next?.allowAgentMessaging ?? activeChatSession.allowAgentMessaging === true);
     setAllowSubagents(next?.allowSubagents ?? activeChatSession.allowSubagents === true);
     setSubagentProviderId(next?.subagentProviderId ?? activeChatSession.subagentProviderId ?? "");
     setSubagentHarnessId(next?.subagentHarnessProfileId ?? activeChatSession.subagentHarnessId ?? "");
@@ -2294,16 +2339,37 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
   }, [harnessSkills, skillToken?.query]);
   const selectedHarnessSession = harnessSessions.find((item) => item.id === harnessSessionId);
   const selectedHarnessModelOptions = (selectedHarness?.modelOptions ?? []).find((item) => item.model === model);
-  const harnessModelOptions = [...new Set([
-    ...(selectedHarness?.models ?? []),
-    ...(selectedHarnessSession ? [selectedHarnessSession.model] : []),
-    ...(runtimeKind === "harness" && model ? [model] : []),
-  ])];
-  const harnessReasoningEfforts = selectedHarnessModelOptions?.reasoningEfforts ?? [];
-  const harnessServiceTiers = selectedHarnessModelOptions?.serviceTiers ?? [];
-  const harnessCyberAccessPrograms = selectedHarness?.kind === "codex_app_server"
-    ? selectedHarnessModelOptions?.cyberAccessPrograms
-    : undefined;
+  const settingsBackend = settingsChanges?.backend ?? runtimeKind;
+  const settingsProfileId = settingsChanges?.profileId ?? (settingsBackend === "provider" ? runtimeProviderId : harnessId);
+  const settingsModel = settingsChanges?.model ?? (settingsBackend === "provider" ? runtimeModel : model);
+  const settingsProvider = enabledProviders.find(item => item.id === settingsProfileId && settingsBackend === "provider");
+  const settingsHarness = harnesses.find(item => item.id === settingsProfileId && settingsBackend === "harness");
+  const settingsHarnessSession = settingsChanges?.harnessSessionId ?? harnessSessionId;
+  const settingsHarnessModel = settingsHarness?.modelOptions?.find(item => item.model === settingsModel);
+  const settingsHarnessModels = [...new Set([...(settingsHarness?.models ?? []), ...(settingsModel ? [settingsModel] : [])])];
+  const settingsHarnessEfforts = settingsHarnessModel?.reasoningEfforts ?? [];
+  const settingsHarnessTiers = settingsHarnessModel?.serviceTiers ?? [];
+  const settingsCyberPrograms = settingsHarness?.kind === "codex_app_server" ? settingsHarnessModel?.cyberAccessPrograms : undefined;
+  const settingsReasoningEffort = settingsChanges?.reasoningEffort === undefined ? reasoningEffort : settingsChanges.reasoningEffort ?? "";
+  const settingsHarnessEffort = settingsChanges?.harnessReasoningEffort === undefined ? harnessReasoningEffort : settingsChanges.harnessReasoningEffort ?? "";
+  const settingsHarnessSpeed = settingsChanges?.harnessServiceTier === undefined ? harnessServiceTier : settingsChanges.harnessServiceTier ?? "";
+  const settingsHarnessMode = settingsChanges?.harnessMode === undefined ? harnessMode : settingsChanges.harnessMode ?? "";
+  const settingsCyberAccess = settingsChanges?.harnessCyberAccessProgram ?? (harnessCyberAccessProgram || "automatic");
+  const settingsPlanning = settingsChanges?.planningEnabled ?? planningEnabled;
+  const settingsAgentMessaging = settingsChanges?.allowAgentMessaging ?? allowAgentMessaging;
+  const settingsMcpIds = settingsChanges?.mcpServerIds ?? selectedMcpIds;
+  const settingsExcludedMcpIds = settingsChanges?.excludedMcpServerIds ?? activeChatSession?.assistantConfig?.excludedMcpServerIds ?? [];
+  const settingsHookIds = settingsChanges?.hookIds ?? selectedHookIds;
+  const settingsMcpMode = settingsChanges?.mcpContextMode ?? mcpContextMode;
+  const settingsSubagents = {
+    enabled: settingsChanges?.allowSubagents ?? allowSubagents,
+    providerId: settingsChanges?.subagentProviderId === undefined ? subagentProviderId : settingsChanges.subagentProviderId ?? "",
+    harnessId: settingsChanges?.subagentHarnessProfileId === undefined ? subagentHarnessId : settingsChanges.subagentHarnessProfileId ?? "",
+    model: settingsChanges?.subagentModel === undefined ? subagentModel : settingsChanges.subagentModel ?? "",
+    limit: settingsChanges?.maxActiveSubagents === undefined ? subagentLimit : settingsChanges.maxActiveSubagents ?? undefined,
+    reasoningEffort: settingsChanges?.subagentReasoningEffort === undefined ? subagentReasoningEffort : settingsChanges.subagentReasoningEffort ?? undefined,
+  };
+  const settingsDisabled = assistantSettingsBusy || Boolean(activeChatSession?.archivedAt || activeChatSession?.isSideChat || requestedSessionPending);
   const providerIsLocal = selectedProvider?.kind === "local" || selectedProvider?.privacy === "local_only";
   const imageInputEnabled = runtimeKind === "provider"
     ? Boolean(selectedProvider?.capabilities.includes("vision"))
@@ -2512,7 +2578,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
 
   useEffect(() => {
     const controller = new AbortController();
-    if (!api || !engagement || !assistantSettingsOpen || runtimeKind !== "harness" || !harnessId) {
+    if (!api || !engagement || !assistantSettingsOpen || settingsBackend !== "harness" || !settingsProfileId) {
       setExternalHarnessSessions([]);
       setExternalSessionsError(undefined);
       setExternalSessionsLoading(false);
@@ -2520,7 +2586,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     }
     setExternalSessionsLoading(true);
     setExternalSessionsError(undefined);
-    void api.listExternalHarnessSessions(harnessId, engagement.id, controller.signal)
+    void api.listExternalHarnessSessions(settingsProfileId, engagement.id, controller.signal)
       .then(items => {
         setExternalHarnessSessions(items);
         const namesByInternalId = new Map(items
@@ -2539,35 +2605,32 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       })
       .finally(() => { if (!controller.signal.aborted) setExternalSessionsLoading(false); });
     return () => controller.abort();
-  }, [api, engagement, assistantSettingsOpen, runtimeKind, harnessId]);
+  }, [api, engagement, assistantSettingsOpen, settingsBackend, settingsProfileId]);
 
-  const selectHarnessSession = async (value: string) => {
-    if (!value.startsWith("external:")) {
-      setHarnessSessionId(value);
-      return;
-    }
-    if (!api || !engagement || !harnessId) return;
+  const selectHarnessSession = async (value: string, profileId: string, selectedModel: string) => {
+    if (!value.startsWith("external:")) return value;
+    if (!api || !engagement || !profileId) throw new Error("Choose a harness before resuming a session.");
     const externalId = value.slice("external:".length);
     const external = externalHarnessSessions.find(item => item.externalSessionId === externalId);
-    if (!external) return;
+    if (!external) throw new Error("This session is unavailable. Choose another session or try again.");
+    if (external.internalSessionId) return external.internalSessionId;
     setExternalSessionsLoading(true);
     setExternalSessionsError(undefined);
     try {
-      const imported = await api.importExternalHarnessSession(harnessId, {
+      const imported = await api.importExternalHarnessSession(profileId, {
         engagementId: engagement.id,
         externalSessionId: external.externalSessionId,
         displayName: external.displayName,
-        model: model || external.model,
+        model: selectedModel || external.model,
       });
       setHarnessSessions(current => [imported, ...current.filter(item => item.id !== imported.id)]);
       setExternalHarnessSessions(current => current.map(item => item.externalSessionId === externalId
         ? {...item, internalSessionId: imported.id}
         : item));
-      setHarnessSessionId(imported.id);
-      setAssistantSettingsStatus(`Ready to resume ${external.displayName}.`);
+      return imported.id;
     } catch (error) {
       void logCaughtDiagnostic("interface.sessions_page.external_session_import_failed", "An external harness session could not be imported.", error, "sessions_page");
-      setExternalSessionsError(error instanceof Error ? error.message : "The external session could not be imported.");
+      throw error;
     } finally {
       setExternalSessionsLoading(false);
     }
@@ -2896,7 +2959,6 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     setBulkActionBusy(false);
     pendingSessionNavigationRef.current = undefined;
     setSessionId("");
-    runtimeSwitchGenerationRef.current += 1;
     setConversationOpen(Boolean(assistantDrafts.length || requestedSessionId));
     setHarnessSessionId("");
     setHarnessMode("");
@@ -3348,9 +3410,10 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     setLoadingHistory(false);
     setHistoryRequestPending(false);
     setAssistantSettingsOpen(false);
+    setAssistantSettingsDraft(undefined);
     setAssistantSettingsError(undefined);
+    setAssistantSettingsStatus("");
     setSessionId("");
-    runtimeSwitchGenerationRef.current += 1;
     setConversationOpen(open);
     setHarnessSessionId("");
     setHarnessActivity(undefined);
@@ -3784,74 +3847,79 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     }
   };
 
-  const saveNextTurnSettings = async (settings: Record<string, unknown>) => {
-    if (!api || !sessionId || assistantSettingsBusy) return;
-    setAssistantSettingsBusy(true);
+  const stageAssistantSettings = (changes: AssistantSettingsPatch) => {
+    setAssistantSettingsDraft(current => {
+      if (current?.owner === assistantSettingsOwner) {
+        return {...current, settings: {...current.settings, ...changes}};
+      }
+      return {
+        owner: assistantSettingsOwner,
+        revision: activeChatSession?.revision,
+        baseline: {
+          mcpServerIds: selectedMcpIds,
+          excludedMcpServerIds: activeChatSession?.assistantConfig?.excludedMcpServerIds,
+          mcpContextMode,
+          hookIds: selectedHookIds,
+        },
+        settings: changes,
+      };
+    });
     setAssistantSettingsError(undefined);
-    try {
-      const current = await api.getChatSession(sessionId);
-      await api.updateChatAssistantConfig(sessionId, current.revision, settings);
-      await refreshSessions();
-      setAssistantSettingsStatus("Assistant settings saved. Applies to your next message.");
-    } catch (error) {
-      void logCaughtDiagnostic("interface.sessions.next_turn_settings_save_failed", "The next-turn Assistant settings could not be saved.", error, "assistant_settings");
-      setAssistantSettingsStatus("");
-      setAssistantSettingsError(error instanceof Error ? error.message : "Could not save Assistant settings.");
-      await refreshSessions();
-    } finally {
-      setAssistantSettingsBusy(false);
-    }
+    setAssistantSettingsStatus("");
   };
 
-  const chooseChatRuntime = (next: "provider" | "harness") => {
-    if (next === "provider" && (sessionId || requestedSessionId)) {
-      const selected = enabledProviders.find((item) => item.id === providerId) ?? enabledProviders[0];
-      const nextModel = providerDefaultModel(selected);
-      if (!selected?.id || !nextModel) {
-        setAssistantSettingsStatus("Add an enabled provider and model before switching this conversation.");
-        return;
-      }
-      void proposeProviderRuntime(selected.id, nextModel);
+  const chooseSettingsRuntime = (backend: "provider" | "harness", profileId?: string) => {
+    const profile = backend === "provider"
+      ? enabledProviders.find(item => item.id === (profileId ?? runtimeProviderId)) ?? enabledProviders[0]
+      : harnesses.find(item => item.id === (profileId ?? harnessId)) ?? harnesses[0];
+    const nextModel = backend === "provider"
+      ? providerDefaultModel(enabledProviders.find(item => item.id === profile?.id))
+      : profile?.defaultModel?.trim() || profile?.models[0] || "";
+    if (backend === "provider" && settingsBackend === "provider") {
+      stageAssistantSettings({profileId: profile?.id ?? "", model: nextModel});
       return;
     }
-    if (engagement) runtimeDefaultEngagementRef.current = engagement.id;
-    setRuntimeKind(next);
-    setHarnessSessionId("");
-    setSelectedMcpIds([]);
-    setSelectedHookIds([]);
-    setAssistantSettingsStatus("Runtime updated. Applies to your next message.");
-    if (next === "provider") {
-      const selected = enabledProviders.find((item) => item.id === providerId) ?? enabledProviders[0];
-      const nextModel = providerDefaultModel(selected);
-      setProviderId(selected?.id ?? "");
-      setModel(nextModel);
-      void rememberAssistantDefaults({ backend: next, providerId: selected?.id ?? null, model: nextModel || null, mcpServerIds: [], hookIds: [] });
-      if (selected?.id && nextModel) void saveNextTurnSettings({backend: next, profileId: selected.id, model: nextModel, mcpServerIds: [], hookIds: [], harnessReasoningEffort: null, harnessServiceTier: null, harnessMode: null, harnessCyberAccessProgram: null});
-    } else {
-      const selected = selectedHarness ?? harnesses[0];
-      const nextModel = selected?.defaultModel?.trim() || selected?.models[0] || "";
-      setHarnessId(selected?.id ?? "");
-      setModel(nextModel);
-      void rememberAssistantDefaults({ backend: next, harnessId: selected?.id ?? null, model: nextModel || null, mcpServerIds: [], hookIds: [] });
-      if (selected?.id && nextModel) void saveNextTurnSettings({backend: next, profileId: selected.id, model: nextModel, mcpServerIds: [], hookIds: [], reasoningEffort: null, allowSubagents: false});
+    stageAssistantSettings({
+      backend, profileId: profile?.id ?? "", model: nextModel,
+      mcpServerIds: [], excludedMcpServerIds: [], hookIds: [],
+      reasoningEffort: null, harnessReasoningEffort: null, harnessServiceTier: null,
+      harnessMode: null, harnessCyberAccessProgram: "automatic", harnessSessionId: "",
+      ...(backend !== settingsBackend ? {
+        allowSubagents: false, subagentProviderId: null, subagentHarnessProfileId: null,
+        subagentModel: null, subagentReasoningEffort: null, maxActiveSubagents: null,
+        toolsEnabled: false,
+      } : {}),
+    });
+  };
+
+  const chooseSettingsModel = (next: string) => {
+    if (settingsBackend === "provider") {
+      stageAssistantSettings({model: next, profileId: settingsProfileId});
+      return;
     }
+    const options = settingsHarness?.modelOptions?.find(item => item.model === next);
+    stageAssistantSettings({
+      model: next, profileId: settingsProfileId, harnessSessionId: "",
+      harnessReasoningEffort: options?.reasoningEfforts.some(item => item.id === settingsHarnessEffort) ? settingsHarnessEffort : null,
+      harnessServiceTier: options?.serviceTiers.some(item => item.id === settingsHarnessSpeed) ? settingsHarnessSpeed : null,
+      harnessCyberAccessProgram: settingsCyberAccess !== "automatic" && options?.cyberAccessPrograms?.includes(settingsCyberAccess)
+        ? settingsCyberAccess : "automatic",
+    });
   };
 
-  const chooseHarness = (id: string) => {
-    const profile = harnesses.find((item) => item.id === id);
-    const nextModel = profile?.defaultModel?.trim() || profile?.models[0] || "";
-    setHarnessSessionId("");
-    setSelectedMcpIds([]);
-    setHarnessId(id);
-    setModel(nextModel);
-    setAssistantSettingsStatus("Harness updated. Applies to your next message.");
-    void rememberAssistantDefaults({ backend: "harness", harnessId: id, model: nextModel || null, mcpServerIds: [] });
-    if (nextModel) void saveNextTurnSettings({backend: "harness", profileId: id, model: nextModel, mcpServerIds: [], hookIds: [], harnessReasoningEffort: null, harnessServiceTier: null, harnessCyberAccessProgram: "automatic"});
+  const updateSettingsMcp = (nextIds: string[]) => {
+    const excluded = new Set(settingsExcludedMcpIds);
+    for (const id of settingsMcpIds) if (!nextIds.includes(id)) excluded.add(id);
+    for (const id of nextIds) excluded.delete(id);
+    stageAssistantSettings({
+      mcpServerIds: nextIds,
+      ...(settingsBackend === "provider" ? {excludedMcpServerIds: [...excluded]} : {}),
+    });
   };
 
-  const ensureNotebookConsent = async (nextIds: string[]): Promise<boolean> => {
+  const ensureNotebookConsent = async (nextIds: string[], currentIds: string[]): Promise<boolean> => {
     if (!api || !engagement) return false;
-    const notebook = mcpServers.find(item => item.projectId === engagement.id && nextIds.includes(item.id) && !selectedMcpIds.includes(item.id));
+    const notebook = mcpServers.find(item => item.projectId === engagement.id && nextIds.includes(item.id) && !currentIds.includes(item.id));
     if (!notebook) return true;
     const policy = await api.getAutomationPolicy(engagement.id);
     if (policy.executionMode !== "host" || policy.hostAccessAcknowledged) return true;
@@ -3861,442 +3929,178 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     return true;
   };
 
-  const chooseHarnessMcpServer = async (id: string, checked: boolean) => {
-    const nextIds = checked
-      ? [...selectedMcpIds, id]
-      : selectedMcpIds.filter((candidate) => candidate !== id);
-    try { if (!await ensureNotebookConsent(nextIds)) return; }
-    catch (error) { logCaughtDiagnostic("interface.sessions.notebook_consent_failed", "Notebook Host access could not be confirmed.", error, "assistant_settings"); setAssistantSettingsError(String(error)); return; }
-    setSelectedMcpIds(nextIds);
-    void rememberAssistantDefaults({ mcpServerIds: nextIds });
-    void saveNextTurnSettings({mcpServerIds: nextIds});
-  };
-
-  const saveProviderAssistantSelections = async (
-    nextMcpServerIds: string[],
-    nextHookIds: string[],
-    excludedMcpServerIds?: string[],
-    nextMcpContextMode?: "on_demand" | "always_loaded",
-  ) => {
-    const editingSessionId = sessionId;
-    const editingProjectId = engagement?.id;
-    const selectionGeneration = sessionSelectionGenerationRef.current;
-    const selectionIsCurrent = () => activeSessionIdRef.current === editingSessionId
-      && activeEngagementIdRef.current === editingProjectId
-      && sessionSelectionGenerationRef.current === selectionGeneration;
-    if (!selectionIsCurrent() || assistantSettingsBusy) return;
-    setSelectedMcpIds(nextMcpServerIds);
-    setSelectedHookIds(nextHookIds);
-    setAssistantSettingsError(undefined);
-    if (!api || !sessionId) {
-      setMcpContextMode(nextMcpContextMode ?? mcpContextMode);
-      void rememberAssistantDefaults({ mcpServerIds: nextMcpServerIds, hookIds: nextHookIds, mcpContextMode: nextMcpContextMode ?? mcpContextMode });
-      return;
-    }
-    const current = sessions.find((item) => item.id === editingSessionId);
-    if (!current) return;
-    const before = {
-      mcpServerIds: selectedMcpIds, hookIds: selectedHookIds,
-      excludedMcpServerIds: current.assistantConfig?.excludedMcpServerIds,
-      mcpContextMode,
-    };
-    let observed = current;
-    let fetched = false;
-    const showObserved = () => {
-      setSelectedMcpIds(observed.assistantConfig?.mcpServerIds ?? observed.mcpServerIds);
-      setSelectedHookIds(observed.assistantConfig?.hookIds ?? observed.hookIds);
-      setMcpContextMode(observed.assistantConfig?.mcpContextMode ?? "always_loaded");
-    };
-    setAssistantSettingsStatus("Saving assistant settings…");
+  const saveAssistantSettings = async () => {
+    if (!api || !engagement || !settingsChanges || !settingsProfileId || !settingsModel || assistantSettingsSaveRef.current) return;
+    const targetSessionId = sessionId || requestedSessionId;
+    const generation = sessionSelectionGenerationRef.current;
+    const isCurrent = () => activeEngagementIdRef.current === engagement.id && sessionSelectionGenerationRef.current === generation;
+    const {harnessSessionId: editedHarnessSession, ...patch} = settingsChanges;
+    const draftBaseline = assistantSettingsDraft?.baseline;
+    assistantSettingsSaveRef.current = true;
     setAssistantSettingsBusy(true);
+    setAssistantSettingsError(undefined);
+    setAssistantSettingsStatus("Saving settings…");
     try {
-      for (let attempt = 0; ; attempt += 1) {
-        const fresh = await api.getChatSession(editingSessionId);
-        observed = fresh;
-        fetched = true;
-        if (!selectionIsCurrent()) return;
-        const settings = rebaseAssistantSelections(before, {
-          mcpServerIds: nextMcpServerIds, hookIds: nextHookIds,
-          excludedMcpServerIds, mcpContextMode: nextMcpContextMode,
-        }, fresh.assistantConfig ?? {
-          mcpServerIds: fresh.mcpServerIds, hookIds: fresh.hookIds,
+      const current = targetSessionId ? await api.getChatSession(targetSessionId) : undefined;
+      if (!isCurrent()) return;
+      if (current && current.engagementId !== engagement.id) throw new Error("The conversation belongs to another project.");
+      if (current && draftBaseline && current.revision !== assistantSettingsDraft?.revision && patch.backend === undefined) {
+        const selections = rebaseAssistantSelections(draftBaseline, {
+          mcpServerIds: patch.mcpServerIds ?? draftBaseline.mcpServerIds,
+          excludedMcpServerIds: patch.excludedMcpServerIds ?? undefined,
+          mcpContextMode: patch.mcpContextMode ?? undefined,
+          hookIds: patch.hookIds ?? draftBaseline.hookIds,
+        }, current.assistantConfig ?? {
+          mcpServerIds: current.mcpServerIds,
+          hookIds: current.hookIds,
           mcpContextMode: "always_loaded",
         });
-        if (Object.keys(settings).length) {
-          try {
-            await api.updateChatAssistantConfig(editingSessionId, fresh.revision, settings);
-          } catch (error) {
-            if (attempt >= 2 || !selectionIsCurrent() || !isAssistantSelectionRevisionConflict(error)) throw error;
-            void logCaughtDiagnostic("interface.sessions.assistant_settings_revision_retry", "Assistant settings revision changed; rereading Core before a bounded retry.", error, "assistant_settings");
-            continue;
+        delete patch.mcpServerIds;
+        delete patch.excludedMcpServerIds;
+        delete patch.mcpContextMode;
+        delete patch.hookIds;
+        if (settingsBackend === "harness") delete selections.excludedMcpServerIds;
+        Object.assign(patch, selections);
+      }
+      if (patch.mcpServerIds && !await ensureNotebookConsent(patch.mcpServerIds, current?.mcpServerIds ?? selectedMcpIds)) {
+        if (isCurrent()) setAssistantSettingsStatus("");
+        return;
+      }
+      if (!isCurrent()) return;
+      const runtimeChanged = current && patch.model !== undefined && (
+        current.backend !== settingsBackend || (current.providerId ?? current.harnessProfileId) !== settingsProfileId || current.model !== settingsModel
+      );
+      if (settingsBackend === "provider" && settingsProvider && (patch.model !== undefined || patch.profileId !== undefined)) {
+        await allowSettingsModel(settingsProvider, settingsModel);
+      }
+      if (!isCurrent()) return;
+      let confirmationToken: string | undefined;
+      if (runtimeChanged && settingsBackend === "provider") {
+        setAssistantSettingsStatus("Checking model…");
+        const toolsEnabled = patch.toolsEnabled ?? Boolean(current.assistantConfig?.toolsEnabled ?? current.toolsEnabled);
+        const check = () => api.preflightChatRuntimeSwitch(current.id, {
+          providerId: settingsProfileId, model: settingsModel, toolsEnabled, expectedSessionRevision: current.revision,
+        });
+        let review = await check();
+        if (review.reasonCode === "model_not_tool_verified" || current.isControlAssistant) {
+          if (providerModelVerification(settingsProvider, settingsModel)?.status !== "verified") {
+            if (!isCurrent()) return;
+            setAssistantSettingsStatus("Verifying model tools…");
+            await reverifyProvider(settingsProfileId, settingsModel);
+            review = await check();
           }
         }
-        break;
+        if (!isCurrent()) return;
+        if (!review.compatible) throw new Error(review.reason ?? "This model cannot serve the conversation.");
+        if (review.requiresCompactionConfirmation && !await confirm({
+          title: "Switch model and compact context?",
+          message: `${settingsModel} has room for ${review.targetInputTokens?.toLocaleString() ?? "fewer"} active input tokens. This conversation currently uses about ${review.estimatedActiveInputTokens.toLocaleString()}. Nebula keeps the full transcript and compacts the active context before the next message.`,
+          confirmLabel: "Switch and compact",
+        })) {
+          if (isCurrent()) setAssistantSettingsStatus("");
+          return;
+        }
+        confirmationToken = review.confirmationToken;
       }
-      const updated = await api.getChatSession(editingSessionId);
-      observed = updated;
-      if (!selectionIsCurrent()) return;
-      setSessions((items) => items.map((item) => item.id === updated.id ? updated : item));
-      showObserved();
-      const observedMode = updated.assistantConfig?.mcpContextMode ?? "always_loaded";
-      await rememberAssistantDefaults({ mcpServerIds: updated.mcpServerIds, hookIds: updated.hookIds, mcpContextMode: observedMode });
-      if (selectionIsCurrent()) setAssistantSettingsStatus("Assistant settings saved.");
+      if (!isCurrent()) return;
+      setAssistantSettingsStatus("Saving settings…");
+      let saved: ChatSessionSummary | undefined;
+      let attachedHarnessSession: string | undefined;
+      const defaults = assistantSettingsDefaults(patch, settingsBackend);
+      if (current) {
+        const result = Object.keys(patch).length
+          ? await api.updateChatAssistantConfig(current.id, current.revision, patch, {confirmationToken, preserveSelection: true})
+          : undefined;
+        const observed = result ? result.session ?? await api.getChatSession(current.id) : current;
+        saved = observed;
+        if (isCurrent()) setSessions(items => mergeRecentListedSessions(items, [observed]));
+      } else {
+        if (editedHarnessSession !== undefined && isCurrent()) {
+          attachedHarnessSession = await selectHarnessSession(editedHarnessSession, settingsProfileId, settingsModel);
+        }
+        await rememberAssistantDefaults(defaults, true);
+      }
+      if (!isCurrent()) return;
+      if (!saved?.pendingRuntimeSwitch) {
+        if (engagement) runtimeDefaultEngagementRef.current = engagement.id;
+        setRuntimeKind(saved?.backend ?? settingsBackend);
+        setProviderId(saved?.providerId ?? (settingsBackend === "provider" ? settingsProfileId : ""));
+        setHarnessId(saved?.harnessProfileId ?? (settingsBackend === "harness" ? settingsProfileId : ""));
+        if (saved) setHarnessSessionId(saved.harnessSessionId ?? "");
+        else if (attachedHarnessSession !== undefined) setHarnessSessionId(attachedHarnessSession);
+        setModel(saved?.model ?? settingsModel);
+        setHarnessMode(saved?.assistantConfig?.harnessMode ?? settingsHarnessMode);
+        if (!saved) {
+          setReasoningEffort(settingsReasoningEffort);
+          setHarnessReasoningEffort(settingsHarnessEffort);
+          setHarnessServiceTier(settingsHarnessSpeed);
+          setHarnessCyberAccessProgram(settingsCyberAccess === "automatic" ? "" : settingsCyberAccess);
+          setPlanningEnabled(settingsPlanning);
+          setAllowAgentMessaging(settingsAgentMessaging);
+          setAllowSubagents(settingsSubagents.enabled);
+          setSubagentProviderId(settingsSubagents.providerId);
+          setSubagentHarnessId(settingsSubagents.harnessId ?? "");
+          setSubagentModel(settingsSubagents.model);
+          setSubagentLimit(settingsSubagents.limit);
+          setSubagentReasoningEffort(settingsSubagents.reasoningEffort);
+          setSelectedMcpIds(settingsMcpIds);
+          setMcpContextMode(settingsMcpMode);
+          setSelectedHookIds(settingsHookIds);
+        }
+      }
+      setAssistantSettingsDraft(undefined);
+      setAssistantSettingsStatus(saved?.pendingRuntimeSwitch
+        ? "Saved · applies after current work."
+        : "Assistant settings saved. Applies to your next message.");
+      if (saved && Object.keys(defaults).length) void rememberAssistantDefaults(defaults);
     } catch (error) {
       void logCaughtDiagnostic("interface.sessions.assistant_settings_save_failed", "Assistant settings could not be saved.", error, "assistant_settings");
-      if (fetched && selectionIsCurrent()) {
-        try {
-          observed = await api.getChatSession(editingSessionId);
-        } catch (refreshError) {
-          void logCaughtDiagnostic("interface.sessions.assistant_settings_refresh_failed", "Assistant settings could not be refreshed after a failed save.", refreshError, "assistant_settings");
-        }
-      }
-      if (selectionIsCurrent()) {
-        setSessions((items) => items.map((item) => item.id === observed.id ? observed : item));
-        showObserved();
+      if (isCurrent()) {
         setAssistantSettingsStatus("");
-        setAssistantSettingsError(error instanceof Error ? error.message : "Could not save assistant settings.");
+        setAssistantSettingsError(error instanceof Error ? error.message : "Could not save Assistant settings. Try again.");
       }
     } finally {
+      assistantSettingsSaveRef.current = false;
       setAssistantSettingsBusy(false);
     }
   };
 
-  // Effort is read when a turn starts, so it can change while a response runs
-  // (a running goal is always mid-response). Only the effort is sent, so the
-  // save applies to the next turn without touching anything else.
-  const saveProviderReasoningEffort = async (next: ReasoningEffort | "") => {
-    setReasoningEffort(next);
-    setAssistantSettingsError(undefined);
-    if (!api || !sessionId || runtimeKind !== "provider") {
-      void rememberAssistantDefaults({ reasoningEffort: next || null });
-      setAssistantSettingsStatus("Effort updated. Applies to your next message.");
-      return;
-    }
-    const current = sessions.find((item) => item.id === sessionId);
-    if (!current || assistantSettingsBusy) return;
-    const responseRunning = composerBusy;
-    setAssistantSettingsStatus("Saving effort…");
-    setAssistantSettingsBusy(true);
-    try {
-      const updated = await api.updateChatSessionAssistantSettings(
-        sessionId,
-        next ? { reasoningEffort: next } : { useModelReasoningDefault: true },
-      );
-      setSessions((items) => items.map((item) => item.id === updated.id ? updated : item));
-      setReasoningEffort(updated.reasoningEffort ?? "");
-      await rememberAssistantDefaults({ reasoningEffort: updated.reasoningEffort ?? null });
-      setAssistantSettingsStatus(responseRunning
-        ? "Effort updated. The running response keeps its effort; the next turn uses the new one."
-        : "Effort updated. Applies to your next message.");
-    } catch (error) {
-      void logCaughtDiagnostic("interface.sessions.reasoning_effort_save_failed", "The reasoning effort could not be saved.", error, "assistant_settings");
-      setReasoningEffort(current.reasoningEffort ?? "");
-      setAssistantSettingsStatus("");
-      setAssistantSettingsError(error instanceof Error ? error.message : "Could not save the reasoning effort.");
-    } finally {
-      setAssistantSettingsBusy(false);
-    }
-  };
-
-  const saveSubagentChoice = async (choice: { enabled: boolean; providerId: string; harnessId?: string; model: string; limit?: number; reasoningEffort?: ReasoningEffort }) => {
-    setAllowSubagents(choice.enabled);
-    setSubagentProviderId(choice.providerId);
-    setSubagentHarnessId(choice.harnessId ?? "");
-    setSubagentModel(choice.model);
-    setSubagentLimit(choice.limit);
-    setSubagentReasoningEffort(choice.reasoningEffort);
-    setAssistantSettingsError(undefined);
-    if (!api || !sessionId || assistantSettingsBusy) {
-      void rememberAssistantDefaults({
-        allowSubagents: choice.enabled,
-        subagentProviderId: choice.providerId || null,
-        subagentHarnessId: choice.harnessId || null,
-        subagentModel: choice.model || null,
-        maxActiveSubagents: choice.limit ?? null,
-        subagentReasoningEffort: choice.reasoningEffort ?? null,
-      });
-      setAssistantSettingsStatus("Subagents updated. Applies to your next message.");
-      return;
-    }
-    const current = sessions.find((item) => item.id === sessionId);
-    if (!current) return;
-    const selectionGeneration = sessionSelectionGenerationRef.current;
-    pendingSubagentSaveSessionRef.current = sessionId;
-    setAssistantSettingsBusy(true);
-    setAssistantSettingsStatus("Saving subagents…");
-    try {
-      const updated = await api.updateChatSessionAssistantSettings(sessionId, {
-        allowSubagents: choice.enabled,
-        maxActiveSubagents: choice.limit ?? null,
-        subagentReasoningEffort: choice.reasoningEffort ?? null,
-        ...(choice.enabled
-          ? { subagentProviderId: choice.harnessId ? undefined : choice.providerId, subagentHarnessId: choice.harnessId, subagentModel: choice.model }
-          : {}),
-      });
-      setSessions((items) => items.map((item) => item.id === updated.id ? updated : item));
-      await rememberAssistantDefaults({
-        allowSubagents: updated.allowSubagents === true,
-        subagentProviderId: choice.providerId || null,
-        subagentHarnessId: choice.harnessId || null,
-        subagentModel: choice.model || null,
-        maxActiveSubagents: updated.subagentLimit ?? null,
-        subagentReasoningEffort: updated.subagentReasoningEffort ?? null,
-      });
-      if (sessionSelectionGenerationRef.current === selectionGeneration) {
-        setAllowSubagents(updated.allowSubagents === true);
-        setSubagentProviderId(updated.subagentProviderId ?? "");
-        setSubagentHarnessId(updated.subagentHarnessId ?? "");
-        setSubagentModel(updated.subagentModel ?? "");
-        setSubagentLimit(updated.subagentLimit);
-        setSubagentReasoningEffort(updated.subagentReasoningEffort);
-        setAssistantSettingsStatus("Subagents saved. Applies to your next message.");
-      }
-    } catch (error) {
-      void logCaughtDiagnostic("interface.sessions.subagents_save_failed", "Subagents could not be saved.", error, "assistant_settings");
-      if (sessionSelectionGenerationRef.current === selectionGeneration) {
-        setAllowSubagents(current.allowSubagents === true);
-        setSubagentProviderId(current.subagentProviderId ?? "");
-        setSubagentHarnessId(current.subagentHarnessId ?? "");
-        setSubagentModel(current.subagentModel ?? "");
-        setSubagentLimit(current.subagentLimit);
-        setSubagentReasoningEffort(current.subagentReasoningEffort);
-        setAssistantSettingsStatus("");
-        setAssistantSettingsError(error instanceof Error ? error.message : "Could not save subagents.");
-      }
-    } finally {
-      pendingSubagentSaveSessionRef.current = undefined;
-      setAssistantSettingsBusy(false);
-    }
-  };
-
-  const saveAgentMessagingChoice = async (enabled: boolean) => {
-    setAllowAgentMessaging(enabled);
-    setAssistantSettingsError(undefined);
-    if (!api || !sessionId || assistantSettingsBusy) {
-      setAssistantSettingsStatus("Agent messaging updated. Applies to your next message.");
-      return;
-    }
-    const current = sessions.find((item) => item.id === sessionId);
-    if (!current || current.isSubagent) return;
-    const selectionGeneration = sessionSelectionGenerationRef.current;
-    pendingAgentMessagingSaveSessionRef.current = sessionId;
-    setAssistantSettingsBusy(true);
-    setAssistantSettingsStatus("Saving agent messaging…");
-    try {
-      const updated = await api.updateChatSessionAssistantSettings(sessionId, {
-        allowAgentMessaging: enabled,
-        expectedRevision: current.revision,
-      });
-      setSessions((items) => items.map((item) => item.id === updated.id ? updated : item));
-      if (sessionSelectionGenerationRef.current === selectionGeneration) {
-        setAllowAgentMessaging(updated.allowAgentMessaging === true);
-        setAssistantSettingsStatus("Agent messaging saved. Applies to your next message.");
-      }
-    } catch (error) {
-      void logCaughtDiagnostic("interface.sessions.agent_messaging_save_failed", "Agent messaging could not be saved.", error, "assistant_settings");
-      if (sessionSelectionGenerationRef.current === selectionGeneration) {
-        setAllowAgentMessaging(current.allowAgentMessaging === true);
-        setAssistantSettingsStatus("");
-        setAssistantSettingsError(error instanceof Error ? error.message : "Could not save agent messaging.");
-      }
-    } finally {
-      pendingAgentMessagingSaveSessionRef.current = undefined;
-      setAssistantSettingsBusy(false);
-    }
-  };
-
-  const proposeProviderRuntime = async (nextProviderId: string, nextModel: string) => {
-    const generation = ++runtimeSwitchGenerationRef.current;
-    const targetSessionId = sessionId || requestedSessionId;
-    let activeSession = sessions.find((item) => item.id === targetSessionId);
-    if (api && engagement && targetSessionId && !activeSession) {
-      try {
-        const current = await api.getChatSession(targetSessionId);
-        if (current.engagementId !== engagement.id) throw new Error("The conversation belongs to another project.");
-        if (generation !== runtimeSwitchGenerationRef.current) return;
-        activeSession = current;
-        setSessions((items) => mergeRecentListedSessions(items, [current]));
-      } catch (error) {
-        void logCaughtDiagnostic("interface.sessions.runtime_switch_session_read_failed", "The conversation could not be read before switching runtime.", error, "assistant_settings");
-        setAssistantSettingsStatus(error instanceof Error ? error.message : "Could not read this conversation. Try again.");
-        return;
-      }
-    }
-    if (!api || !engagement || !activeSession) {
-      setProviderId(nextProviderId);
-      setModel(nextModel);
-      void rememberAssistantDefaults({ backend: "provider", providerId: nextProviderId || null, model: nextModel || null });
-      setAssistantSettingsStatus("Model updated. Applies to your next message.");
-      return;
-    }
-    if (activeSession.backend === "provider" && activeSession.providerId === nextProviderId && activeSession.model === nextModel) {
-      setRuntimeKind("provider");
-      setProviderId(nextProviderId);
-      setModel(nextModel);
-      void rememberAssistantDefaults({ backend: "provider", providerId: nextProviderId || null, model: nextModel || null });
-      setAssistantSettingsStatus("Using the conversation's saved model.");
-      return;
-    }
-    // The switch is saved on the conversation now rather than sent with the
-    // next message: while a response runs, the next turn may be one Core
-    // starts itself (a running goal, a queued follow-up or a schedule).
-    const responseRunning = composerBusy;
-    const changingBackend = activeSession.backend === "harness";
-    const sessionIdForSwitch = activeSession.id;
-    const engagementIdForSwitch = engagement.id;
-    // Core bumps the conversation's revision whenever a turn starts or settles,
-    // which this page does not hear about while a response runs. A stale
-    // revision is refused, so reread the conversation and try once more.
-    const withCurrentRevision = async <T,>(run: (session: ChatSessionSummary) => Promise<T>): Promise<T> => {
-      try {
-        return await run(activeSession!);
-      } catch (error) {
-        if (!(error instanceof ApiError && error.status === 409)) throw error;
-        const latest = await api.getChatSession(sessionIdForSwitch);
-        if (latest.engagementId !== engagementIdForSwitch) throw error;
-        activeSession = latest;
-        setSessions((items) => items.map((item) => item.id === latest.id ? latest : item));
-        return run(latest);
-      }
-    };
-    setAssistantSettingsStatus("Checking the selected model against this conversation…");
-    if (changingBackend) setAssistantSettingsBusy(true);
-    try {
-      const toolsEnabled = changingBackend ? false : Boolean(canUseTools || selectedMcpIds.length || browserControlEnabled || selectedHarnessSkill);
-      const check = () => withCurrentRevision((current) => api.preflightChatRuntimeSwitch(current.id, {
-        providerId: nextProviderId,
-        model: nextModel,
-        toolsEnabled,
-        expectedSessionRevision: current.revision,
-      }));
-      let preflight = await check();
-      if (generation !== runtimeSwitchGenerationRef.current) return;
-      // A model nobody has run tools against yet is refused until it is
-      // verified, which for a new conversation happens on selection. Do the
-      // same here rather than leaving the operator on the old model.
-      if (!preflight.compatible && preflight.reasonCode === "model_not_tool_verified") {
-        setAssistantSettingsStatus(`Verifying ${nextModel} for tool use…`);
-        try {
-          await reverifyProvider(nextProviderId, nextModel);
-        } catch (error) {
-          void logCaughtDiagnostic("interface.sessions.runtime_switch_verification_failed", "The model could not be verified for tool use.", error, "assistant_settings");
-          setAssistantSettingsStatus(error instanceof Error ? error.message : `${nextModel} could not be verified for tool use.`);
-          return;
-        }
-        if (generation !== runtimeSwitchGenerationRef.current) return;
-        preflight = await check();
-        if (generation !== runtimeSwitchGenerationRef.current) return;
-      }
-      if (!preflight.compatible) {
-        setAssistantSettingsStatus(preflight.reason ?? "This model cannot serve the current conversation.");
-        return;
-      }
-      if (preflight.requiresCompactionConfirmation) {
-        const approved = await confirm({
-          title: "Switch model and compact context?",
-          message: `${nextModel} has room for ${preflight.targetInputTokens?.toLocaleString() ?? "fewer"} active input tokens, while this conversation currently uses about ${preflight.estimatedActiveInputTokens.toLocaleString()}. Nebula will preserve the full transcript and compact only the active provider context before the next message.`,
-          confirmLabel: "Switch and compact",
-        });
-        if (generation !== runtimeSwitchGenerationRef.current) return;
-        if (!approved) {
-          setAssistantSettingsStatus("Model switch cancelled. The saved model remains selected.");
-          return;
-        }
-      }
-      const switched = await withCurrentRevision((current) => api.applyChatRuntimeSwitch(current.id, {
-        providerId: nextProviderId,
-        model: nextModel,
-        toolsEnabled,
-        expectedSessionRevision: current.revision,
-        confirmationToken: preflight.confirmationToken,
-      }));
-      if (generation !== runtimeSwitchGenerationRef.current) return;
-      const persisted = changingBackend ? await api.getChatSession(switched.id) : switched;
-      const pending = persisted.pendingRuntimeSwitch;
-      if (pending?.backend === "provider" && pending.profileId === nextProviderId && pending.model === nextModel) {
-        setSessions(items => items.map(item => item.id === persisted.id ? persisted : item));
-        setAssistantSettingsStatus("");
-        return;
-      }
-      if (persisted.backend !== "provider" || persisted.providerId !== nextProviderId || persisted.model !== nextModel) {
-        throw new Error("Core did not save the selected provider. Reload this conversation and try again.");
-      }
-      setSessions((items) => items.map((item) => item.id === persisted.id ? persisted : item));
-      if (changingBackend) {
-        setRuntimeKind("provider");
-        setHarnessSessionId("");
-        setSelectedMcpIds([]);
-        setSelectedHookIds([]);
-        setReasoningEffort("");
-      }
-      setProviderId(nextProviderId);
-      setModel(nextModel);
-      await rememberAssistantDefaults({ backend: "provider", providerId: nextProviderId || null, model: nextModel || null });
-      setAssistantSettingsStatus(changingBackend
-        ? "Provider saved on this conversation. Its next turn uses the selected model."
-        : responseRunning
-        ? `Model updated. The running response keeps its model; the next turn uses ${nextModel}.`
-        : preflight.requiresCompactionConfirmation
-          ? "Compaction approved. The switch applies to your next message."
-          : "Model updated. Applies to your next message.");
-    } catch (error) {
-      void logCaughtDiagnostic("interface.sessions.runtime_switch_failed", "The model switch could not be verified.", error, "assistant_settings");
-      setAssistantSettingsStatus(error instanceof Error ? error.message : "Could not verify the model switch.");
-    } finally {
-      if (changingBackend) setAssistantSettingsBusy(false);
-    }
-  };
-
-  const modelDiscoveryInProgress = discoveringProviderId === runtimeProviderId;
-  const selectedModelIsUnavailable = Boolean(runtimeModel && selectedProvider && !selectedProvider.models.includes(runtimeModel));
-  const selectedModelSummary = modelCatalogSummary(runtimeModel, selectedProvider?.modelDescriptors);
-  // Discovered models outside the provider's allowlist; choosing one adds it to the allowlist.
-  const unlistedProviderModels = selectedProvider?.modelAllowlist.length
-    ? (selectedProvider.availableModels ?? []).filter((item) => !selectedProvider.models.includes(item))
+  const modelDiscoveryInProgress = settingsBackend === "provider" && discoveringProviderId === settingsProfileId;
+  const selectedModelIsUnavailable = Boolean(settingsModel && settingsProvider && !settingsProvider.models.includes(settingsModel));
+  const selectedModelSummary = modelCatalogSummary(settingsModel, settingsProvider?.modelDescriptors);
+  const unlistedProviderModels = settingsProvider?.modelAllowlist.length
+    ? (settingsProvider.availableModels ?? []).filter(item => !settingsProvider.models.includes(item))
     : [];
-  const modelDescriptions = new Map(selectedProvider?.modelDescriptors?.map((item) => [item.id, item.description]) ?? []);
+  const modelDescriptions = new Map(settingsProvider?.modelDescriptors?.map(item => [item.id, item.description]) ?? []);
   const providerPickerOptions: ModelPickerOption[] = [
-    ...(selectedModelIsUnavailable && !unlistedProviderModels.includes(runtimeModel) ? [{ id: runtimeModel, label: `${runtimeModel} · saved model`, group: "saved" as const }] : []),
-    ...(selectedProvider?.models ?? []).map((id) => ({ id, label: modelOptionLabel(id, selectedProvider?.modelDescriptors), searchText: modelDescriptions.get(id), group: "allowed" as const })),
-    ...unlistedProviderModels.map((id) => ({ id, label: modelOptionLabel(id, selectedProvider?.modelDescriptors), searchText: modelDescriptions.get(id), group: "more" as const })),
+    ...(selectedModelIsUnavailable && !unlistedProviderModels.includes(settingsModel) ? [{ id: settingsModel, label: `${settingsModel} · saved model`, group: "saved" as const }] : []),
+    ...(settingsProvider?.models ?? []).map(id => ({ id, label: modelOptionLabel(id, settingsProvider?.modelDescriptors), searchText: modelDescriptions.get(id), group: "allowed" as const })),
+    ...unlistedProviderModels.map(id => ({ id, label: modelOptionLabel(id, settingsProvider?.modelDescriptors), searchText: modelDescriptions.get(id), group: "more" as const })),
   ];
-  const chooseProviderModel = async (nextModel: string) => {
-    const provider = selectedProvider;
-    if (provider && nextModel && provider.modelAllowlist.length && !provider.modelAllowlist.includes(nextModel)) {
-      setAssistantSettingsStatus(`Adding ${nextModel} to ${provider.name}'s allowed models…`);
-      try {
-        await updateProvider(provider.id, {
-          name: provider.name,
-          providerType: provider.providerType,
-          endpoint: provider.endpoint,
-          local: provider.local,
-          defaultModel: provider.defaultModel,
-          modelAllowlist: [...provider.modelAllowlist, nextModel],
-          credentialEnv: provider.credentialRef ? undefined : provider.credentialEnv,
-          credentialRef: provider.credentialRef,
-          permitsSensitiveData: provider.permitsSensitiveData,
-          autoShareToolResults: provider.autoShareToolResults,
-          retention: provider.retention,
-          residency: provider.residency,
-          options: provider.options,
-          metadata: provider.metadata,
-          expectedRevision: provider.revision,
-        });
-      } catch (error) {
-        void logCaughtDiagnostic("interface.sessions.model_allowlist_update_failed", "The model could not be added to the provider's allowed models.", error, "assistant_settings");
-        setAssistantSettingsStatus(error instanceof Error ? error.message : `Could not add ${nextModel} to ${provider.name}'s allowed models.`);
-        return;
-      }
-    }
-    await proposeProviderRuntime(runtimeProviderId, nextModel);
+
+  const allowSettingsModel = async (provider: NonNullable<typeof settingsProvider>, nextModel: string) => {
+    if (!provider.modelAllowlist.length || provider.modelAllowlist.includes(nextModel)) return;
+    await updateProvider(provider.id, {
+      name: provider.name,
+      providerType: provider.providerType,
+      endpoint: provider.endpoint,
+      local: provider.local,
+      defaultModel: provider.defaultModel,
+      modelAllowlist: [...provider.modelAllowlist, nextModel],
+      credentialEnv: provider.credentialRef ? undefined : provider.credentialEnv,
+      credentialRef: provider.credentialRef,
+      permitsSensitiveData: provider.permitsSensitiveData,
+      autoShareToolResults: provider.autoShareToolResults,
+      retention: provider.retention,
+      residency: provider.residency,
+      options: provider.options,
+      metadata: provider.metadata,
+      expectedRevision: provider.revision,
+    });
   };
   const modelPlaceholder = modelDiscoveryInProgress
     ? "Discovering models…"
-    : selectedProvider?.models.length || unlistedProviderModels.length
-      ? "Select model"
-      : selectedProvider
-        ? "No models discovered"
-        : "Select provider first";
+    : providerPickerOptions.length ? "Select model" : settingsProvider ? "No models discovered" : "Select provider first";
 
   const loadHistoricalHarnessActivity = async (message: ConversationMessage) => {
     const turnId = message.harnessTurnId;
@@ -4479,7 +4283,6 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     detachActiveChatStream();
     setSending(false);
     setSessionId(id);
-    runtimeSwitchGenerationRef.current += 1;
     setResolvedApproval(undefined);
     setConversationOpen(true);
     if (updateUrl) {
@@ -7280,49 +7083,54 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
                 <header role="presentation"><strong id={`assistant-settings-title${panelIdSuffix}`}>Assistant settings</strong><button className="icon-button subtle" type="button" aria-label="Close assistant settings" onClick={() => { setAssistantSettingsOpen(false); assistantSettingsButtonRef.current?.focus(); }}><X size={16} aria-hidden="true" /></button></header>
                 <div className="chat-context-bar">
                 <div className="chat-settings-fields" data-guide="assistant-runtime">
-                <label><span>Runtime</span><select aria-label="Chat runtime" value={runtimeKind} disabled={composerBusy || assistantSettingsBusy} onChange={(event) => chooseChatRuntime(event.target.value as "provider" | "harness")}><option value="provider">Provider</option><option value="harness">Agent harness</option></select></label>
-                {runtimeKind === "provider" ? <label><span>Provider</span><select aria-label="Chat provider" value={runtimeProviderId} onChange={(event) => { const nextProvider = enabledProviders.find(item => item.id === event.target.value); void proposeProviderRuntime(event.target.value, providerDefaultModel(nextProvider)); }}><option value="">Select provider</option>{enabledProviders.map((provider) => <option value={provider.id} key={provider.id}>{provider.name} · {provider.state}</option>)}</select></label> : <><label><span>Harness</span><select aria-label="Chat harness" value={harnessId} disabled={composerBusy || assistantSettingsBusy} onChange={(event) => chooseHarness(event.target.value)}><option value="">Select harness</option>{harnesses.map((harness) => <option value={harness.id} key={harness.id}>{harness.name}</option>)}</select></label></>}
-                {runtimeKind === "provider" ? <>
-                  {(selectedProvider?.models.length ?? 0) + unlistedProviderModels.length > 8
-                    ? <div className="chat-model-field" title={selectedProvider?.message}><span>Model</span><SearchableModelPicker key={selectedProvider?.id} options={providerPickerOptions} value={runtimeModel} providerName={selectedProvider?.name ?? "provider"} busy={modelDiscoveryInProgress} disabled={modelDiscoveryInProgress} onSelect={(nextModel) => void chooseProviderModel(nextModel)} />{selectedModelSummary && <small>{selectedModelSummary}</small>}</div>
-                    : <label title={selectedProvider?.message}><span>Model</span><select aria-label="Chat model" aria-busy={modelDiscoveryInProgress} value={runtimeModel} disabled={modelDiscoveryInProgress || !providerPickerOptions.length} onChange={(event) => void chooseProviderModel(event.target.value)}><option value="">{modelPlaceholder}</option>{selectedModelIsUnavailable && !unlistedProviderModels.includes(runtimeModel) && <option value={runtimeModel}>{runtimeModel} · saved model</option>}{unlistedProviderModels.length > 0
-                      ? <><optgroup label="Allowed models">{selectedProvider?.models.map((item) => <option value={item} key={item}>{modelOptionLabel(item, selectedProvider?.modelDescriptors)}</option>)}</optgroup><optgroup label={`More ${selectedProvider?.name ?? "provider"} models · adds to allowed`}>{unlistedProviderModels.map((item) => <option value={item} key={item}>{modelOptionLabel(item, selectedProvider?.modelDescriptors)}</option>)}</optgroup></>
-                      : selectedProvider?.models.map((item) => <option value={item} key={item}>{modelOptionLabel(item, selectedProvider?.modelDescriptors)}</option>)}</select>{selectedModelSummary && <small>{selectedModelSummary}</small>}</label>}
-                </> : <label><span>Model</span><select aria-label="Chat harness model" value={model} disabled={assistantSettingsBusy || !harnessModelOptions.length} onChange={(event) => { setModel(event.target.value); void rememberAssistantDefaults({ backend: "harness", harnessId, model: event.target.value || null }); setAssistantSettingsStatus("Model updated. Applies to your next message."); void saveNextTurnSettings({backend: "harness", profileId: harnessId, model: event.target.value, harnessReasoningEffort: null, harnessServiceTier: null, harnessCyberAccessProgram: "automatic"}); }}><option value="">{harnessModelOptions.length ? "Select model" : "Run a harness check to discover models"}</option>{harnessModelOptions.map((item) => <option value={item} key={item}>{item}</option>)}</select></label>}
-                {!shellOnly && <>{runtimeKind === "provider" && <label><span>Effort</span><select aria-label="Reasoning effort" value={reasoningEffort} disabled={assistantSettingsBusy} onChange={(event) => void saveProviderReasoningEffort(event.target.value as ReasoningEffort | "")}><option value="">Model default</option>{REASONING_EFFORTS.map((item) => <option value={item} key={item}>{item === "none" ? "None · answer only" : item}</option>)}</select></label>}{runtimeKind === "harness" && (harnessReasoningEfforts.length > 0 || harnessReasoningEffort) && <label><span>Effort</span><select aria-label="Harness reasoning effort" value={harnessReasoningEffort} disabled={assistantSettingsBusy} onChange={(event) => { setHarnessReasoningEffort(event.target.value); void rememberAssistantDefaults({ harnessReasoningEffort: event.target.value || null }); setAssistantSettingsStatus("Effort updated. Applies to your next message."); void saveNextTurnSettings({harnessReasoningEffort: event.target.value || null}); }}><option value="">Harness default</option>{harnessReasoningEffort && !harnessReasoningEfforts.some((item) => item.id === harnessReasoningEffort) && <option value={harnessReasoningEffort}>{harnessReasoningEffort} · saved</option>}{harnessReasoningEfforts.map((item) => <option title={item.description || undefined} value={item.id} key={item.id}>{item.label}</option>)}</select></label>}
-                {runtimeKind === "harness" && (harnessServiceTiers.length > 0 || harnessServiceTier) && <label><span>Speed</span><select aria-label="Harness speed" value={harnessServiceTier} disabled={assistantSettingsBusy} onChange={(event) => { setHarnessServiceTier(event.target.value); void rememberAssistantDefaults({ harnessServiceTier: event.target.value || null }); setAssistantSettingsStatus("Speed updated. Applies to your next message."); void saveNextTurnSettings({harnessServiceTier: event.target.value || null}); }}><option value="">Harness default</option>{harnessServiceTier && !harnessServiceTiers.some((item) => item.id === harnessServiceTier) && <option value={harnessServiceTier}>{harnessServiceTier} · saved</option>}{harnessServiceTiers.map((item) => <option title={item.description || undefined} value={item.id} key={item.id}>{item.label}</option>)}</select></label>}
-                {runtimeKind === "harness" && selectedHarness?.kind === "codex_app_server" && (harnessCyberAccessPrograms?.length || harnessCyberAccessProgram) ? <label><span>Cyber access</span><select aria-label="Codex cyber access" value={harnessCyberAccessProgram} disabled={composerBusy || assistantSettingsBusy} onChange={(event) => { setHarnessCyberAccessProgram(event.target.value as "" | "standard" | "daybreakBlue" | "daybreakRed"); setAssistantSettingsStatus("Cyber access updated. Applies to your next message."); void saveNextTurnSettings({harnessCyberAccessProgram: event.target.value || "automatic"}); }}><option value="">Codex automatic</option>{harnessCyberAccessProgram && !harnessCyberAccessPrograms?.includes(harnessCyberAccessProgram) && <option value={harnessCyberAccessProgram}>{harnessCyberAccessProgram} · saved</option>}{harnessCyberAccessPrograms?.map((program) => <option value={program} key={program}>{program === "standard" ? "Standard" : program === "daybreakBlue" ? "Daybreak Blue" : "Daybreak Red"}</option>)}</select><small>Available choices come from this Codex account and model.</small></label> : null}
-                {runtimeKind === "harness" && selectedHarness?.kind === "codex_app_server" && selectedHarnessModelOptions && !harnessCyberAccessPrograms?.length && !harnessCyberAccessProgram && <small role="status">This Codex runtime did not advertise a cyber access choice for this model and account.</small>}
-                {runtimeKind === "harness" && Boolean(selectedHarness?.capabilities?.modes.length) && <label><span>Mode</span><select aria-label="Chat harness mode" value={harnessMode} disabled={sending || assistantSettingsBusy} onChange={(event) => { const mode = event.target.value; setHarnessMode(mode); void rememberAssistantDefaults({ harnessMode: mode || null }); void saveNextTurnSettings({harnessMode: mode || null}); }}><option value="">Harness default</option>{selectedHarness?.capabilities?.modes.map((item) => <option value={item} key={item}>{item === "plan" || item === "planning" ? "Plan only" : item.replaceAll("_", " ")}</option>)}</select></label>}
-                <label className="chat-knowledge-toggle" data-guide="plan-before-acting"><input type="checkbox" checked={planningEnabled} disabled={sending || assistantSettingsBusy} onChange={(event) => { setPlanningEnabled(event.target.checked); void saveNextTurnSettings({planningEnabled: event.target.checked}); }} /><span><strong>Ask for a plan first</strong><small>Ask this agent to share a plan with Core and pass it to subagents. Tools remain available while it plans; the plan does not pause work.</small></span></label>
+                <label><span>Runtime</span><select aria-label="Chat runtime" value={settingsBackend} disabled={settingsDisabled} onChange={(event) => chooseSettingsRuntime(event.target.value as "provider" | "harness")}><option value="provider">Provider</option><option value="harness">Agent harness</option></select></label>
+                {settingsBackend === "provider" ? <label><span>Provider</span><select aria-label="Chat provider" value={settingsProfileId} disabled={settingsDisabled} onChange={(event) => chooseSettingsRuntime("provider", event.target.value)}><option value="" disabled>Select provider</option>{enabledProviders.map((provider) => <option value={provider.id} key={provider.id}>{provider.name} · {provider.state}</option>)}</select></label> : <><label><span>Harness</span><select aria-label="Chat harness" value={settingsProfileId} disabled={settingsDisabled} onChange={(event) => chooseSettingsRuntime("harness", event.target.value)}><option value="" disabled>Select harness</option>{harnesses.map((harness) => <option value={harness.id} key={harness.id}>{harness.name}</option>)}</select></label></>}
+                {settingsBackend === "provider" ? <>
+                  {(settingsProvider?.models.length ?? 0) + unlistedProviderModels.length > 8
+                    ? <div className="chat-model-field" title={settingsProvider?.message}><span>Model</span><SearchableModelPicker key={settingsProvider?.id} options={providerPickerOptions} value={settingsModel} providerName={settingsProvider?.name ?? "provider"} busy={modelDiscoveryInProgress} disabled={settingsDisabled || modelDiscoveryInProgress} onSelect={chooseSettingsModel} />{selectedModelSummary && <small>{selectedModelSummary}</small>}</div>
+                    : <label title={settingsProvider?.message}><span>Model</span><select aria-label="Chat model" aria-busy={modelDiscoveryInProgress} value={settingsModel} disabled={settingsDisabled || modelDiscoveryInProgress || !providerPickerOptions.length} onChange={(event) => chooseSettingsModel(event.target.value)}><option value="">{modelPlaceholder}</option>{selectedModelIsUnavailable && !unlistedProviderModels.includes(settingsModel) && <option value={settingsModel}>{settingsModel} · saved model</option>}{unlistedProviderModels.length > 0
+                      ? <><optgroup label="Allowed models">{settingsProvider?.models.map((item) => <option value={item} key={item}>{modelOptionLabel(item, settingsProvider?.modelDescriptors)}</option>)}</optgroup><optgroup label={`More ${settingsProvider?.name ?? "provider"} models · adds to allowed`}>{unlistedProviderModels.map((item) => <option value={item} key={item}>{modelOptionLabel(item, settingsProvider?.modelDescriptors)}</option>)}</optgroup></>
+                      : settingsProvider?.models.map((item) => <option value={item} key={item}>{modelOptionLabel(item, settingsProvider?.modelDescriptors)}</option>)}</select>{selectedModelSummary && <small>{selectedModelSummary}</small>}</label>}
+                </> : <label><span>Model</span><select aria-label="Chat harness model" value={settingsModel} disabled={settingsDisabled || !settingsHarnessModels.length} onChange={(event) => chooseSettingsModel(event.target.value)}><option value="">{settingsHarnessModels.length ? "Select model" : "Run a harness check to discover models"}</option>{settingsHarnessModels.map((item) => <option value={item} key={item}>{item}</option>)}</select></label>}
+                {!shellOnly && <>{settingsBackend === "provider" && <label><span>Effort</span><select aria-label="Reasoning effort" value={settingsReasoningEffort} disabled={settingsDisabled} onChange={(event) => stageAssistantSettings({reasoningEffort: (event.target.value || null) as ReasoningEffort | null})}><option value="">Model default</option>{REASONING_EFFORTS.map((item) => <option value={item} key={item}>{item === "none" ? "None · answer only" : item}</option>)}</select></label>}{settingsBackend === "harness" && (settingsHarnessEfforts.length > 0 || settingsHarnessEffort) && <label><span>Effort</span><select aria-label="Harness reasoning effort" value={settingsHarnessEffort} disabled={settingsDisabled} onChange={(event) => stageAssistantSettings({harnessReasoningEffort: event.target.value || null})}><option value="">Harness default</option>{settingsHarnessEffort && !settingsHarnessEfforts.some((item) => item.id === settingsHarnessEffort) && <option value={settingsHarnessEffort}>{settingsHarnessEffort} · saved</option>}{settingsHarnessEfforts.map((item) => <option title={item.description || undefined} value={item.id} key={item.id}>{item.label}</option>)}</select></label>}
+                {settingsBackend === "harness" && (settingsHarnessTiers.length > 0 || settingsHarnessSpeed) && <label><span>Speed</span><select aria-label="Harness speed" value={settingsHarnessSpeed} disabled={settingsDisabled} onChange={(event) => stageAssistantSettings({harnessServiceTier: event.target.value || null})}><option value="">Harness default</option>{settingsHarnessSpeed && !settingsHarnessTiers.some((item) => item.id === settingsHarnessSpeed) && <option value={settingsHarnessSpeed}>{settingsHarnessSpeed} · saved</option>}{settingsHarnessTiers.map((item) => <option title={item.description || undefined} value={item.id} key={item.id}>{item.label}</option>)}</select></label>}
+                {settingsBackend === "harness" && settingsHarness?.kind === "codex_app_server" && (settingsCyberPrograms?.length || settingsCyberAccess !== "automatic") ? <label><span>Cyber access</span><select aria-label="Codex cyber access" value={settingsCyberAccess} disabled={settingsDisabled} onChange={(event) => stageAssistantSettings({harnessCyberAccessProgram: event.target.value as ChatAssistantConfig["harnessCyberAccessProgram"]})}><option value="automatic">Codex automatic</option>{settingsCyberAccess !== "automatic" && !settingsCyberPrograms?.includes(settingsCyberAccess) && <option value={settingsCyberAccess}>{settingsCyberAccess} · saved</option>}{settingsCyberPrograms?.map((program) => <option value={program} key={program}>{program === "standard" ? "Standard" : program === "daybreakBlue" ? "Daybreak Blue" : "Daybreak Red"}</option>)}</select><small>Available choices come from this Codex account and model.</small></label> : null}
+                {settingsBackend === "harness" && settingsHarness?.kind === "codex_app_server" && settingsHarnessModel && !settingsCyberPrograms?.length && settingsCyberAccess === "automatic" && <small role="status">This Codex runtime did not advertise a cyber access choice for this model and account.</small>}
+                {settingsBackend === "harness" && Boolean(settingsHarness?.capabilities?.modes.length) && <label><span>Mode</span><select aria-label="Chat harness mode" value={settingsHarnessMode} disabled={settingsDisabled} onChange={(event) => stageAssistantSettings({harnessMode: event.target.value || null})}><option value="">Harness default</option>{settingsHarness?.capabilities?.modes.map((item) => <option value={item} key={item}>{item === "plan" || item === "planning" ? "Plan only" : item.replaceAll("_", " ")}</option>)}</select></label>}
+                <label className="chat-knowledge-toggle" data-guide="plan-before-acting"><input type="checkbox" checked={settingsPlanning} disabled={settingsDisabled} onChange={(event) => stageAssistantSettings({planningEnabled: event.target.checked})} /><span><strong>Ask for a plan first</strong><small>Ask this agent to share a plan with Core and pass it to subagents. Tools remain available while it plans; the plan does not pause work.</small></span></label>
                 </>}
                 </div>
-                {assistantSettingsStatus && <p className="provider-dialog-note" role="status">{assistantSettingsStatus}</p>}
-                {assistantSettingsError && <p className="provider-dialog-note error" role="alert">{assistantSettingsError}</p>}
                 {planDirectives.filter(item => item.status === "pending").map(item => <p className="provider-dialog-note" role="status" key={item.id}>Butler requested a plan for {item.target_kind} {item.target_id}: {item.reason}</p>)}
-                {!shellOnly && <>{runtimeKind === "harness" && <details className="chat-advanced-session"><summary>Resume existing session</summary><label><span>Filter by name</span><input type="search" aria-label="Filter resumable sessions by name" value={externalSessionQuery} placeholder="Search Codex or Grok sessions" onChange={(event) => setExternalSessionQuery(event.target.value)} /></label><label><span>Session</span><select aria-label="Chat harness session" value={harnessSessionId} disabled={sending || Boolean(sessionId) || externalSessionsLoading} onChange={(event) => void selectHarnessSession(event.target.value)}><option value="">New session</option>{harnessSessions.filter((item) => (item.harnessProfileId === harnessId || item.id === harnessSessionId) && (item.id === harnessSessionId || item.displayName.toLocaleLowerCase().includes(externalSessionQuery.trim().toLocaleLowerCase()))).map((item) => <option value={item.id} key={item.id}>{item.displayName} · {item.model}{item.reasoningEffort ? ` · ${item.reasoningEffort}` : ""}{item.serviceTier ? ` · ${item.serviceTier}` : ""} · {item.status} · {new Date(item.lastActivityAt).toLocaleString()}</option>)}{externalHarnessSessions.filter((item) => !item.internalSessionId && item.displayName.toLocaleLowerCase().includes(externalSessionQuery.trim().toLocaleLowerCase())).map((item) => <option value={`external:${item.externalSessionId}`} key={`external:${item.externalSessionId}`}>{item.displayName}{item.model ? ` · ${item.model}` : ""}{item.updatedAt ? ` · ${new Date(item.updatedAt).toLocaleString()}` : ""}</option>)}</select></label>{externalSessionsLoading && <p className="provider-dialog-note" role="status">Loading resumable sessions…</p>}{externalSessionsError && <p className="provider-dialog-note error" role="alert">{externalSessionsError}</p>}</details>}
-                {sessionId && <p className="provider-dialog-note">{composerBusy ? "The running response keeps its model and effort. Changes apply to the next turn." : "Changes apply to your next message. Conversation history is kept."}</p>}
+                {!shellOnly && <>{settingsBackend === "harness" && <details className="chat-advanced-session"><summary>Resume existing session</summary><label><span>Filter by name</span><input type="search" aria-label="Filter resumable sessions by name" value={externalSessionQuery} placeholder="Search Codex or Grok sessions" onChange={(event) => setExternalSessionQuery(event.target.value)} /></label><label><span>Session</span><select aria-label="Chat harness session" value={settingsHarnessSession} disabled={settingsDisabled || Boolean(sessionId || requestedSessionId) || externalSessionsLoading} onChange={(event) => stageAssistantSettings({harnessSessionId: event.target.value})}><option value="">New session</option>{harnessSessions.filter((item) => (item.harnessProfileId === settingsProfileId || item.id === settingsHarnessSession) && (item.id === settingsHarnessSession || item.displayName.toLocaleLowerCase().includes(externalSessionQuery.trim().toLocaleLowerCase()))).map((item) => <option value={item.id} key={item.id}>{item.displayName} · {item.model}{item.reasoningEffort ? ` · ${item.reasoningEffort}` : ""}{item.serviceTier ? ` · ${item.serviceTier}` : ""} · {item.status} · {new Date(item.lastActivityAt).toLocaleString()}</option>)}{externalHarnessSessions.filter((item) => !item.internalSessionId && item.displayName.toLocaleLowerCase().includes(externalSessionQuery.trim().toLocaleLowerCase())).map((item) => <option value={`external:${item.externalSessionId}`} key={`external:${item.externalSessionId}`}>{item.displayName}{item.model ? ` · ${item.model}` : ""}{item.updatedAt ? ` · ${new Date(item.updatedAt).toLocaleString()}` : ""}</option>)}</select></label>{externalSessionsLoading && <p className="provider-dialog-note" role="status">Loading resumable sessions…</p>}{externalSessionsError && <p className="provider-dialog-note error" role="alert">{externalSessionsError}</p>}</details>}
+                {sessionId && <p className="provider-dialog-note">{composerBusy ? "The current response keeps its settings." : "Saved settings apply to future turns."}</p>}
                 <div className="chat-settings-capabilities">
-                {runtimeKind === "harness" && selectedHarness?.capabilities?.skillInvocation && !selectedHarness.nativeCapabilities.skills && <div className="chat-knowledge-toggle" role="status"><ShieldCheck size={15} /><span>Skills unavailable<small>Enable installed skills for this harness in Settings.</small></span></div>}
-                {runtimeKind === "harness" && selectedHarness && !selectedHarness.capabilities?.skillInvocation && <div className="chat-knowledge-toggle" role="status"><ShieldCheck size={15} /><span>Skills unavailable<small>This harness did not advertise structured skill invocation.</small></span></div>}
-                {runtimeKind === "harness" && selectedHarness?.capabilities?.skillInvocation && selectedHarness.nativeCapabilities.skills && <div className="chat-knowledge-toggle" role="status"><span><strong>Skills</strong><small>{harnessSkillError ?? (harnessSkillsLoading ? "Discovering project and installed skills…" : harnessSkills.length ? "Type $ in the composer to invoke a skill for one turn." : "No project or installed skills were discovered.")}</small></span></div>}
-                {runtimeKind === "provider" && <div className="chat-knowledge-toggle" role="status"><span><strong>Skills</strong><small>{harnessSkillError ?? (harnessSkillsLoading ? "Discovering project skills…" : harnessSkills.length ? "Type $ in the composer to select a skill. Running goals keep its immutable snapshot." : "No project skills were discovered.")}</small></span></div>}
-                {<div className="chat-harness-mcp" data-guide="lifecycle-hooks"><span>Lifecycle hooks</span>{nativeHookError ? <><small role="alert">{nativeHookError}</small><ShowMeHow guide="lifecycle-hooks" step={1} label="Fix with guide" /></> : nativeHooks.length ? nativeHooks.map(hook => <label className="chat-knowledge-toggle" key={hook.id}><input type="checkbox" checked={selectedHookIds.includes(hook.id)} disabled={composerBusy || assistantSettingsBusy} onChange={(event) => void saveProviderAssistantSelections(selectedMcpIds, event.target.checked ? [...selectedHookIds, hook.id] : selectedHookIds.filter(id => id !== hook.id))} /><span>{hook.manifest.name}<small>{hook.manifest.description || hook.id} · {hook.manifest.events.length} events · {hook.manifest.failurePolicy} on failure</small></span></label>) : <><small>No project hooks found in .agents/hooks.</small><ShowMeHow guide="lifecycle-hooks" /></>}</div>}
-                <div className="chat-knowledge-toggle" role="status" data-guide="knowledge-status"><ShieldCheck size={15} aria-hidden="true" /><span>Knowledge<small>{knowledgeItemCount ? runtimePermitsKnowledge ? `${knowledgeItemCount} source${knowledgeItemCount === 1 ? "" : "s"} available automatically` : `${runtimeKind === "provider" ? "Profile" : "Harness"} is text-only` : "No sources loaded"}</small></span></div>
+                {settingsBackend === "harness" && settingsHarness?.capabilities?.skillInvocation && !settingsHarness.nativeCapabilities.skills && <div className="chat-knowledge-toggle" role="status"><ShieldCheck size={15} /><span>Skills unavailable<small>Enable installed skills for this harness in Settings.</small></span></div>}
+                {settingsBackend === "harness" && settingsHarness && !settingsHarness.capabilities?.skillInvocation && <div className="chat-knowledge-toggle" role="status"><ShieldCheck size={15} /><span>Skills unavailable<small>This harness did not advertise structured skill invocation.</small></span></div>}
+                {settingsBackend === "harness" && settingsHarness?.capabilities?.skillInvocation && settingsHarness.nativeCapabilities.skills && <div className="chat-knowledge-toggle" role="status"><span><strong>Skills</strong><small>{harnessSkillError ?? (harnessSkillsLoading ? "Discovering project and installed skills…" : harnessSkills.length ? "Type $ in the composer to invoke a skill for one turn." : "No project or installed skills were discovered.")}</small></span></div>}
+                {settingsBackend === "provider" && <div className="chat-knowledge-toggle" role="status"><span><strong>Skills</strong><small>{harnessSkillError ?? (harnessSkillsLoading ? "Discovering project skills…" : harnessSkills.length ? "Type $ in the composer to select a skill. Running goals keep its immutable snapshot." : "No project skills were discovered.")}</small></span></div>}
+                {<div className="chat-harness-mcp" data-guide="lifecycle-hooks"><span>Lifecycle hooks</span>{nativeHookError ? <><small role="alert">{nativeHookError}</small><ShowMeHow guide="lifecycle-hooks" step={1} label="Fix with guide" /></> : nativeHooks.length ? nativeHooks.map(hook => <label className="chat-knowledge-toggle" key={hook.id}><input type="checkbox" checked={settingsHookIds.includes(hook.id)} disabled={settingsDisabled} onChange={(event) => stageAssistantSettings({hookIds: event.target.checked ? [...settingsHookIds, hook.id] : settingsHookIds.filter(id => id !== hook.id)})} /><span>{hook.manifest.name}<small>{hook.manifest.description || hook.id} · {hook.manifest.events.length} events · {hook.manifest.failurePolicy} on failure</small></span></label>) : <><small>No project hooks found in .agents/hooks.</small><ShowMeHow guide="lifecycle-hooks" /></>}</div>}
+                <div className="chat-knowledge-toggle" role="status" data-guide="knowledge-status"><ShieldCheck size={15} aria-hidden="true" /><span>Knowledge<small>{knowledgeItemCount ? runtimePermitsKnowledge ? `${knowledgeItemCount} source${knowledgeItemCount === 1 ? "" : "s"} available automatically` : `${settingsBackend === "provider" ? "Profile" : "Harness"} is text-only` : "No sources loaded"}</small></span></div>
                 {<HarnessSubagentSettings
                   providers={enabledProviders}
                   harnesses={harnesses}
-                  harnessName={runtimeKind === "harness" ? selectedHarness?.name ?? "The assistant" : selectedProvider?.name ?? "The assistant"}
-                  choice={{ enabled: allowSubagents, providerId: subagentProviderId, harnessId: subagentHarnessId, model: subagentModel, limit: subagentLimit, reasoningEffort: subagentReasoningEffort }}
-                  disabled={sending || assistantSettingsBusy}
-                  onChange={(choice) => void saveSubagentChoice(choice)}
+                  harnessName={settingsBackend === "harness" ? settingsHarness?.name ?? "The assistant" : settingsProvider?.name ?? "The assistant"}
+                  choice={settingsSubagents}
+                  disabled={settingsDisabled}
+                  onChange={choice => stageAssistantSettings({
+                    allowSubagents: choice.enabled,
+                    maxActiveSubagents: choice.limit ?? null,
+                    subagentProviderId: choice.providerId || null,
+                    subagentHarnessProfileId: choice.harnessId || null,
+                    subagentModel: choice.model || null,
+                    subagentReasoningEffort: choice.reasoningEffort ?? null,
+                  })}
                 />}
 
-                {(!activeChatSession || (!activeChatSession.isSubagent && !activeChatSession.isSideChat && !activeChatSession.archivedAt)) && <label className="chat-knowledge-toggle" data-guide="agent-messaging"><input type="checkbox" checked={allowAgentMessaging} disabled={sending || assistantSettingsBusy} onChange={(event) => void saveAgentMessagingChoice(event.target.checked)} /><span><strong>Agent messaging</strong><small>{runtimeKind === "provider" && !modelVerified ? "Available when this model is verified for tools. Text chat still works." : runtimeKind === "harness" && selectedHarness?.capabilities?.mcp === false ? "This harness does not advertise messaging tools. Text chat still works." : "Coordinate with main agents in this project. Messages appear in both conversations."}</small></span></label>}
-                {runtimeKind === "provider" ? <><div className="chat-knowledge-toggle" role="status" title={commandRuntimeUnavailableReason}><ShieldCheck size={15} /><span>Command runtime<small>{canUseTools ? "run_command and process_io ready" : commandRuntimeUnavailableReason}</small></span></div><McpServerChoices api={api} projectId={engagement?.id} servers={mcpServers} selectedIds={selectedMcpIds} excludedIds={activeChatSession?.assistantConfig?.excludedMcpServerIds} contextMode={mcpContextMode} onContextModeChange={(mode) => void saveProviderAssistantSelections(selectedMcpIds, selectedHookIds, undefined, mode)} disabled={assistantSettingsBusy} onExclude={(id) => void saveProviderAssistantSelections(selectedMcpIds, selectedHookIds, [...(activeChatSession?.assistantConfig?.excludedMcpServerIds ?? []), id])} onChange={(nextIds) => void (async () => { try { if (await ensureNotebookConsent(nextIds)) await saveProviderAssistantSelections(nextIds, selectedHookIds); } catch (error) { logCaughtDiagnostic("interface.sessions.notebook_mcp_selection_failed", "Notebook MCP selection could not be saved.", error, "assistant_settings"); setAssistantSettingsError(String(error)); } })()} /></> : <div className="chat-harness-mcp" data-guide="mcp-turn"><span>MCP servers</span>{mcpServers.length ? mcpServers.map((server) => <label className="chat-knowledge-toggle" key={server.id}><input type="checkbox" checked={selectedMcpIds.includes(server.id)} disabled={composerBusy || assistantSettingsBusy} onChange={(event) => void chooseHarnessMcpServer(server.id, event.target.checked)} /><span>{server.name}<small>{server.tools.length} tools · {server.defaultApproval.replace("_", " ")}</small></span></label>) : <small>No enabled MCP profiles</small>}</div>}
+                {(!activeChatSession || (!activeChatSession.isSubagent && !activeChatSession.isSideChat && !activeChatSession.archivedAt)) && <label className="chat-knowledge-toggle" data-guide="agent-messaging"><input type="checkbox" checked={settingsAgentMessaging} disabled={settingsDisabled} onChange={(event) => stageAssistantSettings({allowAgentMessaging: event.target.checked})} /><span><strong>Agent messaging</strong><small>{settingsBackend === "provider" && providerModelVerification(settingsProvider, settingsModel)?.status !== "verified" ? "Available when this model is verified for tools. Text chat still works." : settingsBackend === "harness" && settingsHarness?.capabilities?.mcp === false ? "This harness does not advertise messaging tools. Text chat still works." : "Coordinate with main agents in this project. Messages appear in both conversations."}</small></span></label>}
+                {settingsBackend === "provider" ? <><div className="chat-knowledge-toggle" role="status" title={commandRuntimeUnavailableReason}><ShieldCheck size={15} /><span>Command runtime<small>{canUseTools ? "run_command and process_io ready" : commandRuntimeUnavailableReason}</small></span></div><McpServerChoices api={api} projectId={engagement?.id} servers={mcpServers} selectedIds={settingsMcpIds} excludedIds={settingsExcludedMcpIds} contextMode={settingsMcpMode} onContextModeChange={mode => stageAssistantSettings({mcpContextMode: mode})} disabled={settingsDisabled} onExclude={id => stageAssistantSettings({excludedMcpServerIds: [...new Set([...settingsExcludedMcpIds, id])]})} onChange={updateSettingsMcp} /></> : <div className="chat-harness-mcp" data-guide="mcp-turn"><span>MCP servers</span>{mcpServers.length ? mcpServers.map((server) => <label className="chat-knowledge-toggle" key={server.id}><input type="checkbox" checked={settingsMcpIds.includes(server.id)} disabled={settingsDisabled} onChange={(event) => updateSettingsMcp(event.target.checked ? [...settingsMcpIds, server.id] : settingsMcpIds.filter(id => id !== server.id))} /><span>{server.name}<small>{server.tools.length} tools · {server.defaultApproval.replace("_", " ")}</small></span></label>) : <small>No enabled MCP profiles</small>}</div>}
                 </div>
                 <AssistantSetupLinks items={[
-                  { entry: settingCatalogEntry(runtimeKind === "provider" ? "settings.providers" : "settings.harnesses"), icon: runtimeKind === "provider" ? Settings2 : Bot, label: runtimeKind === "provider" ? "Model providers" : "Assistant harnesses", detail: runtimeKind === "provider" ? `${enabledProviders.length} enabled` : `${harnesses.filter((item) => item.enabled).length} enabled` },
+                  { entry: settingCatalogEntry(settingsBackend === "provider" ? "settings.providers" : "settings.harnesses"), icon: settingsBackend === "provider" ? Settings2 : Bot, label: settingsBackend === "provider" ? "Model providers" : "Assistant harnesses", detail: settingsBackend === "provider" ? `${enabledProviders.length} enabled` : `${harnesses.filter((item) => item.enabled).length} enabled` },
                   { entry: settingCatalogEntry("settings.mcp"), icon: Boxes, label: "MCP tools", detail: mcpServers.length ? `${mcpServers.length} available` : "None configured" },
                   { entry: settingCatalogEntry("settings.automation-runtime"), icon: SquareTerminal, label: "Command runtime", detail: canUseTools ? "Ready" : "Needs attention" },
                   { entry: settingCatalogEntry("settings.follow-up"), icon: Sparkles, label: "Tool follow-up", detail: "Notes and next steps" },
@@ -7331,6 +7139,23 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
                   openSetting?.(entry, assistantSettingsButtonRef.current);
                 }} />
                 </>}
+                </div>
+              <div className="chat-settings-actions">
+                  <div className="chat-settings-feedback">
+                    <div role="status">{assistantSettingsStatus}</div>
+                    {assistantSettingsError && <div className="provider-dialog-note error" role="alert">{assistantSettingsError}</div>}
+                  </div>
+                  <div className="chat-settings-buttons">
+                    {settingsChanges && <button className="button quiet" type="button" disabled={assistantSettingsBusy} onClick={() => {
+                      setAssistantSettingsDraft(undefined);
+                      setAssistantSettingsStatus("");
+                      setAssistantSettingsError(undefined);
+                    }}>Discard changes</button>}
+                    <button className="button primary" type="button" disabled={settingsDisabled || !api || !settingsChanges || !settingsProfileId || !settingsModel} data-guide="save-assistant-settings" onClick={() => void saveAssistantSettings()}>
+                      {assistantSettingsBusy && <LoaderCircle size={16} className="spin" aria-hidden="true" />}
+                      {assistantSettingsBusy ? "Saving…" : "Save changes"}
+                    </button>
+                  </div>
                 </div>
               </section>, document.body)}
               <div className="chat-thread" key={sessionId || "new-conversation"}>
@@ -7459,7 +7284,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
                   // only the prose is missing. That is not an error to alarm
                   // an operator with, and the conversation stays usable.
                   <div className="chat-recovery-notice unfinished" role="status"><p><strong>The model stopped without finishing this reply.</strong> Everything it did is saved — only the written answer is missing.</p><button className="button quiet" type="button" disabled={runtimeProfilesLoading || sending} onClick={() => void retryProviderFinalAnswer()}>Finish the answer</button></div>
-                : <div className="chat-recovery-notice"><DiagnosticErrorNotice error={chatError} fallback="The chat operation could not be completed." compact />{allowAgentMessaging && /agent messaging/i.test(chatError instanceof Error ? chatError.message : typeof chatError === "string" ? chatError : "") && <button className="button quiet" type="button" disabled={assistantSettingsBusy} onClick={() => void saveAgentMessagingChoice(false)}>Turn off agent messaging</button>}{sessionId && <button className="button quiet" type="button" disabled={reloadingConversation} onClick={() => void reloadActiveConversation()}>{reloadingConversation ? "Reloading…" : "Reload conversation"}</button>}</div>)}
+                : <div className="chat-recovery-notice"><DiagnosticErrorNotice error={chatError} fallback="The chat operation could not be completed." compact />{allowAgentMessaging && /agent messaging/i.test(chatError instanceof Error ? chatError.message : typeof chatError === "string" ? chatError : "") && <button className="button quiet" type="button" disabled={assistantSettingsBusy} onClick={() => { stageAssistantSettings({allowAgentMessaging: false}); setAssistantSettingsOpen(true); }}>Turn off agent messaging</button>}{sessionId && <button className="button quiet" type="button" disabled={reloadingConversation} onClick={() => void reloadActiveConversation()}>{reloadingConversation ? "Reloading…" : "Reload conversation"}</button>}</div>)}
               {activeChatHold && <div className="chat-archived-notice chat-hold-notice" role="status"><Pause size={14} aria-hidden="true" /><span>This chat is on hold · {activeChatHold.reason}. Its goal, subagents and follow-ups wait; other chats keep running. Your draft is kept.</span><button className="button quiet" type="button" disabled={Boolean(prioritySessionId)} onClick={() => { const current = sessions.find((item) => item.id === sessionId); if (current) void setConversationHold(current, false); }}>Release</button></div>}
               {activeArchivedSession && <div className="chat-archived-notice" role="status"><Archive size={14} aria-hidden="true" /><span>This conversation is archived. Sending a message moves it back to your conversations.</span><button className="button quiet" type="button" disabled={Boolean(archivingSessionId)} onClick={() => void setConversationArchived(activeArchivedSession, false)}>Unarchive</button></div>}
               {messageActionStatus && <div className="chat-action-status" role="status" aria-live="polite"><Check size={13} aria-hidden="true" /> {messageActionStatus}</div>}
@@ -7503,7 +7328,15 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
                 </div>
                 {pendingRuntimeSwitch && <p className="provider-dialog-note" role={pendingRuntimeSwitch.status === "needs_review" ? "alert" : "status"}>
                   {pendingRuntimeSwitch.status === "needs_review" ? "Review runtime selection" : `Next runtime: ${pendingRuntimeSwitch.model}.`} {pendingRuntimeSwitch.reason}
-                  {pendingRuntimeSwitch.status === "needs_review" && <button className="button quiet" type="button" onClick={() => {setAssistantSettingsOpen(true); if (pendingRuntimeSwitch.backend === "provider") void proposeProviderRuntime(pendingRuntimeSwitch.profileId, pendingRuntimeSwitch.model); else chooseChatRuntime("harness");}}>Review selection</button>}
+                  {pendingRuntimeSwitch.status === "needs_review" && <button className="button quiet" type="button" onClick={() => {
+                    setAssistantSettingsOpen(true);
+                    stageAssistantSettings({
+                      ...pendingRuntimeSwitch.settings,
+                      backend: pendingRuntimeSwitch.backend,
+                      profileId: pendingRuntimeSwitch.profileId,
+                      model: pendingRuntimeSwitch.model,
+                    });
+                  }}>Review selection</button>}
                 </p>}
                 <footer className="chat-composer-toolbar"><div className="chat-composer-tools">{!embeddedSideChat && <button ref={assistantSettingsButtonRef} className={`button quiet chat-runtime-summary chat-settings-trigger${runtimeReady ? "" : " needs-attention"}`} type="button" aria-label="Assistant settings" disabled={runtimeProfilesLoading} aria-expanded={assistantSettingsOpen} aria-controls={`assistant-settings-popover${panelIdSuffix}`} title={runtimeProfilesLoading ? "Loading assistant runtime" : runtimeReady ? `${assistantSource}${runtimeConfiguration ? ` · ${runtimeConfiguration}` : ""}` : "Choose an assistant runtime"} onClick={() => setAssistantSettingsOpen((open) => !open)}><Settings2 size={15} aria-hidden="true" /><span><strong>{assistantSource}</strong>{!(runtimeConfiguration && runtimeLabelRepeatsSource(assistantSource, runtimeConfiguration)) && <small> · {runtimeProfilesLoading ? "Loading runtime…" : runtimeConfiguration || "Choose a model"}</small>}</span></button>}{shellOnly && api && <button className="button quiet chat-composer-icon chat-goal-trigger" type="button" aria-label={providerGoal || goalLoading || providerGoalError ? "Open goal" : "Create goal"} title={providerGoal ? (providerGoal.status === "blocked" && providerGoal.completionProposal ? "Open goal awaiting completion review" : `Open ${providerGoal.status} goal`) : providerGoalError ? "Goal could not be loaded" : goalLoading ? "Loading goal" : "Create goal"} aria-haspopup="dialog" aria-expanded={studioGoalOpen} data-status={providerGoal?.status} onClick={() => setStudioGoalOpen(true)}><Flag size={18} aria-hidden="true" /></button>}{!embeddedSideChat && !shellOnly && api && runtimeKind === "provider" && <EnvironmentTargetPicker api={api} value={environmentTarget} onChange={setEnvironmentTarget} disabled={composerBusy} />}{sessionId && <button className={`button quiet chat-context-meter status-${activeContextStatus?.status ?? "loading"}`} type="button" aria-label={contextPercent === undefined ? "Open context details" : `Open context details, ${contextPercent} percent of target input used`} title={activeContextStatus?.status === "runtime_managed" ? "Context is managed by the harness runtime" : contextPercent === undefined ? "Read authoritative context status" : `${activeContextStatus?.estimatedInputTokens.toLocaleString()} of ${activeContextStatus?.targetInputTokens.toLocaleString()} target input tokens`} onClick={() => { localStorage.setItem("nebula.session-inspector.open", "true"); setSessionInspectorOpen(true); }}><span aria-hidden="true" style={contextPercent === undefined ? undefined : { "--context-percent": `${contextPercent}%` } as CSSProperties}>{contextPercent === undefined ? <Gauge size={16} aria-hidden="true" /> : contextPercent}</span></button>}<button className="button quiet chat-composer-icon" type="button" aria-label="Results" title="Results" disabled={!sessionId} onClick={() => updateSearchParams(next => {next.set("drawer", "results");})}><Files size={18} aria-hidden="true" /></button>{!shellOnly && <button ref={projectSnapshotButtonRef} className="button quiet chat-composer-icon" type="button" aria-label="Project Snapshot" title="Project Snapshot" aria-expanded={projectSnapshot === "floating"} disabled={!engagement} onClick={() => setProjectSnapshot(current => current === "floating" ? "closed" : "floating")}><LayoutDashboard size={18} aria-hidden="true" /></button>}<input ref={imageInputRef} className="sr-only" type="file" aria-label="Choose image attachments" accept="image/png,image/jpeg,image/webp" multiple onChange={(event) => void attachImages(event)} />{api && engagement && <ChatAttachments key={engagement.id} api={api} projectId={engagement.id} onAttach={request => requestChatContext(request, view === "browser" ? "browser" : "chat")} onImages={() => imageInputRef.current?.click()} onChooseImageRuntime={() => setAssistantSettingsOpen(true)} imagesSupported={imageInputEnabled} imagesBusy={composerBusy} />}</div><div className="chat-composer-turn-actions">{canStopAndSend && draft.trim() && <button className="button quiet chat-composer-send-now" type="button" disabled={harnessControlBusy} aria-label="Send now" aria-keyshortcuts={sendNowShortcutLabel() === "⌘↵" ? "Meta+Enter" : "Control+Enter"} title={`Stop the current response and send this now (${sendNowShortcutLabel()})`} onClick={() => void stopAndSend()}><Send size={15} aria-hidden="true" /><span className="chat-composer-send-now-label">Send now</span></button>}{canSteerCurrentHarness && draft.trim() && <button className="button primary square chat-composer-submit" type="submit" disabled={harnessControlBusy} aria-label="Guide current turn" title="Guide the current turn (↵)"><Send size={16} /></button>}{(queueMode || canSteerCurrentHarness) && draft.trim() && <button className={`button ${canSteerCurrentHarness ? "quiet" : "primary"} chat-composer-send-now`} type="button" disabled={coreQueue.busy} onClick={() => void submit(undefined, undefined, {})} aria-label="Queue follow-up message" title={canSteerCurrentHarness ? "Send after the current turn" : "Send after the current response (↵)"}><ListTodo size={15} aria-hidden="true" /><span className="chat-composer-send-now-label">Queue</span></button>}{(sending || authoritativeProviderBusy || (runtimeKind === "provider" && Boolean(interruptedRecovery))) && <button className="button secondary square chat-composer-submit" type="button" aria-label="Stop response" disabled={runtimeKind === "harness" && selectedHarness?.capabilities?.interruption === false} title={runtimeKind === "harness" && selectedHarness?.capabilities?.interruption === false ? "This harness does not advertise turn interruption" : undefined} onClick={() => void stopCurrentResponse()}><Square size={15} /></button>}{sessionId && draft.trim() && !composerBusy && <button type="button" className="button quiet square chat-composer-submit" aria-label="Queue for later" title="Queue for later" disabled={coreQueue.busy} onClick={() => void submit(undefined, undefined, {paused: true})}><ListTodo size={18} aria-hidden="true" /></button>}{!composerBusy && activeChatHold && <button className="button primary chat-composer-send-now" type="button" disabled={!canReleaseAndSend} aria-label="Release and send" title="Release this chat from its hold, then send" onClick={() => void releaseAndSend()}><Play size={15} aria-hidden="true" /><span className="chat-composer-send-now-label">Release and send</span></button>}{!composerBusy && !activeChatHold && <button className="button primary square chat-composer-submit" type="submit" onPointerDown={(event) => { if (view === "browser") event.preventDefault(); }} disabled={!canSend} aria-label="Send message"><Send size={16} /></button>}</div></footer>{projectHold.held && <p className="chat-composer-hold-note" role="status">Sending works again when this project’s hold is released. Your draft is kept.</p>}
               </form>

@@ -73,7 +73,7 @@ export const guideCatalog: GuideDefinition[] = [
         title: "Pick the runtime for your next message",
         body: [
           "Provider: Nebula sends the conversation to a model provider you configured and runs every tool itself. Harness: a coding agent such as Codex or Grok runs the turn using its own sign-in.",
-          "Harnesses also offer Effort, Speed and Mode when they advertise them, and Resume existing session to pick up an earlier session of that harness. Changes apply to your next message.",
+          "Harnesses also offer Effort, Speed and Mode when they advertise them, and Resume existing session to pick up an earlier session of that harness. When your choices are ready, select Save changes.",
         ],
         route: context => workbench(context, { view: "chat" }),
         action: "open-assistant-settings",
@@ -272,7 +272,7 @@ export const guideCatalog: GuideDefinition[] = [
       {
         title: "Send it with every message",
         body: [
-          "Tick the server under MCP servers in Assistant settings to send its tools with every message. The assistant loads tools from your other enabled servers only when a message needs them.",
+          "Tick the server under MCP servers in Assistant settings and select Save changes to send its tools with every message. The assistant loads tools from your other enabled servers only when a message needs them.",
         ],
         route: context => workbench(context, { view: "chat" }),
         action: "open-assistant-settings",
@@ -396,16 +396,22 @@ export const guideCatalog: GuideDefinition[] = [
       {
         title: "Turn the hook on for your next turn",
         body: [
-          "Hooks never run on their own. Tick your hook under Lifecycle hooks. It runs only for turns you send while it is ticked, and the tick clears when you reload the page.",
+          "Hooks never run on their own. Tick your hook under Lifecycle hooks and select Save changes. The hook runs on turns using that saved selection.",
         ],
         route: context => workbench(context, { view: "chat" }),
         action: "open-assistant-settings",
         target: "lifecycle-hooks",
         targetMissing: "Lifecycle hooks appear in Assistant settings when Runtime is Provider. Open Assistant settings below the message box and choose a provider model.",
         requiresProject: true,
-        check: () => onScreen('[data-guide="lifecycle-hooks"] input[type="checkbox"]:checked')
-          ? { state: "done", message: "Ticked. Send any message and the outcome appears in the transcript." }
-          : { state: "waiting", message: "Waiting for you to tick a hook…" },
+        check: () => {
+          if (!onScreen('[data-guide="lifecycle-hooks"] input[type="checkbox"]:checked')) {
+            return { state: "waiting", message: "Waiting for you to tick a hook…" };
+          }
+          if (onScreen('[data-guide="save-assistant-settings"]:enabled')) {
+            return { state: "waiting", message: "Select Save changes to apply your hook selection." };
+          }
+          return { state: "done", message: "Send a message to see the hook outcome in the transcript." };
+        },
       },
       {
         title: "Send a turn and read the outcome",

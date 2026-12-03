@@ -7,7 +7,7 @@ from .async_utils import MaybeAsync
 from .async_utils import resolve_workspace
 
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import Field, model_validator
 
@@ -25,6 +25,9 @@ from .mcp import resolve_mcp_profiles
 from .native_hooks import discover_native_hooks, snapshot_native_hook
 from .providers import ReasoningEffort
 from .storage import NebulaStore
+
+if TYPE_CHECKING:
+    from .chat import ChatRuntimeSwitchPreflight
 
 
 class ChatAssistantConfigPatch(NebulaModel):
@@ -315,6 +318,8 @@ async def update_chat_assistant_config(
     expected_revision: int,
     workspace_resolver: MaybeAsync[[str], Path] | None = None,
     preserve_selection: bool = False,
+    confirmation_token: str | None = None,
+    reviewed: ChatRuntimeSwitchPreflight | None = None,
 ) -> ChatSession:
     """Validate every supplied choice, save atomically, and retain chat binding.
 
@@ -451,6 +456,8 @@ async def update_chat_assistant_config(
             switcher.binding(selected),
             expected_revision=expected_revision,
             preserve_selection=preserve_selection,
+            confirmation_token=confirmation_token,
+            reviewed=reviewed,
         )
     return await store.update(
         ChatSession,

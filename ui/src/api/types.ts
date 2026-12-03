@@ -2358,6 +2358,7 @@ export interface PendingRuntimeSwitch {
   backend: "provider" | "harness";
   profileId: Identifier;
   model: string;
+  settings?: {[Key in keyof ChatAssistantConfig]?: ChatAssistantConfig[Key] | null};
 }
 
 export interface ChatSessionSummary {
