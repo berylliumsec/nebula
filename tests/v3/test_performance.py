@@ -64,21 +64,48 @@ def test_counts_recent_percentiles_and_memory_limits():
 
 
 def test_site_overflow_preserves_aggregate_operations_and_request_phases():
-    performance = PerformanceTelemetry(max_operations=2, max_site_operations=1)
+    performance = PerformanceTelemetry(max_operations=5, max_site_operations=1)
     request = _Request("req_synthetic")
+    first = ("first.py:read", None)
+    extra = ("extra.py:read", None)
+    hot = ("chat_subagents.py:messages_for", None)
     with performance.activate(request):
-        performance.record("db.bulk.wait", 2, site=("first.py:read", None))
-        performance.record("db.bulk.wait", 3, site=("second.py:read", None))
+        performance.record("db.bulk.wait", 2, site=first)
+        performance.record("db.bulk.wait", 3, site=extra)
+        performance.record("db.bulk.hold", 17, site=extra)
+        performance.record("db.runtime_key.hold", 11, "error", site=extra)
+        performance.record("db.future", 9, site=extra)
+        performance.record("db.bulk.hold", 13, site=hot)
+        performance.record("db.runtime_key.hold", 5, site=hot)
         performance.record("db.session", 8)
 
     operations = _operations(performance)
-    assert request.phases == {"db.bulk.wait": (2, 5), "db.session": (1, 8)}
+    assert request.phases == {
+        "db.bulk.wait": (2, 5),
+        "db.bulk.hold": (2, 30),
+        "db.runtime_key.hold": (2, 16),
+        "db.future": (1, 9),
+        "db.session": (1, 8),
+    }
     assert operations["db.bulk.wait.first.py:read"]["count"] == 1
-    assert operations["db.call_site.other"]["total_ms"] == 3
+    assert operations["db.bulk.hold.chat_subagents.py:messages_for"]["total_ms"] == 13
+    assert (
+        operations["db.runtime_key.hold.chat_subagents.py:messages_for"]["total_ms"]
+        == 5
+    )
+    assert operations["db.call_site.other"]["total_ms"] == 40
+    assert operations["db.call_site.other"]["errors"] == 1
     assert "other" not in operations
     snapshot = performance.snapshot()
     assert snapshot["overflow_measurements"] == 0
-    assert snapshot["overflow_site_measurements"] == 1
+    assert snapshot["overflow_site_measurements"] == 4
+    assert snapshot["overflow_site_by_operation"] == {
+        "db.bulk.wait": {"count": 1, "total_ms": 3},
+        "db.bulk.hold": {"count": 1, "total_ms": 17},
+        "db.runtime_key.hold": {"count": 1, "total_ms": 11},
+        "other": {"count": 1, "total_ms": 9},
+    }
+    assert len(operations) <= snapshot["limits"]["operations"]
 
 
 def test_measurements_are_thread_safe_and_isolated_between_cores():
