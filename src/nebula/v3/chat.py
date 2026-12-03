@@ -6828,6 +6828,12 @@ class ChatService:
             or (await self.pending_turn(turn.session_id)) is not None
         ):
             return None
+        # Butler's scheduled check owns its continuation so every turn keeps
+        # the pinned mandate, case authority, and case-scoped tools.
+        if (await self.store.get(ChatSession, turn.session_id)).metadata.get(
+            "butler_recovery_case_id"
+        ):
+            return None
         goals = ChatGoalService(self.store)
         if await goals.has_working_subagents(turn.session_id):
             # Working subagents report back and continue the goal, as they do
@@ -6971,6 +6977,8 @@ class ChatService:
             ):
                 return None
             session = await self.store.get(ChatSession, session_id)
+            if session.metadata.get("butler_recovery_case_id"):
+                return None
             settings = await ChatScheduleService(self.store).turn_settings(session_id)
             prepared = await self.prepare_async(
                 ChatCompletionRequest(
