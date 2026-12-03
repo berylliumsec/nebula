@@ -58,6 +58,7 @@ from sqlalchemy import (
     or_,
     select,
     text,
+    tuple_,
     type_coerce,
     update,
 )
@@ -1343,16 +1344,10 @@ class NebulaStore:
             EntityRow.kind == model.entity_kind,
             EntityRow.chat_session_id == session_id,
         )
+        # Keep the cursor as one range on the session's (created_at, id) index.
+        history_key = tuple_(EntityRow.created_at, EntityRow.id)
         if before is not None:
-            statement = statement.where(
-                or_(
-                    EntityRow.created_at < before.created_at,
-                    and_(
-                        EntityRow.created_at == before.created_at,
-                        EntityRow.id < before.id,
-                    ),
-                )
-            )
+            statement = statement.where(history_key < (before.created_at, before.id))
         if statuses is not None:
             # Chat turns keep their status in a column: filtering on it never
             # parses a turn's payload, which carries its request snapshot.
@@ -1384,17 +1379,8 @@ class NebulaStore:
                 size = min(size, limit - len(loaded))
             page = ordered
             if cursor is not None:
-                created_at, entity_id = cursor
-                later = (
-                    (EntityRow.created_at < created_at, EntityRow.id < entity_id)
-                    if newest_first
-                    else (EntityRow.created_at > created_at, EntityRow.id > entity_id)
-                )
                 page = page.where(
-                    or_(
-                        later[0],
-                        and_(EntityRow.created_at == created_at, later[1]),
-                    )
+                    history_key < cursor if newest_first else history_key > cursor
                 )
             async with self.database.session() as session:
                 rows = list(await session.scalars(page.limit(size)))
