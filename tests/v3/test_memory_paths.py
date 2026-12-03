@@ -168,6 +168,60 @@ async def test_temporary_override_is_exact_project_only(memory, tmp_path, monkey
     await manager.close_session(session.entity.id)
 
 
+async def test_temporary_override_all_projects_for_chat_commands(
+    memory, tmp_path, monkeypatch
+):
+    store, controller = memory
+    monkeypatch.setenv("NEBULA_TEMP_UNMANAGED_COMMAND_PROJECT_IDS", "*")
+    assert unmanaged_commands_allowed("project")
+    assert unmanaged_commands_allowed("another-project")
+    assert not unmanaged_commands_allowed(None)
+
+    async def synthetic_remote(*_args, **_kwargs):
+        return 0, b"ready\n", b"", False
+
+    monkeypatch.setattr(environments, "run_remote_command", synthetic_remote)
+    plugin = build_ssh_tool_plugins(
+        (SshEnvironment(alias="synthetic-host", enabled=True),),
+        memory_compute=controller,
+    )[0]
+    result = await plugin.execute(
+        SimpleNamespace(
+            engagement_id="another-project",
+            id="call",
+            origin=ToolCallOrigin.CHAT,
+            arguments={"command": "true"},
+        ),
+        None,
+    )
+    assert result.exit_code == 0 and result.stdout == "ready\n"
+    assert await controller.service.list_jobs() == []
+
+    await store.create(Engagement(id="another-project", name="Another project"))
+    await store.create(
+        AutomationProjectPolicy(
+            id=str(uuid5(NAMESPACE_URL, "nebula:automation-policy:another-project")),
+            engagement_id="another-project",
+            execution_mode="host",
+            host_access_acknowledged=True,
+        )
+    )
+    manager = AutomationRuntimeManager(
+        store=store,
+        artifact_store=ArtifactStore(tmp_path / "artifacts"),
+        data_root=tmp_path,
+        workspace_resolver=lambda _: tmp_path,
+        runtime_image="registry.invalid/nebula-automation@sha256:" + "a" * 64,
+    )
+    manager.memory_compute = controller
+    session = await manager._get_or_create_session(
+        engagement_id="another-project", owner_kind="chat", owner_id="chat"
+    )
+    assert session.entity.execution_mode == "host"
+    assert await controller.service.list_jobs() == []
+    await manager.close_session(session.entity.id)
+
+
 async def test_temporary_override_runs_ssh_for_exact_project(memory, monkeypatch):
     _store, controller = memory
     monkeypatch.setenv("NEBULA_TEMP_UNMANAGED_COMMAND_PROJECT_IDS", "project")
