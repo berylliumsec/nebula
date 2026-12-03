@@ -2248,6 +2248,12 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
           setModel(saved.model ?? "");
           setHarnessMode(saved.assistantConfig?.harnessMode ?? "");
         }
+        if (saved.pendingRuntimeSwitch?.status !== "waiting_for_idle") {
+          const status = saved.pendingRuntimeSwitch
+            ? "Review the saved runtime selection."
+            : "Assistant settings saved. Applies to your next message.";
+          setAssistantSettingsStatus(current => current === "Saved · applies after current work." ? status : current);
+        }
       } catch (error) {
         if (!controller.signal.aborted) {
           void logCaughtDiagnostic("interface.sessions.runtime_switch_refresh_failed", "The pending runtime switch could not be refreshed.", error, "assistant_settings");

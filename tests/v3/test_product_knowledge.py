@@ -1154,10 +1154,24 @@ def test_product_search_explains_a_terminal_newer_than_core(monkeypatch):
     assert "upgrade core to get the terminal-aware butler" in text
 
 
+def test_product_help_explains_batching_and_retrying_assistant_settings(monkeypatch):
+    monkeypatch.setattr("nebula.v3.product_knowledge._dense_query", lambda _: None)
+    matches = search_product_knowledge(
+        "save assistant settings together failed draft retry"
+    )
+    content = " ".join(" ".join(str(item["text"]).split()) for item in matches)
+    assert "Save changes" in content
+    assert "keep the selections and retry" in content
+    assert "Discard changes" in content
+
+
 def test_packaged_product_guidance_syncs_to_chroma_by_source_digest(tmp_path):
+    from scripts.build_product_knowledge import source_digest, source_paths
+
     index = ChromaKnowledgeIndex(tmp_path / "chroma")
     first = index.sync_product_knowledge()
     assert first["updated"] is True
+    assert first["source_digest"] == source_digest(source_paths())
     assert index._product_collection.count() == first["passage_count"]
     assert index._product_collection.metadata["source_digest"] == first["source_digest"]
     assert index.sync_product_knowledge()["updated"] is False

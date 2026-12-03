@@ -140,12 +140,15 @@ describe("the Subagents choice", () => {
     await user.click(screen.getByRole("button", { name: "New chat" }));
     await openAssistantSettings(user);
     await user.selectOptions(screen.getByRole("combobox", { name: "Reasoning effort" }), "high");
-    await waitFor(() => expect(defaults.reasoning_effort).toBe("high"));
+    expect(defaults.reasoning_effort).not.toBe("high");
     await user.click(screen.getByRole("checkbox", { name: /Subagents/ }));
     expect(screen.getByRole("checkbox", { name: /Agent messaging/ })).toBeChecked();
     await user.click(screen.getByRole("checkbox", { name: /Agent messaging/ }));
     expect(screen.getByRole("checkbox", { name: /Agent messaging/ })).not.toBeChecked();
     expect(defaults.allow_agent_messaging).toBe(true);
+    await user.click(screen.getByRole("button", {name: "Save changes"}));
+    await screen.findByText("Assistant settings saved. Applies to your next message.");
+    expect(defaults.reasoning_effort).toBe("high");
 
     await user.click(screen.getByRole("button", { name: "New chat" }));
     await openAssistantSettings(user);
@@ -217,6 +220,8 @@ describe("the Subagents choice", () => {
     await user.click(await screen.findByRole("checkbox", { name: /^Subagents/ }));
     await user.selectOptions(screen.getByRole("combobox", { name: "Reasoning effort" }), "high");
     expect(settings).toBeInTheDocument();
+    await user.click(screen.getByRole("button", {name: "Save changes"}));
+    await screen.findByText("Assistant settings saved. Applies to your next message.");
     await user.click(screen.getByRole("button", { name: "Close assistant settings" }));
 
     await user.click(screen.getByRole("button", { name: "Add goal" }));
@@ -276,6 +281,8 @@ describe("the Subagents choice", () => {
     await user.click(await screen.findByRole("checkbox", { name: /^Subagents/ }));
     expect(screen.getByRole("combobox", { name: "Subagent model" })).toHaveValue("model-1");
     expect(screen.getByText("Checking tool support for this model…")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", {name: "Save changes"}));
+    await screen.findByText("Assistant settings saved. Applies to your next message.");
     await user.click(screen.getByRole("button", { name: "Close assistant settings" }));
 
     await user.type(screen.getByRole("textbox", { name: "Message the analyst assistant" }), "Hello");
@@ -319,10 +326,11 @@ describe("the Subagents choice", () => {
           { type: "done", turn_id: "turn-1", session_id: "session-1", provider_id: "provider-1", model: "model-1", message: { role: "assistant", content: "Done." }, usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 }, finish_reason: "stop", citations: [] },
         ]);
       }
-      if (path.endsWith("/chat-sessions/session-1") && init?.method === "PATCH") {
-        const body = JSON.parse(String(init.body)) as Wire;
-        listed = session(4, body.allow_subagents === true);
-        return json(listed);
+      if (path.endsWith("/chat-sessions/session-1")) return json(listed);
+      if (path.endsWith("/chat-sessions/session-1/assistant-config") && init?.method === "PATCH") {
+        const {settings} = JSON.parse(String(init.body));
+        listed = session(4, settings.allow_subagents === true);
+        return json({session_id: "session-1", revision: 4, settings: {backend: "provider", profile_id: "provider-1", model: "model-1", ...settings}, session: listed});
       }
       if (path.endsWith("/chat-sessions")) {
         if (stale) {
@@ -355,8 +363,9 @@ describe("the Subagents choice", () => {
     await waitFor(() => expect(box).toBeEnabled());
 
     await user.click(box);
-    await waitFor(() => expect(calls(fetchMock, "/chat-sessions/session-1", "PATCH")).toHaveLength(1));
-    expect(await screen.findByText("Subagents saved. Applies to your next message.")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", {name: "Save changes"}));
+    await waitFor(() => expect(calls(fetchMock, "/chat-sessions/session-1/assistant-config", "PATCH")).toHaveLength(1));
+    expect(await screen.findByText("Assistant settings saved. Applies to your next message.")).toBeInTheDocument();
     expect(screen.getByRole("checkbox", { name: /^Subagents/ })).toBeChecked();
 
     expect(releaseStaleList).toBeDefined();

@@ -189,7 +189,7 @@ export const settingCatalog: SettingCatalogEntry[] = [
   {
     id: "settings.mcp",
     label: "MCP servers",
-    description: "Manage MCP integrations. Assistant settings → MCP tool context loads schemas on demand for each new turn, or explicitly always loads selected schemas. Uncheck to exclude next turn; recheck to restore",
+    description: "Manage MCP integrations. Chat → Assistant settings → MCP tool context → Save changes configures on-demand schemas for new turns or explicitly always loads selected schemas. Uncheck to exclude next turn; recheck to restore",
     category: "Automation",
     scope: "Security",
     target: "mcp-settings",
