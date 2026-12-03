@@ -1,5 +1,6 @@
 """Exercise the recovery projection across migration and retained event writers."""
 
+from importlib import import_module
 from pathlib import Path
 
 from alembic import command
@@ -15,6 +16,8 @@ from tests.v3.test_runtime_coordination import (
     anyio_backend as anyio_backend,
     location as location,
 )
+
+MIGRATION = import_module("nebula.v3.migrations.versions.0065_open_container_terminals")
 
 
 def _event(operation_id, sequence, event_type, kind="container_terminal"):
@@ -57,8 +60,12 @@ async def test_terminal_recovery_projection_handles_existing_and_legacy_writes(
                     _event("ended", 1, "container_terminal.pending"),
                     _event("ended", 2, "container_terminal.terminal"),
                     _event("ended", 3, "container_terminal.command"),
+                    _event("mixed-kind", 1, "container_terminal.pending"),
+                    _event("mixed-kind", 2, "container_terminal.terminal", "legacy"),
+                    _event("mixed-kind", 3, "container_terminal.command"),
                 ],
             )
+            connection.exec_driver_sql("ANALYZE operation_events")
         await database.initialize()
 
         # Direct event writes model the retained version, which knows only the ledger.
@@ -92,6 +99,13 @@ async def test_terminal_recovery_projection_handles_existing_and_legacy_writes(
         [(sql, parameters)] = queries
         with engine.begin() as connection:
             if engine.dialect.name == "postgresql":
+                backfill_plan = "\n".join(
+                    connection.exec_driver_sql(
+                        "EXPLAIN " + MIGRATION.BACKFILL_SELECT
+                    ).scalars()
+                )
+                assert MIGRATION.INDEX in backfill_plan
+                assert "Seq Scan on operation_events" not in backfill_plan
                 plan = "\n".join(
                     connection.exec_driver_sql("EXPLAIN " + sql, parameters).scalars()
                 )
