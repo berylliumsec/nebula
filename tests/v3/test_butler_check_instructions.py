@@ -87,12 +87,9 @@ def test_event_checks_fall_back_to_core_prompt_when_butler_md_is_unreadable(
     assert "butler_recovery.event_instructions_unreadable" in events
 
 
-@pytest.mark.parametrize(
-    ("mode", "frame"),
-    [("", "_GLOBAL_INSTRUCTIONS"), ("butler_md", "_SCHEDULED_FRAME")],
-)
-async def test_scheduled_check_frame_follows_configuration(
-    tmp_path, monkeypatch, mode, frame
+@pytest.mark.parametrize("mode", ["", "butler_md"])
+async def test_scheduled_check_uses_butler_md_as_mandate(
+    tmp_path, monkeypatch, mode
 ):
     monkeypatch.setenv("NEBULA_BUTLER_CHECK_INSTRUCTIONS", mode)
     _write(tmp_path)
@@ -120,10 +117,9 @@ async def test_scheduled_check_frame_follows_configuration(
     )
     case = SimpleNamespace(signal="butler.global_periodic_check")
     text = await agent._global_instructions(case)  # type: ignore[arg-type]
-    assert text.startswith(getattr(butler_recovery, frame))
+    assert text.startswith(butler_recovery._SCHEDULED_FRAME)
     assert MANDATE in text
-    if mode == "butler_md":
-        assert "Operator-only actions stay with the operator" not in text
+    assert "Operator-only actions stay with the operator" not in text
 
 
 def test_interactive_butler_chat_mandate_follows_the_switch(tmp_path, monkeypatch):
