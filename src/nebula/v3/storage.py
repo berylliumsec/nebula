@@ -43,6 +43,7 @@ if TYPE_CHECKING:
 
 from pydantic import ValidationError
 from sqlalchemy import (
+    BigInteger,
     ColumnElement,
     Numeric,
     Select,
@@ -106,6 +107,8 @@ from .domain import (
     ChatSubagentStatus,
     ChatTurn,
     ChatTurnStatus,
+    ContextOwnerType,
+    ContextSnapshot,
     ENTITY_MODEL_BY_KIND,
     Engagement,
     Entity,
@@ -1390,6 +1393,48 @@ class NebulaStore:
                 return loaded
             cursor = (rows[-1].created_at, rows[-1].id)
             await asyncio.sleep(0)
+
+    async def latest_context_snapshot(
+        self, owner_type: ContextOwnerType, owner_id: str, engagement_id: str
+    ) -> ContextSnapshot | None:
+        # Use the expression index's literal keys in prepared plans. Legacy
+        # snapshots that omit the version use the domain model's default of 1.
+        owner_kind = payload_key_text(EntityRow.payload, "owner_type")
+        owner_key = payload_key_text(EntityRow.payload, "owner_id")
+        version = func.coalesce(
+            sql_cast(payload_key_text(EntityRow.payload, "version"), BigInteger),
+            literal(1, literal_execute=True),
+        )
+        row_id = EntityRow.id
+        if self.database.engine.dialect.name == "postgresql":
+
+            def field(key: str):
+                return func.nebula_context_snapshot_field(
+                    EntityRow.payload, literal(key, literal_execute=True)
+                )
+
+            owner_kind = field("owner_type")
+            owner_key = field("owner_id")
+            version = func.coalesce(
+                func.nebula_context_snapshot_version(field("version"), type_=Numeric()),
+                literal(1, literal_execute=True),
+            )
+            row_id = row_id.collate("C")
+        statement = (
+            select(EntityRow)
+            .where(
+                EntityRow.kind
+                == literal(ContextSnapshot.entity_kind, literal_execute=True),
+                EntityRow.engagement_id == engagement_id,
+                owner_kind == owner_type.value,
+                owner_key == owner_id,
+            )
+            .order_by(version.desc(), EntityRow.created_at.desc(), row_id.desc())
+            .limit(1)
+        )
+        async with self.database.session() as session:
+            row = await session.scalar(statement)
+        return _row_to_entity(row, ContextSnapshot) if row is not None else None
 
     async def max_chat_message_sequence(self, session_id: str) -> int | None:
         """The highest sequence stored for a conversation, replaced messages too."""

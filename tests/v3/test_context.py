@@ -1423,7 +1423,7 @@ async def test_capacity_failures_keep_their_type_and_persist_a_failed_snapshot(
     assert "too little room" in (latest.error or "")
 
 
-async def test_latest_context_snapshot_reads_only_its_owner_without_bulk_admission(
+async def test_latest_context_snapshot_decodes_one_row_without_bulk_admission(
     tmp_path, monkeypatch
 ):
     store = NebulaStore(tmp_path / "context-owner.db")
@@ -1480,7 +1480,7 @@ async def test_latest_context_snapshot_reads_only_its_owner_without_bulk_admissi
     )
 
     assert latest is not None and latest.id == "b"
-    assert set(decoded) == {"highest-id", "a", "b", "c"}
+    assert decoded == ["b"]
     assert all(
         item["operation"] != "db.bulk.wait"
         for item in store.database.performance.snapshot()["operations"]
