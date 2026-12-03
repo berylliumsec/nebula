@@ -12,7 +12,7 @@ from nebula.v3.database import (
     RuntimeResourceRow,
 )
 from nebula.v3.deployment_protocol import GLOBAL_EXECUTION_PROJECT
-from nebula.v3.domain import ChatSession
+from nebula.v3.domain import ChatSession, Engagement
 from nebula.v3.runtime_coordination import CoordinationConflict, LEASE_MS
 from nebula.v3.runtime_delivery import HttpIntent
 from nebula.v3.runtime_ipc import (
@@ -140,6 +140,33 @@ async def test_viewer_routes_only_to_live_execution_owner_and_credential(
     # An expired or retired owner is transient for a viewer: it may read again.
     with pytest.raises(ProjectRuntimeUnavailable, match="no live"):
         await routing.upstream_for({"path": "/api/v1/chat/sessions/chat"})
+
+
+async def test_history_routing_uses_existing_ownership_while_a_writer_is_open(
+    cluster, tmp_path
+):
+    (first, _), stores, _clock = cluster
+    await stores[0].create(
+        ChatSession(
+            id="chat",
+            engagement_id="project",
+            title="Synthetic routing chat",
+            model="synthetic-model",
+            provider_profile_id="synthetic-provider",
+        )
+    )
+    routing = RuntimeRouting(first, tmp_path / "private", request_admission=True)
+    key = await registered(routing)
+    await first.claim_project("project", "old")
+
+    async with stores[1].transaction() as writer:
+        await writer.update(Engagement, "project", {"description": "uncommitted"})
+        async with asyncio.timeout(2):
+            target = await routing.upstream_for(
+                {"path": "/api/v1/chat/sessions/chat/messages", "method": "GET"}
+            )
+    assert target.endpoint == "unix:///tmp/synthetic-old.sock"
+    assert target.credential == key and target.lane == "read"
 
 
 async def test_unavailable_project_reads_say_whether_core_is_bringing_a_worker(

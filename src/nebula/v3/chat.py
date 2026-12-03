@@ -289,6 +289,7 @@ from .model_refusal import (
     record_goal_model_refusal,
     refusal_from_error,
 )
+from .project_reads import stored_chat_message_page
 from .providers import (
     ReasoningEffort,
     ModelMessage,
@@ -17739,11 +17740,8 @@ class ChatService:
             raise ChatHistoryConflict(
                 "history cursor does not belong to this conversation"
             )
-        messages = await self.store.list_session_entities(
-            ChatMessage, session_id, newest_first=True, limit=limit, before=before
-        )
-        return sorted(
-            messages, key=lambda item: (item.sequence, item.created_at, item.id)
+        return await stored_chat_message_page(
+            self.store, session_id, limit=limit, before=before
         )
 
     async def attach_native_run_to_chat(self, run_id: str) -> ChatSession:

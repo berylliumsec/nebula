@@ -14,11 +14,12 @@ import { NebulaEventStream, type StreamState } from "../api/events";
 import { providerVerificationModel } from "../api/providerCapabilities";
 import { providerWithDiscoveredModels, providersWithDiscoveredModels } from "../api/providerRuntime";
 import { resolveApiRuntime, type ApiRuntime } from "../api/runtime";
+import { browserEntryFetch } from "../api/workbenchBrowserEntry";
 import { sameJson } from "../api/visiblePoll";
 import { isProjectRuntimeUnavailable } from "../api/projectRuntime";
 import { useProjectRuntimeRecovery } from "../hooks/useProjectRuntime";
 import { setCoreDiagnosticsHealth } from "../diagnostics";
-import { projectIdFromPath } from "../resourceRoutes";
+import { projectIdFromPath, projectSurface } from "../resourceRoutes";
 import { readStorage, removeStorage, writeStorage } from "./browserStorage";
 import type {
   AgentRunSummary,
@@ -301,7 +302,10 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
           setWorkspaceState("failed");
           return;
         }
-        nextApi = new ApiClient({ baseUrl: resolved.baseUrl, token: resolved.token });
+        nextApi = new ApiClient({
+          baseUrl: resolved.baseUrl, token: resolved.token,
+          fetch: resolved.mode === "browser" ? browserEntryFetch(resolved.baseUrl, resolved.token) : undefined,
+        });
         setApi(nextApi);
       } else {
         nextApi = api;
@@ -336,34 +340,62 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
           }
           setWorkspaceState("bootstrapping");
 
-          const [engagementResult, providerResult, harnessResult, catalogResult, operatorResult, setupResult, libraryResult] = await Promise.allSettled([
-            nextApi.listEngagements(controller.signal),
+          const projects = Promise.allSettled([nextApi.listEngagements(controller.signal)]);
+          setResourceStatus((current) => ({
+            ...current,
+            providers: {state: "loading"},
+            harnesses: {state: "loading"},
+          }));
+          const runtimeProfiles = Promise.allSettled([
             nextApi.listProviders(controller.signal),
             nextApi.listHarnesses(controller.signal),
+          ]);
+          const otherCatalogs = Promise.allSettled([
             nextApi.listProviderCatalog(controller.signal),
             nextApi.listOperatorProfiles(controller.signal),
             nextApi.setupStatus(controller.signal),
             nextApi.listLibraryItems(controller.signal),
           ]);
+          const [engagementResult] = await projects;
           if (!active) return;
 
           const engagementItems = engagementResult.status === "fulfilled" ? engagementResult.value.items : [];
           if (engagementResult.status === "rejected") loadErrors.push("projects");
-          setEngagements(engagementItems);
-          const urlProjectId = projectIdFromPath(window.location.pathname);
           const storedProjectId = rememberedProjectId(scope) || "";
-          const rememberedId = urlProjectId || storedProjectId || (previousScope?.key === scope.key ? selectedEngagementId : "");
           const availableEngagements = engagementItems.filter((item) => item.status !== "archived");
-          nextEngagement = availableEngagements.find((item) => item.id === rememberedId)
-            ?? (urlProjectId ? undefined : availableEngagements[0]);
+          const projectForLocation = () => {
+            const urlProjectId = projectIdFromPath(window.location.pathname);
+            const rememberedId = urlProjectId || storedProjectId || (previousScope?.key === scope.key ? selectedEngagementId : "");
+            return availableEngagements.find((item) => item.id === rememberedId)
+              ?? (urlProjectId ? undefined : availableEngagements[0]);
+          };
+          nextEngagement = projectForLocation();
+          const query = new URLSearchParams(window.location.search);
+          const openSavedChat = nextEngagement && query.get("view") === "chat" && Boolean(query.get("session"))
+            && window.location.pathname === projectSurface(nextEngagement.id, "workbench");
+          if (!openSavedChat) {
+            await Promise.all([runtimeProfiles, otherCatalogs]);
+            if (!active) return;
+            nextEngagement = projectForLocation();
+          }
+          setEngagements(engagementItems);
           if (nextEngagement && nextEngagement.id !== selectedEngagementId) {
             setSelectedEngagementId(nextEngagement.id);
           }
           if (nextEngagement) rememberProject(scope, nextEngagement.id);
-          // A stale link to an archived or unknown project is refused without
-          // substitution, but it must not forget the project the operator was using.
+          // An unknown or archived project must not replace the remembered one.
           if (engagementResult.status === "fulfilled" && !nextEngagement && !availableEngagements.some((item) => item.id === storedProjectId)) forgetNavigation(scope);
+          setResourceStatus((current) => ({
+            ...current,
+            projects: engagementResult.status === "fulfilled" ? { state: engagementItems.length ? "ready" : "empty" } : { state: "failed", error: engagementResult.reason },
+          }));
 
+          // An authenticated saved chat can show its transcript once the URL's
+          // project resolves. Runtime profiles continue loading for the composer.
+          if (openSavedChat) setEngagement(nextEngagement);
+
+          const [providerResult, harnessResult] = await runtimeProfiles;
+          if (!active) return;
           if (providerResult.status === "fulfilled") {
             const items = providerResult.value.items;
             setProviders((current) => providersWithDiscoveredModels(current, items));
@@ -373,6 +405,15 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
           }
           setHarnesses(harnessResult.status === "fulfilled" ? harnessResult.value : []);
           if (harnessResult.status === "rejected") loadErrors.push("harnesses");
+
+          setResourceStatus((current) => ({
+            ...current,
+            providers: providerResult.status === "fulfilled" ? { state: providerResult.value.items.length ? "ready" : "empty" } : { state: "failed", error: providerResult.reason },
+            harnesses: harnessResult.status === "fulfilled" ? { state: harnessResult.value.length ? "ready" : "empty" } : { state: "failed", error: harnessResult.reason },
+          }));
+
+          const [catalogResult, operatorResult, setupResult, libraryResult] = await otherCatalogs;
+          if (!active) return;
           if (catalogResult.status === "fulfilled") setProviderCatalog(catalogResult.value);
           else {
             setProviderCatalog([]);
@@ -397,9 +438,6 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
           }
           setResourceStatus((current) => ({
             ...current,
-            projects: engagementResult.status === "fulfilled" ? { state: engagementItems.length ? "ready" : "empty" } : { state: "failed", error: engagementResult.reason },
-            providers: providerResult.status === "fulfilled" ? { state: providerResult.value.items.length ? "ready" : "empty" } : { state: "failed", error: providerResult.reason },
-            harnesses: harnessResult.status === "fulfilled" ? { state: harnessResult.value.length ? "ready" : "empty" } : { state: "failed", error: harnessResult.reason },
             providerCatalog: catalogResult.status === "fulfilled" ? { state: catalogResult.value.length ? "ready" : "empty" } : { state: "failed", error: catalogResult.reason },
             operators: operatorResult.status === "fulfilled" ? { state: operatorResult.value.length ? "ready" : "empty" } : { state: "failed", error: operatorResult.reason },
             setup: setupResult.status === "fulfilled" ? { state: "ready" } : { state: "failed", error: setupResult.reason },

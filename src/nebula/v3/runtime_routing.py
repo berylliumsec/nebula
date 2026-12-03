@@ -250,7 +250,11 @@ class RuntimeRouting:
 
     async def upstream_for(self, scope: dict) -> HttpUpstream:
         project = await self._project(scope["path"], scope.get("query_string", b""))
-        await self._demand(project)
+        lane = forwarding_lane(scope)
+        # HTTP reads observe existing ownership. Claims and command admission
+        # establish the fencing counter without making these reads take a writer.
+        if lane != "read" or scope.get("type") == "websocket":
+            await self._demand(project)
         async with self.coordination.database.session() as session:
             owner = await session.get(ProjectOwnershipRow, project)
             if owner is not None and owner.retirement_requested:
@@ -273,7 +277,6 @@ class RuntimeRouting:
                 raise ProjectRuntimeUnavailable(
                     "The project has no live execution owner", reason="starting"
                 )
-            lane = forwarding_lane(scope)
             return await self._target(session, owner.runtime_id, "execution", lane)
 
     async def _admission_reason(
