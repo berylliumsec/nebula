@@ -24,6 +24,7 @@ from uuid import uuid4
 
 from sqlalchemy import (
     BigInteger,
+    ColumnElement,
     cast,
     delete,
     func,
@@ -31,12 +32,14 @@ from sqlalchemy import (
     or_,
     select,
     text,
+    true,
     update,
 )
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Bundle
 
 from .advisory_keys import per_id_key
 from .database import (
@@ -488,14 +491,17 @@ class RuntimeCoordination:
         # What the current lease renewal waits on, when it waits on a lock.
         self.renewal_wait: str | None = None
 
-    async def _clock_ms(self, session: AsyncSession) -> int:
+    def _clock_ms_expression(self) -> ColumnElement[int]:
         # PostgreSQL CURRENT_TIMESTAMP freezes at transaction start; using it
         # here would let a long transaction commit after its lease expires.
         if self.database.engine.dialect.name == "postgresql":
             value = func.extract("epoch", func.clock_timestamp()) * 1000
         else:
             value = (func.julianday("now") - 2440587.5) * 86_400_000
-        now = await session.scalar(select(cast(value, BigInteger)))
+        return cast(value, BigInteger)
+
+    async def _clock_ms(self, session: AsyncSession) -> int:
+        now = await session.scalar(select(self._clock_ms_expression()))
         assert now is not None
         return int(now)
 
@@ -1309,71 +1315,80 @@ class RuntimeCoordination:
         transaction per lane every poll. It uses the same hold and head rules
         as ``claim_next``; any lane it reports is still claimed under the fence.
         """
+        # Anchor the outer joins with one row, even if the project or host
+        # record is missing. Each lane retains its own ordered top-one lookup.
+        clock = select(self._clock_ms_expression().label("now")).subquery()
+        statement = (
+            select(
+                clock.c.now,
+                Bundle(
+                    "ownership",
+                    ProjectOwnershipRow.runtime_id,
+                    ProjectOwnershipRow.fencing_token,
+                    ProjectOwnershipRow.lease_expires_at_ms,
+                    ProjectOwnershipRow.retirement_requested,
+                ),
+                Bundle(
+                    "handoff",
+                    ProjectHandoffRow.admission_held,
+                    ProjectHandoffRow.phase,
+                    ProjectHandoffRow.source_runtime_id,
+                    ProjectHandoffRow.source_fencing_token,
+                ),
+                Bundle("host", DeploymentHostRow.shutdown_requested),
+            )
+            .select_from(clock)
+            .outerjoin(
+                ProjectOwnershipRow, ProjectOwnershipRow.project_id == lease.project_id
+            )
+            .outerjoin(
+                ProjectHandoffRow, ProjectHandoffRow.project_id == lease.project_id
+            )
+            .outerjoin(DeploymentHostRow, DeploymentHostRow.key == "host")
+        )
+        for lane in COMMAND_LANES:
+            head = (
+                select(
+                    RuntimeCommandRow.state,
+                    RuntimeCommandRow.name,
+                    RuntimeCommandRow.runtime_id,
+                    RuntimeCommandRow.fencing_token,
+                )
+                .where(
+                    RuntimeCommandRow.project_id == lease.project_id,
+                    RuntimeCommandRow.state.in_(_DISPATCH_STATES),
+                    RuntimeCommandRow.name != HTTP_FOLLOW_COMMAND,
+                    RuntimeCommandRow.lane == lane,
+                )
+                .order_by(RuntimeCommandRow.sequence)
+                .limit(1)
+                .subquery()
+            )
+            statement = statement.outerjoin(head, true()).add_columns(
+                Bundle(lane, *head.c)
+            )
+
         async with self.database.session() as session:
-            ownership = (
-                await session.execute(
-                    select(
-                        ProjectOwnershipRow.runtime_id,
-                        ProjectOwnershipRow.fencing_token,
-                        ProjectOwnershipRow.lease_expires_at_ms,
-                        ProjectOwnershipRow.retirement_requested,
-                    ).where(ProjectOwnershipRow.project_id == lease.project_id)
-                )
-            ).first()
-            now = await self._clock_ms(session)
-            handoff = (
-                await session.execute(
-                    select(
-                        ProjectHandoffRow.admission_held,
-                        ProjectHandoffRow.phase,
-                        ProjectHandoffRow.source_runtime_id,
-                        ProjectHandoffRow.source_fencing_token,
-                    ).where(ProjectHandoffRow.project_id == lease.project_id)
-                )
-            ).first()
-            host = (
-                await session.execute(
-                    select(DeploymentHostRow.shutdown_requested).where(
-                        DeploymentHostRow.key == "host"
-                    )
-                )
-            ).first()
-            owned = (
-                ownership is not None
-                and (ownership.runtime_id, ownership.fencing_token)
-                == (lease.runtime_id, lease.fencing_token)
-                and ownership.lease_expires_at_ms > now
-            )
-            held, retiring = dispatch_holds(handoff, host, ownership)
-            lanes: set[str] = set()
-            for lane in () if retiring else COMMAND_LANES:
-                if held and lane != "control":
-                    continue
-                head = (
-                    await session.execute(
-                        select(
-                            RuntimeCommandRow.state,
-                            RuntimeCommandRow.name,
-                            RuntimeCommandRow.runtime_id,
-                            RuntimeCommandRow.fencing_token,
-                        )
-                        .where(
-                            RuntimeCommandRow.project_id == lease.project_id,
-                            RuntimeCommandRow.state.in_(_DISPATCH_STATES),
-                            RuntimeCommandRow.name != HTTP_FOLLOW_COMMAND,
-                            RuntimeCommandRow.lane == lane,
-                        )
-                        .order_by(RuntimeCommandRow.sequence)
-                        .limit(1)
-                    )
-                ).first()
-                if head_action(head, lease) is not None:
-                    lanes.add(lane)
-            return DispatchSnapshot(
-                owned=owned,
-                lanes=frozenset(lanes),
-                handoff_active=source_handoff_active(handoff, lease),
-            )
+            snapshot = (await session.execute(statement)).mappings().one()
+        ownership = snapshot["ownership"]
+        handoff = snapshot["handoff"]
+        owned = (ownership.runtime_id, ownership.fencing_token) == (
+            lease.runtime_id,
+            lease.fencing_token,
+        ) and ownership.lease_expires_at_ms > snapshot["now"]
+        held, retiring = dispatch_holds(handoff, snapshot["host"], ownership)
+        return DispatchSnapshot(
+            owned=owned,
+            lanes=frozenset(
+                lane
+                for lane in COMMAND_LANES
+                if not retiring
+                and (not held or lane == "control")
+                and snapshot[lane].state is not None
+                and head_action(snapshot[lane], lease) is not None
+            ),
+            handoff_active=source_handoff_active(handoff, lease),
+        )
 
     async def finish_command(
         self,

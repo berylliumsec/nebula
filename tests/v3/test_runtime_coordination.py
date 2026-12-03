@@ -5,7 +5,7 @@ import os
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import create_engine, event, func, select, update
+from sqlalchemy import create_engine, event, func, literal, select, update
 from sqlalchemy.engine import make_url
 
 from nebula.v3.database import (
@@ -67,11 +67,11 @@ async def cluster(location):
     coordinators = [RuntimeCoordination(database) for database in databases]
     clock = [1_000_000]
 
-    async def now(_session):
-        return clock[0]
+    def now():
+        return literal(clock[0])
 
     for coordinator in coordinators:
-        coordinator._clock_ms = now
+        coordinator._clock_ms_expression = now
     try:
         await stores[0].create(Engagement(id="project", name="Synthetic project"))
         await stores[0].create(Engagement(id="other", name="Other synthetic project"))
@@ -619,7 +619,8 @@ async def test_dispatch_snapshot_takes_no_locks_and_reports_lost_ownership(clust
         finally:
             event.remove(engine, "before_cursor_execute", record)
     assert snapshot.owned and snapshot.lanes == {"work"}
-    assert statements and all(
+    assert len(statements) == 1, statements
+    assert all(
         statement.lstrip().startswith("SELECT")
         and "FOR UPDATE" not in statement
         and "FOR SHARE" not in statement
