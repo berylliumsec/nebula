@@ -12,6 +12,9 @@ from nebula.v3.database import EntityRow
 from nebula.v3.domain import (
     ButlerAuthorityPolicy,
     ButlerRecoveryCase,
+    ChatGoal,
+    ChatGoalStatus,
+    ChatSession,
     Engagement,
     EngagementStatus,
     ScopePolicy,
@@ -43,6 +46,50 @@ async def _actions(tmp_path, *, runtime_local=False):
     return store, ButlerGlobalActions(
         store, work, tmp_path, case.id, runtime_local=runtime_local
     )
+
+
+async def test_scheduled_check_goal_is_not_a_main_goal_in_its_own_roster(tmp_path):
+    store, actions = await _actions(tmp_path)
+    await store.create(Engagement(id="host", name="Host"))
+    await store.create(
+        ButlerAuthorityPolicy(
+            id=policy_id("host"), engagement_id="host", authority="act"
+        )
+    )
+    await store.create(
+        ChatGoal(
+            engagement_id="host",
+            session_id="research-chat",
+            objective="Research target",
+            completion_criteria=["Report evidence"],
+            status=ChatGoalStatus.RUNNING,
+        )
+    )
+    await store.create(
+        ChatGoal(
+            engagement_id="host",
+            session_id="butler-check-chat",
+            objective="Perform check",
+            completion_criteria=["Report check"],
+            status=ChatGoalStatus.RUNNING,
+            metadata={"butler_check_case_id": actions.case_id},
+        )
+    )
+    for session_id in ("research-chat", "butler-check-chat"):
+        await store.create(
+            ChatSession(
+                id=session_id,
+                engagement_id="host",
+                title=session_id,
+                provider_profile_id="fixture-provider",
+                model="fixture-model",
+            )
+        )
+    roster = await actions.roster()
+    assert roster["act_projects"][0]["open_main_goals"] == 1
+    assert [goal["session_id"] for goal in roster["act_projects"][0]["goals"]] == [
+        "research-chat"
+    ]
 
 
 async def test_roster_batches_authority_for_2500_projects(tmp_path, monkeypatch):

@@ -382,7 +382,11 @@ class ButlerGlobalActions:
                 policy = policies[project.id]
                 total = await self.store.count_entities(
                     ChatGoal,
-                    {"status": list(ROSTER_GOAL_STATUSES), "parent_goal_id": None},
+                    {
+                        "status": list(ROSTER_GOAL_STATUSES),
+                        "parent_goal_id": None,
+                        "metadata.butler_check_case_id": None,
+                    },
                     engagement_id=project.id,
                 )
                 first = max(0, cursor - position)
@@ -393,6 +397,7 @@ class ButlerGlobalActions:
                         {
                             "status": list(ROSTER_GOAL_STATUSES),
                             "parent_goal_id": None,
+                            "metadata.butler_check_case_id": None,
                         },
                         engagement_id=project.id,
                         newest_first=True,

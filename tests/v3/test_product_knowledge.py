@@ -78,6 +78,17 @@ def test_product_help_explains_butler_check_stage_labels(monkeypatch):
     assert "open butler check" in text
 
 
+def test_product_help_finds_scheduled_check_goal_and_overlap_rule(monkeypatch):
+    monkeypatch.setattr("nebula.v3.product_knowledge._dense_query", lambda _: None)
+    matches = search_product_knowledge(
+        "Butler scheduled check goal BUTLER.md overlapping checks"
+    )
+    text = "\n".join(str(item["text"]) for item in matches).lower()
+    assert "/settings#butler-check-interval-settings" in text
+    assert "active butler check goal prevents overlapping checks" in text
+    assert "/settings#butler-instructions-settings" in text
+
+
 def test_product_help_explains_butler_supervisor_powers(monkeypatch):
     monkeypatch.setattr("nebula.v3.product_knowledge._dense_query", lambda _: None)
     matches = search_product_knowledge(

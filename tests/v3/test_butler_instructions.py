@@ -7,10 +7,15 @@ from tests.v3.async_test_support import (
 )
 
 import json
+import asyncio
+import ipaddress
+import socket
 from datetime import timedelta
 from types import SimpleNamespace
 
+import httpx
 import pytest
+import uvicorn
 from tests.v3.async_test_support import AsyncTestClient as TestClient
 
 from nebula.v3.api import create_app
@@ -32,6 +37,8 @@ from nebula.v3.domain import (
     ButlerProjectState,
     ButlerRecoveryCase,
     ChatBackend,
+    ChatGoal,
+    ChatGoalStatus,
     ChatSession,
     ChatTurn,
     ChatTurnStatus,
@@ -274,6 +281,149 @@ async def test_abandoned_open_check_does_not_hold_the_schedule(tmp_path, monkeyp
     assert await recovery.fire_global_periodic_check(project.id, "worker-1")
 
 
+async def test_running_check_goal_prevents_an_overlapping_global_check(
+    tmp_path, monkeypatch
+):
+    from nebula.v3 import butler_recovery
+
+    store, project, _ = await _anchored_project(tmp_path)
+    recovery = ButlerRecoveryService(store, instructions_root=tmp_path)
+    assert await recovery.fire_global_periodic_check(project.id, "worker-1")
+    assert await recovery.capture_events(project.id, "worker-1") == 1
+    (case,) = await store.find_entities(
+        ButlerRecoveryCase, {}, engagement_id=project.id
+    )
+    (parent,) = await store.find_entities(
+        ChatSession, {}, engagement_id=project.id
+    )
+    session = await store.create(
+        ChatSession(
+            engagement_id=project.id,
+            title="Butler check",
+            model="fixture-model",
+            provider_profile_id=parent.provider_profile_id,
+            metadata={"control_assistant": True, "butler_recovery_case_id": case.id},
+        )
+    )
+    await store.update(
+        ButlerRecoveryCase,
+        case.id,
+        {"investigation_session_id": session.id, "status": "investigating"},
+        expected_revision=case.revision,
+    )
+    goal = await store.create(
+        ChatGoal(
+            engagement_id=project.id,
+            session_id=session.id,
+            objective="Run this scheduled check",
+            completion_criteria=["Finish the mandate"],
+            status=ChatGoalStatus.RUNNING,
+            started_at=utc_now(),
+            metadata={"butler_check_case_id": case.id},
+        )
+    )
+    await _rewind_clock(store)
+    monkeypatch.setattr(butler_recovery, "STALE_OPEN_CHECK", timedelta(seconds=-60))
+    assert not await recovery.fire_global_periodic_check(project.id, "worker-1")
+    await _set_status(store, case.id, "resolved")
+    assert not await recovery.fire_global_periodic_check(project.id, "worker-1")
+    await store.update(
+        ChatGoal,
+        goal.id,
+        {
+            "status": ChatGoalStatus.COMPLETED,
+            "completed_at": utc_now(),
+            "completion_summary": "Check complete",
+            "completion_evidence": [{"text": "Synthetic result"}],
+        },
+        expected_revision=goal.revision,
+    )
+    assert await recovery.fire_global_periodic_check(project.id, "worker-1")
+
+
+async def test_scheduled_check_goal_is_visible_on_authenticated_lan_core(tmp_path):
+    store, project, _ = await _anchored_project(tmp_path)
+    recovery = ButlerRecoveryService(store, instructions_root=tmp_path)
+    assert await recovery.fire_global_periodic_check(project.id, "worker-1")
+    assert await recovery.capture_events(project.id, "worker-1") == 1
+    (case,) = await store.find_entities(
+        ButlerRecoveryCase, {}, engagement_id=project.id
+    )
+    (parent,) = await store.find_entities(
+        ChatSession, {}, engagement_id=project.id
+    )
+    session = await store.create(
+        ChatSession(
+            engagement_id=project.id,
+            title="Synthetic Butler check",
+            model="fixture-model",
+            provider_profile_id=parent.provider_profile_id,
+            metadata={"control_assistant": True, "butler_recovery_case_id": case.id},
+        )
+    )
+    await store.update(
+        ButlerRecoveryCase,
+        case.id,
+        {"investigation_session_id": session.id, "status": "investigating"},
+        expected_revision=case.revision,
+    )
+    agent = ButlerRecoveryAgent(
+        store,
+        provider_factory=lambda _: None,
+        harness_runtime=None,
+        artifact_store=None,
+        work=None,
+        memory=None,
+        instructions_root=tmp_path,
+    )
+    goal = await agent._scheduled_goal(case, session)
+    assert goal.status == ChatGoalStatus.RUNNING
+    await _rewind_clock(store)
+    assert not await recovery.fire_global_periodic_check(project.id, "worker-1")
+
+    token = "synthetic-butler-lan-check"
+    app = create_app(store, auth_token=token, execution_data_root=tmp_path)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.connect(("192.0.2.1", 9))
+        host = probe.getsockname()[0]
+    assert not ipaddress.ip_address(host).is_loopback
+    listener = socket.socket()
+    listener.bind((host, 0))
+    listener.listen()
+    origin = f"http://{host}:{listener.getsockname()[1]}"
+    server = uvicorn.Server(uvicorn.Config(app, log_level="error"))
+    task = asyncio.create_task(server.serve(sockets=[listener]))
+    try:
+        async with asyncio.timeout(15):
+            while not server.started:
+                if task.done():
+                    await task
+                await asyncio.sleep(0.01)
+        async with httpx.AsyncClient(base_url=origin, trust_env=False) as client:
+            route = f"/api/v1/chat/sessions/{session.id}/goal"
+            assert (await client.get(route)).status_code == 401
+            response = await client.get(
+                route, headers={"Authorization": f"Bearer {token}"}
+            )
+            assert response.status_code == 200, response.text
+            assert response.json()["id"] == goal.id
+            assert response.json()["status"] == "running"
+        print(f"disposable authenticated Butler LAN Core: {origin}; check goal visible")
+    finally:
+        server.should_exit = True
+        await asyncio.wait_for(task, timeout=15)
+        listener.close()
+    recovery.agent = agent
+    await recovery._update_case(
+        await store.get(ButlerRecoveryCase, case.id),
+        status="uncertain",
+        outcome="Synthetic interrupted check",
+        finished_at=utc_now(),
+    )
+    assert (await store.get(ChatGoal, goal.id)).status == ChatGoalStatus.PAUSED
+    assert await recovery.fire_global_periodic_check(project.id, "worker-1")
+
+
 async def test_claim_waits_for_the_running_check_but_not_other_cases(tmp_path):
     store, project, policy = await _anchored_project(tmp_path)
 
@@ -392,9 +542,10 @@ async def test_global_check_uses_saved_butler_harness_effort(tmp_path):
         await store.find_entities(ButlerRecoveryCase, {}, engagement_id=project.id)
     )[0]
 
-    # #945 (99bb2e0) runs the scheduled check as a durable harness chat turn:
-    # create_session, prepare_chat, stream_turn, then the chat turn's result.
+    # A final reply leaves the check goal running until goal.complete is saved.
     class Runtime:
+        starts = 0
+
         async def _validate_harness_privacy(self, *_args, **_kwargs):
             pass
 
@@ -410,22 +561,42 @@ async def test_global_check_uses_saved_butler_harness_effort(tmp_path):
             )
 
         async def prepare_chat(self, **request):
+            self.starts += 1
             assert request["profile_id"] == alternate.id
             assert request["harness_reasoning_effort"] == "max"
             assert "Check idle work." in request["runtime_context"]
+            goal = await store.get(ChatGoal, request["goal_id"])
+            assert goal.status == ChatGoalStatus.RUNNING
+            turn_id = f"harness-turn-{self.starts}"
             turn = await store.create(
                 ChatTurn(
                     engagement_id=project.id,
                     session_id=request["chat_session_id"],
+                    goal_id=goal.id,
                     backend=ChatBackend.HARNESS,
-                    harness_turn_id="harness-turn",
+                    harness_turn_id=turn_id,
                     model=request["model"],
                     status=ChatTurnStatus.COMPLETE,
-                    content="Checked Core state",
+                    content=(
+                        "Checked the full mandate"
+                        if self.starts == 2
+                        else "Roster checked; more work remains"
+                    ),
                     request_snapshot={"harness_profile_id": request["profile_id"]},
                 )
             )
-            return None, turn, SimpleNamespace(id="harness-turn")
+            if self.starts == 2:
+                await store.update(
+                    ChatGoal,
+                    goal.id,
+                    {
+                        "status": ChatGoalStatus.COMPLETED,
+                        "completion_summary": "Checked the mandate",
+                        "completion_evidence": [{"text": "Synthetic check result"}],
+                    },
+                    expected_revision=goal.revision,
+                )
+            return None, turn, SimpleNamespace(id=turn_id)
 
         async def stream_turn(self, _turn_id):
             if False:
@@ -468,15 +639,15 @@ async def test_global_check_uses_saved_butler_harness_effort(tmp_path):
     )
     outcome, backend, profile_id, model, turn_id = await agent.run(case)
     assert (outcome, backend.value, profile_id, model, turn_id) == (
-        "Checked Core state",
+        "Checked the full mandate",
         "harness",
         alternate.id,
         "test-model",
-        "harness-turn",
+        "harness-turn-2",
     )
     saved_case = await store.get(ButlerRecoveryCase, case.id)
-    assert saved_case.model_turn_id == "harness-turn"
-    assert saved_case.model_turn_ids == ["harness-turn"]
+    assert saved_case.model_turn_id == "harness-turn-2"
+    assert saved_case.model_turn_ids == ["harness-turn-1", "harness-turn-2"]
     assert saved_case.model_profile_id == alternate.id
     assert (await agent._butler_session(project.id)).harness_profile_id == profile.id
     work.available = False
@@ -607,10 +778,12 @@ async def test_global_check_retries_once_on_another_account_after_a_usage_limit(
                 (request["profile_id"], child["harness_profile_id"] if child else None)
             )
             limited = request["profile_id"] == spent.id
+            goal = await store.get(ChatGoal, request["goal_id"])
             turn = await store.create(
                 ChatTurn(
                     engagement_id=project.id,
                     session_id=request["chat_session_id"],
+                    goal_id=goal.id,
                     backend=ChatBackend.HARNESS,
                     model=request["model"],
                     status=(
@@ -623,6 +796,17 @@ async def test_global_check_retries_once_on_another_account_after_a_usage_limit(
                     request_snapshot={"harness_profile_id": request["profile_id"]},
                 )
             )
+            if not limited:
+                await store.update(
+                    ChatGoal,
+                    goal.id,
+                    {
+                        "status": ChatGoalStatus.COMPLETED,
+                        "completion_summary": "Checked the mandate",
+                        "completion_evidence": [{"text": "Synthetic check result"}],
+                    },
+                    expected_revision=goal.revision,
+                )
             harness_turn = await store.create(
                 HarnessTurn(
                     engagement_id=project.id,

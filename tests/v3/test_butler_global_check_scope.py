@@ -893,6 +893,10 @@ async def test_roster_privacy_follows_the_account_that_actually_runs(
     monkeypatch.setattr(agent, "_butler_session", parent)
     monkeypatch.setattr(agent, "_scheduled_harness_profile", swapped)
     monkeypatch.setattr(agent, "_case_session", session)
+    async def goal(*_args):
+        return SimpleNamespace(id="scheduled-check-goal")
+
+    monkeypatch.setattr(agent, "_scheduled_goal", goal)
     monkeypatch.setattr(agent, "_packet", packet)
     with pytest.raises(_PacketBuilt):
         await agent._run(nebula.case)
