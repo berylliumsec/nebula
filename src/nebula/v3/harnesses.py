@@ -1547,8 +1547,8 @@ def _harness_goal_retryable_failure(error: BaseException) -> bool:
 
     if _HARNESS_QUOTA_TEXT.search(str(error)):
         return False
-    if getattr(error, "reason_code", None) == REFUSAL_REASON_CODE:
-        # A model refusal waits for the operator (model_refusal).
+    if getattr(error, "reason_code", None) in {REFUSAL_REASON_CODE, "quota_exhausted"}:
+        # A refusal or spent quota cannot be resolved by retrying this runtime.
         return False
     if isinstance(error, (HarnessUnresponsiveError, HarnessTransportClosedError)):
         return True
@@ -6980,9 +6980,8 @@ def _claude_turn_failure(message: Any) -> HarnessTurnFailedError:
     # cannot refresh, a missing login) without an HTTP status.
     if reason_code is None and _CLAUDE_SIGN_IN_FAILURE.search(text):
         reason_code = "authentication_failed"
-    # A plan limit ("You've hit your limit · resets 3pm") also arrives
-    # without an HTTP status; it is spent quota, not a transient error.
-    if reason_code is None and _CLAUDE_USAGE_LIMIT.search(text):
+    # Claude can attach HTTP 429 to an exhausted plan allowance.
+    if reason_code in {None, "rate_limited"} and _CLAUDE_USAGE_LIMIT.search(text):
         reason_code = "quota_exhausted"
     return HarnessTurnFailedError(
         "Claude turn failed: " + text,
@@ -6992,7 +6991,7 @@ def _claude_turn_failure(message: Any) -> HarnessTurnFailedError:
 
 
 _CLAUDE_USAGE_LIMIT = re.compile(
-    r"hit your (?:usage )?limit|usage limit (?:reached|exceeded)|"
+    r"hit your (?:(?:usage|weekly) )?limit|usage limit (?:reached|exceeded)|"
     r"out of (?:extra )?usage|out of credits|limit will reset|limit resets",
     re.IGNORECASE,
 )
