@@ -97,8 +97,9 @@ from .chat_planning import (
 )
 from .chat_turn_headers import (
     ChatTurnHeader,
+    latest_turn_header,
     pending_engagement_turn_headers,
-    session_turn_headers,
+    pending_session_turn_headers,
 )
 from .chat_turn_ledger import (
     RECENT_RESPONSE_GROUPS,
@@ -14973,7 +14974,8 @@ class ChatService:
     async def _reconcile_tool_bookkeeping(self, turn: ChatTurn) -> ChatTurn:
         """Recover a missed turn projection using only saved step events."""
 
-        sequence = await self.turn_ledger.latest_sequence(turn.id)
+        with self.store.database.read_only():
+            sequence = await self.turn_ledger.latest_sequence(turn.id)
         if sequence <= turn.ledger_sequence:
             return turn
         return await self._project_tool_bookkeeping(
@@ -16722,16 +16724,17 @@ class ChatService:
         return turn.recovery_required or turn.automatic_retry_pending
 
     async def pending_turn(self, session_id: str) -> ChatTurn | None:
-        (await self.store.get(ChatSession, session_id))
-        # Browsers poll this; only the blocking turn's payload is read in full.
-        async with self.store.database.session() as database:
-            active = [
-                item
-                for item in (
-                    await session_turn_headers(database, session_id, newest_first=False)
+        # Discovery is a read, even when the chosen turn later needs repair.
+        with self.store.database.read_only():
+            session = await self.store.get(ChatSession, session_id)
+            async with self.store.database.session() as database:
+                candidates = await pending_session_turn_headers(
+                    database,
+                    session_id,
+                    session.engagement_id,
+                    statuses=_UNFINISHED_TURN_STATUSES,
                 )
-                if self._header_is_pending(item)
-            ]
+        active = [item for item in candidates if self._header_is_pending(item)]
         if len(active) > 1:
             raise ChatHistoryConflict("chat session has multiple active turns")
         return (await self.reconcile_recorded_effects(active[0].id)) if active else None
@@ -16739,9 +16742,9 @@ class ChatService:
     async def reconcile_recorded_effects(self, turn_id: str) -> ChatTurn:
         """Repair interrupted turn projections from durable tool and hook facts."""
 
-        turn = await self._reconcile_tool_bookkeeping(
-            await self.store.get(ChatTurn, turn_id)
-        )
+        with self.store.database.read_only():
+            turn = await self.store.get(ChatTurn, turn_id)
+        turn = await self._reconcile_tool_bookkeeping(turn)
         recovery = turn.request_snapshot.get("recovery")
         if (
             turn.status != ChatTurnStatus.INTERRUPTED
@@ -17054,21 +17057,19 @@ class ChatService:
     async def recoverable_final_answer_turn(self, session_id: str) -> ChatTurn | None:
         """Return the latest turn only when its failed synthesis can be resumed."""
 
-        (await self.store.get(ChatSession, session_id))
-        async with self.store.database.session() as database:
-            headers = await session_turn_headers(database, session_id)
-        if not headers:
-            return None
-        latest = max(headers, key=lambda item: (item.created_at, item.id))
-        attempts = latest.final_answer_recovery_attempts
-        if (
-            latest.status != ChatTurnStatus.FAILED.value
-            or latest.final_message_id is not None
-            or attempts is None
-            or attempts < 2
-        ):
-            return None
-        turn = await self.store.get(ChatTurn, latest.id)
+        with self.store.database.read_only():
+            (await self.store.get(ChatSession, session_id))
+            async with self.store.database.session() as database:
+                latest = await latest_turn_header(database, session_id)
+            if (
+                latest is None
+                or latest.status != ChatTurnStatus.FAILED.value
+                or latest.final_message_id is not None
+                or latest.final_answer_recovery_attempts is None
+                or latest.final_answer_recovery_attempts < 2
+            ):
+                return None
+            turn = await self.store.get(ChatTurn, latest.id)
         # The header named a version; confirm the row still qualifies.
         recovery = turn.request_snapshot.get("final_answer_recovery")
         current = recovery.get("attempts") if isinstance(recovery, dict) else None
