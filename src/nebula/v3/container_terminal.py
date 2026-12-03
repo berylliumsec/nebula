@@ -2277,9 +2277,7 @@ class ContainerTerminalService:
         # Runs at startup, so it reads only the sessions that never recorded a
         # terminal event, not the project's whole event history. An unreadable
         # project is skipped, not fatal.
-        unsettled = await self.store.unsettled_operation_events(
-            "container_terminal", "container_terminal.terminal"
-        )
+        unsettled = await self.store.open_container_terminal_events()
         if not unsettled:
             return
         readable = {

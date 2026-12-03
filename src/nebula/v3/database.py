@@ -1039,6 +1039,21 @@ class OperationEventRow(Base):
     idempotency_key: Mapped[str | None] = mapped_column(String(300), nullable=True)
 
 
+class OpenContainerTerminalRow(Base):
+    """Current event head for a terminal with no durable settlement."""
+
+    __tablename__ = "open_container_terminals"
+
+    operation_id: Mapped[str] = mapped_column(String(200), primary_key=True)
+    engagement_id: Mapped[str] = mapped_column(String(200), nullable=False, index=True)
+    event_id: Mapped[str] = mapped_column(
+        ForeignKey("operation_events.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+    )
+    sequence: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
 class RunBudgetCounterRow(Base):
     __tablename__ = "run_budget_counters"
 
