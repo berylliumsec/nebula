@@ -895,6 +895,40 @@ async def test_idle_goal_observation_bypasses_writer_lock(execution):
     assert "ended failed" in saved.blocked_reason
 
 
+async def test_pending_turn_read_bypasses_writer_lock(execution):
+    control, runtime, _, lease = execution
+    if runtime.database.engine.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL uses the runtime advisory lock")
+
+    await control.create(
+        ChatSession(
+            id="chat-mine",
+            engagement_id="mine",
+            title="Pending turn",
+            provider_profile_id="provider",
+            model="inert",
+        )
+    )
+    await control.update(
+        ChatTurn, "turn-mine", {"status": ChatTurnStatus.WAITING_APPROVAL}
+    )
+    service = ChatService(runtime)
+    await runtime.database.initialize()
+    with execution_context(lease):
+        async with control.database.session() as writer:
+            await writer.execute(
+                text(
+                    "SELECT pg_advisory_xact_lock(hashtext(current_schema()), "
+                    "hashtext('nebula:execution-runtime:v1:execution'))"
+                )
+            )
+            async with asyncio.timeout(3):
+                pending = await service.pending_turn("chat-mine")
+                assert pending is not None
+                assert pending.id == "turn-mine"
+                assert pending.status is ChatTurnStatus.WAITING_APPROVAL
+
+
 async def test_chat_recovery_reads_bypass_writer_lock(execution):
     control, runtime, _, lease = execution
     if runtime.database.engine.dialect.name != "postgresql":

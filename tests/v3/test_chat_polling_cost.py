@@ -585,6 +585,7 @@ async def test_waiting_polls_get_a_compact_pending_turn(tmp_path, parsed_turns):
     full = await client.get(path, headers=_auth())
     assert full.status_code == 200
     assert full.json()["content"].startswith("Partial answer")
+    assert parsed_turns == [waiting.id]
 
     parsed_turns.clear()
     compact = await client.get(path, params={"view": "status"}, headers=_auth())
@@ -609,6 +610,7 @@ async def test_waiting_polls_get_a_compact_pending_turn(tmp_path, parsed_turns):
     assert (
         await client.get(path, params={"view": "status"}, headers=_auth())
     ).json() is None
+    assert parsed_turns == [waiting.id]
 
 
 async def test_activity_route_answers_not_modified_and_reads_no_payloads(
