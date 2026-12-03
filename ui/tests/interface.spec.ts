@@ -7409,6 +7409,123 @@ test("New chat detaches from an in-flight saved conversation load", async ({ pag
   await expect.poll(() => new URL(page.url()).searchParams.get("session")).toBeNull();
 });
 
+reloadTest("conversation switching requests deep-linked history while workspace catalogs load", async ({page}) => {
+  await installTruthfulCore(page);
+  await page.context().addCookies([{name: "nebula_csrf", value: "paired-test", url: test.info().project.use.baseURL!}]);
+  let releaseMain = () => {};
+  const mainHold = new Promise<void>(resolve => {releaseMain = resolve;});
+  let mainRequested = false;
+  await page.context().route("**/src/main.tsx", async route => {
+    mainRequested = true;
+    await mainHold;
+    return route.continue();
+  });
+  const sessionId = "reload-history";
+  const path = `/projects/scratch-project/workbench?view=chat&session=${sessionId}`;
+  let releaseCatalog = () => {};
+  const catalogHold = new Promise<void>(resolve => {releaseCatalog = resolve;});
+  let catalogStarted = false;
+  let releaseProfiles = () => {};
+  const profilesHold = new Promise<void>(resolve => {releaseProfiles = resolve;});
+  const profileReads = new Set<string>();
+  const startupReads = new Set<string>();
+  let releasePendingTurn = () => {};
+  const pendingTurnHold = new Promise<void>(resolve => {releasePendingTurn = resolve;});
+  let pendingTurnStarted = false;
+  let workbenchReads = 0;
+  let separateReads = 0;
+  let inProject = true;
+  const entryPath = `/api/v1/engagements/scratch-project/chat-sessions/${sessionId}/workbench`;
+  const session = {
+    ...entity, id: sessionId, engagement_id: "scratch-project", title: "Saved reload chat",
+    backend: "provider", provider_profile_id: followProvider.id, model: "follow-model", metadata: {},
+  };
+  await page.context().route("**/api/v1/**", async route => {
+    const location = new URL(route.request().url());
+    if (["/api/v1/health", "/api/v1/runtime/identity", "/api/v1/engagements"].includes(location.pathname)) {
+      startupReads.add(location.pathname);
+    }
+    if (location.pathname === "/api/v1/providers" || location.pathname === "/api/v1/harnesses") {
+      profileReads.add(location.pathname);
+      await profilesHold;
+      return route.fulfill({json: location.pathname === "/api/v1/providers" ? [followProvider] : []});
+    }
+    if (location.pathname.endsWith("/provider-catalog")) {
+      catalogStarted = true;
+      await catalogHold;
+      return route.fallback();
+    }
+    if (location.pathname.endsWith("/chat-sessions")) return route.fulfill({json: []});
+    if (location.pathname === entryPath) {
+      workbenchReads++;
+      if (!inProject) return route.fulfill({status: 404, json: {
+        detail: "Conversation is not in this project", code: "workbench_chat_not_found",
+      }});
+      const messages = Array.from({length: 61}, (_, index) => {
+        const latest = index === 60;
+        return {
+          ...entity, id: latest ? "saved-reload-message" : `older-reload-message-${index}`,
+          role: "assistant", content: latest ? "Saved reload transcript." : `Older saved reload message ${index}.`,
+          sequence: index + 1, session_id: sessionId, engagement_id: session.engagement_id, metadata: {},
+        };
+      });
+      return route.fulfill({json: {session, messages}});
+    }
+    if (location.pathname.endsWith(`/chat-sessions/${sessionId}`) || location.pathname.endsWith(`/${sessionId}/messages`)) {
+      separateReads++;
+      return route.fulfill({status: 500, json: {detail: "Unexpected separate read"}});
+    }
+    if (location.pathname.endsWith(`/${sessionId}/pending-turn`)) {
+      pendingTurnStarted = true;
+      await pendingTurnHold;
+      return route.fulfill({json: null});
+    }
+    return route.fallback();
+  });
+
+  try {
+    await page.goto(path, {waitUntil: "commit"});
+    await expect.poll(() => mainRequested).toBe(true);
+    await expect.poll(() => workbenchReads).toBe(1);
+    await expect.poll(() => startupReads.size).toBe(3);
+    releaseMain();
+    await expect.poll(() => catalogStarted).toBe(true);
+    await expect.poll(() => profileReads.size).toBe(2);
+    expect(workbenchReads).toBe(1);
+    await expect.poll(() => pendingTurnStarted).toBe(true);
+    await expect(page.locator("#chat-message-saved-reload-message")).toBeInViewport();
+    const composer = page.getByRole("textbox", {name: "Message the analyst assistant", exact: true});
+    await expect(composer).toBeDisabled();
+    await expect(composer).toHaveAttribute("placeholder", "Loading assistant runtime…");
+    const pendingResponse = page.waitForResponse(response => new URL(response.url()).pathname.endsWith(`/${sessionId}/pending-turn`));
+    releasePendingTurn();
+    await pendingResponse;
+    await expect(composer).toBeDisabled();
+    await expect(page.getByRole("button", {name: "Assistant settings", exact: true})).toBeDisabled();
+    releaseProfiles();
+    await expect(composer).toBeEnabled();
+  } finally {
+    releaseMain();
+    releaseCatalog();
+    releaseProfiles();
+    releasePendingTurn();
+  }
+  await expect(page.getByText("Saved reload transcript.")).toBeVisible();
+  await expect(page).toHaveURL(new RegExp(`session=${sessionId}$`));
+  expect(workbenchReads).toBe(1);
+  expect(separateReads).toBe(0);
+
+  inProject = false;
+  const scopedRead = page.waitForResponse(response => new URL(response.url()).pathname === entryPath);
+  const recentList = page.waitForResponse(response => new URL(response.url()).pathname.endsWith("/chat-sessions"));
+  await page.reload({waitUntil: "domcontentloaded"});
+  const [denied] = await Promise.all([scopedRead, recentList]);
+  expect(denied.status()).toBe(404);
+  await expect(page.getByText("Saved reload transcript.")).toHaveCount(0);
+  expect(workbenchReads).toBe(2);
+  expect(separateReads).toBe(0);
+});
+
 test("conversation switching commits URL identity and keeps prefetched work details collapsed", async ({ page }) => {
   test.setTimeout(90_000); // Several held-refresh/retry cycles plus mobile accessibility analysis.
   const sourceSessionId = "chat-switch-source";
@@ -7416,6 +7533,16 @@ test("conversation switching commits URL identity and keeps prefetched work deta
   let sourceMessageLoads = 0;
   let targetActivityLoads = 0;
   let targetStateLoads = 0;
+  const firstSwitchCompanionReads: string[] = [];
+  let gateFirstRead = true;
+  let releaseFirstHistory = () => {};
+  const firstHistoryGate = new Promise<void>(resolve => { releaseFirstHistory = resolve; });
+  let firstHistoryStarted = false;
+  page.on("request", request => {
+    const path = new URL(request.url()).pathname;
+    if (gateFirstRead && path.startsWith(`/api/v1/chat/sessions/${targetSessionId}/`)
+      && !path.endsWith("/messages")) firstSwitchCompanionReads.push(path);
+  });
   let releaseRefresh = () => {};
   let refreshGate: Promise<void> | undefined;
   let failRefresh = false;
@@ -7493,6 +7620,10 @@ test("conversation switching commits URL identity and keeps prefetched work deta
       return;
     }
     if (path.endsWith(`/chat/sessions/${targetSessionId}/messages`)) {
+      if (gateFirstRead) {
+        firstHistoryStarted = true;
+        await firstHistoryGate;
+      }
       await new Promise((resolve) => setTimeout(resolve, 250));
       await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify([{
         ...entity,
@@ -7580,7 +7711,15 @@ test("conversation switching commits URL identity and keeps prefetched work deta
   const sourceAnchorTopBeforeList = await page.getByText("Earlier source message 0. A durable paragraph to preserve the reading position.", {exact: true}).evaluate(element => element.getBoundingClientRect().top);
   if ((page.viewportSize()?.width ?? 1_000) <= 760) await page.getByRole("button", { name: "Open conversations", exact: true }).click();
   else await page.getByRole("button", { name: "Show conversations" }).click();
-  await page.locator(".session-select").filter({ hasText: "Target conversation" }).click();
+  try {
+    await page.locator(".session-select").filter({ hasText: "Target conversation" }).click();
+    await expect.poll(() => firstHistoryStarted).toBe(true);
+    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    expect(firstSwitchCompanionReads).toEqual([]);
+  } finally {
+    gateFirstRead = false;
+    releaseFirstHistory();
+  }
 
   await expect.poll(() => new URL(page.url()).searchParams.get("session")).toBe(targetSessionId);
   if ((page.viewportSize()?.width ?? 1_000) > 760) await expect(page.locator(".session-list-item.active")).toContainText("Target conversation");
@@ -7589,7 +7728,7 @@ test("conversation switching commits URL identity and keeps prefetched work deta
   // Prefetched work stays collapsed: neither thinking nor saved actions render until opened.
   await expect(targetMessage.getByText(/Deferred target reasoning token/)).toHaveCount(0);
   expect(sourceMessageLoads).toBe(1);
-  expect(targetStateLoads).toBeGreaterThanOrEqual(1);
+  await expect.poll(() => targetStateLoads).toBeGreaterThanOrEqual(1);
   await expect.poll(() => targetActivityLoads).toBe(1);
   await expect(page.getByText("Deferred command")).toHaveCount(0);
   const targetWork = targetMessage.locator(".work-header");
