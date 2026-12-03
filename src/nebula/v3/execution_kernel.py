@@ -1175,6 +1175,8 @@ class ProjectPriorityWrite(NebulaModel):
 class ChatAssistantConfigWrite(NebulaModel):
     expected_revision: int = Field(ge=1)
     settings: ChatAssistantConfigPatch
+    confirmation_token: str | None = Field(default=None, max_length=200)
+    preserve_selection: bool = False
 
 
 class ChatSessionForkRequest(NebulaModel):
@@ -12982,12 +12984,11 @@ def create_execution_kernel(
             **current,
             **request.settings.model_dump(exclude_unset=True, mode="json"),
         }
-        if (
-            session.backend == ChatBackend.PROVIDER
-            and selected["backend"] == "provider"
-            and (selected["profile_id"], selected["model"])
-            != (session.provider_profile_id, session.model)
-        ):
+        preflight = None
+        if selected["backend"] == "provider" and (
+            selected["profile_id"],
+            selected["model"],
+        ) != (session.provider_profile_id, session.model):
             preflight = await chat_service().runtime_switch_preflight(
                 session.id,
                 ChatRuntimeSwitchPreflightRequest(
@@ -12997,7 +12998,10 @@ def create_execution_kernel(
                     expected_session_revision=request.expected_revision,
                 ),
             )
-            if not preflight.compatible or preflight.requires_compaction_confirmation:
+            if not preflight.compatible or (
+                preflight.requires_compaction_confirmation
+                and request.confirmation_token != preflight.confirmation_token
+            ):
                 raise ValueError(
                     preflight.reason or "open the chat to confirm this runtime switch"
                 )
@@ -13007,12 +13011,17 @@ def create_execution_kernel(
             request.settings,
             expected_revision=request.expected_revision,
             workspace_resolver=chat_service().workspace_resolver,
+            preserve_selection=request.preserve_selection,
+            confirmation_token=request.confirmation_token,
+            reviewed=preflight,
         )
+        settings = await chat_assistant_config(store, saved)
         return {
             "session_id": saved.id,
             "revision": saved.revision,
-            "settings": (await chat_assistant_config(store, saved)),
+            "settings": settings,
             "pending_runtime_switch": saved.metadata.get("pending_runtime_switch"),
+            "session": saved.model_dump(mode="json"),
         }
 
     @app.patch(
