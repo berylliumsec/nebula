@@ -8,6 +8,7 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 from sqlalchemy import and_, exists, func, select
 from sqlalchemy.orm import aliased
 
@@ -44,14 +45,21 @@ from .project_reads import (
     ChatGoalRead,
     active_control_assistant_session,
     active_notebook_runs,
+    defer_message_reasoning,
     filter_executions,
     presented_chat_goal,
     project_executions,
+    stored_chat_message_page,
     stored_chat_goal,
 )
 from .storage import NebulaStore, NotFoundError
 
 _UNFINISHED_TURN_STATUSES = UNFINISHED_TURN_STATUSES
+
+
+class WorkbenchChatRead(BaseModel):
+    session: ChatSession
+    messages: list[ChatMessage]
 
 
 def mount_global_project_reads(
@@ -70,6 +78,11 @@ def mount_global_project_reads(
         return value
 
     dependencies = [Depends(authenticated)]
+
+    async def present_chat_session(session: ChatSession) -> ChatSession:
+        return (await with_work_stage(store, await with_case_status(store, [session])))[
+            0
+        ]
 
     @app.get(
         "/api/v1/engagements/{engagement_id}/work",
@@ -157,10 +170,42 @@ def mount_global_project_reads(
         session_id: str, response: Response
     ) -> ChatSession:
         response.headers["Cache-Control"] = "no-store"
-        session = await store.get(ChatSession, session_id)
-        return (await with_work_stage(store, await with_case_status(store, [session])))[
-            0
-        ]
+        return await present_chat_session(await store.get(ChatSession, session_id))
+
+    @app.get(
+        "/api/v1/engagements/{engagement_id}/chat-sessions/{session_id}/workbench",
+        response_model=WorkbenchChatRead,
+        dependencies=dependencies,
+    )
+    async def read_workbench_chat(
+        engagement_id: str, session_id: str, response: Response
+    ) -> WorkbenchChatRead | JSONResponse:
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            session = await store.get(ChatSession, session_id)
+        except NotFoundError:
+            session = None
+        if session is None or session.engagement_id != engagement_id:
+            return JSONResponse(
+                {
+                    "detail": "Conversation is not in this project",
+                    "code": "workbench_chat_not_found",
+                },
+                status_code=404,
+                headers={"Cache-Control": "no-store"},
+            )
+        # Legacy side-chat links need the parent identity to redirect.
+        page = (
+            []
+            if session.metadata.get("side_chat") is True
+            else await stored_chat_message_page(
+                store, session.id, limit=61, engagement_id=engagement_id
+            )
+        )
+        return WorkbenchChatRead(
+            session=await present_chat_session(session),
+            messages=defer_message_reasoning(page),
+        )
 
     @app.get(
         "/api/v1/chat/session-activity", response_model=None, dependencies=dependencies

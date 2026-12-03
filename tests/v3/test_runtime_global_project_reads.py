@@ -32,6 +32,87 @@ async def project_reads(reads):
     return reads
 
 
+async def test_workbench_chat_read_checks_project_and_returns_bounded_history(
+    project_reads,
+):
+    store = project_reads.store
+    project = await store.create(Engagement(name="Workbench"))
+    other = await store.create(Engagement(name="Other"))
+    chat = await store.create(
+        ChatSession(
+            engagement_id=project.id,
+            title="Saved chat",
+            provider_profile_id="provider",
+            model="model",
+        )
+    )
+    await store.create_many(
+        [
+            ChatMessage(
+                engagement_id=project.id,
+                session_id=chat.id,
+                sequence=sequence,
+                role="assistant",
+                content=f"Saved message {sequence}",
+                reasoning="Deferred reasoning",
+            )
+            for sequence in range(1, 63)
+        ]
+    )
+    side = await store.create(
+        ChatSession(
+            engagement_id=project.id,
+            title="Side chat",
+            parent_session_id=chat.id,
+            provider_profile_id="provider",
+            model="model",
+            metadata={"side_chat": True},
+        )
+    )
+    await store.create(
+        ChatMessage(
+            engagement_id=project.id,
+            session_id=side.id,
+            sequence=1,
+            role="assistant",
+            content="Side chat message",
+        )
+    )
+
+    client = project_reads.client
+    path = f"/api/v1/engagements/{project.id}/chat-sessions/{chat.id}/workbench"
+    assert (await client.get(path)).status_code == 401
+    wrong_project = await client.get(
+        f"/api/v1/engagements/{other.id}/chat-sessions/{chat.id}/workbench",
+        headers=AUTH,
+    )
+    assert wrong_project.status_code == 404
+    assert wrong_project.json() == {
+        "detail": "Conversation is not in this project",
+        "code": "workbench_chat_not_found",
+    }
+
+    response = await client.get(path, headers=AUTH)
+    assert response.status_code == 200, response.text
+    assert response.headers["Cache-Control"] == "no-store"
+    entry = response.json()
+    summary = await client.get(f"/api/v1/chat-sessions/{chat.id}", headers=AUTH)
+    assert entry["session"] == summary.json()
+    assert [item["sequence"] for item in entry["messages"]] == list(range(2, 63))
+    assert all(
+        not item["reasoning"] and item["metadata"]["reasoning_available"]
+        for item in entry["messages"]
+    )
+
+    legacy = await client.get(
+        f"/api/v1/engagements/{project.id}/chat-sessions/{side.id}/workbench",
+        headers=AUTH,
+    )
+    assert legacy.status_code == 200, legacy.text
+    assert legacy.json()["session"]["parent_session_id"] == chat.id
+    assert legacy.json()["messages"] == []
+
+
 async def test_ownerless_child_work_and_chat_reads_stay_project_scoped(project_reads):
     parent = await project_reads.store.create(Engagement(name="Parent"))
     child = await project_reads.store.create(
