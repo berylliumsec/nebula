@@ -81,20 +81,23 @@ def _rate_limit_incident_key(profile_id: str) -> str:
 async def _candidate_watches(
     store: NebulaStore, profile_id: str
 ) -> dict[str, list[str]]:
+    with store.database.read_only():
+        watches = [
+            watch
+            async for watch in store.iter_readable_entities(
+                ButlerGoalWatch, {"closed_at": None}
+            )
+            if watch.status in _ACTIVE_GOALS
+        ]
+        sessions = await store.get_many(
+            ChatSession, (watch.session_id for watch in watches)
+        )
     projects: dict[str, list[str]] = defaultdict(list)
-    async for watch in store.iter_readable_entities(
-        ButlerGoalWatch, {"closed_at": None}
-    ):
-        if watch.status not in _ACTIVE_GOALS:
-            continue
-        try:
-            session = await store.get(ChatSession, watch.session_id)
-        except NotFoundError:
-            # diagnostic-expected: a watch can outlive a deleted session;
-            # the transaction rechecks every surviving project binding.
-            continue
+    for watch in watches:
+        session = sessions.get(watch.session_id)
         if (
-            session.engagement_id == watch.engagement_id
+            session is not None
+            and session.engagement_id == watch.engagement_id
             and session.harness_profile_id == profile_id
         ):
             projects[watch.engagement_id].append(watch.id)
@@ -102,6 +105,7 @@ async def _candidate_watches(
 
 
 async def _current_binding(
+    store: NebulaStore,
     transaction: StoreTransaction,
     *,
     engagement_id: str,
@@ -112,21 +116,25 @@ async def _current_binding(
     profile = await _entity_in_transaction(transaction, HarnessProfile, profile_id)
     if profile is None or not profile.enabled or profile.kind != harness_kind:
         return [], []
+    # The store reuses the open transaction for each batched read.
+    by_id = await store.get_many(ButlerGoalWatch, watch_ids)
+    watches = [
+        watch
+        for watch_id in watch_ids
+        if (watch := by_id.get(watch_id)) is not None
+        and watch.engagement_id == engagement_id
+        and watch.closed_at is None
+        and watch.status in _ACTIVE_GOALS
+    ]
+    goals = await store.get_many(ChatGoal, (watch.goal_id for watch in watches))
+    sessions = await store.get_many(
+        ChatSession, (watch.session_id for watch in watches)
+    )
     goal_ids: list[str] = []
     session_ids: list[str] = []
-    for watch_id in watch_ids:
-        watch = await _entity_in_transaction(transaction, ButlerGoalWatch, watch_id)
-        if (
-            watch is None
-            or watch.engagement_id != engagement_id
-            or watch.closed_at is not None
-            or watch.status not in _ACTIVE_GOALS
-        ):
-            continue
-        goal = await _entity_in_transaction(transaction, ChatGoal, watch.goal_id)
-        session = await _entity_in_transaction(
-            transaction, ChatSession, watch.session_id
-        )
+    for watch in watches:
+        goal = goals.get(watch.goal_id)
+        session = sessions.get(watch.session_id)
         if (
             goal is None
             or goal.engagement_id != engagement_id
@@ -139,6 +147,18 @@ async def _current_binding(
         goal_ids.append(goal.id)
         session_ids.append(session.id)
     return list(dict.fromkeys(goal_ids))[-100:], list(dict.fromkeys(session_ids))[-100:]
+
+
+def _already_observed(
+    previous: ButlerHarnessQuota | None,
+    snapshot: HarnessQuotaSnapshot,
+    observation_key: str,
+) -> bool:
+    # Vendor notices can arrive after a newer window was saved.
+    return previous is not None and (
+        previous.observed_at > snapshot.observed_at
+        or previous.observation_key == observation_key
+    )
 
 
 async def _transition_incident(
@@ -268,13 +288,27 @@ async def record_harness_quota(
     )
     instance = _window_instance(snapshot)
     low = snapshot.remaining_percent <= LOW_QUOTA_PERCENT
+    watches = await _candidate_watches(store, profile_id)
+    state_ids = {
+        engagement_id: quota_state_id(engagement_id, profile_id, snapshot.window_id)
+        for engagement_id in watches
+    }
+    with store.database.read_only():
+        observed = await store.get_many(ButlerHarnessQuota, state_ids.values())
     saved = 0
-    for engagement_id, watch_ids in (
-        await _candidate_watches(store, profile_id)
-    ).items():
+    for engagement_id, watch_ids in watches.items():
+        state_id = state_ids[engagement_id]
+        if _already_observed(observed.get(state_id), snapshot, observation_key):
+            continue
         async with store.transaction(immediate=True) as transaction:
             (await transaction.lock_operation_stream(project_stream_id(engagement_id)))
+            previous = await _entity_in_transaction(
+                transaction, ButlerHarnessQuota, state_id
+            )
+            if _already_observed(previous, snapshot, observation_key):
+                continue
             goal_ids, session_ids = await _current_binding(
+                store,
                 transaction,
                 engagement_id=engagement_id,
                 watch_ids=watch_ids,
@@ -282,15 +316,6 @@ async def record_harness_quota(
                 harness_kind=snapshot.harness_kind,
             )
             if not session_ids:
-                continue
-            state_id = quota_state_id(engagement_id, profile_id, snapshot.window_id)
-            previous = await _entity_in_transaction(
-                transaction, ButlerHarnessQuota, state_id
-            )
-            if previous is not None and previous.observed_at > snapshot.observed_at:
-                # Vendor notices can arrive after a newer window was saved.
-                continue
-            if previous is not None and previous.observation_key == observation_key:
                 continue
             values = {
                 "window_label": snapshot.window_label,
@@ -429,6 +454,7 @@ async def record_harness_rate_limit(
     async with store.transaction(immediate=True) as transaction:
         (await transaction.lock_operation_stream(project_stream_id(engagement_id)))
         goal_ids, session_ids = await _current_binding(
+            store,
             transaction,
             engagement_id=engagement_id,
             watch_ids=watch_ids,
@@ -571,7 +597,8 @@ class HarnessQuotaObserver:
 
     async def schedule_read(self, profile_id: str) -> None:
         try:
-            profile = await self.store.get(HarnessProfile, profile_id)
+            with self.store.database.read_only():
+                profile = await self.store.get(HarnessProfile, profile_id)
         except NotFoundError:
             # diagnostic-expected: the profile may be removed after scheduling;
             # there is no configured harness left to check.
@@ -674,7 +701,8 @@ class HarnessQuotaObserver:
     async def refresh(
         self, profile_id: str, *, force: bool = False
     ) -> HarnessQuotaRead:
-        profile = await self.store.get(HarnessProfile, profile_id)
+        with self.store.database.read_only():
+            profile = await self.store.get(HarnessProfile, profile_id)
         if profile.kind not in ACCOUNT_READ_KINDS:
             return await self.runtime_usage.read_harness_quota(
                 profile_id, refresh=force
