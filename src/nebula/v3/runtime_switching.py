@@ -14,7 +14,7 @@ from .chat_turn_headers import session_turn_headers
 from .database import EntityRow
 from .diagnostics import create_diagnostic_task
 from .domain import ChatBackend, ChatSession, ProviderProfile
-from .storage import ConflictError, NotFoundError
+from .storage import ConflictError, NotFoundError, has_running_subagent_descendant
 
 if TYPE_CHECKING:
     from .harnesses import HarnessRuntimeService
@@ -86,34 +86,13 @@ class RuntimeSwitchService:
         )
         if any(payload.get("execution_claim_id") for payload in goal_payloads):
             return "Waiting for the current goal turn to release its claim."
-        # Only this conversation's subagent tree, a generation per read, and
-        # only the two fields the walk needs: never every payload of the
-        # project's subagents.
-        status = EntityRow.payload["status"].as_string()
-        child_session = EntityRow.payload["child_session_id"].as_string()
-        parent_session = EntityRow.payload["parent_session_id"].as_string()
-        generation, seen = [session.id], {session.id}
-        while generation:
-            parents, generation = generation, []
-            # Keep SQLite's bind count bounded for a wide generation.
-            for start in range(0, len(parents), 500):
-                rows = await database.execute(
-                    select(status, child_session).where(
-                        EntityRow.kind == "chat_subagents",
-                        EntityRow.engagement_id == session.engagement_id,
-                        parent_session.in_(parents[start : start + 500]),
-                    )
-                )
-                for child_status, child_id in rows:
-                    if child_status == "running":
-                        return "Waiting for this conversation’s subagents to finish."
-                    if child_id in seen:
-                        return (
-                            "Review this conversation’s inconsistent subagent ancestry."
-                        )
-                    if child_id:
-                        seen.add(child_id)
-                        generation.append(child_id)
+        try:
+            if await has_running_subagent_descendant(
+                database, session.engagement_id, session.id
+            ):
+                return "Waiting for this conversation’s subagents to finish."
+        except ConflictError:
+            return "Review this conversation’s inconsistent subagent ancestry."
         queues = await database.scalars(
             select(EntityRow.payload).where(
                 EntityRow.kind == "chat_queues", EntityRow.chat_session_id == session.id
