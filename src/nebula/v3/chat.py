@@ -3888,41 +3888,42 @@ class ChatService:
         from .automation_runtime import AutomationRuntimeManager
 
         found: list[_CallbackWait] = []
-        async for turn in self.store.iter_readable_entities(
-            ChatTurn, {"status": ChatTurnStatus.WAITING_CALLBACK.value}
-        ):
-            if turn.backend != ChatBackend.PROVIDER:
-                continue
-            try:
-                history = await self._turn_history(turn)
-                pending_entry = history[-1] if history else {}
-                process_id = pending_entry.get("process_id")
-                if not isinstance(process_id, str) or not process_id:
+        with self.store.database.read_only():
+            async for turn in self.store.iter_readable_entities(
+                ChatTurn, {"status": ChatTurnStatus.WAITING_CALLBACK.value}
+            ):
+                if turn.backend != ChatBackend.PROVIDER:
                     continue
                 try:
-                    execution = await self.store.get(
-                        CommandExecution,
-                        AutomationRuntimeManager._execution_id(process_id),
+                    history = await self._turn_history(turn)
+                    pending_entry = history[-1] if history else {}
+                    process_id = pending_entry.get("process_id")
+                    if not isinstance(process_id, str) or not process_id:
+                        continue
+                    try:
+                        execution = await self.store.get(
+                            CommandExecution,
+                            AutomationRuntimeManager._execution_id(process_id),
+                        )
+                    except NotFoundError:  # diagnostic-expected: missing process becomes actionable interruption
+                        found.append((turn, pending_entry, None))
+                        continue
+                except Exception as exc:
+                    # One wait whose ledger or process record cannot be read must
+                    # not stop the others from being reconciled.
+                    record_caught_exception(
+                        "chat",
+                        "chat.callback.candidate_unreadable",
+                        "A callback wait could not be read for reconciliation; the next pass retries.",
+                        exc,
+                        stage="callback-recovery",
                     )
-                except NotFoundError:  # diagnostic-expected: missing process becomes actionable interruption
-                    found.append((turn, pending_entry, None))
                     continue
-            except Exception as exc:
-                # One wait whose ledger or process record cannot be read must
-                # not stop the others from being reconciled.
-                record_caught_exception(
-                    "chat",
-                    "chat.callback.candidate_unreadable",
-                    "A callback wait could not be read for reconciliation; the next pass retries.",
-                    exc,
-                    stage="callback-recovery",
-                )
-                continue
-            if not execution.metadata.get(
-                "results_received"
-            ) and not self._callback_producer_terminal(execution):
-                continue
-            found.append((turn, pending_entry, execution))
+                if not execution.metadata.get(
+                    "results_received"
+                ) and not self._callback_producer_terminal(execution):
+                    continue
+                found.append((turn, pending_entry, execution))
         return found
 
     async def reconcile_stalled_callback_waits(
@@ -4255,7 +4256,9 @@ class ChatService:
         """
 
         by_turn: dict[str, set[str]] = {}
-        for row in await self.store.running_chat_call_turns():
+        with self.store.database.read_only():
+            running_calls = await self.store.running_chat_call_turns()
+        for row in running_calls:
             if row.turn_revision is None:
                 # The turn was deleted with its conversation.
                 continue
@@ -4287,19 +4290,20 @@ class ChatService:
 
         from .automation_runtime import AutomationRuntimeManager
 
-        try:
-            turn = await self.store.get(ChatTurn, turn_id)
-        except (
-            NotFoundError
-        ):  # diagnostic-expected: the turn was deleted with its conversation
-            return
-        if (
-            turn.status.value in _CALLBACK_SCAN_ACTIVE_TURN_STATUSES
-            or self._settled_callback_scans.get(turn.id) == turn.revision
-        ):
-            # An actively driven turn owns its in-flight calls.
-            return
-        history = await self._turn_history(turn)
+        with self.store.database.read_only():
+            try:
+                turn = await self.store.get(ChatTurn, turn_id)
+            except (
+                NotFoundError
+            ):  # diagnostic-expected: the turn was deleted with its conversation
+                return
+            if (
+                turn.status.value in _CALLBACK_SCAN_ACTIVE_TURN_STATUSES
+                or self._settled_callback_scans.get(turn.id) == turn.revision
+            ):
+                # An actively driven turn owns its in-flight calls.
+                return
+            history = await self._turn_history(turn)
         open_steps = False
         for index, item in enumerate(history):
             if (
@@ -4319,10 +4323,11 @@ class ChatService:
             if not isinstance(process_id, str) or not process_id:
                 continue
             try:
-                execution = await self.store.get(
-                    CommandExecution,
-                    AutomationRuntimeManager._execution_id(process_id),
-                )
+                with self.store.database.read_only():
+                    execution = await self.store.get(
+                        CommandExecution,
+                        AutomationRuntimeManager._execution_id(process_id),
+                    )
             except (
                 NotFoundError
             ):  # diagnostic-expected: old callback record has no producer ledger
@@ -4346,13 +4351,14 @@ class ChatService:
     async def _stopped_turn_candidates(self) -> list[ChatTurn]:
         """Interrupted provider turns that still own automatic recovery."""
 
-        return [
-            turn
-            async for turn in self.store.iter_chat_turn_recovery_candidates()
-            if turn.status == ChatTurnStatus.INTERRUPTED
-            and turn.backend == ChatBackend.PROVIDER
-            and self._turn_is_pending(turn)
-        ]
+        with self.store.database.read_only():
+            return [
+                turn
+                async for turn in self.store.iter_chat_turn_recovery_candidates()
+                if turn.status == ChatTurnStatus.INTERRUPTED
+                and turn.backend == ChatBackend.PROVIDER
+                and self._turn_is_pending(turn)
+            ]
 
     async def resume_turns_stopped_by_core(
         self, candidates: Sequence[ChatTurn] | None = None
@@ -6106,67 +6112,69 @@ class ChatService:
 
         cutoff = utc_now() - _STALE_APPROVED_CALL_AGE
         settled: list[str] = []
-        async for call in self.store.iter_readable_entities(
-            ToolCall,
-            {
-                "status": ToolCallStatus.APPROVED.value,
-                "origin": ToolCallOrigin.CHAT.value,
-            },
-        ):
-            if call.updated_at > cutoff:
-                continue
-            try:
-                owners = await self._approved_call_owner_states(call)
-            except Exception as exc:
-                # An owner record that cannot be read leaves only this call
-                # approved; the others still settle.
-                record_caught_exception(
-                    "chat",
-                    "chat.approved_call.owner_unreadable",
-                    "An approved tool call's owner could not be read; the next pass retries.",
-                    exc,
-                    stage="tool-call-recovery",
-                )
-                continue
-            if not owners or any(state == "live" for state in owners.values()):
-                continue
-            try:
-                (
-                    await self.store.update_with_event(
-                        ToolCall,
-                        call.id,
-                        {
-                            "status": ToolCallStatus.CANCELLED,
-                            "completed_at": utc_now(),
-                            "error": (
-                                "Approved, but its turn ended before the call reported "
-                                "a start. Core did not run it again; its effect is unknown."
-                            ),
-                            "metadata": {
-                                **call.metadata,
-                                "settled_without_start": {
-                                    "reason": "owner_ended_before_start",
-                                    "owners": owners,
-                                    "effect": "unknown",
-                                    "settled_at": utc_now().isoformat(),
-                                },
-                            },
-                        },
-                        expected_revision=call.revision,
-                        run_id=call.run_id,
-                        event_type="tool.cancelled",
-                        event_payload={
-                            "tool_call_id": call.id,
-                            "status": ToolCallStatus.CANCELLED.value,
-                            "reason": "owner_ended_before_start",
-                        },
-                        actor_id="core",
-                        idempotency_key=f"tool:{call.id}:approved-owner-ended",
+        with self.store.database.read_only():
+            async for call in self.store.iter_readable_entities(
+                ToolCall,
+                {
+                    "status": ToolCallStatus.APPROVED.value,
+                    "origin": ToolCallOrigin.CHAT.value,
+                },
+            ):
+                if call.updated_at > cutoff:
+                    continue
+                try:
+                    owners = await self._approved_call_owner_states(call)
+                except Exception as exc:
+                    # An owner record that cannot be read leaves only this call
+                    # approved; the others still settle.
+                    record_caught_exception(
+                        "chat",
+                        "chat.approved_call.owner_unreadable",
+                        "An approved tool call's owner could not be read; the next pass retries.",
+                        exc,
+                        stage="tool-call-recovery",
                     )
-                )
-            except ConflictError:  # diagnostic-expected: the call changed concurrently; the next pass rereads it
-                continue
-            settled.append(call.id)
+                    continue
+                if not owners or any(state == "live" for state in owners.values()):
+                    continue
+                try:
+                    with self.store.database.writing():
+                        (
+                            await self.store.update_with_event(
+                                ToolCall,
+                                call.id,
+                                {
+                                    "status": ToolCallStatus.CANCELLED,
+                                    "completed_at": utc_now(),
+                                    "error": (
+                                        "Approved, but its turn ended before the call reported "
+                                        "a start. Core did not run it again; its effect is unknown."
+                                    ),
+                                    "metadata": {
+                                        **call.metadata,
+                                        "settled_without_start": {
+                                            "reason": "owner_ended_before_start",
+                                            "owners": owners,
+                                            "effect": "unknown",
+                                            "settled_at": utc_now().isoformat(),
+                                        },
+                                    },
+                                },
+                                expected_revision=call.revision,
+                                run_id=call.run_id,
+                                event_type="tool.cancelled",
+                                event_payload={
+                                    "tool_call_id": call.id,
+                                    "status": ToolCallStatus.CANCELLED.value,
+                                    "reason": "owner_ended_before_start",
+                                },
+                                actor_id="core",
+                                idempotency_key=f"tool:{call.id}:approved-owner-ended",
+                            )
+                        )
+                except ConflictError:  # diagnostic-expected: the call changed concurrently; the next pass rereads it
+                    continue
+                settled.append(call.id)
         return settled
 
     async def _approved_call_owner_states(self, call: ToolCall) -> dict[str, str]:
@@ -9030,15 +9038,16 @@ class ChatService:
 
         now = utc_now()
         found: list[ChatTurn] = []
-        async for turn in self.store.iter_readable_entities(
-            ChatTurn, {"status": ChatTurnStatus.WAITING_CALLBACK.value}
-        ):
-            if turn.backend != ChatBackend.PROVIDER or turn.goal_id is None:
-                continue
-            if (await self.subagents.pending_wait(turn)) is None:
-                continue
-            if await self._goal_time_wait_due(turn, now):
-                found.append(turn)
+        with self.store.database.read_only():
+            async for turn in self.store.iter_readable_entities(
+                ChatTurn, {"status": ChatTurnStatus.WAITING_CALLBACK.value}
+            ):
+                if turn.backend != ChatBackend.PROVIDER or turn.goal_id is None:
+                    continue
+                if (await self.subagents.pending_wait(turn)) is None:
+                    continue
+                if await self._goal_time_wait_due(turn, now):
+                    found.append(turn)
         return found
 
     @staticmethod
