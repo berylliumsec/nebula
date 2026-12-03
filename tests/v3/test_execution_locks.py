@@ -15,7 +15,13 @@ from sqlalchemy.exc import OperationalError
 
 from nebula.v3.database import Database, EntityRow, ProjectHandoffRow
 from nebula.v3.database_pool import PoolSettings
-from nebula.v3.domain import ChatTurn, Engagement, ProviderProfile, utc_now
+from nebula.v3.domain import (
+    ChatTurn,
+    Engagement,
+    OperationEvent,
+    ProviderProfile,
+    utc_now,
+)
 from nebula.v3.execution_scope import ReadOnlyExecutionWrite, execution_context
 from nebula.v3.runtime_coordination import (
     CoordinationConflict,
@@ -872,6 +878,46 @@ async def test_an_ownership_change_does_not_wait_for_a_read_and_fences_after(fle
         # Its next transaction is fenced, as every reader's is.
         with pytest.raises(LeaseLost):
             await alpha.get(Engagement, "alpha")
+
+
+async def test_prepared_activity_batch_uses_one_fenced_writer_transaction(fleet):
+    control, _, runtimes, leases = fleet
+    store = runtimes["alpha"]
+    events = [
+        OperationEvent(
+            operation_id="inert-turn",
+            operation_kind="harness_turn",
+            engagement_id="alpha",
+            sequence=1,
+            event_type=kind,
+        )
+        for kind in ("harness.turn_status", "harness.status")
+    ]
+
+    def writer_holds():
+        operations = store.database.performance.snapshot()["operations"]
+        return next(
+            (
+                row["count"]
+                for row in operations
+                if row["operation"] == "db.runtime_key.hold"
+            ),
+            0,
+        )
+
+    with execution_context(leases["alpha"]):
+        # Initialize before measuring so bootstrap work does not count as an append.
+        await store.database.initialize()
+        before = writer_holds()
+        saved = await store.append_prepared_events(events)
+        assert writer_holds() - before == 1
+        with pytest.raises(CoordinationConflict):
+            await store.append_prepared_events(
+                [event.model_copy(update={"engagement_id": "beta"}) for event in events]
+            )
+    assert [event.sequence for event in saved] == [1, 2]
+    replay = await control.replay_operation_events("inert-turn")
+    assert [event.id for event in replay] == [event.id for event in saved]
 
 
 async def test_writer_key_wait_and_hold_are_recorded_by_call_site(fleet, monkeypatch):
