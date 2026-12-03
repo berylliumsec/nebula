@@ -1235,16 +1235,14 @@
     },
     {
       "id": "chat.next_turn_settings",
-      "entry_point": "Assistant settings: discover advertised runtime/model/MCP choices and save defaults or next-turn chat settings",
+      "entry_point": "Assistant settings: choose advertised runtime, model and MCP options, then Save changes together for this chat or its project defaults",
       "ui_calls": [
         "ui/src/pages/SessionsPage.tsx::getEngagementAssistantDefaults",
         "ui/src/pages/SessionsPage.tsx::updateEngagementAssistantDefaults",
         "ui/src/pages/SessionsPage.tsx::updateChatAssistantConfig",
-        "ui/src/pages/SessionsPage.tsx::updateChatSessionAssistantSettings",
         "ui/src/pages/SessionsPage.tsx::listHarnessSkills",
         "ui/src/pages/SessionsPage.tsx::listMcpServers",
         "ui/src/pages/SessionsPage.tsx::listSkills",
-        "ui/src/pages/SessionsPage.tsx::applyChatRuntimeSwitch",
         "ui/src/pages/SessionsPage.tsx::preflightChatRuntimeSwitch",
         "ui/src/components/McpServerChoices.tsx::getEngagementScope",
         "ui/src/components/NebulaControlAssistant.tsx::getChatAssistantConfig",
@@ -5651,10 +5649,6 @@
       "count": 1
     },
     {
-      "key": "ui/src/pages/SessionsPage.tsx::applyChatRuntimeSwitch",
-      "count": 1
-    },
-    {
       "key": "ui/src/pages/SessionsPage.tsx::cancelChatTurn",
       "count": 1
     },
@@ -5720,7 +5714,7 @@
     },
     {
       "key": "ui/src/pages/SessionsPage.tsx::getChatSession",
-      "count": 15
+      "count": 10
     },
     {
       "key": "ui/src/pages/SessionsPage.tsx::getChatTaskPlans",
@@ -5904,11 +5898,7 @@
     },
     {
       "key": "ui/src/pages/SessionsPage.tsx::updateChatAssistantConfig",
-      "count": 2
-    },
-    {
-      "key": "ui/src/pages/SessionsPage.tsx::updateChatSessionAssistantSettings",
-      "count": 3
+      "count": 1
     },
     {
       "key": "ui/src/pages/SessionsPage.tsx::updateEngagementAssistantDefaults",

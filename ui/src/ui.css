@@ -412,3 +412,23 @@ body:has(.dialog-backdrop) > .chat-settings-floating {
 
 /* A held project keeps the draft; Send waits for the hold's release. */
 .chat-composer-hold-note { margin: 0; padding: 2px 16px 10px; color: var(--muted); font-size: 12px; line-height: 1.4; }
+
+.chat-settings-actions {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px 16px;
+  padding: 8px 16px;
+  border-top: 1px solid var(--border-soft);
+}
+.chat-settings-feedback { flex: 1 1 220px; overflow-wrap: anywhere; }
+.chat-settings-feedback:has(> :only-child:empty) { flex-basis: 0; }
+.chat-settings-feedback .provider-dialog-note { margin: 0; }
+.chat-settings-buttons { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.chat-settings-buttons .button { min-height: 44px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-settings-actions .spin { animation: none; }
+}
