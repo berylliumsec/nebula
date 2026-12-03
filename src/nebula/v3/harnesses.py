@@ -22654,6 +22654,7 @@ class HarnessRuntimeService:
                         exc,
                         stage="artifact-persistence",
                     )
+        prepared: list[tuple[str, dict[str, Any]]] = []
         if event.type == "status":
             phase = str(event.payload.get("phase") or "running")
             canonical_status = HarnessEvent(
@@ -22681,45 +22682,41 @@ class HarnessRuntimeService:
                 ],
                 payload=event.payload,
             )
-            canonical_payload = self._activity_payload(turn, session, canonical_status)
-            if turn.origin in {HarnessTurnOrigin.CHAT, HarnessTurnOrigin.ANALYSIS}:
+            prepared.append(
                 (
-                    await self.store.append_operation_event(
-                        turn.id,
-                        "harness_turn",
-                        turn.engagement_id,
-                        "harness.turn_status",
-                        canonical_payload,
-                    )
+                    "harness.turn_status",
+                    self._activity_payload(turn, session, canonical_status),
                 )
-            else:
-                if not turn.run_id:
-                    raise HarnessStateError("mission harness turn has no run ledger")
-                (
-                    await self.store.append_event(
-                        turn.run_id,
-                        "harness.turn_status",
-                        canonical_payload,
-                    )
-                )
-        payload = self._activity_payload(turn, session, event)
-        durable: OperationEvent | RunEvent
-        if turn.origin in {HarnessTurnOrigin.CHAT, HarnessTurnOrigin.ANALYSIS}:
-            durable = await self.store.append_operation_event(
-                turn.id,
-                "harness_turn",
-                turn.engagement_id,
-                f"harness.{event.type}",
-                payload,
             )
+        prepared.append(
+            (f"harness.{event.type}", self._activity_payload(turn, session, event))
+        )
+        events: list[OperationEvent | RunEvent]
+        if turn.origin in {HarnessTurnOrigin.CHAT, HarnessTurnOrigin.ANALYSIS}:
+            events = [
+                OperationEvent(
+                    operation_id=turn.id,
+                    operation_kind="harness_turn",
+                    engagement_id=turn.engagement_id,
+                    sequence=1,
+                    event_type=event_type,
+                    payload=payload,
+                )
+                for event_type, payload in prepared
+            ]
         else:
             if not turn.run_id:
                 raise HarnessStateError("mission harness turn has no run ledger")
-            durable = await self.store.append_event(
-                turn.run_id,
-                f"harness.{event.type}",
-                payload,
-            )
+            events = [
+                RunEvent(
+                    run_id=turn.run_id,
+                    sequence=1,
+                    event_type=event_type,
+                    payload=payload,
+                )
+                for event_type, payload in prepared
+            ]
+        durable = (await self.store.append_prepared_events(events))[-1]
         self._wake_activity_followers(turn.id)
         for snapshot in event.quota_snapshots:
             if snapshot.source not in TURN_REPORTED_SOURCES:

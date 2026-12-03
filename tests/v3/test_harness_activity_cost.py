@@ -27,6 +27,7 @@ from nebula.v3 import harness_activity_deltas as activity_deltas
 from nebula.v3 import harnesses as harness_module
 from nebula.v3 import mcp as mcp_module
 from nebula.v3.domain import (
+    AgentRun,
     ChatMessage,
     ChatRole,
     HarnessSession,
@@ -161,6 +162,58 @@ async def test_streamed_answer_shares_durable_rows_and_replays_identically(tmp_p
         assert [message.content for message in saved] == [answer]
 
     (await scenario())
+
+
+@pytest.mark.parametrize("origin", [HarnessTurnOrigin.CHAT, HarnessTurnOrigin.MISSION])
+async def test_paired_harness_status_uses_one_writer_and_replays_in_order(
+    tmp_path, monkeypatch, origin
+):
+    store, engagement, profile, _mcp, _adapter, runtime = await _runtime(tmp_path)
+    if origin == HarnessTurnOrigin.CHAT:
+        _, _, turn = await _prepare(runtime, engagement, profile, prompt="Inert")
+        session = await store.get(HarnessSession, turn.harness_session_id)
+    else:
+        session = await runtime.create_session(
+            engagement_id=engagement.id, profile_id=profile.id, model="test-model"
+        )
+        run = await store.create(
+            AgentRun(engagement_id=engagement.id, objective="Inert")
+        )
+        turn = await store.create(
+            HarnessTurn(
+                engagement_id=engagement.id,
+                harness_session_id=session.id,
+                origin=origin,
+                run_id=run.id,
+                prompt="Inert",
+            )
+        )
+    connections = 0
+    connect = store.database.connect
+
+    async def counted_connect():
+        nonlocal connections
+        connections += 1
+        return await connect()
+
+    monkeypatch.setattr(store.database, "connect", counted_connect)
+    await runtime._persist_activity(
+        turn,
+        session,
+        HarnessEvent(type="message_delta", delta="inert", vendor=profile.kind),
+    )
+    result = await runtime._persist_activity(
+        turn,
+        session,
+        HarnessEvent(type="status", payload={"phase": "complete"}, vendor=profile.kind),
+    )
+    assert connections == 2
+    events = (await runtime.activity_events(turn.id, after_sequence=1)).events
+    assert [(event.type, event.sequence) for event in events] == [
+        ("turn_status", 2),
+        ("status", 3),
+    ]
+    assert (events[-1].id, events[-1].sequence) == (result.id, result.sequence)
 
 
 async def test_coalescing_keeps_distinct_streams_apart_and_flushes_before_others():
