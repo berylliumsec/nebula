@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from datetime import timedelta
 
 import pytest
 from fastapi import FastAPI
@@ -52,6 +53,11 @@ from nebula.v3.domain import (
     HarnessTurnOrigin,
     HarnessTurnStatus,
     ProviderProfile,
+    RiskClass,
+    ToolCall,
+    ToolCallOrigin,
+    ToolCallStatus,
+    utc_now,
 )
 from nebula.v3.chat_goals import ChatGoalService, GoalConversationCreate
 from nebula.v3.control_assistant_work import chats_titled
@@ -887,6 +893,69 @@ async def test_idle_goal_observation_bypasses_writer_lock(execution):
     saved = await control.get(ChatGoal, goal.id)
     assert saved.status == ChatGoalStatus.PAUSED
     assert "ended failed" in saved.blocked_reason
+
+
+async def test_chat_recovery_reads_bypass_writer_lock(execution):
+    control, runtime, _, lease = execution
+    if runtime.database.engine.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL uses the runtime advisory lock")
+
+    await control.update(ChatTurn, "turn-mine", {"status": ChatTurnStatus.COMPLETE})
+    live_turn = await control.create(
+        ChatTurn(
+            engagement_id="mine",
+            session_id="chat-mine",
+            provider_profile_id="provider",
+            model="inert",
+            status=ChatTurnStatus.WAITING_APPROVAL,
+        )
+    )
+    old = utc_now() - timedelta(hours=7)
+    for call_id, turn_id, status in (
+        ("running-callback", "turn-mine", ToolCallStatus.RUNNING),
+        ("live-approval", live_turn.id, ToolCallStatus.APPROVED),
+    ):
+        await control.create(
+            ToolCall(
+                id=call_id,
+                created_at=old,
+                updated_at=old,
+                engagement_id="mine",
+                run_id=turn_id,
+                chat_session_id="chat-mine",
+                chat_turn_id=turn_id,
+                origin=ToolCallOrigin.CHAT,
+                tool_name="synthetic-tool",
+                risk_class=RiskClass.NETWORK_ACTION,
+                status=status,
+            )
+        )
+
+    chat = ChatService(runtime)
+    await runtime.database.initialize()
+    with execution_context(lease):
+        async with control.database.session() as writer:
+            await writer.execute(
+                text(
+                    "SELECT pg_advisory_xact_lock(hashtext(current_schema()), "
+                    "hashtext('nebula:execution-runtime:v1:execution'))"
+                )
+            )
+            async with asyncio.timeout(3):
+                await chat._reconcile_settled_callback_tool_calls()
+                assert await chat.reconcile_stale_approved_tool_calls() == []
+                assert await chat._stopped_turn_candidates() == []
+                assert await chat._callback_wait_candidates() == []
+                assert await chat._goal_time_wait_candidates() == []
+        assert "turn-mine" in chat._settled_callback_scans
+        await control.update(
+            ChatTurn, live_turn.id, {"status": ChatTurnStatus.COMPLETE}
+        )
+        assert await chat.reconcile_stale_approved_tool_calls() == ["live-approval"]
+
+    saved = await control.get(ToolCall, "live-approval")
+    assert saved.status == ToolCallStatus.CANCELLED
+    assert saved.metadata["settled_without_start"]["effect"] == "unknown"
 
 
 async def test_interrupted_worker_statements_keep_their_own_exception(execution):
