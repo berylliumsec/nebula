@@ -6218,7 +6218,8 @@ class ChatService:
         prepared wins.
         """
 
-        candidates = await self._idle_running_goal_candidates()
+        with self.store.database.read_only():
+            candidates = await self._idle_running_goal_candidates()
         observed: dict[str, tuple[int, str | None, int | None]] = {}
         acted: list[str] = []
         performance = self.store.database.performance
@@ -6248,12 +6249,15 @@ class ChatService:
                 and isinstance(retry, dict)
                 and retry.get("failed_turn_id") == latest.id
             )
-            if retry_armed and await is_held(
-                self.store, goal.engagement_id, goal.session_id
-            ):
-                # The hold pauses the goal; its release resumes it.
-                outcome("held")
-                continue
+            if retry_armed:
+                with self.store.database.read_only():
+                    held = await is_held(
+                        self.store, goal.engagement_id, goal.session_id
+                    )
+                if held:
+                    # The hold pauses the goal; its release resumes it.
+                    outcome("held")
+                    continue
             if (
                 latest is None
                 or latest.status == ChatTurnStatus.COMPLETE
@@ -6309,7 +6313,13 @@ class ChatService:
                 ):
                     skipped("not_provider_or_archived")
                     continue
-                if (await self.pending_turn(goal.session_id)) is not None:
+                # Pending-turn recovery can repair saved tool or hook state.
+                # Keep its existing write fallback while observing idle goals.
+                with self.store.database.writing():
+                    pending = await self.store.database.read_only_or_write(
+                        lambda: self.pending_turn(goal.session_id)
+                    )
+                if pending is not None:
                     skipped("pending_turn")
                     continue
             except (NotFoundError, ChatHistoryConflict) as exc:
