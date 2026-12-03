@@ -10,6 +10,7 @@ import asyncio
 import gc
 import time
 import warnings
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
 from tests.v3.async_test_support import AsyncTestClient as TestClient
@@ -237,6 +238,40 @@ async def test_quota_boundary_dedup_acknowledgment_and_new_window_are_project_sc
     )
     assert latest.threshold_state == "at_or_below"
     assert latest.resets_at == reset + timedelta(hours=5)
+
+
+async def test_quota_replay_only_enters_writer_for_newly_watched_project(
+    tmp_path, monkeypatch
+):
+    store = NebulaStore(tmp_path / "quota.db")
+    await _profile(store, "codex", HarnessKind.CODEX_APP_SERVER)
+    await _watched_project(store, "first", "codex")
+    snapshot = _snapshot(15)
+    assert await record_harness_quota(store, profile_id="codex", snapshot=snapshot) == 1
+    await _watched_project(store, "added", "codex")
+
+    enter_transaction = store.transaction
+    writer_entries = []
+
+    @asynccontextmanager
+    async def tracked_transaction(*, immediate=False):
+        writer_entries.append(immediate)
+        async with enter_transaction(immediate=immediate) as transaction:
+            yield transaction
+
+    monkeypatch.setattr(store, "transaction", tracked_transaction)
+    assert await record_harness_quota(store, profile_id="codex", snapshot=snapshot) == 1
+    older = _snapshot(25, observed_at=OBSERVED - timedelta(minutes=1))
+    assert await record_harness_quota(store, profile_id="codex", snapshot=older) == 0
+    assert writer_entries == [True]
+    for project_id in ("first", "added"):
+        state = await store.get(
+            ButlerHarnessQuota, quota_state_id(project_id, "codex", snapshot.window_id)
+        )
+        assert state.remaining_percent == 15
+        assert (await _events(store, project_id)).count(
+            "resource.harness_quota_observed"
+        ) == 1
 
 
 async def test_saved_claude_numeric_notice_and_codex_usage_trigger_observers(tmp_path):
