@@ -1451,8 +1451,7 @@ class ContextCompactor:
     async def snapshots(
         self, owner_type: ContextOwnerType, owner_id: str, engagement_id: str
     ) -> list[ContextSnapshot]:
-        # Chat context and model selection read this on the interactive path.
-        # Bound each read and fetch only this owner's records.
+        # Compaction and provenance consumers need this owner's history.
         page_size = 100
         found: list[ContextSnapshot] = []
         offset = 0
@@ -1474,8 +1473,9 @@ class ContextCompactor:
     async def latest(
         self, owner_type: ContextOwnerType, owner_id: str, engagement_id: str
     ) -> ContextSnapshot | None:
-        snapshots = await self.snapshots(owner_type, owner_id, engagement_id)
-        return snapshots[-1] if snapshots else None
+        return await self.store.latest_context_snapshot(
+            owner_type, owner_id, engagement_id
+        )
 
     async def compact(
         self,

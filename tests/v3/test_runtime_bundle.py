@@ -172,9 +172,10 @@ def test_compatibility_reviews_the_storage_open_row_indexes():
     # payloads. 0058 adds tables older releases never read. The schema family
     # is unchanged and an older release can keep serving.
     # 0061 adds Work revision markers for both old and new writers.
+    # 0062 and 0063 add expression lookups over the same stored payloads.
     compatibility = runtime_bundle.load_compatibility()
 
-    assert compatibility["migration_head"] == "0061_work_observation_revisions"
+    assert compatibility["migration_head"] == "0063_context_snapshot_latest"
     assert compatibility["schema_family"] == 5
     assert compatibility["schema_min"] == 5
     assert compatibility["schema_max"] == 5
