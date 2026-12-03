@@ -523,24 +523,21 @@ class ChatTurnLedger:
     async def _rows_after(
         self, turn_id: str, sequence: int
     ) -> list[tuple[int, int, Any]]:
-        async with self.database.session() as session:
-            return [
-                (row.sequence, row.step, row.payload)
-                for row in (
-                    await session.execute(
-                        select(
-                            ChatTurnStepEventRow.sequence,
-                            ChatTurnStepEventRow.step,
-                            ChatTurnStepEventRow.payload,
-                        )
-                        .where(
-                            ChatTurnStepEventRow.turn_id == turn_id,
-                            ChatTurnStepEventRow.sequence > sequence,
-                        )
-                        .order_by(ChatTurnStepEventRow.sequence)
+        with self.database.read_only():
+            async with self.database.session() as session:
+                rows = await session.execute(
+                    select(
+                        ChatTurnStepEventRow.sequence,
+                        ChatTurnStepEventRow.step,
+                        ChatTurnStepEventRow.payload,
                     )
+                    .where(
+                        ChatTurnStepEventRow.turn_id == turn_id,
+                        ChatTurnStepEventRow.sequence > sequence,
+                    )
+                    .order_by(ChatTurnStepEventRow.sequence)
                 )
-            ]
+                return [(row.sequence, row.step, row.payload) for row in rows]
 
     async def history(self, turn: ChatTurn) -> list[dict[str, Any]]:
         """The latest projection of every step, in the order it was recorded.
@@ -621,14 +618,15 @@ class ChatTurnLedger:
             )
 
     async def _payload_at(self, turn_id: str, sequence: int) -> dict[str, Any] | None:
-        async with self.database.session() as session:
-            row = await session.scalar(
-                select(ChatTurnStepEventRow).where(
-                    ChatTurnStepEventRow.turn_id == turn_id,
-                    ChatTurnStepEventRow.sequence == sequence,
+        with self.database.read_only():
+            async with self.database.session() as session:
+                row = await session.scalar(
+                    select(ChatTurnStepEventRow).where(
+                        ChatTurnStepEventRow.turn_id == turn_id,
+                        ChatTurnStepEventRow.sequence == sequence,
+                    )
                 )
-            )
-            return dict(row.payload) if row is not None else None
+                return dict(row.payload) if row is not None else None
 
     async def event(self, turn_id: str, idempotency_key: str) -> dict[str, Any] | None:
         """The step entry one row recorded, shared replay state included."""

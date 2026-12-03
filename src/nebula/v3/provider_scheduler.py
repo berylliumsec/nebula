@@ -365,16 +365,17 @@ class ProviderScheduler:
     async def admit(
         self, turn_id: str, *, automatic_recovery: bool = False
     ) -> ProviderAdmission:
-        turn = await self.store.get(ChatTurn, turn_id)
+        database = self.store.database
+        with database.read_only():
+            turn = await self.store.get(ChatTurn, turn_id)
+            # Operator-marked high-priority chats and projects go first.
+            high = await is_high(self.store, turn.engagement_id, turn.session_id)
         lane = turn.capacity_lane
         # A turn Core resumed on its own after a restart returns in a running
         # status, yet holds no capacity. It waits out host pressure like a new
         # turn, so a recovery backlog cannot overload a host that is busy.
         pressure_gated = automatic_recovery or turn.status == ChatTurnStatus.QUEUED
-        # Operator-marked high-priority chats and projects are admitted first
-        # wherever turns wait for shared capacity.
-        high = await is_high(self.store, turn.engagement_id, turn.session_id)
-        performance = self.store.database.performance
+        performance = database.performance
         admission: ProviderAdmission | None = None
 
         async def deferred(reason: str | None) -> None:
@@ -389,7 +390,8 @@ class ProviderScheduler:
                 if self.host_load is not None and pressure_gated:
                     with performance.span("provider.host_load_wait"):
                         await self.host_load.wait(deferred, high=high)
-                latest = await self.store.get(ChatTurn, turn_id)
+                with database.read_only():
+                    latest = await self.store.get(ChatTurn, turn_id)
                 if latest.status == ChatTurnStatus.CANCELLED:
                     raise asyncio.CancelledError
                 admission = await self._wait_for_capacity(
@@ -404,7 +406,8 @@ class ProviderScheduler:
                         await admission.release(turn_id)
                         admission = None
                         continue
-                latest = await self.store.get(ChatTurn, turn_id)
+                with database.read_only():
+                    latest = await self.store.get(ChatTurn, turn_id)
                 if latest.status == ChatTurnStatus.CANCELLED:
                     raise asyncio.CancelledError
                 if await self._commit_admission(latest, admission):
@@ -633,15 +636,17 @@ class ProviderScheduler:
         return queued
 
     async def _load_positions(self) -> dict[str, int]:
-        async with self.store.database.session() as session:
-            ids = await session.scalars(
-                select(ProviderTurnQueueRow.turn_id)
-                .where(ProviderTurnQueueRow.state == "queued")
-                .order_by(
-                    ProviderTurnQueueRow.accepted_at, ProviderTurnQueueRow.turn_id
+        database = self.store.database
+        with database.read_only():
+            async with database.session() as session:
+                ids = await session.scalars(
+                    select(ProviderTurnQueueRow.turn_id)
+                    .where(ProviderTurnQueueRow.state == "queued")
+                    .order_by(
+                        ProviderTurnQueueRow.accepted_at, ProviderTurnQueueRow.turn_id
+                    )
                 )
-            )
-            return {key: rank for rank, key in enumerate(ids, 1)}
+                return {key: rank for rank, key in enumerate(ids, 1)}
 
     async def position(self, turn_id: str) -> int | None:
         # An enclosing transaction may see its own uncommitted queue writes;
