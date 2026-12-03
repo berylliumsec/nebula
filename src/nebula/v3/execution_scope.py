@@ -63,7 +63,7 @@ from sqlalchemy import and_, event, exists, false, literal, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import CompileError, DBAPIError, InvalidRequestError, StatementError
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.orm import with_loader_criteria
+from sqlalchemy.orm import LoaderCriteriaOption, with_loader_criteria
 from sqlalchemy.sql import Delete, Insert, Select, Update
 from sqlalchemy.sql.elements import BindParameter, ClauseElement, TextClause
 from sqlalchemy.sql import visitors
@@ -338,6 +338,9 @@ class ExecutionSQLScope:
         # PerformanceTelemetry: how long each transaction waited for and held
         # the runtime's writer key, by the code that opened it.
         self.performance = performance
+        self._last_read_scope: (
+            tuple[tuple[str, ...], tuple[LoaderCriteriaOption, ...]] | None
+        ) = None
 
     def install(self, engine) -> None:
         event.listen(engine, "begin", self._begin)
@@ -517,6 +520,22 @@ class ExecutionSQLScope:
             )
         return None
 
+    def _read_criteria(
+        self, projects: tuple[str, ...]
+    ) -> tuple[LoaderCriteriaOption, ...]:
+        cached = self._last_read_scope
+        if cached is not None and cached[0] == projects:
+            return cached[1]
+        criteria = tuple(
+            with_loader_criteria(mapper.class_, predicate, include_aliases=True)
+            for mapper in Base.registry.mappers
+            if (predicate := self._predicate(mapper.local_table, projects)) is not None
+        )
+        # The transaction still proves its authority before it gets here. Reuse
+        # only the SQL expressions for the exact project tuple it just proved.
+        self._last_read_scope = (projects, criteria)
+        return criteria
+
     def _execute(self, connection, statement, multiparams, params, options):
         if connection.info.get("execution_checking"):
             return statement, multiparams, params
@@ -629,14 +648,8 @@ class ExecutionSQLScope:
             # Observer reads keep the mapped-column checks above, but carry no
             # project criteria: they see projects created mid-turn and avoid an
             # IN list of every project on every mapper.
-            for mapper in () if observing else Base.registry.mappers:
-                predicate = self._predicate(mapper.local_table, projects)
-                if predicate is not None:
-                    statement = statement.options(
-                        with_loader_criteria(
-                            mapper.class_, predicate, include_aliases=True
-                        )
-                    )
+            if not observing:
+                statement = statement.options(*self._read_criteria(projects))
         elif isinstance(statement, (Insert, Update, Delete)):
             table = statement.table
             if table.name == "runtime_chat_bindings" and not isinstance(
