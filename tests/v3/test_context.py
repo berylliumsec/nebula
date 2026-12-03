@@ -5,10 +5,12 @@ from tests.v3.async_test_support import (
 import asyncio
 import json
 import math
+from datetime import datetime, timezone
 
 import pytest
 from pydantic import ValidationError
 
+from nebula.v3 import storage
 from nebula.v3.context import (
     COMPACTOR_BRIEF_INSTRUCTIONS,
     COMPACTOR_INSTRUCTIONS,
@@ -1419,6 +1421,70 @@ async def test_capacity_failures_keep_their_type_and_persist_a_failed_snapshot(
     assert latest
     assert latest.status == ContextSnapshotStatus.FAILED
     assert "too little room" in (latest.error or "")
+
+
+async def test_latest_context_snapshot_reads_only_its_owner_without_bulk_admission(
+    tmp_path, monkeypatch
+):
+    store = NebulaStore(tmp_path / "context-owner.db")
+    project = await store.create(Engagement(name="Current project"))
+    other_project = await store.create(Engagement(name="Other project"))
+    old = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    recent = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    records = [
+        ("highest-id", project.id, ContextOwnerType.CHAT_SESSION, "chat", 12, old),
+        ("a", project.id, ContextOwnerType.CHAT_SESSION, "chat", 12, recent),
+        ("b", project.id, ContextOwnerType.CHAT_SESSION, "chat", 12, recent),
+        ("c", project.id, ContextOwnerType.CHAT_SESSION, "chat", 3, recent),
+        ("other-chat", project.id, ContextOwnerType.CHAT_SESSION, "other", 20, recent),
+        ("run", project.id, ContextOwnerType.AGENT_RUN, "chat", 20, recent),
+        (
+            "other-project",
+            other_project.id,
+            ContextOwnerType.CHAT_SESSION,
+            "chat",
+            20,
+            recent,
+        ),
+    ]
+    for record_id, project_id, owner_type, owner_id, version, created_at in records:
+        await store.create(
+            ContextSnapshot(
+                id=record_id,
+                engagement_id=project_id,
+                owner_type=owner_type,
+                owner_id=owner_id,
+                version=version,
+                created_at=created_at,
+                updated_at=created_at,
+                status=ContextSnapshotStatus.FAILED,
+                provider_profile_id="provider",
+                model="model",
+                prompt_version="test",
+                source_sha256="a" * 64,
+                error="Synthetic failed compaction",
+            )
+        )
+
+    decoded = []
+    original_decode = storage._row_to_entity
+
+    def track_decode(row, expected=None):
+        if row.kind == ContextSnapshot.entity_kind:
+            decoded.append(row.id)
+        return original_decode(row, expected)
+
+    monkeypatch.setattr(storage, "_row_to_entity", track_decode)
+    latest = await ContextCompactor(store).latest(
+        ContextOwnerType.CHAT_SESSION, "chat", project.id
+    )
+
+    assert latest is not None and latest.id == "b"
+    assert set(decoded) == {"highest-id", "a", "b", "c"}
+    assert all(
+        item["operation"] != "db.bulk.wait"
+        for item in store.database.performance.snapshot()["operations"]
+    )
 
 
 async def test_large_objective_reserves_compactor_capacity_for_segments(tmp_path):

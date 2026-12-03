@@ -1451,21 +1451,22 @@ class ContextCompactor:
     async def snapshots(
         self, owner_type: ContextOwnerType, owner_id: str, engagement_id: str
     ) -> list[ContextSnapshot]:
+        # Chat context and model selection read this on the interactive path.
+        # Bound each read and fetch only this owner's records.
+        page_size = 100
         found: list[ContextSnapshot] = []
         offset = 0
         while True:
-            page = await self.store.list_entities(
+            page = await self.store.find_entities(
                 ContextSnapshot,
+                {"owner_type": owner_type.value, "owner_id": owner_id},
                 engagement_id=engagement_id,
                 offset=offset,
-                limit=1_000,
+                limit=page_size,
+                bulk=False,
             )
-            found.extend(
-                item
-                for item in page
-                if item.owner_type == owner_type and item.owner_id == owner_id
-            )
-            if len(page) < 1_000:
+            found.extend(page)
+            if len(page) < page_size:
                 break
             offset += len(page)
         return sorted(found, key=lambda item: (item.version, item.created_at, item.id))
