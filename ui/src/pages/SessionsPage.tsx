@@ -46,6 +46,7 @@ import { ChatResults } from "../components/ChatResults";
 import { ProjectSnapshotPanel } from "../components/structured-result";
 import { ChatSubagentAttention, ChatSubagentPane, ChatSubagentPostedResult, ChatSubagentRail, ChatSubagentResultCard, HarnessSubagentSettings, useChatSubagents } from "../components/chat-subagents";
 import { useChatNavigation } from "./useChatNavigation";
+import { CHAT_HISTORY_PAGE_SIZE, isMissingWorkbenchChat, readRecentChatHistory, type WorkbenchEntryRead } from "../api/workbenchEntry";
 import { hasRecentPendingTitle, mergeRecentListedSessions, reconcileListedSessions } from "./chatSessionList";
 import { nextSideChatNumber, sideChatForConversation, sideChatsForConversation, sideChatTabLabel } from "./sideChatSelection";
 import { appendSideToolTab, clearSideToolTabs, removeSideToolTab, sideToolLabel, sideToolTabs, type SideToolKind, type SideToolTab } from "./sidePanelTabs";
@@ -72,7 +73,7 @@ import { MobileApprovals } from "../components/MobileApprovals";
 import { lazy, memo, startTransition, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent as ReactClipboardEvent, type CSSProperties, type DragEvent as ReactDragEvent, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import {useComposerAutosize} from "./useComposerAutosize";
 import { createPortal } from "react-dom";
-import { useVirtualizer } from "@tanstack/react-virtual";
+import { defaultRangeExtractor, useVirtualizer } from "@tanstack/react-virtual";
 import {
   Activity,
   Archive,
@@ -214,7 +215,6 @@ import {
 import { HarnessCommandHints, claudeHarnessCommands, isHarnessCommand } from "../components/HarnessCommandHints";
 import { HarnessStatusRail } from "../components/HarnessStatusRail";
 import { WorkbenchBrowser } from "../components/WorkbenchBrowser";
-import { NotebookPanel } from "../components/NotebookPanel";
 import { LoadingSurface, TabBar, Toolbar } from "../components/SurfacePrimitives";
 import { useWorkbenchDrafts } from "../state/WorkbenchDraftContext";
 import { useWorkspace } from "../state/WorkspaceContext";
@@ -466,6 +466,7 @@ interface HarnessProgress {
 }
 
 const ContainerTerminalPanel = lazy(() => import("../components/ContainerTerminalPanel").then((module) => ({ default: module.ContainerTerminalPanel })));
+const NotebookPanel = lazy(() => import("../components/NotebookPanel").then((module) => ({ default: module.NotebookPanel })));
 const CodeEditorPanel = lazy(() => import("../components/CodeEditorPanel").then((module) => ({ default: module.CodeEditorPanel })));
 const CHAT_COMPOSER_MAX_HEIGHT = 160;
 // How often a running goal is read back while it works. Core owns its step,
@@ -474,22 +475,6 @@ const GOAL_REFRESH_MS = 5_000;
 /** Conversation-list activity reads; an unchanged, idle list backs off to the second. */
 const SESSION_ACTIVITY_POLL_MS = 5_000;
 const SESSION_ACTIVITY_IDLE_POLL_MS = 20_000;
-const CHAT_HISTORY_PAGE_SIZE = 60;
-
-async function readRecentChatHistory(api: ApiClient, id: string, signal?: AbortSignal) {
-  const page = await api.listChatMessages(id, signal, {
-    includeReplaced: true, limit: CHAT_HISTORY_PAGE_SIZE + 1,
-  });
-  const hasOlder = page.length > CHAT_HISTORY_PAGE_SIZE;
-  const history = hasOlder ? page.slice(1) : page;
-  return {
-    active: history.filter(message => !message.replacedAt),
-    replaced: history.filter(message => message.replacedAt),
-    beforeId: history[0]?.id,
-    hasOlder,
-  };
-}
-
 async function listWorkbenchConversationPage(api: ApiClient, projectId: string, offset = 0, signal?: AbortSignal) {
   const page = await api.listChatSessionsPage(projectId, offset, signal, true);
   // A frequently active Butler child can be on the recent page while its
@@ -683,6 +668,7 @@ interface TranscriptRowShared {
   runnableLanguages: Set<ExecutionLanguage>;
   runtimeKind: "provider" | "harness";
   sending: boolean;
+  runtimeProfilesLoading: boolean;
   subagentControl: boolean;
   checkpointRewind: boolean;
   steering: boolean;
@@ -924,7 +910,7 @@ const ChatTranscriptRow = memo(function ChatTranscriptRow({
                 ? "Resending replaces this message in this conversation."
                 : `Resending replaces this message and the ${replacedByEdit === 1 ? "reply" : `${replacedByEdit} messages`} below. Nothing new is created.`}</small>
               <button className="button quiet" type="button" disabled={editing.busy} onClick={actions.cancelMessageEdit}>Cancel</button>
-              <button className="button primary" type="submit" disabled={editing.busy || !editing.text.trim()}>{editing.busy ? <><LoaderCircle className="spin" size={13} /> Resending</> : "Resend"}</button>
+              <button className="button primary" type="submit" disabled={shared.runtimeProfilesLoading || editing.busy || !editing.text.trim()}>{editing.busy ? <><LoaderCircle className="spin" size={13} /> Resending</> : "Resend"}</button>
             </div>
           </form>
           : <AssistantMarkdown content={displayContent} messageId={message.id} durable={message.role !== "user" && message.durable && message.state === "complete"} streaming={message.state === "streaming"} runnableLanguages={message.role === "user" ? NO_RUNNABLE_LANGUAGES : shared.runnableLanguages} onRun={actions.setRunCandidate} onRunInTerminal={actions.runInTerminal} workspacePath={shared.workspacePath} onOpenFile={actions.openLinkedFile} onOpenWebLink={actions.openLinkedWebPage} blockOrdinalOffset={answerBlockOrdinalOffset} />)}
@@ -955,7 +941,7 @@ const ChatTranscriptRow = memo(function ChatTranscriptRow({
       {message.state === "waiting_approval" && approval && <div className="chat-approval-card" tabIndex={-1} role="region" aria-label="Approval required"><strong>Approval required</strong><AssistantApprovalDetails request={approval.request} /><div>{approval.sshTarget && <button className="button quiet" type="button" disabled={approval.busy} title={`Stop asking before commands on ${approval.sshTarget.label}, then run this one`} onClick={() => void actions.alwaysAllowSshHost(approval.sshTarget!.alias)}>Always allow on this host</button>}<button className="button secondary" type="button" disabled={approval.busy} onClick={() => void actions.decideInlineApproval("reject")}>Reject</button><button className="button secondary" type="button" disabled={approval.busy} onClick={() => void actions.decideInlineApproval("stop")}>Stop response</button><button className="button primary" type="button" disabled={approval.busy} onClick={() => void actions.decideInlineApproval("approve")}>Approve</button></div></div>}
       {message.state === "cancelled" && <small className="muted" role="status">Stopped{message.elapsedMs !== undefined ? ` · ${formatTurnElapsed(message.elapsedMs)}` : ""}</small>}
       {message.detail && message.state === "error" && <DiagnosticErrorNotice error={message.detail} fallback="The response could not be completed." compact />}
-      {shared.runtimeKind === "harness" && ["error", "cancelled"].includes(message.state) && message.harnessTurnId && <button className="button quiet" type="button" disabled={shared.harnessControlBusy} onClick={() => void actions.retryHarnessMessage(message)}>Retry as linked turn</button>}
+      {shared.runtimeKind === "harness" && ["error", "cancelled"].includes(message.state) && message.harnessTurnId && <button className="button quiet" type="button" disabled={shared.runtimeProfilesLoading || shared.harnessControlBusy} onClick={() => void actions.retryHarnessMessage(message)}>Retry as linked turn</button>}
       {shared.api && shared.sessionId && message.durable && message.role === "assistant" && <ChatEvidence key={message.id} api={shared.api} sessionId={shared.sessionId} messageId={message.id} onResults={actions.openResultsDrawer} />}
       {message.citations.map((citation) => <Link className="citation-chip" to={`/knowledge?source=${encodeURIComponent(citation.sourceId)}`} title={citation.excerpt} key={`${citation.sourceId}-${citation.chunkId}`}><Braces size={13} /> {citation.name}{citation.page ? ` · p. ${citation.page}` : ""}</Link>)}
       {message.role === "assistant" && ["streaming", "waiting_approval"].includes(message.state) && !activityNode && <LiveTurnElapsed startedAt={message.createdAt} />}
@@ -970,7 +956,7 @@ const ChatTranscriptRow = memo(function ChatTranscriptRow({
         ].filter(Boolean).join(" · ");
         return <details className="chat-message-usage"><summary>{summary}</summary>{tokens && <span>{tokens.inputTokens.toLocaleString()} input · {tokens.outputTokens.toLocaleString()} output</span>}{detail && <span>{detail}</span>}</details>;
       })()}
-      {message.content && !editing && <footer className="chat-message-actions" data-guide="message-actions" aria-label="Message actions">{message.durable && <><IconAction icon={Bookmark} label="Bookmark" aria-pressed={bookmarked} onClick={() => void actions.toggleBookmark(message.id)} />{message.role === "user" && <IconAction icon={Pencil} label="Edit message" title="Edit and resend in this conversation" disabled={shared.sending} onClick={() => actions.beginMessageEdit(message)} />}</>}<button className="icon-button subtle" type="button" aria-label="Copy message" title="Copy exact message" onClick={() => void actions.copyMessage(message)}><Copy size={14} /></button><button className="icon-button subtle" type="button" aria-label="Quote in composer" title={shared.sending && shared.runtimeKind === "harness" && shared.steering ? "Quote as guidance for the active turn" : "Quote in an editable draft"} onClick={() => actions.quoteMessage(message)}><MessageSquareQuote size={14} /></button>{message.durable && shared.sessionId && !agentMessage && <button className="icon-button subtle chat-fork-button" type="button" aria-label="Fork conversation here" title="Fork conversation here · files remain shared" disabled={shared.sending} onClick={() => void actions.forkConversation(message)}><GitFork size={14} /></button>}</footer>}
+      {message.content && !editing && <footer className="chat-message-actions" data-guide="message-actions" aria-label="Message actions">{message.durable && <><IconAction icon={Bookmark} label="Bookmark" aria-pressed={bookmarked} onClick={() => void actions.toggleBookmark(message.id)} />{message.role === "user" && <IconAction icon={Pencil} label="Edit message" title="Edit and resend in this conversation" disabled={shared.runtimeProfilesLoading || shared.sending} onClick={() => actions.beginMessageEdit(message)} />}</>}<button className="icon-button subtle" type="button" aria-label="Copy message" title="Copy exact message" onClick={() => void actions.copyMessage(message)}><Copy size={14} /></button><button className="icon-button subtle" type="button" aria-label="Quote in composer" title={shared.sending && shared.runtimeKind === "harness" && shared.steering ? "Quote as guidance for the active turn" : "Quote in an editable draft"} onClick={() => actions.quoteMessage(message)}><MessageSquareQuote size={14} /></button>{message.durable && shared.sessionId && !agentMessage && <button className="icon-button subtle chat-fork-button" type="button" aria-label="Fork conversation here" title="Fork conversation here · files remain shared" disabled={shared.sending} onClick={() => void actions.forkConversation(message)}><GitFork size={14} /></button>}</footer>}
     </div>
     {replacements.map((group) => <ReplacedMessages group={group} key={group.id} />)}
   </article>
@@ -1208,9 +1194,9 @@ function WorkbenchGuideAction({ onOpen, assistantSettingsOpen, view, refreshCata
 
 const SIDE_CHAT_RESTORE_ERROR = "Could not restore this conversation's side chat. Retry from the side chat button.";
 
-export function SessionsPage() {
+export function SessionsPage({ entry }: { entry?: WorkbenchEntryRead }) {
   const workbench = useWorkbenchState();
-  return <ConversationPane workbench={workbench} />;
+  return <ConversationPane workbench={workbench} entry={entry} />;
 }
 
 function SidePanelTabs({ idPrefix, sideChats, toolTabs, activeSideId, activeToolId, onSelectSideChat, onSelectTool }: { idPrefix: string; sideChats: ChatSessionSummary[]; toolTabs: SideToolTab[]; activeSideId: string; activeToolId: string; onSelectSideChat: (id: string) => void; onSelectTool: (id: string) => void }) {
@@ -1232,7 +1218,7 @@ function SidePanelTabs({ idPrefix, sideChats, toolTabs, activeSideId, activeTool
   </div>;
 }
 
-function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat = false, sideChatParentTitle, sideChatTabs = [], onSelectSideChat, onSelectToolTab, onBackToMainChat, onCloseSideChat, onShowConversations, sideChatConversationListOpen = false, onSideChatUnavailable, sideChatClosing = false, sideChatCloseError }: { workbench?: WorkbenchState; embeddedSideChat?: boolean; sideChatParentTitle?: string; sideChatTabs?: ChatSessionSummary[]; onSelectSideChat?: (id: string) => void; onSelectToolTab?: (id: string) => void; onBackToMainChat?: () => void; onCloseSideChat?: () => void; onShowConversations?: () => void; sideChatConversationListOpen?: boolean; onSideChatUnavailable?: () => void; sideChatClosing?: boolean; sideChatCloseError?: string } = {}) {
+function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSideChat = false, sideChatParentTitle, sideChatTabs = [], onSelectSideChat, onSelectToolTab, onBackToMainChat, onCloseSideChat, onShowConversations, sideChatConversationListOpen = false, onSideChatUnavailable, sideChatClosing = false, sideChatCloseError }: { workbench?: WorkbenchState; entry?: WorkbenchEntryRead; embeddedSideChat?: boolean; sideChatParentTitle?: string; sideChatTabs?: ChatSessionSummary[]; onSelectSideChat?: (id: string) => void; onSelectToolTab?: (id: string) => void; onBackToMainChat?: () => void; onCloseSideChat?: () => void; onShowConversations?: () => void; sideChatConversationListOpen?: boolean; onSideChatUnavailable?: () => void; sideChatClosing?: boolean; sideChatCloseError?: string } = {}) {
   const {mobileListOpen, setMobileListOpen, mobileMoreOpen, setMobileMoreOpen, mobileConversationMenuOpen, setMobileConversationMenuOpen,
     fullScreen, setFullScreen, conversationPanelOpen, setConversationPanelOpen, terminalAssistantOpen, setTerminalAssistantOpen,
     chatTerminalOpen, setChatTerminalOpen, executionRefresh, setExecutionRefresh, executionCapabilities, setExecutionCapabilities,
@@ -1377,6 +1363,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
     approvals,
     assets,
     coreState,
+    workspaceState,
     createObservation,
     deleteObservation,
     engagement,
@@ -1501,6 +1488,8 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
   const sidePanelOpen = !shellOnly && view === "chat" && Boolean(sideChatId || activeToolTab);
   const [mountedTerminalProjectId, setMountedTerminalProjectId] = useState<string>();
   const [mountedEditorProjectId, setMountedEditorProjectId] = useState<string>();
+  const [mountedNotebookProjectId, setMountedNotebookProjectId] = useState<string>();
+  const notebookRequested = view === "notebook" || (view === "chat" && sideView === "notebook");
   const terminalRequested = view === "terminal" || (view === "chat" && chatTerminalOpen && !sidePanelOpen && !sideView && !compact);
   const editorRequested = view === "code" || sideView === "code";
   useEffect(() => {
@@ -1509,6 +1498,9 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
   useEffect(() => {
     if (engagement && editorRequested) setMountedEditorProjectId(engagement.id);
   }, [engagement?.id, editorRequested]);
+  useEffect(() => {
+    if (engagement && notebookRequested) setMountedNotebookProjectId(engagement.id);
+  }, [engagement?.id, notebookRequested]);
   useEffect(() => {
     const selected = sessions.find(session => session.id === sessionId);
     const parent = selected?.isSubagent ? sessions.find(session => session.id === selected.parentSessionId) : undefined;
@@ -1545,6 +1537,8 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
   const [subagentReasoningEffort, setSubagentReasoningEffort] = useState<ReasoningEffort>();
 
   const harnessesLoaded = resourceStatus.harnesses.state !== "loading";
+  const runtimeProfilesLoading = workspaceState === "bootstrapping"
+    && (!harnessesLoaded || resourceStatus.providers.state === "loading");
   // Standing tool-sharing consent lives on the runtime profile; publish the saved
   // answer to the shared catalog so later turns stop asking too.
   const rememberToolSharingRuntime = useCallback((saved: ToolSharingRuntime) => {
@@ -1708,7 +1702,10 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
   }, [api, sessionId, waitingCallback?.turnId]);
   const [approvalDecisionBusy, setApprovalDecisionBusy] = useState(false);
   const [resolvedApproval, setResolvedApproval] = useState<{ id: string; status: string; turnId: string; harnessTurnId?: string }>();
-  const {state: authoritativeState, error: stateSyncError, refresh: refreshSessionState} = useSessionState(api ?? undefined, sessionId, coreState === "online");
+  // Let the transcript read finish before starting the selected chat's other reads.
+  // Active-turn restoration still controls when the composer is ready.
+  const [historyRequestPending, setHistoryRequestPending] = useState(false);
+  const {state: authoritativeState, error: stateSyncError, refresh: refreshSessionState} = useSessionState(api ?? undefined, sessionId, coreState === "online" && !historyRequestPending);
   const pendingResponseActive = Boolean(pendingResponse && isPendingRequest(authoritativeState, pendingResponse.approval.id));
   const approvalRestorationRef = useRef<string | undefined>(undefined);
   const [messages, setMessages] = useState<ConversationMessage[]>([]);
@@ -1720,7 +1717,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
   const [messageEdit, setMessageEdit] = useState<MessageEdit>();
   const [draft, setDraft] = useState("");
   const [queuedFollowUps, setQueuedFollowUps] = useState<ChatFollowUp[]>([]);
-  const coreQueue = useChatQueue(api, sessionId);
+  const coreQueue = useChatQueue(api, sessionId, !historyRequestPending);
   const [providerGoal, setProviderGoal] = useState<ChatGoal>();
   const [liveGoalTokenEstimate, setLiveGoalTokenEstimate] = useState(0);
   const [providerGoalLoading, setProviderGoalLoading] = useState(false);
@@ -1738,7 +1735,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
   const [uploadingImage, setUploadingImage] = useState(false);
   const [sending, setSending] = useState(false);
   const subagentState = useChatSubagents(api, sessionId, {
-    enabled: Boolean(sessionId),
+    enabled: Boolean(sessionId) && !historyRequestPending,
     live: sending && allowSubagents,
   });
   const pendingSubagentApproval = subagentState.subagents.some((item) => item.status === "waiting_approval");
@@ -1836,7 +1833,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
   useChatComposerAnchor(composerRef, (view === "chat" || view === "browser") && conversationOpen, view === "browser" && window.matchMedia(BROWSER_ASSISTANT_SHEET_QUERY).matches ? "browser-sheet" : view);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const chatViewportRef = useRef<HTMLDivElement>(null);
-  const chatNavigation = useChatNavigation(api ?? undefined, engagement?.id, sessionId);
+  const chatNavigation = useChatNavigation(api ?? undefined, engagement?.id, sessionId, !historyRequestPending);
   const subagentResultMessageIds = [...subagentResultsByMessage.keys()].sort().join("\u0000");
   useEffect(() => {
     const messageId = searchParams.get("message");
@@ -1851,6 +1848,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
     if (hasOlderHistory && !olderHistoryReadRef.current) void loadOlderHistory(messageId);
   }, [searchParams, loadingHistory, messages.length, hasOlderHistory, subagentResultMessageIds]);
   const chatFollowBottomRef = useRef(true);
+  const initialTailSessionRef = useRef<string | undefined>(undefined);
   const chatScrollJumpRef = useRef<"turn" | "bottom" | "reading" | null>(null);
   const chatTurnJumpMessageIdRef = useRef<string | undefined>(undefined);
   const alignCurrentTurn = () => {
@@ -1901,21 +1899,21 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
   }, [api, runtimeKind, sessionId]);
 
   useEffect(() => {
-    if (!api || !sessionId) {
+    if (!api || !sessionId || historyRequestPending) {
       setProviderGoal(undefined); setLiveGoalTokenEstimate(0); setProviderGoalError(undefined); setProviderGoalLoading(false); return;
     }
     const controller = new AbortController();
     setProviderGoalLoading(true); setProviderGoalError(undefined); setGoalRuntimeWait(0);
     void readProviderGoal(controller.signal).finally(() => { if (!controller.signal.aborted) setProviderGoalLoading(false); });
     return () => controller.abort();
-  }, [api, readProviderGoal, runtimeKind, sessionId]);
+  }, [api, historyRequestPending, readProviderGoal, runtimeKind, sessionId]);
 
   // A running goal changes while the model works, and again when the turn
   // ends. Both are read back so the panel's numbers and its revision track
   // Core rather than the moment the conversation was opened.
   useEffect(() => {
     if (!api || !sessionId) return;
-    if (providerGoal?.status !== "running" && !sending) return;
+    if (historyRequestPending || (providerGoal?.status !== "running" && !sending)) return;
     const controller = new AbortController();
     // A hidden page waits and reads the goal again as soon as it is visible.
     startVisiblePoll({
@@ -1925,11 +1923,11 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
       read: async (signal) => { await readProviderGoal(signal); },
     });
     return () => controller.abort();
-  }, [api, providerGoal?.status, readProviderGoal, runtimeKind, sending, sessionId]);
+  }, [api, historyRequestPending, providerGoal?.status, readProviderGoal, runtimeKind, sending, sessionId]);
 
   useEffect(() => {
     if (!providerGoalSettledRef.current) { providerGoalSettledRef.current = true; return; }
-    if (sending || !providerGoal) return;
+    if (historyRequestPending || sending || !providerGoal) return;
     const controller = new AbortController();
     void readProviderGoal(controller.signal);
     return () => controller.abort();
@@ -2225,7 +2223,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
   const runtimeProviderId = boundProviderSession?.providerId ?? providerId;
   const runtimeModel = boundProviderSession?.model ?? model;
   useEffect(() => {
-    if (!api || !sessionId) return;
+    if (!api || !sessionId || historyRequestPending) return;
     const controller = new AbortController();
     const refreshPlans = () => {
       if (document.visibilityState === "hidden") return;
@@ -2242,7 +2240,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
     const interval = window.setInterval(refreshPlans, 10_000);
     window.addEventListener("focus", refreshPlans);
     return () => { controller.abort(); window.clearInterval(interval); window.removeEventListener("focus", refreshPlans); };
-  }, [api, sessionId]);
+  }, [api, historyRequestPending, sessionId]);
   const notebookPath = view === "chat" && sideView === "notebook" && activeChatSession?.notebookPath
     ? activeChatSession.notebookPath : searchParams.get("notebook") ?? undefined;
   const chooseNotebookPath = useCallback((next: string) => updateSearchParams(params => { if (next) params.set("notebook", next); else params.delete("notebook"); }, {replace: true}), [updateSearchParams]);
@@ -2279,7 +2277,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
   const enabledProviders = useMemo(() => providers.filter((provider) => provider.enabled), [providers]);
   const selectedProvider = enabledProviders.find((provider) => provider.id === runtimeProviderId);
   const selectedHarness = harnesses.find((harness) => harness.id === harnessId);
-  const runtimeReady = runtimeKind === "provider" ? Boolean(selectedProvider) : Boolean(selectedHarness);
+  const runtimeReady = !runtimeProfilesLoading && (runtimeKind === "provider" ? Boolean(selectedProvider) : Boolean(selectedHarness));
   useEffect(() => {
     if (embeddedSideChat || !engagement || !runtimeReady) return;
     registerAssistantSnapshot({
@@ -2837,7 +2835,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
     return () => controller.abort();
   }, [api, awaitProjectReads, embeddedSideChat, engagement, runtimeKind, projectCatalogKey, projectReadsEpoch]);
   useEffect(() => {
-    if (runtimeKind !== "provider") return;
+    if (runtimeKind !== "provider" || runtimeProfilesLoading) return;
     if (!enabledProviders.length) {
       setProviderId("");
       setModel("");
@@ -2849,7 +2847,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
     );
     setProviderId(provider?.id ?? "");
     setModel(providerDefaultModel(provider));
-  }, [enabledProviders, providerId, runtimeKind]);
+  }, [enabledProviders, providerId, runtimeKind, runtimeProfilesLoading]);
 
   useEffect(() => {
     if (runtimeKind !== "provider" || !selectedProvider || sessionId) return;
@@ -2884,6 +2882,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
     restoredScrollRef.current = undefined;
     setActiveImagePreview(undefined);
     setSessionReadReady(true);
+    setHistoryRequestPending(false);
     historicalActivityAbortRef.current.forEach((controller) => controller.abort());
     historicalActivityAbortRef.current.clear();
     detachActiveChatStream();
@@ -2921,7 +2920,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
   }, [engagement?.id]);
 
   useEffect(() => {
-    if (!api || coreState !== "online" || !sessionId || sending) {
+    if (!api || coreState !== "online" || !sessionId || sending || historyRequestPending) {
       if (!sessionId) {
         setContextStatus(undefined);
         setContextStatusError(undefined);
@@ -2932,6 +2931,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
     setContextStatusLoading(true);
     setContextStatusError(undefined);
     void api.getChatContext(sessionId, controller.signal).then((status) => {
+      if (controller.signal.aborted) return;
       if (!isReadableContextStatus(status, sessionId)) throw new Error("Core returned an unreadable context status.");
       setContextStatus(status);
     }).catch((error) => {
@@ -2944,7 +2944,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
       if (!controller.signal.aborted) setContextStatusLoading(false);
     });
     return () => controller.abort();
-  }, [api, awaitProjectReads, contextRefreshKey, coreState, projectReadsEpoch, sending, sessionId]);
+  }, [api, awaitProjectReads, contextRefreshKey, coreState, historyRequestPending, projectReadsEpoch, sending, sessionId]);
 
   useEffect(() => {
     if (embeddedSideChat || !api || coreState !== "online" || !engagement) {
@@ -3033,7 +3033,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
 
   useEffect(() => {
     setSideChatRuntimeWait(0);
-    if (embeddedSideChat || !api || !engagement || !sessionId
+    if (embeddedSideChat || !api || !engagement || !sessionId || historyRequestPending
       || requestedSessionId !== sessionId || view !== "chat") return;
     const parentId = sessionId;
     const engagementId = engagement.id;
@@ -3063,7 +3063,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
       setChatError(SIDE_CHAT_RESTORE_ERROR);
     });
     return () => controller.abort();
-  }, [api, coreState, embeddedSideChat, engagement?.id, requestedSessionId, sessionId, sideChatRestoreAttempt, updateSearchParams, view]);
+  }, [api, coreState, embeddedSideChat, engagement?.id, historyRequestPending, requestedSessionId, sessionId, sideChatRestoreAttempt, updateSearchParams, view]);
   useProjectRuntimeRecovery(api, sideChatRuntimeWait, () => { setSideChatRuntimeWait(0); setSideChatRestoreAttempt(value => value + 1); });
 
   useEffect(() => {
@@ -3197,6 +3197,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
   // A new conversation for a goal, with the composer's assistant settings.
   const startGoalConversation = async (draft: ProviderGoalDraft) => {
     if (!api || !engagement) throw new Error("Select a project before adding a goal.");
+    if (runtimeProfilesLoading) throw new Error("Wait for the assistant runtime to load before adding a goal.");
     if (!runtimeModel.trim() || (runtimeKind === "provider" ? !runtimeProviderId : !harnessId)) throw new Error("Choose an assistant and model before adding a goal.");
     return api.createChatGoalConversation({
       engagementId: engagement.id,
@@ -3345,6 +3346,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
     harnessFollowDetachRef.current = undefined;
     setSending(false);
     setLoadingHistory(false);
+    setHistoryRequestPending(false);
     setAssistantSettingsOpen(false);
     setAssistantSettingsError(undefined);
     setSessionId("");
@@ -4393,7 +4395,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
     return () => window.clearTimeout(timer);
   }, [sessionId, loadingHistory, sessionReadReady, sending, pendingResponse, waitingCallback, pendingSubagentApproval, harnessInteractions, messages, embeddedSideChat, sessions, chatImagePreviews]);
 
-  const selectSession = async (id: string, updateUrl = true, preserveTranscript = false, intent: "operator" | "restore" = "operator") => {
+  const selectSession = async (id: string, updateUrl = true, preserveTranscript = false, intent: "operator" | "restore" = "operator", verifiedSummary?: ChatSessionSummary) => {
     explicitNewConversationRef.current = false;
     if (!id) {
       newConversation();
@@ -4438,7 +4440,10 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
     const preview = chatPreviews.get(id);
     imageRevealRef.current = undefined;
     imageInitialScrollRef.current = undefined;
-    const summary = sessions.find((session) => session.id === id);
+    const listed = sessionsRef.current.find(session => session.id === id);
+    const summary = listed && (!verifiedSummary || listed.revision >= verifiedSummary.revision)
+      ? listed : verifiedSummary;
+    initialTailSessionRef.current = undefined;
     const image = preview && !preserveTranscript ? chatImagePreviews.get(id) : undefined;
     const viewport = chatViewportRef.current;
     const imageWidth = image && viewport && mobileListOpen ? image.width : viewport ? chatImageWidth(viewport) : 0;
@@ -4483,6 +4488,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
       openSessionChatView(id);
     }
     setLoadingHistory(true);
+    setHistoryRequestPending(true);
     setHistoryBeforeId(undefined);
     setHasOlderHistory(false);
     setOlderHistoryError(undefined);
@@ -4524,22 +4530,25 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
     }
     let authoritativeHistoryLoaded = false;
     try {
-      void api.getChatTaskPlans(id, loadController.signal).then(result => {
-        if (selectionIsCurrent()) { setTaskPlans(result.plans); setPlanDirectives(result.directives); }
-      }).catch(error => {
-        if (!loadController.signal.aborted) void logCaughtDiagnostic("interface.chat.task_plans_load_failed", "Saved task plans could not be loaded.", error, "chat-planning");
-      });
+      const prefetched = entry?.api === api && entry.projectId === engagement?.id && entry.sessionId === id
+        ? entry.takeHistory(summary?.revision) : undefined;
+      if (!selectionIsCurrent()) return;
+      const earlyHistory = prefetched?.ready ?? (prefetched ? await prefetched.result : undefined);
+      if (!selectionIsCurrent()) return;
+      const recent = earlyHistory ?? await readRecentChatHistory(api, id, loadController.signal);
+      if (!selectionIsCurrent()) return;
       const pendingTurnResult = api.getPendingChatTurn(id, loadController.signal).then(
         (turn) => ({turn} as const),
         (error: unknown) => ({error} as const),
       );
-      const recent = await readRecentChatHistory(api, id, loadController.signal);
-      if (!selectionIsCurrent()) return;
       setHistoryBeforeId(recent.beforeId);
       setHasOlderHistory(recent.hasOlder);
       const replacedHistory = recent.replaced;
       const activeHistory = recent.active;
-      const recoveredHistory = await recoverHarnessHistory(activeHistory.map(persistedMessage), turnId => api.getHarnessTurn(turnId, loadController.signal));
+      const savedMessages = activeHistory.map(persistedMessage);
+      const recoveredHistory = savedMessages.some(message => message.role === "user" && message.harnessTurnId)
+        ? await recoverHarnessHistory(savedMessages, turnId => api.getHarnessTurn(turnId, loadController.signal))
+        : savedMessages;
       if (!selectionIsCurrent()) return;
       const restoredToolCards: ToolLifecycleCard[] = activeHistory.flatMap((message) => message.role === "assistant"
         ? (message.toolResults ?? []).map((result) => ({
@@ -4564,12 +4573,18 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
         });
       }
       if (matchingImage && chatViewportRef.current) imageRevealRef.current = {image: matchingImage, scrollTop: chatViewportRef.current.scrollTop};
-      startTransition(() => {
+      const showHistory = () => {
         setReplacedMessages(replacedHistory);
         setMessages(recoveredHistory);
         setToolCards(restoredToolCards);
         setActiveImagePreview(undefined);
-      });
+        setHistoryRequestPending(false);
+      };
+      if (earlyHistory) {
+        if (!sessionId && !embeddedSideChat && !preserveTranscript && !preview
+          && !searchParams.has("message") && !searchParams.has("turn")) initialTailSessionRef.current = id;
+        showHistory();
+      } else startTransition(showHistory);
       authoritativeHistoryLoaded = true;
       const pendingResult = await pendingTurnResult;
       if ("error" in pendingResult) {
@@ -4852,6 +4867,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
       if (selectionIsCurrent()) {
         if (sessionLoadAbortRef.current === loadController) sessionLoadAbortRef.current = undefined;
         setLoadingHistory(false);
+        setHistoryRequestPending(false);
       }
     }
   };
@@ -5077,7 +5093,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
   };
 
   const beginMessageEdit = (message: ConversationMessage) => {
-    if (!sessionId || !message.durable || message.role !== "user" || sending) return;
+    if (runtimeProfilesLoading || !sessionId || !message.durable || message.role !== "user" || sending) return;
     setChatError(undefined);
     setMessageEdit({messageId: message.id, sequence: message.sequence, text: message.content, busy: false});
   };
@@ -5092,7 +5108,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
   // as the next message of the same conversation.
   const resendEditedMessage = async () => {
     const editing = messageEdit;
-    if (!api || !sessionId || !editing || editing.busy || sending) return;
+    if (runtimeProfilesLoading || !api || !sessionId || !editing || editing.busy || sending) return;
     const text = editing.text.trim();
     if (!text) return;
     const original = messages.find((item) => item.id === editing.messageId);
@@ -5161,6 +5177,17 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
       return item?.kind === "message" ? item.message.runtimeId ?? item.key : item?.key ?? index;
     },
     overscan: 4,
+    rangeExtractor: range => {
+      // The first saved page can fill the tail before the virtualizer observes
+      // the initial end scroll. Afterwards, respect its ordinary scroll range.
+      if (initialTailSessionRef.current === sessionId && chatFollowBottomRef.current && range.endIndex < range.count - 1) {
+        return defaultRangeExtractor({
+          ...range, startIndex: Math.max(0, range.count - (range.endIndex - range.startIndex + 1)),
+          endIndex: range.count - 1,
+        });
+      }
+      return defaultRangeExtractor(range);
+    },
     anchorTo: (loadingHistory && restoredScrollRef.current?.followBottom === false) || !chatFollowBottomRef.current ? "start" : "end",
     followOnAppend: !((loadingHistory && restoredScrollRef.current?.followBottom === false) || !chatFollowBottomRef.current),
     scrollEndThreshold: 80,
@@ -5206,6 +5233,12 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
     const targetMessage = visibleMessages[index];
     transcriptVirtualizer.scrollToIndex(((targetMessage ? transcriptItemIndexByMessageId.get(targetMessage.id) : undefined) ?? index) + virtualMessageOffset, {align: "start"});
   }, [activeImagePreview, sessionId]);
+  useLayoutEffect(() => {
+    const range = transcriptVirtualizer.range;
+    if (initialTailSessionRef.current === sessionId && range && range.endIndex === transcriptItems.length + virtualMessageOffset - 1) {
+      initialTailSessionRef.current = undefined;
+    }
+  });
   const transcriptHeight = transcriptVirtualizer.getTotalSize();
   useLayoutEffect(() => {
     if (chatScrollJumpRef.current === "turn") {
@@ -5299,12 +5332,26 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
   useEffect(() => {
     if (embeddedSideChat || !api || !engagement || !requestedSessionId) return;
     const controller = new AbortController();
-    void api.getChatSession(requestedSessionId, controller.signal).then((selected) => {
+    const entryMatches = entry?.api === api && entry.projectId === engagement.id && entry.sessionId === requestedSessionId;
+    const generation = sessionSelectionGenerationRef.current;
+    const lookup = entryMatches
+      ? entry.summary.catch((error: unknown) => {
+          controller.signal.throwIfAborted();
+          if (isMissingWorkbenchChat(error)) throw error;
+          return api.getChatSession(requestedSessionId, controller.signal);
+        })
+      : api.getChatSession(requestedSessionId, controller.signal);
+    void lookup.then((selected) => {
       if (controller.signal.aborted || selected.engagementId !== engagement.id) return;
       if (!selected.isSideChat) {
         // The exact lookup also restores deep links outside the recent page.
         // The initial page merges with this result regardless of answer order.
         setSessions(current => mergeRecentListedSessions(current.filter(item => item.engagementId === engagement.id), [selected]));
+        if (entryMatches && generation === sessionSelectionGenerationRef.current
+          && activeSessionIdRef.current !== selected.id && !explicitNewConversationRef.current
+          && activeEngagementIdRef.current === engagement.id && latestSearchParams().get("session") === selected.id) {
+          void selectSession(selected.id, false, false, "restore", selected);
+        }
         return;
       }
       if (!selected.parentSessionId) return;
@@ -5320,7 +5367,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
       }
     });
     return () => controller.abort();
-  }, [api, embeddedSideChat, engagement?.id, requestedSessionId, updateSearchParams]);
+  }, [api, embeddedSideChat, engagement?.id, entry, requestedSessionId, updateSearchParams]);
 
   useEffect(() => {
     const pendingNavigation = pendingSessionNavigationRef.current;
@@ -5849,7 +5896,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
 
   const submit = async (event?: FormEvent, queuedFollowUp?: ChatFollowUp, queueOptions?: { paused?: boolean; first?: boolean; interrupt?: boolean; key?: string; uncertain?: boolean }, resent?: { text: string; contentBlocks?: ConversationMessage["contentBlocks"] }) => {
     event?.preventDefault();
-    if (requestedSessionPending || (sessionId && !sessionReadReady)) return;
+    if (runtimeProfilesLoading || requestedSessionPending || (sessionId && !sessionReadReady)) return;
     const activeTurn = composerBusy;
     if (activeTurn && !queuedFollowUp && !queueOptions) {
       const text = draft.trim();
@@ -6393,7 +6440,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
   };
 
   const retryProviderFinalAnswer = async () => {
-    if (!api || !failedProviderRecovery) return;
+    if (runtimeProfilesLoading || !api || !failedProviderRecovery) return;
     const recovery = failedProviderRecovery;
     const stream = beginGuardedStream(
       { generation: sessionSelectionGenerationRef, abort: abortRef, backend: streamBackendRef },
@@ -6711,7 +6758,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
   };
 
   const retryHarnessMessage = async (message: ConversationMessage) => {
-    if (!api || !message.harnessTurnId || harnessControlBusy) return;
+    if (runtimeProfilesLoading || !api || !message.harnessTurnId || harnessControlBusy) return;
     const approved = await confirm({
       title: "Retry harness turn?",
       message: "This starts a linked new turn and preserves the failed execution unchanged.",
@@ -7111,6 +7158,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
     runnableLanguages: shellOnly ? NO_RUNNABLE_LANGUAGES : assistantRunnableLanguages,
     runtimeKind,
     sending,
+    runtimeProfilesLoading,
     subagentControl: Boolean(selectedHarness?.capabilities?.subagentControl),
     checkpointRewind: Boolean(selectedHarness?.capabilities?.checkpointRewind),
     steering: Boolean(selectedHarness?.capabilities?.steering),
@@ -7410,7 +7458,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
                   // results, reasoning and partial state are all preserved and
                   // only the prose is missing. That is not an error to alarm
                   // an operator with, and the conversation stays usable.
-                  <div className="chat-recovery-notice unfinished" role="status"><p><strong>The model stopped without finishing this reply.</strong> Everything it did is saved — only the written answer is missing.</p><button className="button quiet" type="button" disabled={sending} onClick={() => void retryProviderFinalAnswer()}>Finish the answer</button></div>
+                  <div className="chat-recovery-notice unfinished" role="status"><p><strong>The model stopped without finishing this reply.</strong> Everything it did is saved — only the written answer is missing.</p><button className="button quiet" type="button" disabled={runtimeProfilesLoading || sending} onClick={() => void retryProviderFinalAnswer()}>Finish the answer</button></div>
                 : <div className="chat-recovery-notice"><DiagnosticErrorNotice error={chatError} fallback="The chat operation could not be completed." compact />{allowAgentMessaging && /agent messaging/i.test(chatError instanceof Error ? chatError.message : typeof chatError === "string" ? chatError : "") && <button className="button quiet" type="button" disabled={assistantSettingsBusy} onClick={() => void saveAgentMessagingChoice(false)}>Turn off agent messaging</button>}{sessionId && <button className="button quiet" type="button" disabled={reloadingConversation} onClick={() => void reloadActiveConversation()}>{reloadingConversation ? "Reloading…" : "Reload conversation"}</button>}</div>)}
               {activeChatHold && <div className="chat-archived-notice chat-hold-notice" role="status"><Pause size={14} aria-hidden="true" /><span>This chat is on hold · {activeChatHold.reason}. Its goal, subagents and follow-ups wait; other chats keep running. Your draft is kept.</span><button className="button quiet" type="button" disabled={Boolean(prioritySessionId)} onClick={() => { const current = sessions.find((item) => item.id === sessionId); if (current) void setConversationHold(current, false); }}>Release</button></div>}
               {activeArchivedSession && <div className="chat-archived-notice" role="status"><Archive size={14} aria-hidden="true" /><span>This conversation is archived. Sending a message moves it back to your conversations.</span><button className="button quiet" type="button" disabled={Boolean(archivingSessionId)} onClick={() => void setConversationArchived(activeArchivedSession, false)}>Unarchive</button></div>}
@@ -7449,7 +7497,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
                 {sessionId && <ChatQueuePanel key={sessionId} queue={coreQueue} onRefreshConversation={() => void reloadActiveConversation()} onSendNow={(item) => void sendQueuedNow(item)} interrupts={canStopAndSend} />}
                 <label className="sr-only" htmlFor={`analyst-message${panelIdSuffix}`}>Message the analyst assistant</label>
                 <div className="chat-composer-input" role="combobox" aria-label="Skill suggestions" aria-autocomplete="list" aria-expanded={Boolean(skillToken)} aria-controls={skillToken ? "harness-skill-menu" : undefined} aria-activedescendant={skillToken && matchingHarnessSkills.length ? `harness-skill-option-${skillMenuIndex}` : undefined}>
-                  <textarea ref={composerRef} id={`analyst-message${panelIdSuffix}`} data-guide="composer" data-selection-actions-disabled="true" value={draft} disabled={!engagement || !runtimeReady || requestedSessionPending || (loadingHistory && !sessionReadReady)} placeholder={!engagement ? "Create or select a project to chat…" : canSteerCurrentHarness ? "Add guidance while the harness works…" : canStopAndSend ? `Queue a follow-up, or ${sendNowShortcutLabel()} to send it now…` : queueMode ? "Queue the next message while this response finishes…" : runtimeReady ? "Ask about this project…" : shellOnly ? "Set up an agent in full Nebula to chat…" : "Add a model or harness in Settings…"} rows={1} onFocus={() => setAssistantSettingsOpen(false)} onPaste={pasteComposerImages} onKeyDown={onComposerKeyDown} onChange={(event) => updateComposerDraft(event.target.value, event.target.selectionStart ?? event.target.value.length)} />
+                  <textarea ref={composerRef} id={`analyst-message${panelIdSuffix}`} data-guide="composer" data-selection-actions-disabled="true" value={draft} disabled={!engagement || !runtimeReady || requestedSessionPending || (loadingHistory && !sessionReadReady)} placeholder={!engagement ? "Create or select a project to chat…" : runtimeProfilesLoading ? "Loading assistant runtime…" : canSteerCurrentHarness ? "Add guidance while the harness works…" : canStopAndSend ? `Queue a follow-up, or ${sendNowShortcutLabel()} to send it now…` : queueMode ? "Queue the next message while this response finishes…" : runtimeReady ? "Ask about this project…" : shellOnly ? "Set up an agent in full Nebula to chat…" : "Add a model or harness in Settings…"} rows={1} onFocus={() => setAssistantSettingsOpen(false)} onPaste={pasteComposerImages} onKeyDown={onComposerKeyDown} onChange={(event) => updateComposerDraft(event.target.value, event.target.selectionStart ?? event.target.value.length)} />
                   {runtimeKind === "harness" && ["grok_acp", "codex_app_server", "claude_agent_sdk"].includes(selectedHarness?.kind ?? "") && <HarnessCommandHints draft={draft} commands={harnessActivity?.sessionId === harnessSessionId && !harnessActivityError && harnessActivity.commands?.length ? harnessActivity.commands : selectedHarness?.kind === "claude_agent_sdk" ? claudeHarnessCommands : undefined} otherTextReachesHarness={selectedHarness?.kind === "claude_agent_sdk"} discoveryPending={selectedHarness?.kind === "grok_acp" && (harnessActivity?.sessionId !== harnessSessionId || !harnessActivity?.commandsDiscovered || Boolean(harnessActivityError))} onSelect={(text) => { updateComposerDraft(text); composerRef.current?.focus(); }} />}
                   {skillToken && <HarnessSkillAutocomplete skills={harnessSkills} token={skillToken} activeIndex={skillMenuIndex} onActiveIndexChange={setSkillMenuIndex} onSelect={selectHarnessSkill} onClose={() => setSkillToken(undefined)} />}
                 </div>
@@ -7457,7 +7505,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
                   {pendingRuntimeSwitch.status === "needs_review" ? "Review runtime selection" : `Next runtime: ${pendingRuntimeSwitch.model}.`} {pendingRuntimeSwitch.reason}
                   {pendingRuntimeSwitch.status === "needs_review" && <button className="button quiet" type="button" onClick={() => {setAssistantSettingsOpen(true); if (pendingRuntimeSwitch.backend === "provider") void proposeProviderRuntime(pendingRuntimeSwitch.profileId, pendingRuntimeSwitch.model); else chooseChatRuntime("harness");}}>Review selection</button>}
                 </p>}
-                <footer className="chat-composer-toolbar"><div className="chat-composer-tools">{!embeddedSideChat && <button ref={assistantSettingsButtonRef} className={`button quiet chat-runtime-summary chat-settings-trigger${runtimeReady ? "" : " needs-attention"}`} type="button" aria-label="Assistant settings" aria-expanded={assistantSettingsOpen} aria-controls={`assistant-settings-popover${panelIdSuffix}`} title={runtimeReady ? `${assistantSource}${runtimeConfiguration ? ` · ${runtimeConfiguration}` : ""}` : "Choose an assistant runtime"} onClick={() => setAssistantSettingsOpen((open) => !open)}><Settings2 size={15} aria-hidden="true" /><span><strong>{assistantSource}</strong>{!(runtimeConfiguration && runtimeLabelRepeatsSource(assistantSource, runtimeConfiguration)) && <small> · {runtimeConfiguration || "Choose a model"}</small>}</span></button>}{shellOnly && api && <button className="button quiet chat-composer-icon chat-goal-trigger" type="button" aria-label={providerGoal || goalLoading || providerGoalError ? "Open goal" : "Create goal"} title={providerGoal ? (providerGoal.status === "blocked" && providerGoal.completionProposal ? "Open goal awaiting completion review" : `Open ${providerGoal.status} goal`) : providerGoalError ? "Goal could not be loaded" : goalLoading ? "Loading goal" : "Create goal"} aria-haspopup="dialog" aria-expanded={studioGoalOpen} data-status={providerGoal?.status} onClick={() => setStudioGoalOpen(true)}><Flag size={18} aria-hidden="true" /></button>}{!embeddedSideChat && !shellOnly && api && runtimeKind === "provider" && <EnvironmentTargetPicker api={api} value={environmentTarget} onChange={setEnvironmentTarget} disabled={composerBusy} />}{sessionId && <button className={`button quiet chat-context-meter status-${activeContextStatus?.status ?? "loading"}`} type="button" aria-label={contextPercent === undefined ? "Open context details" : `Open context details, ${contextPercent} percent of target input used`} title={activeContextStatus?.status === "runtime_managed" ? "Context is managed by the harness runtime" : contextPercent === undefined ? "Read authoritative context status" : `${activeContextStatus?.estimatedInputTokens.toLocaleString()} of ${activeContextStatus?.targetInputTokens.toLocaleString()} target input tokens`} onClick={() => { localStorage.setItem("nebula.session-inspector.open", "true"); setSessionInspectorOpen(true); }}><span aria-hidden="true" style={contextPercent === undefined ? undefined : { "--context-percent": `${contextPercent}%` } as CSSProperties}>{contextPercent === undefined ? <Gauge size={16} aria-hidden="true" /> : contextPercent}</span></button>}<button className="button quiet chat-composer-icon" type="button" aria-label="Results" title="Results" disabled={!sessionId} onClick={() => updateSearchParams(next => {next.set("drawer", "results");})}><Files size={18} aria-hidden="true" /></button>{!shellOnly && <button ref={projectSnapshotButtonRef} className="button quiet chat-composer-icon" type="button" aria-label="Project Snapshot" title="Project Snapshot" aria-expanded={projectSnapshot === "floating"} disabled={!engagement} onClick={() => setProjectSnapshot(current => current === "floating" ? "closed" : "floating")}><LayoutDashboard size={18} aria-hidden="true" /></button>}<input ref={imageInputRef} className="sr-only" type="file" aria-label="Choose image attachments" accept="image/png,image/jpeg,image/webp" multiple onChange={(event) => void attachImages(event)} />{api && engagement && <ChatAttachments key={engagement.id} api={api} projectId={engagement.id} onAttach={request => requestChatContext(request, view === "browser" ? "browser" : "chat")} onImages={() => imageInputRef.current?.click()} onChooseImageRuntime={() => setAssistantSettingsOpen(true)} imagesSupported={imageInputEnabled} imagesBusy={composerBusy} />}</div><div className="chat-composer-turn-actions">{canStopAndSend && draft.trim() && <button className="button quiet chat-composer-send-now" type="button" disabled={harnessControlBusy} aria-label="Send now" aria-keyshortcuts={sendNowShortcutLabel() === "⌘↵" ? "Meta+Enter" : "Control+Enter"} title={`Stop the current response and send this now (${sendNowShortcutLabel()})`} onClick={() => void stopAndSend()}><Send size={15} aria-hidden="true" /><span className="chat-composer-send-now-label">Send now</span></button>}{canSteerCurrentHarness && draft.trim() && <button className="button primary square chat-composer-submit" type="submit" disabled={harnessControlBusy} aria-label="Guide current turn" title="Guide the current turn (↵)"><Send size={16} /></button>}{(queueMode || canSteerCurrentHarness) && draft.trim() && <button className={`button ${canSteerCurrentHarness ? "quiet" : "primary"} chat-composer-send-now`} type="button" disabled={coreQueue.busy} onClick={() => void submit(undefined, undefined, {})} aria-label="Queue follow-up message" title={canSteerCurrentHarness ? "Send after the current turn" : "Send after the current response (↵)"}><ListTodo size={15} aria-hidden="true" /><span className="chat-composer-send-now-label">Queue</span></button>}{(sending || authoritativeProviderBusy || (runtimeKind === "provider" && Boolean(interruptedRecovery))) && <button className="button secondary square chat-composer-submit" type="button" aria-label="Stop response" disabled={runtimeKind === "harness" && selectedHarness?.capabilities?.interruption === false} title={runtimeKind === "harness" && selectedHarness?.capabilities?.interruption === false ? "This harness does not advertise turn interruption" : undefined} onClick={() => void stopCurrentResponse()}><Square size={15} /></button>}{sessionId && draft.trim() && !composerBusy && <button type="button" className="button quiet square chat-composer-submit" aria-label="Queue for later" title="Queue for later" disabled={coreQueue.busy} onClick={() => void submit(undefined, undefined, {paused: true})}><ListTodo size={18} aria-hidden="true" /></button>}{!composerBusy && activeChatHold && <button className="button primary chat-composer-send-now" type="button" disabled={!canReleaseAndSend} aria-label="Release and send" title="Release this chat from its hold, then send" onClick={() => void releaseAndSend()}><Play size={15} aria-hidden="true" /><span className="chat-composer-send-now-label">Release and send</span></button>}{!composerBusy && !activeChatHold && <button className="button primary square chat-composer-submit" type="submit" onPointerDown={(event) => { if (view === "browser") event.preventDefault(); }} disabled={!canSend} aria-label="Send message"><Send size={16} /></button>}</div></footer>{projectHold.held && <p className="chat-composer-hold-note" role="status">Sending works again when this project’s hold is released. Your draft is kept.</p>}
+                <footer className="chat-composer-toolbar"><div className="chat-composer-tools">{!embeddedSideChat && <button ref={assistantSettingsButtonRef} className={`button quiet chat-runtime-summary chat-settings-trigger${runtimeReady ? "" : " needs-attention"}`} type="button" aria-label="Assistant settings" disabled={runtimeProfilesLoading} aria-expanded={assistantSettingsOpen} aria-controls={`assistant-settings-popover${panelIdSuffix}`} title={runtimeProfilesLoading ? "Loading assistant runtime" : runtimeReady ? `${assistantSource}${runtimeConfiguration ? ` · ${runtimeConfiguration}` : ""}` : "Choose an assistant runtime"} onClick={() => setAssistantSettingsOpen((open) => !open)}><Settings2 size={15} aria-hidden="true" /><span><strong>{assistantSource}</strong>{!(runtimeConfiguration && runtimeLabelRepeatsSource(assistantSource, runtimeConfiguration)) && <small> · {runtimeProfilesLoading ? "Loading runtime…" : runtimeConfiguration || "Choose a model"}</small>}</span></button>}{shellOnly && api && <button className="button quiet chat-composer-icon chat-goal-trigger" type="button" aria-label={providerGoal || goalLoading || providerGoalError ? "Open goal" : "Create goal"} title={providerGoal ? (providerGoal.status === "blocked" && providerGoal.completionProposal ? "Open goal awaiting completion review" : `Open ${providerGoal.status} goal`) : providerGoalError ? "Goal could not be loaded" : goalLoading ? "Loading goal" : "Create goal"} aria-haspopup="dialog" aria-expanded={studioGoalOpen} data-status={providerGoal?.status} onClick={() => setStudioGoalOpen(true)}><Flag size={18} aria-hidden="true" /></button>}{!embeddedSideChat && !shellOnly && api && runtimeKind === "provider" && <EnvironmentTargetPicker api={api} value={environmentTarget} onChange={setEnvironmentTarget} disabled={composerBusy} />}{sessionId && <button className={`button quiet chat-context-meter status-${activeContextStatus?.status ?? "loading"}`} type="button" aria-label={contextPercent === undefined ? "Open context details" : `Open context details, ${contextPercent} percent of target input used`} title={activeContextStatus?.status === "runtime_managed" ? "Context is managed by the harness runtime" : contextPercent === undefined ? "Read authoritative context status" : `${activeContextStatus?.estimatedInputTokens.toLocaleString()} of ${activeContextStatus?.targetInputTokens.toLocaleString()} target input tokens`} onClick={() => { localStorage.setItem("nebula.session-inspector.open", "true"); setSessionInspectorOpen(true); }}><span aria-hidden="true" style={contextPercent === undefined ? undefined : { "--context-percent": `${contextPercent}%` } as CSSProperties}>{contextPercent === undefined ? <Gauge size={16} aria-hidden="true" /> : contextPercent}</span></button>}<button className="button quiet chat-composer-icon" type="button" aria-label="Results" title="Results" disabled={!sessionId} onClick={() => updateSearchParams(next => {next.set("drawer", "results");})}><Files size={18} aria-hidden="true" /></button>{!shellOnly && <button ref={projectSnapshotButtonRef} className="button quiet chat-composer-icon" type="button" aria-label="Project Snapshot" title="Project Snapshot" aria-expanded={projectSnapshot === "floating"} disabled={!engagement} onClick={() => setProjectSnapshot(current => current === "floating" ? "closed" : "floating")}><LayoutDashboard size={18} aria-hidden="true" /></button>}<input ref={imageInputRef} className="sr-only" type="file" aria-label="Choose image attachments" accept="image/png,image/jpeg,image/webp" multiple onChange={(event) => void attachImages(event)} />{api && engagement && <ChatAttachments key={engagement.id} api={api} projectId={engagement.id} onAttach={request => requestChatContext(request, view === "browser" ? "browser" : "chat")} onImages={() => imageInputRef.current?.click()} onChooseImageRuntime={() => setAssistantSettingsOpen(true)} imagesSupported={imageInputEnabled} imagesBusy={composerBusy} />}</div><div className="chat-composer-turn-actions">{canStopAndSend && draft.trim() && <button className="button quiet chat-composer-send-now" type="button" disabled={harnessControlBusy} aria-label="Send now" aria-keyshortcuts={sendNowShortcutLabel() === "⌘↵" ? "Meta+Enter" : "Control+Enter"} title={`Stop the current response and send this now (${sendNowShortcutLabel()})`} onClick={() => void stopAndSend()}><Send size={15} aria-hidden="true" /><span className="chat-composer-send-now-label">Send now</span></button>}{canSteerCurrentHarness && draft.trim() && <button className="button primary square chat-composer-submit" type="submit" disabled={harnessControlBusy} aria-label="Guide current turn" title="Guide the current turn (↵)"><Send size={16} /></button>}{(queueMode || canSteerCurrentHarness) && draft.trim() && <button className={`button ${canSteerCurrentHarness ? "quiet" : "primary"} chat-composer-send-now`} type="button" disabled={coreQueue.busy} onClick={() => void submit(undefined, undefined, {})} aria-label="Queue follow-up message" title={canSteerCurrentHarness ? "Send after the current turn" : "Send after the current response (↵)"}><ListTodo size={15} aria-hidden="true" /><span className="chat-composer-send-now-label">Queue</span></button>}{(sending || authoritativeProviderBusy || (runtimeKind === "provider" && Boolean(interruptedRecovery))) && <button className="button secondary square chat-composer-submit" type="button" aria-label="Stop response" disabled={runtimeKind === "harness" && selectedHarness?.capabilities?.interruption === false} title={runtimeKind === "harness" && selectedHarness?.capabilities?.interruption === false ? "This harness does not advertise turn interruption" : undefined} onClick={() => void stopCurrentResponse()}><Square size={15} /></button>}{sessionId && draft.trim() && !composerBusy && <button type="button" className="button quiet square chat-composer-submit" aria-label="Queue for later" title="Queue for later" disabled={coreQueue.busy} onClick={() => void submit(undefined, undefined, {paused: true})}><ListTodo size={18} aria-hidden="true" /></button>}{!composerBusy && activeChatHold && <button className="button primary chat-composer-send-now" type="button" disabled={!canReleaseAndSend} aria-label="Release and send" title="Release this chat from its hold, then send" onClick={() => void releaseAndSend()}><Play size={15} aria-hidden="true" /><span className="chat-composer-send-now-label">Release and send</span></button>}{!composerBusy && !activeChatHold && <button className="button primary square chat-composer-submit" type="submit" onPointerDown={(event) => { if (view === "browser") event.preventDefault(); }} disabled={!canSend} aria-label="Send message"><Send size={16} /></button>}</div></footer>{projectHold.held && <p className="chat-composer-hold-note" role="status">Sending works again when this project’s hold is released. Your draft is kept.</p>}
               </form>
               {showHarnessProgress && visibleHarnessProgress && <div className={`chat-harness-progress phase-${visibleHarnessProgress.phase}`} role="status" aria-live="polite"><span className={`status-dot ${visibleHarnessProgress.phase === "failed" || visibleHarnessProgress.phase === "status_unavailable" ? "unavailable" : "pending"}`} /><div>
                 <strong>{harnessPhaseLabel(visibleHarnessProgress.phase)}</strong><small>{visibleHarnessProgress.detail}</small>
@@ -7525,7 +7573,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
     const active = view === "chat" && activeToolId === tab.id;
     if (tab.kind === "terminal") return <Suspense fallback={<LoadingSurface label="Loading terminal" />}><ContainerTerminalPanel active={active} api={api} capturedBy={activeOperator?.id} engagementId={engagement.id} engagementName={engagement.name} onUploadEvidence={uploadEvidence} setupTerminalStatus={setupStatus?.terminal.status} setupTerminalDetail={setupStatus?.terminal.detail} /></Suspense>;
     if (tab.kind === "code") return renderCodeEditor(false, false, tab);
-    if (tab.kind === "notebook") return <NotebookPanel api={api} projectId={engagement.id} active={active} path={notebookPath} onPathChange={chooseNotebookPath} pinnedPath={activeChatSession?.notebookPath} onPin={sessionId ? pinNotebook : undefined} onProjectSettings={() => openSetting?.(settingCatalogEntry("settings.network-scope"))} />;
+    if (tab.kind === "notebook") return <Suspense fallback={<LoadingSurface label="Loading notebook" />}><NotebookPanel api={api} projectId={engagement.id} active={active} path={notebookPath} onPathChange={chooseNotebookPath} pinnedPath={activeChatSession?.notebookPath} onPin={sessionId ? pinNotebook : undefined} onProjectSettings={() => openSetting?.(settingCatalogEntry("settings.network-scope"))} /></Suspense>;
     if (tab.kind === "notes") return <NotesPanel key={`${engagement.id}:${sessionId}:${tab.id}`} panelSessionKey={`${engagement.id}:${sessionId}:${tab.id}`} api={api} engagementId={engagement.id} initialNotes={observations} initialNotesReady={resourceStatus.notes.state === "ready" || resourceStatus.notes.state === "empty"} initialNotesLoading={resourceStatus.notes.state === "loading"} evidenceOptions={evidenceLinkOptions} assetOptions={assetLinkOptions} linksLoading={resourceStatus.evidence.state === "loading" || resourceStatus.assets.state === "loading"} providers={providers} harnesses={harnesses} initialDraft={active ? noteDraft : undefined} onInitialDraftConsumed={clearNoteDraft} createObservation={createObservation} updateObservation={updateObservation} deleteObservation={deleteObservation} onAskNebula={requestNebulaDraft} />;
     if (tab.kind === "details") return <div className="side-tool-details"><WorkingContextPanel hasSession={Boolean(sessionId)} loading={contextStatusLoading} error={contextStatusError || undefined} status={activeContextStatus} onRetry={() => setContextRefreshKey(value => value + 1)} />{sessionId && <ChatResults key={sessionId} api={api} sessionId={sessionId} onMessage={openDrawerMessage} onAttach={request => requestChatContext(request, "chat")} />}</div>;
     if (tab.kind === "assistance") return <div className="side-tool-assistance"><PostToolAssistant api={api} engagementId={engagement.id} providers={providers} harnesses={harnesses} onRun={setRunCandidate} triggerVariant="panel" /></div>;
@@ -7725,9 +7773,9 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, embeddedSideChat =
             </>}
 
           </div>}
-          {!shellOnly && api && engagement && <div ref={(element) => { if (sideView === "notebook") sideSize.panelRef.current = element; }} id="chat-side-notebook" role={chatSideVisible && sideView === "notebook" ? "region" : undefined} aria-label={chatSideVisible && sideView === "notebook" ? "Notebook beside chat" : undefined} className={`persistent-notebook${chatSideVisible && sideView === "notebook" ? " chat-companion-panel" : ""}`} style={chatSideVisible && sideView === "notebook" && !compact ? sideSize.panelStyle : undefined} hidden={view !== "notebook" && !(chatSideVisible && sideView === "notebook")}>
+          {!shellOnly && api && engagement && (notebookRequested || mountedNotebookProjectId === engagement.id) && <div ref={(element) => { if (sideView === "notebook") sideSize.panelRef.current = element; }} id="chat-side-notebook" role={chatSideVisible && sideView === "notebook" ? "region" : undefined} aria-label={chatSideVisible && sideView === "notebook" ? "Notebook beside chat" : undefined} className={`persistent-notebook${chatSideVisible && sideView === "notebook" ? " chat-companion-panel" : ""}`} style={chatSideVisible && sideView === "notebook" && !compact ? sideSize.panelStyle : undefined} hidden={view !== "notebook" && !(chatSideVisible && sideView === "notebook")}>
             {chatSideVisible && sideView === "notebook" && <header className="chat-companion-header">{!compact && !companionExpanded && sideSize.resizeHandle}<strong>Notebook</strong><button className="icon-button subtle" type="button" aria-label="Open Notebook tab" title="Open Notebook tab" onClick={() => setView("notebook")}><Maximize2 size={16} /></button><button className="icon-button subtle" type="button" aria-label="Hide Notebook" title="Hide Notebook" onClick={() => setSideView(undefined)}><X size={16} /></button></header>}
-            <NotebookPanel api={api} projectId={engagement.id} active={view === "notebook" || (chatSideVisible && sideView === "notebook")} path={notebookPath} onPathChange={chooseNotebookPath} pinnedPath={activeChatSession?.notebookPath} onPin={sessionId ? pinNotebook : undefined} onProjectSettings={() => openSetting?.(settingCatalogEntry("settings.network-scope"))} />
+            <Suspense fallback={<LoadingSurface label="Loading notebook" />}><NotebookPanel api={api} projectId={engagement.id} active={view === "notebook" || (chatSideVisible && sideView === "notebook")} path={notebookPath} onPathChange={chooseNotebookPath} pinnedPath={activeChatSession?.notebookPath} onPin={sessionId ? pinNotebook : undefined} onProjectSettings={() => openSetting?.(settingCatalogEntry("settings.network-scope"))} /></Suspense>
           </div>}
           {!shellOnly && api && engagement && <div ref={(element) => { if (sideView === "browser") sideSize.panelRef.current = element; }} id="chat-side-browser" role={chatSideVisible && sideView === "browser" ? "region" : undefined} aria-label={chatSideVisible && sideView === "browser" ? "Browser beside chat" : undefined} className={`persistent-browser integrated-browser-layout${browserAssistantOpen && view === "browser" ? " assistant-open" : ""}${chatSideVisible && sideView === "browser" ? " chat-companion-panel" : ""}`} style={chatSideVisible && sideView === "browser" ? sideSize.panelStyle : undefined} hidden={view !== "browser" && !(chatSideVisible && sideView === "browser")}>
             {chatSideVisible && sideView === "browser" && <header className="chat-companion-header">{!companionExpanded && sideSize.resizeHandle}<strong>Browser</strong><button className="icon-button subtle" type="button" aria-label={companionExpanded ? "Return Browser to side" : "Expand Browser in chat"} title={companionExpanded ? "Return Browser to side" : "Expand Browser in chat"} onClick={() => setCompanionExpanded(!companionExpanded)}>{companionExpanded ? <Minimize2 size={16} /> : <Maximize2 size={16} />}</button><button className="icon-button subtle" type="button" aria-label="Hide Browser" title="Hide Browser" onClick={() => setSideView(undefined)}><X size={16} /></button></header>}

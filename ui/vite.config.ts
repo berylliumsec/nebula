@@ -12,11 +12,22 @@ const uiBuild = {
   dirty: Boolean(execFileSync("git", ["status", "--porcelain"], {encoding: "utf8"}).trim()),
 };
 
+let preloadPairedWorkbench = false;
 const backendHost = process.env.NEBULA_DEV_BACKEND ?? "http://127.0.0.1:8765";
 
 export default defineConfig({
   resolve: {alias: {"lucide-react": path.resolve(import.meta.dirname, "src/icons/index.ts")}},
   plugins: [react(), {
+    name: "nebula-workbench-entry",
+    configResolved(config) {
+      preloadPairedWorkbench = !config.env.VITE_NEBULA_API_URL && !config.env.VITE_NEBULA_API_TOKEN;
+    },
+    transformIndexHtml() {
+      if (preloadPairedWorkbench) {
+        return [{tag: "script", attrs: {src: "/workbench-browser-entry.js", async: true}, injectTo: "head-prepend"}];
+      }
+    },
+  }, {
     name: "nebula-build-identity",
     enforce: "post",
     generateBundle: {order: "post", handler(_options, bundle) {

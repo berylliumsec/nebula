@@ -9,7 +9,7 @@ export interface ChatBookmark { message_id: string; active: boolean; revision: n
 export interface ChatSearchHit { message_id: string; session_id: string; title: string; role: string; excerpt: string; sequence: number }
 export interface ChatSearchPage { items: ChatSearchHit[]; next_offset: number | null }
 
-export function useChatNavigation(api: ApiClient | undefined, projectId: string | undefined, sessionId: string) {
+export function useChatNavigation(api: ApiClient | undefined, projectId: string | undefined, sessionId: string, readReady = true) {
   const [bookmarks, setBookmarks] = useState<ChatBookmark[]>([]);
   const [error, setError] = useState<string>();
   const [refresh, setRefresh] = useState(0);
@@ -27,7 +27,9 @@ export function useChatNavigation(api: ApiClient | undefined, projectId: string 
   useEffect(() => {
     setBookmarks([]);
     setRuntimeWait(0);
-    if (!api || !sessionId) return;
+  }, [api, sessionId, refresh]);
+  useEffect(() => {
+    if (!api || !sessionId || !readReady) return;
     const controller = new AbortController();
     void api.request<ChatBookmark[]>(`chat/sessions/${encodeURIComponent(sessionId)}/bookmarks`, {signal: controller.signal}).then(items => {
       if (controller.signal.aborted) return;
@@ -41,7 +43,7 @@ export function useChatNavigation(api: ApiClient | undefined, projectId: string 
       setError(e instanceof Error ? e.message : "Bookmarks could not be loaded.");
     });
     return () => controller.abort();
-  }, [api, sessionId, refresh]);
+  }, [api, sessionId, refresh, readReady]);
   const toggleBookmark = async (messageId: string) => {
     if (!api || !sessionId) return;
     const current = bookmarks.find(item => item.message_id === messageId);

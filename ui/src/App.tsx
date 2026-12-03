@@ -1,5 +1,5 @@
-import { lazy, Suspense, useEffect, type ReactNode } from "react";
-import { Link, Navigate, Outlet, Route, Routes, useLocation, useParams } from "react-router-dom";
+import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
+import { Link, matchPath, Navigate, Outlet, Route, Routes, useLocation, useParams } from "react-router-dom";
 import { AppShell } from "./components/AppShell";
 import { projectRoot, projectSurface, type ProjectSurface } from "./resourceRoutes";
 import { rememberedProjectId, useWorkspace } from "./state/WorkspaceContext";
@@ -8,8 +8,14 @@ import { isNebulaShell } from "./hooks/useCompactLayout";
 import { shellButlerPath } from "./components/shellPaths";
 import { MemoryBudgetSettings } from "./components/MemoryBudgetSettings";
 import { NavigationContinuity } from "./state/NavigationContinuityBoundary";
+import { startWorkbenchEntry, type WorkbenchEntryRead } from "./api/workbenchEntry";
 
-const SessionsPage = lazy(() => import("./pages/SessionsPage").then((module) => ({ default: module.SessionsPage })));
+let loadedSessionsPage: typeof import("./pages/SessionsPage").SessionsPage | undefined;
+const loadSessionsPage = () => import("./pages/SessionsPage").then((module) => {
+  loadedSessionsPage = module.SessionsPage;
+  return { default: loadedSessionsPage };
+});
+const SessionsPage = lazy(loadSessionsPage);
 const FindingsPage = lazy(() => import("./pages/FindingsPage").then((module) => ({ default: module.FindingsPage })));
 const ProjectPage = lazy(() => import("./pages/ProjectPage").then((module) => ({ default: module.ProjectPage })));
 const WorkPage = lazy(() => import("./pages/WorkPage").then((module) => ({ default: module.WorkPage })));
@@ -102,7 +108,10 @@ function RetiredModelRedirect() {
   return <Navigate to={`${projectSurface(projectId, "workbench")}?view=chat`} replace />;
 }
 
-function WorkbenchRoute() {
+function WorkbenchRoute({ entry }: { entry?: WorkbenchEntryRead }) {
+  // Use the completed preload without a Suspense pass. Keep the component
+  // identity stable if the route initially needed the lazy loader.
+  const Page = useRef(loadedSessionsPage ?? SessionsPage).current;
   const location = useLocation();
   const params = new URLSearchParams(location.search);
   if (isNebulaShell() && (params.get("view") !== "chat" || params.has("side") || params.has("sideChat") || params.has("companion"))) {
@@ -119,7 +128,7 @@ function WorkbenchRoute() {
     for (const key of ["object", "edge", "category", "query"]) params.delete(key);
     return <Navigate to={`${location.pathname}?${params}`} replace />;
   }
-  return <SessionsPage />;
+  return <Page entry={entry} />;
 }
 
 function AssistantShellLanding() {
@@ -137,8 +146,37 @@ function ShellProjectRedirect() {
   return <Navigate to={shellButlerPath(projectId)} replace />;
 }
 
+function useWorkbenchEntry() {
+  const { api } = useWorkspace();
+  const location = useLocation();
+  const initialLocation = useRef(location).current;
+  const [entry, setEntry] = useState<WorkbenchEntryRead>();
+  const activeEntry = location === initialLocation;
+  const projectId = matchPath("/projects/:projectId/workbench", initialLocation.pathname)?.params.projectId;
+  const params = new URLSearchParams(initialLocation.search);
+  const sessionId = params.get("session");
+  const initialChat = !isNebulaShell() && activeEntry && params.get("view") === "chat";
+
+  useEffect(() => {
+    if (!initialChat || !projectId || !sessionId) return;
+    // Start downloading the Workbench while the project boundary resolves.
+    // React's normal route loader owns any import error.
+    void loadSessionsPage().catch(() => undefined);
+  }, [initialChat, projectId, sessionId]);
+
+  useEffect(() => {
+    if (!api || !initialChat || !projectId || !sessionId) return;
+    const controller = new AbortController();
+    setEntry(startWorkbenchEntry(api, projectId, sessionId, controller.signal));
+    return () => controller.abort();
+  }, [api, initialChat, projectId, sessionId]);
+
+  return initialChat && entry?.api === api ? entry : undefined;
+}
+
 export function App() {
   const { api, health, reconnect } = useWorkspace();
+  const entry = useWorkbenchEntry();
   const location = useLocation();
   // A start or restart is not a hold: keep the workspace's reconnect handling
   // and send the operator to memory settings only when admission was refused.
@@ -154,10 +192,10 @@ export function App() {
     <button className="button quiet" type="button" onClick={reconnect}>Check workspace availability</button>
     {location.pathname === "/settings" && <MemoryBudgetSettings api={api} />}
   </main>;
-  return <NavigationContinuity><ApplicationRoutes /></NavigationContinuity>;
+  return <NavigationContinuity><ApplicationRoutes entry={entry} /></NavigationContinuity>;
 }
 
-function ApplicationRoutes() {
+function ApplicationRoutes({ entry }: { entry?: WorkbenchEntryRead }) {
   if (isNebulaShell()) return <Routes><Route element={<AppShell />}>
     <Route path="butler" element={route(<ButlerModePage />)} />
     <Route path="projects/:projectId" element={<CanonicalProjectBoundary />}>
@@ -171,7 +209,7 @@ function ApplicationRoutes() {
   return <Routes><Route element={<AppShell />}>
     <Route path="projects/:projectId" element={<CanonicalProjectBoundary />}>
       <Route index element={route(<ProjectPage canonicalView="overview" />)} />
-      <Route path="workbench" element={route(<WorkbenchRoute />)} />
+      <Route path="workbench" element={route(<WorkbenchRoute entry={entry} />)} />
       <Route path="work/:itemId?" element={route(<ProjectPage canonicalView="work" />)} />
       <Route path="assets/:resourceId?" element={route(<ProjectPage canonicalView="assets" />)} />
       <Route path="evidence/:resourceId?" element={route(<ProjectPage canonicalView="evidence" />)} />

@@ -25,7 +25,7 @@ function validateQueue(value: ChatQueue): ChatQueue {
   if (!value || !Array.isArray(value.items) || typeof value.revision !== "number" || typeof value.paused !== "boolean") throw new Error("Core returned an unsupported queue response");
   return value;
 }
-export function useChatQueue(api: ApiClient | undefined, sessionId: string) {
+export function useChatQueue(api: ApiClient | undefined, sessionId: string, readReady = true) {
   const [queue, setQueue] = useState<ChatQueue>();
   const current = useRef<ChatQueue | undefined>(undefined);
   // A failed edit stays until the operator acts; a failed read clears when a later read succeeds.
@@ -57,9 +57,12 @@ export function useChatQueue(api: ApiClient | undefined, sessionId: string) {
   const pollRef = useRef<VisiblePoll | undefined>(undefined);
   useProjectRuntimeRecovery(api, runtimeWait, () => { setRuntimeWait(0); pollRef.current?.poke(); });
   useEffect(() => {
-    let disposed = false; const controller = new AbortController();
     current.current = undefined; setQueue(undefined); setError(undefined); setReadError(undefined); setRuntimeWait(0); pending.current = undefined;
-    if (!api || !sessionId) return;
+  }, [api, sessionId, setReadError]);
+  useEffect(() => {
+    if (!api || !sessionId || !readReady) return;
+    let disposed = false;
+    const controller = new AbortController();
     // Core answers 304 while the queue is unchanged, and an unchanged queue
     // keeps its identity, so an idle poll re-renders nothing.
     let etag: string | undefined;
@@ -91,7 +94,7 @@ export function useChatQueue(api: ApiClient | undefined, sessionId: string) {
       },
     });
     return () => {disposed = true; controller.abort(); pollRef.current = undefined;};
-  }, [api, sessionId, path]);
+  }, [api, sessionId, path, readReady, setReadError]);
   const mutate = async (body: Record<string, unknown>) => {
     if (!api || !sessionId || locked.current) return false;
     locked.current = true; setBusy(true); setError(undefined);

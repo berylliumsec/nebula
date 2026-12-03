@@ -3935,6 +3935,14 @@
       "count": 1
     },
     {
+      "key": "ui/src/api/workbenchEntry.ts::getWorkbenchChat",
+      "count": 1
+    },
+    {
+      "key": "ui/src/api/workbenchEntry.ts::listChatMessages",
+      "count": 1
+    },
+    {
       "key": "ui/src/components/AIWritingDialog.tsx::transformWriting",
       "count": 1
     },
@@ -5712,11 +5720,11 @@
     },
     {
       "key": "ui/src/pages/SessionsPage.tsx::getChatSession",
-      "count": 14
+      "count": 15
     },
     {
       "key": "ui/src/pages/SessionsPage.tsx::getChatTaskPlans",
-      "count": 2
+      "count": 1
     },
     {
       "key": "ui/src/pages/SessionsPage.tsx::getContinuityScope",
@@ -5764,7 +5772,7 @@
     },
     {
       "key": "ui/src/pages/SessionsPage.tsx::listChatMessages",
-      "count": 3
+      "count": 2
     },
     {
       "key": "ui/src/pages/SessionsPage.tsx::listChatSessionActivityIfChanged",
