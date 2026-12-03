@@ -9846,6 +9846,16 @@ export class ApiClient {
     return this.request<WireChatSession>(`chat-sessions/${encodeURIComponent(sessionId)}`, {signal}).then(mapChatSession);
   }
 
+  getWorkbenchChat(projectId: string, sessionId: string, signal?: AbortSignal) {
+    return this.request<{session: WireChatSession; messages: WirePersistedChatMessage[]}>(
+      `engagements/${encodeURIComponent(projectId)}/chat-sessions/${encodeURIComponent(sessionId)}/workbench`,
+      {signal},
+    ).then(({session, messages}) => ({
+      session: mapChatSession(session),
+      messages: messages.map(mapPersistedChatMessage),
+    }));
+  }
+
   listConversationSideChats(sessionId: string, signal?: AbortSignal): Promise<ChatSessionSummary[]> {
     return this.request<WireChatSession[]>(`chat/sessions/${encodeURIComponent(sessionId)}/side-chats`, {signal})
       .then((items) => items.map(mapChatSession));
