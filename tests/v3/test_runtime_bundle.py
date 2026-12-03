@@ -175,7 +175,7 @@ def test_compatibility_reviews_the_storage_open_row_indexes():
     # 0062 and 0063 add expression lookups over the same stored payloads.
     compatibility = runtime_bundle.load_compatibility()
 
-    assert compatibility["migration_head"] == "0063_context_snapshot_latest"
+    assert compatibility["migration_head"] == "0064_trim_redundant_indexes"
     assert compatibility["schema_family"] == 5
     assert compatibility["schema_min"] == 5
     assert compatibility["schema_max"] == 5

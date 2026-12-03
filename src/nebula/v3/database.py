@@ -628,27 +628,10 @@ class EntityRow(Base):
             "id",
         ),
         Index(
-            "ix_entities_artifact_tool_call_created",
-            "kind",
-            "engagement_id",
-            "artifact_tool_call_id",
-            "created_at",
-            "id",
-        ),
-        Index(
             "ix_entities_tool_call_recovery_created",
             "kind",
             "tool_call_status",
             "tool_call_origin",
-            "created_at",
-            "id",
-        ),
-        Index(
-            "ix_entities_tool_call_turn_status_created",
-            "kind",
-            "tool_call_harness_turn_id",
-            "engagement_id",
-            "tool_call_status",
             "created_at",
             "id",
         ),
@@ -750,6 +733,39 @@ class EntityRow(Base):
         DateTime(timezone=True), nullable=False
     )
 
+
+# PostgreSQL indexes linked records only. SQLite keeps its original lookups.
+for _full_name, _partial_name, _nonnull, _keys in (
+    (
+        "ix_entities_artifact_tool_call_created",
+        "ix_entities_linked_artifact_created",
+        EntityRow.artifact_tool_call_id,
+        (
+            EntityRow.kind,
+            EntityRow.engagement_id,
+            EntityRow.artifact_tool_call_id,
+            EntityRow.created_at,
+            EntityRow.id,
+        ),
+    ),
+    (
+        "ix_entities_tool_call_turn_status_created",
+        "ix_entities_linked_harness_call_created",
+        EntityRow.tool_call_harness_turn_id,
+        (
+            EntityRow.kind,
+            EntityRow.tool_call_harness_turn_id,
+            EntityRow.engagement_id,
+            EntityRow.tool_call_status,
+            EntityRow.created_at,
+            EntityRow.id,
+        ),
+    ),
+):
+    Index(_full_name, *_keys).ddl_if(dialect="sqlite")
+    Index(_partial_name, *_keys, postgresql_where=_nonnull.is_not(None)).ddl_if(
+        dialect="postgresql"
+    )
 
 # Keep ORM metadata aligned with the additive lookup migrations.
 Index(
@@ -981,7 +997,6 @@ class RunEventRow(Base):
     __table_args__ = (
         UniqueConstraint("run_id", "sequence", name="uq_run_events_sequence"),
         UniqueConstraint("run_id", "idempotency_key", name="uq_run_events_idempotency"),
-        Index("ix_run_events_replay", "run_id", "sequence"),
     )
 
     id: Mapped[str] = mapped_column(String(200), primary_key=True)
@@ -1007,7 +1022,6 @@ class OperationEventRow(Base):
             "idempotency_key",
             name="uq_operation_events_idempotency",
         ),
-        Index("ix_operation_events_replay", "operation_id", "sequence"),
         Index("ix_operation_events_engagement_time", "engagement_id", "occurred_at"),
     )
 
@@ -1048,7 +1062,6 @@ class ChatTurnStepEventRow(Base):
         UniqueConstraint(
             "turn_id", "idempotency_key", name="uq_chat_turn_steps_idempotency"
         ),
-        Index("ix_chat_turn_steps_replay", "turn_id", "sequence"),
         Index("ix_chat_turn_steps_step", "turn_id", "step", "sequence"),
     )
 
@@ -1074,7 +1087,6 @@ class ChatTurnCheckpointRow(Base):
         UniqueConstraint(
             "turn_id", "through_step", name="uq_chat_turn_checkpoint_boundary"
         ),
-        Index("ix_chat_turn_checkpoints_latest", "turn_id", "through_step"),
     )
 
     id: Mapped[str] = mapped_column(String(200), primary_key=True)
