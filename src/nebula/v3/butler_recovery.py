@@ -726,12 +726,7 @@ class ButlerRecoveryAgent:
             raise ButlerInstructionsError(
                 "Nebula-wide BUTLER.md changed; wait for the next scheduled check"
             )
-        frame = (
-            _SCHEDULED_FRAME
-            if check_instructions_mode() == "butler_md"
-            else _GLOBAL_INSTRUCTIONS
-        )
-        return _with_butler_md(frame, loaded.text)
+        return _with_butler_md(_SCHEDULED_FRAME, loaded.text)
 
     def _event_instructions(self) -> str:
         """What an event-fired check is told: Core's prompt or BUTLER.md."""
@@ -1329,6 +1324,51 @@ class ButlerRecoveryAgent:
             expected_revision=current.revision,
         )
 
+    async def _scheduled_goal(self, case: ButlerRecoveryCase, session: ChatSession) -> ChatGoal:
+        """Give one scheduled check a durable goal in its own check conversation."""
+
+        from .chat_goals import ChatGoalService, GoalCreate, GoalWrite
+
+        goals = ChatGoalService(self.store, self.harness_runtime)
+        try:
+            goal = await goals.get(session.id)
+        except NotFoundError:
+            goal = await goals.create(
+                session.id,
+                GoalCreate(
+                    objective=(
+                        "Perform this Nebula-wide scheduled Butler check under the "
+                        "pinned operator BUTLER.md mandate. Finish the due work, "
+                        "verify Core results, and report remaining blockers."
+                    ),
+                    completion_criteria=[
+                        "Read every page of the Act project and open-goal roster.",
+                        "Perform the due checks and actions in the pinned BUTLER.md; "
+                        "verify each claimed change against saved state.",
+                        "Report completed work, unresolved blockers, and evidence. "
+                        "Call goal.complete only after the check is complete.",
+                    ],
+                    resume_instruction=(
+                        "Continue this scheduled Butler check under the same "
+                        "pinned BUTLER.md. Finish its remaining work and call "
+                        "goal.complete with concrete evidence when done."
+                    ),
+                ),
+            )
+            goal = await self.store.update(
+                ChatGoal,
+                goal.id,
+                {"metadata": {**goal.metadata, "butler_check_case_id": case.id}},
+                expected_revision=goal.revision,
+            )
+        if goal.metadata.get("butler_check_case_id") != case.id:
+            raise ValueError("Butler check goal belongs to another case")
+        if goal.status == ChatGoalStatus.DRAFT:
+            goal = await goals.write(
+                session.id, GoalWrite(expected_revision=goal.revision, action="start")
+            )
+        return goal
+
     async def run(
         self, case: ButlerRecoveryCase, *, resume: bool = False
     ) -> tuple[str, ChatBackend, str, str, str | None]:
@@ -1373,7 +1413,8 @@ class ButlerRecoveryAgent:
     ) -> tuple[str, ChatBackend, str, str, str | None]:
         from .chat import ChatCompletionRequest, ChatRequestMessage
 
-        if resume:
+        scheduled = case.signal == "butler.global_periodic_check"
+        if resume and not scheduled:
             return await self._wait_for_turn(case, case.investigation_turn_ids[-1])
         parent = await self._butler_session(case.engagement_id)
         # An unattended investigation delegates only on an explicit choice.
@@ -1416,6 +1457,7 @@ class ButlerRecoveryAgent:
             # The roster's privacy follows the account that actually runs.
             local = profile.privacy.local_only
         session = await self._case_session(case, parent, config)
+        check_goal = await self._scheduled_goal(case, session) if scheduled else None
         packet = await self._packet(case, runtime_local=local)
         instructions = (
             ((await self._global_instructions(case)) or self._event_instructions())
@@ -1499,7 +1541,9 @@ class ButlerRecoveryAgent:
             assert isinstance(profile, HarnessProfile)
 
             async def start(
-                runtime: HarnessProfile, children: dict[str, Any] | None
+                runtime: HarnessProfile,
+                children: dict[str, Any] | None,
+                prompt: str = packet,
             ) -> tuple[ChatTurn, str]:
                 _, started, harness_turn = await self.harness_runtime.prepare_chat(
                     engagement_id=case.engagement_id,
@@ -1508,8 +1552,13 @@ class ButlerRecoveryAgent:
                     chat_session_id=session.id,
                     harness_session_id=None,
                     mcp_server_ids=[],
-                    prompt=packet,
-                    runtime_context=instructions,
+                    prompt=prompt,
+                    goal_id=check_goal.id if check_goal else None,
+                    runtime_context=(
+                        await self._global_instructions(case)
+                        if scheduled
+                        else instructions
+                    ),
                     control_assistant=True,
                     butler_initiated=True,
                     butler_recovery_case_id=case.id,
@@ -1532,31 +1581,45 @@ class ButlerRecoveryAgent:
                     raise
                 return started, harness_turn.id
 
-            turn, harness_turn_id = await start(profile, child_setting)
+            if resume:
+                turn = await self.store.get(ChatTurn, case.investigation_turn_ids[-1])
+                harness_turn_id = turn.harness_turn_id or ""
+            else:
+                turn, harness_turn_id = await start(profile, child_setting)
             try:
-                return await self._wait_for_turn(case, turn.id)
+                result = await self._wait_for_turn(case, turn.id)
             except ValueError:
                 fallback = await self._fallback_after_rate_limit(
                     case, profile, model, config, harness_turn_id
                 )
                 if fallback is None:
                     raise
-            if child_setting is not None and (
-                child_setting["harness_profile_id"] == profile.id
-            ):
-                # Children on the spent account would hit the same limit.
-                child_setting = (
-                    {**child_setting, "harness_profile_id": fallback.id}
-                    if child_setting["model"] in fallback.capabilities.models
-                    else None
+                if child_setting is not None and (
+                    child_setting["harness_profile_id"] == profile.id
+                ):
+                    # Children on the spent account would hit the same limit.
+                    child_setting = (
+                        {**child_setting, "harness_profile_id": fallback.id}
+                        if child_setting["model"] in fallback.capabilities.models
+                        else None
+                    )
+                turn, _ = await start(fallback, child_setting)
+                result = await self._wait_for_turn(case, turn.id)
+                profile = fallback
+            if scheduled:
+                return await self._continue_scheduled_goal(
+                    case,
+                    result,
+                    lambda prompt: start(profile, child_setting, prompt),
                 )
-            turn, _ = await start(fallback, child_setting)
+            return result
         else:
             request = ChatCompletionRequest(
                 engagement_id=case.engagement_id,
                 session_id=session.id,
                 provider_id=profile_id,
                 model=model,
+                goal_id=check_goal.id if check_goal else None,
                 control_assistant=True,
                 butler_initiated=True,
                 messages=[ChatRequestMessage(role=ChatRole.USER, content=packet)],
@@ -1574,14 +1637,89 @@ class ButlerRecoveryAgent:
             )
             request._butler_recovery_case_id = case.id
             request._butler_recovery_instructions = instructions
-            prepared = await chat.prepare_async(request)
-            prepared_turn = prepared.turn
-            if prepared_turn is None:
-                raise ValueError("Background investigation requires a durable turn")
-            turn = prepared_turn
-            await self._record_investigation_turn(case.id, turn)
-            await chat.start_provider_turn(prepared)
-        return await self._wait_for_turn(case, turn.id)
+
+            async def start_provider(prompt: str) -> tuple[ChatTurn, str]:
+                request.messages = [ChatRequestMessage(role=ChatRole.USER, content=prompt)]
+                if scheduled:
+                    request._butler_recovery_instructions = await self._global_instructions(case)
+                prepared = await chat.prepare_async(request)
+                prepared_turn = prepared.turn
+                if prepared_turn is None:
+                    raise ValueError("Background investigation requires a durable turn")
+                await self._record_investigation_turn(case.id, prepared_turn)
+                await chat.start_provider_turn(prepared)
+                return prepared_turn, ""
+
+            turn = (
+                await self.store.get(ChatTurn, case.investigation_turn_ids[-1])
+                if resume
+                else (await start_provider(packet))[0]
+            )
+            result = await self._wait_for_turn(case, turn.id)
+            if scheduled:
+                return await self._continue_scheduled_goal(case, result, start_provider)
+            return result
+
+    async def _continue_scheduled_goal(
+        self,
+        case: ButlerRecoveryCase,
+        result: tuple[str, ChatBackend, str, str, str | None],
+        start: Callable[[str], Any],
+    ) -> tuple[str, ChatBackend, str, str, str | None]:
+        """Keep the case open across turns until its check goal settles."""
+
+        from .chat_goals import ChatGoalService
+
+        current = await self.store.get(ButlerRecoveryCase, case.id)
+        if current.investigation_session_id is None:
+            raise ValueError("Scheduled check has no investigation session")
+        goals = ChatGoalService(self.store, self.harness_runtime)
+        while (await goals.get(current.investigation_session_id)).status == ChatGoalStatus.RUNNING:
+            await self._global_instructions(case)
+            started, _ = await start(
+                "Continue the scheduled Butler check under the pinned BUTLER.md. "
+                "Finish the remaining work. A final reply does not complete "
+                "this goal; call goal.complete with evidence when all criteria are met."
+            )
+            result = await self._wait_for_turn(case, started.id)
+        return result
+
+    async def pause_scheduled_goal(self, case: ButlerRecoveryCase, reason: str) -> None:
+        """Settle a check goal when its case ends without completing."""
+
+        if case.signal != "butler.global_periodic_check":
+            return
+        current = await self.store.get(ButlerRecoveryCase, case.id)
+        if current.investigation_session_id is None:
+            return
+        goal = await self.store.find_entity(
+            ChatGoal, "session_id", current.investigation_session_id
+        )
+        if (
+            goal is None
+            or goal.metadata.get("butler_check_case_id") != case.id
+            or goal.status != ChatGoalStatus.RUNNING
+        ):
+            return
+        from .chat_goals import ChatGoalService, GoalWrite
+
+        try:
+            await ChatGoalService(self.store, self.harness_runtime).write(
+                goal.session_id,
+                GoalWrite(
+                    expected_revision=goal.revision,
+                    action="pause",
+                    reason=reason[:2000],
+                ),
+            )
+        except Exception as exc:
+            record_caught_exception(
+                "butler",
+                "butler.check_goal.pause_failed",
+                "A closed scheduled check left its goal running.",
+                exc,
+                stage="recovery",
+            )
 
     async def _wait_for_turn(
         self, case: ButlerRecoveryCase, turn_id: str
@@ -1732,7 +1870,11 @@ class ButlerRecoveryService:
         running = 0
         waiting = 0
         async for goal in self.store.iter_readable_entities(ChatGoal):
-            if goal.engagement_id not in project_ids or goal.parent_goal_id:
+            if (
+                goal.engagement_id not in project_ids
+                or goal.parent_goal_id
+                or goal.metadata.get("butler_check_case_id")
+            ):
                 continue
             if goal.status == ChatGoalStatus.RUNNING:
                 running += 1
@@ -1949,8 +2091,34 @@ class ButlerRecoveryService:
             {"signal": signal, "status": list(statuses)},
             engagement_id=engagement_id,
         ):
-            if case.id != exclude_id and case.updated_at >= cutoff:
+            if case.id == exclude_id:
+                continue
+            if case.updated_at >= cutoff:
                 return case
+            if case.investigation_session_id:
+                goal = await self.store.find_entity(
+                    ChatGoal, "session_id", case.investigation_session_id
+                )
+                if (
+                    goal is not None
+                    and goal.metadata.get("butler_check_case_id") == case.id
+                    and goal.status == ChatGoalStatus.RUNNING
+                ):
+                    # An active goal owns this scheduled check even after the
+                    # old open-case timeout; do not start an overlapping check.
+                    return case
+        if signal == "butler.global_periodic_check":
+            for goal in await self.store.find_entities(
+                ChatGoal,
+                {"status": ChatGoalStatus.RUNNING.value},
+                engagement_id=engagement_id,
+            ):
+                case_id = goal.metadata.get("butler_check_case_id")
+                if not isinstance(case_id, str) or case_id == exclude_id:
+                    continue
+                case = await self.store.find_entity(ButlerRecoveryCase, "id", case_id)
+                if case is not None and case.signal == signal:
+                    return case
         return None
 
     async def _scheduled_check_running(self, case: ButlerRecoveryCase) -> bool:
@@ -2540,6 +2708,13 @@ class ButlerRecoveryService:
             changes,
             expected_revision=case.revision,
         )
+        if (
+            updated.status in {"resolved", "uncertain", "needs_attention", "cancelled"}
+            and isinstance(self.agent, ButlerRecoveryAgent)
+        ):
+            await self.agent.pause_scheduled_goal(
+                updated, "The scheduled Butler check case closed before its goal completed."
+            )
         if updated.finished_at is None or updated.summary_post is not None:
             return updated
         from .butler_check_summary import TERMINAL_STATUSES, publish_check_summary
@@ -3360,6 +3535,14 @@ class ButlerRecoveryService:
             )
             return
         current = await self.store.get(ButlerRecoveryCase, case.id)
+        check_goal = (
+            await self.store.find_entity(
+                ChatGoal, "session_id", current.investigation_session_id
+            )
+            if case.signal == "butler.global_periodic_check"
+            and current.investigation_session_id
+            else None
+        )
         idle_goals = (
             (await self._global_idle_goal_count())
             if case.signal == "butler.global_periodic_check"
@@ -3398,6 +3581,7 @@ class ButlerRecoveryService:
             if (
                 case.signal == "butler.global_periodic_check"
                 and current.delivery_hold_reason == "active_turn_cannot_steer"
+                and (check_goal is None or check_goal.status == ChatGoalStatus.COMPLETED)
                 and not _applied_change(current.steps)
                 and not _possible_change(current.steps)
                 and not idle_goals
@@ -3426,6 +3610,26 @@ class ButlerRecoveryService:
         ):
             status = "cancelled"
             outcome = "Act authority changed during the investigation."
+            next_check = None
+        elif (
+            check_goal is not None
+            and check_goal.metadata.get("butler_check_case_id") == case.id
+            and check_goal.status != ChatGoalStatus.COMPLETED
+        ):
+            status = "needs_attention"
+            outcome = (
+                "Scheduled Butler check goal ended "
+                f"{check_goal.status.value} before completing the mandate. "
+                + (check_goal.blocked_reason or "Review its saved check conversation.")
+            )
+            next_check = None
+        elif (
+            check_goal is not None
+            and check_goal.metadata.get("butler_check_case_id") == case.id
+            and "check is incomplete" in summary.casefold()
+        ):
+            status = "needs_attention"
+            outcome = "Butler reported this check incomplete despite completing its goal."
             next_check = None
         elif case.signal == CLOSURE_REVIEW_SIGNAL:
             # Core alone says whether the held completion was settled: the
