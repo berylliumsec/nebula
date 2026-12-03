@@ -48,6 +48,23 @@ _current: ContextVar[tuple[PerformanceTelemetry, _Request | None] | None] = Cont
 )
 
 
+_SITE_OPERATION_FAMILIES = frozenset(
+    {"db.bulk.wait", "db.bulk.hold", "db.runtime_key.hold"}
+)
+# Keep measured hot paths visible even on workers that fill the general site
+# budget during startup. These code-defined labels never admit dynamic names.
+_RESERVED_SITE_OPERATIONS = frozenset(
+    f"{operation}.{site}"
+    for operation in _SITE_OPERATION_FAMILIES
+    for site in (
+        "chat_subagents.py:messages_for",
+        "butler_harness_resources.py:record_harness_rate_limit",
+        "harnesses.py:_persist_activity",
+        "chat.py:pending_turn",
+    )
+)
+
+
 class PerformanceTelemetry:
     """All-time counters plus recent bounded samples; owned by one Core DB."""
 
@@ -67,9 +84,11 @@ class PerformanceTelemetry:
         self._lock = threading.Lock()
         self._operations: dict[str, _Timing] = {}
         self._site_operations: dict[str, _Timing] = {}
+        self._reserved_sites: dict[str, _Timing] = {}
         self._slow: deque[dict[str, Any]] = deque(maxlen=self.max_slow)
         self._overflow = 0
         self._site_overflow = 0
+        self._site_overflow_by_operation: dict[str, tuple[int, float]] = {}
         self.database_snapshot: Callable[[], dict[str, Any]] | None = None
 
     @contextmanager
@@ -139,15 +158,28 @@ class PerformanceTelemetry:
                 # Site labels have their own budget and do not duplicate
                 # aggregate timings in request phases.
                 key = f"{operation}.{site[0]}"[:192]
-                if (
+                timings = self._site_operations
+                if key in _RESERVED_SITE_OPERATIONS:
+                    timings = self._reserved_sites
+                elif (
                     key not in self._site_operations
                     and len(self._site_operations) >= self.max_site_operations
                 ):
                     key = "db.call_site.other"
                     self._site_overflow += 1
-                timing = self._site_operations.get(key)
+                    operation_family = (
+                        operation if operation in _SITE_OPERATION_FAMILIES else "other"
+                    )
+                    count, milliseconds = self._site_overflow_by_operation.get(
+                        operation_family, (0, 0.0)
+                    )
+                    self._site_overflow_by_operation[operation_family] = (
+                        count + 1,
+                        milliseconds + duration_ms,
+                    )
+                timing = timings.get(key)
                 if timing is None:
-                    timing = self._site_operations[key] = _Timing()
+                    timing = timings[key] = _Timing()
                 timing.add(duration_ms, outcome)
             if (
                 request is not None
@@ -211,11 +243,13 @@ class PerformanceTelemetry:
                 for name, item in (
                     *self._operations.items(),
                     *self._site_operations.items(),
+                    *self._reserved_sites.items(),
                 )
             ]
             recent = list(reversed(self._slow))
             overflow = self._overflow
             site_overflow = self._site_overflow
+            site_overflow_by_operation = self._site_overflow_by_operation.copy()
         operations = []
         for name, count, errors, cancelled, total, maximum, samples in rows:
             ordered = sorted(samples)
@@ -233,6 +267,7 @@ class PerformanceTelemetry:
                     "p95_ms": round(ordered[math.ceil(len(ordered) * 0.95) - 1], 3),
                 }
             )
+        site_limit = self.max_site_operations + len(_RESERVED_SITE_OPERATIONS) + 1
         return {
             "schema": "nebula.performance/v1",
             "database_pool": self.database_snapshot()
@@ -240,14 +275,21 @@ class PerformanceTelemetry:
             else None,
             "uptime_seconds": round(time.perf_counter() - self._started, 3),
             "limits": {
-                "operations": self.max_operations + self.max_site_operations + 2,
-                "site_operations": self.max_site_operations + 1,
+                "operations": self.max_operations + site_limit + 1,
+                "site_operations": site_limit,
                 "samples_per_operation": 128,
                 "slow_records": self.max_slow,
                 "slow_ms": self.slow_ms,
             },
             "overflow_measurements": overflow,
             "overflow_site_measurements": site_overflow,
+            "overflow_site_by_operation": {
+                operation: {"count": count, "total_ms": round(milliseconds, 3)}
+                for operation, (
+                    count,
+                    milliseconds,
+                ) in site_overflow_by_operation.items()
+            },
             "operations": sorted(
                 operations, key=lambda item: item["total_ms"], reverse=True
             ),
