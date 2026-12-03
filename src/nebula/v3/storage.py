@@ -73,6 +73,7 @@ from .database import (
     ChatTurnStepEventRow,
     Database,
     EntityRow,
+    OpenContainerTerminalRow,
     OperationEventRow,
     ProjectOwnershipRow,
     ProviderTurnQueueRow,
@@ -4345,50 +4346,39 @@ class NebulaStore:
         async with self.database.session() as session:
             return int((await session.scalar(statement)) or 0)
 
-    async def unsettled_operation_events(
-        self, operation_kind: str, settled_event_type: str
-    ) -> list[OperationEvent]:
-        """Return the newest event of each unsettled ``operation_kind`` operation.
+    async def open_container_terminal_events(self) -> list[OperationEvent]:
+        """Read the current heads of terminals that still need recovery."""
 
-        An operation is unsettled until it records a ``settled_event_type``
-        event. Startup recovery needs only these, so the query reads each
-        operation's newest sequence from the ``(operation_id, sequence)``
-        index and looks up that one row, instead of loading every event of
-        every project. Rows come back by project, then operation.
-        """
-
+        # The projection records the terminal head. Preserve the original
+        # recovery behavior if another operation kind ever reused its ID.
+        history = aliased(OperationEventRow)
         latest = (
-            select(
-                OperationEventRow.operation_id,
-                func.max(OperationEventRow.sequence).label("sequence"),
-            )
-            .group_by(OperationEventRow.operation_id)
-            .subquery()
+            select(history.id)
+            .where(history.operation_id == OpenContainerTerminalRow.operation_id)
+            .order_by(history.sequence.desc())
+            .limit(1)
+            .correlate(OpenContainerTerminalRow)
+            .scalar_subquery()
         )
-        settled = aliased(OperationEventRow)
         statement = (
             select(OperationEventRow)
+            .select_from(OpenContainerTerminalRow)
             .join(
-                latest,
-                and_(
-                    OperationEventRow.operation_id == latest.c.operation_id,
-                    OperationEventRow.sequence == latest.c.sequence,
-                ),
+                OperationEventRow,
+                OperationEventRow.id == OpenContainerTerminalRow.event_id,
             )
-            .where(
-                OperationEventRow.operation_kind == operation_kind,
-                ~exists().where(
-                    settled.operation_id == OperationEventRow.operation_id,
-                    settled.event_type == settled_event_type,
-                ),
+            .where(OpenContainerTerminalRow.event_id == latest)
+            .order_by(
+                OpenContainerTerminalRow.engagement_id,
+                OpenContainerTerminalRow.operation_id,
             )
-            .order_by(OperationEventRow.engagement_id, OperationEventRow.operation_id)
         )
-        async with self.database.session() as session:
-            return [
-                self._row_to_operation_event(row)
-                for row in (await session.scalars(statement)).all()
-            ]
+        with self.database.read_only():
+            async with self.database.session() as session:
+                return [
+                    self._row_to_operation_event(row)
+                    for row in (await session.scalars(statement)).all()
+                ]
 
     async def list_operation_events(
         self, engagement_id: str, *, offset: int = 0, limit: int = 1000
