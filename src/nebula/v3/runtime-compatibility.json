@@ -1,6 +1,6 @@
 {
   "format": "nebula.runtime-compatibility/v1",
-  "migration_tree_sha256": "a4d971a09dfe4473aa790138e1d54ea62d809db785757386e9ec9fda7d003558",
+  "migration_tree_sha256": "ebc1575c5cc960fb9fbb0fd5c42d07e5e466f9b065ba459f1bc7af8882216c22",
   "entity_fields_sha256": "36bfa6f04917ff41db393e48e63e43d9a6a8aaa8c507629733ec96634b26ebbb",
   "entity_fields_tolerant_baseline_sha256": "6e3a99c5633c1c95ba21104250205d4dddc507be09a34e4dadd22645e1156922",
   "manifest": {
@@ -8,7 +8,7 @@
     "schema_min": 5,
     "schema_max": 5,
     "additive_migrations": true,
-    "migration_head": "0059_subagent_message_lookup",
+    "migration_head": "0060_chat_message_sequence",
     "api_protocol_min": 1,
     "api_protocol_max": 1,
     "execution_protocol_min": 1,

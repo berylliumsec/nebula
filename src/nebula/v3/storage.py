@@ -44,6 +44,7 @@ if TYPE_CHECKING:
 from pydantic import ValidationError
 from sqlalchemy import (
     ColumnElement,
+    Numeric,
     Select,
     String,
     and_,
@@ -1393,10 +1394,17 @@ class NebulaStore:
     async def max_chat_message_sequence(self, session_id: str) -> int | None:
         """The highest sequence stored for a conversation, replaced messages too."""
 
+        if self.database.engine.dialect.name == "postgresql":
+            sequence = func.nebula_chat_message_sequence(
+                EntityRow.payload, type_=Numeric()
+            )
+        else:
+            sequence = EntityRow.payload["sequence"].as_integer()
         async with self.database.session() as session:
             value = await session.scalar(
-                select(func.max(EntityRow.payload["sequence"].as_integer())).where(
-                    EntityRow.kind == ChatMessage.entity_kind,
+                select(func.max(sequence)).where(
+                    EntityRow.kind
+                    == literal(ChatMessage.entity_kind, literal_execute=True),
                     EntityRow.chat_session_id == session_id,
                 )
             )
@@ -1443,6 +1451,8 @@ class NebulaStore:
 
         if not 1 <= limit <= 1000:
             raise ValueError("limit must be between 1 and 1000")
+        if self.database.engine.dialect.name == "postgresql":
+            return await self._recent_indexed_chat_messages(session_id, limit)
         statement = (
             select(EntityRow)
             .where(
@@ -1470,6 +1480,42 @@ class NebulaStore:
                 await finish_cleanup(result.close())
         messages.reverse()
         return messages
+
+    async def _recent_indexed_chat_messages(
+        self, session_id: str, limit: int
+    ) -> list[ChatMessage]:
+        sequence = func.nebula_chat_message_sequence(EntityRow.payload, type_=Numeric())
+        keys = (sequence, EntityRow.created_at, EntityRow.id)
+        page_size = max(16, min(64, limit))
+        statement = (
+            select(EntityRow, sequence)
+            .where(
+                EntityRow.kind
+                == literal(ChatMessage.entity_kind, literal_execute=True),
+                EntityRow.chat_session_id == session_id,
+                sequence.is_not(None),
+            )
+            .order_by(*(key.desc() for key in keys))
+            .limit(page_size)
+        )
+        messages: list[ChatMessage] = []
+        page = statement
+        async with self.database.session() as session:
+            while True:
+                rows = (await session.execute(page)).all()
+                for row, _ in rows:
+                    message = _row_to_entity(row, ChatMessage)
+                    if not message_is_replaced(message):
+                        messages.append(message)
+                        if len(messages) == limit:
+                            return list(reversed(messages))
+                if len(rows) < page_size:
+                    return list(reversed(messages))
+                row, last_sequence = rows[-1]
+                # Use the same compound key as the index on the next page.
+                page = statement.where(
+                    tuple_(*keys) < (last_sequence, row.created_at, row.id)
+                )
 
     async def expired_temporary_chat_ids(self, before: datetime) -> list[str]:
         """Select expired detached popups without loading ordinary/side chats."""
