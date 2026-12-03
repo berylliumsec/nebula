@@ -65,6 +65,7 @@ from .query_predicates import (
 
 from .domain import utc_now
 from .performance import (
+    TRANSACTION_SITE_OPTION,
     PerformanceTelemetry,
     call_site,
     install_sql_timing,
@@ -1758,23 +1759,28 @@ class Database:
         self.pool_state["waiters"] += 1
         started = time.perf_counter()
         try:
-            if options is not None:
-                connection = await self.engine.connect()
-                try:
-                    return await connection.execution_options(**options)
-                except BaseException:
-                    await finish_cleanup(connection.close())
-                    raise
             if release is not None:
                 # Closing it returns the slot, on every path that closes it.
                 gated = _WriterSlotConnection(self.engine, release)
                 release = None
                 try:
-                    return await gated
+                    connection = await gated
                 except BaseException:
                     gated._return_slot()
                     raise
-            return await self.engine.connect()
+            else:
+                connection = await self.engine.connect()
+            try:
+                if options is None and self.execution_runtime_id is not None:
+                    # The first transaction may begin after connect returns.
+                    # The option follows this connection, not the calling task.
+                    options = {TRANSACTION_SITE_OPTION: call_site()}
+                if options is not None:
+                    return await connection.execution_options(**options)
+                return connection
+            except BaseException:
+                await finish_cleanup(connection.close())
+                raise
         except PoolTimeoutError as exc:
             self.pool_state["timeouts"] += 1
             raise DatabaseBusyError("Database connection capacity is busy") from exc
@@ -1805,14 +1811,16 @@ class Database:
             yield
             return
         await self.initialize()
-        with self.performance.span("db.bulk.wait"):
+        site = call_site() or ("unknown", None)
+        with self.performance.span("db.bulk.wait", site=site):
             await self.bulk_slots.acquire()
         token = self._bulk_owner.set(task)
-        try:
-            yield
-        finally:
-            self._bulk_owner.reset(token)
-            self.bulk_slots.release()
+        with self.performance.span("db.bulk.hold", site=site):
+            try:
+                yield
+            finally:
+                self._bulk_owner.reset(token)
+                self.bulk_slots.release()
 
     @asynccontextmanager
     async def session(self, *, bulk: bool = False) -> AsyncIterator[AsyncSession]:

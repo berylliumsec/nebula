@@ -63,6 +63,24 @@ def test_counts_recent_percentiles_and_memory_limits():
     assert snapshot["overflow_measurements"] == 20
 
 
+def test_site_overflow_preserves_aggregate_operations_and_request_phases():
+    performance = PerformanceTelemetry(max_operations=2, max_site_operations=1)
+    request = _Request("req_synthetic")
+    with performance.activate(request):
+        performance.record("db.bulk.wait", 2, site=("first.py:read", None))
+        performance.record("db.bulk.wait", 3, site=("second.py:read", None))
+        performance.record("db.session", 8)
+
+    operations = _operations(performance)
+    assert request.phases == {"db.bulk.wait": (2, 5), "db.session": (1, 8)}
+    assert operations["db.bulk.wait.first.py:read"]["count"] == 1
+    assert operations["db.call_site.other"]["total_ms"] == 3
+    assert "other" not in operations
+    snapshot = performance.snapshot()
+    assert snapshot["overflow_measurements"] == 0
+    assert snapshot["overflow_site_measurements"] == 1
+
+
 def test_measurements_are_thread_safe_and_isolated_between_cores():
     performance = PerformanceTelemetry()
 
@@ -95,6 +113,70 @@ def test_spans_record_failure_and_cancellation_and_close_inherited_requests():
     assert "request_id" not in performance.snapshot()["recent_slow"][0]
     assert request.phases == {}
     assert "canary-private-value" not in json.dumps(performance.snapshot())
+
+
+@pytest.mark.anyio
+async def test_bulk_slots_measure_frozen_call_site_and_cancellation(tmp_path):
+    database = Database(tmp_path / "bulk.db", bootstrap=False)
+    await database.initialize()
+    database.bulk_slots = asyncio.Semaphore(1)
+    database.performance.slow_ms = 0
+    # The frozen application stores package-relative names in code objects.
+    namespace = {}
+    exec(
+        compile(
+            """async def read_bulk(database, started, acquired, stay):
+    started.set()
+    async with database.bulk():
+        async with database.bulk():
+            acquired.set()
+            await stay.wait()
+""",
+            "nebula/v3/bulk_fixture.py",
+            "exec",
+        ),
+        namespace,
+    )
+    read_bulk = namespace["read_bulk"]
+    stay = asyncio.Event()
+    try:
+        holder_started, holder_acquired = asyncio.Event(), asyncio.Event()
+        holder = asyncio.create_task(
+            read_bulk(database, holder_started, holder_acquired, stay)
+        )
+        await asyncio.wait_for(holder_acquired.wait(), 2)
+        waiter_started, waiter_acquired = asyncio.Event(), asyncio.Event()
+        waiter = asyncio.create_task(
+            read_bulk(database, waiter_started, waiter_acquired, stay)
+        )
+        await asyncio.wait_for(waiter_started.wait(), 2)
+        assert not waiter_acquired.is_set()
+        for task in (waiter, holder):
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        stay.set()
+        await asyncio.wait_for(
+            read_bulk(database, asyncio.Event(), asyncio.Event(), stay), 2
+        )
+        timings = _operations(database.performance)
+        site = "bulk_fixture.py:read_bulk"
+        assert timings[f"db.bulk.wait.{site}"]["count"] == 3
+        assert timings[f"db.bulk.wait.{site}"]["cancelled"] == 1
+        assert timings[f"db.bulk.hold.{site}"]["count"] == 2
+        assert timings[f"db.bulk.hold.{site}"]["cancelled"] == 1
+        slow = [
+            item
+            for item in database.performance.snapshot()["recent_slow"]
+            if item["operation"] in {"db.bulk.wait", "db.bulk.hold"}
+        ]
+        assert len(slow) == 5
+        assert all(
+            item["source"].startswith("nebula/v3/bulk_fixture.py:") for item in slow
+        )
+    finally:
+        await database.dispose()
 
 
 async def test_sql_fingerprints_errors_expanding_parameters_and_source_privacy(

@@ -76,7 +76,7 @@ from .database import (
     SearchDocumentRow,
 )
 from .deployment_protocol import BUTLER_HOME_PROJECT
-from .performance import transaction_site
+from .performance import TRANSACTION_SITE_OPTION, transaction_site
 from .projection_write import SearchProjectionWrite
 from .runtime_coordination import (
     CoordinationConflict,
@@ -1015,7 +1015,9 @@ class ExecutionSQLScope:
         if self.performance is None:
             return
         taken = time.perf_counter()
-        site = transaction_site.get()
+        site = connection.get_execution_options().get(
+            TRANSACTION_SITE_OPTION, transaction_site.get()
+        )
         connection.info[_KEY_HELD] = (taken, site)
         self.performance.record(
             "db.runtime_key.wait",
@@ -1038,13 +1040,7 @@ class ExecutionSQLScope:
             "db.runtime_key.hold",
             duration_ms,
             outcome,
-            source=site[1] if site is not None else None,
-        )
-        self.performance.record(
-            "db.runtime_key.hold." + (site[0] if site is not None else "unknown"),
-            duration_ms,
-            outcome,
-            include_recent=False,
+            site=site or ("unknown", None),
         )
 
     def _commit(self, connection) -> None:
