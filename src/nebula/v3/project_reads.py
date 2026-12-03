@@ -13,6 +13,7 @@ from .assistant_code import LANGUAGE_ALIASES
 from .domain import (
     ChatGoal,
     ChatGoalStatus,
+    ChatMessage,
     ChatSession,
     Engagement,
     NotebookRun,
@@ -22,6 +23,39 @@ from .domain import (
 )
 from .project_execution_status import ExecutionWaiting
 from .storage import ConflictError, NebulaStore, NotFoundError
+
+
+async def stored_chat_message_page(
+    store: NebulaStore,
+    session_id: str,
+    *,
+    limit: int,
+    before: ChatMessage | None = None,
+    engagement_id: str | None = None,
+) -> list[ChatMessage]:
+    messages = await store.list_session_entities(
+        ChatMessage,
+        session_id,
+        engagement_id=engagement_id,
+        newest_first=True,
+        limit=limit,
+        before=before,
+    )
+    return sorted(messages, key=lambda item: (item.sequence, item.created_at, item.id))
+
+
+def defer_message_reasoning(page: list[ChatMessage]) -> list[ChatMessage]:
+    return [
+        item.model_copy(
+            update={
+                "reasoning": "",
+                "metadata": {**item.metadata, "reasoning_available": True},
+            }
+        )
+        if item.reasoning
+        else item
+        for item in page
+    ]
 
 
 async def active_control_assistant_session(

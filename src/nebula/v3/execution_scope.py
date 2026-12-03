@@ -43,10 +43,11 @@ consistent state of its project, as the exclusive key gave it, and that state
 is one in which this runtime owned the project. It takes no per-runtime key, so
 it neither waits for this runtime's writers nor delays them, and it takes no
 row lock, so overlapping reads can never starve a claim, transfer or
-retirement. PostgreSQL refuses any write in it, and ``_execute`` refuses every
-INSERT, UPDATE, DELETE and row-locking SELECT on both dialects first, so a
-write can never run there without its runtime key. A reader's next
-transaction after its project moved is fenced as before.
+retirement. SQLite uses a deferred WAL snapshot for read-only work and
+reserves the writer for writable transactions. PostgreSQL also enforces read
+only at the database level. ``_execute`` refuses INSERT, UPDATE, DELETE and
+row-locking SELECT on both dialects before they reach the database. A reader's
+next transaction after its project moves is fenced as before.
 """
 
 from __future__ import annotations
@@ -368,9 +369,12 @@ class ExecutionSQLScope:
         cursor = connection.connection.cursor()
         try:
             if dialect == "sqlite":
-                waited = time.perf_counter()
-                cursor.execute("BEGIN IMMEDIATE")
-                self._key_taken(connection, waited)
+                if read_only:
+                    cursor.execute("BEGIN")
+                else:
+                    waited = time.perf_counter()
+                    cursor.execute("BEGIN IMMEDIATE")
+                    self._key_taken(connection, waited)
             else:
                 if read_only:
                     # The lock statement takes the snapshot. Ownership and

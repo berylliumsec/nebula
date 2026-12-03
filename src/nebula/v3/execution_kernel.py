@@ -24,7 +24,7 @@ from .host_cpu_budget import (
     HostCpuStatus,
     HostCpuUpdate,
 )
-from .project_reads import active_control_assistant_session
+from .project_reads import active_control_assistant_session, defer_message_reasoning
 from .report_cpu_executor import ReportCpuExecutor
 from .diagnostic_requests import DiagnosticsSettingsRequest, BrowserDiagnosticBatch
 from .diagnostic_requests import BrowserDiagnosticEvent as BrowserDiagnosticEvent
@@ -12861,17 +12861,7 @@ def create_execution_kernel(
                 page = await chat_service().session_messages_page(
                     session_id, limit=limit, before_message_id=before_message_id
                 )
-            return [
-                item.model_copy(
-                    update={
-                        "reasoning": "",
-                        "metadata": {**item.metadata, "reasoning_available": True},
-                    }
-                )
-                if item.reasoning
-                else item
-                for item in page
-            ]
+            return defer_message_reasoning(page)
         with store.database.read_only():
             messages = await chat_service().session_messages(
                 session_id, include_replaced=include_replaced

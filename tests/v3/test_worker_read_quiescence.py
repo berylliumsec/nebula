@@ -174,11 +174,7 @@ async def test_kernel_mutation_fenced_by_quiescence_is_never_offered_for_resendi
     assert (await worker.control.get(Engagement, "project")).name == "Synthetic project"
 
 
-async def test_kernel_pure_reads_do_not_wait_for_the_projects_open_write(
-    worker, location
-):
-    if not isinstance(location, str):
-        pytest.skip("SQLite admits one transaction at a time with BEGIN IMMEDIATE")
+async def test_kernel_pure_reads_do_not_wait_for_the_projects_open_write(worker):
     chat = await worker.control.create(
         ChatSession(
             engagement_id="project",
@@ -222,11 +218,7 @@ async def test_kernel_pure_reads_do_not_wait_for_the_projects_open_write(
                 await asyncio.wait_for(writing, 20)
 
 
-async def test_kernel_reads_skip_the_writer_key_and_writing_reads_retry_with_it(
-    worker, location
-):
-    if not isinstance(location, str):
-        pytest.skip("SQLite admits one transaction at a time with BEGIN IMMEDIATE")
+async def test_kernel_reads_skip_the_writer_key_and_writing_reads_retry_with_it(worker):
     chat = await worker.control.create(
         ChatSession(
             engagement_id="project",

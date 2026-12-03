@@ -1326,6 +1326,7 @@ class NebulaStore:
         model: type[EntityT],
         session_id: str,
         *,
+        engagement_id: str | None = None,
         statuses: Sequence[str] | None = None,
         newest_first: bool = False,
         limit: int | None = None,
@@ -1349,6 +1350,8 @@ class NebulaStore:
             EntityRow.kind == model.entity_kind,
             EntityRow.chat_session_id == session_id,
         )
+        if engagement_id is not None:
+            statement = statement.where(EntityRow.engagement_id == engagement_id)
         # Keep the cursor as one range on the session's (created_at, id) index.
         history_key = tuple_(EntityRow.created_at, EntityRow.id)
         if before is not None:
