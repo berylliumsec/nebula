@@ -6,6 +6,7 @@ import sys
 from urllib.parse import urlsplit
 
 from fastapi import HTTPException
+from sqlalchemy import text
 import pytest
 
 from nebula.v3.api_worker import create_api_worker
@@ -303,6 +304,7 @@ async def test_failed_scan_keeps_last_complete_cursor_and_shares_failure_cooldow
         raise TimeoutError("Synthetic partial scan timeout")
 
     monkeypatch.setattr(observer, "_scan", fail)
+    await reads.store.create(Engagement(name="Committed before failed scan"))
     await asyncio.sleep(observer.poll_interval)
     with pytest.raises(WorkObservationUnavailable):
         await observer.current(None)
@@ -356,3 +358,73 @@ async def test_work_stream_api_replacement_reads_existing_cursor_and_new_produce
     finally:
         await app.state.viewer_proxy.close()
         await replacement.close()
+
+
+async def test_postgres_work_revisions_skip_unchanged_and_invalidate_deleted_work(
+    reads, monkeypatch
+):
+    if reads.database.engine.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL maintains Work observation revisions")
+    project = await reads.store.create(Engagement(name="Selected"))
+    other = await reads.store.create(Engagement(name="Other"))
+    item = await reads.store.create(WorkItem(engagement_id=project.id, title="Before"))
+    observer = reads.global_api.work_observer
+    observer.poll_interval = 0
+    scan = observer._scan
+    scans = []
+
+    async def observed_scan(scopes):
+        scans.append(scopes)
+        return await scan(scopes)
+
+    monkeypatch.setattr(observer, "_scan", observed_scan)
+    subscription = await observer.subscribe(project.id)
+    try:
+        before = await observer.current(project.id)
+        await reads.store.create(WorkItem(engagement_id=other.id, title="Foreign"))
+        assert await observer.current(project.id) == before
+        assert scans == [{project.id}]
+        await reads.store.delete(WorkItem, item.id)
+        after = await observer.current(project.id)
+        assert after.change_from(before) == "work"
+        assert await observer.current(project.id) == after
+        assert scans == [{project.id}, {project.id}]
+    finally:
+        await subscription.close()
+
+
+async def test_postgres_work_revision_preserves_writes_to_legacy_session_json(reads):
+    if reads.database.engine.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL permits JSON that its extraction operators reject")
+    project = await reads.store.create(Engagement(name="Legacy"))
+    session = await reads.store.create(
+        ChatSession(
+            engagement_id=project.id,
+            title="Legacy chat",
+            provider_profile_id="inert",
+            model="synthetic",
+        )
+    )
+    sql_revision = text(
+        "SELECT revision FROM work_observation_revisions WHERE project_id = :project_id"
+    )
+    params = {"project_id": project.id}
+    async with reads.database.session() as sql:
+        before = await sql.scalar(sql_revision, params)
+        # The title indexes reject this escaped value independently. Remove
+        # them in the disposable schema to isolate the new trigger's behavior.
+        await sql.execute(text("DROP INDEX ix_entities_harness_chat_title"))
+        await sql.execute(text("DROP INDEX ix_entities_harness_chat_title_project"))
+        await sql.execute(
+            text("UPDATE entities SET payload = CAST(:payload AS json) WHERE id = :id"),
+            {
+                "id": session.id,
+                "payload": session.model_copy(
+                    update={"metadata": {"legacy_text": "\x00"}}
+                ).model_dump_json(),
+            },
+        )
+    async with reads.database.session() as sql:
+        assert await sql.scalar(sql_revision, params) == before + 1
+    saved = await reads.store.get(ChatSession, session.id)
+    assert saved.metadata["legacy_text"] == "\x00"

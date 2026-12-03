@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 import hashlib
 import json
 from uuid import uuid4
@@ -17,10 +18,21 @@ from .database import (
     transient_database_error,
 )
 from .execution_scope import current_execution_lease
-from .runtime_coordination import CoordinationConflict, LeaseLost, STREAM_EPOCH
+from .runtime_coordination import (
+    CoordinationConflict,
+    LeaseLost,
+    STREAM_EPOCH,
+    StreamFrame,
+)
 from .runtime_chat_acceptance import bind_stream_cursor
 
 SEGMENT_END = "runtime_stream_end"
+
+
+@dataclass
+class _ReplayRead:
+    task: asyncio.Task[list[StreamFrame]]
+    viewers: int = 0
 
 
 class RuntimeChatJournal:
@@ -28,6 +40,7 @@ class RuntimeChatJournal:
         self.coordination, self.store = coordination, store
         # Seconds the owning worker may still wait for unreachable SQL.
         self.outage_remaining = outage_remaining
+        self._reads: dict[tuple[str, int, float], _ReplayRead] = {}
 
     async def publish(
         self, turn_id, events, *, batch_key=None, apply=None, command_id=None
@@ -202,6 +215,39 @@ class RuntimeChatJournal:
             )
         return head
 
+    async def _replay(
+        self, turn_id: str, cursor: int, delay: float
+    ) -> list[StreamFrame]:
+        # Followers retain independent cursors. Those waiting at the same cursor
+        # share one timer and one committed journal read.
+        async def read() -> list[StreamFrame]:
+            if delay:
+                await asyncio.sleep(delay)
+            return await self.coordination.replay_stream(turn_id, after_sequence=cursor)
+
+        key = (turn_id, cursor, delay)
+        flight = self._reads.get(key)
+        if flight is None or flight.task.done():
+            flight = _ReplayRead(asyncio.create_task(read()))
+            self._reads[key] = flight
+        flight.viewers += 1
+        try:
+            return await asyncio.shield(flight.task)
+        finally:
+            flight.viewers -= 1
+            if not flight.viewers:
+                if self._reads.get(key) is flight:
+                    self._reads.pop(key)
+                if not flight.task.done():
+
+                    async def stop_read() -> None:
+                        flight.task.cancel()
+                        await asyncio.gather(flight.task, return_exceptions=True)
+
+                    await finish_cleanup(stop_read())
+                elif not flight.task.cancelled():
+                    flight.task.exception()
+
     async def follow(self, turn_id, *, after_sequence=0, epoch=None, poll_interval=0.1):
         if not 0.01 <= poll_interval <= 2:
             raise ValueError("Chat polling must remain bounded")
@@ -216,10 +262,9 @@ class RuntimeChatJournal:
             and head.event_type == SEGMENT_END
         ):
             return
+        delay = 0.0
         while True:
-            frames = await self.coordination.replay_stream(
-                turn_id, after_sequence=cursor
-            )
+            frames = await self._replay(turn_id, cursor, delay)
             for index, frame in enumerate(frames):
                 cursor = frame.sequence
                 if frame.event_type == SEGMENT_END:
@@ -240,11 +285,9 @@ class RuntimeChatJournal:
                         "epoch": STREAM_EPOCH,
                     },
                 )
-            if frames:
-                continue
             # A terminal turn row can commit just before its final frame. Only
             # the committed segment end proves publication has finished.
-            await asyncio.sleep(poll_interval)
+            delay = 0.0 if frames else poll_interval
 
     async def sse(self, turn_id, *, after_sequence=0, epoch=None):
         iterator = aiter(

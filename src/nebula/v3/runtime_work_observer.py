@@ -14,7 +14,7 @@ import time
 from typing import Any, Literal
 
 from fastapi import HTTPException
-from sqlalchemy import String, cast, func, or_, select
+from sqlalchemy import String, cast, column, func, or_, select, table
 
 from .database import EntityRow
 from .domain import (
@@ -32,6 +32,7 @@ SCAN_TIMEOUT = 5.0
 FETCH_ROWS = 128
 MAX_SUBSCRIBERS = 64
 HEARTBEAT_INTERVAL = 25.0
+# Keep the Work fields in _scan aligned with the PostgreSQL trigger migration.
 ACTIVE_TURNS = (
     ChatTurnStatus.QUEUED,
     ChatTurnStatus.ROUTING,
@@ -39,6 +40,13 @@ ACTIVE_TURNS = (
     ChatTurnStatus.WAITING_CALLBACK,
     ChatTurnStatus.FINALIZING,
     ChatTurnStatus.INTERRUPTED,
+)
+
+
+_RevisionKey = tuple[tuple[str, int], ...]
+
+_REVISION_ROWS = table(
+    "work_observation_revisions", column("project_id"), column("revision")
 )
 
 
@@ -92,6 +100,8 @@ class SqlWorkObserver:
         self._subscribers: set[WorkSubscription] = set()
         self._lock = asyncio.Lock()
         self._cache: dict[str | None, WorkSnapshot] = {}
+        self._revisions: dict[str | None, _RevisionKey] = {}
+        self._observes_revisions = False
         self._next_scan = 0.0
         self._failed = False
         self.closed = False
@@ -145,7 +155,7 @@ class SqlWorkObserver:
                     )
                 try:
                     async with asyncio.timeout(self.scan_timeout):
-                        complete = await self._scan(scopes)
+                        complete, revisions = await self._refresh(scopes)
                 except asyncio.CancelledError:
                     raise
                 except Exception as error:
@@ -156,12 +166,54 @@ class SqlWorkObserver:
                 else:
                     # A timeout or partial scan never advances either digest.
                     self._cache = complete
+                    self._revisions = revisions
                     self._failed = False
                     return complete[project_id]
                 finally:
                     # Shared cooldown also covers failures and cancellation.
                     self._next_scan = time.monotonic() + self.poll_interval
         raise WorkObservationUnavailable("Work observations are stopping")
+
+    async def _refresh(
+        self, scopes: set[str | None]
+    ) -> tuple[dict[str | None, WorkSnapshot], dict[str | None, _RevisionKey]]:
+        if self.store.database.engine.dialect.name != "postgresql":
+            return await self._scan(scopes), {}
+        async with self.store.database.session() as session:
+            if not self._observes_revisions:
+                self._observes_revisions = bool(
+                    await session.scalar(select(func.to_regclass(_REVISION_ROWS.name)))
+                )
+            rows = {}
+            if self._observes_revisions:
+                statement = select(_REVISION_ROWS).order_by(_REVISION_ROWS.c.project_id)
+                if None not in scopes:
+                    statement = statement.where(_REVISION_ROWS.c.project_id.in_(scopes))
+                rows = {
+                    row.project_id: row.revision
+                    for row in await session.execute(statement)
+                }
+        if not self._observes_revisions:
+            # During a schema transition, use the ordinary committed projection.
+            return await self._scan(scopes), {}
+        revisions = {
+            scope: ((scope, rows.get(scope, 0)),)
+            if scope is not None
+            else tuple(rows.items())
+            for scope in scopes
+        }
+        changed = {
+            scope
+            for scope in scopes
+            if scope not in self._cache
+            or self._revisions.get(scope) != revisions[scope]
+        }
+        complete = {scope: self._cache[scope] for scope in scopes - changed}
+        if changed:
+            complete.update(await self._scan(changed))
+        # Take the revision before reading the projection. A concurrent commit
+        # can require another scan, and can never leave stale rows under a new key.
+        return complete, revisions
 
     async def _scan(self, scopes: set[str | None]) -> dict[str | None, WorkSnapshot]:
         work = {scope: sha256(b"work-observation/v1") for scope in scopes}

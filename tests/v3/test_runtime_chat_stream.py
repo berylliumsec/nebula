@@ -520,3 +520,54 @@ async def test_api_replacement_replays_sql_without_contacting_an_execution_proce
                     headers={"Authorization": "Bearer fixture-token"},
                 )
                 assert ahead.status_code == 409 and "ahead" in ahead.json()["detail"]
+
+
+async def test_followers_at_one_cursor_share_empty_polls_and_cancel_independently(
+    journal, monkeypatch
+):
+    first = await publish(journal, ("delta", {"delta": "already seen"}))
+    cursor = first[0].sequence
+    original = journal.coordination[1].replay_stream
+    first_read = asyncio.Event()
+    release_initial = asyncio.Event()
+    shared_poll = asyncio.Event()
+    release_poll = asyncio.Event()
+    reads = 0
+
+    async def paused_replay(*args, **kwargs):
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            first_read.set()
+            await release_initial.wait()
+        else:
+            shared_poll.set()
+            await release_poll.wait()
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(journal.coordination[1], "replay_stream", paused_replay)
+    followers = [journal.reader.follow("turn", after_sequence=cursor) for _ in range(3)]
+    pending = [asyncio.create_task(anext(follower)) for follower in followers]
+    try:
+        async with asyncio.timeout(5):
+            await first_read.wait()
+            while journal.reader._reads[("turn", cursor, 0.0)].viewers != 3:
+                await asyncio.sleep(0)
+            release_initial.set()
+            await shared_poll.wait()
+            assert journal.reader._reads[("turn", cursor, 0.1)].viewers == 3
+            pending[0].cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending[0]
+            await publish(journal, ("delta", {"delta": "newly committed"}))
+            release_poll.set()
+            left, right = await asyncio.gather(*pending[1:])
+            assert left == right
+            assert left[1]["delta"] == "newly committed"
+            assert reads == 2
+    finally:
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        for follower in followers:
+            await follower.aclose()
