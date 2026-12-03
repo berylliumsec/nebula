@@ -11,6 +11,7 @@ import threading
 from datetime import timedelta
 
 import pytest
+from sqlalchemy import event
 
 from nebula.v3 import async_utils, chat as chat_module, execution_kernel, storage
 from nebula.v3.api import create_app
@@ -121,6 +122,40 @@ async def test_long_history_reads_a_bounded_page_per_transaction(history, monkey
     assert [item.id for item in older] == (
         await _expected(store, session.id, newest_first=True)
     )[55:]
+
+
+async def test_postgresql_deep_history_page_uses_index_cursor(history):
+    store, session = history
+    engine = store.database.engine
+    if engine.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL index plan")
+    ordered = await _expected(store, session.id)
+    before = await store.get(ChatMessage, ordered[8])
+    queries = []
+
+    def capture(_conn, _cursor, statement, parameters, _context, _many):
+        queries.append((statement, parameters))
+
+    event.listen(engine.sync_engine, "before_cursor_execute", capture)
+    try:
+        rows = await store.list_session_entities(
+            ChatMessage, session.id, newest_first=True, limit=3, before=before
+        )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", capture)
+    assert [row.id for row in rows] == ordered[5:8][::-1]
+
+    ((statement, parameters),) = queries
+    async with engine.begin() as connection:
+        await connection.exec_driver_sql("ANALYZE entities")
+        await connection.exec_driver_sql("SET LOCAL enable_seqscan = off")
+        await connection.exec_driver_sql("SET LOCAL enable_bitmapscan = off")
+        result = await connection.exec_driver_sql(
+            f"EXPLAIN (FORMAT JSON) {statement}", parameters
+        )
+    plan = result.scalar_one()[0]["Plan"]["Plans"][0]
+    assert plan["Index Name"] == "ix_entities_kind_chat_session_created"
+    assert "ROW(created_at," in plan["Index Cond"]
 
 
 async def test_next_sequence_is_one_aggregate_over_every_stored_message(history):
