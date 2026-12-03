@@ -1227,16 +1227,26 @@ class SubagentService:
 
     async def messages_for(
         self,
-        subagent_id: str,
+        subagent_id: str | Sequence[str],
         direction: ChatSubagentMessageDirection | None = None,
         status: ChatSubagentMessageStatus | None = None,
+        *,
+        awaiting_or_pending: bool = False,
     ) -> list[ChatSubagentMessage]:
-        filters: dict[str, Any] = {"subagent_id": subagent_id}
-        if direction is not None:
-            filters["direction"] = direction.value
-        if status is not None:
-            filters["status"] = status.value
-        return await self.store.find_entities(ChatSubagentMessage, filters)
+        ids = [subagent_id] if isinstance(subagent_id, str) else list(subagent_id)
+        messages: list[ChatSubagentMessage] = []
+        for offset in range(0, len(ids), 400):
+            messages.extend(
+                await self.store.subagent_messages(
+                    ids[offset : offset + 400],
+                    direction=direction.value if direction is not None else None,
+                    status=status.value if status is not None else None,
+                    awaiting_or_pending=awaiting_or_pending,
+                )
+            )
+            if awaiting_or_pending and messages:
+                break
+        return messages
 
     async def open_question(self, subagent_id: str) -> ChatSubagentMessage | None:
         for message in reversed(
@@ -1491,15 +1501,10 @@ class SubagentService:
             if self._shows_approval_and_question(record, turn_of(record))
         ]
         messages: dict[str, list[ChatSubagentMessage]] = {}
-        if asking:
-            for message in await self.store.find_entities(
-                ChatSubagentMessage,
-                {
-                    "subagent_id": asking,
-                    "direction": ChatSubagentMessageDirection.TO_PARENT.value,
-                },
-            ):
-                messages.setdefault(message.subagent_id, []).append(message)
+        for message in await self.messages_for(
+            asking, ChatSubagentMessageDirection.TO_PARENT
+        ):
+            messages.setdefault(message.subagent_id, []).append(message)
         children = await self.store.get_many(
             ChatSession,
             [record.child_session_id for record in records if record.model is None],
@@ -1969,17 +1974,18 @@ class SubagentService:
         first, then running ones, then finished ones.
         """
 
+        # A retracted delegation no longer sends news into the parent chat.
+        visible = [record for record in records if not _retracted(record)]
         entries: list[tuple[ChatSubagent, dict[str, Any], list[DeliveryItem]]] = []
-        for record in records:
-            if _retracted(record):
-                # Its delegating reply was edited away; the conversation that
-                # replaced it never hears from it unless it messages it again.
-                continue
-            pending = await self.messages_for(
-                record.id,
-                ChatSubagentMessageDirection.TO_PARENT,
-                ChatSubagentMessageStatus.PENDING,
-            )
+        pending_by_subagent: dict[str, list[ChatSubagentMessage]] = {}
+        for message in await self.messages_for(
+            [record.id for record in visible],
+            ChatSubagentMessageDirection.TO_PARENT,
+            ChatSubagentMessageStatus.PENDING,
+        ):
+            pending_by_subagent.setdefault(message.subagent_id, []).append(message)
+        for record in visible:
+            pending = pending_by_subagent.get(record.id, [])
             unreported = (
                 record.status in CHAT_SUBAGENT_TERMINAL_STATUSES
                 and not self._reported(record)
@@ -3760,16 +3766,12 @@ class SubagentService:
         """A parent wait ends when its subagents finish (all or any), or as
         soon as one of them sends a message or waits on a question."""
 
-        records = [(await self.get(item)) for item in ids]
-        for record in records:
-            if (await self.open_question(record.id)) is not None or (
-                await self.messages_for(
-                    record.id,
-                    ChatSubagentMessageDirection.TO_PARENT,
-                    ChatSubagentMessageStatus.PENDING,
-                )
-            ):
-                return True
+        with self.store.database.read_only():
+            records = [(await self.get(item)) for item in ids]
+        if await self.messages_for(
+            ids, ChatSubagentMessageDirection.TO_PARENT, awaiting_or_pending=True
+        ):
+            return True
         finished = [
             item for item in records if item.status in CHAT_SUBAGENT_TERMINAL_STATUSES
         ]

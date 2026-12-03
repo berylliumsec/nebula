@@ -10,6 +10,7 @@ from .async_utils import call_async, finish_cleanup
 from .query_predicates import (
     OPEN_CLAIM_ROWS,
     open_claim_row,
+    payload_key_text,
     TOOL_CALL_CHAT_TURN_KEY,
     tool_call_chat_turn,
     visible_harness_chat_title,
@@ -53,6 +54,7 @@ from sqlalchemy import (
     exists,
     func,
     insert,
+    literal,
     or_,
     select,
     text,
@@ -97,6 +99,7 @@ from .domain import (
     ChatMessage,
     ChatQueue,
     ChatSession,
+    ChatSubagentMessage,
     ChatSubagent,
     ChatSubagentStatus,
     ChatTurn,
@@ -2309,6 +2312,42 @@ class NebulaStore:
             return [
                 _row_to_entity(row, model) for row in (await session.scalars(statement))
             ]
+
+    async def subagent_messages(
+        self,
+        subagent_ids: Sequence[str],
+        *,
+        direction: str | None = None,
+        status: str | None = None,
+        awaiting_or_pending: bool = False,
+    ) -> list[ChatSubagentMessage]:
+        """Read matching messages or one message that can wake a waiting parent."""
+        if not subagent_ids:
+            return []
+        payload = EntityRow.payload
+        query = select(EntityRow).where(
+            EntityRow.kind == literal("chat_subagent_messages", literal_execute=True),
+            payload_key_text(payload, "subagent_id").in_(subagent_ids),
+        )
+        if direction is not None:
+            query = query.where(payload_key_text(payload, "direction") == direction)
+        if status is not None:
+            query = query.where(payload_key_text(payload, "status") == status)
+        if awaiting_or_pending:
+            query = query.where(
+                or_(
+                    payload_key_text(payload, "status") == "pending",
+                    payload["awaiting_reply"].as_boolean().is_(True),
+                )
+            ).limit(1)
+        else:
+            query = query.order_by(*_entity_order(False))
+        with self.database.read_only():
+            async with self.database.session(bulk=True) as session:
+                return [
+                    _row_to_entity(row, ChatSubagentMessage)
+                    for row in await session.scalars(query)
+                ]
 
     async def find_entity_versions(
         self,
