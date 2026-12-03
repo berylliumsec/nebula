@@ -2,7 +2,7 @@ import {fireEvent, render, screen, waitFor, within} from "@testing-library/react
 import {beforeEach, describe, expect, it, vi} from "vitest";
 import {MemoryRouter} from "react-router-dom";
 import {DialogProvider} from "./DialogSystem";
-import {ToolSuggestionChip, toolSuggestionLabel} from "./ToolSuggestionChip";
+import {ToolSuggestionChip} from "./ToolSuggestionChip";
 import {TypeSafeIntegrationSettings} from "./TypeSafeIntegrationSettings";
 import {EngagementPolicySettings} from "./EngagementPolicySettings";
 import {mapToolSuggestions} from "../api/client";
@@ -25,25 +25,24 @@ const summary = (overrides: Partial<ToolSuggestionSummary> = {}): ToolSuggestion
 });
 
 describe("tool suggestion chip", () => {
-  it("summarizes the turn and lists plain statuses when expanded", () => {
-    render(<ToolSuggestionChip summary={summary()} />);
-    const toggle = screen.getByText("3 tools suggested · 1 preloaded");
-    fireEvent.click(toggle);
-    const rows = screen.getAllByRole("listitem").map((row) => row.textContent);
-    expect(rows).toEqual([
-      "mcp.tracker.search_issuesPreloaded",
-      "mcp.tracker.get_issueSuggested · used",
-      "mcp.tracker.link_issuesSuggested · not used",
-    ]);
-    expect(screen.getByText("38 more on-demand tools stayed unloaded · Jev 1.13.0 · 412 ms")).toBeInTheDocument();
-    expect(document.body.textContent).not.toMatch(/0\.\d+|%/);
+  it("shows a compact count and groups tool names by what happened", () => {
+    render(<ToolSuggestionChip summary={summary({loadedByModel: ["mcp.tracker.list_labels"]})} />);
+    const toggle = screen.getByText("Tool suggestions").closest("summary")!;
+    expect(toggle).toHaveTextContent("2 suggested · 1 preloaded · 1 loaded");
+    toggle.parentElement!.setAttribute("open", "");
+    expect(within(screen.getByRole("list", {name: "Suggested and used"})).getByText("mcp.tracker.get_issue")).toBeInTheDocument();
+    expect(within(screen.getByRole("list", {name: "Preloaded"})).getByText("mcp.tracker.search_issues")).toBeInTheDocument();
+    expect(within(screen.getByRole("list", {name: "Suggested · unused"})).getByText("mcp.tracker.link_issues")).toBeInTheDocument();
+    expect(within(screen.getByRole("list", {name: "Loaded by the model"})).getByText("mcp.tracker.list_labels")).toBeInTheDocument();
+    expect(screen.getByText("38 on-demand tools stayed unloaded.")).toBeInTheDocument();
+    expect(screen.getByText("Jev 1.13.0 · 412 ms")).toBeInTheDocument();
   });
 
   it("explains an unavailable turn without asking for action", () => {
     const failed = summary({status: "unavailable", preloaded: [], suggested: [], used: [], error: "ConnectTimeout: timed out"});
-    expect(toolSuggestionLabel(failed)).toBe("No suggestions · Jev timed out");
     render(<ToolSuggestionChip summary={failed} />);
-    expect(screen.getByText(/41 on-demand tools stayed available through the catalog/)).toBeInTheDocument();
+    expect(screen.getByText("Jev timed out")).toBeInTheDocument();
+    expect(screen.getByText("41 on-demand tools remained available through the catalog.")).toBeInTheDocument();
     expect(screen.queryByRole("button")).toBeNull();
   });
 
