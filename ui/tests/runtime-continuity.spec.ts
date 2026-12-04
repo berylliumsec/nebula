@@ -18,8 +18,8 @@ async function controller(request: APIRequestContext) {
   const {token, control_origin: origin} = JSON.parse(await readFile(authFile, "utf8"));
   const headers = {Authorization: `Bearer ${token}`};
   return {
-    reset: async (cold = false, memory = false, scenario?: "provider-tools-context" | "standing-instructions-native" | "work-settings", savedHistory = false, chatlessNote = false) => {
-      const response = await request.post(`${origin}/reset`, {headers, data: {cold, memory, scenario, saved_history: savedHistory, chatless_note: chatlessNote}});
+    reset: async (cold = false, memory = false, scenario?: "provider-tools-context" | "standing-instructions-native" | "work-settings", savedHistory = false, chatlessNote = false, longHistory = false) => {
+      const response = await request.post(`${origin}/reset`, {headers, data: {cold, memory, scenario, saved_history: savedHistory, chatless_note: chatlessNote, long_history: longHistory}});
       expect(response.ok(), await response.text()).toBe(true);
       return response.json();
     },
@@ -100,6 +100,66 @@ test("dead project runtime recovers automatically without restarting Core or dup
   expect(after.supervisor_pid).toBe(before.supervisor_pid);
   const api = before.processes.find((item: {role: string; state: string}) => item.role === "api" && item.state === "ready");
   expect(after.processes.find((item: {id: string}) => item.id === api.id)?.alive).toBe(true);
+});
+
+test("open conversation shows worker lease recovery without a duplicate request", async ({page, request}, info) => {
+  const control = await controller(request);
+  const fixture = await control.reset(false, false, undefined, true, false, true);
+  await pair(page, request, fixture);
+  await control.control("hold", {name: "hold-provider"});
+  await page.goto(`/projects/continuity-project/workbench?view=chat&session=${fixture.session_id}`);
+  const composer = page.locator(".chat-composer textarea");
+  await expect(composer).toBeVisible();
+  await composer.fill("Recover this synthetic response while I watch.");
+  await page.getByRole("button", {name: "Send message", exact: true}).click();
+  await expect.poll(async () => (await control.control("inspect")).events.filter((item: {event: string}) => item.event === "provider-start").length).toBe(1);
+  await page.locator(".chat-scroll").evaluate(element => {
+    const viewport = element as HTMLElement;
+    const updates = document.querySelector<HTMLElement>(".chat-operator-updates");
+    const samples: Array<{at: number; kind: string; top: number; height: number; viewport: number; updatesHeight: number; updatesText: string}> = [];
+    const sample = (kind: string) => samples.push({
+      at: performance.now(), kind, top: viewport.scrollTop, height: viewport.scrollHeight, viewport: viewport.clientHeight,
+      updatesHeight: updates?.getBoundingClientRect().height ?? 0,
+      updatesText: updates?.innerText.slice(0, 300) ?? "",
+    });
+    viewport.addEventListener("scroll", () => sample("scroll"), {passive: true});
+    new ResizeObserver(() => sample("resize")).observe(viewport);
+    if (updates) {
+      new ResizeObserver(() => sample("updates-resize")).observe(updates);
+      new MutationObserver(() => sample("updates-mutation")).observe(updates, {childList: true, subtree: true, characterData: true});
+    }
+    new MutationObserver(() => sample("mutation")).observe(viewport, {childList: true, subtree: true, attributes: true});
+    (window as unknown as {__leaseScrollSamples: typeof samples}).__leaseScrollSamples = samples;
+    sample("before-crash");
+  });
+  await control.control("automatic-recovery");
+  const old = await control.control("crash-execution");
+  await expect.poll(async () => {
+    const response = await request.get(`${fixture.origin}/api/v1/deployment/status`, {headers: {Authorization: `Bearer ${fixture.token}`}});
+    const status = await response.json();
+    const project = status.projects.find((item: {project_id: string}) => item.project_id === "continuity-project");
+    return project?.runtime_id !== old.runtime_id && project?.phase === "verified";
+  }, {timeout: 90_000}).toBe(true);
+  await control.control("release", {name: "hold-provider"});
+  await expect(page.locator(".chat-message.assistant .assistant-markdown").filter({hasText: "First last"})).toBeVisible({timeout: 60_000});
+  await page.screenshot({path: info.outputPath("after-worker-recovery.png"), fullPage: true});
+  const scrollSamples = await page.evaluate(() => (window as unknown as {__leaseScrollSamples: Array<{top: number; height: number}>}).__leaseScrollSamples);
+  expect(scrollSamples[0].height).toBeGreaterThan(2000);
+  const scrollEvidence = info.outputPath("lease-scroll-samples.json");
+  await writeFile(scrollEvidence, JSON.stringify(scrollSamples));
+  await info.attach("lease-scroll-samples", {path: scrollEvidence, contentType: "application/json"});
+  const viewportHeights = scrollSamples.map(sample => sample.viewport);
+  expect(Math.max(...viewportHeights) - Math.min(...viewportHeights)).toBeLessThanOrEqual(120);
+  expect(scrollSamples.some(sample => sample.updatesText.includes("The response ended before completion"))).toBe(false);
+  const result = {
+    reloadVisible: await page.getByRole("button", {name: "Reload conversation"}).isVisible(),
+    screenText: (await page.locator(".chat-panel").innerText()).slice(-3000),
+  };
+  await info.attach("open-chat-recovery-state", {body: JSON.stringify(result, null, 2), contentType: "application/json"});
+  await page.screenshot({path: info.outputPath("after-provider-completion.png"), fullPage: true});
+  const saved = await request.get(`${fixture.origin}/api/v1/chat/sessions/${fixture.session_id}/messages`, {headers: {Authorization: `Bearer ${fixture.token}`}});
+  expect((await saved.json()).filter((item: {role: string}) => item.role === "user")).toHaveLength(2);
+  expect((await control.control("inspect")).events.filter((item: {event: string}) => item.event === "provider-start")).toHaveLength(2);
 });
 
 test("worker-backed panes wait calmly while an idle project's worker is away and recover without a reload", async ({page, request}, info) => {

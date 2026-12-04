@@ -2259,7 +2259,7 @@ export type ChatStreamEvent =
   | ({ type: "done" } & ChatCompletionResponse)
   /** Core stopped the turn (from this or another viewer); the stream ended cleanly. */
   | { type: "cancelled"; turnId?: Identifier; detail: string }
-  | { type: "error"; detail: string };
+  | { type: "error"; detail: string; code?: string };
 
 /** The turn that blocks a conversation, as a waiting poll reads it. */
 export interface PendingChatTurnStatus {

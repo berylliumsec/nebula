@@ -262,6 +262,13 @@ import { chatTranscriptFilename, formatChatTranscript } from "./chatTranscriptEx
 
 import { currentAgentTurnIndex, followsChatBottom, type ChatScrollGeometry } from "./chatScrollPosition";
 
+function streamErrorNotice(error: unknown, fallback: string): unknown {
+  // Keep the Core error code until the durable turn state settles. Converting
+  // it to text here makes a recoverable worker stream look like a failed turn.
+  if (error instanceof ApiError && error.code === "chat_stream_failed") return error;
+  return error instanceof Error ? error.message : fallback;
+}
+
 const CHAT_TERMINAL_OPEN_KEY = "nebula.chat-terminal.open";
 type ChatSide = "code" | "browser" | "notes" | "notebook";
 const chatSideStorageKey = (id: string) => `nebula.chat-side:${id}`;
@@ -1722,7 +1729,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
           stream.controller.signal,
         ).catch((error) => {
           void logCaughtDiagnostic("interface.sessions_page.callback_follow_failed", "The response could not be followed after the command posted its results.", error, "sessions_page");
-          if (stream.isCurrent() && !stream.controller.signal.aborted) setChatError(error instanceof Error ? error.message : "Could not follow the resumed response.");
+          if (stream.isCurrent() && !stream.controller.signal.aborted) setChatError(streamErrorNotice(error, "Could not follow the resumed response."));
         }).finally(() => {
           stream.release();
           if (stream.isCurrent()) setSending(false);
@@ -4527,7 +4534,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
               refreshSessionState();
               return;
             }
-            setChatError(error instanceof Error ? error.message : "Could not restore the pending response.");
+            setChatError(streamErrorNotice(error, "Could not restore the pending response."));
           }).finally(() => {
             restore.release();
             if (restore.isCurrent()) { setSending(false); setChatReconnecting(false); }
@@ -5564,7 +5571,9 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       setHarnessProgress((current) => ({ ...current, phase: "finalizing", detail: "Harness finished; Nebula is saving the response." }));
     }
     if (streamEvent.type === "error") {
-      setChatError(streamEvent.detail);
+      setChatError(streamEvent.code === "chat_stream_failed"
+        ? new ApiError(streamEvent.detail, 502, undefined, {code: streamEvent.code})
+        : streamEvent.detail);
       if (request.backend === "harness") setHarnessProgress((current) => ({ ...current, phase: "failed", detail: streamEvent.detail }));
     }
   };
@@ -6072,7 +6081,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       setMessages((current) => current.map((message) => message.id === assistantId
         ? { ...message, state: cancelled ? "cancelled" : "error", detail }
         : message));
-      setChatError(cancelled ? undefined : detail);
+      setChatError(cancelled ? undefined : streamErrorNotice(error, detail));
       const failedTurnId = activeProviderTurnIdRef.current;
       const finalAnswerRetryable = Boolean(
         !cancelled
@@ -6235,7 +6244,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       }
     } catch (error) {
       void logCaughtDiagnostic("interface.sessions_page.caught_failure_15", "A handled interface operation failed.", error, "sessions_page");
-      if (selectionIsCurrent()) setChatError(error instanceof Error ? error.message : "Could not resume the response.");
+      if (selectionIsCurrent()) setChatError(streamErrorNotice(error, "Could not resume the response."));
     } finally {
       resumeViewer?.release();
       if (selectionIsCurrent()) { setApprovalDecisionBusy(false); setSending(false); }
@@ -6293,7 +6302,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       setMessages((current) => current.map((message) => message.id === recovery.assistantId
         ? { ...message, state: cancelled ? "cancelled" : "error", detail }
         : message));
-      setChatError(cancelled ? undefined : detail);
+      setChatError(cancelled ? undefined : streamErrorNotice(error, detail));
     } finally {
       stream.release();
       if (stream.isCurrent()) setSending(false);
@@ -6738,6 +6747,16 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     };
   }, [assistantSettingsOpen]);
   const authoritativeProviderBusy = runtimeKind === "provider" && Boolean(authoritativeState?.busy);
+  // A dead worker's stream segment can fail while Core is already recovering
+  // its turn. Wait for the durable outcome before showing a failure card that
+  // would briefly shrink and then restore the transcript viewport.
+  const showChatError = chatError !== undefined && !(
+    runtimeKind === "provider"
+    && chatError instanceof ApiError
+    && chatError.code === "chat_stream_failed"
+    && authoritativeState?.execution !== "failed"
+    && authoritativeState?.execution !== "needs_stop"
+  );
   const composerBusy = sending || authoritativeProviderBusy || pendingResponseActive || Boolean(interruptedRecovery) || Boolean(waitingCallback);
   // Core refuses new turns in a held project; the draft stays until release.
   const canSend = Boolean(!requestedSessionPending && (!sessionId || sessionReadReady) && api && coreState === "online" && engagement && runtimeReady && runtimeModel.trim() && (draft.trim() || pendingImages.length) && !composerBusy && !assistantSettingsBusy && !uploadingImage && !projectHold.held && !activeChatHold);
@@ -7278,7 +7297,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
               {pendingResponse && pendingResponse.request.backend !== "harness" && <div className="chat-inline-approval-actions"><button className="button secondary" type="button" disabled={approvalDecisionBusy} onClick={() => void decideInlineApproval("edit")}>Edit pending request</button></div>}
               {chatReconnecting && <p role="status" className="chat-recovery-notice">Connection lost. Reconnecting to the existing turn…</p>}
               {draftStorageNotice && <p role="status" className="chat-recovery-notice">{draftStorageNotice}</p>}
-              {chatError !== undefined && (failedProviderRecovery
+              {showChatError && (failedProviderRecovery
                 ? // The turn is resumable and needs nothing decided: its tool
                   // results, reasoning and partial state are all preserved and
                   // only the prose is missing. That is not an error to alarm
