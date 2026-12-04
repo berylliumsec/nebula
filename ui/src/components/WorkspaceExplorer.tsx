@@ -44,6 +44,7 @@ function browsePreferences(key: string): BrowsePreferences {
       return next;
     }
   } catch {
+    // diagnostic-expected: invalid or unavailable device preferences fall back to cached or default browsing state.
     if (cached) return cached.prefs;
     // Device preferences are optional. Browsing remains available in memory.
   }
@@ -69,7 +70,10 @@ export function useWorkspaceBrowse(engagementId: string) {
     if (next === state) return;
     const raw = JSON.stringify(next);
     preferenceCache.set(key, { raw, prefs: next });
-    try { localStorage.setItem(key, raw); } catch { preferenceCache.set(key, { raw, prefs: next, memoryOnly: true }); }
+    try { localStorage.setItem(key, raw); } catch {
+      // diagnostic-expected: browsing preferences remain available in memory when device storage is blocked.
+      preferenceCache.set(key, { raw, prefs: next, memoryOnly: true });
+    }
     window.dispatchEvent(new Event(browseEvent));
   }, [key, snapshot]);
   const navigate = useCallback((directory: string, selected?: string, remember = false) => {
