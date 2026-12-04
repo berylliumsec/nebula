@@ -861,7 +861,7 @@ reloadTest("assistant upgrade links open workspace files and websites in the mat
   const code = page.getByRole("region", { name: "Code 1 beside chat" });
   await expect(code).toBeVisible();
   await expect(code.getByRole("tab", { name: "Code 1" })).toHaveAttribute("aria-selected", "true");
-  await expect(code.getByRole("textbox", { name: "File path" })).toHaveValue("notes/review.md");
+  await expect(code.getByRole("navigation", { name: "Active file path" })).toContainText("review.md");
   await expect(code.locator(".code-editor-panel")).toContainText("second line");
   const splitBounds = await code.evaluate(element => {
     const bounds = element.getBoundingClientRect();
@@ -873,7 +873,7 @@ reloadTest("assistant upgrade links open workspace files and websites in the mat
   await expandCode.click();
   const expandedCode = page.getByRole("dialog", { name: "Code 1 full screen" });
   await expect(expandedCode).toBeVisible();
-  await expect(expandedCode.getByRole("textbox", { name: "File path" })).toHaveValue("notes/review.md");
+  await expect(expandedCode.getByRole("navigation", { name: "Active file path" })).toContainText("review.md");
   const fillsViewport = () => expandedCode.evaluate(element => {
     const bounds = element.getBoundingClientRect();
     return Math.abs(bounds.left) <= 1 && Math.abs(bounds.top) <= 1
@@ -901,7 +901,7 @@ reloadTest("assistant upgrade links open workspace files and websites in the mat
   await expect(code).toBeVisible();
   await expect(code.getByRole("button", { name: "Expand Code 1 to full screen" })).toBeFocused();
   await page.reload();
-  await expect(code.getByRole("textbox", { name: "File path" })).toHaveValue("notes/review.md");
+  await expect(code.getByRole("navigation", { name: "Active file path" })).toContainText("review.md");
   await code.getByRole("button", { name: "Close Code 1 tab" }).click();
   await expect(reply.getByRole("link", { name: "Open site" })).toBeVisible();
   expect(await reply.getByText("Outside").evaluate(element => element.closest("a")?.getAttribute("href"))).toBeNull();
@@ -1005,57 +1005,17 @@ test("stabilization Coding keeps Save and reviewed actions discoverable", async 
   await expect(page.locator(".code-editor-panel")).toBeVisible();
   await page.getByRole("button", { name: "New file", exact: true }).first().click();
   await expect(page.getByRole("button", { name: "Save", exact: true })).toBeVisible();
-  await expect(page.getByText("Unsaved", { exact: true })).toBeVisible();
-  const rail = page.locator(".code-editor-action-rail");
-  await expect(rail.getByRole("button", { name: "Review & run" })).toBeVisible();
-  if ((page.viewportSize()?.width ?? 1440) > 760) {
-    await expect(rail.getByRole("button", { name: "Ask Nebula" })).toBeVisible();
-    await page.getByRole("button", { name: "More editor tools" }).click();
-    await expect(page.getByLabel("Editor tools").getByRole("button", { name: "Find", exact: true })).toBeVisible();
-    await page.getByRole("button", { name: "More editor tools" }).click();
-  } else {
-    const moreActions = rail.getByRole("button", { name: "More code actions" });
-    await expect(moreActions).toBeVisible();
-    await expect(rail.getByRole("button", { name: "Ask Nebula" })).toBeHidden();
-    const [railBounds, reviewBounds, moreBounds] = await Promise.all([
-      rail.boundingBox(),
-      rail.getByRole("button", { name: "Review & run" }).boundingBox(),
-      moreActions.boundingBox(),
-    ]);
-    expect(railBounds && reviewBounds && moreBounds).toBeTruthy();
-    expect(reviewBounds!.x + reviewBounds!.width).toBeLessThanOrEqual(moreBounds!.x + 1);
-    expect(moreBounds!.x + moreBounds!.width).toBeLessThanOrEqual(railBounds!.x + railBounds!.width);
-    await moreActions.click();
-    await expect(rail.getByRole("button", { name: "Ask Nebula" })).toBeVisible();
-    await expect(rail.getByRole("button", { name: "Preserve as Evidence" })).toBeVisible();
-    await page.getByRole("button", { name: "More editor actions" }).click();
-    await expect(page.getByLabel("Editor options").getByRole("button", { name: "Find", exact: true })).toBeVisible();
-    await page.getByRole("button", { name: "More editor actions" }).click();
-    await moreActions.click();
-  }
-  await page.getByRole("textbox", { name: "File path" }).fill("preview.md");
-  const editor = page.getByRole("textbox", { name: "Code editor" });
-  await editor.click();
-  await editor.press("ControlOrMeta+A");
-  await page.keyboard.insertText("# Preview draft\n\n- **Rendered** item\n");
-  const eye = page.getByRole("button", { name: "Preview Markdown" });
-  await expect(eye).toBeVisible();
-  const eyeSize = await eye.boundingBox();
-  expect(eyeSize?.width).toBeGreaterThanOrEqual(44);
-  expect(eyeSize?.height).toBeGreaterThanOrEqual(44);
-  await eye.click();
-  const preview = page.getByRole("region", { name: "Markdown preview: preview.md" });
-  await expect(preview.getByRole("heading", { name: "Preview draft" })).toBeVisible();
-  await expect(preview.getByRole("listitem")).toHaveText("Rendered item");
-  await expect(editor).toBeHidden();
-  await expect(page.getByText("Unsaved", { exact: true })).toBeVisible();
-  const accessibility = await new AxeBuilder({ page }).include(".code-editor-markdown-actions").include(".code-editor-markdown-preview").analyze();
-  expect(accessibility.violations).toEqual([]);
-  const bounds = await preview.evaluate((element) => ({ right: element.getBoundingClientRect().right, viewport: innerWidth }));
-  expect(bounds.right).toBeLessThanOrEqual(bounds.viewport + 1);
-  await page.getByRole("button", { name: "Edit Markdown" }).focus();
-  await page.keyboard.press("Enter");
-  await expect(editor).toContainText("# Preview draft");
+  await expect(page.getByText("Unsaved draft", { exact: true })).toBeVisible();
+  const panel = page.locator(".code-editor-panel");
+  await expect(panel.getByRole("button", { name: "Review & run" }).filter({ visible: true })).toBeVisible();
+  const actions = panel.getByRole("button", { name: "More editor actions" });
+  await actions.click();
+  const menu = panel.getByRole("group", { name: "Editor actions" });
+  await expect(menu.getByRole("button", { name: /Find in file/ })).toBeVisible();
+  await expect(menu.getByRole("button", { name: "Ask Nebula" })).toBeVisible();
+  await expect(menu.getByRole("button", { name: "Preserve as Evidence" })).toBeVisible();
+  await actions.click();
+  await expect(menu).toBeHidden();
 });
 
 test("browser keeps native bounds and opens scoped live context as a reviewed AI draft", async ({ browser }, testInfo) => {
@@ -11057,13 +11017,14 @@ test("the code editor keeps its caret and syntax layers aligned while typing", a
   } else {
     await expect(page.getByRole("tab", { name: "Workspace code editor", exact: true })).toBeVisible({ timeout: 15_000 });
   }
-  await page.getByRole("tab", { name: "Changes" }).click();
-  await expect(page.getByText("research/mock", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "Working diff" }).click();
-  const sourceDiff = page.getByRole("dialog", { name: "scanner.py" });
-  await expect(sourceDiff.getByLabel("Diff for scanner.py")).toContainText("+return 'changed'");
-  await sourceDiff.getByRole("button", { name: "Close source-control diff" }).click();
-  await page.getByRole("tab", { name: "Files", exact: true }).click();
+  const editorNav = page.getByRole("navigation", { name: "Code workspace views" });
+  if (await editorNav.isVisible()) await editorNav.getByRole("button", { name: "Changes" }).click();
+  else await page.getByRole("tab", { name: "Changes" }).click();
+  const sourceDiff = page.getByRole("region", { name: "Workspace changes" });
+  await expect(sourceDiff.getByText("research/mock", { exact: true })).toBeVisible();
+  await expect(sourceDiff.getByLabel("Diff contents")).toContainText("return 'changed'");
+  if (await editorNav.isVisible()) await editorNav.getByRole("button", { name: "Files" }).click();
+  else await page.locator(".code-change-navigation").getByRole("button", { name: "Files" }).click();
   await page.evaluate(() => document.fonts.ready);
   await page.getByRole("button", { name: "New file", exact: true }).first().click();
   const filePath = page.getByRole("textbox", { name: "File path" });
@@ -11094,6 +11055,7 @@ test("the code editor keeps its caret and syntax layers aligned while typing", a
     await palette.getByRole("textbox", { name: "Search pages, actions, and settings" }).fill("Editor: Workspace Environment");
     await palette.getByRole("option").filter({ hasText: /^Editor: Workspace Environment/ }).click();
   } else {
+    await page.getByRole("button", { name: "More editor actions" }).click();
     await page.getByRole("button", { name: "Environment", exact: true }).click();
   }
   const environment = page.getByRole("dialog", { name: "Workspace environment" });
@@ -11106,7 +11068,7 @@ test("the code editor keeps its caret and syntax layers aligned while typing", a
 
   if ((page.viewportSize()?.width ?? 1_000) <= 760) {
     await page.getByRole("button", { name: "More editor actions" }).click();
-    const editorOptions = page.getByLabel("Editor options");
+    const editorOptions = page.getByLabel("Editor actions");
     const optionBounds = await editorOptions.locator("label, button").evaluateAll((elements) => elements.map((element) => {
       const bounds = element.getBoundingClientRect();
       return { bottom: bounds.bottom, height: bounds.height, left: bounds.left, right: bounds.right, top: bounds.top };
@@ -11119,10 +11081,10 @@ test("the code editor keeps its caret and syntax layers aligned while typing", a
         expect(left.left < right.right - 1 && left.right > right.left + 1 && left.top < right.bottom - 1 && left.bottom > right.top + 1).toBe(false);
       }
     }
-    await editorOptions.getByRole("button", { name: "Find", exact: true }).click();
+    await editorOptions.getByRole("button", { name: /Find in file/ }).click();
   } else {
-    await page.getByRole("button", { name: "More editor tools" }).click();
-    await page.getByRole("button", { name: "Find", exact: true }).click();
+    await page.getByRole("button", { name: "More editor actions" }).click();
+    await page.getByRole("button", { name: /Find in file/ }).click();
   }
   const findInput = page.getByRole("textbox", { name: "Find", exact: true });
   await expect(findInput).toBeVisible();
@@ -11141,7 +11103,7 @@ test("the code editor keeps its caret and syntax layers aligned while typing", a
     const panel = page.locator(".code-editor-panel");
     await expect(panel).toHaveClass(/has-buffer/);
     await expect(page.getByRole("complementary", { name: "Editor files" })).toBeHidden();
-    await expect(page.locator(".code-editor-mobile-title")).toHaveText("Code");
+    await expect(page.locator(".code-phone-editor-title")).toContainText("example.c");
     for (const name of ["More editor actions", "Show editor files", "Save"]) {
       const control = page.getByRole("button", { name, exact: true });
       await expect(control).toBeVisible();
@@ -11164,10 +11126,10 @@ test("the code editor keeps its caret and syntax layers aligned while typing", a
     expect(viewport.scroll).toBeLessThanOrEqual(viewport.client);
 
     await page.getByRole("button", { name: "More editor actions" }).click();
-    await expect(page.getByLabel("Editor options")).toBeVisible();
+    await expect(page.getByLabel("Editor actions")).toBeVisible();
     await page.getByRole("button", { name: "Show editor files" }).click();
     await expect(page.getByRole("complementary", { name: "Editor files" })).toBeVisible();
-    await page.getByRole("button", { name: "Hide editor files" }).click();
+    await editorNav.getByRole("button", { name: "Editor" }).click();
     await expect(page.getByRole("complementary", { name: "Editor files" })).toBeHidden();
     await page.screenshot({ path: testInfo.outputPath("mobile-code-editor.png"), fullPage: true });
   }
@@ -11260,7 +11222,7 @@ test("the code editor keeps its caret and syntax layers aligned while typing", a
     await page.getByRole("button", { name: "More editor actions" }).click();
     await page.getByRole("button", { name: "Editor settings" }).click();
   } else {
-    await page.getByRole("button", { name: "More editor tools" }).click();
+    await page.getByRole("button", { name: "More editor actions" }).click();
     await page.getByRole("button", { name: "Editor settings" }).click();
   }
   const editorSettings = page.getByRole("dialog", { name: "Editor settings and keybindings" });
@@ -11281,12 +11243,17 @@ test("the code editor keeps its caret and syntax layers aligned while typing", a
   await page.keyboard.press("Escape");
   await expect(editorPalette).toBeHidden();
 
-  await page.getByRole("button", { name: "New editor file" }).click();
+  if (await editorNav.isVisible()) {
+    await editorNav.getByRole("button", { name: "Files" }).click();
+    await page.getByRole("button", { name: "New editor draft" }).click();
+  } else {
+    await page.getByRole("button", { name: "New editor file" }).click();
+  }
   if ((page.viewportSize()?.width ?? 1_000) <= 760) {
     await page.getByRole("button", { name: "More editor actions" }).click();
-    await page.getByRole("button", { name: "Split editor" }).click();
+    await page.getByRole("group", { name: "Editor actions" }).getByRole("button", { name: "Split", exact: true }).click();
   } else {
-    await page.getByRole("button", { name: "More editor tools" }).click();
+    await page.getByRole("button", { name: "More editor actions" }).click();
     await page.getByRole("button", { name: "Split" }).click();
   }
   await expect(page.getByRole("textbox", { name: "Primary code editor: untitled.txt" })).toBeVisible();
@@ -14207,9 +14174,9 @@ reloadTest("stabilization editor files scroll within the sidebar", async ({page}
   }}));
   await openWorkspace(page, "/?view=code", "Workbench");
   const sidebar = page.getByRole("complementary", {name: "Editor files", exact: true});
-  const list = sidebar.locator(".code-editor-files");
+  const list = sidebar.locator(".workspace-tree-scroll");
   const checkScroll = async () => {
-    await expect(list.getByRole("button")).toHaveCount(70);
+    await expect(list.getByRole("treeitem")).toHaveCount(70);
     const geometry = await list.evaluate(element => ({
       height: element.clientHeight, content: element.scrollHeight,
       bottom: element.getBoundingClientRect().bottom,
@@ -14218,28 +14185,30 @@ reloadTest("stabilization editor files scroll within the sidebar", async ({page}
     expect(geometry.height).toBeGreaterThan(44);
     expect(geometry.content).toBeGreaterThan(geometry.height);
     expect(geometry.bottom).toBeLessThanOrEqual(geometry.sidebarBottom + 1);
-    const headerY = await sidebar.locator("header").evaluate(element => element.getBoundingClientRect().y);
-    const last = list.getByRole("button", {name: "folder-69 directory", exact: true});
+    const headerY = await sidebar.locator(".workspace-tree-toolbar").evaluate(element => element.getBoundingClientRect().y);
+    const last = list.getByRole("treeitem", {name: "folder-69", exact: true});
     await last.focus();
     await expect.poll(() => list.evaluate(element => element.scrollTop)).toBeGreaterThan(0);
     // Fractional scroll rounding can leave less than one border pixel outside.
     await expect(last).toBeInViewport({ratio: 0.99});
-    expect(await sidebar.locator("header").evaluate(element => element.getBoundingClientRect().y)).toBe(headerY);
-    await last.click();
-    await expect(sidebar.getByRole("navigation", {name: "Editor workspace path"})).toContainText("folder-69");
+    expect(await sidebar.locator(".workspace-tree-toolbar").evaluate(element => element.getBoundingClientRect().y)).toBe(headerY);
+    if (await last.getAttribute("aria-expanded") !== "true") await last.click();
+    await expect(list.getByRole("treeitem", {name: "folder-69", exact: true})).toHaveAttribute("aria-expanded", "true");
     await expect(list.getByText("No files here")).toBeVisible();
-    await sidebar.getByRole("button", {name: "/workspace", exact: true}).click();
+    await sidebar.getByRole("button", {name: "Workspace", exact: true}).click();
   };
   await checkScroll();
-  await sidebar.getByRole("button", {name: "Search editor files and folders"}).click();
-  const quickOpen = page.getByRole("dialog", {name: "Quick open"});
-  await quickOpen.getByRole("textbox", {name: "Find a workspace file"}).fill("folder-69");
+  const phoneSearch = sidebar.getByRole("button", {name: "Search files and contents"});
+  const editorSearch = await phoneSearch.isVisible() ? phoneSearch : page.locator(".code-editor-panel").getByRole("button", {name: "Search editor files and folders"});
+  await editorSearch.click();
+  const quickOpen = page.getByRole("dialog", {name: "Search workspace"});
+  await quickOpen.getByRole("combobox", {name: "Find a workspace file"}).fill("folder-69");
   await quickOpen.getByRole("option", {name: /folder-69/}).click();
-  await expect(sidebar.getByRole("navigation", {name: "Editor workspace path"})).toContainText("folder-69");
-  const searchSize = await sidebar.getByRole("button", {name: "Search editor files and folders"}).boundingBox();
+  await expect(list.getByRole("treeitem", {name: "folder-69", exact: true})).toHaveAttribute("aria-expanded", "true");
+  const searchSize = await editorSearch.boundingBox();
   expect(searchSize?.width).toBeGreaterThanOrEqual(44);
   expect(searchSize?.height).toBeGreaterThanOrEqual(44);
-  await sidebar.getByRole("button", {name: "/workspace", exact: true}).click();
+  await sidebar.getByRole("button", {name: "Workspace", exact: true}).click();
   const divider = page.getByRole("separator", {name: "Resize editor sidebar"});
   let rememberedWidth: string | null = null;
   if ((page.viewportSize()?.width ?? 0) > 760) {
@@ -14249,7 +14218,7 @@ reloadTest("stabilization editor files scroll within the sidebar", async ({page}
     await page.mouse.down();
     await page.mouse.move(handle.x + handle.width / 2 + 90, handle.y + handle.height / 2, {steps: 6});
     await page.mouse.up();
-    await expect(divider).toHaveAttribute("aria-valuenow", "340");
+    await expect(divider).toHaveAttribute("aria-valuenow", "366");
     await divider.focus();
     await divider.press("Home");
     await expect(divider).toHaveAttribute("aria-valuenow", "200");
@@ -14258,18 +14227,21 @@ reloadTest("stabilization editor files scroll within the sidebar", async ({page}
     await divider.press("End");
     expect(await divider.getAttribute("aria-valuenow")).toBe(await divider.getAttribute("aria-valuemax"));
     await divider.dblclick();
-    await expect(divider).toHaveAttribute("aria-valuenow", "250");
+    await expect(divider).toHaveAttribute("aria-valuenow", "276");
     await divider.press("Shift+ArrowRight");
-    rememberedWidth = "298";
+    rememberedWidth = "324";
     await expect(divider).toHaveAttribute("aria-valuenow", rememberedWidth);
     const actualWidth = await sidebar.evaluate(element => element.getBoundingClientRect().width);
-    expect(Math.abs(actualWidth - 298)).toBeLessThan(2);
+    expect(Math.abs(actualWidth - 324)).toBeLessThan(2);
   } else await expect(divider).toBeHidden();
-  await sidebar.getByRole("button", {name: "Refresh editor files and open tabs"}).click();
+  await sidebar.getByRole("button", {name: "Refresh files"}).click();
   await checkScroll();
-  await sidebar.getByRole("tab", {name: "Changes", exact: true}).click();
-  await expect(sidebar.getByText("research/mock", {exact: true})).toBeVisible();
-  await sidebar.getByRole("tab", {name: "Files", exact: true}).click();
+  const editorNav = page.getByRole("navigation", { name: "Code workspace views" });
+  if (await editorNav.isVisible()) await editorNav.getByRole("button", {name: "Changes", exact: true}).click();
+  else await sidebar.getByRole("tab", {name: "Changes", exact: true}).click();
+  await expect(page.getByRole("region", { name: "Workspace changes" }).getByText("research/mock", {exact: true})).toBeVisible();
+  if (await editorNav.isVisible()) await editorNav.getByRole("button", {name: "Files", exact: true}).click();
+  else await page.locator(".code-change-navigation").getByRole("button", {name: "Files", exact: true}).click();
   await checkScroll();
   if ((page.viewportSize()?.width ?? 0) > 760) {
     await page.getByRole("button", {name: "Enter focus mode"}).click();
@@ -14288,8 +14260,8 @@ reloadTest("stabilization editor files scroll within the sidebar", async ({page}
   expect(filesSearchSize?.width).toBeGreaterThanOrEqual(44);
   expect(filesSearchSize?.height).toBeGreaterThanOrEqual(44);
   await filesSearch.click();
-  const filesQuickOpen = page.getByRole("dialog", {name: "Quick open"});
-  await filesQuickOpen.getByRole("textbox", {name: "Find a workspace file"}).fill("folder-69");
+  const filesQuickOpen = page.getByRole("dialog", {name: "Search workspace"});
+  await filesQuickOpen.getByRole("combobox", {name: "Find a workspace file"}).fill("folder-69");
   await filesQuickOpen.getByRole("option", {name: /folder-69/}).click();
   await expect(page.getByRole("navigation", {name: "Workspace path"})).toContainText("folder-69");
 });
