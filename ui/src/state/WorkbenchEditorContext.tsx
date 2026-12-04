@@ -175,7 +175,10 @@ export function useWorkbenchEditor(engagementId: string) {
     return { ...current, activeId: id, primaryId: id };
   });
 
-  const closeBuffer = (id: string) => context.updateSession(engagementId, (current) => closeBufferInSession(current, id));
+  const closeBuffer = (id: string, canClose?: (buffer: WorkbenchEditorBuffer) => boolean) => context.updateSession(engagementId, (current) => {
+    const candidate = current.buffers.find((buffer) => buffer.id === id);
+    return candidate && (!canClose || canClose(candidate)) ? closeBufferInSession(current, id) : current;
+  });
   const updateBuffers = (update: (buffers: WorkbenchEditorBuffer[]) => WorkbenchEditorBuffer[]) => context.updateSession(engagementId, (current) => ({ ...current, buffers: update(current.buffers) }));
 
   const splitEditor = () => context.updateSession(engagementId, (current) => {

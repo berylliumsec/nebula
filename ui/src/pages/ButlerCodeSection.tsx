@@ -100,7 +100,7 @@ export function ButlerCodeSection({ api, projectId, openPath, onOpenBrief, onAsk
   return <div className={styles.section}>
     <div className={styles.editor}>
       <Suspense fallback={<LoadingSurface label="Loading code editor" />}>
-        <CodeEditorPanel key={projectId} active api={api} engagementId={projectId} editorSessionKey={`butler-mode:${projectId}`} workspacePath={project?.workspacePath} providers={providers} harnesses={harnesses} initialOpenPath={openPath} initialOpenRequest={openPath ? `butler:${openPath}` : undefined} fileMarks={marks} changeMarks={changeMarks} onActiveFileChange={onActiveFileChange} />
+        <CodeEditorPanel key={projectId} active api={api} engagementId={projectId} editorSessionKey={`butler-mode:${projectId}`} workspacePath={project?.workspacePath} engagementName={project?.name} providers={providers} harnesses={harnesses} initialOpenPath={openPath} initialOpenRequest={openPath ? `butler:${openPath}` : undefined} fileMarks={marks} changeMarks={changeMarks} onActiveFileChange={onActiveFileChange} />
       </Suspense>
     </div>
     <aside className={styles.activity} aria-label="Who changed this file">

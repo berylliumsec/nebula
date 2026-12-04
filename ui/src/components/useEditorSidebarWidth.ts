@@ -7,10 +7,10 @@ export function useEditorSidebarWidth() {
   const [preferredWidth, setPreferredWidth] = useState(() => {
     try {
       const stored = Number(localStorage.getItem(STORAGE_KEY));
-      return Number.isFinite(stored) && stored >= 200 && stored <= 600 ? stored : 250;
+      return Number.isFinite(stored) && stored >= 200 && stored <= 600 ? stored : 276;
     } catch (error) {
       void logCaughtDiagnostic("interface.code_editor.sidebar_width", "Could not read the editor sidebar width.", error, "code_editor");
-      return 250;
+      return 276;
     }
   });
   const [availableWidth, setAvailableWidth] = useState(920);
