@@ -190,7 +190,7 @@
 .workspace-manager-status { grid-column: 1 / -1; display: flex; min-width: 0; gap: 9px; align-items: center; justify-content: space-between; padding: 5px 11px; border-top: 1px solid var(--border-soft); color: var(--muted); background: var(--surface); font: var(--type-meta) var(--font-mono); }
 .workspace-manager-status span:first-child { flex: none; }
 .workspace-manager-status span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-@container file-manager (max-width: 920px) {
+@container file-manager (max-width: 820px) {
   .workspace-browser-layout { grid-template-columns: minmax(0, 1fr) minmax(210px, .7fr); }
   .workspace-manager-tree { display: none; }
   .workspace-manager-location { grid-column: 1 / -1; }

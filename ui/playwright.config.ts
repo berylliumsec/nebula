@@ -6,6 +6,7 @@ import hostMode from "./playwright.host-mode.config";
 import projectDeletion from "./playwright.project-deletion.config";
 import workspaceQuota from "./playwright.workspace-quota.config";
 import workspaceRecovery from "./playwright.workspace-recovery.config";
+import workspaceEditor from "./playwright.workspace-editor.config";
 import reconnection from "./playwright.reconnection.config";
 import thinking from "./playwright.thinking.config";
 import hostLoad from "./playwright.host-load.config";
@@ -39,6 +40,7 @@ const fixtureConfigs = {
   "tests/project-deletion.spec.ts": projectDeletion,
   "tests/workspace-quota.spec.ts": workspaceQuota,
   "tests/workspace-recovery.spec.ts": workspaceRecovery,
+  "tests/workspace-editor.spec.ts": workspaceEditor,
   "tests/chat-reconnection.spec.ts": reconnection,
   "tests/thinking.spec.ts": thinking,
   "tests/host-load.spec.ts": hostLoad,

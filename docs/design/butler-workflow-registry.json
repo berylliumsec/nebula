@@ -432,11 +432,10 @@
         "ui/src/components/NebulaControlAssistant.tsx::previewWorkspaceFile",
         "ui/src/components/CodeEditorPanel.tsx::deleteWorkspaceEntry",
         "ui/src/components/CodeEditorPanel.tsx::downloadWorkspaceFile",
-        "ui/src/components/CodeEditorPanel.tsx::listWorkspace",
         "ui/src/components/CodeEditorPanel.tsx::renameWorkspaceEntry",
         "ui/src/components/ChatAttachments.tsx::listWorkspace",
         "ui/src/components/ChatAttachments.tsx::previewWorkspaceFile",
-        "ui/src/components/WorkspacePanel.tsx::listWorkspace",
+        "ui/src/components/WorkspaceExplorer.tsx::listWorkspace",
         "ui/src/components/WorkspacePanel.tsx::previewWorkspaceFile",
         "ui/src/components/AIWritingDialog.tsx::transformWriting"
       ],
@@ -4226,14 +4225,10 @@
     },
     {
       "key": "ui/src/components/CodeEditorPanel.tsx::downloadWorkspaceFile",
-      "count": 4
+      "count": 6
     },
     {
       "key": "ui/src/components/CodeEditorPanel.tsx::getToken",
-      "count": 1
-    },
-    {
-      "key": "ui/src/components/CodeEditorPanel.tsx::listWorkspace",
       "count": 1
     },
     {
@@ -5233,6 +5228,10 @@
       "count": 1
     },
     {
+      "key": "ui/src/components/WorkspaceExplorer.tsx::listWorkspace",
+      "count": 1
+    },
+    {
       "key": "ui/src/components/WorkspacePanel.tsx::deleteWorkspaceEntry",
       "count": 1
     },
@@ -5241,12 +5240,8 @@
       "count": 2
     },
     {
-      "key": "ui/src/components/WorkspacePanel.tsx::listWorkspace",
-      "count": 1
-    },
-    {
       "key": "ui/src/components/WorkspacePanel.tsx::previewWorkspaceFile",
-      "count": 2
+      "count": 1
     },
     {
       "key": "ui/src/components/WorkspacePanel.tsx::promoteWorkspaceFile",

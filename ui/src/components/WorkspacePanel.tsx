@@ -317,7 +317,7 @@ export function WorkspacePanel({ api, engagementId, engagementName, onUseWithAss
         <h2><Folder size={18} /> Manage files</h2>
         <div>
           <button className="button quiet workspace-manager-search" type="button" aria-label="Search files and folders" onClick={() => setSearchOpen(true)}><Search size={16} /><span>Search workspace</span></button>
-          {onBackToEditor && <button className="button quiet workspace-manager-editor" type="button" onClick={onBackToEditor}><ArrowLeft size={16} /><span>Back to editor</span></button>}
+          {onBackToEditor && <button className="button quiet workspace-manager-editor" type="button" aria-label="Back to editor" title="Back to editor" onClick={onBackToEditor}><ArrowLeft size={16} /><span>Back to editor</span></button>}
           <input ref={uploadInputRef} className="sr-only" type="file" aria-label="Choose workspace file" onChange={(event) => { const file = event.target.files?.[0]; if (file) void uploadFile(file); }} />
           {uploading ? <button className="button quiet" type="button" onClick={() => uploadAbortRef.current?.abort()}><X size={15} /> Cancel upload</button> : <button className="button primary" type="button" onClick={() => uploadInputRef.current?.click()}><Upload size={15} /> Upload file</button>}
         </div>

@@ -94,13 +94,14 @@ async function openDuplicateLineFile(user: ReturnType<typeof userEvent.setup>) {
     listWorkspace: vi.fn().mockResolvedValue(listing()),
     downloadWorkspaceFile: vi.fn().mockResolvedValue(new Blob(["print('a')\nprint('b')\nprint('a')\n"])),
   }, [codeProvider]);
-  await user.click(await screen.findByRole("button", { name: /tool\.py/ }));
+  await user.click(await screen.findByRole("treeitem", { name: /tool\.py/ }));
   const editor = await screen.findByRole("textbox", { name: "Code editor" }) as HTMLTextAreaElement;
   await waitFor(() => expect(editor).toHaveValue("print('a')\nprint('b')\nprint('a')\n"));
   const second = editor.value.lastIndexOf("print('a')");
   editor.setSelectionRange(second, second + "print('a')".length);
   fireEvent.select(editor);
-  await user.click(screen.getByRole("button", { name: "Suggest" }));
+  await user.click(screen.getByRole("button", { name: "More editor actions" }));
+    await user.click(screen.getByRole("button", { name: "Suggest" }));
   expect(await screen.findByTestId("suggestion-source")).toHaveTextContent("print('a')");
   return editor;
 }
@@ -116,7 +117,7 @@ describe("CodeEditorPanel", () => {
       uploadWorkspaceFile,
     });
 
-    await user.click(await screen.findByRole("button", { name: /README\.md/ }));
+    await user.click(await screen.findByRole("treeitem", { name: /README\.md/ }));
     const editor = await screen.findByRole("textbox", { name: "Code editor" });
     fireEvent.change(editor, { target: { value: "# Draft title\n\n- **First** item\n" } });
     const previewButton = screen.getByRole("button", { name: "Preview Markdown" });
@@ -126,10 +127,10 @@ describe("CodeEditorPanel", () => {
     expect(within(preview).getByRole("heading", { name: "Draft title" })).toBeVisible();
     expect(within(preview).getByRole("listitem")).toHaveTextContent("First item");
     expect(screen.queryByRole("textbox", { name: "Code editor" })).not.toBeInTheDocument();
-    expect(screen.getByText("Unsaved", { exact: true })).toBeVisible();
+    expect(screen.getByText("Unsaved draft", { exact: true })).toBeVisible();
     expect(uploadWorkspaceFile).not.toHaveBeenCalled();
 
-    await user.click(screen.getByRole("button", { name: /tool\.py/ }));
+    await user.click(screen.getByRole("treeitem", { name: /tool\.py/ }));
     expect(screen.queryByRole("button", { name: "Preview Markdown" })).not.toBeInTheDocument();
     await user.click(screen.getByRole("tab", { name: /README\.md/ }));
     expect(screen.getByRole("region", { name: "Markdown preview: README.md" })).toBeVisible();
@@ -154,6 +155,47 @@ describe("CodeEditorPanel", () => {
     expect(editor).toHaveValue("# header\nprint('a')\nprint('b')\nprint('a')\n");
   });
 
+  it("keeps newer typing while a save receipt advances the saved baseline", async () => {
+    const user = userEvent.setup();
+    type Receipt = Awaited<ReturnType<ApiClient["uploadWorkspaceFile"]>>;
+    let finishSave!: (receipt: Receipt) => void;
+    const first = new Promise<Receipt>((resolve) => { finishSave = resolve; });
+    const receipt = { engagementId: "project-1", path: "tool.py", size: 7, sha256: "a".repeat(64), overwritten: true };
+    const uploadWorkspaceFile = vi.fn().mockReturnValueOnce(first).mockResolvedValue(receipt);
+    renderPanel({ listWorkspace: vi.fn().mockResolvedValue(listing()), downloadWorkspaceFile: vi.fn().mockResolvedValue(new Blob(["original"])), uploadWorkspaceFile });
+
+    await user.click(await screen.findByRole("treeitem", { name: "tool.py" }));
+    const editor = await screen.findByRole("textbox", { name: "Code editor" });
+    fireEvent.change(editor, { target: { value: "draft A" } });
+    await user.click(screen.getByRole("button", { name: /^Save$/ }));
+    fireEvent.change(editor, { target: { value: "draft B" } });
+    finishSave(receipt);
+    await waitFor(() => expect(screen.getByRole("button", { name: /^Save$/ })).toBeEnabled());
+    expect(editor).toHaveValue("draft B");
+    expect(screen.getByText("Unsaved draft", { exact: true })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: /^Save$/ }));
+    expect(uploadWorkspaceFile.mock.calls[1][5]).toBe(receipt.sha256);
+    expect(await uploadWorkspaceFile.mock.calls[1][2].text()).toBe("draft B");
+  });
+
+  it("closes a dirty tab only after Core confirms Save and close", async () => {
+    const user = userEvent.setup();
+    type Receipt = Awaited<ReturnType<ApiClient["uploadWorkspaceFile"]>>;
+    let finishSave!: (receipt: Receipt) => void;
+    const uploadWorkspaceFile = vi.fn(() => new Promise<Receipt>((resolve) => { finishSave = resolve; }));
+    renderPanel({ listWorkspace: vi.fn().mockResolvedValue(listing()), downloadWorkspaceFile: vi.fn().mockResolvedValue(new Blob(["original"])), uploadWorkspaceFile });
+
+    await user.click(await screen.findByRole("treeitem", { name: "tool.py" }));
+    const editor = await screen.findByRole("textbox", { name: "Code editor" });
+    fireEvent.change(editor, { target: { value: "draft" } });
+    await user.click(screen.getByRole("button", { name: "Close tool.py" }));
+    const dialog = screen.getByRole("dialog", { name: "Close tool.py?" });
+    await user.click(within(dialog).getByRole("button", { name: "Save and close" }));
+    expect(screen.getByRole("tab", { name: /tool\.py/ })).toBeVisible();
+    finishSave({ engagementId: "project-1", path: "tool.py", size: 5, sha256: "b".repeat(64), overwritten: true });
+    await waitFor(() => expect(screen.queryByRole("tab", { name: /tool\.py/ })).not.toBeInTheDocument());
+  });
+
   it("opens, edits, and conditionally saves the shared workspace file", async () => {
     const user = userEvent.setup();
     const uploadWorkspaceFile = vi.fn().mockResolvedValue({
@@ -169,7 +211,7 @@ describe("CodeEditorPanel", () => {
       uploadWorkspaceFile,
     });
 
-    await user.click(await screen.findByRole("button", { name: /tool\.py/ }));
+    await user.click(await screen.findByRole("treeitem", { name: /tool\.py/ }));
     const editor = await screen.findByRole("textbox", { name: "Code editor" });
     await user.clear(editor);
     await user.type(editor, "print('saved')");
@@ -200,7 +242,7 @@ describe("CodeEditorPanel", () => {
       uploadWorkspaceFile,
     });
 
-    await user.click(await screen.findByRole("button", { name: /tool\.py/ }));
+    await user.click(await screen.findByRole("treeitem", { name: /tool\.py/ }));
     const editor = await screen.findByRole("textbox", { name: "Code editor" });
     await waitFor(() => expect(editor).toHaveValue("print('first')\n"));
     await user.clear(editor);
@@ -224,7 +266,7 @@ describe("CodeEditorPanel", () => {
       uploadWorkspaceFile,
     });
 
-    await user.click(await screen.findByRole("button", { name: /tool\.py/ }));
+    await user.click(await screen.findByRole("treeitem", { name: /tool\.py/ }));
     const editor = await screen.findByRole("textbox", { name: "Code editor" });
     await user.clear(editor);
     await user.type(editor, "print('draft')");
@@ -282,15 +324,15 @@ describe("CodeEditorPanel", () => {
       downloadWorkspaceFile: vi.fn().mockResolvedValue(new Blob(["print('first')\n"])),
     });
 
-    await user.click(await screen.findByRole("button", { name: /tool\.py/ }));
+    await user.click(await screen.findByRole("treeitem", { name: /tool\.py/ }));
     await user.click(screen.getByRole("button", { name: "New editor file" }));
-    await user.click(screen.getByRole("button", { name: "Split" }));
+    await user.click(screen.getByRole("button", { name: "Split editor" }));
     const primary = screen.getByRole("textbox", { name: "Primary code editor: untitled.txt" });
     const secondary = screen.getByRole("textbox", { name: "Secondary code editor: tool.py" });
     fireEvent.change(primary, { target: { value: "primary draft" } });
     fireEvent.change(secondary, { target: { value: "secondary draft" } });
     fireEvent.focus(secondary);
-    expect(screen.getByRole("textbox", { name: "File path" })).toHaveValue("tool.py");
+    expect(screen.getByRole("navigation", { name: "Active file path" })).toHaveTextContent("tool.py");
     fireEvent.focus(primary);
     expect(screen.getByRole("textbox", { name: "File path" })).toHaveValue("untitled.txt");
     await user.click(screen.getByRole("button", { name: "Close split editor" }));
@@ -303,6 +345,7 @@ describe("CodeEditorPanel", () => {
     const user = userEvent.setup();
     renderPanel({ listWorkspace: vi.fn().mockResolvedValue(listing([])) });
     await user.click((await screen.findAllByRole("button", { name: "New file" }))[0]);
+    await user.click(screen.getByRole("button", { name: "More editor actions" }));
     await user.click(screen.getByRole("button", { name: "Editor settings" }));
     const dialog = screen.getByRole("dialog", { name: "Editor settings and keybindings" });
     await user.selectOptions(within(dialog).getByLabelText("Font size"), "16");
@@ -323,9 +366,11 @@ describe("CodeEditorPanel", () => {
       downloadWorkspaceFile: vi.fn().mockResolvedValue(new Blob(["def scan():\n    return scan()\n"])),
     });
 
-    await user.click(await screen.findByRole("button", { name: /tool\.py/ }));
+    await user.click(await screen.findByRole("treeitem", { name: /tool\.py/ }));
     const editor = screen.getByRole("textbox", { name: "Code editor" });
+    await user.click(screen.getByRole("button", { name: "More editor actions" }));
     await user.click(screen.getByRole("button", { name: "Go to definition" }));
+    await user.click(screen.getByRole("button", { name: "More editor actions" }));
     await user.click(screen.getByRole("button", { name: "Find references" }));
     expect(editor).toHaveAttribute("data-definition-request", "1");
     expect(editor).toHaveAttribute("data-references-request", "1");
@@ -350,11 +395,11 @@ describe("CodeEditorPanel", () => {
     const api = { listWorkspace };
     const view = render(panel(api));
 
-    expect(await screen.findByRole("button", { name: /tool\.py/ })).toBeVisible();
+    expect(await screen.findByRole("treeitem", { name: /tool\.py/ })).toBeVisible();
     view.rerender(panel(api, false));
     view.rerender(panel(api, true));
 
-    expect(await screen.findByRole("button", { name: /from-terminal\.py/ })).toBeVisible();
+    expect(await screen.findByRole("treeitem", { name: /from-terminal\.py/ })).toBeVisible();
     expect(listWorkspace).toHaveBeenCalledTimes(2);
   });
 
@@ -366,7 +411,7 @@ describe("CodeEditorPanel", () => {
     const api = { listWorkspace: vi.fn().mockResolvedValue(listing()), downloadWorkspaceFile };
     const view = render(panel(api));
 
-    await user.click(await screen.findByRole("button", { name: /tool\.py/ }));
+    await user.click(await screen.findByRole("treeitem", { name: /tool\.py/ }));
     expect(await screen.findByRole("textbox", { name: "Code editor" })).toHaveValue("print('editor')\n");
     view.rerender(panel(api, false));
     view.rerender(panel(api, true));
@@ -383,7 +428,7 @@ describe("CodeEditorPanel", () => {
     const api = { listWorkspace: vi.fn().mockResolvedValue(listing()), downloadWorkspaceFile };
     const view = render(panel(api));
 
-    await user.click(await screen.findByRole("button", { name: /tool\.py/ }));
+    await user.click(await screen.findByRole("treeitem", { name: /tool\.py/ }));
     fireEvent.change(screen.getByRole("textbox", { name: "Code editor" }), { target: { value: "print('unsaved research')\n" } });
     view.rerender(panel(api, false));
     view.rerender(panel(api, true));
@@ -403,7 +448,7 @@ describe("CodeEditorPanel", () => {
     const api = { listWorkspace: vi.fn().mockResolvedValue(listing()), downloadWorkspaceFile };
     const view = render(panel(api));
 
-    await user.click(await screen.findByRole("button", { name: /tool\.py/ }));
+    await user.click(await screen.findByRole("treeitem", { name: /tool\.py/ }));
     view.rerender(panel(api, false));
     view.rerender(panel(api, true));
     await waitFor(() => expect(downloadWorkspaceFile).toHaveBeenCalledTimes(2));
@@ -422,16 +467,16 @@ describe("CodeEditorPanel", () => {
     const api = { listWorkspace: vi.fn().mockResolvedValue(listing()), downloadWorkspaceFile };
     const view = render(panel(api));
 
-    await user.click(await screen.findByRole("button", { name: /tool\.py/ }));
+    await user.click(await screen.findByRole("treeitem", { name: /tool\.py/ }));
     fireEvent.change(screen.getByRole("textbox", { name: "Code editor" }), { target: { value: "print('keep this')\n" } });
     view.rerender(panel(api, false));
     view.rerender(panel(api, true));
 
     expect(await screen.findByText("Workspace file was deleted")).toBeVisible();
     expect(screen.getByRole("textbox", { name: "Code editor" })).toHaveValue("print('keep this')\n");
-    await user.click(screen.getByRole("button", { name: "Keep as draft" }));
+    await user.click(screen.getByRole("button", { name: "Save as new" }));
     expect(screen.queryByText("Workspace file was deleted")).not.toBeInTheDocument();
-    expect(screen.getByText("The deleted workspace file is now an unsaved editor draft. Save to recreate it, or choose another path.")).toBeVisible();
+    expect(screen.getByText("The deleted workspace file is now an unsaved draft with a new name. Review the path before saving.")).toBeVisible();
   });
 
   it("explains the shared linked workspace and hands runtime work to Terminal", async () => {
@@ -455,6 +500,7 @@ describe("CodeEditorPanel", () => {
     render(<DialogProvider><WorkbenchEditorProvider><CodeEditorPanel active api={api} engagementId="project-1" workspacePath="/srv/research/acme" onOpenTerminal={onOpenTerminal} /></WorkbenchEditorProvider></DialogProvider>);
 
     await user.click((await screen.findAllByRole("button", { name: "New file" }))[0]);
+    await user.click(screen.getByRole("button", { name: "More editor actions" }));
     await user.click(screen.getByRole("button", { name: "Environment" }));
     const dialog = await screen.findByRole("dialog", { name: "Workspace environment" });
     expect(within(dialog).getByText("Linked host folder")).toBeVisible();
@@ -476,7 +522,8 @@ describe("CodeEditorPanel", () => {
     } as unknown as ApiClient;
     render(<DialogProvider><WorkbenchEditorProvider><CodeEditorPanel active api={api} engagementId="project-1" onCreateFindingDraft={onCreateFindingDraft} /></WorkbenchEditorProvider></DialogProvider>);
 
-    await user.click(await screen.findByRole("button", { name: /tool\.py/ }));
+    await user.click(await screen.findByRole("treeitem", { name: /tool\.py/ }));
+    await user.click(screen.getByRole("button", { name: "More editor actions" }));
     await user.click(screen.getByRole("button", { name: "Candidate finding" }));
     let confirmation = await screen.findByRole("dialog", { name: "Draft an evidence-backed candidate finding?" });
     expect(confirmation).toHaveTextContent("Nothing is validated or confirmed automatically");
@@ -491,6 +538,7 @@ describe("CodeEditorPanel", () => {
     }));
     expect(promoteWorkspaceFile).toHaveBeenCalledTimes(1);
 
+    await user.click(screen.getByRole("button", { name: "More editor actions" }));
     await user.click(screen.getByRole("button", { name: "Candidate finding" }));
     confirmation = await screen.findByRole("dialog", { name: "Draft an evidence-backed candidate finding?" });
     expect(confirmation).toHaveTextContent("reuse the immutable evidence already preserved");
@@ -506,23 +554,22 @@ describe("CodeEditorPanel", () => {
     await user.click((await screen.findAllByRole("button", { name: "New file" }))[0]);
     const panelElement = screen.getByRole("textbox", { name: "Code editor" }).closest(".code-editor-panel");
     expect(panelElement).toHaveClass("has-buffer");
-    expect(panelElement).not.toHaveClass("mobile-files-open");
+    expect(panelElement).not.toHaveAttribute("data-mobile-view", "files");
 
     const more = screen.getByRole("button", { name: "More editor actions" });
     expect(more).toHaveAttribute("aria-expanded", "false");
     await user.click(more);
     expect(more).toHaveAttribute("aria-expanded", "true");
-    expect(screen.getByLabelText("Editor options")).toBeInTheDocument();
-    await user.click(within(screen.getByLabelText("Editor options")).getByRole("button", { name: "Find" }));
+    expect(screen.getByLabelText("Editor actions")).toBeInTheDocument();
+    await user.click(within(screen.getByLabelText("Editor actions")).getByRole("button", { name: /Find in file/ }));
     expect(screen.getByRole("textbox", { name: "Code editor" })).toHaveAttribute("data-find-request", "1");
-    expect(screen.queryByLabelText("Editor options")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Editor actions")).not.toBeInTheDocument();
 
-    await user.click(more);
     await user.click(screen.getByRole("button", { name: "Show editor files" }));
-    expect(panelElement).toHaveClass("mobile-files-open");
-    expect(screen.queryByLabelText("Editor options")).not.toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Hide editor files" }));
-    expect(panelElement).not.toHaveClass("mobile-files-open");
+    expect(panelElement).toHaveAttribute("data-mobile-view", "files");
+    expect(screen.queryByLabelText("Editor actions")).not.toBeInTheDocument();
+    await user.click(within(screen.getByRole("navigation", { name: "Code workspace views" })).getByRole("button", { name: "Editor" }));
+    expect(panelElement).not.toHaveAttribute("data-mobile-view", "files");
   });
 
   it("refuses binary workspace content", async () => {
@@ -531,7 +578,7 @@ describe("CodeEditorPanel", () => {
       listWorkspace: vi.fn().mockResolvedValue(listing()),
       downloadWorkspaceFile: vi.fn().mockResolvedValue(new Blob([new Uint8Array([65, 0, 66])])),
     });
-    await user.click(await screen.findByRole("button", { name: /tool\.py/ }));
+    await user.click(await screen.findByRole("treeitem", { name: /tool\.py/ }));
     expect(await screen.findByText("This file appears to be binary and cannot be edited as text.")).toBeVisible();
     expect(screen.queryByRole("textbox", { name: "Code editor" })).not.toBeInTheDocument();
   });
@@ -543,7 +590,7 @@ describe("CodeEditorPanel", () => {
       downloadWorkspaceFile: vi.fn().mockResolvedValue(new Blob(["print('first')\n"])),
     });
 
-    await user.click(await screen.findByRole("button", { name: /tool\.py/ }));
+    await user.click(await screen.findByRole("treeitem", { name: /tool\.py/ }));
     const editor = await screen.findByRole("textbox", { name: "Code editor" });
     await user.clear(editor);
     await user.type(editor, "print('dirty first')");
@@ -576,13 +623,13 @@ describe("CodeEditorPanel", () => {
       .mockResolvedValueOnce(new Blob(["def scan():\n    pass\n"]));
     renderPanel({ listWorkspace: vi.fn().mockResolvedValue(listing()), downloadWorkspaceFile, searchWorkspace });
 
-    await user.click(await screen.findByRole("button", { name: /tool\.py/ }));
-    await user.click(screen.getByRole("button", { name: "Open" }));
-    const dialog = await screen.findByRole("dialog", { name: "Quick open" });
-    const searchInput = within(dialog).getByRole("textbox", { name: "Find a workspace file" });
+    await user.click(await screen.findByRole("treeitem", { name: /tool\.py/ }));
+    await user.click(screen.getByRole("button", { name: "Search editor files and folders" }));
+    const dialog = await screen.findByRole("dialog", { name: "Search workspace" });
+    const searchInput = within(dialog).getByRole("combobox", { name: "Find a workspace file" });
     await user.click(searchInput);
     await user.type(searchInput, "scanner");
-    await user.click(await within(dialog).findByRole("option", { name: /src\/scanner\.py/ }));
+    await user.click(await within(dialog).findByRole("option", { name: /scanner\.py.*src/ }));
 
     expect(await screen.findByRole("tab", { name: /scanner\.py/ })).toHaveAttribute("aria-selected", "true");
     expect(within(screen.getByRole("tablist", { name: "Open editor files" })).getAllByRole("tab")).toHaveLength(2);
@@ -613,13 +660,13 @@ describe("CodeEditorPanel", () => {
     expect(screen.getByRole("status", { name: "Loading files" })).toBeVisible();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(projectRuntime.state).toBe("reconnecting");
-    expect(await screen.findByRole("button", { name: /tool\.py/ }, { timeout: 4_000 })).toBeVisible();
+    expect(await screen.findByRole("treeitem", { name: /tool\.py/ }, { timeout: 4_000 })).toBeVisible();
     expect(listWorkspace).toHaveBeenCalledTimes(2);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Search editor files and folders" }));
-    const dialog = await screen.findByRole("dialog", { name: "Quick open" });
-    await user.type(within(dialog).getByRole("textbox", { name: "Find a workspace file" }), "tool");
+    const dialog = await screen.findByRole("dialog", { name: "Search workspace" });
+    await user.type(within(dialog).getByRole("combobox", { name: "Find a workspace file" }), "tool");
     await waitFor(() => expect(searchWorkspace).toHaveBeenCalledTimes(1));
     expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument();
     expect(within(dialog).queryByText("No matches")).not.toBeInTheDocument();
@@ -662,11 +709,11 @@ describe("CodeEditorPanel", () => {
     expect(screen.getByText("modified")).toBeVisible();
     await user.click(screen.getByRole("button", { name: "Working diff" }));
 
-    const dialog = await screen.findByRole("dialog", { name: "tool.py" });
-    expect(within(dialog).getByLabelText("Diff for tool.py")).toHaveTextContent("+print('new')");
-    expect(within(dialog).queryByRole("button", { name: /stage|commit|push/i })).not.toBeInTheDocument();
+    const changes = screen.getByRole("region", { name: "Workspace changes" });
+    expect(within(changes).getByLabelText("Diff contents")).toHaveTextContent("print('new')");
+    expect(within(changes).queryByRole("button", { name: /commit|push/i })).not.toBeInTheDocument();
     expect(sourceControlStatus).toHaveBeenCalledWith("project-1", expect.any(AbortSignal));
-    expect(sourceControlDiff).toHaveBeenCalledWith("project-1", "tool.py", false);
+    expect(sourceControlDiff).toHaveBeenCalledWith("project-1", "tool.py", false, expect.any(AbortSignal));
   });
 
   it("discovers project tasks and hands exact commands to reviewed execution", async () => {
@@ -716,7 +763,8 @@ describe("CodeEditorPanel", () => {
       }),
     });
 
-    await user.click(await screen.findByRole("button", { name: /tool\.py/ }));
+    await user.click(await screen.findByRole("treeitem", { name: /tool\.py/ }));
+    await user.click(screen.getByRole("button", { name: "More editor actions" }));
     await user.click(screen.getByRole("button", { name: "Debug saved Python" }));
 
     const debuggerPanel = await screen.findByRole("dialog", { name: "Python debugger" });
@@ -755,7 +803,7 @@ describe("CodeEditorPanel", () => {
       onRun={vi.fn()}
     /></WorkbenchEditorProvider></DialogProvider></ChromeProvider>);
 
-    await user.click(await screen.findByRole("button", { name: /tool\.py/ }));
+    await user.click(await screen.findByRole("treeitem", { name: /tool\.py/ }));
     await waitFor(() => expect(setContextualCommands).toHaveBeenCalled());
     const registrations = setContextualCommands.mock.calls
       .map(([commands]) => commands as ContextualCommand[])
@@ -796,7 +844,7 @@ describe("CodeEditorPanel", () => {
       uploadWorkspaceFile,
     });
 
-    await user.click(await screen.findByRole("button", { name: /tool\.py/ }));
+    await user.click(await screen.findByRole("treeitem", { name: /tool\.py/ }));
     const editor = await screen.findByRole("textbox", { name: "Code editor" });
     await user.clear(editor);
     await user.type(editor, "print('auto')");
@@ -817,7 +865,7 @@ describe("CodeEditorPanel", () => {
       uploadWorkspaceFile,
     });
 
-    await user.click(await screen.findByRole("button", { name: /tool\.py/ }));
+    await user.click(await screen.findByRole("treeitem", { name: /tool\.py/ }));
     const editor = await screen.findByRole("textbox", { name: "Code editor" });
     await user.clear(editor);
     await user.type(editor, "print('later')");
@@ -838,7 +886,7 @@ describe("CodeEditorPanel", () => {
     await user.type(editor, "draft");
     fireEvent.blur(window);
 
-    await waitFor(() => expect(screen.getByText("Unsaved")).toBeVisible());
+    await waitFor(() => expect(screen.getByText("Unsaved draft")).toBeVisible());
     expect(uploadWorkspaceFile).not.toHaveBeenCalled();
   });
 
@@ -856,7 +904,7 @@ describe("CodeEditorPanel", () => {
       downloadWorkspaceFile: vi.fn().mockResolvedValue(new Blob(["print('x')\n"])),
     });
 
-    await user.click(await screen.findByRole("button", { name: /scan\.py/ }));
+    await user.click(await screen.findByRole("treeitem", { name: /scan\.py/ }));
     const trail = await screen.findByRole("navigation", { name: "Active file path" });
     expect(within(trail).getByRole("button", { name: "scans" })).toBeVisible();
     expect(trail).toHaveTextContent("scan.py");
