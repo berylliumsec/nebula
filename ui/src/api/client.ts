@@ -10628,6 +10628,7 @@ export class ApiClient {
         const event: ChatStreamEvent = {
           type: "error",
           detail: wire.detail || "Chat completion failed.",
+          code: typeof wire.code === "string" ? wire.code : undefined,
         };
         onEvent(event);
         throw new ApiError(event.detail, 502, undefined, wire);
