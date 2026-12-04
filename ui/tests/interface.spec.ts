@@ -11068,7 +11068,7 @@ test("the code editor keeps its caret and syntax layers aligned while typing", a
 
   if ((page.viewportSize()?.width ?? 1_000) <= 760) {
     await page.getByRole("button", { name: "More editor actions" }).click();
-    const editorOptions = page.getByLabel("Editor actions");
+    const editorOptions = page.getByRole("group", { name: "Editor actions", exact: true });
     const optionBounds = await editorOptions.locator("label, button").evaluateAll((elements) => elements.map((element) => {
       const bounds = element.getBoundingClientRect();
       return { bottom: bounds.bottom, height: bounds.height, left: bounds.left, right: bounds.right, top: bounds.top };
@@ -11126,7 +11126,7 @@ test("the code editor keeps its caret and syntax layers aligned while typing", a
     expect(viewport.scroll).toBeLessThanOrEqual(viewport.client);
 
     await page.getByRole("button", { name: "More editor actions" }).click();
-    await expect(page.getByLabel("Editor actions")).toBeVisible();
+    await expect(page.getByRole("group", { name: "Editor actions", exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Show editor files" }).click();
     await expect(page.getByRole("complementary", { name: "Editor files" })).toBeVisible();
     await editorNav.getByRole("button", { name: "Editor" }).click();
@@ -11254,7 +11254,7 @@ test("the code editor keeps its caret and syntax layers aligned while typing", a
     await page.getByRole("group", { name: "Editor actions" }).getByRole("button", { name: "Split", exact: true }).click();
   } else {
     await page.getByRole("button", { name: "More editor actions" }).click();
-    await page.getByRole("button", { name: "Split" }).click();
+    await page.getByRole("group", { name: "Editor actions" }).getByRole("button", { name: "Split", exact: true }).click();
   }
   await expect(page.getByRole("textbox", { name: "Primary code editor: untitled.txt" })).toBeVisible();
   await expect(page.getByRole("textbox", { name: "Secondary code editor: example.c" })).toBeVisible();
