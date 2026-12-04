@@ -228,6 +228,21 @@
 .threadPick input { width: 16px; height: 16px; margin: 0; accent-color: var(--blue); cursor: pointer; }
 .threadPick input:disabled { cursor: not-allowed; opacity: 0.4; }
 
+.threadSelectAll {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--touch-target);
+  padding: 0 8px;
+  color: var(--text-muted);
+  font-size: var(--type-secondary);
+  cursor: pointer;
+}
+.threadSelectAll input { width: 16px; height: 16px; margin: 0; accent-color: var(--blue); cursor: pointer; }
+.threadSelectAll:has(input:disabled) { opacity: 0.5; cursor: not-allowed; }
+.threadSelectAll input:disabled { cursor: not-allowed; }
+.threadSelectAll:has(input:focus-visible) { border-radius: var(--radius-control); outline: 2px solid var(--blue); outline-offset: -2px; }
+
 .threadBulk {
   display: flex;
   flex-wrap: wrap;

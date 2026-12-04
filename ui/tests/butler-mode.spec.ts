@@ -786,27 +786,36 @@ test("assistant upgrade Butler mode runs parallel threads beside every project's
 
       // Ticked threads archive or delete together from the threads list; Delete asks first.
       await startThread(page, "THREAD-C Anything blocked?");
-      await expect.poll(async () => ((await (await api.get("butler/threads")).json()) as Threads).items.filter(item => item.state !== "working").length, {timeout: 60_000}).toBeGreaterThanOrEqual(2);
+      await expect.poll(async () => ((await (await api.get("butler/threads")).json()) as Threads).items.find(item => item.title === "THREAD-C Anything blocked?" && item.state !== "working")?.session_id, {timeout: 60_000}).toBeTruthy();
+      const newThreadId = ((await (await api.get("butler/threads")).json()) as Threads).items.find(item => item.title === "THREAD-C Anything blocked?")!.session_id;
+      await expect.poll(() => new URL(page.url()).searchParams.get("thread"), {timeout: 60_000}).toBe(newThreadId);
       await showThreads(page);
-      if (!await rail.isVisible()) await page.getByRole("button", {name: "Back to threads"}).click();
+      const backToThreads = page.getByRole("button", {name: "Back to threads"});
+      if (await backToThreads.isVisible()) await backToThreads.click();
+      await expect.poll(() => new URL(page.url()).searchParams.get("thread")).toBeNull();
+      await expect(rail).toBeVisible();
       const remaining = ((await (await api.get("butler/threads")).json()) as Threads).items.filter(item => item.state !== "working");
-      const [first, second] = remaining;
-      await rail.getByRole("checkbox", {name: `Select ${first.title}`}).check();
-      await rail.getByRole("checkbox", {name: `Select ${second.title}`}).check();
+      for (const item of remaining) await expect(rail.getByRole("checkbox", {name: `Select ${item.title}`})).toBeEnabled({timeout: 60_000});
+      const selectAllThreads = rail.getByRole("checkbox", {name: "Select all available threads"});
+      await selectAllThreads.check();
       const bulk = rail.getByRole("group", {name: "Selected threads"});
-      await expect(bulk.getByText("2 selected")).toBeVisible();
+      await expect(bulk.getByText(`${remaining.length} selected`)).toBeVisible();
+      for (const item of remaining) await expect(rail.getByRole("checkbox", {name: `Select ${item.title}`})).toBeChecked();
+      await selectAllThreads.uncheck();
+      await expect(bulk).toHaveCount(0);
+      await selectAllThreads.check();
       await bulk.getByRole("button", {name: "Delete", exact: true}).click();
       const bulkConfirm = bulk.getByRole("group", {name: "Confirm delete"});
-      await expect(bulkConfirm.getByText("Delete 2 threads and their messages?")).toBeVisible();
+      await expect(bulkConfirm.getByText(`Delete ${remaining.length} threads and their messages?`)).toBeVisible();
       await bulkConfirm.getByRole("button", {name: "Cancel"}).click();
       await expect(bulkConfirm).toHaveCount(0);
       await bulk.getByRole("button", {name: "Archive", exact: true}).click();
-      await expect(rail.getByRole("status")).toHaveText("Archived 2 threads.");
+      await expect(rail.getByRole("status")).toHaveText(`Archived ${remaining.length} threads.`);
       await expect(bulk).toHaveCount(0);
-      for (const item of [first, second]) {
+      for (const item of remaining) {
         expect(((await (await api.get(`chat-sessions/${item.session_id}`)).json()) as {metadata: {archived_at?: string}}).metadata.archived_at).toBeTruthy();
       }
-      expect(((await (await api.get("butler/threads")).json()) as Threads).items.some(item => item.session_id === first.session_id || item.session_id === second.session_id)).toBe(false);
+      expect(((await (await api.get("butler/threads")).json()) as Threads).items.some(item => remaining.some(selected => selected.session_id === item.session_id))).toBe(false);
 
       expect((await new AxeBuilder({page}).analyze()).violations).toEqual([]);
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);
