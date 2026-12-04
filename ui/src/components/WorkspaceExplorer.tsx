@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from "react";
 import { ChevronDown, ChevronRight, MoreHorizontal, Folder, FolderOpen, Link2, SlidersHorizontal, Plus, RefreshCw } from "lucide-react";
 import type { ApiClient } from "../api/client";
 import { readWhenProjectReady } from "../api/projectRuntime";
@@ -159,20 +159,25 @@ interface WorkspaceExplorerProps {
   tree: ReturnType<typeof useWorkspaceTree>;
   onFile(entry: WorkspaceEntry): void;
   onDirectory?(path: string): void;
-  onMenu?(entry: WorkspaceEntry, event: MouseEvent<HTMLButtonElement>, pointer?: boolean): void;
+  onMenu?(entry: WorkspaceEntry, anchor: HTMLButtonElement, point?: { x: number; y: number }): void;
   onNew?(): void;
-  emptyAction?: ReactNode;
   onRefresh?(): void;
   onManage?(): void;
   fileMarks?: Record<string, string>;
   gitMarks?: Record<string, string>;
 }
 
-export function WorkspaceExplorer({ browse, tree, onFile, onDirectory, onMenu, onNew, emptyAction, onRefresh, onManage, fileMarks, gitMarks }: WorkspaceExplorerProps) {
+export function WorkspaceExplorer({ browse, tree, onFile, onDirectory, onMenu, onNew, onRefresh, onManage, fileMarks, gitMarks }: WorkspaceExplorerProps) {
   const { prefs, update, navigate } = browse;
   const { folders, expanded, load, refresh, toggle } = tree;
   const treeRef = useRef<HTMLDivElement>(null);
+  const treeId = useId();
   const [focused, setFocused] = useState<string>();
+  const actionPath = focused ?? prefs.selected ?? prefs.directory;
+  const actionEntry = folders[parentPath(actionPath)]?.listing?.entries.find((entry) => entry.path === actionPath);
+  const needsAction = ["", ...expanded].filter((path) =>
+    ancestors(parentPath(path)).every((parent) => expanded.has(parent)) && (folders[path]?.error || folders[path]?.listing?.nextOffset !== undefined));
+  const hasRootItems = Boolean(folders[""]?.listing?.entries.length);
   const hidden = Object.values(folders).reduce((count, f) => count + (f.listing?.entries.filter((entry) => generatedEntry(entry) && entry.path !== prefs.selected && !prefs.directory.startsWith(entry.path + "/") && prefs.directory !== entry.path).length ?? 0), 0);
   const activateFolder = (path: string) => {
     if (expanded.has(path)) {
@@ -198,6 +203,13 @@ export function WorkspaceExplorer({ browse, tree, onFile, onDirectory, onMenu, o
           else activateFolder(entry.path);
         }
         break;
+      case "ContextMenu":
+        onMenu?.(entry, event.currentTarget);
+        break;
+      case "F10":
+        if (!event.shiftKey || !onMenu) return;
+        onMenu(entry, event.currentTarget);
+        break;
       case "ArrowLeft":
         if (entry.kind === "directory" && expanded.has(entry.path)) activateFolder(entry.path);
         else focus(nodes.find((node) => node.dataset.path === parentPath(entry.path)));
@@ -220,30 +232,29 @@ export function WorkspaceExplorer({ browse, tree, onFile, onDirectory, onMenu, o
         const unavailable = entry.kind !== "file" && !directory;
         const FolderIcon = open ? FolderOpen : Folder;
         const Chevron = open ? ChevronDown : ChevronRight;
+        const groupId = `${treeId}-${encodeURIComponent(entry.path)}`;
         const mark = gitMarks?.[entry.path];
         const agent = fileMarks?.[entry.path];
         return <div key={entry.path} role="none" className="workspace-tree-node">
           <div role="none" className={`workspace-tree-row${selected ? " selected" : ""}`} style={{ "--tree-depth": level - 1 } as React.CSSProperties}>
-            <button type="button" role="treeitem" aria-label={entry.name} title={entry.path} aria-selected={selected} aria-expanded={directory ? open : undefined} aria-level={level} aria-disabled={unavailable || undefined} data-path={entry.path}
+            <button type="button" role="treeitem" aria-label={entry.name} title={entry.path} aria-selected={selected} aria-expanded={directory ? open : undefined} aria-owns={open ? groupId : undefined} aria-level={level} aria-disabled={unavailable || undefined} data-path={entry.path}
               tabIndex={!unavailable && (focused ? focused === entry.path : level === 1 && visible.find((candidate) => candidate.kind === "file" || candidate.kind === "directory")?.path === entry.path) ? 0 : -1}
               onKeyDown={(event) => keys(event, entry)} onFocus={() => { if (!unavailable) setFocused(entry.path); }}
               onClick={() => { if (directory) activateFolder(entry.path); else if (!unavailable) onFile(entry); }}
-              onContextMenu={(event) => { if (onMenu) { event.preventDefault(); onMenu(entry, event, true); } }}>
+              onContextMenu={(event) => { if (onMenu) { event.preventDefault(); onMenu(entry, event.currentTarget, { x: event.clientX, y: event.clientY }); } }}>
               {directory ? <Chevron size={14} aria-hidden="true" /> : <span className="workspace-tree-indent" />}
               {directory ? <FolderIcon size={16} aria-hidden="true" /> : entry.kind === "symlink" ? <Link2 size={16} aria-hidden="true" /> : <FileGlyphIcon path={entry.path} size={16} />}
               <span className="workspace-tree-name">{entry.name}</span>
               {agent && <i className="code-editor-agent-mark" data-state={agent} aria-label="Changed by a chat" title="Changed by a chat" />}
               {mark && <span className="workspace-tree-mark" title="Git change">{mark}</span>}
             </button>
-            {onMenu && <IconAction icon={MoreHorizontal} label={`Actions for ${entry.name}`} title="File actions" onClick={(event) => onMenu(entry, event)} />}
           </div>
-          {open && <div role="group">{depths(entry.path, level + 1)}</div>}
+          {open && <div id={groupId} role="group">{depths(entry.path, level + 1)}</div>}
         </div>;
       })}
       {state?.loading && !entries.length && <div className="workspace-tree-status" role="status" aria-label="Loading files">Loading files…</div>}
-      {state?.error && <div className="workspace-tree-status"><span role="alert">{state.error}</span><button type="button" className="button quiet" onClick={() => void load(path)}>Retry folder</button></div>}
-      {state?.listing && !state.loading && !visible.length && !state.error && next === undefined && <div className="workspace-tree-status">{entries.length ? "Generated files hidden" : "No files here"}{!entries.length && (emptyAction ?? (onNew && <button type="button" className="button quiet" onClick={onNew}>New file</button>))}</div>}
-      {next !== undefined && <button className="button quiet workspace-tree-status" type="button" disabled={state?.loading} onClick={() => void load(path, next)}>Load more</button>}
+      {state?.error && <p className="workspace-tree-status" role="alert">{state.error}</p>}
+      {state?.listing && !state.loading && !visible.length && !state.error && next === undefined && <div className="workspace-tree-status">{entries.length ? "Generated files hidden" : "No files here"}</div>}
     </>;
   };
   return <>
@@ -252,12 +263,22 @@ export function WorkspaceExplorer({ browse, tree, onFile, onDirectory, onMenu, o
       <span>
         {onNew && <IconAction icon={Plus} label="New file" onClick={onNew} />}
         <IconAction icon={SlidersHorizontal} label={prefs.showGenerated ? "Hide generated files" : "Show generated files"} title={prefs.showGenerated ? "Hide generated files" : `Show generated files (${hidden} hidden in loaded folders)`} aria-pressed={prefs.showGenerated} onClick={() => update((state) => ({ ...state, showGenerated: !state.showGenerated }))} />
+        {onMenu && <IconAction icon={MoreHorizontal} label={actionEntry ? `Actions for ${actionEntry.name}` : "File actions"} title="File actions" disabled={!actionEntry} onClick={(event) => { if (actionEntry) onMenu(actionEntry, event.currentTarget); }} />}
         <IconAction icon={RefreshCw} label="Refresh files" onClick={onRefresh ?? (() => void refresh())} />
       </span>
     </header>
     {!prefs.showGenerated && hidden > 0 && <span className="workspace-hidden-count">{hidden} generated {hidden === 1 ? "entry" : "entries"} hidden</span>}
     <div className="workspace-tree-scroll">
-      <div role="tree" ref={treeRef} aria-label="Workspace file tree" aria-busy={folders[""]?.loading || undefined}>{depths("", 1)}</div>
+      <div role={hasRootItems ? "tree" : undefined} ref={treeRef} aria-label={hasRootItems ? "Workspace file tree" : undefined} aria-busy={folders[""]?.loading || undefined}>{depths("", 1)}</div>
+      {needsAction.map((path) => {
+        const state = folders[path];
+        const next = state?.listing?.nextOffset;
+        const name = basename(path) || "Workspace";
+        return <div key={path} className="workspace-tree-status">
+          {state?.error && <button className="button quiet" type="button" title={path} onClick={() => void load(path)}>Retry {name}</button>}
+          {next !== undefined && <button className="button quiet" type="button" title={path} disabled={state?.loading} onClick={() => void load(path, next)}>Load more in {name}</button>}
+        </div>;
+      })}
       {prefs.recent.length > 0 && <section className="workspace-recent" aria-label="Recent files"><strong>Recent</strong>{prefs.recent.map((path) => <button key={path} className="button quiet" type="button" title={path} onClick={() => onFile({ path, name: basename(path), kind: "file", size: -1, modifiedAt: "" })}><FileGlyphIcon path={path} size={15} /><span>{basename(path)}</span></button>)}</section>}
     </div>
     {onManage && <footer className="workspace-tree-footer"><button type="button" className="button quiet" onClick={onManage}><FolderOpen size={16} /> Manage files <ChevronRight size={15} /></button></footer>}

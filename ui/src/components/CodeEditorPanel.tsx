@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type MouseEvent } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Braces, Bug, Check, Download, PanelLeft, Plus, SquareTerminal, Columns2, Eye, FileCheck2, FilePlus2, Folder, FolderSync, GitBranch, GripVertical, ListChecks, ListTodo, MessageSquareText, MoreHorizontal, Paintbrush, PencilLine, Play, RefreshCw, RotateCcw, Search, Settings2, ShieldAlert, Sparkles, TextSearch, X } from "lucide-react";
 import { ApiError, type ApiClient } from "../api/client";
 import { readWhenProjectReady } from "../api/projectRuntime";
@@ -477,9 +477,9 @@ export function CodeEditorPanel({ active, api, engagementId, editorSessionKey, w
   };
 
   const openPath = (path: string, line?: number) => openFile({ path, name: path.split("/").at(-1) ?? path, kind: "file", size: -1, modifiedAt: "" }, false, line);
-  const showEntryMenu = (entry: WorkspaceEntry, event: MouseEvent<HTMLButtonElement>, pointer?: boolean) => {
-    const rect = event.currentTarget.getBoundingClientRect();
-    setEntryMenu({ entry, x: pointer ? event.clientX : rect.right - 242, y: pointer ? event.clientY : rect.bottom + 4 });
+  const showEntryMenu = (entry: WorkspaceEntry, anchor: HTMLButtonElement, point?: { x: number; y: number }) => {
+    const rect = anchor.getBoundingClientRect();
+    setEntryMenu({ entry, x: point?.x ?? rect.right - 242, y: point?.y ?? rect.bottom + 4 });
   };
 
   const createFile = () => {
@@ -985,18 +985,22 @@ export function CodeEditorPanel({ active, api, engagementId, editorSessionKey, w
     }}><GripVertical size={16} aria-hidden="true" /></div>
     <section className={`code-editor-main${buffer ? "" : " is-empty"}`} hidden={changes}>
       {buffer ? <>
-        <div className="code-editor-tabs" role="tablist" aria-label="Open editor files">
+        <div className="code-editor-tab-strip">
+          <div className="code-editor-tabs" role="tablist" aria-label="Open editor files">
           {buffers.map((candidate) => {
             const tabDirty = !candidate.existing || candidate.content !== candidate.savedContent;
             const tabConflict = workspaceConflicts[candidate.id];
             const label = fileLabel(candidate);
             return <div className={`${candidate.id === buffer.id ? "active" : ""}${tabDirty ? " dirty" : ""}`.trim() || undefined} role="presentation" key={candidate.id} onAuxClick={(event) => { if (event.button === 1) { event.preventDefault(); void closeEditorTab(candidate); } }}>
-              <button type="button" role="tab" aria-selected={candidate.id === buffer.id} title={tabConflict ? `${candidate.filePath} · external ${tabConflict === "deleted" ? "deletion" : "change"} detected` : `${candidate.filePath} · middle-click to close`} onClick={() => activateBuffer(candidate.id)}><FileGlyphIcon path={candidate.filePath} size={13} /><span>{label}</span>{tabConflict ? <ShieldAlert size={12} aria-label="External workspace conflict" /> : tabDirty && <i aria-label="Unsaved changes" />}</button>
-              <button type="button" aria-label={`Close ${label}`} onClick={() => void closeEditorTab(candidate)}><X size={13} /></button>
+              <button type="button" role="tab" aria-selected={candidate.id === buffer.id} title={tabConflict ? `${candidate.filePath} · external ${tabConflict === "deleted" ? "deletion" : "change"} detected` : `${candidate.filePath} · middle-click to close`} onClick={() => activateBuffer(candidate.id)} onKeyDown={(event) => { if (event.key === "Delete") { event.preventDefault(); closeEditorTab(candidate); } }}><FileGlyphIcon path={candidate.filePath} size={13} /><span>{label}</span>{tabConflict ? <ShieldAlert size={12} aria-label="External workspace conflict" /> : tabDirty && <i aria-label="Unsaved changes" />}</button>
             </div>;
           })}
-          <button className="code-editor-new-tab" type="button" aria-label="New editor file" onClick={createFile}><FilePlus2 size={14} /></button>
-          <button className="code-editor-new-tab code-editor-tab-overflow" type="button" aria-label="All open tabs" onClick={() => setTabsOpen(true)}><MoreHorizontal size={16} /></button>
+          </div>
+          <div className="code-editor-tab-actions">
+            <IconAction icon={X} label={`Close ${fileLabel(buffer)}`} onClick={() => closeEditorTab(buffer)} />
+            <IconAction icon={FilePlus2} label="New editor file" onClick={createFile} />
+            <IconAction icon={MoreHorizontal} label="All open tabs" onClick={() => setTabsOpen(true)} />
+          </div>
         </div>
         <header className="code-editor-toolbar">
           <div className="code-phone-editor-title"><IconAction icon={ArrowLeft} label="Show editor files" onClick={showFiles} /><strong title={activeLabel}>{activeLabel}</strong></div>

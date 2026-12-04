@@ -11,6 +11,6 @@ export default defineConfig({
     command: `${process.env.NEBULA_TEST_PYTHON ?? "python"} ../tests/v3/workspace_editor_fixture.py`,
     url: `http://${host}:${port}`,
     timeout: 60000,
-    gracefulShutdown: { signal: "SIGTERM", timeout: 5000 },
+    gracefulShutdown: { signal: "SIGINT", timeout: 5000 },
   },
 });

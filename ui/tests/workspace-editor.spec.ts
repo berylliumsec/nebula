@@ -70,6 +70,7 @@ test("workspace editor browses, searches, saves, compares conflicts, and opens b
     const bottomBar = (await nav.boundingBox())!;
     expect(Math.abs(outer.y + outer.height - bottomBar.y - bottomBar.height)).toBeLessThanOrEqual(8);
   }
+  expect((await new AxeBuilder({ page }).include(".code-editor-panel").analyze()).violations).toEqual([]);
   await panel.screenshot({ path: info.outputPath("editor.png") });
 
   let trigger = await openSearch();
@@ -170,4 +171,12 @@ test("workspace editor browses, searches, saves, compares conflicts, and opens b
   await manager.getByRole("button", { name: "Back to editor", exact: true }).click();
   await expect(editor).toContainText("'disk version'");
   await expect(panel.getByRole("navigation", { name: "Active file path" })).toContainText("src");
+
+  if (info.project.name === "model-desktop") {
+    await page.goto("/butler?section=code&tab=board");
+    await page.locator(".code-editor-panel").getByRole("button", { name: "Manage files", exact: true }).click();
+    await expect(manager.getByRole("heading", { name: "Manage files" })).toBeVisible();
+    await manager.getByRole("button", { name: "Back to editor" }).click();
+    await expect(page.getByRole("complementary", { name: "Who changed this file" })).toBeVisible();
+  }
 });

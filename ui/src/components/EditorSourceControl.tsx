@@ -62,7 +62,7 @@ export function EditorSourceControl({ active, api, engagementId, control, onOpen
   const working = Boolean(file && !["unmodified", "untracked", "ignored"].includes(file.worktreeStatus));
   const hasStaged = Boolean(file && !["unmodified", "untracked", "ignored"].includes(file.indexStatus));
   const staged = hasStaged && (!working || (selection?.path === path && selection?.staged === true));
-  const openable = Boolean(file && file.worktreeStatus !== "deleted");
+  const openable = Boolean(file && primaryStatus(file) !== "deleted");
   useEffect(() => {
     if (!active || !path || (!working && !hasStaged)) return;
     const controller = new AbortController();
