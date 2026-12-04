@@ -34,6 +34,7 @@ export interface EditorPreferences {
   stickyScroll: boolean;
   tabSize: 2 | 4;
   wordWrap: boolean;
+  compactWordWrap: boolean;
 }
 
 export const DEFAULT_EDITOR_PREFERENCES: EditorPreferences = {
@@ -63,6 +64,7 @@ export const DEFAULT_EDITOR_PREFERENCES: EditorPreferences = {
   },
   tabSize: 2,
   wordWrap: false,
+  compactWordWrap: true,
 };
 
 const STORAGE_KEY = "nebula.editor.preferences.v1";
@@ -97,6 +99,7 @@ export function normalizeEditorPreferences(value: unknown): EditorPreferences {
     stickyScroll: flag(candidate.stickyScroll, DEFAULT_EDITOR_PREFERENCES.stickyScroll),
     tabSize: candidate.tabSize === 4 ? 4 : 2,
     wordWrap: candidate.wordWrap === true,
+    compactWordWrap: flag(candidate.compactWordWrap, DEFAULT_EDITOR_PREFERENCES.compactWordWrap),
   };
 }
 

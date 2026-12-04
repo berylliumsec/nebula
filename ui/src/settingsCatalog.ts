@@ -106,6 +106,15 @@ export const settingCatalog: SettingCatalogEntry[] = [
     keywords: ["usage", "credits", "balance", "remaining", "quota", "rate limit", "tokens", "provider", "harness", "codex", "grok", "grok build", "claude", "claude plan limits", "plan limits", "5-hour limit", "weekly limit", "limit left", "/usage", "openrouter", "deepseek"],
   },
   {
+    id: "settings.editor",
+    label: "Code editor preferences",
+    description: "Set font size, wrapping in narrow or wide editor panes, auto save, and keyboard shortcuts on this device",
+    category: "Identity & Security",
+    scope: "Device",
+    target: "editor-settings",
+    keywords: ["editor settings", "code workspace", "quick open", "file search", "wrap in narrow panes", "mobile code", "auto save", "editor keyboard shortcuts"],
+  },
+  {
     id: "settings.appearance",
     label: "Appearance and theme",
     description: "Choose a color theme, text size and the time zone for timestamps on this device (Eastern by default)",

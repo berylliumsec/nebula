@@ -40,6 +40,7 @@ SETTING_DESTINATIONS: tuple[tuple[str, str, str], ...] = (
     ("butler-subagents", "Butler subagents", "butler-settings"),
     ("usage", "Usage and credits", "usage-settings"),
     ("appearance", "Appearance and theme", "appearance-settings"),
+    ("editor", "Code editor preferences", "editor-settings"),
     ("providers", "Model providers", "provider-settings"),
     ("skills", "Shared skills", "native-skill-settings"),
     ("web-search", "Web search runtime", "web-search-runtime-settings"),
