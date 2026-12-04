@@ -511,6 +511,7 @@ export function ButlerModePage() {
   const threadRunning = (thread: ButlerThread) => thread.state === "working" || streams.current.has(thread.sessionId) || Boolean(live[thread.sessionId] && !live[thread.sessionId].error);
   const pickableThreads = threads.filter((thread) => !threadRunning(thread));
   const pickedThreads = pickableThreads.filter((thread) => threadPicks.has(thread.sessionId));
+  const allThreadsPicked = pickableThreads.length > 0 && pickedThreads.length === pickableThreads.length;
   const toggleThreadPick = (sessionId: string) => {
     setBulkNote(undefined);
     setBulkConfirm(false);
@@ -1179,9 +1180,15 @@ export function ButlerModePage() {
     </div>
     {threadsError && <div className={styles.error} role="alert">{threadsError}</div>}
     {threads.length === 0 && !threadsError && <p className={styles.empty}>Ask Butler something below. Each question runs as its own thread, so you can ask the next one right away.</p>}
+    {threads.length > 0 && <label className={styles.threadSelectAll}>
+      <input type="checkbox" checked={allThreadsPicked} disabled={pickableThreads.length === 0 || Boolean(bulkBusy)}
+        ref={(input) => { if (input) input.indeterminate = pickedThreads.length > 0 && !allThreadsPicked; }}
+        onChange={() => { setThreadPicks(allThreadsPicked ? new Set() : new Set(pickableThreads.map((thread) => thread.sessionId))); setBulkConfirm(false); setBulkNote(undefined); }}
+        aria-label="Select all available threads" />
+      <span>Select all</span>
+    </label>}
     {pickedThreads.length > 0 && <div className={styles.threadBulk} role="group" aria-label="Selected threads">
       <span className={styles.threadBulkCount}>{pickedThreads.length} selected</span>
-      {pickedThreads.length < pickableThreads.length && <button type="button" className={styles.link} disabled={Boolean(bulkBusy)} onClick={() => setThreadPicks(new Set(pickableThreads.map((thread) => thread.sessionId)))}>Select all {pickableThreads.length}</button>}
       <span className={styles.threadActions}>
         <button type="button" className={styles.threadAction} disabled={Boolean(bulkBusy)} title="Hide the selected threads from Butler mode; they stay in their projects' archived chats" onClick={() => void removePickedThreads("archive")}>{bulkBusy === "archive" ? "Archiving…" : "Archive"}</button>
         <button type="button" className={`${styles.threadAction} ${styles.threadDelete}`} disabled={Boolean(bulkBusy)} aria-expanded={bulkConfirm} onClick={() => setBulkConfirm(true)}>Delete</button>

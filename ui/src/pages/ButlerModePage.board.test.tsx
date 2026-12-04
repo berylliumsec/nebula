@@ -80,6 +80,37 @@ beforeEach(() => {
 
 const mount = () => render(<MemoryRouter initialEntries={["/butler"]}><ButlerModePage /></MemoryRouter>);
 
+it("selects every available thread from the rail and clears them together", async () => {
+  const items = [
+    { session_id: "one", title: "First answer", project: bounty, state: "idle", updated_at: "2026-11-20T10:00:00Z" },
+    { session_id: "two", title: "Second answer", project: bounty, state: "idle", updated_at: "2026-11-20T10:00:00Z" },
+    { session_id: "running", title: "Still answering", project: bounty, state: "working", updated_at: "2026-11-20T10:00:00Z" },
+  ];
+  requestIfChanged.mockImplementation(async (path: string) => path.startsWith("butler/threads")
+    ? { value: { items }, etag: '"threads"' }
+    : { value: poll, etag: '"board"' });
+  mount();
+  const rail = await screen.findByRole("navigation", { name: "Butler threads" });
+  const all = within(rail).getByRole("checkbox", { name: "Select all available threads" });
+  const first = within(rail).getByRole("checkbox", { name: "Select First answer" });
+  const second = within(rail).getByRole("checkbox", { name: "Select Second answer" });
+  const running = within(rail).getByRole("checkbox", { name: "Select Still answering" });
+  expect(all).not.toBeChecked();
+  expect(running).toBeDisabled();
+  await userEvent.click(first);
+  expect((all as HTMLInputElement).indeterminate).toBe(true);
+  await userEvent.click(all);
+  expect(first).toBeChecked();
+  expect(second).toBeChecked();
+  expect(running).not.toBeChecked();
+  expect(all).toBeChecked();
+  expect(within(rail).getByRole("group", { name: "Selected threads" })).toHaveTextContent("2 selected");
+  await userEvent.click(all);
+  expect(first).not.toBeChecked();
+  expect(second).not.toBeChecked();
+  expect(within(rail).queryByRole("group", { name: "Selected threads" })).toBeNull();
+});
+
 it("shows a goal a model refusal paused with its own badge and count", async () => {
   const refused = wire("Refused triage", research, "idle", "idle", "paused", "Model refusal (2): needs operator review");
   const reason = "Model refusal (category-a) on Model X in turn t1: needs operator review";
