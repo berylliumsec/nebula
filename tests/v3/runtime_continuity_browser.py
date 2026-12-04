@@ -184,7 +184,16 @@ async def serve(root: Path):
                         session_id="continuity-chat",
                         sequence=2,
                         role="assistant",
-                        content="Synthetic saved answer before the project went idle.",
+                        content=(
+                            "Synthetic saved answer before the project went idle.\n\n"
+                            + "\n\n".join(
+                                f"Saved analysis paragraph {index}: "
+                                + "This is synthetic history for measuring transcript scroll position. " * 3
+                                for index in range(80)
+                            )
+                            if body.get("long_history", False)
+                            else "Synthetic saved answer before the project went idle."
+                        ),
                         provider_profile_id="continuity-provider",
                         model="model-a",
                     )
