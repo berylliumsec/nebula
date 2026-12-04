@@ -34,10 +34,10 @@ describe("WorkspacePanel uploads", () => {
   it("shows a file placeholder until the first listing resolves", async () => {
     let resolveListing!: (value: ReturnType<typeof listing>) => void;
     renderPanel({ listWorkspace: vi.fn().mockReturnValue(new Promise((resolve) => { resolveListing = resolve; })) });
-    expect(screen.getByRole("status", { name: "Loading files" })).toBeVisible();
-    expect(screen.queryByText("Workspace is empty")).not.toBeInTheDocument();
+    expect(within(screen.getByRole("region", { name: "Workspace entries" })).getByRole("status", { name: "Loading files" })).toBeVisible();
+    expect(screen.queryByText("Folder is empty")).not.toBeInTheDocument();
     resolveListing(listing());
-    expect(await screen.findByText("Workspace is empty")).toBeVisible();
+    expect(await screen.findByText("Folder is empty")).toBeVisible();
   });
 
   it("keeps loading while the project's worker starts and lists the files once it answers", async () => {
@@ -47,10 +47,10 @@ describe("WorkspacePanel uploads", () => {
       .mockResolvedValue({ ...listing(), entries: [{ path: "notes.txt", name: "notes.txt", kind: "file", size: 4, modifiedAt: "2026-11-15T00:00:00Z" }], total: 1 });
     renderPanel({ listWorkspace, projectRuntime } as unknown as Partial<ApiClient>);
     await waitFor(() => expect(listWorkspace).toHaveBeenCalledTimes(1));
-    expect(screen.getByRole("status", { name: "Loading files" })).toBeVisible();
-    expect(screen.queryByText("Workspace is empty")).not.toBeInTheDocument();
+    expect(within(screen.getByRole("region", { name: "Workspace entries" })).getByRole("status", { name: "Loading files" })).toBeVisible();
+    expect(screen.queryByText("Folder is empty")).not.toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-    expect(await screen.findByText("notes.txt", {}, { timeout: 4_000 })).toBeVisible();
+    expect(await screen.findByRole("treeitem", { name: "notes.txt" }, { timeout: 4_000 })).toBeVisible();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
@@ -65,9 +65,9 @@ describe("WorkspacePanel uploads", () => {
     renderPanel({ listWorkspace, searchWorkspace, previewWorkspaceFile });
 
     await user.click(screen.getByRole("button", { name: "Search files and folders" }));
-    const dialog = await screen.findByRole("dialog", { name: "Quick open" });
-    await user.type(within(dialog).getByRole("textbox", { name: "Find a workspace file" }), "report");
-    await user.click(await within(dialog).findByRole("option", { name: /src\/report\.txt/ }));
+    const dialog = await screen.findByRole("dialog", { name: "Search workspace" });
+    await user.type(within(dialog).getByRole("combobox", { name: "Find a workspace file" }), "report");
+    await user.click(await within(dialog).findByRole("option", { name: /report\.txt.*src/ }));
 
     expect(await screen.findByText("Report body")).toBeVisible();
     expect(previewWorkspaceFile).toHaveBeenCalledWith("project-1", "src/report.txt", expect.any(AbortSignal));
@@ -78,9 +78,9 @@ describe("WorkspacePanel uploads", () => {
       scannedFiles: 1, truncated: false,
     });
     await user.click(screen.getByRole("button", { name: "Search files and folders" }));
-    const folderDialog = await screen.findByRole("dialog", { name: "Quick open" });
-    await user.type(within(folderDialog).getByRole("textbox", { name: "Find a workspace file" }), "reports");
-    await user.click(await within(folderDialog).findByRole("option", { name: /src\/reports/ }));
+    const folderDialog = await screen.findByRole("dialog", { name: "Search workspace" });
+    await user.type(within(folderDialog).getByRole("combobox", { name: "Find a workspace file" }), "reports");
+    await user.click(await within(folderDialog).findByRole("option", { name: /reports.*src/ }));
     expect(listWorkspace).toHaveBeenCalledWith("project-1", "src/reports", 0, expect.any(AbortSignal));
   });
 

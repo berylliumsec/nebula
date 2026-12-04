@@ -835,6 +835,25 @@ that project, without a model turn.
 | Act | A stale Act revision, removed file, local-only boundary, or stale goal revision prevents a write | Core policy, instruction digest and goal records | Core unit and real Core |
 | Reconnect | The clock and action receipts survive Core restart without duplicating a project or goal | Core database and recovery cases | Core unit and real Core |
 
+## Project files and code
+
+Use the **Code editor**, **Files**, and **Workspace changes** destinations for
+the selected project. In Code, expand folders in the persistent explorer or
+choose **Go to file or search workspace**. Search **Files** by path or
+**Contents** by text, with line and column navigation. Generated folders are
+hidden by default. The workspace filter remembers the choice on this device
+for this project. **Manage files** shares the location and selection and offers
+uploads, bounded text previews, downloads, and Copy path. Open files and
+unsaved drafts are recovered on this device for the conversation.
+
+The editor shows **Saved to workspace** after Core confirms the write. When a
+newer workspace version exists, **Compare versions** displays the local draft
+and disk version separately from Git **Changes**. On a phone, **Files**,
+**Editor**, and **Changes** are separate views. **Code editor preferences**
+opens under Settings and from the editor actions menu. **Wrap in narrow
+panes** defaults to on and can be saved on this device. Assistant navigation
+may open these surfaces, and the browser owns editor preference changes.
+
 ## Bundled product guidance
 
 The product knowledge index is generated from current top-level product

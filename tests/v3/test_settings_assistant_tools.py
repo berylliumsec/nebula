@@ -46,9 +46,23 @@ from nebula.v3.settings_assistant_tools import (
 )
 
 
+def test_workspace_redesign_is_discoverable_as_browser_actions():
+    result = catalog()
+    destinations = {item["id"]: item for item in result["destinations"]}
+    assert destinations["code"]["path"].endswith("?view=code")
+    assert "manage files" in destinations["files"]["aliases"]
+    assert destinations["workspace-changes"]["path"].endswith("?view=code&codeView=changes")
+    assert open_destination({"destination_id": "workspace-changes"})["client_action"] == {
+        "kind": "navigate", "destination_id": "workspace-changes",
+    }
+    assert open_setting({"setting_id": "editor"})["client_action"] == {
+        "kind": "open_setting", "setting_id": "editor",
+    }
+
+
 def test_catalog_covers_settings_destinations_without_secrets():
     result = catalog()
-    assert len(result["destinations"]) == len(APP_DESTINATIONS) == 25
+    assert len(result["destinations"]) == len(APP_DESTINATIONS) == 26
     assert {item["id"] for item in result["destinations"]} == {
         item["id"] for item in APP_DESTINATIONS
     }
@@ -58,7 +72,7 @@ def test_catalog_covers_settings_destinations_without_secrets():
         ]
         == "/projects"
     )
-    assert len(result["settings"]) == len(SETTING_DESTINATIONS) == 31
+    assert len(result["settings"]) == len(SETTING_DESTINATIONS) == 32
     assert any(item["id"] == "butler-check-interval" for item in result["settings"])
     assert any(item["id"] == "typesafe" for item in result["settings"])
     assert (

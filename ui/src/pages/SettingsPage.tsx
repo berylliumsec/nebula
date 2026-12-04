@@ -1,3 +1,5 @@
+import { EditorPreferencesDialog } from "../components/EditorPreferencesDialog";
+import { useEditorPreferences } from "../state/editorPreferences";
 import { modelCatalogSummary, modelOptionLabel } from "../api/modelCatalog";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -81,7 +83,7 @@ function advancedGroupFromHash(hash = window.location.hash.slice(1)): AdvancedSe
   if (["environments-settings", "ssh-environment-settings"].includes(hash)) return "environments-settings";
   if (["integrations-settings", "storage-integration-settings", "saved-credential-settings", "typesafe-integration-settings", "web-search-runtime-settings"].includes(hash)) return "integrations-settings";
   if (["project-policy-settings", "engagement-policy-settings"].includes(hash)) return "project-policy-settings";
-  if (["identity-security-settings", "operator-settings", "device-pairing-settings", "push-notification-settings", "general-settings", "appearance-settings", "security-settings"].includes(hash)) return "identity-security-settings";
+  if (["identity-security-settings", "operator-settings", "device-pairing-settings", "push-notification-settings", "general-settings", "appearance-settings", "editor-settings", "security-settings"].includes(hash)) return "identity-security-settings";
   if (["release-settings-group", "release-settings"].includes(hash)) return "release-settings-group";
   return "models-settings";
 }
@@ -109,6 +111,8 @@ function providerNumberOption(provider: ProviderHealth, key: string): string {
 }
 
 export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
+  const [editorPreferencesOpen, setEditorPreferencesOpen] = useState(false);
+  const { preferences: editorPreferences, savePreferences: saveEditorPreferences } = useEditorPreferences();
   const confirm = useConfirmation();
   const { preference, setPreference } = useTheme();
   const {
@@ -1033,6 +1037,10 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
           <StandardEmptyState compact icon={<KeyRound size={23} />} title="Write-only" explanation="Secrets stay in the system vault." />
         </section>
       </div>
+      <section className="panel" id="editor-settings">
+        <header className="panel-header compact"><div><h2>Code editor preferences</h2><p>Wrapping, auto save, font size, and keybindings on this device</p></div><button className="button secondary" type="button" onClick={() => setEditorPreferencesOpen(true)}>Open editor preferences</button></header>
+      </section>
+      {editorPreferencesOpen && <EditorPreferencesDialog preferences={editorPreferences} onApply={saveEditorPreferences} onClose={() => setEditorPreferencesOpen(false)} />}
       <PushNotificationSettings api={api} disabled={previewMode} active={openAdvancedGroup === "identity-security-settings"} />
       </SettingsGroup>
       <SettingsGroup id="release-settings-group" title="Release" summary="Version and update channel" open={openAdvancedGroup === "release-settings-group"} onOpen={openSettingsGroup} bodyClassName="settings-release-body" hidden={embedded && embeddedAdvancedGroup !== "release-settings-group"}><ReleaseSettingsPanel /></SettingsGroup>

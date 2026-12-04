@@ -1,14 +1,16 @@
 import { IconAction } from "./IconAction";
-import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent } from "react";
-import { Activity, AlertTriangle, Download, EllipsisVertical, File, FileCheck2, Folder, Link2, MessageSquareText, RefreshCw, Search, SquareTerminal, Trash2, Upload, X } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type DragEvent as ReactDragEvent } from "react";
+import { Activity, AlertTriangle, ArrowLeft, Download, EllipsisVertical, File, FileCheck2, Folder, Link2, MessageSquareText, RefreshCw, Search, SquareTerminal, Trash2, Upload, X } from "lucide-react";
 import { ApiError, type ApiClient } from "../api/client";
 import { readWhenProjectReady } from "../api/projectRuntime";
 import type { WorkspaceEntry, WorkspacePreview, WorkspaceResetStatus, WorkspaceSearchMatch } from "../api/types";
-import { useConfirmation } from "./DialogSystem";
+import { ModalSurface, useConfirmation } from "./DialogSystem";
 import { DiagnosticErrorNotice, logCaughtDiagnostic } from "../diagnostics";
 import { WorkspaceEntryContextMenu, type WorkspaceEntryMenuState } from "./WorkspaceEntryContextMenu";
 import { EditorWorkspaceSearch } from "./EditorWorkspaceSearch";
 import { LoadingSurface } from "./SurfacePrimitives";
+import { WorkspaceBreadcrumbs, WorkspaceExplorer, generatedEntry, parentPath, useWorkspaceBrowse, useWorkspaceTree } from "./WorkspaceExplorer";
+import { FileGlyphIcon } from "./fileIcons";
 
 interface WorkspacePanelProps {
   api: ApiClient;
@@ -23,6 +25,7 @@ interface WorkspacePanelProps {
   }) => void;
   onOpenTerminal?: () => void;
   onOpenActivity?: () => void;
+  onBackToEditor?: () => void;
   onOpenInEditor?: (path: string) => void;
 }
 
@@ -32,15 +35,29 @@ function sizeLabel(value: number): string {
   return `${(value / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
-export function WorkspacePanel({ api, engagementId, engagementName, onUseWithAssistant, onOpenTerminal, onOpenActivity, onOpenInEditor }: WorkspacePanelProps) {
+export function WorkspacePanel({ api, engagementId, engagementName, onUseWithAssistant, onOpenTerminal, onOpenActivity, onBackToEditor, onOpenInEditor }: WorkspacePanelProps) {
   const confirm = useConfirmation();
-  const [path, setPath] = useState("");
-  const [entries, setEntries] = useState<WorkspaceEntry[]>([]);
-  const [nextOffset, setNextOffset] = useState<number>();
-  const [total, setTotal] = useState(0);
-  const [selected, setSelected] = useState<WorkspaceEntry>();
-  const [preview, setPreview] = useState<WorkspacePreview>();
-  const [loading, setLoading] = useState(true);
+  const browse = useWorkspaceBrowse(engagementId);
+  const { prefs, navigate, forget } = browse;
+  const path = prefs.directory;
+  const tree = useWorkspaceTree(api, engagementId, true, browse);
+  const folder = tree.folders[path];
+  const entries = folder?.listing?.entries ?? [];
+  const visibleEntries = entries.filter((entry) => prefs.showGenerated || !generatedEntry(entry) || entry.path === prefs.selected);
+  const loading = !folder || folder.loading;
+  const nextOffset = folder?.listing?.nextOffset;
+  const total = folder?.listing?.total ?? 0;
+  const selectedPath = prefs.selected;
+  const selected = selectedPath ? entries.find((entry) => entry.path === selectedPath) ?? { path: selectedPath, name: selectedPath.split("/").at(-1) ?? selectedPath, kind: "file" as const, size: -1, modifiedAt: "" } : undefined;
+  const previewPath = selected?.kind === "file" ? selected.path : undefined;
+  const [previewState, setPreviewState] = useState<{ path: string; value?: WorkspacePreview; binary?: boolean; error?: string }>();
+  const preview = previewState?.path === previewPath ? previewState?.value : undefined;
+  const previewBinary = previewState?.path === previewPath && previewState?.binary;
+  const previewError = previewState?.path === previewPath && previewState?.error;
+  const previewPending = Boolean(previewPath && previewState?.path !== previewPath);
+  const [previewAttempt, retryPreview] = useState(0);
+  const [newName, setNewName] = useState<string>();
+  const [showDetail, setShowDetail] = useState(Boolean(selectedPath));
   const [error, setError] = useState<string>();
   const [notice, setNotice] = useState<string>();
   const [resetName, setResetName] = useState("");
@@ -50,50 +67,26 @@ export function WorkspacePanel({ api, engagementId, engagementName, onUseWithAss
   const [uploading, setUploading] = useState<{ name: string; path: string }>();
   const [entryMenu, setEntryMenu] = useState<WorkspaceEntryMenuState>();
   const [searchOpen, setSearchOpen] = useState(false);
-  const pendingSearchFile = useRef<string | undefined>(undefined);
   const uploadInputRef = useRef<HTMLInputElement>(null);
   const uploadAbortRef = useRef<AbortController | undefined>(undefined);
-  const crumbs = useMemo(() => path ? path.split("/") : [], [path]);
-
-  const load = useCallback(async (offset = 0, signal?: AbortSignal) => {
-    setLoading(true);
-    setError(undefined);
-    try {
-      // While the project's worker starts the listing stays loading and reads again when it answers.
-      const listing = await readWhenProjectReady(api.projectRuntime, () => api.listWorkspace(engagementId, path, offset, signal), signal);
-      setEntries((current) => offset ? [...current, ...listing.entries] : listing.entries);
-      setNextOffset(listing.nextOffset);
-      setTotal(listing.total);
-    } catch (loadError) {
-      if (signal?.aborted) return; // diagnostic-expected: the panel closed or listed another folder.
-      void logCaughtDiagnostic("interface.workspace_panel.caught_failure_01", "A handled interface operation failed.", loadError, "workspace_panel");
-      setError(loadError instanceof Error ? loadError.message : "Could not list the workspace.");
-    } finally {
-      if (!signal?.aborted) setLoading(false);
-    }
-  }, [api, engagementId, path]);
 
   useEffect(() => {
-    setSelected(undefined);
-    setPreview(undefined);
+    if (!previewPath) return;
     const controller = new AbortController();
-    void load(0, controller.signal).then(async () => {
-      const target = pendingSearchFile.current;
-      if (!target || controller.signal.aborted) return;
-      pendingSearchFile.current = undefined;
-      setSelected({ path: target, name: target.split("/").at(-1) ?? target, kind: "file", size: -1, modifiedAt: "" });
-      try {
-        const result = await api.previewWorkspaceFile(engagementId, target, controller.signal);
-        if (!controller.signal.aborted) setPreview(result);
-      } catch (previewError) {
-        if (!controller.signal.aborted) {
-          void logCaughtDiagnostic("interface.workspace_panel.search_preview_failed", "A searched workspace file could not be previewed.", previewError, "workspace_panel");
-          setError(previewError instanceof Error ? previewError.message : "This file cannot be previewed.");
-        }
+    const { signal } = controller;
+    void readWhenProjectReady(api.projectRuntime, () => api.previewWorkspaceFile(engagementId, previewPath, signal), signal).then((value) => {
+      if (!signal.aborted) setPreviewState({ path: previewPath, value });
+    }).catch((error: unknown) => {
+      if (signal.aborted) return;
+      if (error instanceof ApiError && error.status === 415) {
+        setPreviewState({ path: previewPath, binary: true });
+        return;
       }
+      void logCaughtDiagnostic("interface.workspace_panel.preview", "A file preview could not be loaded.", error, "workspace_panel");
+      setPreviewState({ path: previewPath, error: error instanceof Error ? error.message : "Could not preview the file." });
     });
     return () => controller.abort();
-  }, [load, api, engagementId]);
+  }, [api, engagementId, previewAttempt, previewPath]);
 
   useEffect(() => () => uploadAbortRef.current?.abort(), []);
 
@@ -122,7 +115,7 @@ export function WorkspacePanel({ api, engagementId, engagementName, onUseWithAss
     return () => { window.clearInterval(timer); controller.abort(); };
   }, [loadResetStatus, resetStatus?.canReset]);
 
-  const uploadFile = async (file: File) => {
+  const uploadFile = async (file: File, createOnly = false) => {
     if (uploading || !file.name) return;
     const destination = path ? `${path}/${file.name}` : file.name;
     const controller = new AbortController();
@@ -136,7 +129,7 @@ export function WorkspacePanel({ api, engagementId, engagementName, onUseWithAss
         result = await api.uploadWorkspaceFile(engagementId, destination, file, false, controller.signal);
       } catch (uploadError) {
         void logCaughtDiagnostic("interface.workspace_panel.caught_failure_02", "A handled interface operation failed.", uploadError, "workspace_panel");
-        if (!(uploadError instanceof ApiError) || uploadError.status !== 409 || controller.signal.aborted) throw uploadError;
+        if (createOnly || !(uploadError instanceof ApiError) || uploadError.status !== 409 || controller.signal.aborted) throw uploadError;
         const approved = await confirm({
           title: `Replace ${file.name}?`,
           message: <span>A file already exists at <code>/workspace/{destination}</code>. Replace it atomically with the selected file?</span>,
@@ -150,7 +143,9 @@ export function WorkspacePanel({ api, engagementId, engagementName, onUseWithAss
         result = await api.uploadWorkspaceFile(engagementId, destination, file, true, controller.signal);
       }
       setNotice(`${result.overwritten ? "Replaced" : "Uploaded"} ${result.path} · ${sizeLabel(result.size)} · SHA-256 ${result.sha256}.`);
-      await load(0);
+      await tree.load(path);
+      if (createOnly) { navigate(path, result.path, true); setShowDetail(true); }
+      if (result.path === previewPath) { setPreviewState(undefined); retryPreview((attempt) => attempt + 1); }
     } catch (uploadError) {
       void logCaughtDiagnostic("interface.workspace_panel.caught_failure_03", "A handled interface operation failed.", uploadError, "workspace_panel");
       if (controller.signal.aborted || (uploadError instanceof DOMException && uploadError.name === "AbortError")) {
@@ -172,31 +167,23 @@ export function WorkspacePanel({ api, engagementId, engagementName, onUseWithAss
     if (file) void uploadFile(file);
   };
 
-  const openEntry = async (entry: WorkspaceEntry) => {
-    setSelected(entry);
-    setPreview(undefined);
+  const openFolder = (directory: string) => {
+    navigate(directory);
+    setError(undefined);
     setNotice(undefined);
-    if (entry.kind === "directory") {
-      setPath(entry.path);
-      return;
-    }
-    if (entry.kind !== "file") return;
-    try {
-      setPreview(await api.previewWorkspaceFile(engagementId, entry.path));
-    } catch (previewError) {
-      void logCaughtDiagnostic("interface.workspace_panel.caught_failure_04", "A handled interface operation failed.", previewError, "workspace_panel");
-      setError(previewError instanceof Error ? previewError.message : "This file cannot be previewed.");
-    }
+    setShowDetail(false);
   };
-
+  const openEntry = (entry: WorkspaceEntry) => {
+    if (entry.kind === "directory") { openFolder(entry.path); return; }
+    navigate(parentPath(entry.path), entry.path, entry.kind === "file");
+    setError(undefined);
+    setNotice(undefined);
+    setShowDetail(true);
+  };
   const openSearchMatch = (match: WorkspaceSearchMatch) => {
     setSearchOpen(false);
-    if (match.kind === "directory") { setPath(match.path); return; }
-    const parent = match.path.split("/").slice(0, -1).join("/");
-    const entry: WorkspaceEntry = { path: match.path, name: match.path.split("/").at(-1) ?? match.path, kind: "file", size: -1, modifiedAt: "" };
-    if (parent === path) { void openEntry(entry); return; }
-    pendingSearchFile.current = match.path;
-    setPath(parent);
+    if (match.kind === "directory") { openFolder(match.path); return; }
+    openEntry({ path: match.path, name: match.path.split("/").at(-1) ?? match.path, kind: "file", size: -1, modifiedAt: "" });
   };
 
   const download = async () => {
@@ -255,19 +242,17 @@ export function WorkspacePanel({ api, engagementId, engagementName, onUseWithAss
     try {
       const result = await api.resetWorkspace(engagementId, resetName);
       setResetName("");
-      setPath("");
-      setSelected(undefined);
-      setPreview(undefined);
+      browse.update((state) => ({ ...state, directory: "", selected: undefined, expanded: [], recent: [] }));
+      setPreviewState(undefined);
+      setShowDetail(false);
       setNotice(`Removed ${result.removedEntries} workspace entr${result.removedEntries === 1 ? "y" : "ies"}. Promoted evidence was retained.`);
-      await load(0);
+      await tree.load("");
       await loadResetStatus();
     } catch (resetError) {
       void logCaughtDiagnostic("interface.workspace_panel.caught_failure_07", "A handled interface operation failed.", resetError, "workspace_panel");
       setError(resetError instanceof Error ? resetError.message : "Could not reset the workspace.");
     }
   };
-
-  const navigateCrumb = (index: number) => setPath(crumbs.slice(0, index + 1).join("/"));
 
   const copyPath = async (entry: WorkspaceEntry) => {
     try {
@@ -297,12 +282,9 @@ export function WorkspacePanel({ api, engagementId, engagementName, onUseWithAss
   const renameEntry = async (entry: WorkspaceEntry, newName: string) => {
     try {
       const result = await api.renameWorkspaceEntry(engagementId, entry.path, newName);
-      if (selected?.path === entry.path) {
-        setSelected({ ...entry, path: result.path, name: newName });
-        setPreview(undefined);
-      }
+      forget(entry.path, result.path);
       setNotice(`Renamed ${entry.name} to ${newName}.`);
-      await load(0);
+      await tree.load(parentPath(entry.path));
     } catch (renameError) {
       void logCaughtDiagnostic("interface.workspace_panel.rename_failed", "A workspace entry could not be renamed.", renameError, "workspace_panel");
       setError(renameError instanceof Error ? renameError.message : "Could not rename the workspace entry.");
@@ -319,9 +301,10 @@ export function WorkspacePanel({ api, engagementId, engagementName, onUseWithAss
     if (!approved) return;
     try {
       await api.deleteWorkspaceEntry(engagementId, entry.path);
-      if (selected?.path === entry.path) { setSelected(undefined); setPreview(undefined); }
+      forget(entry.path);
+      if (selected?.path === entry.path) setShowDetail(false);
       setNotice(`Deleted ${entry.name}.`);
-      await load(0);
+      await tree.load(parentPath(entry.path));
     } catch (deleteError) {
       void logCaughtDiagnostic("interface.workspace_panel.delete_failed", "A workspace entry could not be deleted.", deleteError, "workspace_panel");
       setError(deleteError instanceof Error ? deleteError.message : "Could not delete the workspace entry.");
@@ -329,42 +312,63 @@ export function WorkspacePanel({ api, engagementId, engagementName, onUseWithAss
   };
 
   return (
-    <div className="workspace-browser">
+    <div className="workspace-browser" data-detail={showDetail && Boolean(selected)}>
       <header className="workspace-browser-toolbar">
-        <nav aria-label="Workspace path"><button type="button" onClick={() => setPath("")}>/workspace</button>{crumbs.map((crumb, index) => <span key={`${crumb}-${index}`}>/<button type="button" onClick={() => navigateCrumb(index)}>{crumb}</button></span>)}</nav>
+        <h2><Folder size={18} /> Manage files</h2>
         <div>
-          <IconAction icon={Search} label="Search files and folders" title="Search files and folders" onClick={() => setSearchOpen(true)} />
+          <button className="button quiet workspace-manager-search" type="button" aria-label="Search files and folders" onClick={() => setSearchOpen(true)}><Search size={16} /><span>Search workspace</span></button>
+          {onBackToEditor && <button className="button quiet workspace-manager-editor" type="button" aria-label="Back to editor" title="Back to editor" onClick={onBackToEditor}><ArrowLeft size={16} /><span>Back to editor</span></button>}
           <input ref={uploadInputRef} className="sr-only" type="file" aria-label="Choose workspace file" onChange={(event) => { const file = event.target.files?.[0]; if (file) void uploadFile(file); }} />
-          {uploading ? <button className="button quiet" type="button" onClick={() => uploadAbortRef.current?.abort()}><X size={14} /> Cancel upload</button> : <button className="button primary" type="button" onClick={() => uploadInputRef.current?.click()}><Upload size={14} /> Upload file</button>}
-          <IconAction icon={RefreshCw} label="Refresh" disabled={loading} onClick={() => void load(0)} />
+          {uploading ? <button className="button quiet" type="button" onClick={() => uploadAbortRef.current?.abort()}><X size={15} /> Cancel upload</button> : <button className="button primary" type="button" onClick={() => uploadInputRef.current?.click()}><Upload size={15} /> Upload file</button>}
         </div>
       </header>
       {error && <DiagnosticErrorNotice error={error} fallback="The operation could not be completed." compact />}
       {notice && <p className="workspace-notice" role="status">{notice}</p>}
       <div className="workspace-browser-layout">
-        <section
-          className={`workspace-entry-list workspace-drop-zone${dragActive ? " dragging" : ""}`}
-          aria-label="Workspace entries"
-          aria-busy={loading || Boolean(uploading)}
+        <aside className="workspace-manager-tree" aria-label="File explorer"><WorkspaceExplorer browse={browse} tree={tree} onFile={openEntry} onDirectory={openFolder} onNew={() => setNewName("")} /></aside>
+        <div className="workspace-manager-location">
+          <IconAction icon={ArrowLeft} label="Go to parent folder" disabled={!path} onClick={() => openFolder(parentPath(path))} />
+          <WorkspaceBreadcrumbs path={path} label="Workspace path" onFolder={openFolder} />
+          <button type="button" className="button quiet workspace-manager-filter" aria-pressed={prefs.showGenerated} onClick={() => browse.update((state) => ({ ...state, showGenerated: !state.showGenerated }))}>{prefs.showGenerated ? "Generated files shown" : `Generated files hidden${entries.length > visibleEntries.length ? ` (${entries.length - visibleEntries.length})` : ""}`}</button>
+          <IconAction icon={RefreshCw} label="Refresh folder" disabled={loading} onClick={() => { void tree.load(path); if (previewPath) retryPreview((attempt) => attempt + 1); }} />
+        </div>
+        <section className={`workspace-entry-list workspace-drop-zone${dragActive ? " dragging" : ""}`} aria-label="Workspace entries" aria-busy={loading || Boolean(uploading)}
           onDragEnter={(event) => { event.preventDefault(); setDragActive(true); }}
-          onDragOver={(event) => { event.preventDefault(); event.dataTransfer.dropEffect = "copy"; setDragActive(true); }}
+          onDragOver={(event) => { event.preventDefault(); event.dataTransfer.dropEffect = "copy"; }}
           onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragActive(false); }}
-          onDrop={dropFile}
-        >
-          <header><span>{uploading ? `Uploading ${uploading.name}…` : `${total} entr${total === 1 ? "y" : "ies"}`}</span><small>Drop a file here · symlinks are inert</small></header>
+          onDrop={dropFile}>
+          <header className="workspace-table-head"><span>Name</span><span>Size</span><span>Modified</span><span /></header>
+          {uploading && <p className="workspace-tree-status" role="status">Uploading {uploading.name}…</p>}
           {dragActive && <div className="workspace-drop-prompt" role="status"><Upload size={22} /><strong>Upload to /workspace/{path}</strong><span>Drop to copy the file into this folder</span></div>}
-          {entries.map((entry) => <div className="workspace-entry-row" key={entry.path}>
-            <button type="button" title={entry.path} className={selected?.path === entry.path ? "active" : undefined} disabled={entry.kind === "other"} onContextMenu={(event) => { event.preventDefault(); setEntryMenu({ entry, x: event.clientX, y: event.clientY }); }} onClick={() => void openEntry(entry)}>{entry.kind === "directory" ? <Folder size={16} /> : entry.kind === "symlink" ? <Link2 size={16} /> : <File size={16} />}<span><strong>{entry.name}</strong><small>{entry.kind} · {sizeLabel(entry.size)} · {new Date(entry.modifiedAt).toLocaleString()}</small></span></button>
+          {visibleEntries.map((entry) => <div className="workspace-entry-row" key={entry.path}>
+            <button type="button" title={entry.path} aria-pressed={selected?.path === entry.path} disabled={entry.kind === "other"} onContextMenu={(event) => { event.preventDefault(); setEntryMenu({ entry, x: event.clientX, y: event.clientY }); }} onClick={() => openEntry(entry)}>
+              <span className="workspace-entry-name">{entry.kind === "directory" ? <Folder size={16} /> : entry.kind === "symlink" ? <Link2 size={16} /> : <FileGlyphIcon path={entry.path} size={16} />}<strong>{entry.name}</strong></span>
+              <span className="workspace-entry-size">{entry.kind === "file" ? sizeLabel(entry.size) : "—"}</span>
+              <time dateTime={entry.modifiedAt}>{entry.modifiedAt ? new Date(entry.modifiedAt).toLocaleString() : "—"}</time>
+            </button>
             <IconAction icon={EllipsisVertical} label={`Actions for ${entry.name}`} title="File actions" aria-haspopup="menu" aria-expanded={entryMenu?.entry.path === entry.path} onClick={(event) => { const rect = event.currentTarget.getBoundingClientRect(); setEntryMenu({ entry, x: rect.right - 242, y: rect.bottom + 4 }); }} />
           </div>)}
           {loading && !entries.length && <LoadingSurface label="Loading files" />}
-          {!entries.length && !loading && <div className="empty-state compact"><Folder size={21} /><strong>Workspace is empty</strong><p>Files created by reviewed executions persist here until reset.</p></div>}
-          {nextOffset !== undefined && <button className="button quiet" type="button" disabled={loading} onClick={() => void load(nextOffset)}>Load more</button>}
+          {folder?.error && <div className="workspace-tree-status"><span role="alert">{folder.error}</span><button className="button quiet" type="button" onClick={() => void tree.load(path)}>Retry folder</button></div>}
+          {!visibleEntries.length && !loading && !folder?.error && nextOffset === undefined && <div className="empty-state compact"><Folder size={21} /><strong>{entries.length ? "Generated files hidden" : "Folder is empty"}</strong>{!entries.length && <div><button className="button quiet" type="button" onClick={() => setNewName("")}>New file</button><button className="button quiet" type="button" onClick={() => uploadInputRef.current?.click()}>Upload</button></div>}</div>}
+          {nextOffset !== undefined && <button className="button quiet" type="button" disabled={loading} onClick={() => void tree.load(path, nextOffset)}>Load more</button>}
         </section>
-        <section className={`workspace-file-preview${selected?.kind === "file" ? "" : " is-empty"}`}>
-          {selected?.kind === "symlink" ? <div className="empty-state"><Link2 size={22} /><strong>Inert symbolic link</strong><p>Nebula will not follow, preview, download, or preserve this entry.</p></div> : selected?.kind === "file" ? <><header><div><h3>{selected.name}</h3><p>{selected.path}{selected.size >= 0 ? ` · ${sizeLabel(selected.size)}` : ""}</p></div><div>{onOpenInEditor && <button className="button secondary" type="button" onClick={() => onOpenInEditor(selected.path)}>Open in Code</button>}<IconAction icon={Download} label="Download" title="Download file" onClick={() => void download()} />{preview && onUseWithAssistant && <button className="button secondary" type="button" onClick={() => onUseWithAssistant({ text: preview.text, sourceKind: "workspace_file", sourceId: selected.path, sourceLabel: selected.name, truncated: preview.truncated })}><MessageSquareText size={13} /> Use with Assistant</button>}<button className="button primary" type="button" onClick={() => void promote()}><FileCheck2 size={13} /> Preserve as Evidence</button></div></header>{preview ? <><pre data-selection-source-kind="workspace_file" data-selection-source-id={selected.path} data-selection-source-label={selected.name}>{preview.text}</pre>{preview.truncated && <p>Preview stops at 256 KiB. Download or preserve uses exact full bytes.</p>}</> : <div className="empty-state compact"><File size={21} /><strong>No plain-text preview</strong><p>The file may be binary, non-UTF-8, or still loading.</p></div>}</> : <div className="empty-state"><Folder size={23} /><strong>Select a workspace file</strong><p>Preview is read-only and bounded to 256 KiB.</p></div>}
-
+        <section className={`workspace-file-preview${selected ? "" : " is-empty"}`} aria-label="File details">
+          <button className="button quiet workspace-manager-detail-back" type="button" onClick={() => setShowDetail(false)}><ArrowLeft size={16} /> Back to files</button>
+          {selected?.kind === "symlink" ? <div className="empty-state"><Link2 size={22} /><strong>Inert symbolic link</strong><button className="button quiet" type="button" onClick={() => void copyPath(selected)}>Copy path</button></div> : selected?.kind === "file" ? <>
+            <header><div><h3><File size={17} /> {selected.name}</h3><p title={selected.path}>{previewBinary ? "Binary or non-UTF-8 file" : "File"}{selected.size >= 0 && ` · ${sizeLabel(selected.size)}`}</p>
+              {generatedEntry(selected) && <span className="workspace-generated-tag">Generated</span>}</div>
+              <div className="workspace-preview-actions">
+                {onOpenInEditor && !previewBinary && selected.size <= 1024 * 1024 && !previewPending && !previewError && <button className="button secondary" type="button" onClick={() => onOpenInEditor(selected.path)}>Open in Code</button>}
+                <button className="button quiet" type="button" onClick={() => void download()}><Download size={16} /> Download</button>
+                <button className="button quiet" type="button" onClick={() => void copyPath(selected)}>Copy path</button>
+                {preview && onUseWithAssistant && <button className="button quiet" type="button" onClick={() => onUseWithAssistant({ text: preview.text, sourceKind: "workspace_file", sourceId: selected.path, sourceLabel: selected.name, truncated: preview.truncated })}><MessageSquareText size={15} /> Use with Assistant</button>}
+                <button className="button quiet" type="button" onClick={() => void promote()}><FileCheck2 size={15} /> Preserve as Evidence</button>
+              </div></header>
+            {preview ? <><pre data-selection-source-kind="workspace_file" data-selection-source-id={selected.path} data-selection-source-label={selected.name}>{preview.text}</pre>{preview.truncated && <p>Preview stops at 256 KiB. Download or preserve uses exact full bytes.</p>}</> : previewPending ? <LoadingSurface label="Loading preview" /> : previewError ? <div className="workspace-tree-status"><span role="alert">{previewError}</span><button className="button quiet" type="button" onClick={() => { setPreviewState(undefined); retryPreview((attempt) => attempt + 1); }}>Retry preview</button></div> : <div className="workspace-binary-state"><strong>Preview unavailable</strong><p>{/\.pyc$/i.test(selected.name) ? "Compiled Python bytecode" : "This file is unavailable as UTF-8 text."}</p></div>}
+          </> : <div className="empty-state"><Folder size={23} /><strong>Select a workspace file</strong></div>}
         </section>
+        <footer className="workspace-manager-status"><span>{total} {total === 1 ? "item" : "items"}{selected ? " · 1 selected" : ""}</span><span>{path || "Workspace"}</span></footer>
       </div>
       {resetStatus?.reasonCode === "linked_workspace" ? <p className="workspace-reset-summary">Linked folder · bulk reset is unavailable.</p> : <details className="workspace-reset-disclosure" key={engagementId}>
         <summary>Reset scratch workspace…</summary>
@@ -375,7 +379,18 @@ export function WorkspacePanel({ api, engagementId, engagementName, onUseWithAss
         <button className="button danger" type="button" disabled={resetName !== engagementName || resetStatusLoading || resetStatus?.canReset !== true} onClick={() => void reset()}>{resetStatusLoading ? "Checking…" : "Reset workspace"}</button>
         </section>
       </details>}
-      {searchOpen && <EditorWorkspaceSearch api={api} engagementId={engagementId} initialMode="files" onClose={() => setSearchOpen(false)} onOpen={openSearchMatch} />}
+      {newName !== undefined && <ModalSurface as="form" className="confirmation-dialog" labelledBy="workspace-new-file" onClose={() => setNewName(undefined)} onSubmit={(event) => {
+        event.preventDefault();
+        const name = newName.trim();
+        if (!name || name === "." || name === ".." || /[\\/]/.test(name)) return;
+        setNewName(undefined);
+        void uploadFile(new globalThis.File([""], name, { type: "text/plain" }), true);
+      }}>
+        <header><h2 id="workspace-new-file">New file</h2></header>
+        <label>Filename<input data-autofocus value={newName} required maxLength={255} onChange={(event) => setNewName(event.target.value)} /></label>
+        <footer><button className="button quiet" type="button" onClick={() => setNewName(undefined)}>Cancel</button><button className="button primary" type="submit" disabled={!newName.trim() || [".", ".."].includes(newName.trim()) || /[\\/]/.test(newName)}>Create file</button></footer>
+      </ModalSurface>}
+      {searchOpen && <EditorWorkspaceSearch api={api} engagementId={engagementId} initialMode="files" recent={prefs.recent} onClose={() => setSearchOpen(false)} onOpen={openSearchMatch} />}
       {entryMenu && <WorkspaceEntryContextMenu menu={entryMenu} onClose={() => setEntryMenu(undefined)} onCopyPath={copyPath} onCopyContents={copyContents} onRename={renameEntry} onDelete={deleteEntry} />}
     </div>
   );

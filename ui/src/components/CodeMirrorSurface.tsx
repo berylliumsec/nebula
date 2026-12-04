@@ -13,6 +13,13 @@ import { nebulaEditorTheme, nebulaHighlightStyle } from "./editorTheme";
 import { createLanguageServer, type LanguageServerState } from "../api/languageServer";
 import { findReferences, formatDocument, jumpToDefinition, renameSymbol } from "@codemirror/lsp-client";
 
+export interface EditorViewport {
+  anchor: number;
+  head: number;
+  top: number;
+  left: number;
+}
+
 interface CodeMirrorSurfaceProps {
   active: boolean;
   ariaLabel?: string;
@@ -35,6 +42,8 @@ interface CodeMirrorSurfaceProps {
   tabSize?: 2 | 4;
   value: string;
   wordWrap?: boolean;
+  initialViewport?: EditorViewport;
+  onStoreViewport?(state: EditorViewport): void;
   languageServer?: { apiBaseUrl: string; engagementId: string; token?: string; onState(state: LanguageServerState): void };
   breakpointLines?: number[];
   onToggleBreakpoint?(line: number): void;
@@ -143,9 +152,11 @@ async function languageForPath(path: string): Promise<Extension> {
   return parser ? StreamLanguage.define(parser) : [];
 }
 
-export function CodeMirrorSurface({ active, ariaLabel = "Code editor", filePath, fontSize = 13, onChange, onCursorChange, onFocus, onSave, onSelectionChange, completionSource, definitionRequest = 0, findRequest = 0, gotoLineRequest = 0, problemsRequest = 0, formatRequest = 0, referencesRequest = 0, renameRequest = 0, reveal, saveKey = "Mod-s", tabSize = 2, value, wordWrap = false, languageServer, breakpointLines = [], onToggleBreakpoint, changeMarks = NO_CHANGE_MARKS, bracketPairColors: colorBrackets = true, indentGuides: showIndentGuides = true, minimap: showMinimap = true, stickyScroll: showStickyScroll = true }: CodeMirrorSurfaceProps) {
+export function CodeMirrorSurface({ active, ariaLabel = "Code editor", filePath, fontSize = 13, onChange, onCursorChange, onFocus, onSave, onSelectionChange, completionSource, definitionRequest = 0, findRequest = 0, gotoLineRequest = 0, problemsRequest = 0, formatRequest = 0, referencesRequest = 0, renameRequest = 0, reveal, saveKey = "Mod-s", tabSize = 2, value, wordWrap = false, initialViewport, onStoreViewport, languageServer, breakpointLines = [], onToggleBreakpoint, changeMarks = NO_CHANGE_MARKS, bracketPairColors: colorBrackets = true, indentGuides: showIndentGuides = true, minimap: showMinimap = true, stickyScroll: showStickyScroll = true }: CodeMirrorSurfaceProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | undefined>(undefined);
+  const storeViewportRef = useRef(onStoreViewport);
+  storeViewportRef.current = onStoreViewport;
   const languageRef = useRef(new Compartment());
   const attributesRef = useRef(new Compartment());
   const keymapRef = useRef(new Compartment());
@@ -193,6 +204,7 @@ export function CodeMirrorSurface({ active, ariaLabel = "Code editor", filePath,
       root,
       state: EditorState.create({
         doc: value,
+        selection: initialViewport ? EditorSelection.single(Math.min(initialViewport.anchor, value.length), Math.min(initialViewport.head, value.length)) : undefined,
         extensions: [
           // Do not use basicSetup/drawSelection here. Its synthetic cursor layer is
           // positioned on the wrong line by macOS WKWebView after Enter key updates.
@@ -253,7 +265,18 @@ export function CodeMirrorSurface({ active, ariaLabel = "Code editor", filePath,
     resizeObserver.observe(host);
     void document.fonts.ready.then(() => { if (viewRef.current === view) requestMeasurement(); });
     requestMeasurement();
+    if (initialViewport) {
+      view.requestMeasure({
+        read: () => initialViewport,
+        write: ({ top, left }) => { view.scrollDOM.scrollTop = top; view.scrollDOM.scrollLeft = left; },
+      });
+      const head = view.state.selection.main.head;
+      const line = view.state.doc.lineAt(head);
+      onCursorChangeRef.current(line.number, head - line.from + 1);
+    }
     return () => {
+      const { anchor, head } = view.state.selection.main;
+      storeViewportRef.current?.({ anchor, head, top: view.scrollDOM.scrollTop, left: view.scrollDOM.scrollLeft });
       cancelAnimationFrame(measureFrame);
       resizeObserver.disconnect();
       view.destroy();

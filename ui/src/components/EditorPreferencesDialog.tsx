@@ -10,7 +10,7 @@ interface EditorPreferencesDialogProps {
   onClose(): void;
 }
 
-type ToggleKey = "bracketPairColors" | "indentGuides" | "minimap" | "stickyScroll" | "wordWrap";
+type ToggleKey = "bracketPairColors" | "indentGuides" | "minimap" | "stickyScroll" | "wordWrap" | "compactWordWrap";
 
 /** Rendering choices, in the order they change what the operator sees most. */
 const toggles: Array<[ToggleKey, string, string]> = [
@@ -18,7 +18,8 @@ const toggles: Array<[ToggleKey, string, string]> = [
   ["stickyScroll", "Sticky scroll", "Pins the declarations the top line sits inside; click one to jump back to it. Hidden with the minimap when the pane is too narrow."],
   ["indentGuides", "Indent guides", "A vertical rule per indent level, with the block holding the cursor emphasised."],
   ["bracketPairColors", "Bracket pair colours", "Three rotating colours by nesting depth, and red for a bracket with no partner."],
-  ["wordWrap", "Word wrap", "Wrap long lines inside each editor pane."],
+  ["wordWrap", "Word wrap", "Wrap long lines in wide editor panes."],
+  ["compactWordWrap", "Wrap in narrow panes", "Wrap long lines on phones and in narrow side-by-side workspaces."],
 ];
 
 const autoSaveOptions: Array<[AutoSaveMode, string]> = [

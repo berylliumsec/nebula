@@ -120,3 +120,9 @@
 .editor :global(.code-editor-files),
 .editor :global(.code-source-control) { max-height: none; }
 .editor :global(.code-mirror-host) { min-height: 0; }
+
+.section.managingFiles { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+.section > [hidden] { display: none; }
+.manager { display: flex; min-width: 0; min-height: 0; }
+.manager :global(.workspace-browser) { display: flex; width: 100%; min-height: 0; flex-direction: column; }
+.manager :global(.workspace-browser-layout) { min-height: 0; flex: 1; }

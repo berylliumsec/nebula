@@ -5,6 +5,7 @@ import { fileMarks, getFileAttributionIfChanged, getFileHistory, type FileAttrib
 import { startVisiblePoll } from "../api/visiblePoll";
 import type { AgentChangeMark } from "../components/CodeMirrorSurface";
 import { LoadingSurface } from "../components/SurfacePrimitives";
+import { WorkspacePanel } from "../components/WorkspacePanel";
 import { logCaughtDiagnostic } from "../diagnostics";
 import { useWorkspace } from "../state/WorkspaceContext";
 import styles from "./ButlerCodeSection.module.css";
@@ -43,6 +44,10 @@ export function ButlerCodeSection({ api, projectId, openPath, onOpenBrief, onAsk
   const [files, setFiles] = useState<FileAttribution[]>([]);
   const [filesError, setFilesError] = useState("");
   const [activePath, setActivePath] = useState<string>();
+  const [filesOpen, setFilesOpen] = useState(false);
+  const [managedFile, setManagedFile] = useState<{ path: string; request: string }>();
+  useEffect(() => { setManagedFile(undefined); setFilesOpen(false); }, [openPath, projectId]);
+  const openManager = useCallback(() => setFilesOpen(true), []);
   const [history, setHistory] = useState<{ path: string; events?: FileChangeEvent[]; error?: string }>();
   const etag = useRef<string | undefined>(undefined);
   const [clock, setClock] = useState(() => Date.now());
@@ -97,13 +102,16 @@ export function ButlerCodeSection({ api, projectId, openPath, onOpenBrief, onAsk
   const onActiveFileChange = useCallback((path: string | undefined) => setActivePath(path), []);
   const latest = history?.events?.[0];
 
-  return <div className={styles.section}>
-    <div className={styles.editor}>
+  return <div className={`${styles.section}${filesOpen ? ` ${styles.managingFiles}` : ""}`}>
+    <div className={styles.editor} hidden={filesOpen}>
       <Suspense fallback={<LoadingSurface label="Loading code editor" />}>
-        <CodeEditorPanel key={projectId} active api={api} engagementId={projectId} editorSessionKey={`butler-mode:${projectId}`} workspacePath={project?.workspacePath} providers={providers} harnesses={harnesses} initialOpenPath={openPath} initialOpenRequest={openPath ? `butler:${openPath}` : undefined} fileMarks={marks} changeMarks={changeMarks} onActiveFileChange={onActiveFileChange} />
+        <CodeEditorPanel key={projectId} active={!filesOpen} api={api} engagementId={projectId} editorSessionKey={`butler-mode:${projectId}`} workspacePath={project?.workspacePath} engagementName={project?.name} providers={providers} harnesses={harnesses} initialOpenPath={managedFile?.path ?? openPath} initialOpenRequest={managedFile?.request ?? (openPath ? `butler:${openPath}` : undefined)} onManageFiles={openManager} fileMarks={marks} changeMarks={changeMarks} onActiveFileChange={onActiveFileChange} />
       </Suspense>
     </div>
-    <aside className={styles.activity} aria-label="Who changed this file">
+    {filesOpen && <div className={styles.manager}>
+      <WorkspacePanel key={projectId} api={api} engagementId={projectId} engagementName={project?.name ?? "Workspace"} onBackToEditor={() => setFilesOpen(false)} onOpenInEditor={(path) => { setManagedFile({ path, request: String(Date.now()) }); setFilesOpen(false); }} />
+    </div>}
+    <aside className={styles.activity} aria-label="Who changed this file" hidden={filesOpen}>
       <h2>Who changed this file</h2>
       {filesError && <p className={styles.error} role="alert">{filesError} Retrying on its own.</p>}
       {!activePath && <p className={styles.muted}>Open a file to see which chats changed it. Dots in the file list mark files chats changed this week.</p>}

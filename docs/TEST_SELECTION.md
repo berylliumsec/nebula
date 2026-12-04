@@ -73,6 +73,7 @@ Chromium/WebKit mobile 320/390/430). Select only journeys affected by the change
 | `project-deletion` | `playwright.project-deletion.config.ts` |
 | `workspace-quota` | `playwright.workspace-quota.config.ts` |
 | `workspace-recovery` | `playwright.workspace-recovery.config.ts` |
+| `workspace-editor` | `playwright.workspace-editor.config.ts` |
 
 The guarded default configuration routes an exact spec filename to its fixture. Incompatible fixture files in a
 single invocation are rejected instead of silently running against the wrong

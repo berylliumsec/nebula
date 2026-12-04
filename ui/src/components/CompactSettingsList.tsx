@@ -4,6 +4,7 @@ import {
   BookOpen,
   Bot,
   Boxes,
+  Braces,
   ChevronRight,
   Clock3,
   Columns3,
@@ -64,6 +65,7 @@ export const settingIcons: Record<string, LucideIcon> = {
   "settings.devices": Smartphone,
   "settings.push-notifications": Smartphone,
   "settings.appearance": Moon,
+  "settings.editor": Braces,
   "settings.release": RefreshCw,
   "settings.diagnostics": Activity,
 };
