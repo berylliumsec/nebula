@@ -1484,14 +1484,46 @@ its brief (below); ↑ and ↓ move between chats while a brief is open and Esc
 returns to the board. In the brief, **Approve** and **Deny** answer a pending
 approval with the exact request shown; **Stop** stops a working chat's response
 after confirmation; **Pause goal** and **Resume goal** change its goal; **Ask
-Butler about this** quotes that chat into the open idle thread of its project,
-or starts a new thread there (if that thread is still answering, it switches
-to **Reply in this thread** when Butler finishes, unless you chose); and
+Butler about this** adds that chat to the composer's question (see "Asking
+about several goals" below); and
 **Open full chat** shows the transcript in a pop-up over Butler mode (scroll
 it, then click outside or press Esc to return; **Open in workbench** leaves for
 the full chat). The pop-up reads the newest messages and older ones on request,
 and re-reads only while the chat runs. A decision or stop is reported only
 after the next board read from Core shows the change.
+
+### Asking about several goals
+
+**Ask Butler about this** (a brief's header) adds the chat to the question in
+the Butler composer instead of replacing the previous one; pressed again, the
+button (now **Added to question**) takes it out. Board cards in the question
+show **In question**. Adding the first goal focuses the composer; later ones
+leave focus on the board so the operator keeps collecting. On a phone the page
+stays on the Board, and a bar at the bottom shows how many goals are in the
+question with a clear button and **Ask Butler**, which opens the composer.
+
+The composer lists the goals as chips: one goal keeps the **About** row, two or
+more show **About N goals** (and **in M projects** when they span projects) with
+**Clear all**. Each chip has a remove button; Backspace in an empty box removes
+the last one. After four chips the rest fold into **+N more**. Clear all keeps
+the typed text and offers **Undo**, as does choosing another project in the
+new-thread picker, which drops goals from other projects. The tray survives a
+reload of the tab (browser session storage); the chips refresh their title and
+status from the board.
+
+A thread acts only inside its own project, so when the goals span projects the
+composer shows **New threads** and "Starts N threads — Project (2 goals), ...",
+and sending starts one thread in each project with the same question. Each
+thread's message lists that project's chats (title, conversation and current
+status), asks Butler to answer with one section per chat, and names the other
+projects' threads. A project whose thread cannot start puts its goals and the
+message back in the composer with the error; the others still start. Goals in
+one project reply into the open idle thread of that project, or start a new
+thread there (if that thread is still answering, the composer switches to
+**Reply in this thread** when Butler finishes, unless you chose). The sent
+message shows its goals as chips that open each chat's brief, and a thread
+asked together with others links them under **Asked together with**. No Core
+route changed: the threads and messages are ordinary Butler threads.
 
 Click a board card in Butler mode to open its **brief**, which Core serves as
 `GET /api/v1/butler/sessions/{session_id}/brief` (Butler's own conversations,

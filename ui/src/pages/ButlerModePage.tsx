@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
-import { ArrowDown, ArrowLeft, ArrowUp, ChevronDown, ChevronUp, Columns3, Square, ChevronRight, ExternalLink, Archive, Trash2, ListTodo, MoreHorizontal, PanelLeft, PanelRight, Pause, Play, Plus, Search, SlidersHorizontal, Workflow, Send, X } from "lucide-react";
+import { ArrowDown, ArrowLeft, ArrowUp, Check, ChevronDown, ChevronUp, Columns3, Square, ChevronRight, ExternalLink, Archive, Trash2, ListTodo, MoreHorizontal, PanelLeft, PanelRight, Pause, Play, Plus, Search, SlidersHorizontal, Workflow, Send, X } from "lucide-react";
 import type { ApiClient } from "../api/client";
 import { butlerCaseStage } from "../butlerStage";
 import { chatStageName } from "./workStages";
@@ -19,7 +19,7 @@ import { ShellPushSettings } from "../components/ShellPushNotifications";
 import { isNebulaShell, useCompactLayout } from "../hooks/useCompactLayout";
 import { readStorage, writeStorage } from "../state/browserStorage";
 import { useWorkspace } from "../state/WorkspaceContext";
-import { askAboutTarget, butlerQuestionAbout, butlerThreadRequest, butlerThreadReservation, butlerThreadRuntime, butlerThreadTitle, filterBoardItems, projectPickerGroups } from "./butlerThreads";
+import { askAboutTarget, askTrayProjects, askTraySummary, butlerQuestionAboutGoals, butlerThreadRequest, parseButlerQuestion, readAskTray, writeAskTray, butlerThreadReservation, butlerThreadRuntime, butlerThreadTitle, filterBoardItems, projectPickerGroups } from "./butlerThreads";
 import { ButlerProjectPicker } from "./ButlerProjectPicker";
 import styles from "./ButlerModePage.module.css";
 import { ButlerMarkdown } from "../components/ButlerMarkdown";
@@ -200,7 +200,12 @@ export function ButlerModePage() {
   const [threadProposals, setThreadProposals] = useState<Record<string, GoalChatProposal[]>>({});
   const [draft, setDraft] = useState("");
   const [target, setTarget] = useState<"new" | "reply">("new");
-  const [about, setAbout] = useState<ButlerBoardItem>();
+  // The goals attached to the unsent question, in the order they were added; this tab keeps them across a reload.
+  const [about, setAbout] = useState<ButlerBoardItem[]>(readAskTray);
+  // After four chips the rest fold into "+N more" until the operator expands them.
+  const [trayExpanded, setTrayExpanded] = useState(false);
+  // Goals the operator just cleared (or a project change dropped), for Undo.
+  const [trayUndo, setTrayUndo] = useState<{ items: ButlerBoardItem[]; message: string }>();
   // "Ask about" fell back to a new thread only because this open thread was
   // still answering; once it settles, the question goes to it instead.
   const [aboutWaitsFor, setAboutWaitsFor] = useState<string>();
@@ -905,11 +910,12 @@ export function ButlerModePage() {
 
   useEffect(() => {
     if (!aboutWaitsFor) return;
-    if (!about || openThreadId !== aboutWaitsFor) { setAboutWaitsFor(undefined); return; }
+    const aboutOne = askTrayProjects(about).length === 1 ? about[0] : undefined;
+    if (!aboutOne || openThreadId !== aboutWaitsFor) { setAboutWaitsFor(undefined); return; }
     const open = threads.find((thread) => thread.sessionId === aboutWaitsFor);
     if (!open) return;
     const answering = streams.current.has(open.sessionId) || Boolean(live[open.sessionId] && !live[open.sessionId].error);
-    if (askAboutTarget(open, about, answering) !== "reply") return;
+    if (askAboutTarget(open, aboutOne, answering) !== "reply") return;
     setTarget("reply");
     setAboutWaitsFor(undefined);
   }, [about, aboutWaitsFor, live, openThreadId, threads]);
@@ -927,20 +933,55 @@ export function ButlerModePage() {
     setStartedWaitsFor(undefined);
   }, [draft, live, openThreadId, startedWaitsFor, threads]);
 
-  const askAbout = (item: ButlerBoardItem) => {
-    if (projectThreadId) updateParams((next) => next.delete("pthread"));
-    setAbout(item);
+  /** Puts these goals in the question and points the composer where they can go. */
+  const applyTray = (next: ButlerBoardItem[]) => {
+    setAbout(next);
     setStartedWaitsFor(undefined);
-    // Quote into the open thread when it can take it; otherwise start one.
+    if (next.length <= 4) setTrayExpanded(false);
+    const groups = askTrayProjects(next);
+    if (groups.length !== 1) { setAboutWaitsFor(undefined); if (groups.length > 1) setTarget("new"); return; }
+    // Quote into the open thread when it can take them; otherwise start one.
     const open = threads.find((thread) => thread.sessionId === openThreadId);
     const answering = Boolean(open && (streams.current.has(open.sessionId) || (live[open.sessionId] && !live[open.sessionId].error)));
-    const next = askAboutTarget(open, item, answering);
-    setTarget(next);
-    setAboutWaitsFor(open && next === "new" && open.project.id === item.project.id ? open.sessionId : undefined);
-    setNewThreadProject(item.project.id);
-    if (compact) setPhoneTab("threads");
-    window.setTimeout(() => composerRef.current?.focus(), 0);
+    const where = askAboutTarget(open, next[0], answering);
+    setTarget(where);
+    setAboutWaitsFor(open && where === "new" && open.project.id === next[0].project.id ? open.sessionId : undefined);
+    setNewThreadProject(next[0].project.id);
   };
+
+  /** "Ask Butler about this" adds the goal to the question, or takes it out again. */
+  const askAbout = (item: ButlerBoardItem) => {
+    if (projectThreadId) updateParams((next) => next.delete("pthread"));
+    const present = about.some((entry) => entry.sessionId === item.sessionId);
+    setTrayUndo(undefined);
+    applyTray(present ? about.filter((entry) => entry.sessionId !== item.sessionId) : [...about, item]);
+    // The first goal focuses the composer; later ones leave focus on the board so the operator keeps collecting.
+    if (!present && !about.length && !compact) window.setTimeout(() => composerRef.current?.focus(), 0);
+  };
+
+  const removeFromTray = (sessionId: string) => { setTrayUndo(undefined); applyTray(about.filter((entry) => entry.sessionId !== sessionId)); };
+  const clearTray = (message = `Removed ${about.length} ${about.length === 1 ? "goal" : "goals"} from the question.`) => {
+    if (!about.length) return;
+    setTrayUndo({ items: about, message });
+    applyTray([]);
+  };
+  const undoTray = () => { if (!trayUndo) return; applyTray(trayUndo.items); setTrayUndo(undefined); };
+
+  useEffect(() => writeAskTray(about), [about]);
+  // Attached goals show the board's current title and status, also after a reload.
+  useEffect(() => {
+    if (!board) return;
+    setAbout((current) => {
+      let changed = false;
+      const next = current.map((entry) => {
+        const fresh = board.items.find((item) => item.sessionId === entry.sessionId);
+        if (!fresh || (fresh.title === entry.title && fresh.state === entry.state && fresh.now === entry.now)) return entry;
+        changed = true;
+        return fresh;
+      });
+      return changed ? next : current;
+    });
+  }, [board]);
 
   const runTurn = async (projectId: string, sessionId: string, prompt: string, content: string, runtime: Extract<ReturnType<typeof butlerThreadRuntime>, { ok: true }>) => {
     if (!api) return;
@@ -999,17 +1040,18 @@ export function ButlerModePage() {
     const sentAbout = about;
     const sentDrafts = [...butlerDrafts];
     setDraft("");
-    setAbout(undefined);
+    setAbout([]);
+    setTrayUndo(undefined);
     const restore = (message: string) => {
       setComposerError(message);
       setDraft((typed) => typed.trim() ? `${prompt}\n\n${typed}` : prompt);
-      setAbout((current) => current ?? sentAbout);
+      setAbout((current) => current.length ? current : sentAbout);
     };
     try {
       // A follow-up must match the thread's own runtime, so read the thread's settings.
       const runtime = await readThreadRuntime(thread.sessionId);
       if (!runtime.ok) { restore(runtime.error); return; }
-      const content = withSelectedContext(butlerQuestionAbout(sentAbout?.project.id === thread.project.id ? sentAbout : undefined, prompt), sentDrafts);
+      const content = butlerQuestionAboutGoals(sentAbout.filter((item) => item.project.id === thread.project.id), withSelectedContext(prompt, sentDrafts));
       if (!await threadQueue.enqueue(butlerThreadRequest(thread.project.id, thread.sessionId, runtime, harnesses, content), { interrupt })) {
         restore("Your reply was not queued. It is back in the box; retry when Core answers.");
         return;
@@ -1029,6 +1071,8 @@ export function ButlerModePage() {
     const prompt = draft.trim();
     if (!api || !prompt || starting) return;
     setComposerError("");
+    // Goals from several projects always start one thread in each.
+    if (askTrayProjects(about).length > 1) { await sendAcrossProjects(prompt); return; }
     const replyThread = target === "reply" ? openThreadSummary : undefined;
     if (target === "reply" && !replyThread) { setComposerError("Choose a thread to reply to, or start a new thread."); return; }
     if (replyThread && (replyThread.state !== "idle" || streams.current.has(replyThread.sessionId) || (live[replyThread.sessionId] && !live[replyThread.sessionId].error))) { await queueReply(replyThread, prompt, interrupt); return; }
@@ -1039,14 +1083,15 @@ export function ButlerModePage() {
     const sentAbout = about;
     let sent = false;
     setDraft("");
-    setAbout(undefined);
+    setAbout([]);
+    setTrayUndo(undefined);
     if (!replyThread && openThreadId) openThread(undefined);
     setPendingSend({ prompt, threadId: replyThread?.sessionId });
     const restore = (message: string) => {
       setComposerError(message);
       // Anything typed meanwhile stays after the returned message.
       setDraft((typed) => typed.trim() ? `${prompt}\n\n${typed}` : prompt);
-      setAbout((current) => current ?? sentAbout);
+      setAbout((current) => current.length ? current : sentAbout);
     };
     try {
       const current = await api.getControlAssistantSession(projectId);
@@ -1054,7 +1099,7 @@ export function ButlerModePage() {
       if (!runtime.ok) { restore(runtime.error); return; }
       const sentDrafts = [...butlerDrafts];
       // The quoted chat goes with the question whether it starts a thread or replies in one.
-      const content = withSelectedContext(butlerQuestionAbout(sentAbout?.project.id === projectId ? sentAbout : undefined, prompt), sentDrafts);
+      const content = butlerQuestionAboutGoals(sentAbout.filter((item) => item.project.id === projectId), withSelectedContext(prompt, sentDrafts));
       const sessionId = replyThread?.sessionId ?? (await api.getOrCreateControlAssistantSession(butlerThreadReservation(projectId, runtime, butlerThreadTitle(prompt)))).id;
       sent = true;
       if (sentDrafts.length) drafts?.consumeButlerDrafts(sentDrafts);
@@ -1077,7 +1122,68 @@ export function ButlerModePage() {
     }
   };
 
+  /**
+   * A question about goals in several projects starts one thread in each
+   * project (a thread acts only inside its own project). Each thread names the
+   * others, so the operator can move between them.
+   */
+  const sendAcrossProjects = async (prompt: string) => {
+    if (!api) return;
+    setStarting(true);
+    const sentAbout = about;
+    const sentDrafts = [...butlerDrafts];
+    const title = butlerThreadTitle(prompt);
+    setDraft("");
+    setAbout([]);
+    setTrayUndo(undefined);
+    if (openThreadId) openThread(undefined);
+    setPendingSend({ prompt });
+    const started: { project: { id: string; name: string }; sessionId: string; goals: ButlerBoardItem[]; runtime: Extract<ReturnType<typeof butlerThreadRuntime>, { ok: true }> }[] = [];
+    const failed: { project: { id: string; name: string }; goals: ButlerBoardItem[]; error: string }[] = [];
+    try {
+      for (const group of askTrayProjects(sentAbout)) {
+        try {
+          const current = await api.getControlAssistantSession(group.project.id);
+          const runtime = await readThreadRuntime(current?.id);
+          if (!runtime.ok) { failed.push({ project: group.project, goals: group.items, error: runtime.error }); continue; }
+          const sessionId = (await api.getOrCreateControlAssistantSession(butlerThreadReservation(group.project.id, runtime, title))).id;
+          started.push({ project: group.project, sessionId, goals: group.items, runtime });
+        } catch (caught) {
+          void logCaughtDiagnostic("interface.butler_mode.thread_start_failed", "Butler mode could not start one project's thread for a multi-project question.", caught, "butler_mode");
+          failed.push({ project: group.project, goals: group.items, error: caught instanceof Error ? caught.message : "Core could not start the thread." });
+        }
+      }
+      if (started.length) {
+        if (sentDrafts.length) drafts?.consumeButlerDrafts(sentDrafts);
+        const now = new Date().toISOString();
+        setThreads((existing) => [...started.map((entry) => ({ sessionId: entry.sessionId, title, project: entry.project, state: "working" as const, updatedAt: now })), ...existing.filter((item) => !started.some((entry) => entry.sessionId === item.sessionId))]);
+        setMessages((existing) => ({ ...existing, ...Object.fromEntries(started.map((entry) => [entry.sessionId, []])) }));
+        openThread(started[0].sessionId);
+        setTarget("new");
+        setStartedWaitsFor(started[0].sessionId);
+        for (const entry of started) {
+          const siblings = started.filter((other) => other !== entry).map((other) => ({ projectName: other.project.name, threadId: other.sessionId }));
+          void runTurn(entry.project.id, entry.sessionId, prompt, butlerQuestionAboutGoals(entry.goals, withSelectedContext(prompt, sentDrafts), siblings), entry.runtime);
+        }
+      }
+      if (failed.length) {
+        // Only the projects that could not start go back in the box, so a retry asks just those.
+        setAbout((current) => [...failed.flatMap((entry) => entry.goals), ...current.filter((item) => !failed.some((entry) => entry.goals.some((goal) => goal.sessionId === item.sessionId)))]);
+        setDraft((typed) => typed.trim() ? `${prompt}\n\n${typed}` : prompt);
+        const names = failed.map((entry) => entry.project.name).join(", ");
+        setComposerError(started.length
+          ? `Butler started threads in ${started.map((entry) => entry.project.name).join(", ")} but not in ${names}: ${failed[0].error} Those goals and your message are back in the box.`
+          : `${failed[0].error} Your message and goals are back in the box; retry when Core answers.`);
+      }
+    } finally {
+      setPendingSend(undefined);
+      setStarting(false);
+    }
+  };
+
   const onComposerKey = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    // Backspace in an empty box takes the last goal out of the question.
+    if (event.key === "Backspace" && !draft && about.length && event.currentTarget.selectionStart === 0) { event.preventDefault(); removeFromTray(about[about.length - 1].sessionId); return; }
     if (isSendNowShortcut(event)) { event.preventDefault(); void send(undefined, replyQueues); return; }
     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send(); }
   };
@@ -1088,7 +1194,7 @@ export function ButlerModePage() {
   const selectedHoldable = selectedItems.filter(isHoldable);
   const selectedHeld = selectedItems.filter((item) => Boolean(item.hold));
   const selectionBusy = Boolean(resumeRun) || holdBusy || Boolean(removeRun);
-  const card = (item: ButlerBoardItem) => <BoardCard key={item.sessionId} item={item} clock={clock} expanded={expanded === item.sessionId} approval={approval} deciding={deciding === item.sessionId} note={actionNote[item.sessionId]} onToggle={() => openBrief(item.sessionId)} onDecide={(decision) => void decide(item, decision)} onStop={() => void stopChat(item)} onAsk={() => askAbout(item)} onOpen={() => openPopup(item.sessionId, item.title, item.project.id)} showProject={grouping !== "project"} selectable selected={selected.has(item.sessionId)} selectDisabled={selectionBusy} onSelect={() => toggleSelected(item)} onRelease={() => releaseItems([item])} onPriority={(high) => void setPriority(item, high)} releaseDisabled={holdBusy} />;
+  const card = (item: ButlerBoardItem) => <BoardCard key={item.sessionId} item={item} clock={clock} expanded={expanded === item.sessionId} approval={approval} deciding={deciding === item.sessionId} note={actionNote[item.sessionId]} onToggle={() => openBrief(item.sessionId)} onDecide={(decision) => void decide(item, decision)} onStop={() => void stopChat(item)} onAsk={() => askAbout(item)} asking={about.some((entry) => entry.sessionId === item.sessionId)} onOpen={() => openPopup(item.sessionId, item.title, item.project.id)} showProject={grouping !== "project"} selectable selected={selected.has(item.sessionId)} selectDisabled={selectionBusy} onSelect={() => toggleSelected(item)} onRelease={() => releaseItems([item])} onPriority={(high) => void setPriority(item, high)} releaseDisabled={holdBusy} />;
   // One section of a project (or of every project, grouped by status): Completed starts collapsed.
   const sectionView = (group: ButlerBoardGroup, entry: ButlerBoardSectionGroup) => {
     const open = boardSectionOpen(sectionOpen, group.key, entry.section);
@@ -1292,6 +1398,10 @@ export function ButlerModePage() {
     }
   };
   const threadMessages = openThreadId ? messages[openThreadId] ?? [] : [];
+  // A multi-project question names its other threads in the first message.
+  const firstQuestion = threadMessages.find((message) => message.role === "user");
+  const openSiblings = firstQuestion ? parseButlerQuestion(firstQuestion.content).siblings : [];
+  const aboutProjects = askTrayProjects(about);
   // Content grows while Butler answers, so recheck after each render whether the newest message is in view.
   useLayoutEffect(measureLatest);
   const railToggle = compact ? null : <button type="button" className={styles.iconButton} aria-label={railHidden ? "Show threads list" : "Hide threads list"} title={railHidden ? "Show threads list" : "Hide threads list"} aria-pressed={railHidden} onClick={() => setHidden((prior) => ({ ...prior, rail: !prior.rail }))}><PanelLeft size={16} aria-hidden="true" /></button>;
@@ -1321,6 +1431,7 @@ export function ButlerModePage() {
       </span>
     </div>}
     {openThreadSummary && threadAction?.sessionId === openThreadSummary.sessionId && threadAction.error && <div className={styles.error} role="alert">{threadAction.error}</div>}
+    {openSiblings.length > 0 && <p className={styles.siblings}><span className={styles.muted}>Asked together with</span>{openSiblings.map((item) => <button key={item.threadId} type="button" className={styles.link} onClick={() => openThread(item.threadId)}>{item.projectName} →</button>)}</p>}
     <div className={styles.messagesWrap}>
     <div ref={messagesRef} className={styles.messages} role="log" aria-label="Butler thread messages" aria-live="polite" onScroll={measureLatest}>
       {!openThreadId && <p className={styles.empty}>Ask Butler about anything across your projects — what needs you, what's stuck, what to pause. Butler keeps working on each thread while you start the next.</p>}
@@ -1329,7 +1440,7 @@ export function ButlerModePage() {
         return <div key={message.id ?? index} className={message.role === "user" ? styles.question : styles.answer}>
           <Timestamp className={styles.messageTime} value={message.createdAt} />
           {message.role === "assistant" && <ButlerSavedWorkBlock title={`Butler's work for message ${index + 1}`} message={message} api={api} sessionId={openThreadId ?? undefined} />}
-          {message.role === "user" ? message.content : <ButlerMarkdown content={butlerAnswerText(message)} />}
+          {message.role === "user" ? <ButlerQuestion content={message.content} onOpenGoal={openBrief} /> : <ButlerMarkdown content={butlerAnswerText(message)} />}
         </div>;
       })}
       {pendingSend && (pendingSend.threadId ? pendingSend.threadId === openThreadId : !openThreadId) && <>
@@ -1357,26 +1468,40 @@ export function ButlerModePage() {
         {butlerDrafts.map((item, index) => <span key={`${item.source.kind}:${item.source.id ?? ""}:${index}`} className={styles.chip} title={item.text.slice(0, 400)}>{item.source.label}{item.truncated ? " · shortened" : ""}<button type="button" className={styles.chipClose} aria-label={`Remove ${item.source.label} from Butler context`} title="Remove" onClick={() => drafts?.removeButlerDraft(index)}><X size={12} aria-hidden="true" /></button></span>)}
         <span className={styles.muted}>Sent with your next message</span>
       </div>}
-      {about && <div className={styles.about}><span className={styles.muted}>About</span><span className={styles.chip}><i className={styles.dot} data-state={about.state} aria-hidden="true" />{about.title}<button type="button" className={styles.chipClose} aria-label={`Stop asking about ${about.title}`} title="Remove" onClick={() => setAbout(undefined)}><X size={12} aria-hidden="true" /></button></span></div>}
+      {about.length > 0 && <div className={styles.askTray} role="group" aria-label="Goals in your question">
+        {about.length > 1 && <div className={styles.askTrayHead}>
+          <span><strong>About {about.length} goals</strong>{aboutProjects.length > 1 && <span className={styles.muted}> in {aboutProjects.length} projects</span>}</span>
+          <button type="button" className={styles.link} onClick={() => clearTray()}>Clear all</button>
+        </div>}
+        <div className={styles.about}>
+          {about.length === 1 && <span className={styles.muted}>About</span>}
+          {(trayExpanded ? about : about.slice(0, 4)).map((item) => <span key={item.sessionId} className={styles.chip}><i className={styles.dot} data-state={item.state} aria-hidden="true" /><span className={styles.chipTitle}>{item.title}</span>{aboutProjects.length > 1 && <span className={styles.muted}>{item.project.name}</span>}<button type="button" className={styles.chipClose} aria-label={`Remove ${item.title} from the question`} title="Remove from question" onClick={() => removeFromTray(item.sessionId)}><X size={12} aria-hidden="true" /></button></span>)}
+          {!trayExpanded && about.length > 4 && <button type="button" className={styles.chipMore} aria-expanded="false" onClick={() => setTrayExpanded(true)}>+{about.length - 4} more</button>}
+        </div>
+      </div>}
+      {trayUndo && <p className={styles.note} role="status">{trayUndo.message} <button type="button" className={styles.link} onClick={undoTray}>Undo</button></p>}
       {openThreadId && <QueuedMessages queue={threadQueue} label="Thread queue" sentWhen="when Butler finishes this answer" className={styles.threadQueue} interrupts={openAnswering} onSendNow={(item) => void (async () => { if (await threadQueue.mutate({ action: "interrupt", item_id: item.id }) && openAnswering) await stopOpenThread(); })()} />}
       {composerError && <div className={styles.error} role="alert">{composerError}</div>}
       <div className={styles.inputRow}>
-        <textarea ref={composerRef} rows={2} value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={onComposerKey} aria-label="Message Butler" placeholder={replyQueues ? `Queue a reply, or ${sendNowShortcutLabel()} to send it now` : target === "reply" && openThreadSummary ? "Reply in this thread" : "Ask Butler anything — each question runs as its own thread"} />
+        <textarea ref={composerRef} rows={2} value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={onComposerKey} aria-label="Message Butler" placeholder={replyQueues ? `Queue a reply, or ${sendNowShortcutLabel()} to send it now` : about.length > 1 ? "Ask Butler about these goals" : target === "reply" && openThreadSummary ? "Reply in this thread" : "Ask Butler anything — each question runs as its own thread"} />
         {replyQueues && draft.trim() && <button type="button" className={styles.sendNow} aria-label="Send now" aria-keyshortcuts={sendNowShortcutLabel() === "⌘↵" ? "Meta+Enter" : "Control+Enter"} title={`Stop Butler's answer and send this now (${sendNowShortcutLabel()})`} disabled={starting || stopping || !api} onClick={() => void send(undefined, true)}><Send size={14} aria-hidden="true" /><span>Send now</span></button>}
         {showStop
           ? <button type="button" className={`${styles.send} ${styles.stop}`} aria-label="Stop response" title="Stop Butler's response in this thread" disabled={stopping || !api} onClick={() => void stopOpenThread()}><Square size={14} aria-hidden="true" /></button>
           : replyQueues ? <button type="submit" className={styles.send} aria-label="Queue reply" title="Send after Butler's current answer (↵)" disabled={!draft.trim() || starting || !api}><ListTodo size={16} aria-hidden="true" /></button>
-          : <button type="submit" className={styles.send} aria-label={target === "reply" && openThreadSummary ? "Send reply" : "Start thread"} title={target === "reply" && openThreadSummary ? "Send reply" : "Start thread"} disabled={!draft.trim() || starting || !api}><ArrowUp size={16} aria-hidden="true" /></button>}
+          : <button type="submit" className={styles.send} aria-label={aboutProjects.length > 1 ? "Start threads" : target === "reply" && openThreadSummary ? "Send reply" : "Start thread"} title={aboutProjects.length > 1 ? "Start one thread in each project" : target === "reply" && openThreadSummary ? "Send reply" : "Start thread"} disabled={!draft.trim() || starting || !api}><ArrowUp size={16} aria-hidden="true" /></button>}
       </div>
-      <div className={styles.targets}>
+      {aboutProjects.length > 1 ? <div className={styles.targets}>
+        <button type="button" className={styles.target} aria-pressed="true">New threads</button>
+        <span className={styles.muted}>Starts {aboutProjects.length} threads — {askTraySummary(about)}. A thread acts only in its own project.</span>
+      </div> : <div className={styles.targets}>
         <button type="button" className={styles.target} aria-pressed={target === "new"} onClick={() => { setTarget("new"); setAboutWaitsFor(undefined); setStartedWaitsFor(undefined); }}>New thread</button>
         {openThreadSummary && <button type="button" className={styles.target} aria-pressed={target === "reply"} onClick={() => { setTarget("reply"); setAboutWaitsFor(undefined); setStartedWaitsFor(undefined); }}>Reply in this thread</button>}
         {target === "new" && <label className={styles.projectPick}><span className={styles.muted}>in</span>
-          <select value={newThreadProject ?? ""} onChange={(event) => { setNewThreadProject(event.target.value); setAboutWaitsFor(undefined); if (about && about.project.id !== event.target.value) setAbout(undefined); }} aria-label="Project for the new thread">
+          <select value={newThreadProject ?? ""} onChange={(event) => { setNewThreadProject(event.target.value); setAboutWaitsFor(undefined); const value = event.target.value; const kept = about.filter((item) => item.project.id === value); if (kept.length !== about.length) { const dropped = about.length - kept.length; setTrayUndo({ items: about, message: `Removed ${dropped} ${dropped === 1 ? "goal" : "goals"} in other projects from the question.` }); setAbout(kept); } }} aria-label="Project for the new thread">
             {visibleProjects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
           </select>
         </label>}
-      </div>
+      </div>}
     </form>
   </section>;
 
@@ -1411,6 +1536,7 @@ export function ButlerModePage() {
     position={briefIndex >= 0 ? `${briefIndex + 1} of ${boardOrder.length}` : undefined}
     onBack={closeBrief}
     onAsk={(value) => askAbout(briefItem ?? itemFromBrief(value))}
+    asking={about.some((entry) => entry.sessionId === briefId)}
     onOpenChat={(projectId) => openPopup(briefId, briefItem?.title ?? "Chat", projectId)}
     onOpenSnapshot={nativeShell ? undefined : (project) => setSnapshot({ projectId: project.id, projectName: project.name, sessionId: briefId, minimized: false })}
     onOpenTurn={(projectId) => openPopup(briefId, briefItem?.title ?? "Chat", projectId)}
@@ -1485,7 +1611,7 @@ export function ButlerModePage() {
   </nav>;
 
   const leftColumn = projectThread ?? conversation;
-  const phoneThreads = projectThread ?? (openThreadId || about || draft ? conversation : <>{threadsRail}{conversation}</>);
+  const phoneThreads = projectThread ?? (openThreadId || about.length || draft ? conversation : <>{threadsRail}{conversation}</>);
 
   return <div className={styles.mode} data-compact={compact ? "true" : "false"} data-selection-recipient="butler">
     <header className={styles.topBar}>
@@ -1512,6 +1638,12 @@ export function ButlerModePage() {
         <button type="button" role="tab" aria-selected={phoneTab === "board" && (section === "code" || section === "memory" || section === "settings")} aria-haspopup="dialog" aria-expanded={moreOpen} onClick={() => setMoreOpen(true)} aria-label="More" title="More"><MoreHorizontal size={18} aria-hidden="true" /></button>
       </div>
       <div className={styles.phoneBody}>{phoneTab === "threads" ? phoneThreads : section === "code" ? codeSection : workspace}</div>
+      {phoneTab === "board" && about.length > 0 && <div className={styles.askBar} role="region" aria-label="Your question to Butler">
+        <span className={styles.askBarText}><strong>{about.length} {about.length === 1 ? "goal" : "goals"} in your question</strong><span className={styles.muted}>{askTraySummary(about)}</span></span>
+        <button type="button" className={styles.iconButton} aria-label="Clear all goals from the question" title="Clear all" onClick={() => clearTray()}><X size={16} aria-hidden="true" /></button>
+        <button type="button" className={styles.primary} onClick={() => { setPhoneTab("threads"); window.setTimeout(() => composerRef.current?.focus(), 0); }}>Ask Butler</button>
+      </div>}
+      {phoneTab === "board" && !about.length && trayUndo && <p className={`${styles.note} ${styles.askBar}`} role="status">{trayUndo.message} <button type="button" className={styles.link} onClick={undoTray}>Undo</button></p>}
       {moreOpen && <div className={styles.sheetLayer}>
         <button type="button" className={styles.sheetScrim} aria-label="Close" tabIndex={-1} onClick={() => setMoreOpen(false)} />
         <div className={styles.sheet} role="dialog" aria-label="More in Butler">
@@ -1565,7 +1697,7 @@ function OperatorActionsPanel({ requests, busy, error, onResolve }: { requests: 
   </section>;
 }
 
-function BoardCard({ item, clock, expanded, approval, deciding, note, onToggle, onDecide, onStop, onAsk, onOpen, showProject, selectable, selected, selectDisabled, onSelect, onRelease, onPriority, releaseDisabled }: {
+function BoardCard({ item, clock, expanded, approval, deciding, note, onToggle, onDecide, onStop, onAsk, asking, onOpen, showProject, selectable, selected, selectDisabled, onSelect, onRelease, onPriority, releaseDisabled }: {
   item: ButlerBoardItem;
   clock: number;
   expanded: boolean;
@@ -1576,6 +1708,8 @@ function BoardCard({ item, clock, expanded, approval, deciding, note, onToggle, 
   onDecide: (decision: "approve" | "reject") => void;
   onStop: () => void;
   onAsk: () => void;
+  /** The goal is in the operator's unsent question to Butler. */
+  asking: boolean;
   onOpen: () => void;
   showProject: boolean;
   selectable: boolean;
@@ -1595,13 +1729,13 @@ function BoardCard({ item, clock, expanded, approval, deciding, note, onToggle, 
   const held = Boolean(item.hold);
   const butlerStage = item.butlerCase ? butlerCaseStage(item.butlerCase.status) : undefined;
   const refusal = item.goal?.modelRefusal;
-  return <article className={styles.card} data-section={held ? "held" : item.section} data-state={item.state} data-expanded={expanded ? "true" : "false"} data-selected={selected ? "true" : undefined} data-priority={high ? "high" : undefined} aria-label={`${item.title}: ${held ? "Held" : boardStatusLabel(item)}, ${held ? "Held" : SECTION_LABEL[item.section]}${high ? ", high priority" : ""}${item.workStage ? `, ${chatStageName(item.workStage)}` : ""}${butlerStage ? `, Butler ${butlerStage.label.toLowerCase()}` : ""}`}>
+  return <article className={styles.card} data-section={held ? "held" : item.section} data-state={item.state} data-expanded={expanded ? "true" : "false"} data-selected={selected ? "true" : undefined} data-priority={high ? "high" : undefined} aria-label={`${item.title}: ${held ? "Held" : boardStatusLabel(item)}, ${held ? "Held" : SECTION_LABEL[item.section]}${high ? ", high priority" : ""}${item.workStage ? `, ${chatStageName(item.workStage)}` : ""}${butlerStage ? `, Butler ${butlerStage.label.toLowerCase()}` : ""}${asking ? ", in your question to Butler" : ""}`}>
     <div className={styles.cardRow}>
     {selectable && <label className={styles.cardSelect} title={selected ? "Deselect" : "Select"}>
       <input type="checkbox" checked={selected} disabled={selectDisabled} onChange={onSelect} aria-label={`Select ${item.title}`} />
     </label>}
     <button type="button" className={styles.cardSummary} aria-expanded={expanded} onClick={onToggle}>
-      <span className={styles.cardHead}><i className={styles.sectionDot} data-section={held ? "held" : item.section} data-goal={item.goal?.status} aria-hidden="true" />{high && <ChevronUp className={styles.priorityMark} size={14} aria-hidden="true" />}<span className={styles.cardTitle}>{item.title}</span>{elapsed && <span className={styles.muted}>{elapsed}</span>}</span>
+      <span className={styles.cardHead}><i className={styles.sectionDot} data-section={held ? "held" : item.section} data-goal={item.goal?.status} aria-hidden="true" />{high && <ChevronUp className={styles.priorityMark} size={14} aria-hidden="true" />}<span className={styles.cardTitle}>{item.title}</span>{asking && <span className={styles.askingTag}><Check size={11} aria-hidden="true" />In question</span>}{elapsed && <span className={styles.muted}>{elapsed}</span>}</span>
       {runtime && <span className={styles.cardMeta}>{runtime}</span>}
       {item.now && <span className={styles.cardNow} data-state={item.state}>{item.now}</span>}
       {refusal && <span className={styles.refusalBadge} data-paused={refusal.paused ? "true" : undefined} title={refusal.reason ?? "Model refusals recorded on this goal"}>{refusal.paused ? "Model refusal" : "Model refusals"} · {refusal.count}</span>}
@@ -1629,7 +1763,7 @@ function BoardCard({ item, clock, expanded, approval, deciding, note, onToggle, 
       {note && <p className={styles.note} role="status">{note}</p>}
       <div className={styles.actions}>
         <button type="button" className={styles.secondary} onClick={onOpen}>Open chat <ExternalLink size={13} aria-hidden="true" /></button>
-        <button type="button" className={styles.secondary} onClick={onAsk}>Ask Butler about this</button>
+        <AskButlerButton asking={asking} onClick={onAsk} />
         <button type="button" className={styles.secondary} aria-pressed={high} onClick={() => onPriority(!high)}><ChevronUp size={13} aria-hidden="true" /> {high ? "Clear high priority" : "High priority"}</button>
         {item.state === "working" && item.turnId && <button type="button" className={styles.secondary} onClick={onStop}>Stop</button>}
       </div>
@@ -1656,4 +1790,23 @@ function ProposalCard({ proposal, note, actions, onOpenBrief }: { proposal: Goal
     {note && <p className={styles.note} role="status">{note}</p>}
     <div className={styles.actions}>{actions}<button type="button" className={styles.link} onClick={onOpenBrief}>Open brief</button></div>
   </article>;
+}
+
+/** Adds the goal to the operator's question to Butler; pressed again, takes it out. */
+function AskButlerButton({ asking, onClick }: { asking: boolean; onClick: () => void }) {
+  return <button type="button" className={styles.secondary} data-asking={asking ? "true" : undefined} title={asking ? "Remove from your question to Butler" : "Add to your question to Butler"} onClick={onClick}>
+    {asking ? <><Check size={13} aria-hidden="true" /> Added to question</> : "Ask Butler about this"}
+  </button>;
+}
+
+/** A sent question: the goals it was about as chips (each opens its brief), then the operator's words. */
+function ButlerQuestion({ content, onOpenGoal }: { content: string; onOpenGoal: (sessionId: string) => void }) {
+  const parsed = parseButlerQuestion(content);
+  if (!parsed.goals.length) return <>{content}</>;
+  return <>
+    <span className={styles.questionGoals} role="group" aria-label="Asked about">
+      {parsed.goals.map((goal) => <button key={goal.sessionId} type="button" className={styles.questionGoal} title="Open this chat's brief" onClick={() => onOpenGoal(goal.sessionId)}>{goal.title}</button>)}
+    </span>
+    {parsed.prompt}
+  </>;
 }

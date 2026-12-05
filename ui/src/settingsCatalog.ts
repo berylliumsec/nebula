@@ -88,6 +88,15 @@ export const settingCatalog: SettingCatalogEntry[] = [
     keywords: ["butler", "butler board", "status board", "goal chats", "delete goal", "delete goal chat", "archive goal", "archive goal chat", "remove goal", "bulk delete", "bulk archive", "select held chats", "release held chats", "multi-select"],
   },
   {
+    id: "settings.butler-ask-goals",
+    label: "Ask Butler about several goals",
+    description: "In Butler mode, Ask Butler about this adds each goal to one question instead of replacing the last; goals from several projects start one thread in each project",
+    category: "Automation",
+    scope: "Workspace",
+    target: "butler-board",
+    keywords: ["butler", "butler mode", "ask butler about this", "several goals", "multiple goals", "many goals", "goal tray", "attached goals", "ask about goals", "compare goals", "question about goals", "clear all goals", "asked together"],
+  },
+  {
     id: "settings.butler-voice",
     label: "Butler Voice timeout",
     description: "Pause paid Voice sessions after quiet time; open the compact control in Butler settings",

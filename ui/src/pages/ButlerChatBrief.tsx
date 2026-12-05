@@ -3,7 +3,7 @@ import type { ButlerStage } from "../butlerStage";
 import { ButlerStageLabel } from "../components/ButlerStageLabel";
 import { WorkStageLabel } from "../components/WorkStageLabel";
 import type { ChatWorkStage } from "../api/types";
-import { Archive, ArrowLeft, ChevronDown, ChevronRight, ExternalLink, LayoutDashboard, Trash2 } from "lucide-react";
+import { Archive, ArrowLeft, Check, ChevronDown, ChevronRight, ExternalLink, LayoutDashboard, Trash2 } from "lucide-react";
 import type { ApiClient } from "../api/client";
 import { boardElapsed } from "../api/butlerBoard";
 import { getButlerBriefIfChanged, getButlerBriefTurnsBefore, groupTurnsByStep, turnChips, type ButlerBrief, type ButlerBriefTurn } from "../api/butlerBrief";
@@ -30,13 +30,15 @@ function money(value: number | undefined): string | undefined {
  * steps, and one line per turn. Core owns all of it; the brief polls while
  * visible. The full transcript stays one click away.
  */
-export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, onOpenChat, onOpenSnapshot, onOpenTurn, onOpenFile, onDecide, deciding, note, onStop, onRemove, removing, proposalActions, position, butlerCase, workStage }: {
+export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, asking = false, onOpenChat, onOpenSnapshot, onOpenTurn, onOpenFile, onDecide, deciding, note, onStop, onRemove, removing, proposalActions, position, butlerCase, workStage }: {
   api: ApiClient;
   sessionId: string;
   /** The running turn, from the board, for Stop. */
   turnId?: string;
   onBack: () => void;
   onAsk: (brief: ButlerBrief) => void;
+  /** The chat is in the operator's unsent question to Butler: the button takes it out again. */
+  asking?: boolean;
   onOpenChat: (projectId: string) => void;
   /** Opens the chat's Project Snapshot beside the brief; absent where Butler mode cannot show it. */
   onOpenSnapshot?: (project: { id: string; name: string }) => void;
@@ -192,7 +194,7 @@ export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, onOpenC
         {goalLive && <button type="button" className={styles.secondary} disabled={goalBusy} onClick={() => void changeGoal("pause")}>Pause goal</button>}
         {goal?.status === "paused" && <button type="button" className={styles.secondary} disabled={goalBusy} onClick={() => void changeGoal("resume")}>Resume goal</button>}
         {brief.state === "working" && turnId && onStop && <button type="button" className={styles.secondary} onClick={onStop}>Stop</button>}
-        <button type="button" className={styles.secondary} onClick={() => onAsk(brief)}>Ask Butler about this</button>
+        <button type="button" className={styles.secondary} data-asking={asking ? "true" : undefined} title={asking ? "Remove from your question to Butler" : "Add to your question to Butler"} onClick={() => onAsk(brief)}>{asking ? <><Check size={13} aria-hidden="true" /> Added to question</> : "Ask Butler about this"}</button>
         {onRemove && !proposalActions && <>
           <button type="button" className={styles.secondary} disabled={removing || brief.state === "working"} title={brief.state === "working" ? "Stop the response first" : "Archive this chat"} onClick={() => onRemove("archive")}><Archive size={13} aria-hidden="true" /> Archive</button>
           <button type="button" className={styles.secondary} disabled={removing || brief.state === "working"} title={brief.state === "working" ? "Stop the response first" : "Delete this chat, its goal and transcript"} onClick={() => onRemove("delete")}><Trash2 size={13} aria-hidden="true" /> Delete</button>

@@ -92,10 +92,95 @@ export function butlerThreadTitle(prompt: string): string {
  * What Butler receives when the operator asks about a board card: the chat it
  * can open with its tools, followed by the question.
  */
-export function butlerQuestionAbout(item: ButlerBoardItem | undefined, prompt: string): string {
+export function butlerQuestionAbout(item: (Pick<ButlerBoardItem, "sessionId" | "title"> & Partial<ButlerBoardItem>) | undefined, prompt: string): string {
   if (!item) return prompt;
   const status = item.now ? ` Current status: ${item.now}.` : "";
   return `About the chat "${item.title}" (conversation ${item.sessionId} in this project).${status}\n\n${prompt}`;
+}
+
+const oneLine = (value: string) => value.replace(/\s+/g, " ").trim();
+const MULTI_HEADER = "About these chats in this project:";
+const SECTIONS_LINE = "Answer with one section per chat, headed by its title.";
+const SIBLINGS_PREFIX = "Asked together with Butler threads in other projects: ";
+
+/** Another project's thread that got the same multi-project question. */
+export interface ButlerSiblingThread { projectName: string; threadId: string }
+
+/**
+ * What Butler receives when the operator asks about several board cards: every
+ * chat in the thread's project, an instruction to answer each in its own
+ * section, and the threads that got the same question in other projects (a
+ * thread acts only inside its own project). One chat with no siblings keeps the
+ * single-chat form.
+ */
+export function butlerQuestionAboutGoals(goals: readonly Pick<ButlerBoardItem, "sessionId" | "title" | "now">[], prompt: string, siblings: readonly ButlerSiblingThread[] = []): string {
+  if (!goals.length) return prompt;
+  if (goals.length === 1 && !siblings.length) return butlerQuestionAbout(goals[0], prompt);
+  const lines = goals.map((goal) => `- "${oneLine(goal.title)}" (conversation ${goal.sessionId}).${goal.now ? ` Current status: ${oneLine(goal.now)}.` : ""}`);
+  const together = siblings.length ? `\n${SIBLINGS_PREFIX}${siblings.map((item) => `${oneLine(item.projectName)} (thread ${item.threadId})`).join(", ")}.` : "";
+  return `${MULTI_HEADER}\n${lines.join("\n")}\n${SECTIONS_LINE}${together}\n\n${prompt}`;
+}
+
+/** A saved Butler question split back into the chats it was about, sibling threads, and the operator's words. */
+export interface ParsedButlerQuestion { goals: { sessionId: string; title: string }[]; siblings: ButlerSiblingThread[]; prompt: string }
+
+export function parseButlerQuestion(content: string): ParsedButlerQuestion {
+  const single = /^About the chat "([^\n]*)" \(conversation (\S+) in this project\)\.[^\n]*\n\n/.exec(content);
+  if (single) return { goals: [{ title: single[1], sessionId: single[2] }], siblings: [], prompt: content.slice(single[0].length) };
+  if (!content.startsWith(`${MULTI_HEADER}\n`)) return { goals: [], siblings: [], prompt: content };
+  const end = content.indexOf("\n\n");
+  if (end < 0) return { goals: [], siblings: [], prompt: content };
+  const goals: ParsedButlerQuestion["goals"] = [];
+  const siblings: ButlerSiblingThread[] = [];
+  for (const line of content.slice(MULTI_HEADER.length + 1, end).split("\n")) {
+    const goal = /^- "(.*)" \(conversation (\S+)\)\./.exec(line);
+    if (goal) { goals.push({ title: goal[1], sessionId: goal[2] }); continue; }
+    if (line.startsWith(SIBLINGS_PREFIX)) {
+      for (const match of line.slice(SIBLINGS_PREFIX.length).replace(/\.$/, "").matchAll(/(.+?) \(thread (\S+?)\)(?:, |$)/g)) siblings.push({ projectName: match[1], threadId: match[2] });
+    }
+  }
+  if (!goals.length) return { goals: [], siblings: [], prompt: content };
+  return { goals, siblings, prompt: content.slice(end + 2) };
+}
+
+/** The goals in the operator's question, grouped by project in the order they were added. */
+export function askTrayProjects<T extends Pick<ButlerBoardItem, "project">>(items: readonly T[]): { project: T["project"]; items: T[] }[] {
+  const groups: { project: T["project"]; items: T[] }[] = [];
+  for (const item of items) {
+    const group = groups.find((entry) => entry.project.id === item.project.id);
+    if (group) group.items.push(item); else groups.push({ project: item.project, items: [item] });
+  }
+  return groups;
+}
+
+/** "Docs (2 goals), Research (1 goal)". */
+export function askTraySummary(items: readonly Pick<ButlerBoardItem, "project">[]): string {
+  return askTrayProjects(items).map((group) => `${group.project.name} (${group.items.length} ${group.items.length === 1 ? "goal" : "goals"})`).join(", ");
+}
+
+const ASK_TRAY_KEY = "nebula.butler.askAbout.v1";
+
+/** The goals attached to the unsent question survive a reload of this tab. */
+export function readAskTray(): ButlerBoardItem[] {
+  try {
+    const value: unknown = JSON.parse(window.sessionStorage.getItem(ASK_TRAY_KEY) ?? "[]");
+    if (!Array.isArray(value)) return [];
+    return value.filter((item): item is ButlerBoardItem => Boolean(item) && typeof item === "object"
+      && typeof (item as ButlerBoardItem).sessionId === "string" && typeof (item as ButlerBoardItem).title === "string"
+      && typeof (item as ButlerBoardItem).project?.id === "string" && typeof (item as ButlerBoardItem).project?.name === "string");
+  } catch {
+    // diagnostic-expected: a blocked or corrupt tab store starts with an empty question.
+    return [];
+  }
+}
+
+export function writeAskTray(items: readonly ButlerBoardItem[]): void {
+  try {
+    if (items.length) window.sessionStorage.setItem(ASK_TRAY_KEY, JSON.stringify(items));
+    else window.sessionStorage.removeItem(ASK_TRAY_KEY);
+  } catch {
+    // diagnostic-expected: storage can be full or blocked; the tray still works for this page.
+  }
 }
 
 /**

@@ -335,3 +335,5 @@
 
 /* Completion criteria are often a numbered list written with line breaks. */
 .criteria { white-space: pre-line; }
+
+.secondary[data-asking="true"] { border-color: var(--blue); color: var(--blue); }
