@@ -1,13 +1,13 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
-import { ArrowDown, ArrowLeft, ArrowUp, ChevronDown, ChevronUp, Columns3, Square, ChevronRight, ExternalLink, ListTodo, MoreHorizontal, PanelLeft, PanelRight, Pause, Play, Plus, Search, SlidersHorizontal, Workflow, Send, X } from "lucide-react";
+import { ArrowDown, ArrowLeft, ArrowUp, ChevronDown, ChevronUp, Columns3, Square, ChevronRight, ExternalLink, Archive, Trash2, ListTodo, MoreHorizontal, PanelLeft, PanelRight, Pause, Play, Plus, Search, SlidersHorizontal, Workflow, Send, X } from "lucide-react";
 import type { ApiClient } from "../api/client";
 import { butlerCaseStage } from "../butlerStage";
 import { chatStageName } from "./workStages";
 import { Timestamp } from "../components/Timestamp";
 import { ButlerStageLabel } from "../components/ButlerStageLabel";
 import { WorkStageLabel } from "../components/WorkStageLabel";
-import { ALL_PROJECTS, NO_STAGE_FILTER, parseStageFilter, stageFilterActive, stageFilterOptions, stageFilterSummary, toggleStageFilter, type BoardStageFilter, SECTION_LABEL, VIEW_SECTION_LABEL, holdAllActive, holdBoardChats, isHoldable, releaseBoardHolds, type BoardViewSection, type PlacedHold, boardElapsed, boardSectionOpen, boardStatusLabel, cancelProposedGoalChat, isResumableIdle, listResumableIdle, resumeIdleGoals, goalChatProposalFromReceipt, parseBoardSectionState, sectionOfGoalStatus, startProposedGoalChat, toggleBoardSection, type BoardSectionOpenState, type GoalChatProposal, getButlerBoardIfChanged, groupButlerBoard, operatorActionCheckLabel, resolveOperatorAction, type OperatorActionRequest, listButlerThreadsIfChanged, type ButlerBoard, type ButlerBoardGroup, type ButlerBoardGrouping, type ButlerBoardItem, type ButlerBoardSectionGroup, type ButlerThread } from "../api/butlerBoard";
+import { ALL_PROJECTS, NO_STAGE_FILTER, parseStageFilter, stageFilterActive, stageFilterOptions, stageFilterSummary, toggleStageFilter, type BoardStageFilter, SECTION_LABEL, VIEW_SECTION_LABEL, holdAllActive, holdBoardChats, isHoldable, releaseBoardHolds, type BoardViewSection, type PlacedHold, boardElapsed, boardSectionOpen, boardStatusLabel, cancelProposedGoalChat, removeBoardChats, type BoardChatRemoval, isResumableIdle, listResumableIdle, resumeIdleGoals, goalChatProposalFromReceipt, parseBoardSectionState, sectionOfGoalStatus, startProposedGoalChat, toggleBoardSection, type BoardSectionOpenState, type GoalChatProposal, getButlerBoardIfChanged, groupButlerBoard, operatorActionCheckLabel, resolveOperatorAction, type OperatorActionRequest, listButlerThreadsIfChanged, type ButlerBoard, type ButlerBoardGroup, type ButlerBoardGrouping, type ButlerBoardItem, type ButlerBoardSectionGroup, type ButlerThread } from "../api/butlerBoard";
 import type { ChatStreamEvent, PersistedChatMessage } from "../api/types";
 import { ButlerLiveWorkBlock, ButlerSavedWorkBlock, butlerAnswerText, butlerLiveWork, type ButlerLiveWork } from "../components/ButlerWork";
 import { activityFromEvent, activityFromPendingTurn, type ThreadActivity } from "./butlerThreadActivity";
@@ -618,6 +618,40 @@ export function ButlerModePage() {
     }
   };
 
+  // Archive hides whole goal chats from the board (restorable from the chat list); Delete removes them for good.
+  // Core refuses both while a response runs; a refused card keeps Core's reason.
+  const [removeRun, setRemoveRun] = useState<{ removal: BoardChatRemoval; done: number; total: number }>();
+  const removeChats = async (items: ButlerBoardItem[], removal: BoardChatRemoval) => {
+    if (!api || !items.length || removeRun) return;
+    const one = items.length === 1;
+    const noun = one ? `"${items[0].title}"` : `${items.length} goal chats`;
+    const approved = await confirm(removal === "delete"
+      ? { title: `Delete ${noun}?`, message: `Core deletes ${one ? "this chat" : "these chats"} with ${one ? "its" : "their"} goal and transcript. This cannot be undone.`, confirmLabel: one ? "Delete chat" : `Delete ${items.length}`, tone: "danger" }
+      : { title: `Archive ${noun}?`, message: `${one ? "The chat leaves" : "The chats leave"} the board. Restore ${one ? "it" : "them"} from the chat list's Archived view.`, confirmLabel: one ? "Archive chat" : `Archive ${items.length}` });
+    if (!approved) return;
+    setRemoveRun({ removal, done: 0, total: items.length }); setResumeSummary(undefined);
+    try {
+      const { removed, failed } = await removeBoardChats(api, items, removal, (done) => setRemoveRun({ removal, done, total: items.length }));
+      setBoard((current) => current && { ...current, items: current.items.filter((entry) => !removed.has(entry.sessionId)) });
+      setSelected((current) => new Map([...current].filter(([id]) => !removed.has(id))));
+      if (briefIdRef.current && removed.has(briefIdRef.current)) closeBrief();
+      setActionNote((current) => {
+        const next = { ...current };
+        for (const id of removed) delete next[id];
+        for (const entry of failed) next[entry.sessionId] = `Not ${removal === "delete" ? "deleted" : "archived"}: ${entry.error}`;
+        return next;
+      });
+      const verb = removal === "delete" ? "Deleted" : "Archived";
+      if (failed.length) void logCaughtDiagnostic(`interface.butler_mode.${removal}_refused`, `Core did not ${removal} some goal chats.`, new Error(`${failed.length} of ${items.length} not removed: ${failed[0].error}`), "butler_mode");
+      if (!one || failed.length) setResumeSummary(failed.length
+        ? { text: `${verb} ${removed.size} of ${items.length}. ${failed.length} ${failed.length === 1 ? "stayed; its card says" : "stayed; their cards say"} why.`, failed: true }
+        : { text: `${verb} ${removed.size} ${removed.size === 1 ? "chat" : "chats"}.`, failed: false });
+    } finally {
+      setRemoveRun(undefined);
+      refreshBoard();
+    }
+  };
+
   // A chat's transcript opens over Butler mode; clicking outside returns to the board.
   const [popup, setPopup] = useState<{ sessionId: string; title: string; projectId: string }>();
   const [snapshot, setSnapshot] = useState<{ projectId: string; projectName: string; sessionId: string; minimized: boolean }>();
@@ -1052,12 +1086,14 @@ export function ButlerModePage() {
   const selectedItems = [...selected.values()];
   const selectedResumable = selectedItems.filter(isResumableIdle);
   const selectedHoldable = selectedItems.filter(isHoldable);
-  const card = (item: ButlerBoardItem) => <BoardCard key={item.sessionId} item={item} clock={clock} expanded={expanded === item.sessionId} approval={approval} deciding={deciding === item.sessionId} note={actionNote[item.sessionId]} onToggle={() => openBrief(item.sessionId)} onDecide={(decision) => void decide(item, decision)} onStop={() => void stopChat(item)} onAsk={() => askAbout(item)} onOpen={() => openPopup(item.sessionId, item.title, item.project.id)} showProject={grouping !== "project"} selectable={isResumableIdle(item) || isHoldable(item)} selected={selected.has(item.sessionId)} selectDisabled={Boolean(resumeRun) || holdBusy} onSelect={() => toggleSelected(item)} onRelease={() => releaseItems([item])} onPriority={(high) => void setPriority(item, high)} releaseDisabled={holdBusy} />;
+  const selectedHeld = selectedItems.filter((item) => Boolean(item.hold));
+  const selectionBusy = Boolean(resumeRun) || holdBusy || Boolean(removeRun);
+  const card = (item: ButlerBoardItem) => <BoardCard key={item.sessionId} item={item} clock={clock} expanded={expanded === item.sessionId} approval={approval} deciding={deciding === item.sessionId} note={actionNote[item.sessionId]} onToggle={() => openBrief(item.sessionId)} onDecide={(decision) => void decide(item, decision)} onStop={() => void stopChat(item)} onAsk={() => askAbout(item)} onOpen={() => openPopup(item.sessionId, item.title, item.project.id)} showProject={grouping !== "project"} selectable selected={selected.has(item.sessionId)} selectDisabled={selectionBusy} onSelect={() => toggleSelected(item)} onRelease={() => releaseItems([item])} onPriority={(high) => void setPriority(item, high)} releaseDisabled={holdBusy} />;
   // One section of a project (or of every project, grouped by status): Completed starts collapsed.
   const sectionView = (group: ButlerBoardGroup, entry: ButlerBoardSectionGroup) => {
     const open = boardSectionOpen(sectionOpen, group.key, entry.section);
     const page = entry.section === "completed" ? completed[group.key] : undefined;
-    const groupSelected = [...selected.values()].filter((item) => item.section === entry.section && !item.hold && (group.key === ALL_PROJECTS || item.project.id === group.key)).length;
+    const groupSelected = [...selected.values()].filter((item) => (entry.section === "held" ? Boolean(item.hold) : item.section === entry.section && !item.hold) && (group.key === ALL_PROJECTS || item.project.id === group.key)).length;
     const hold = entry.section === "held" ? entry.items.find((item) => item.hold)?.hold : undefined;
     return <div key={entry.section} className={styles.boardSection} data-section={entry.section}>
       <div className={styles.sectionBar}>
@@ -1153,13 +1189,22 @@ export function ButlerModePage() {
     })}
     {selected.size > 0 && <div className={styles.selectionBar} role="region" aria-label="Selected goal chats">
       <span className={styles.selectionCount}>{selected.size.toLocaleString()} selected</span>
-      <button type="button" className={styles.link} disabled={Boolean(resumeRun) || holdBusy} onClick={clearSelected}>Clear</button>
-      {selectedResumable.length > 0 && <button type="button" className={selectedHoldable.length > selectedResumable.length ? styles.secondary : styles.primary} disabled={Boolean(resumeRun) || holdBusy} onClick={() => void runResume(selectedResumable)}>
+      <button type="button" className={styles.link} disabled={selectionBusy} onClick={clearSelected}>Clear</button>
+      {selectedResumable.length > 0 && <button type="button" className={selectedHoldable.length > selectedResumable.length ? styles.secondary : styles.primary} disabled={selectionBusy} onClick={() => void runResume(selectedResumable)}>
         <Play size={13} aria-hidden="true" /> {resumeRun ? `Resuming ${resumeRun.done} of ${resumeRun.total}…` : `Resume ${selectedResumable.length.toLocaleString()}`}
       </button>}
-      {selectedHoldable.length > 0 && <button type="button" className={selectedHoldable.length > selectedResumable.length ? styles.primary : styles.secondary} disabled={Boolean(resumeRun) || holdBusy} onClick={() => void runHold(selectedHoldable)}>
+      {selectedHoldable.length > 0 && <button type="button" className={selectedHoldable.length > selectedResumable.length ? styles.primary : styles.secondary} disabled={selectionBusy} onClick={() => void runHold(selectedHoldable)}>
         <Pause size={13} aria-hidden="true" /> {holdBusy ? "Holding…" : `Hold ${selectedHoldable.length.toLocaleString()}`}
       </button>}
+      {selectedHeld.length > 0 && <button type="button" className={selectedHeld.length === selectedItems.length ? styles.primary : styles.secondary} disabled={selectionBusy} onClick={() => releaseItems(selectedHeld)}>
+        <Play size={13} aria-hidden="true" /> {`Release ${selectedHeld.length.toLocaleString()}`}
+      </button>}
+      <button type="button" className={styles.secondary} disabled={selectionBusy} onClick={() => void removeChats(selectedItems, "archive")}>
+        <Archive size={13} aria-hidden="true" /> {removeRun?.removal === "archive" ? `Archiving ${removeRun.done} of ${removeRun.total}…` : `Archive ${selectedItems.length.toLocaleString()}`}
+      </button>
+      <button type="button" className={styles.secondary} disabled={selectionBusy} onClick={() => void removeChats(selectedItems, "delete")}>
+        <Trash2 size={13} aria-hidden="true" /> {removeRun?.removal === "delete" ? `Deleting ${removeRun.done} of ${removeRun.total}…` : `Delete ${selectedItems.length.toLocaleString()}`}
+      </button>
     </div>}
     {!selected.size && heldUndo && <div className={styles.selectionBar} role="status" aria-label="Held chats">
       <span className={styles.selectionCount}>Held {heldUndo.count.toLocaleString()} {heldUndo.count === 1 ? "chat" : "chats"}</span>
@@ -1374,6 +1419,8 @@ export function ButlerModePage() {
     deciding={deciding === briefId}
     note={actionNote[briefId]}
     onStop={briefItem?.turnId ? () => void stopChat(briefItem) : undefined}
+    onRemove={briefItem ? (removal) => void removeChats([briefItem], removal) : undefined}
+    removing={Boolean(removeRun)}
     workStage={briefItem?.workStage}
     butlerCase={briefItem?.butlerCase ? { stage: butlerCaseStage(briefItem.butlerCase.status),
       onOpen: briefItem.butlerCase.sessionId ? () => openPopup(briefItem.butlerCase!.sessionId!, "Butler check", briefItem.project.id) : undefined } : undefined}
@@ -1546,13 +1593,12 @@ function BoardCard({ item, clock, expanded, approval, deciding, note, onToggle, 
   // The section's name is in the label too: the dot's colour and shape are not the only cue.
   const high = item.priority === "high";
   const held = Boolean(item.hold);
-  const resumable = isResumableIdle(item);
   const butlerStage = item.butlerCase ? butlerCaseStage(item.butlerCase.status) : undefined;
   const refusal = item.goal?.modelRefusal;
   return <article className={styles.card} data-section={held ? "held" : item.section} data-state={item.state} data-expanded={expanded ? "true" : "false"} data-selected={selected ? "true" : undefined} data-priority={high ? "high" : undefined} aria-label={`${item.title}: ${held ? "Held" : boardStatusLabel(item)}, ${held ? "Held" : SECTION_LABEL[item.section]}${high ? ", high priority" : ""}${item.workStage ? `, ${chatStageName(item.workStage)}` : ""}${butlerStage ? `, Butler ${butlerStage.label.toLowerCase()}` : ""}`}>
     <div className={styles.cardRow}>
-    {selectable && <label className={styles.cardSelect} title={selected ? "Deselect" : resumable ? "Select to resume" : "Select to hold"}>
-      <input type="checkbox" checked={selected} disabled={selectDisabled} onChange={onSelect} aria-label={`Select ${item.title} to ${resumable ? "resume" : "hold"}`} />
+    {selectable && <label className={styles.cardSelect} title={selected ? "Deselect" : "Select"}>
+      <input type="checkbox" checked={selected} disabled={selectDisabled} onChange={onSelect} aria-label={`Select ${item.title}`} />
     </label>}
     <button type="button" className={styles.cardSummary} aria-expanded={expanded} onClick={onToggle}>
       <span className={styles.cardHead}><i className={styles.sectionDot} data-section={held ? "held" : item.section} data-goal={item.goal?.status} aria-hidden="true" />{high && <ChevronUp className={styles.priorityMark} size={14} aria-hidden="true" />}<span className={styles.cardTitle}>{item.title}</span>{elapsed && <span className={styles.muted}>{elapsed}</span>}</span>

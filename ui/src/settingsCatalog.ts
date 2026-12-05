@@ -79,6 +79,15 @@ export const settingCatalog: SettingCatalogEntry[] = [
     keywords: ["butler", "check-ins", "checkins", "check results", "latest checks", "check summaries", "recent checks", "needs you", "uncertain", "resolved", "butler mode", "open check chat", "what did butler find"],
   },
   {
+    id: "settings.butler-board-chats",
+    label: "Butler board goal chats",
+    description: "Tick goal chats on the Butler board (Active, Idle or Held) to resume, hold, release, archive or delete them together; a chat's brief also has Archive and Delete",
+    category: "Automation",
+    scope: "Workspace",
+    target: "butler-board",
+    keywords: ["butler", "butler board", "status board", "goal chats", "delete goal", "delete goal chat", "archive goal", "archive goal chat", "remove goal", "bulk delete", "bulk archive", "select held chats", "release held chats", "multi-select"],
+  },
+  {
     id: "settings.butler-voice",
     label: "Butler Voice timeout",
     description: "Pause paid Voice sessions after quiet time; open the compact control in Butler settings",

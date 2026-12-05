@@ -13,8 +13,9 @@ const getPendingChatTurn = vi.fn(async () => null);
 const holdChats = vi.fn();
 const releaseChats = vi.fn();
 const setChatSessionPriority = vi.fn();
+const setChatSessionArchived = vi.fn();
 const request = vi.fn();
-const api = { request, requestIfChanged, writeChatGoal, getChatGoal, listChatMessages, getPendingChatTurn, setChatSessionPriority, projectHolds: { holdChats, releaseChats } };
+const api = { request, requestIfChanged, writeChatGoal, getChatGoal, listChatMessages, getPendingChatTurn, setChatSessionPriority, setChatSessionArchived, projectHolds: { holdChats, releaseChats } };
 vi.mock("../state/WorkspaceContext", () => ({
   useWorkspace: () => ({ api, coreState: "online", engagement: undefined, engagements: [], providers: [], harnesses: [], selectEngagement: vi.fn() }),
 }));
@@ -201,8 +202,8 @@ it("resumes the idle goals the operator ticks and keeps Core's refusal on the ca
   const board = screen.getByRole("region", { name: "Status board" });
   const paused = await within(board).findByRole("article", { name: "Paused triage: Paused, Idle" });
   // Active cards are ticked to hold them; paused and blocked ones to resume (or hold).
-  expect(within(within(board).getByRole("article", { name: "Fuzz parser: Working, Active" })).getByRole("checkbox", { name: "Select Fuzz parser to hold" })).toBeVisible();
-  await userEvent.click(within(paused).getByRole("checkbox", { name: "Select Paused triage to resume" }));
+  expect(within(within(board).getByRole("article", { name: "Fuzz parser: Working, Active" })).getByRole("checkbox", { name: "Select Fuzz parser" })).toBeVisible();
+  await userEvent.click(within(paused).getByRole("checkbox", { name: "Select Paused triage" }));
   const bar = within(board).getByRole("region", { name: "Selected goal chats" });
   expect(within(bar).getByText("1 selected")).toBeVisible();
   expect(paused).toHaveAttribute("data-selected", "true");
@@ -213,7 +214,7 @@ it("resumes the idle goals the operator ticks and keeps Core's refusal on the ca
   expect(within(board).queryByRole("region", { name: "Selected goal chats" })).not.toBeInTheDocument();
 
   writeChatGoal.mockRejectedValueOnce(Object.assign(new Error("goal budget is spent"), { status: 409 }));
-  await userEvent.click(within(paused).getByRole("checkbox", { name: "Select Paused triage to resume" }));
+  await userEvent.click(within(paused).getByRole("checkbox", { name: "Select Paused triage" }));
   await userEvent.click(within(board).getByRole("button", { name: "Resume 1" }));
   await within(board).findByText(/Resumed 0 of 1\. 1 stayed idle; its card says why\./);
   expect(within(paused).getByText("Not resumed: goal budget is spent")).toHaveAttribute("data-failed", "true");
@@ -363,7 +364,7 @@ it("holds ticked chats at once, with no confirmation, and Undo releases the batc
   mount();
   const board = screen.getByRole("region", { name: "Status board" });
   const fuzz = await within(board).findByRole("article", { name: "Fuzz parser: Working, Active" });
-  await userEvent.click(within(fuzz).getByRole("checkbox", { name: "Select Fuzz parser to hold" }));
+  await userEvent.click(within(fuzz).getByRole("checkbox", { name: "Select Fuzz parser" }));
   const bar = within(board).getByRole("region", { name: "Selected goal chats" });
   // Only a resumable idle selection offers Resume; this one offers Hold.
   expect(within(bar).queryByRole("button", { name: /^Resume/ })).not.toBeInTheDocument();
@@ -406,8 +407,6 @@ it("shows held chats under Held with their reason, and releases one or all", asy
   const held = await within(board).findByRole("article", { name: "Old research: Held, Held" });
   expect(held).toHaveAttribute("data-section", "held");
   expect(within(held).getByText("On hold · Priorities changed")).toBeVisible();
-  // A held chat is neither resumable nor holdable again from the board.
-  expect(within(held).queryByRole("checkbox")).not.toBeInTheDocument();
   const projectGroup = board.querySelector('[data-project="p1"]') as HTMLElement;
   expect(within(projectGroup).getByRole("button", { name: /^Held.*Priorities changed/ })).toHaveAttribute("aria-expanded", "true");
   // Core counted it as idle; the board shows it under Held instead.
@@ -418,6 +417,51 @@ it("shows held chats under Held with their reason, and releases one or all", asy
   expect(releaseChats).toHaveBeenLastCalledWith("p1", expect.objectContaining({ batchId: "batch-9" }));
   await userEvent.click(within(projectGroup).getByRole("button", { name: "Release all" }));
   await waitFor(() => expect(releaseChats).toHaveBeenCalledTimes(2));
+
+  // Held chats are ticked like Active and Idle ones; the bar offers Release N.
+  await userEvent.click(within(held).getByRole("checkbox", { name: "Select Old research" }));
+  expect(within(projectGroup).getByRole("button", { name: /^Held.*1 selected/ })).toBeVisible();
+  const bar = within(board).getByRole("region", { name: "Selected goal chats" });
+  expect(within(bar).queryByRole("button", { name: /^Hold/ })).not.toBeInTheDocument();
+  await userEvent.click(within(bar).getByRole("button", { name: "Release 1" }));
+  await waitFor(() => expect(releaseChats).toHaveBeenCalledTimes(3));
+});
+
+it("archives and deletes ticked goal chats after confirming, and keeps Core's refusal on the card", async () => {
+  // Core leaves archived and deleted chats off the board.
+  const gone = new Set<string>();
+  requestIfChanged.mockImplementation(async (path: string) => {
+    if (path.startsWith("butler/threads")) return { value: { items: [] }, etag: '"t"' };
+    return { value: { ...poll, items: poll.items.filter((item) => !gone.has(item.session_id)) }, etag: `"g${gone.size}"` };
+  });
+  setChatSessionArchived.mockImplementation(async (id: string) => { gone.add(id); return {}; });
+  request.mockImplementation(async (path: string, init?: RequestInit) => {
+    if (init?.method === "DELETE" && path === "chat-sessions/Fuzz%20parser") throw Object.assign(new Error("conversation cannot be changed while a response is active"), { status: 409 });
+    if (init?.method === "DELETE") gone.add(decodeURIComponent(path.slice("chat-sessions/".length)));
+    return undefined;
+  });
+  confirm.mockResolvedValue(true);
+  mount();
+  const board = screen.getByRole("region", { name: "Status board" });
+  const paused = await within(board).findByRole("article", { name: "Paused triage: Paused, Idle" });
+  const install = within(board).getByRole("article", { name: "Install driver: Needs you, Active" });
+
+  await userEvent.click(within(paused).getByRole("checkbox", { name: "Select Paused triage" }));
+  await userEvent.click(within(board).getByRole("button", { name: "Archive 1" }));
+  expect(confirm).toHaveBeenLastCalledWith(expect.objectContaining({ title: 'Archive "Paused triage"?' }));
+  await waitFor(() => expect(setChatSessionArchived).toHaveBeenCalledWith("Paused triage", true, undefined));
+  await waitFor(() => expect(within(board).queryByRole("article", { name: "Paused triage: Paused, Idle" })).not.toBeInTheDocument());
+
+  const fuzz = within(board).getByRole("article", { name: "Fuzz parser: Working, Active" });
+  await userEvent.click(within(install).getByRole("checkbox", { name: "Select Install driver" }));
+  await userEvent.click(within(fuzz).getByRole("checkbox", { name: "Select Fuzz parser" }));
+  await userEvent.click(within(board).getByRole("button", { name: "Delete 2" }));
+  expect(confirm).toHaveBeenLastCalledWith(expect.objectContaining({ title: "Delete 2 goal chats?", tone: "danger" }));
+  await within(board).findByText("Deleted 1 of 2. 1 stayed; its card says why.");
+  expect(request).toHaveBeenCalledWith("chat-sessions/Install%20driver", expect.objectContaining({ method: "DELETE" }));
+  expect(within(board).queryByRole("article", { name: /^Install driver/ })).not.toBeInTheDocument();
+  expect(within(fuzz).getByText("Not deleted: conversation cannot be changed while a response is active")).toBeVisible();
+  expect(fuzz).toHaveAttribute("data-selected", "true");
 });
 
 it("lists high-priority chats first with a chevron and toggles priority from the card", async () => {
