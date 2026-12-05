@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
+from .runtime_holds import routable
 from .chat_snapshot_parts import resolve_request_snapshot
 from .chat_subagents import subagent_limit
 from .environments import enabled_snapshot_ssh_ids
@@ -383,4 +384,6 @@ class ChatScheduleService:
         profile = await self.store.get(ProviderProfile, schedule.provider_profile_id)
         if not profile.enabled:
             return "Provider is disabled; the schedule is paused until it is enabled."
+        if not routable(profile):
+            return "Provider is on hold; the schedule is paused until the hold is released."
         return None
