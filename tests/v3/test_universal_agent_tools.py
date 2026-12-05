@@ -863,6 +863,33 @@ async def test_harness_early_exit_runs_terminal_hooks_and_finishes_observation(
     (await scenario())
 
 
+async def test_harness_tool_only_hook_takes_no_turn_workspace_observation(tmp_path):
+    # A tool hook observes its own calls. Snapshotting the whole workspace at
+    # each turn's start and end for it took 10 s per side in a large repo.
+    from nebula.v3.domain import WorkspaceProvenanceObservation
+
+    store, project, harness, chat, adapter, runtime = await _setup(tmp_path)
+    hook(tmp_path, events=["tool.before"])
+    parent, _, turn = await runtime.prepare_chat(
+        engagement_id=project.id,
+        profile_id=harness.id,
+        model=None,
+        prompt="Answer without a turn observation",
+        chat_session_id=None,
+        harness_session_id=None,
+        mcp_server_ids=[],
+        hook_ids=["guard"],
+    )
+
+    [item async for item in runtime.stream_turn(turn.id)]
+
+    assert (await store.get(HarnessTurn, turn.id)).status == HarnessTurnStatus.COMPLETE
+    assert await store.list_session_entities(NativeHookExecution, parent.id) == []
+    assert await store.list_entities(WorkspaceProvenanceObservation) == []
+    await runtime.shutdown()
+    await chat.shutdown()
+
+
 async def test_harness_child_question_can_wait_for_its_harness_parent(tmp_path):
     async def scenario():
         store, project, harness, chat, adapter, runtime = await _setup(tmp_path)

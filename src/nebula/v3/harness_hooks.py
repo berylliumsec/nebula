@@ -35,6 +35,15 @@ async def run_turn_hooks(
     ]
     if not hooks:
         return
+    if not any(
+        event.startswith("chat.turn.")
+        for hook in hooks
+        for event in hook.manifest.events
+    ):
+        # Only tool hooks were selected; they observe their own calls. The
+        # turn-wide workspace observation below would be discarded unused,
+        # and in a large workspace it costs up to its 10 s snapshot cap.
+        return
     hooks = list(
         {item.id: item for item in hooks if event_name in item.manifest.events}.values()
     )
