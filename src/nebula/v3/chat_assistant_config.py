@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .runtime_holds import routable
 from .async_utils import MaybeAsync
 
 from .async_utils import resolve_workspace
@@ -188,7 +189,7 @@ async def validate_chat_assistant_selection(
         raise ValueError("choose an enabled runtime and listed model")
     if backend == "provider":
         provider_profile = await store.get(ProviderProfile, profile_id)
-        if not provider_profile.enabled or (
+        if not routable(provider_profile) or (
             provider_profile.model_allowlist
             and model not in provider_profile.model_allowlist
         ):
@@ -202,7 +203,7 @@ async def validate_chat_assistant_selection(
     else:
         harness_profile = await store.get(HarnessProfile, profile_id)
         if (
-            not harness_profile.enabled
+            not routable(harness_profile)
             or model not in harness_profile.capabilities.models
         ):
             raise ValueError(
@@ -293,14 +294,14 @@ async def validate_chat_assistant_selection(
         if provider_id:
             child_profile = await store.get(ProviderProfile, provider_id)
             if (
-                not child_profile.enabled
+                not routable(child_profile)
                 or child_model not in child_profile.model_allowlist
             ):
                 raise ValueError("choose an enabled subagent provider and listed model")
         else:
             child_harness = await store.get(HarnessProfile, harness_id)
             if (
-                not child_harness.enabled
+                not routable(child_harness)
                 or child_model not in child_harness.capabilities.models
             ):
                 raise ValueError("choose an enabled subagent harness and listed model")
