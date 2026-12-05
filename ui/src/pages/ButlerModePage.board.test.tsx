@@ -30,8 +30,9 @@ vi.mock("../diagnostics", () => ({ logCaughtDiagnostic: vi.fn() }));
 vi.mock("../components/structured-result/ProjectSnapshotPanel", () => ({ ProjectSnapshotPanel: ({ projectId, projectName, sessionId, minimized, onClose }: { projectId: string; projectName?: string; sessionId?: string; minimized: boolean; onClose: () => void }) => <div role="dialog" aria-label="Project Snapshot">
   {`${projectName} ${projectId} ${sessionId} ${minimized ? "minimized" : "open"}`}<button type="button" onClick={onClose}>Close Project Snapshot</button>
 </div> }));
-vi.mock("./ButlerChatBrief", () => ({ ButlerChatBrief: ({ onAsk, onOpenSnapshot, sessionId, butlerCase }: { onAsk: (value: unknown) => void; onOpenSnapshot?: (project: { id: string; name: string }) => void; sessionId: string; butlerCase?: { stage: { label: string }; onOpen?: () => void } }) => <>
-  <button type="button" onClick={() => onAsk(undefined)}>Ask Butler about this</button>
+vi.mock("./ButlerChatBrief", () => ({ ButlerChatBrief: ({ onAsk, asking, onBack, onOpenSnapshot, sessionId, butlerCase }: { onAsk: (value: unknown) => void; asking?: boolean; onBack: () => void; onOpenSnapshot?: (project: { id: string; name: string }) => void; sessionId: string; butlerCase?: { stage: { label: string }; onOpen?: () => void } }) => <>
+  <button type="button" onClick={() => onAsk(undefined)}>{asking ? "Added to question" : "Ask Butler about this"}</button>
+  <button type="button" onClick={onBack}>Back to board</button>
   {onOpenSnapshot && <button type="button" onClick={() => onOpenSnapshot({ id: "p1", name: "Research" })}>Project Snapshot</button>}
   {butlerCase && <p>{`Brief ${sessionId} · Butler · ${butlerCase.stage.label}${butlerCase.onOpen ? " · opens check" : ""}`}</p>}
 </> }));
@@ -76,6 +77,7 @@ beforeEach(() => {
   layout.compact = false;
   layout.shell = false;
   localStorage.clear();
+  sessionStorage.clear();
   requestIfChanged.mockImplementation(async (path: string) => {
     if (path.startsWith("butler/threads")) return { value: { items: [] }, etag: '"t"' };
     if (path.includes("section=completed")) return { value: completedPage, etag: '"c"' };
@@ -299,6 +301,44 @@ describe("asking about a chat while the open thread is answering", () => {
     expect(reply).toHaveAttribute("aria-pressed", "false");
     expect(screen.getByRole("button", { name: "New thread" })).toHaveAttribute("aria-pressed", "true");
   }, 15_000);
+});
+
+it("collects goals from several projects into one question, removes one, and clears all with Undo", async () => {
+  const user = userEvent.setup();
+  render(<MemoryRouter initialEntries={["/butler?chat=Install%20driver"]}><ButlerModePage /></MemoryRouter>);
+  await user.click(await screen.findByRole("button", { name: "Ask Butler about this" }));
+  expect(screen.getByRole("button", { name: "Added to question" })).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Back to board" }));
+  const board = await screen.findByRole("region", { name: "Status board" });
+  expect(await within(board).findByRole("article", { name: "Install driver: Needs you, Active, in your question to Butler" })).toBeVisible();
+  const fuzz = within(board).getByRole("article", { name: "Fuzz parser: Working, Active" });
+  await user.click(within(fuzz).getAllByRole("button")[0]);
+  await user.click(await screen.findByRole("button", { name: "Ask Butler about this" }));
+
+  const tray = screen.getByRole("group", { name: "Goals in your question" });
+  expect(within(tray).getByText("About 2 goals")).toBeVisible();
+  expect(within(tray).getByText("in 2 projects")).toBeVisible();
+  expect(screen.getByText(/Starts 2 threads — Bounty \(1 goal\), Research \(1 goal\)/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Reply in this thread" })).toBeNull();
+  expect(JSON.parse(sessionStorage.getItem("nebula.butler.askAbout.v1") ?? "[]").map((item: { sessionId: string }) => item.sessionId)).toEqual(["Install driver", "Fuzz parser"]);
+
+  await user.click(within(tray).getByRole("button", { name: "Remove Install driver from the question" }));
+  expect(screen.getByRole("button", { name: "New thread" })).toBeVisible();
+  expect(within(screen.getByRole("group", { name: "Goals in your question" })).getByText("About")).toBeVisible();
+
+  await user.click(screen.getByRole("button", { name: "Added to question" }));
+  expect(screen.queryByRole("group", { name: "Goals in your question" })).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Ask Butler about this" }));
+  const textbox = screen.getByRole("textbox", { name: "Message Butler" });
+  await user.type(textbox, "Status?");
+  await user.click(screen.getByRole("button", { name: "Back to board" }));
+  await user.click(within(await screen.findByRole("region", { name: "Status board" })).getAllByRole("article")[0].querySelector("button") as HTMLElement);
+  await user.click(await screen.findByRole("button", { name: "Ask Butler about this" }));
+  await user.click(screen.getByRole("button", { name: "Clear all" }));
+  expect(screen.queryByRole("group", { name: "Goals in your question" })).toBeNull();
+  expect(screen.getByRole("textbox", { name: "Message Butler" })).toHaveValue("Status?");
+  await user.click(screen.getByRole("button", { name: "Undo" }));
+  expect(within(screen.getByRole("group", { name: "Goals in your question" })).getByText("About 2 goals")).toBeVisible();
 });
 
 describe("the All projects link", () => {

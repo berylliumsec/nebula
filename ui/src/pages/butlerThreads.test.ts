@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ChatAssistantConfig, HarnessProfile, ProviderHealth } from "../api/types";
-import { askAboutTarget, butlerQuestionAbout, butlerThreadRequest, butlerThreadReservation, butlerThreadRuntime, butlerThreadTitle, filterBoardItems, filterProjectPicker, projectPickerGroups } from "./butlerThreads";
+import { askAboutTarget, askTraySummary, butlerQuestionAbout, butlerQuestionAboutGoals, parseButlerQuestion, butlerThreadRequest, butlerThreadReservation, butlerThreadRuntime, butlerThreadTitle, filterBoardItems, filterProjectPicker, projectPickerGroups } from "./butlerThreads";
 
 const config: ChatAssistantConfig = {
   backend: "provider",
@@ -146,5 +146,28 @@ describe("askAboutTarget", () => {
     expect(askAboutTarget({ project: { id: "other", name: "Other" }, state: "idle" }, research)).toBe("new");
     expect(askAboutTarget({ ...research, state: "working" }, research)).toBe("new");
     expect(askAboutTarget({ ...research, state: "idle" }, research, true)).toBe("new");
+  });
+});
+
+describe("questions about several goals", () => {
+  const goal = (sessionId: string, title: string, now?: string) => ({ sessionId, title, now });
+
+  it("lists every chat, asks for one section each, and names the sibling threads", () => {
+    const content = butlerQuestionAboutGoals([goal("s1", "Run build", "Working"), goal("s2", "Docs\nbuild")], "Which is closer?", [{ projectName: "Research", threadId: "t9" }]);
+    expect(content).toBe('About these chats in this project:\n- "Run build" (conversation s1). Current status: Working.\n- "Docs build" (conversation s2).\nAnswer with one section per chat, headed by its title.\nAsked together with Butler threads in other projects: Research (thread t9).\n\nWhich is closer?');
+    expect(parseButlerQuestion(content)).toEqual({ goals: [{ sessionId: "s1", title: "Run build" }, { sessionId: "s2", title: "Docs build" }], siblings: [{ projectName: "Research", threadId: "t9" }], prompt: "Which is closer?" });
+  });
+
+  it("keeps the single-chat form for one goal and reads it back", () => {
+    const content = butlerQuestionAboutGoals([goal("s1", "Run build")], "Why?");
+    expect(content).toBe(butlerQuestionAbout({ sessionId: "s1", title: "Run build" }, "Why?"));
+    expect(parseButlerQuestion(content)).toEqual({ goals: [{ sessionId: "s1", title: "Run build" }], siblings: [], prompt: "Why?" });
+    expect(parseButlerQuestion("Plain question")).toEqual({ goals: [], siblings: [], prompt: "Plain question" });
+  });
+
+  it("summarizes the tray by project in the order goals were added", () => {
+    const a = { id: "a", name: "Docs" };
+    const r = { id: "r", name: "Research" };
+    expect(askTraySummary([{ project: a }, { project: r }, { project: a }])).toBe("Docs (2 goals), Research (1 goal)");
   });
 });

@@ -53,6 +53,7 @@ vi.mock("../diagnostics", () => ({ logCaughtDiagnostic: vi.fn() }));
 beforeEach(() => {
   vi.clearAllMocks();
   localStorage.clear();
+  sessionStorage.clear();
   threadQueue = { revision: 0, paused: false, items: [] };
   queueWrites.length = 0;
   request.mockImplementation(async (path: string, init?: { method?: string; body?: string }) => {
@@ -104,6 +105,39 @@ it("shows the message and clears the composer before Core reserves the thread", 
   // The reserved thread's log re-renders after the send starts; the message shows once there.
   await waitFor(() => expect(within(log()).getAllByText("What needs me today?")).toHaveLength(1));
   expect(within(log()).queryByText(/Starting Butler/)).not.toBeInTheDocument();
+});
+
+it("asks about goals in two projects with one thread in each, after a reload keeps the goals", async () => {
+  const bounty = { id: "p2", name: "Bounty" };
+  const goal = (sessionId: string, title: string, where: { id: string; name: string }) => ({ sessionId, title, project: where, section: "active", state: "working", backend: "provider", isSubagent: false, updatedAt: "", now: "Working" });
+  // Collected before the reload; the tab keeps them.
+  sessionStorage.setItem("nebula.butler.askAbout.v1", JSON.stringify([goal("g1", "Fuzz parser", project), goal("g2", "Install driver", bounty), goal("g3", "Release notes", project)]));
+  getControlAssistantSession.mockImplementation(async (projectId: string) => ({ id: `butler-${projectId}` }));
+  getOrCreateControlAssistantSession.mockImplementation(async (body: { engagementId: string }) => ({ id: `thread-${body.engagementId}` }));
+  const sent: Record<string, string> = {};
+  streamChat.mockImplementation(async (body: { sessionId: string; messages: Array<{ content: string }> }) => { sent[body.sessionId] = body.messages[0].content; });
+  listChatMessages.mockImplementation(async (sessionId: string) => sent[sessionId] ? [{ id: `m-${sessionId}`, role: "user", content: sent[sessionId], createdAt: "2026-12-05T10:00:00Z" }] : []);
+  mount();
+
+  const tray = screen.getByRole("group", { name: "Goals in your question" });
+  expect(within(tray).getByText("About 3 goals")).toBeVisible();
+  expect(screen.getByText(/Starts 2 threads — Research \(2 goals\), Bounty \(1 goal\)/)).toBeVisible();
+  await userEvent.type(screen.getByRole("textbox", { name: "Message Butler" }), "Which is closer to done?");
+  await userEvent.click(screen.getByRole("button", { name: "Start threads" }));
+
+  await waitFor(() => expect(streamChat).toHaveBeenCalledTimes(2));
+  expect(getOrCreateControlAssistantSession.mock.calls.map(([body]) => body.engagementId)).toEqual(["p1", "p2"]);
+  expect(sent["thread-p1"]).toBe('About these chats in this project:\n- "Fuzz parser" (conversation g1). Current status: Working.\n- "Release notes" (conversation g3). Current status: Working.\nAnswer with one section per chat, headed by its title.\nAsked together with Butler threads in other projects: Bounty (thread thread-p2).\n\nWhich is closer to done?');
+  expect(sent["thread-p2"]).toContain('- "Install driver" (conversation g2).');
+  expect(sent["thread-p2"]).toContain("Asked together with Butler threads in other projects: Research (thread thread-p1).");
+  expect(screen.queryByRole("group", { name: "Goals in your question" })).toBeNull();
+  expect(sessionStorage.getItem("nebula.butler.askAbout.v1")).toBeNull();
+
+  // The first project's thread opens; its message shows the goals and links the other thread.
+  const asked = await within(log()).findByRole("group", { name: "Asked about" });
+  expect(within(asked).getAllByRole("button").map((item) => item.textContent)).toEqual(["Fuzz parser", "Release notes"]);
+  await userEvent.click(screen.getByRole("button", { name: "Bounty →" }));
+  await waitFor(() => expect(within(within(log()).getByRole("group", { name: "Asked about" })).getByRole("button", { name: "Install driver" })).toBeVisible());
 });
 
 it("puts the message back in the composer when Core cannot start the thread", async () => {
