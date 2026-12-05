@@ -71,7 +71,7 @@ describe("WorkspacePanel uploads", () => {
 
     expect(await screen.findByText("Report body")).toBeVisible();
     expect(previewWorkspaceFile).toHaveBeenCalledWith("project-1", "src/report.txt", expect.any(AbortSignal));
-    expect(listWorkspace).toHaveBeenCalledWith("project-1", "src", 0, expect.any(AbortSignal));
+    expect(listWorkspace).toHaveBeenCalledWith("project-1", "src", 0, expect.any(AbortSignal), 1000);
 
     searchWorkspace.mockResolvedValueOnce({
       matches: [{ path: "src/reports", kind: "directory", preview: "src/reports" }],
@@ -81,7 +81,7 @@ describe("WorkspacePanel uploads", () => {
     const folderDialog = await screen.findByRole("dialog", { name: "Search workspace" });
     await user.type(within(folderDialog).getByRole("combobox", { name: "Find a workspace file" }), "reports");
     await user.click(await within(folderDialog).findByRole("option", { name: /reports.*src/ }));
-    expect(listWorkspace).toHaveBeenCalledWith("project-1", "src/reports", 0, expect.any(AbortSignal));
+    expect(listWorkspace).toHaveBeenCalledWith("project-1", "src/reports", 0, expect.any(AbortSignal), 1000);
   });
 
   it("opens a selected workspace file in the shared code editor", async () => {

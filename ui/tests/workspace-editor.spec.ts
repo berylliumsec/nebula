@@ -177,6 +177,6 @@ test("workspace editor browses, searches, saves, compares conflicts, and opens b
     await page.locator(".code-editor-panel").getByRole("button", { name: "Manage files", exact: true }).click();
     await expect(manager.getByRole("heading", { name: "Manage files" })).toBeVisible();
     await manager.getByRole("button", { name: "Back to editor" }).click();
-    await expect(page.getByRole("complementary", { name: "Who changed this file" })).toBeVisible();
+    await expect(page.locator(".code-editor-panel")).toBeVisible();
   }
 });

@@ -1809,8 +1809,9 @@ completed before the first enable are never curated. See
 Butler mode's **Code & files** section shows which chat last changed each
 workspace file: a dot in the file list (orange for a chat that needs the
 operator, blue for one running), bars beside changed lines (green added, orange
-changed) and a **Who changed this file** list with **Open brief** for each
-chat. It has no setting. Core reads `GET /api/v1/projects/{project_id}/files/attribution`
+changed; hover a bar for the chat and turn). Highlighting code in the editor
+opens the selection toolbar, whose **Ask Nebula** and **Add context to chat**
+send the selection to Butler. It has no setting. Core reads `GET /api/v1/projects/{project_id}/files/attribution`
 (each path's most recent change in the last 7 days by default, at most 500
 paths, newest first, with the chat's board state) and
 `.../files/attribution/history?path=` (up to 50 changes to one path, newest

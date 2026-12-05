@@ -99,6 +99,9 @@ export function useWorkspaceBrowse(engagementId: string) {
   return { prefs, navigate, forget, update };
 }
 
+/** Core's largest listing page. */
+const TREE_PAGE_SIZE = 1000;
+
 interface FolderState {
   listing?: WorkspaceListing;
   loading: boolean;
@@ -117,13 +120,24 @@ export function useWorkspaceTree(api: ApiClient, engagementId: string, active: b
     controllers.current.set(path, controller);
     setFolders((state) => ({ ...state, [path]: { listing: state[path]?.listing, loading: true } }));
     try {
-      const result = await readWhenProjectReady(api.projectRuntime, () => api.listWorkspace(engagementId, path, offset, signal), signal);
-      if (signal.aborted) return;
-      setFolders((state) => {
-        const prior = offset ? state[path]?.listing?.entries ?? [] : [];
-        const entries = [...new Map([...prior, ...result.entries].map((entry) => [entry.path, entry])).values()];
-        return { ...state, [path]: { listing: { ...result, entries }, loading: false } };
-      });
+      // A folder lists every entry: Core sorts folders first, so stopping at
+      // one page hid the files and later folders of a large directory.
+      let next: number | undefined = offset;
+      let first = true;
+      while (next !== undefined) {
+        const pageOffset: number = next;
+        const result = await readWhenProjectReady(api.projectRuntime, () => api.listWorkspace(engagementId, path, pageOffset, signal, TREE_PAGE_SIZE), signal);
+        if (signal.aborted) return;
+        const keepPrior = pageOffset > 0 || !first;
+        first = false;
+        next = result.nextOffset !== undefined && result.nextOffset > pageOffset ? result.nextOffset : undefined;
+        const loading = next !== undefined;
+        setFolders((state) => {
+          const prior = keepPrior ? state[path]?.listing?.entries ?? [] : [];
+          const entries = [...new Map([...prior, ...result.entries].map((entry) => [entry.path, entry])).values()];
+          return { ...state, [path]: { listing: { ...result, entries }, loading } };
+        });
+      }
     } catch (error) {
       if (signal.aborted) return;
       void logCaughtDiagnostic("interface.workspace.tree_list", "Could not list the workspace folder.", error, "code_editor");

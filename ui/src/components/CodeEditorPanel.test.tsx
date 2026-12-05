@@ -5,7 +5,7 @@ import { useState, type KeyboardEvent } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError, type ApiClient } from "../api/client";
 import { PROJECT_RUNTIME_UNAVAILABLE, ProjectRuntimeRecovery } from "../api/projectRuntime";
-import type { ProviderHealth } from "../api/types";
+import type { ProviderHealth, WorkspaceEntry } from "../api/types";
 import { WorkbenchEditorProvider } from "../state/WorkbenchEditorContext";
 import { CodeEditorPanel } from "./CodeEditorPanel";
 import { DialogProvider } from "./DialogSystem";
@@ -60,7 +60,7 @@ const pythonEntry = {
   modifiedAt: "2026-07-16T12:00:00Z",
 };
 
-function listing(entries = [pythonEntry]) {
+function listing(entries: WorkspaceEntry[] = [pythonEntry]) {
   return { engagementId: "project-1", path: "", entries, offset: 0, total: entries.length };
 }
 
@@ -107,6 +107,19 @@ async function openDuplicateLineFile(user: ReturnType<typeof userEvent.setup>) {
 }
 
 describe("CodeEditorPanel", () => {
+  it("lists every entry of a folder larger than one page", async () => {
+    const folders: WorkspaceEntry[] = Array.from({ length: 3 }, (_, index) => ({ path: `dir-${index}`, name: `dir-${index}`, kind: "directory", size: 0, modifiedAt: "2026-07-16T12:00:00Z" }));
+    const listWorkspace = vi.fn()
+      .mockResolvedValueOnce({ ...listing(folders.slice(0, 2)), nextOffset: 2 })
+      .mockResolvedValueOnce({ ...listing([folders[2]!, pythonEntry]), offset: 2 });
+    renderPanel({ listWorkspace });
+    const tree = await screen.findByRole("tree", { name: "Workspace file tree" });
+    expect(await within(tree).findByRole("treeitem", { name: "tool.py" })).toBeTruthy();
+    expect(within(tree).getByRole("treeitem", { name: "dir-2" })).toBeTruthy();
+    expect(listWorkspace).toHaveBeenNthCalledWith(2, "project-1", "", 2, expect.anything(), 1000);
+    expect(screen.queryByRole("button", { name: /Load more/ })).toBeNull();
+  });
+
   it("previews the unsaved Markdown buffer and returns to its source without saving", async () => {
     const user = userEvent.setup();
     const readme = { path: "README.md", name: "README.md", kind: "file" as const, size: 14, modifiedAt: "2026-07-16T12:00:00Z" };
@@ -910,7 +923,7 @@ describe("CodeEditorPanel", () => {
     expect(trail).toHaveTextContent("scan.py");
 
     await user.click(within(trail).getByRole("button", { name: "scans" }));
-    await waitFor(() => expect(listWorkspace).toHaveBeenCalledWith("project-1", "scans", 0, expect.anything()));
+    await waitFor(() => expect(listWorkspace).toHaveBeenCalledWith("project-1", "scans", 0, expect.anything(), 1000));
 
     await user.click(screen.getByRole("button", { name: /Ln 1, Col 1/ }));
     await user.click(screen.getByRole("button", { name: /UTF-8/ }));

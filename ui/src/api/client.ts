@@ -9446,11 +9446,12 @@ export class ApiClient {
     path = "",
     offset = 0,
     signal?: AbortSignal,
+    limit = 100,
   ): Promise<WorkspaceListing> {
     const parameters = new URLSearchParams({
       path,
       offset: String(offset),
-      limit: "100",
+      limit: String(limit),
     });
     return this.request<WireWorkspaceListing>(
       `engagements/${encodeURIComponent(engagementId)}/workspace?${parameters}`,
