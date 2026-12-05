@@ -2776,3 +2776,42 @@ async def test_closure_review_case_gets_review_tools_for_its_own_goal(
         )
 
     (await scenario())
+
+
+async def test_check_step_names_the_operator_request_it_raised(tmp_path):
+    from nebula.v3.operator_action_requests import (
+        CHECK_STEP_REQUEST_KEY,
+        CREATE_TOOL,
+        raised_request_ids,
+    )
+
+    store, _, _, _, _, case, butler = await _scheduled_capabilities(tmp_path)
+    created = await butler._begin_background_step(CREATE_TOOL, {"action": "other"})
+    await butler._finish_background_step(
+        created,
+        operation=CREATE_TOOL,
+        arguments={"action": "other"},
+        result={"created": True, "request": {"id": "request-1"}},
+    )
+    # A duplicate refusal points at the open request that already covers it.
+    duplicate = await butler._begin_background_step(CREATE_TOOL, {"action": "other"})
+    await butler._finish_background_step(
+        duplicate,
+        operation=CREATE_TOOL,
+        arguments={"action": "other"},
+        result={"created": False, "refusal": "duplicate", "request": {"id": "request-2"}},
+    )
+    refused = await butler._begin_background_step(CREATE_TOOL, {"action": "other"})
+    await butler._finish_background_step(
+        refused,
+        operation=CREATE_TOOL,
+        arguments={"action": "other"},
+        result={"created": False, "refusal": "check_already_passes"},
+    )
+    steps = (await store.get(ButlerRecoveryCase, case.id)).steps
+    assert [step.get(CHECK_STEP_REQUEST_KEY) for step in steps] == [
+        "request-1",
+        "request-2",
+        None,
+    ]
+    assert raised_request_ids(steps) == ["request-1", "request-2"]

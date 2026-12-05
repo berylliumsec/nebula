@@ -1166,25 +1166,40 @@ async def test_periodic_case_distinguishes_live_reads_from_changes_and_renews_le
 
 
 @pytest.mark.parametrize(
-    ("operation", "request_open", "expected_status"),
+    ("operation", "request_open", "expected_status", "names_request"),
     [
-        ("nebula.work.goals", False, "resolved"),
-        ("nebula.supervisor.request_operator_action", False, "uncertain"),
-        ("nebula.supervisor.request_operator_action", True, "needs_attention"),
+        ("nebula.work.goals", False, "resolved", None),
+        ("nebula.supervisor.request_operator_action", False, "uncertain", None),
+        ("nebula.supervisor.request_operator_action", True, "needs_attention", None),
+        # A step that names its request needs that request, not any open one.
+        ("nebula.supervisor.request_operator_action", True, "needs_attention", "open"),
+        ("nebula.supervisor.request_operator_action", True, "uncertain", "closed"),
     ],
 )
 async def test_event_check_needs_the_operator_only_for_an_open_request(
-    tmp_path, operation, request_open, expected_status
+    tmp_path, operation, request_open, expected_status, names_request
 ):
     from nebula.v3.work import WorkCreate, WorkService
 
     store, project, _, _, policy, worker_id = await _setup(tmp_path)
+    named: dict[str, str] = {}
     if request_open:
-        await WorkService(store).create(
+        opened = await WorkService(store).create(
             project.id,
             WorkCreate(title="Needs you: Restart host", status="ready"),
             actor_id="butler",
         )
+        closed = await WorkService(store).create(
+            project.id,
+            WorkCreate(title="Needs you: Replug device", status="done"),
+            actor_id="butler",
+        )
+        if names_request:
+            named = {
+                "operator_request_id": opened.id
+                if names_request == "open"
+                else closed.id
+            }
     case = await store.create(
         ButlerRecoveryCase(
             engagement_id=project.id,
@@ -1207,7 +1222,12 @@ async def test_event_check_needs_the_operator_only_for_an_open_request(
                     case.id,
                     {
                         "steps": [
-                            {"id": "step", "operation": operation, "status": "applied"}
+                            {
+                                "id": "step",
+                                "operation": operation,
+                                "status": "applied",
+                                **named,
+                            }
                         ]
                     },
                     expected_revision=current.revision,

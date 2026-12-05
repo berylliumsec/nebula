@@ -1088,6 +1088,13 @@ class WorkService:
                     )
                 if notify:
                     self.changes.publish()
+                if status == "done" and is_needs_you_title(item.title):
+                    # The board's Done and Cancel close a request this way.
+                    from .operator_action_requests import (
+                        settle_needs_you_checks_safely,
+                    )
+
+                    await settle_needs_you_checks_safely(self.store)
                 return update, guard
             except ConflictError:
                 # diagnostic-expected: concurrent check-ins retry after an ID lookup.
