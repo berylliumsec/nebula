@@ -9,6 +9,7 @@ from typing import Literal
 
 from pydantic import Field
 
+from .runtime_holds import routable
 from .diagnostics import record_caught_exception
 from .domain import (
     AIWritingProvenance,
@@ -98,7 +99,7 @@ class WritingAIService:
                 status_code=422,
             )
         profile = await self.store.get(ProviderProfile, request.provider_id)
-        if not profile.enabled:
+        if not routable(profile):
             raise WritingAIError("provider_unavailable", "provider profile is disabled")
         if profile.model_allowlist and request.model not in profile.model_allowlist:
             raise WritingAIError(
@@ -294,7 +295,7 @@ class WritingAIService:
         model: str,
         cloud_confirmed: bool,
     ) -> None:
-        if not profile.enabled:
+        if not routable(profile):
             raise WritingAIError("harness_unavailable", "harness profile is disabled")
         if profile.capabilities.models and model not in profile.capabilities.models:
             raise WritingAIError(
