@@ -91,6 +91,8 @@ export interface ProjectSnapshotPanelProps {
   /** The project's name, where the opener knows it and Workspace has another project selected (Butler mode). */
   projectName?: string;
   sessionId?: string;
+  /** Stacking class for openers whose own surface sits above the page layer (Butler mode). */
+  layerClassName?: string;
   minimized: boolean;
   onMinimize: () => void;
   onRestore: () => void;
@@ -139,13 +141,13 @@ export function ProjectSnapshotPanel(props: ProjectSnapshotPanelProps) {
   const sheet = useSheet();
 
   return createPortal(props.minimized
-    ? <ProjectSnapshotLauncher position={launcher} onMove={setLauncher} onRestore={props.onRestore} />
+    ? <ProjectSnapshotLauncher position={launcher} onMove={setLauncher} onRestore={props.onRestore} layerClassName={props.layerClassName} />
     : <FloatingProjectSnapshot {...props} rect={rect} onRect={setRect} sheet={sheet} />,
   document.body);
 }
 
 function FloatingProjectSnapshot({
-  projectId, projectName, sessionId, onMinimize, onClose, rect, onRect, sheet,
+  projectId, projectName, sessionId, layerClassName, onMinimize, onClose, rect, onRect, sheet,
 }: ProjectSnapshotPanelProps & {
   rect: ProjectSnapshotRect;
   onRect: (rect: ProjectSnapshotRect) => void;
@@ -262,7 +264,7 @@ function FloatingProjectSnapshot({
 
   return <section
     ref={panel}
-    className={`project-snapshot-panel${sheet ? " sheet" : ""}`}
+    className={`project-snapshot-panel${sheet ? " sheet" : ""}${layerClassName ? ` ${layerClassName}` : ""}`}
     role="dialog"
     aria-labelledby={titleId}
     tabIndex={-1}
@@ -323,8 +325,9 @@ function FloatingProjectSnapshot({
   </section>;
 }
 
-function ProjectSnapshotLauncher({ position, onMove, onRestore }: {
+function ProjectSnapshotLauncher({ position, onMove, onRestore, layerClassName }: {
   position?: ProjectSnapshotPoint;
+  layerClassName?: string;
   onMove: (point: ProjectSnapshotPoint) => void;
   onRestore: () => void;
 }) {
@@ -358,7 +361,7 @@ function ProjectSnapshotLauncher({ position, onMove, onRestore }: {
 
   return <div
     ref={shell}
-    className="project-snapshot-launcher"
+    className={`project-snapshot-launcher${layerClassName ? ` ${layerClassName}` : ""}`}
     style={position ? { left: position.x, top: position.y, right: "auto", bottom: "auto" } : undefined}
   >
     <button

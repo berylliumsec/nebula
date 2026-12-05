@@ -84,6 +84,13 @@ describe("where the Project Snapshot sits", () => {
 });
 
 describe("the floating Project Snapshot", () => {
+  it("carries the opener's layer class on the panel and the minimized launcher", () => {
+    const { rerender, props } = panel({ layerClassName: "opener-layer" });
+    expect(screen.getByRole("dialog", { name: "Project Snapshot" })).toHaveClass("project-snapshot-panel", "opener-layer");
+    rerender(<MemoryRouter><ProjectSnapshotPanel {...props} minimized /></MemoryRouter>);
+    expect(document.querySelector(".project-snapshot-launcher")).toHaveClass("opener-layer");
+  });
+
   it("leads with Work's saved current progress and keeps dashboard totals below", async () => {
     panel();
     const dialog = screen.getByRole("dialog", { name: "Project Snapshot" });
