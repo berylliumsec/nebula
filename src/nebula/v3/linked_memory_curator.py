@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+from .runtime_holds import routable
 from .chat_turn_outcomes import is_turn_outcome
 from .context import resolve_context_limits
 from .diagnostics import (
@@ -1063,7 +1064,7 @@ class LinkedMemoryCurator:
             )
             return "next_chunk", run
         model = session.model or str(profile.metadata.get("default_model") or "")
-        if not profile.enabled or not model:
+        if not routable(profile) or not model:
             run, _ = await self.memory.commit_chunk(
                 run,
                 cards=[],
