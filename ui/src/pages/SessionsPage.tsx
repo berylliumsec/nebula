@@ -235,6 +235,7 @@ import {
 } from "./harnessActivity";
 import { beginGuardedStream, detachChatStream, harnessActivityOwnsStream } from "./chatStreamLifecycle";
 import { elapsedDetail, elapsedSince, formatLiveElapsed, formatTurnElapsed } from "./turnElapsed";
+import { TurnTimingBreakdown } from "../components/TurnTimingBreakdown";
 import {
   cancelActiveAssistantMessage,
   cancelStreamingAssistantMessage,
@@ -827,6 +828,7 @@ const ChatTranscriptRow = memo(function ChatTranscriptRow({
 }: TranscriptRowProps) {
   const agentMessage = message.role === "system" && message.metadata?.kind === "agent_message";
   const [loadedReasoning, setLoadedReasoning] = useState<string>();
+  const [usageOpen, setUsageOpen] = useState(false);
   const agentMessageSender = agentMessage && typeof message.metadata?.sender_title === "string"
     ? message.metadata.sender_title
     : "Peer agent";
@@ -991,7 +993,10 @@ const ChatTranscriptRow = memo(function ChatTranscriptRow({
           tokens?.reasoningTokens ? `${tokens.reasoningTokens.toLocaleString()} thinking` : undefined,
           message.elapsedMs !== undefined ? formatTurnElapsed(message.elapsedMs) : undefined,
         ].filter(Boolean).join(" · ");
-        return <details className="chat-message-usage"><summary>{summary}</summary>{tokens && <span>{tokens.inputTokens.toLocaleString()} input · {tokens.outputTokens.toLocaleString()} output</span>}{detail && <span>{detail}</span>}</details>;
+        const timed = Boolean(shared.api && shared.sessionId && message.durable && message.role === "assistant" && message.elapsedMs !== undefined && !live);
+        return <details className="chat-message-usage" onToggle={(event) => setUsageOpen(event.currentTarget.open)}><summary>{summary}</summary>{tokens && <span>{tokens.inputTokens.toLocaleString()} input · {tokens.outputTokens.toLocaleString()} output</span>}{timed && usageOpen
+          ? <TurnTimingBreakdown api={shared.api!} sessionId={shared.sessionId!} messageId={message.id} fallback={detail} />
+          : detail && <span>{detail}</span>}</details>;
       })()}
       {message.content && !editing && <footer className="chat-message-actions" data-guide="message-actions" aria-label="Message actions">{message.durable && <><IconAction icon={Bookmark} label="Bookmark" aria-pressed={bookmarked} onClick={() => void actions.toggleBookmark(message.id)} />{message.role === "user" && <IconAction icon={Pencil} label="Edit message" title="Edit and resend in this conversation" disabled={shared.runtimeProfilesLoading || shared.sending} onClick={() => actions.beginMessageEdit(message)} />}</>}<button className="icon-button subtle" type="button" aria-label="Copy message" title="Copy exact message" onClick={() => void actions.copyMessage(message)}><Copy size={14} /></button><button className="icon-button subtle" type="button" aria-label="Quote in composer" title={shared.sending && shared.runtimeKind === "harness" && shared.steering ? "Quote as guidance for the active turn" : "Quote in an editable draft"} onClick={() => actions.quoteMessage(message)}><MessageSquareQuote size={14} /></button>{message.durable && shared.sessionId && !agentMessage && <button className="icon-button subtle chat-fork-button" type="button" aria-label="Fork conversation here" title="Fork conversation here · files remain shared" disabled={shared.sending} onClick={() => void actions.forkConversation(message)}><GitFork size={14} /></button>}</footer>}
     </div>
