@@ -186,7 +186,7 @@ class ButlerImprovementService:
     ) -> None:
         (await self.store.get(Engagement, project_id))
         profile = await self.store.get(HarnessProfile, data.review_profile_id)
-        if not profile.enabled or profile.kind != HarnessKind.CODEX_APP_SERVER:
+        if not profile.enabled or profile.hold or profile.kind != HarnessKind.CODEX_APP_SERVER:
             raise ValueError("Select an enabled host Codex profile for issue review")
         if not profile.default_model:
             raise ValueError("Selected host Codex profile needs a default model")
@@ -318,7 +318,7 @@ class ButlerImprovementService:
         profile = await self.store.get(
             McpServerProfile, destination.mcp_profile_id or ""
         )
-        if not profile.enabled or (
+        if not profile.enabled or profile.hold or (
             profile.transport == McpTransport.STDIO and not profile.trusted_stdio
         ):
             raise ValueError("Issue MCP server is no longer enabled and trusted")
@@ -560,7 +560,7 @@ class ButlerImprovementService:
         text: str,
     ) -> tuple[list[IssueDraft], str]:
         profile = await self.store.get(HarnessProfile, destination.review_profile_id)
-        if not profile.enabled or profile.kind != HarnessKind.CODEX_APP_SERVER:
+        if not profile.enabled or profile.hold or profile.kind != HarnessKind.CODEX_APP_SERVER:
             raise ValueError("selected host Codex profile is unavailable")
         known_keys = [
             row.problem_key
