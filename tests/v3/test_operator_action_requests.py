@@ -684,6 +684,33 @@ async def test_board_lists_open_requests_first_by_urgency(tmp_path):
         assert page.json()["operator_actions"] is None
 
 
+async def test_butler_create_refuses_terminal_only_steps(tmp_path):
+    store = NebulaStore(tmp_path / "core.db")
+    project, _ = await _project(store)
+    tool = ButlerOperatorActions(
+        store, FakeWork(store), evaluator=FixedEvaluator(False), notifier=RecordingNotifier()
+    )
+    create = tool.actions()[0]._handler
+    refused = await create(
+        _arguments(
+            project.id,
+            action="other",
+            device_or_host="build-host-1",
+            reason=(
+                "In an interactive terminal, run the installer and answer "
+                "its confirmation prompt."
+            ),
+            verification=["The installer requires an interactive terminal."],
+            check=None,
+        )
+    )
+    assert refused["created"] is False and refused["refusal"] == "agent_can_do_it"
+    assert "pseudo-terminal" in refused["message"]
+    assert await store.find_entities(WorkItem, {}) == []
+    created = await create(_arguments(project.id))
+    assert created["created"] is True
+
+
 async def test_incident_notifier_opens_and_resolves(tmp_path):
     store = NebulaStore(tmp_path / "core.db")
     project, profile = await _project(store)

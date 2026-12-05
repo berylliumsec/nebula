@@ -176,6 +176,56 @@ def test_guardrails_refuse_steps_the_agent_can_do_itself():
     )
 
 
+def test_guardrails_refuse_terminal_only_steps():
+    # The agent's shell has no TTY, but it can run a prompting command under
+    # a pseudo-terminal itself, so these never reach the operator.
+    installer = _request(
+        action="other",
+        device_or_host="build-host-1",
+        reason=(
+            "Run the installer in an interactive terminal and answer its "
+            "confirmation prompts. Only you can do the interactive step."
+        ),
+        verification=["The installer was refused: it requires an interactive terminal."],
+        check=None,
+    )
+    refusal = guardrail_refusal(installer)
+    assert refusal is not None and refusal[0] == "agent_can_do_it"
+    assert "pseudo-terminal" in refusal[1]
+    for reason in (
+        "Open an administrator shell on the build host and type the confirmation word.",
+        "Run the setup script; it needs a TTY for its confirmation prompts.",
+    ):
+        found = guardrail_refusal({**installer, "reason": reason})
+        assert found is not None and found[0] == "agent_can_do_it", reason
+    # A "not a terminal" refusal does not count as a refused attempt.
+    tool = {
+        **installer,
+        "reason": "Run the command that updates the repository.",
+        "verification": ["run failed: stdin is not a tty (isatty false), refused"],
+    }
+    found = guardrail_refusal(tool)
+    assert found is not None and found[0] == "agent_can_do_it"
+    # A real permission refusal still reaches the operator.
+    assert (
+        guardrail_refusal(
+            {**tool, "verification": ["sudo: a password is required, refused"]}
+        )
+        is None
+    )
+    # Physical steps with a passcode prompt stay operator-only.
+    assert (
+        guardrail_refusal(
+            {
+                **installer,
+                "device_or_host": "test-phone-1",
+                "reason": "Unlock the phone and enter the passcode at the trust prompt.",
+            }
+        )
+        is None
+    )
+
+
 def test_guardrails_refuse_time_elapsed_for_other():
     refusal = guardrail_refusal(
         _request(
