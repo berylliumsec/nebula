@@ -1,3 +1,4 @@
+import { mapPerformanceSnapshot, mapTurnTiming, mapTurnTimingSummary, type PerformanceSnapshot, type TurnTiming, type TurnTimingSummary } from "./turnTiming";
 import { readChatChunk, waitForChatReconnect } from "./chatReconnect";
 import { pairedCsrfToken } from "./pairedCsrf";
 import { ProjectHoldWatch } from "./projectHold";
@@ -5951,6 +5952,24 @@ export class ApiClient {
       method: "POST",
       body: JSON.stringify({ expected_revision: expectedRevision }),
     }).then(mapHandoffEnvelope);
+  }
+
+  /** Core's in-memory timings: slowest operations and recent slow ones. */
+  performanceSnapshot(signal?: AbortSignal): Promise<PerformanceSnapshot> {
+    return this.request<unknown>("diagnostics/performance", { signal }).then(mapPerformanceSnapshot);
+  }
+
+  /** p50/p95/max of each part of the newest finished chat turns. */
+  turnTimingSummary(limit = 50, signal?: AbortSignal): Promise<TurnTimingSummary> {
+    return this.request<unknown>(`diagnostics/performance/turns?limit=${encodeURIComponent(String(limit))}`, { signal }).then(mapTurnTimingSummary);
+  }
+
+  /** Where the turn that wrote this answer spent its time. */
+  chatMessageTiming(sessionId: string, messageId: string, signal?: AbortSignal): Promise<TurnTiming> {
+    return this.request<unknown>(
+      `chat/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/timing`,
+      { signal },
+    ).then(mapTurnTiming);
   }
 
   diagnosticsSettings(signal?: AbortSignal): Promise<DiagnosticSettings> {

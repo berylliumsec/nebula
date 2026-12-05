@@ -151,7 +151,30 @@ logging level. Ask Butler to inspect performance bottlenecks; its Settings API
 discovery includes read-only `GET diagnostics/performance`. Developers can also
 read the authenticated `GET /api/v1/diagnostics/performance` endpoint. It requires
 the same Core authentication as other diagnostics and returns `Cache-Control:
-private, no-store`. There is no separate performance dashboard or setting.
+private, no-store`. Settings → Diagnostics → Performance shows the slowest
+operations and the recent slow list from this snapshot, with a refresh control;
+it adds no setting.
+
+### Chat turn time breakdown
+
+Each chat answer's usage line expands into where its turn spent its time:
+queued (waiting for capacity), model, tools (a harness turn's commands),
+approval, and Nebula — what is left of the elapsed time, Core's own context
+assembly, saving and routing. Parts are unions of intervals clipped to the
+turn, so parallel tool calls count once and the parts add up to the elapsed
+time. Core derives the split from records it already saves: the turn's queue
+and admission times, each model response's work step (request start, recorded
+end, and first output for a streamed answer), tool call start and completion,
+approval request and decision, and harness activity events paired by item.
+A routing response is not streamed, so first-token latency is measured only on
+streamed answers. Answers from before this change, or without a durable turn,
+keep their elapsed line only.
+
+`GET /api/v1/chat/sessions/{session}/messages/{message}/timing` returns one
+answer's `nebula.turn-timing/v1` breakdown. `GET
+/api/v1/diagnostics/performance/turns?limit=50` summarizes the newest finished
+turns (p50, p95, max and share per part) and is what the Performance view's
+Chat turns table shows.
 
 The `nebula.performance/v1` snapshot contains:
 
