@@ -18,6 +18,7 @@ from pydantic import Field
 from sqlalchemy import literal, select, tuple_
 from sqlalchemy.orm import aliased
 
+from .runtime_holds import routable
 from .stored_entities import decode_stored
 from .async_utils import cancel_and_join
 from .chat import ChatCompletionRequest, ChatRequestMessage
@@ -361,13 +362,13 @@ class StorageIntegrationService:
         (await self.store.get(Engagement, engagement_id))
         if backend == ChatBackend.HARNESS:
             harness = await self.store.get(HarnessProfile, profile_id)
-            if not harness.enabled:
+            if not routable(harness):
                 raise ValueError("selected assistant runtime is disabled")
             if harness.capabilities.models and model not in harness.capabilities.models:
                 raise ValueError("model is not advertised by selected harness")
         else:
             provider = await self.store.get(ProviderProfile, profile_id)
-            if not provider.enabled:
+            if not routable(provider):
                 raise ValueError("selected assistant runtime is disabled")
             if provider.model_allowlist and model not in provider.model_allowlist:
                 raise ValueError("model is not in selected provider allowlist")
