@@ -17,6 +17,7 @@ import { ModalSurface, useConfirmation } from "../components/DialogSystem";
 import { announceSettingsSaved } from "../components/SettingsSaveFeedback";
 import { SurfaceNotice } from "../components/SurfacePrimitives";
 import { useWorkspace } from "../state/WorkspaceContext";
+import { PerformancePanel } from "./PerformancePanel";
 import {
   diagnosticsFallbackErrors,
   isDiagnosticsAvailable,
@@ -745,6 +746,8 @@ export function DiagnosticsPanel({ hidden = false }: { hidden?: boolean } = {}) 
         {targetReference && errorsLoaded && !targetedIncident && <div className="diagnostic-target-notice missing" role="status">The referenced failure <code>{targetReference}</code> is no longer in recent diagnostics.</div>}
         {displayedIncidents.length ? <div className="diagnostics-error-list">{displayedIncidents.map((incident) => <FailureCard incident={incident} targeted={incident === targetedIncident} onAction={runIncidentAction} onSensitiveDetail={accessSensitiveDetail} key={incident.error_id} />)}</div> : <div className="empty-state compact"><CheckCircle2 size={22} /><strong>No matching recorded failures</strong><p>No retained error record matches this filter. Check Current status for live health.</p></div>}
       </article>
+
+      <PerformancePanel api={workspaceState === "failed" ? undefined : api} />
 
       <details className="diagnostics-advanced">
         <summary>Advanced diagnostics and logging</summary>

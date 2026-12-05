@@ -1249,6 +1249,15 @@ queue delays, or event-loop stalls, GET `diagnostics/performance` through the sa
 tool. Discovery and schema expose this read-only operation. It returns bounded
 process-local counters, recent p50/p95 timings, SQL fingerprints, and correlated
 slow-request phases; a live diagnostics export includes `performance.json`.
+For slow chat turns, time to first token, or where a turn's time went, GET
+`diagnostics/performance/turns` (optional `limit`, default 50, and
+`engagement_id`). It returns p50, p95, max and share of the elapsed time for
+the newest finished turns, split into queued, model, tools, approval and Nebula
+(Core's own context, saving and routing), plus first-token latency where a
+streamed answer measured it. The same split for one answer is in the
+transcript (open the answer's usage line) and at `GET
+/api/v1/chat/sessions/{session}/messages/{message}/timing`. Settings →
+Diagnostics → Performance shows both summaries with a refresh control.
 These inclusive timings can overlap and do not establish a root cause or measure
 browser rendering, model generation, or network transit. Compare snapshots before
 and after reproducing the slow operation. No log-level change or paid provider

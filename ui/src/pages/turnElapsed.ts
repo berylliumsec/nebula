@@ -16,6 +16,12 @@ export function formatTurnElapsed(ms: number): string {
   return `${Math.floor(safe / HOUR)}h ${pad(Math.floor((safe % HOUR) / MINUTE))}m`;
 }
 
+/** A part of a turn: milliseconds under a tenth of a second, then as a finished turn. */
+export function formatPartDuration(ms: number): string {
+  const safe = Number.isFinite(ms) && ms > 0 ? ms : 0;
+  return safe < 100 ? `${Math.round(safe)}ms` : formatTurnElapsed(safe);
+}
+
 /** A running turn, counting up like a stopwatch: 0:12, 12:05, 1:02:31. */
 export function formatLiveElapsed(ms: number): string {
   const safe = Number.isFinite(ms) && ms > 0 ? ms : 0;

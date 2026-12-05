@@ -443,6 +443,7 @@ from .work import (
     work_components,
     work_roster_components,
 )
+from .turn_timing import ANSWER_TIMING_KEY
 from .tool_results import (
     MAX_MODEL_ARTIFACT_REFS,
     TOOL_RESULT_SCHEMA,
@@ -1224,6 +1225,10 @@ class PreparedChat:
     hook_snapshots: list[Any] = field(default_factory=list)
     last_provider_request: ProviderRequestInput | None = None
     provider_request_attempts: int = 0
+    # When the latest provider request left, and when a streamed one first
+    # produced output; each model response's work step records both.
+    provider_request_started_at: datetime | None = None
+    provider_first_output_at: datetime | None = None
     # Scales Core's token estimates to what this provider reported for the
     # conversation (see ``_context_calibration``); None trusts the raw estimate.
     estimate_calibration: float | None = None
@@ -2066,6 +2071,7 @@ def _work_step(
     progress: str,
     progress_had_text: bool,
     started_at: datetime | None,
+    first_output_at: datetime | None = None,
 ) -> dict[str, Any]:
     """One model response as the transcript's work timeline shows it.
 
@@ -2090,11 +2096,27 @@ def _work_step(
     }
     if started_at is not None:
         step["started_at"] = started_at.isoformat()
+    if first_output_at is not None:
+        step["first_output_at"] = first_output_at.isoformat()
     if visibility in {"summary", "raw", "hidden"}:
         step["visibility"] = visibility
     if tokens > 0:
         step["reasoning_tokens"] = tokens
     return step
+
+
+def _answer_timing_metadata(prepared: "PreparedChat") -> dict[str, Any]:
+    """The final provider request's timing, for the turn's time breakdown.
+
+    A tool-free reply has no work step, so this is its only model timing.
+    """
+
+    if prepared.provider_request_started_at is None:
+        return {}
+    timing = {"requested_at": prepared.provider_request_started_at.isoformat()}
+    if prepared.provider_first_output_at is not None:
+        timing["first_output_at"] = prepared.provider_first_output_at.isoformat()
+    return {ANSWER_TIMING_KEY: timing}
 
 
 def _work_steps(
@@ -9063,6 +9085,8 @@ class ChatService:
     @staticmethod
     def _record_provider_request(prepared: PreparedChat, request: ModelRequest) -> None:
         prepared.provider_request_attempts += 1
+        prepared.provider_request_started_at = utc_now()
+        prepared.provider_first_output_at = None
         prepared.last_provider_request = estimate_model_request_parts(
             request
         ).model_copy(update={"attempt": prepared.provider_request_attempts})
@@ -9160,7 +9184,7 @@ class ChatService:
                 if prepared.turn is not None:
                     turn = await self._refresh_turn(prepared.turn)
                     if attempt == 0:
-                        turn = await self._add_usage(turn, response)
+                        turn = await self._add_usage(turn, response, prepared=prepared)
                     turn = await self.store.update(
                         ChatTurn,
                         turn.id,
@@ -9220,7 +9244,7 @@ class ChatService:
                 )
                 if prepared.turn is not None:
                     prepared.turn = await self._add_usage(
-                        (await self._refresh_turn(prepared.turn)), response
+                        (await self._refresh_turn(prepared.turn)), response, prepared=prepared
                     )
                 if not replayable:
                     (
@@ -9300,7 +9324,7 @@ class ChatService:
             )
             if prepared.turn is not None:
                 turn = await self._add_usage(
-                    (await self._refresh_turn(prepared.turn)), response
+                    (await self._refresh_turn(prepared.turn)), response, prepared=prepared
                 )
                 prepared.turn = await self.store.update(
                     ChatTurn,
@@ -9481,7 +9505,9 @@ class ChatService:
             turn = prepared.turn
             if turn is not None:
                 (await self._assert_execution_owner(prepared))
-                turn = await self._add_usage((await self._refresh_turn(turn)), current)
+                turn = await self._add_usage(
+                    (await self._refresh_turn(turn)), current, prepared=prepared
+                )
                 turn = await self.store.update(
                     ChatTurn,
                     turn.id,
@@ -9540,7 +9566,7 @@ class ChatService:
         if prepared.turn is not None:
             (await self._assert_execution_owner(prepared))
             prepared.turn = await self._add_usage(
-                (await self._refresh_turn(prepared.turn)), current
+                (await self._refresh_turn(prepared.turn)), current, prepared=prepared
             )
         return current.model_copy(update={"reasoning": reasoning, "usage": usage})
 
@@ -9569,6 +9595,8 @@ class ChatService:
                         StreamEventType.REASONING_DELTA,
                         StreamEventType.TOOL_CALL,
                     }:
+                        if not output_started:
+                            prepared.provider_first_output_at = utc_now()
                         output_started = True
                     if event.type == StreamEventType.COMPLETED and event.response:
                         self._record_provider_response(prepared, event.response)
@@ -10570,7 +10598,7 @@ class ChatService:
             )
             response = await self._complete_routing_step(prepared, request)
             turn = await self._add_usage(
-                (await self._assert_execution_owner(prepared)), response
+                (await self._assert_execution_owner(prepared)), response, prepared=prepared
             )
             prepared.turn = turn
             if not response.tool_calls:
@@ -11084,6 +11112,7 @@ class ChatService:
                         response,
                         content_delta=prose_delta,
                         started_at=requested_at,
+                        prepared=prepared,
                     )
                     if thought:
                         # The model explains each tool it reaches for. Without
@@ -11836,7 +11865,6 @@ class ChatService:
                         prepared, (await synthesis_request(operator_help_chunks))
                     )
                 attempt_completed = False
-                attempt_started_at = utc_now()
                 tool_call_rejected = False
                 streamed_text: list[str] = []
                 streamed_reasoning: list[str] = []
@@ -11902,7 +11930,7 @@ class ChatService:
                         attempt_completed = True
                         turn = await self._assert_execution_owner(prepared)
                         turn = await self._add_usage(
-                            turn, event.response, started_at=attempt_started_at
+                            turn, event.response, prepared=prepared
                         )
                         prepared.turn = turn
                         synthesis = event.response
@@ -14498,6 +14526,7 @@ class ChatService:
         *,
         content_delta: str = "",
         started_at: datetime | None = None,
+        prepared: PreparedChat | None = None,
     ) -> ChatTurn:
         """Record one model response's usage and thinking, and any prose
         ``content_delta`` it adds, in a single turn write.
@@ -14532,7 +14561,11 @@ class ChatService:
                 ),
                 progress=content_delta,
                 progress_had_text=bool(turn.content),
-                started_at=started_at,
+                started_at=started_at
+                or (prepared.provider_request_started_at if prepared else None),
+                first_output_at=(
+                    prepared.provider_first_output_at if prepared else None
+                ),
             )
         )
         snapshot[WORK_STEPS_KEY] = steps[-_WORK_STEPS_LIMIT:]
@@ -20855,6 +20888,7 @@ class ChatService:
                                 if completion.work_steps
                                 else {}
                             ),
+                            **_answer_timing_metadata(prepared),
                             "tool_call_ids": (
                                 await self._turn_tool_call_ids(prepared.turn)
                             ),

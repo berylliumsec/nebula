@@ -306,11 +306,11 @@ export const settingCatalog: SettingCatalogEntry[] = [
   {
     id: "settings.diagnostics",
     label: "Diagnostics and logging",
-    description: "Configure logs, inspect failures, and review sensitive detail or remediation actions in the browser",
+    description: "Configure logs, inspect failures and performance, and review sensitive detail or remediation actions in the browser",
     category: "Diagnostics",
     scope: "Device",
     target: "diagnostics-settings",
-    keywords: ["diagnostics", "logging", "logs", "errors", "support bundle", "telemetry", "performance", "bottlenecks", "latency", "SQL timing", "worker queue", "event loop", "PostgreSQL", "SQLite", "database migration", "migrate-to-postgresql", "public incidents", "Core health", "sensitive detail", "reveal detail", "copy detail", "remediation", "recovery action", "log level"],
+    keywords: ["diagnostics", "logging", "logs", "errors", "support bundle", "telemetry", "performance", "bottlenecks", "latency", "turn timing", "slow chat", "time to first token", "first token", "where the time went", "model time", "tool time", "queue wait", "slowest operations", "SQL timing", "worker queue", "event loop", "PostgreSQL", "SQLite", "database migration", "migrate-to-postgresql", "public incidents", "Core health", "sensitive detail", "reveal detail", "copy detail", "remediation", "recovery action", "log level"],
   },
   {
     id: "settings.host-pressure",

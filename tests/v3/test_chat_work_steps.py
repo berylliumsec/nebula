@@ -18,6 +18,7 @@ from typing import Any
 from nebula.v3.chat import ChatService
 from nebula.v3.domain import ChatRole, ChatTurn
 from nebula.v3.providers import ModelUsage, ToolCall
+from nebula.v3.turn_timing_reads import chat_turn_timing
 from tests.v3.test_chat_tool_loop import RecordingBroker, _prepared, _response
 
 FIRST_THOUGHT = "Read the value first. 🔎"
@@ -94,7 +95,26 @@ async def test_routing_steps_are_saved_in_order_with_their_tool_calls(tmp_path):
             (_utf16(SECOND_THOUGHT), 0, [], None, None),
         ]
         assert all("ended_at" in step for step in steps)
-        assert "started_at" in steps[0]
+        # Every model response records when its request left.
+        assert all("started_at" in step for step in steps)
+        # Routing responses are not streamed, so none has a first output.
+        assert not any("first_output_at" in step for step in steps)
+    assert "requested_at" in stored.metadata["answer_timing"]
+    timing = await chat_turn_timing(
+        store,
+        turn,
+        tool_call_ids=stored.metadata["tool_call_ids"],
+    )
+    assert timing.complete
+    assert timing.model_calls == 3
+    # The recording broker saves no ToolCall records, so tool time is
+    # covered by tests/v3/test_turn_timing.py instead.
+    assert timing.first_token_ms is None
+    parts = timing.parts
+    assert (
+        parts.queued + parts.model + parts.tools + parts.approval + parts.nebula
+        == timing.total_ms
+    )
     # The counts slice the saved texts exactly, blank line between pieces.
     assert stored.reasoning == f"{FIRST_THOUGHT}\n\n{SECOND_THOUGHT}"
     assert stored.content.startswith(UPDATE)

@@ -333,3 +333,20 @@ async def test_host_integration_reads_observe_canonical_credentials_and_search(
     assert search.status_code == 200 and search.json()["container_state"] == "ready", (
         search.text
     )
+
+
+async def test_performance_and_recent_turn_timing_are_served_by_the_host(settings):
+    # A supervisor Core routes these to host Settings; no project worker owns them.
+    snapshot = await settings.client.get("/api/v1/diagnostics/performance")
+    assert snapshot.status_code == 200, snapshot.text
+    assert snapshot.headers["cache-control"] == "private, no-store"
+    assert snapshot.json()["schema"] == "nebula.performance/v1"
+    turns = await settings.client.get(
+        "/api/v1/diagnostics/performance/turns", params={"limit": 5}
+    )
+    assert turns.status_code == 200, turns.text
+    assert turns.json()["schema_version"] == "nebula.turn-timing-summary/v1"
+    assert turns.json()["turns"] == 0
+    assert (
+        await settings.client.get("/api/v1/diagnostics/performance/turns?limit=201")
+    ).status_code == 422

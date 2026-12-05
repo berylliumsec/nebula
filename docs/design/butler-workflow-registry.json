@@ -3762,6 +3762,25 @@
         "reason": "The APNs .p8 key is chosen from a file on the requesting device, and phone registration belongs to that phone's own paired app.",
         "observed_result": "opened"
       }
+    },
+    {
+      "id": "diagnostics.performance",
+      "entry_point": "Settings \u2192 Diagnostics \u2192 Performance, and a chat answer's usage line: where turns and Core spend their time",
+      "ui_calls": [
+        "ui/src/components/TurnTimingBreakdown.tsx::chatMessageTiming",
+        "ui/src/diagnostics/PerformancePanel.tsx::performanceSnapshot",
+        "ui/src/diagnostics/PerformancePanel.tsx::turnTimingSummary"
+      ],
+      "core_owner": "Core turn timing derived from saved turn, work-step, tool-call, approval and harness activity records; process-local PerformanceTelemetry",
+      "butler": {
+        "discover": "nebula.settings.catalog and nebula.settings.api_schema",
+        "read": "nebula.settings.api_request GET diagnostics/performance and diagnostics/performance/turns",
+        "change": "nebula.settings.api_request GET diagnostics/performance/turns (read-only; nothing to change)"
+      },
+      "authority": "Read-only bounded timings; no payloads, prompts or tool results; no setting",
+      "observed_result_test": "tests/v3/test_settings_assistant_api.py::test_settings_api_reads_recent_chat_turn_timing",
+      "result": "Core-derived timing summaries are observed, not synthesized",
+      "status": "supported"
     }
   ],
   "ui_api_calls": [
@@ -3780,6 +3799,10 @@
     {
       "key": "ui/src/api/butlerBoard.ts::requestIfChanged",
       "count": 2
+    },
+    {
+      "key": "ui/src/api/butlerBoard.ts::setChatSessionArchived",
+      "count": 1
     },
     {
       "key": "ui/src/api/butlerBoard.ts::writeChatGoal",
@@ -5090,6 +5113,10 @@
       "count": 1
     },
     {
+      "key": "ui/src/components/TurnTimingBreakdown.tsx::chatMessageTiming",
+      "count": 1
+    },
+    {
       "key": "ui/src/components/TypeSafeIntegrationSettings.tsx::getTypeSafeIntegration",
       "count": 1
     },
@@ -5438,6 +5465,22 @@
       "count": 1
     },
     {
+      "key": "ui/src/components/structured-result/ProjectSnapshotPanel.tsx::listApprovals",
+      "count": 1
+    },
+    {
+      "key": "ui/src/components/structured-result/ProjectSnapshotPanel.tsx::listAssets",
+      "count": 1
+    },
+    {
+      "key": "ui/src/components/structured-result/ProjectSnapshotPanel.tsx::listFindings",
+      "count": 1
+    },
+    {
+      "key": "ui/src/components/structured-result/ProjectSnapshotPanel.tsx::listRuns",
+      "count": 1
+    },
+    {
       "key": "ui/src/components/structured-result/ProjectSnapshotPanel.tsx::request::GET `engagements/${encodeURIComponent(projectId)}/work`",
       "count": 1
     },
@@ -5503,6 +5546,14 @@
     },
     {
       "key": "ui/src/diagnostics/DiagnosticsPanel.tsx::updateDiagnosticsSettings",
+      "count": 1
+    },
+    {
+      "key": "ui/src/diagnostics/PerformancePanel.tsx::performanceSnapshot",
+      "count": 1
+    },
+    {
+      "key": "ui/src/diagnostics/PerformancePanel.tsx::turnTimingSummary",
       "count": 1
     },
     {
@@ -5579,11 +5630,11 @@
     },
     {
       "key": "ui/src/pages/ButlerModePage.tsx::getControlAssistantSession",
-      "count": 1
+      "count": 2
     },
     {
       "key": "ui/src/pages/ButlerModePage.tsx::getOrCreateControlAssistantSession",
-      "count": 1
+      "count": 2
     },
     {
       "key": "ui/src/pages/ButlerModePage.tsx::getPendingChatTurn",
