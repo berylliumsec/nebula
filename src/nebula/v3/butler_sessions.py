@@ -7,6 +7,7 @@ from typing import Literal
 from pydantic import Field, model_validator
 from sqlalchemy import func, select, text
 
+from .runtime_holds import routable
 from .stored_entities import decode_stored
 from .advisory_keys import per_id_key
 from .chat import ChatConfigurationError
@@ -294,7 +295,7 @@ async def _reserve_butler_session(
         if request.backend == ChatBackend.PROVIDER:
             assert request.provider_id is not None
             provider_profile = await store.get(ProviderProfile, request.provider_id)
-            if not provider_profile.enabled:
+            if not routable(provider_profile):
                 raise ChatConfigurationError(
                     f"provider {request.provider_id!r} is disabled"
                 )
@@ -425,7 +426,7 @@ async def _subagent_metadata(
             raise ChatConfigurationError(
                 f"subagent harness {request.subagent_harness_profile_id!r} does not exist"
             ) from exc
-        if not harness.enabled or model not in harness.capabilities.models:
+        if not routable(harness) or model not in harness.capabilities.models:
             raise ChatConfigurationError(
                 "choose an enabled subagent harness and a model it advertises; "
                 "run Check on the harness first"
@@ -445,7 +446,7 @@ async def _subagent_metadata(
         child = {"harness_profile_id": harness.id, "model": model}
     elif request.subagent_provider_id:
         provider = await store.get(ProviderProfile, request.subagent_provider_id)
-        if not provider.enabled or model not in provider.model_allowlist:
+        if not routable(provider) or model not in provider.model_allowlist:
             raise ChatConfigurationError(
                 "choose an enabled subagent provider and one of its listed models"
             )
