@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ButlerModePage } from "./ButlerModePage";
+import butlerModeCss from "./ButlerModePage.module.css?raw";
 
 const requestIfChanged = vi.fn();
 const writeChatGoal = vi.fn();
@@ -27,7 +28,7 @@ vi.mock("../components/NebulaVoice", () => ({ MicrophoneIcon: () => null }));
 vi.mock("../components/ButlerOversight", () => ({ ButlerOversight: () => null }));
 vi.mock("../components/ButlerMemory", () => ({ ButlerMemory: () => null }));
 vi.mock("../diagnostics", () => ({ logCaughtDiagnostic: vi.fn() }));
-vi.mock("../components/structured-result/ProjectSnapshotPanel", () => ({ ProjectSnapshotPanel: ({ projectId, projectName, sessionId, minimized, onClose }: { projectId: string; projectName?: string; sessionId?: string; minimized: boolean; onClose: () => void }) => <div role="dialog" aria-label="Project Snapshot">
+vi.mock("../components/structured-result/ProjectSnapshotPanel", () => ({ ProjectSnapshotPanel: ({ projectId, projectName, sessionId, layerClassName, minimized, onClose }: { projectId: string; projectName?: string; sessionId?: string; layerClassName?: string; minimized: boolean; onClose: () => void }) => <div role="dialog" aria-label="Project Snapshot" data-layer={layerClassName}>
   {`${projectName} ${projectId} ${sessionId} ${minimized ? "minimized" : "open"}`}<button type="button" onClick={onClose}>Close Project Snapshot</button>
 </div> }));
 vi.mock("./ButlerChatBrief", () => ({ ButlerChatBrief: ({ onAsk, asking, onBack, onOpenSnapshot, sessionId, butlerCase }: { onAsk: (value: unknown) => void; asking?: boolean; onBack: () => void; onOpenSnapshot?: (project: { id: string; name: string }) => void; sessionId: string; butlerCase?: { stage: { label: string }; onOpen?: () => void } }) => <>
@@ -560,7 +561,13 @@ it("opens the brief's Project Snapshot as a popup over Butler mode and closes it
   const card = await within(screen.getByRole("region", { name: "Status board" })).findByRole("article", { name: /^Fuzz parser/ });
   await userEvent.click(within(card).getByRole("button", { expanded: false }));
   await userEvent.click(await screen.findByRole("button", { name: "Project Snapshot" }));
-  expect(await screen.findByRole("dialog", { name: "Project Snapshot" })).toHaveTextContent("Research p1 Fuzz parser open");
+  const snapshot = await screen.findByRole("dialog", { name: "Project Snapshot" });
+  expect(snapshot).toHaveTextContent("Research p1 Fuzz parser open");
+  // The panel portals to <body>; without Butler's layer it opened behind Butler mode.
+  expect(snapshot.dataset.layer).toBeTruthy();
+  const zIndex = (rule: string) => Number(new RegExp(`\\.${rule}\\s*\\{[^}]*z-index:\\s*(\\d+)`).exec(butlerModeCss)?.[1]);
+  expect(zIndex("snapshotLayer")).toBeGreaterThan(zIndex("mode"));
+  expect(zIndex("snapshotLayer")).toBeGreaterThanOrEqual(zIndex("sheetLayer"));
   await userEvent.click(screen.getByRole("button", { name: "Close Project Snapshot" }));
   expect(screen.queryByRole("dialog", { name: "Project Snapshot" })).toBeNull();
 });

@@ -1661,6 +1661,7 @@ export function ButlerModePage() {
       {!boardHidden && <>{columns.middleHandle}{workspace}</>}
     </div>}
     {snapshot && <Suspense fallback={null}><ProjectSnapshotPanel key={`${snapshot.projectId}:${snapshot.sessionId}`} projectId={snapshot.projectId} projectName={snapshot.projectName} sessionId={snapshot.sessionId}
+      layerClassName={styles.snapshotLayer}
       minimized={snapshot.minimized}
       onMinimize={() => setSnapshot((current) => current && { ...current, minimized: true })}
       onRestore={() => setSnapshot((current) => current && { ...current, minimized: false })}

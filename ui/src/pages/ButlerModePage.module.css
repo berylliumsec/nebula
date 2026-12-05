@@ -1389,3 +1389,10 @@ a.sheetRow { text-decoration: none; }
 
 .messageTime { display: block; margin-bottom: 2px; color: var(--muted); font-size: var(--type-meta); font-variant-numeric: tabular-nums; white-space: normal; }
 .question .messageTime { text-align: right; }
+
+/* The Project Snapshot portals to <body>; its page layer (79) is below Butler
+   mode (82). Above Butler mode and its sheets (83), below the chat popup (84),
+   the Butler panel (85) and dialogs. */
+.snapshotLayer {
+  z-index: 83;
+}
