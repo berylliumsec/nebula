@@ -1665,6 +1665,13 @@ class ButlerOperatorActions:
         )
 
     async def create(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        # Butler's shell has no TTY either; a step that only needs a terminal
+        # or typed prompts is Butler's own, never a Needs-you item.
+        from .goal_operator_requests import terminal_only_refusal
+
+        refusal = terminal_only_refusal(arguments)
+        if refusal:
+            return {"created": False, "refusal": "agent_can_do_it", "message": refusal}
         return await create_request(
             self.store,
             arguments,

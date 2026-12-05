@@ -190,6 +190,19 @@ _ATTEMPT_REFUSED = re.compile(
     re.IGNORECASE,
 )
 
+# A step that only needs a terminal or typed confirmations. The agent's shell
+# has no TTY, but it can run the command under a pseudo-terminal and answer
+# the prompts itself, so a "needs an interactive terminal" refusal is not one.
+_TERMINAL_ONLY = re.compile(
+    r"\b(?:interactive (?:\w+ ){0,2}(?:terminal|shell|session|tty|prompts?)|"
+    r"(?:requires?|needs?) an? (?:\w+ )?(?:tty|pty|terminal)|"
+    r"not a (?:tty|terminal)|isatty|inappropriate ioctl for device|"
+    r"(?:admin(?:istrator)?|root) shell|"
+    r"(?:type|enter|answer|confirm) (?:the )?(?:\S+ ){0,3}(?:prompts?|confirmations?)|"
+    r"operator confirmation (?:token|window|prompt))",
+    re.IGNORECASE,
+)
+
 SELF_SERVICE = (
     "This is a step your own shell and tools can do: do it yourself, record it "
     "in your next report_progress or Work check-in, and continue. Ask the "
@@ -201,6 +214,15 @@ UNVERIFIED_CHECK = (
     "time_elapsed closes the request as done after the delay without checking "
     "that anything happened. Give a check that observes the result, or omit "
     "the check so the operator closes the request."
+)
+
+TERMINAL_SELF_SERVICE = (
+    "This step only needs a terminal or typed confirmations, and your shell can "
+    "provide both: run the command under a pseudo-terminal (for example "
+    "`script -qfc` or Python's pty module), open any administrator shell over "
+    "SSH with sudo yourself, and answer the prompts. A refusal for lacking an "
+    "interactive terminal is not a reason to ask the operator. Nothing was sent "
+    "to the operator."
 )
 
 DECIDE_YOURSELF = (
@@ -345,14 +367,32 @@ def _self_service_refusal(arguments: Mapping[str, Any]) -> str | None:
     text = " ".join(
         str(arguments.get(key) or "") for key in ("reason", "device_or_host")
     )
-    if not _SELF_SERVICE.search(text) or _OPERATOR_ONLY.search(text):
+    if _OPERATOR_ONLY.search(text):
+        return None
+    if _TERMINAL_ONLY.search(text):
+        return TERMINAL_SELF_SERVICE
+    if not _SELF_SERVICE.search(text):
         return None
     verification = arguments.get("verification") or []
     if isinstance(verification, list) and any(
-        _ATTEMPT_REFUSED.search(str(line)) for line in verification
+        _ATTEMPT_REFUSED.search(str(line)) and not _TERMINAL_ONLY.search(str(line))
+        for line in verification
     ):
         return None
     return SELF_SERVICE
+
+
+def terminal_only_refusal(arguments: Mapping[str, Any]) -> str | None:
+    """Why an ``other`` request that only needs a terminal is refused, if it is."""
+
+    if str(arguments.get("action") or "") != "other":
+        return None
+    text = " ".join(
+        str(arguments.get(key) or "") for key in ("reason", "device_or_host")
+    )
+    if _OPERATOR_ONLY.search(text) or not _TERMINAL_ONLY.search(text):
+        return None
+    return TERMINAL_SELF_SERVICE
 
 
 def guardrail_refusal(arguments: Mapping[str, Any]) -> tuple[str, str] | None:
