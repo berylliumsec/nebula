@@ -11,8 +11,9 @@ import { withOwnedCleanup } from "./fixtures/owned-cleanup";
  * pairing, Butler mode only (the page desktop shows; every other route lands
  * back in it), and Butler push notifications: the app's APNs token registers
  * through the pairing, and a chat waiting on an approval reaches a local fake
- * APNs service as an alert that opens Oversight. The iPhone app has no chat
- * view, so the turn is started and decided through Core's API. This journey lives outside
+ * APNs service as an alert that opens Oversight. The turn is started and decided
+ * through Core's API; the chat then opens full screen in the app (Open full chat
+ * from Butler mode) and its back button returns to Butler. This journey lives outside
  * real-core.spec.ts, which is above the public commit guard's per-file limit.
  */
 
@@ -143,12 +144,23 @@ test("iPhone assistant shell production LAN stays in Butler mode, registers for 
 
     // Decided in Core: no further alert for the same approval.
     const alertCount = apns.alerts.length;
-    const [attention] = await (await core.api.get("chat/attention")).json() as Array<{action_id: string}>;
+    const [attention] = await (await core.api.get("chat/attention")).json() as Array<{action_id: string; session_id: string}>;
     const decided = await core.api.post(`approvals/${encodeURIComponent(attention.action_id)}/decision`, {headers: {"Idempotency-Key": randomUUID()}, data: {decision: "approve"}});
     expect(decided.ok(), await decided.text()).toBe(true);
     await expect.poll(async () => (await (await core.api.get("chat/attention")).json() as unknown[]).length, {timeout: 30_000}).toBe(0);
     await page.waitForTimeout(6_000);
     expect(apns.alerts.length).toBe(alertCount);
+
+    // Open full chat: the chat itself, full screen in the app, with no way into the workbench; back returns to Butler.
+    await page.goto(`${core.origin}/projects/${projectId}/workbench?view=terminal&session=${encodeURIComponent(attention.session_id)}`);
+    await expect(page).toHaveURL(new RegExp(`/projects/${projectId}/workbench\\?view=chat&session=`), {timeout: 20_000});
+    await expect(page.getByText("Review the inert fixture request. No commands execute.").first()).toBeVisible({timeout: 30_000});
+    await expect(page.getByRole("button", {name: "Back to Butler"})).toBeVisible();
+    await expect(page.getByRole("button", {name: "Open conversations"})).toBeHidden();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    await testInfo.attach("iphone-shell-full-chat", {body: await page.screenshot(), contentType: "image/png"});
+    await page.getByRole("button", {name: "Back to Butler"}).click();
+    await expect(page).toHaveURL(new RegExp(`/butler\\?project=${projectId}`), {timeout: 20_000});
 
     // Reload keeps Butler mode; an outage recovers without re-pairing.
     await page.reload();
