@@ -109,6 +109,19 @@ _PR_FIELDS: dict[str, frozenset[str]] = {
     "list": frozenset(),
 }
 _PR_COMMON = frozenset({"action", "repository", "reason"})
+_ISSUE_ACTIONS = ("create", "comment", "view", "list", "close")
+_ISSUE_STATES = ("open", "closed", "all")
+# Lowercase label names, so Butler can key issues on labels like gap:<signature>.
+_LABEL = re.compile(r"^[a-z0-9][a-z0-9:._-]{0,63}$")
+_MAX_LABELS = 10
+# Fields each issue action takes beyond action, repository and reason.
+_ISSUE_FIELDS: dict[str, frozenset[str]] = {
+    "create": frozenset({"title", "body", "labels"}),
+    "comment": frozenset({"number", "body"}),
+    "view": frozenset({"number"}),
+    "list": frozenset({"labels", "state", "limit"}),
+    "close": frozenset({"number", "comment"}),
+}
 _REPOSITORY = {
     "type": "string",
     "minLength": 1,
@@ -153,6 +166,27 @@ _GITHUB_PR_SCHEMA = {
             "enum": list(_MERGE_METHODS),
             "default": "merge",
         },
+        "reason": _REASON,
+    },
+    "required": ["action", "repository", "reason"],
+    "additionalProperties": False,
+}
+_GITHUB_ISSUE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "action": {"type": "string", "enum": list(_ISSUE_ACTIONS)},
+        "repository": _GITHUB_REPOSITORY,
+        "number": {"type": "integer", "minimum": 1},
+        "title": {"type": "string", "minLength": 1, "maxLength": 256},
+        "body": {"type": "string", "minLength": 1, "maxLength": 65_536},
+        "comment": {"type": "string", "minLength": 1, "maxLength": 65_536},
+        "labels": {
+            "type": "array",
+            "items": {"type": "string", "pattern": _LABEL.pattern},
+            "maxItems": _MAX_LABELS,
+        },
+        "state": {"type": "string", "enum": list(_ISSUE_STATES), "default": "open"},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 30},
         "reason": _REASON,
     },
     "required": ["action", "repository", "reason"],
@@ -532,12 +566,43 @@ class ButlerHostOps:
 
     async def github_pr(self, arguments: dict[str, Any]) -> dict[str, Any]:
         policy = self._policy()
+        return await self._github_script(
+            policy,
+            tool="github_pr",
+            script=policy.github_pr_script,
+            env="NEBULA_BUTLER_SUPERVISOR_GITHUB_PR_SCRIPT",
+            validate=_pr_arguments,
+            arguments=arguments,
+        )
+
+    async def github_issue(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        policy = self._policy()
+        return await self._github_script(
+            policy,
+            tool="github_issue",
+            script=policy.github_issue_script,
+            env="NEBULA_BUTLER_SUPERVISOR_GITHUB_ISSUE_SCRIPT",
+            validate=_issue_arguments,
+            arguments=arguments,
+        )
+
+    async def _github_script(
+        self,
+        policy: SupervisorPolicy,
+        *,
+        tool: str,
+        script: str | None,
+        env: str,
+        validate: Callable[
+            [SupervisorPolicy, dict[str, Any]], tuple[list[str], str | None]
+        ],
+        arguments: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Run one typed GitHub script call: argument list, private body file."""
+
         local = next((h for h in policy.hosts.values() if h.local), None)
-        script = policy.github_pr_script
         if local is None or not script:
-            raise GuardrailViolation(
-                "not_configured", "set NEBULA_BUTLER_SUPERVISOR_GITHUB_PR_SCRIPT"
-            )
+            raise GuardrailViolation("not_configured", f"set {env}")
         if (
             not os.path.isabs(script)
             or not os.path.isfile(script)
@@ -545,16 +610,15 @@ class ButlerHostOps:
         ):
             raise GuardrailViolation(
                 "not_configured",
-                "NEBULA_BUTLER_SUPERVISOR_GITHUB_PR_SCRIPT must be an absolute "
-                "path to an executable file",
+                f"{env} must be an absolute path to an executable file",
             )
         action = str(arguments.get("action"))
         try:
-            flags, body = _pr_arguments(policy, arguments)
+            flags, body = validate(policy, arguments)
         except GuardrailViolation as error:
             await self._audit_refusal(
                 policy,
-                "github_pr",
+                tool,
                 error,
                 command=f"{script} {action}",
                 reason=arguments.get("reason"),
@@ -564,14 +628,16 @@ class ButlerHostOps:
         try:
             if body is not None:
                 # mkstemp creates the file 0600; it is removed after the run.
-                fd, body_path = tempfile.mkstemp(prefix="nebula-pr-body-", suffix=".md")
+                fd, body_path = tempfile.mkstemp(
+                    prefix=f"nebula-{tool.removeprefix('github_')}-body-", suffix=".md"
+                )
                 with os.fdopen(fd, "w", encoding="utf-8") as handle:
                     handle.write(body)
                 flags += ["--body-file", body_path]
             argv = [script, action, "--repo", arguments["repository"], *flags]
             return await self._exec(
                 policy,
-                tool="github_pr",
+                tool=tool,
                 host=local,
                 argv=argv,
                 display=" ".join(argv),
@@ -763,6 +829,30 @@ class ButlerHostOps:
             ),
             AnalysisTool(
                 ToolSpec(
+                    name="nebula.supervisor.github_issue",
+                    description=(
+                        "Create, comment on, view, list or close issues on an "
+                        "allowlisted repository through the operator's configured "
+                        "issue script (no shell, no direct gh). create takes title "
+                        "and optional body and labels; comment takes number and "
+                        "body; view takes number; list takes optional labels (all "
+                        "must match), state (open, closed, all) and limit; close "
+                        "takes number and an optional closing comment. Labels are "
+                        "lowercase [a-z0-9:._-], for example gap:<signature>: list "
+                        "by that label before creating, and comment on a match "
+                        "instead of filing a duplicate. Private strings and "
+                        "operator-only patterns in the title, body, comment or "
+                        "labels are refused. Audited. State the reason."
+                    ),
+                    input_schema=_GITHUB_ISSUE_SCHEMA,
+                    output_schema=_OUT,
+                    risk_class=write,
+                    idempotency=once,
+                ),
+                self.github_issue,
+            ),
+            AnalysisTool(
+                ToolSpec(
                     name="nebula.supervisor.run_gate",
                     description=(
                         "Run one committed deterministic gate script (.py or .sh) "
@@ -917,6 +1007,98 @@ def _pr_arguments(
                 "invalid_argument", f"merge_method must be one of {_MERGE_METHODS}"
             )
         flags += ["--expected-head-sha", sha, "--merge-method", method]
+    return flags, body
+
+
+def _issue_text(
+    policy: SupervisorPolicy, value: Any, field: str, *, required: bool
+) -> str | None:
+    if value is None and not required:
+        return None
+    if not isinstance(value, str) or not value.strip() or len(value) > 65_536:
+        raise GuardrailViolation("invalid_argument", f"{field} must be non-empty text")
+    screen_outbound_text(policy, value, field=field)
+    return value
+
+
+def _issue_arguments(
+    policy: SupervisorPolicy, arguments: dict[str, Any]
+) -> tuple[list[str], str | None]:
+    """Validate one issue call. Returns its flags and the body file text, if any."""
+
+    action = arguments.get("action")
+    if action not in _ISSUE_FIELDS:
+        raise GuardrailViolation(
+            "invalid_argument", f"action must be one of {_ISSUE_ACTIONS}"
+        )
+    extra = set(arguments) - _PR_COMMON - _ISSUE_FIELDS[action]
+    if extra:
+        raise GuardrailViolation(
+            "invalid_argument", f"{action} does not take {sorted(extra)}"
+        )
+    _repository(
+        arguments.get("repository"),
+        policy.github_repos,
+        "NEBULA_BUTLER_SUPERVISOR_GITHUB_REPOS",
+        _GITHUB_REPO,
+    )
+    flags: list[str] = []
+    body: str | None = None
+    if action in {"comment", "view", "close"}:
+        number = arguments.get("number")
+        if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+            raise GuardrailViolation(
+                "invalid_argument", "number must be an integer > 0"
+            )
+        flags += ["--number", str(number)]
+    if action == "create":
+        title = arguments.get("title")
+        if (
+            not isinstance(title, str)
+            or not title.strip()
+            or len(title) > 256
+            or title.startswith("-")
+            or any(ch in title for ch in "\r\n")
+        ):
+            raise GuardrailViolation(
+                "invalid_argument", "title must be one non-empty line"
+            )
+        screen_outbound_text(policy, title, field="title")
+        flags += ["--title", title]
+        body = _issue_text(policy, arguments.get("body"), "body", required=False)
+    elif action == "comment":
+        body = _issue_text(policy, arguments.get("body"), "body", required=True)
+    elif action == "close":
+        body = _issue_text(policy, arguments.get("comment"), "comment", required=False)
+    if action in {"create", "list"}:
+        labels = arguments.get("labels") or []
+        if not isinstance(labels, list) or len(labels) > _MAX_LABELS:
+            raise GuardrailViolation(
+                "invalid_argument", f"labels must be a list of at most {_MAX_LABELS}"
+            )
+        for label in labels:
+            if not isinstance(label, str) or not _LABEL.fullmatch(label):
+                raise GuardrailViolation(
+                    "invalid_argument",
+                    f"label {label!r} must match {_LABEL.pattern}",
+                )
+            screen_outbound_text(policy, label, field="label")
+        for label in dict.fromkeys(labels):
+            flags += ["--label", label]
+    if action == "list":
+        state = arguments.get("state") or "open"
+        if state not in _ISSUE_STATES:
+            raise GuardrailViolation(
+                "invalid_argument", f"state must be one of {_ISSUE_STATES}"
+            )
+        limit = arguments.get("limit", 30)
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 1 <= limit <= 100
+        ):
+            raise GuardrailViolation("invalid_argument", "limit must be 1-100")
+        flags += ["--state", state, "--limit", str(limit)]
     return flags, body
 
 

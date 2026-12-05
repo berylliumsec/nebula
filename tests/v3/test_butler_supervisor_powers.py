@@ -1195,6 +1195,250 @@ async def test_github_pr_refuses_a_private_string_in_a_branch_name(
     assert caught.value.rule == "private_data"
 
 
+def _issue_ops(tmp_path: Path, **extra: str) -> ButlerHostOps:
+    script = _argv_script(tmp_path, "issue.sh")
+    env = {
+        "NEBULA_BUTLER_SUPERVISOR_GITHUB_ISSUE_SCRIPT": str(script),
+        "NEBULA_BUTLER_SUPERVISOR_GITHUB_REPOS": "example/shared,example/tools",
+    }
+    env.update(extra)
+    return _ops(tmp_path, **env)
+
+
+@pytest.mark.anyio
+async def test_github_issue_refuses_when_not_configured(tmp_path: Path) -> None:
+    # The pull request script alone does not enable issues.
+    ops = _pr_ops(tmp_path)
+    with pytest.raises(GuardrailViolation) as caught:
+        await ops.github_issue(
+            {"action": "list", "repository": "example/shared", "reason": "list"}
+        )
+    assert caught.value.rule == "not_configured"
+    relative = _issue_ops(
+        tmp_path, NEBULA_BUTLER_SUPERVISOR_GITHUB_ISSUE_SCRIPT="issue.sh"
+    )
+    with pytest.raises(GuardrailViolation) as caught:
+        await relative.github_issue(
+            {"action": "list", "repository": "example/shared", "reason": "list"}
+        )
+    assert caught.value.rule == "not_configured"
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        ({"action": "list"}, ["--state", "open", "--limit", "30"]),
+        (
+            {
+                "action": "list",
+                "labels": ["gap:parked-run", "gap:parked-run", "bug"],
+                "state": "all",
+                "limit": 5,
+            },
+            [
+                "--label",
+                "gap:parked-run",
+                "--label",
+                "bug",
+                "--state",
+                "all",
+                "--limit",
+                "5",
+            ],
+        ),
+        ({"action": "view", "number": 12}, ["--number", "12"]),
+        ({"action": "close", "number": 4}, ["--number", "4"]),
+        (
+            {"action": "create", "title": "Runs park", "labels": ["gap:x.y_z-1"]},
+            ["--title", "Runs park", "--label", "gap:x.y_z-1"],
+        ),
+    ],
+)
+@pytest.mark.anyio
+async def test_github_issue_argv_shape(
+    tmp_path: Path, arguments: dict[str, Any], expected: list[str]
+) -> None:
+    ops = _issue_ops(tmp_path)
+    result = await ops.github_issue(
+        {**arguments, "repository": "example/shared", "reason": "issue call"}
+    )
+    assert result["exit_code"] == 0
+    assert result["stdout"].splitlines() == [
+        arguments["action"],
+        "--repo",
+        "example/shared",
+        *expected,
+    ]
+    entry = _audit(tmp_path)[-1]
+    assert entry["tool"] == "github_issue"
+    assert entry["outcome"] == "completed"
+
+
+@pytest.mark.parametrize(
+    ("arguments", "field", "head"),
+    [
+        (
+            {"action": "create", "title": "Gap", "body": "Body text"},
+            "body",
+            ["create", "--repo", "example/tools", "--title", "Gap"],
+        ),
+        (
+            {"action": "comment", "number": 9, "body": "Body text"},
+            "body",
+            ["comment", "--repo", "example/tools", "--number", "9"],
+        ),
+        (
+            {"action": "close", "number": 9, "comment": "Body text"},
+            "comment",
+            ["close", "--repo", "example/tools", "--number", "9"],
+        ),
+    ],
+)
+@pytest.mark.anyio
+async def test_github_issue_body_goes_through_a_private_file_that_is_removed(
+    tmp_path: Path, arguments: dict[str, Any], field: str, head: list[str]
+) -> None:
+    ops = _issue_ops(tmp_path)
+    result = await ops.github_issue(
+        {**arguments, "repository": "example/tools", "reason": "file issue"}
+    )
+    lines = result["stdout"].splitlines()
+    assert lines[: len(head)] == head
+    body_path = Path(lines[lines.index("--body-file") + 1])
+    assert body_path.name.startswith("nebula-issue-body-")
+    assert lines[-2:] == ["mode=600", "content=Body text"]
+    assert not body_path.exists()
+
+
+@pytest.mark.parametrize(
+    ("arguments", "rule"),
+    [
+        (
+            {"action": "list", "repository": "example/elsewhere"},
+            "repository_not_allowlisted",
+        ),
+        ({"action": "list", "repository": "example/shared; id"}, "invalid_argument"),
+        ({"action": "view", "repository": "example/shared"}, "invalid_argument"),
+        (
+            {"action": "comment", "repository": "example/shared", "number": 3},
+            "invalid_argument",
+        ),
+        (
+            {
+                "action": "view",
+                "repository": "example/shared",
+                "number": 1,
+                "body": "x",
+            },
+            "invalid_argument",
+        ),
+        (
+            {"action": "list", "repository": "example/shared", "state": "merged"},
+            "invalid_argument",
+        ),
+        (
+            {"action": "list", "repository": "example/shared", "limit": 0},
+            "invalid_argument",
+        ),
+        *(
+            (
+                {
+                    "action": "create",
+                    "repository": "example/shared",
+                    "title": "t",
+                    "labels": [label],
+                },
+                "invalid_argument",
+            )
+            for label in ("Gap:x", "gap x", "-gap", "gap;rm", "", "g" * 65)
+        ),
+        (
+            {
+                "action": "create",
+                "repository": "example/shared",
+                "title": "t",
+                "labels": [f"gap:{n}" for n in range(11)],
+            },
+            "invalid_argument",
+        ),
+        (
+            {"action": "create", "repository": "example/shared", "title": "two\nlines"},
+            "invalid_argument",
+        ),
+        (
+            {
+                "action": "create",
+                "repository": "example/shared",
+                "title": "t",
+                "body": "contact operator@example.test",
+            },
+            "private_data",
+        ),
+        (
+            {
+                "action": "comment",
+                "repository": "example/shared",
+                "number": 2,
+                "body": "See reports.vendor.example",
+            },
+            "operator_only_configured",
+        ),
+        (
+            {
+                "action": "close",
+                "repository": "example/shared",
+                "number": 2,
+                "comment": "contact operator@example.test",
+            },
+            "private_data",
+        ),
+    ],
+)
+@pytest.mark.anyio
+async def test_github_issue_refuses_bad_arguments_and_never_runs(
+    tmp_path: Path, arguments: dict[str, Any], rule: str
+) -> None:
+    ops = _issue_ops(tmp_path)
+    with pytest.raises(GuardrailViolation) as caught:
+        await ops.github_issue({**arguments, "reason": "must refuse"})
+    assert caught.value.rule == rule
+    [entry] = _audit(tmp_path)
+    assert entry["outcome"] == "refused"
+    assert entry["tool"] == "github_issue"
+
+
+@pytest.mark.anyio
+async def test_github_issue_refuses_a_private_string_in_a_label(
+    tmp_path: Path,
+) -> None:
+    ops = _issue_ops(tmp_path, NEBULA_BUTLER_SUPERVISOR_PRIVATE_STRINGS="secret-team")
+    with pytest.raises(GuardrailViolation) as caught:
+        await ops.github_issue(
+            {
+                "action": "create",
+                "repository": "example/shared",
+                "title": "t",
+                "labels": ["gap:secret-team"],
+                "reason": "must refuse",
+            }
+        )
+    assert caught.value.rule == "private_data"
+
+
+@pytest.mark.anyio
+async def test_github_issue_leaves_shell_gh_issue_refused(tmp_path: Path) -> None:
+    ops = _issue_ops(tmp_path)
+    with pytest.raises(GuardrailViolation) as caught:
+        await ops.shell(
+            {
+                "host": "core",
+                "command": "gh issue create --title t --body b",
+                "reason": "must stay refused",
+            }
+        )
+    assert caught.value.rule.startswith("operator_only")
+
+
 @pytest.mark.parametrize(
     "command",
     [

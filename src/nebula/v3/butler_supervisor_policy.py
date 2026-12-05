@@ -61,6 +61,7 @@ PUBLISH_SCRIPT_ENV = "NEBULA_BUTLER_SUPERVISOR_PUBLISH_SCRIPT"
 PREPARE_SCRIPT_ENV = "NEBULA_BUTLER_SUPERVISOR_PREPARE_SCRIPT"
 PUBLISH_REPOS_ENV = "NEBULA_BUTLER_SUPERVISOR_PUBLISH_REPOS"
 GITHUB_PR_SCRIPT_ENV = "NEBULA_BUTLER_SUPERVISOR_GITHUB_PR_SCRIPT"
+GITHUB_ISSUE_SCRIPT_ENV = "NEBULA_BUTLER_SUPERVISOR_GITHUB_ISSUE_SCRIPT"
 GITHUB_REPOS_ENV = "NEBULA_BUTLER_SUPERVISOR_GITHUB_REPOS"
 OPERATOR_ONLY_ENV = "NEBULA_BUTLER_SUPERVISOR_OPERATOR_ONLY_PATTERNS"
 GATE_ROOTS_ENV = "NEBULA_BUTLER_SUPERVISOR_GATE_ROOTS"
@@ -144,8 +145,9 @@ class SupervisorPolicy:
     # Repository names the publish scripts accept as their first argument.
     # Empty keeps the single-repository scripts that take no arguments.
     publish_repos: tuple[str, ...] = ()
-    # The pull request script and the repositories it may act on.
+    # The pull request and issue scripts and the repositories they may act on.
     github_pr_script: str | None = None
+    github_issue_script: str | None = None
     github_repos: tuple[str, ...] = ()
     extra: dict[str, Any] = field(default_factory=dict)
     # The operator's opt-out of every guardrail (UNRESTRICTED_ENV).
@@ -255,6 +257,7 @@ def load_policy(environ: dict[str, str] | None = None) -> SupervisorPolicy:
         prepare_script=env.get(PREPARE_SCRIPT_ENV) or None,
         publish_repos=_split_commas(env.get(PUBLISH_REPOS_ENV)),
         github_pr_script=env.get(GITHUB_PR_SCRIPT_ENV) or None,
+        github_issue_script=env.get(GITHUB_ISSUE_SCRIPT_ENV) or None,
         github_repos=_split_commas(env.get(GITHUB_REPOS_ENV)),
         operator_only_patterns=tuple(
             item
