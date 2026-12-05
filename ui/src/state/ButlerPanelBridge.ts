@@ -19,6 +19,8 @@ export interface ButlerPanelBridge {
   voiceAvailable: boolean;
   /** Open incidents in the selected project. */
   attentionCount: number;
+  /** Butler settings changed in the panel but not saved; Butler mode warns before sending. */
+  unsavedSettings?: { projectId: string; savedModel?: string };
 }
 
 export const ButlerPanelBridgeContext = createContext<ButlerPanelBridge | null>(null);

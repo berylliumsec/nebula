@@ -32,6 +32,7 @@ import { MicrophoneIcon } from "../components/NebulaVoice";
 import { ButlerOversight } from "../components/ButlerOversight";
 import { ButlerMemory } from "../components/ButlerMemory";
 import { useButlerPanelBridge } from "../state/ButlerPanelBridge";
+import { butlerUnsavedSettingsMessage } from "../components/butlerSettingsDraft";
 import { useOptionalWorkbenchDrafts } from "../state/WorkbenchDraftContext";
 import type { ButlerBrief } from "../api/butlerBrief";
 // Loaded when first opened, so the board itself stays as light as before.
@@ -1075,6 +1076,8 @@ export function ButlerModePage() {
     if (askTrayProjects(about).length > 1) { await sendAcrossProjects(prompt); return; }
     const replyThread = target === "reply" ? openThreadSummary : undefined;
     if (target === "reply" && !replyThread) { setComposerError("Choose a thread to reply to, or start a new thread."); return; }
+    const unsaved = bridge?.unsavedSettings;
+    if (unsaved && unsaved.projectId === (replyThread?.project.id ?? newThreadProject ?? engagement?.id)) { setComposerError(butlerUnsavedSettingsMessage(unsaved.savedModel)); return; }
     if (replyThread && (replyThread.state !== "idle" || streams.current.has(replyThread.sessionId) || (live[replyThread.sessionId] && !live[replyThread.sessionId].error))) { await queueReply(replyThread, prompt, interrupt); return; }
     const projectId = replyThread?.project.id ?? newThreadProject ?? engagement?.id;
     if (!projectId) { setComposerError("Choose the project Butler should work in."); return; }
