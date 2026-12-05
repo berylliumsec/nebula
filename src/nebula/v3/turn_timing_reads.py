@@ -137,7 +137,13 @@ async def _harness_events(
                 "occurred_at": row.occurred_at,
                 **{
                     key: payload.get(key)
-                    for key in ("item_id", "item_kind", "tool_name", "title", "approval_id")
+                    for key in (
+                        "item_id",
+                        "item_kind",
+                        "tool_name",
+                        "title",
+                        "approval_id",
+                    )
                 },
             }
         )
@@ -164,16 +170,15 @@ async def chat_turn_timing(
         harness_turn: HarnessTurn | None = await _get(
             store, HarnessTurn, turn.harness_turn_id
         )
-        events = (
-            await _harness_events(store, harness_turn) if harness_turn else []
-        )
+        events = await _harness_events(store, harness_turn) if harness_turn else []
         return harness_turn_timing(
             turn_id=turn.id,
             status=str(turn.status.value),
             complete=complete,
             started_at=started_at,
             ended_at=ended_at,
-            queued_at=turn.queued_at or turn.created_at,
+            queued_at=turn.queued_at,
+            admitted_at=turn.admitted_at,
             harness_started_at=harness_turn.started_at if harness_turn else None,
             harness_completed_at=harness_turn.completed_at if harness_turn else None,
             events=events,
@@ -182,9 +187,7 @@ async def chat_turn_timing(
             ),
         )
     metadata = message.metadata if message is not None else {}
-    steps = metadata.get(_WORK_STEPS_KEY) or turn.request_snapshot.get(
-        _WORK_STEPS_KEY
-    )
+    steps = metadata.get(_WORK_STEPS_KEY) or turn.request_snapshot.get(_WORK_STEPS_KEY)
     if tool_call_ids is None:
         tool_call_ids = await turn_tool_call_ids(store, turn)
     spans, approvals = await _tool_calls(store, list(dict.fromkeys(tool_call_ids)))

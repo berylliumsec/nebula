@@ -28,7 +28,7 @@ describe("TurnTimingRows", () => {
       "Tools5.1s5 calls · slowest shell.run 3.4s",
       "Approval3.2s1 approval",
       "Queued0.9swaiting for capacity",
-      "Nebula0.6scontext, saving, routing",
+      "Nebula0.6spreparing, saving, routing",
     ]);
   });
 
@@ -44,7 +44,7 @@ describe("TurnTimingRows", () => {
       "Harness1m 01sCodex",
       "Commands1m 10s12 commands · slowest nmap 48.0s",
       "Queued2.0swaiting for capacity",
-      "Nebula1.0scontext, saving, routing",
+      "Nebula1.0spreparing, saving, routing",
     ]);
   });
 });

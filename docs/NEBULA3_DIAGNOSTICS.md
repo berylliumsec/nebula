@@ -158,9 +158,11 @@ it adds no setting.
 ### Chat turn time breakdown
 
 Each chat answer's usage line expands into where its turn spent its time:
-queued (waiting for capacity), model, tools (a harness turn's commands),
-approval, and Nebula — what is left of the elapsed time, Core's own context
-assembly, saving and routing. Parts are unions of intervals clipped to the
+queued (waiting in Core's capacity queue, from queued to admitted), model,
+tools (a harness turn's commands), approval, and Nebula — what is left of the
+elapsed time: Core's own preparation, context assembly, saving and routing. A
+direct-lane turn, such as a harness goal step, never queues; the time Core
+spends preparing it before the harness starts is Nebula time. Parts are unions of intervals clipped to the
 turn, so parallel tool calls count once and the parts add up to the elapsed
 time. Core derives the split from records it already saves: the turn's queue
 and admission times, each model response's work step (request start, recorded
