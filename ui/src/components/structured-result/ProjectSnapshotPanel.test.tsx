@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { currentSnapshotItem, ProjectSnapshotPanel, type ProjectSnapshotPanelProps } from "./ProjectSnapshotPanel";
 import { clampRect, MIN_HEIGHT, MIN_WIDTH, readLauncher, readRect, writeLauncher } from "./projectSnapshotGeometry";
 
-const workApi = vi.hoisted(() => ({ request: vi.fn(), watchWorkChanges: vi.fn() }));
+const workApi = vi.hoisted(() => ({ request: vi.fn(), watchWorkChanges: vi.fn(), listAssets: vi.fn(), listFindings: vi.fn(), listRuns: vi.fn(), listApprovals: vi.fn() }));
 const workspace = vi.hoisted(() => ({ current: {
   api: workApi,
   engagement: { id: "project-1", name: "Network review" },
@@ -101,6 +101,28 @@ describe("the floating Project Snapshot", () => {
     expect(screen.getByRole("region", { name: "Project summary" })).toHaveTextContent("$0.0013");
     expect(screen.getByRole("link", { name: "Open dashboard" })).toHaveAttribute("href", "/projects/project-1");
     expect(dialog).not.toHaveTextContent("Nothing published yet");
+  });
+
+  it("reads another project's totals from Core without changing Workspace's selection", async () => {
+    workApi.listAssets.mockResolvedValue({ items: [{ id: "a1" }, { id: "a2" }, { id: "a3" }] });
+    workApi.listFindings.mockResolvedValue({ items: [] });
+    workApi.listRuns.mockResolvedValue({ items: [{ title: "Old", status: "completed" }, { title: "Bounty sweep", status: "running", completedTasks: 1, totalTasks: 3 }] });
+    workApi.listApprovals.mockRejectedValue(new Error("unavailable"));
+    panel({ projectId: "project-2", projectName: "Bounty" });
+    const dialog = screen.getByRole("dialog", { name: "Project Snapshot" });
+    expect(dialog).toHaveTextContent("Bounty");
+    const summary = screen.getByRole("region", { name: "Project summary" });
+    await waitFor(() => expect(summary).toHaveTextContent("Bounty sweep"));
+    expect(summary).toHaveTextContent("3In this project");
+    expect(dialog).toHaveTextContent("1 of 3 tasks");
+    expect(dialog).not.toHaveTextContent("approval");
+    expect(workApi.listAssets).toHaveBeenCalledWith("project-2", expect.any(AbortSignal));
+    expect(screen.getByRole("link", { name: "Open dashboard" })).toHaveAttribute("href", "/projects/project-2");
+  });
+
+  it("uses Workspace's totals for the project it has selected", () => {
+    panel();
+    expect(workApi.listAssets).not.toHaveBeenCalled();
   });
 
   it("refreshes the saved summary when Work changes", async () => {

@@ -26,8 +26,12 @@ vi.mock("../components/NebulaVoice", () => ({ MicrophoneIcon: () => null }));
 vi.mock("../components/ButlerOversight", () => ({ ButlerOversight: () => null }));
 vi.mock("../components/ButlerMemory", () => ({ ButlerMemory: () => null }));
 vi.mock("../diagnostics", () => ({ logCaughtDiagnostic: vi.fn() }));
-vi.mock("./ButlerChatBrief", () => ({ ButlerChatBrief: ({ onAsk, sessionId, butlerCase }: { onAsk: (value: unknown) => void; sessionId: string; butlerCase?: { stage: { label: string }; onOpen?: () => void } }) => <>
+vi.mock("../components/structured-result/ProjectSnapshotPanel", () => ({ ProjectSnapshotPanel: ({ projectId, projectName, sessionId, minimized, onClose }: { projectId: string; projectName?: string; sessionId?: string; minimized: boolean; onClose: () => void }) => <div role="dialog" aria-label="Project Snapshot">
+  {`${projectName} ${projectId} ${sessionId} ${minimized ? "minimized" : "open"}`}<button type="button" onClick={onClose}>Close Project Snapshot</button>
+</div> }));
+vi.mock("./ButlerChatBrief", () => ({ ButlerChatBrief: ({ onAsk, onOpenSnapshot, sessionId, butlerCase }: { onAsk: (value: unknown) => void; onOpenSnapshot?: (project: { id: string; name: string }) => void; sessionId: string; butlerCase?: { stage: { label: string }; onOpen?: () => void } }) => <>
   <button type="button" onClick={() => onAsk(undefined)}>Ask Butler about this</button>
+  {onOpenSnapshot && <button type="button" onClick={() => onOpenSnapshot({ id: "p1", name: "Research" })}>Project Snapshot</button>}
   {butlerCase && <p>{`Brief ${sessionId} · Butler · ${butlerCase.stage.label}${butlerCase.onOpen ? " · opens check" : ""}`}</p>}
 </> }));
 
@@ -464,6 +468,17 @@ it("shows Butler's case stage on a goal card and offers its Butler check", async
   // Opening the card's brief passes the case so the brief can open the Butler check.
   await userEvent.click(within(card).getByRole("button", { expanded: false }));
   expect(await screen.findByText("Brief Fuzz parser · Butler · Needs you · opens check")).toBeInTheDocument();
+});
+
+it("opens the brief's Project Snapshot as a popup over Butler mode and closes it", async () => {
+  requestIfChanged.mockImplementation(async (path: string) => path.startsWith("butler/threads") ? { value: { items: [] }, etag: '"t"' } : { value: poll, etag: '"b"' });
+  mount();
+  const card = await within(screen.getByRole("region", { name: "Status board" })).findByRole("article", { name: /^Fuzz parser/ });
+  await userEvent.click(within(card).getByRole("button", { expanded: false }));
+  await userEvent.click(await screen.findByRole("button", { name: "Project Snapshot" }));
+  expect(await screen.findByRole("dialog", { name: "Project Snapshot" })).toHaveTextContent("Research p1 Fuzz parser open");
+  await userEvent.click(screen.getByRole("button", { name: "Close Project Snapshot" }));
+  expect(screen.queryByRole("dialog", { name: "Project Snapshot" })).toBeNull();
 });
 
 describe("stage filter", () => {

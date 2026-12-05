@@ -3,7 +3,7 @@ import type { ButlerStage } from "../butlerStage";
 import { ButlerStageLabel } from "../components/ButlerStageLabel";
 import { WorkStageLabel } from "../components/WorkStageLabel";
 import type { ChatWorkStage } from "../api/types";
-import { ArrowLeft, ChevronDown, ChevronRight, ExternalLink } from "lucide-react";
+import { ArrowLeft, ChevronDown, ChevronRight, ExternalLink, LayoutDashboard } from "lucide-react";
 import type { ApiClient } from "../api/client";
 import { boardElapsed } from "../api/butlerBoard";
 import { getButlerBriefIfChanged, getButlerBriefTurnsBefore, groupTurnsByStep, turnChips, type ButlerBrief, type ButlerBriefTurn } from "../api/butlerBrief";
@@ -30,7 +30,7 @@ function money(value: number | undefined): string | undefined {
  * steps, and one line per turn. Core owns all of it; the brief polls while
  * visible. The full transcript stays one click away.
  */
-export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, onOpenChat, onOpenTurn, onOpenFile, onDecide, deciding, note, onStop, proposalActions, position, butlerCase, workStage }: {
+export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, onOpenChat, onOpenSnapshot, onOpenTurn, onOpenFile, onDecide, deciding, note, onStop, proposalActions, position, butlerCase, workStage }: {
   api: ApiClient;
   sessionId: string;
   /** The running turn, from the board, for Stop. */
@@ -38,6 +38,8 @@ export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, onOpenC
   onBack: () => void;
   onAsk: (brief: ButlerBrief) => void;
   onOpenChat: (projectId: string) => void;
+  /** Opens the chat's Project Snapshot beside the brief; absent where Butler mode cannot show it. */
+  onOpenSnapshot?: (project: { id: string; name: string }) => void;
   onOpenTurn: (projectId: string, turnId: string) => void;
   /** Absent where Butler mode has no file viewer (the iPhone app); files then show as plain names. */
   onOpenFile?: (path: string, projectId: string) => void;
@@ -241,6 +243,7 @@ export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, onOpenC
       {workStage && <WorkStageLabel stage={workStage} />}
       {butlerCase && <ButlerStageLabel stage={butlerCase.stage} />}
       {butlerCase?.onOpen && <button type="button" className={styles.link} onClick={butlerCase.onOpen}>Open Butler check <ExternalLink size={12} aria-hidden="true" /></button>}
+      {onOpenSnapshot && <button type="button" className={styles.link} aria-haspopup="dialog" onClick={() => onOpenSnapshot(brief.project)}>Project Snapshot <LayoutDashboard size={12} aria-hidden="true" /></button>}
       <button type="button" className={styles.link} onClick={() => onOpenChat(brief.project.id)}>Open full chat <ExternalLink size={12} aria-hidden="true" /></button>
     </div>
   </section>;
