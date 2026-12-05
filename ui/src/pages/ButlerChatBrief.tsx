@@ -3,7 +3,7 @@ import type { ButlerStage } from "../butlerStage";
 import { ButlerStageLabel } from "../components/ButlerStageLabel";
 import { WorkStageLabel } from "../components/WorkStageLabel";
 import type { ChatWorkStage } from "../api/types";
-import { ArrowLeft, ChevronDown, ChevronRight, ExternalLink, LayoutDashboard } from "lucide-react";
+import { Archive, ArrowLeft, ChevronDown, ChevronRight, ExternalLink, LayoutDashboard, Trash2 } from "lucide-react";
 import type { ApiClient } from "../api/client";
 import { boardElapsed } from "../api/butlerBoard";
 import { getButlerBriefIfChanged, getButlerBriefTurnsBefore, groupTurnsByStep, turnChips, type ButlerBrief, type ButlerBriefTurn } from "../api/butlerBrief";
@@ -30,7 +30,7 @@ function money(value: number | undefined): string | undefined {
  * steps, and one line per turn. Core owns all of it; the brief polls while
  * visible. The full transcript stays one click away.
  */
-export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, onOpenChat, onOpenSnapshot, onOpenTurn, onOpenFile, onDecide, deciding, note, onStop, proposalActions, position, butlerCase, workStage }: {
+export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, onOpenChat, onOpenSnapshot, onOpenTurn, onOpenFile, onDecide, deciding, note, onStop, onRemove, removing, proposalActions, position, butlerCase, workStage }: {
   api: ApiClient;
   sessionId: string;
   /** The running turn, from the board, for Stop. */
@@ -47,6 +47,9 @@ export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, onOpenC
   deciding: boolean;
   note?: string;
   onStop?: () => void;
+  /** Archive or delete the whole goal chat; Core refuses while a response runs. */
+  onRemove?: (removal: "archive" | "delete") => void;
+  removing?: boolean;
   /** Butler's open (or freshly resolved) case about this chat, and how to open its Butler check. */
   butlerCase?: { stage: ButlerStage; onOpen?: () => void };
   /** The project Work stage of the chat's assigned Work item, from the board. */
@@ -190,6 +193,10 @@ export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, onOpenC
         {goal?.status === "paused" && <button type="button" className={styles.secondary} disabled={goalBusy} onClick={() => void changeGoal("resume")}>Resume goal</button>}
         {brief.state === "working" && turnId && onStop && <button type="button" className={styles.secondary} onClick={onStop}>Stop</button>}
         <button type="button" className={styles.secondary} onClick={() => onAsk(brief)}>Ask Butler about this</button>
+        {onRemove && !proposalActions && <>
+          <button type="button" className={styles.secondary} disabled={removing || brief.state === "working"} title={brief.state === "working" ? "Stop the response first" : "Archive this chat"} onClick={() => onRemove("archive")}><Archive size={13} aria-hidden="true" /> Archive</button>
+          <button type="button" className={styles.secondary} disabled={removing || brief.state === "working"} title={brief.state === "working" ? "Stop the response first" : "Delete this chat, its goal and transcript"} onClick={() => onRemove("delete")}><Trash2 size={13} aria-hidden="true" /> Delete</button>
+        </>}
       </div>
       {(note || goalNote) && <p className={styles.note} role="status">{note || goalNote}</p>}
     </header>

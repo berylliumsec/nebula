@@ -105,6 +105,10 @@ export function AppShell() {
       window.dispatchEvent(new Event("nebula:open-butler-oversight"));
       return;
     }
+    if (entry.target === "butler-board") {
+      navigate("/butler");
+      return;
+    }
     if (entry.target === "butler-checkins") {
       navigate("/butler?section=checkins");
       return;

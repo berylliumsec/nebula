@@ -509,10 +509,40 @@ export async function startProposedGoalChat(api: ApiClient, sessionId: string): 
 
 /** Cancel a chat Butler proposed: Core removes the draft chat and its goal. */
 export async function cancelProposedGoalChat(api: ApiClient, sessionId: string, sessionRevision: number | undefined): Promise<void> {
+  await deleteGoalChat(api, sessionId, sessionRevision);
+}
+
+/** Delete a whole goal chat (conversation, goal, transcript); Core refuses while a response or subagent runs. */
+export async function deleteGoalChat(api: ApiClient, sessionId: string, sessionRevision: number | undefined): Promise<void> {
   await api.request<void>(`chat-sessions/${encodeURIComponent(sessionId)}`, {
     method: "DELETE",
     headers: sessionRevision !== undefined ? { "If-Match": String(sessionRevision) } : undefined,
   });
+}
+
+export type BoardChatRemoval = "archive" | "delete";
+
+/** Archive or delete chosen board chats one Core action each; a chat Core refuses keeps its reason. */
+export async function removeBoardChats(
+  api: Pick<ApiClient, "request" | "setChatSessionArchived">,
+  items: Array<Pick<ButlerBoardItem, "sessionId" | "sessionRevision">>,
+  removal: BoardChatRemoval,
+  onProgress?: (done: number) => void,
+): Promise<{ removed: Set<string>; failed: Array<{ sessionId: string; error: string }> }> {
+  const removed = new Set<string>();
+  const failed: Array<{ sessionId: string; error: string }> = [];
+  let done = 0;
+  for (const item of items) {
+    try {
+      if (removal === "delete") await deleteGoalChat(api as ApiClient, item.sessionId, item.sessionRevision);
+      else await api.setChatSessionArchived(item.sessionId, true, item.sessionRevision);
+      removed.add(item.sessionId);
+    } catch (caught) { // diagnostic-expected: a refused archive or delete returns Core's reason to the board, which logs the batch's refusals
+      failed.push({ sessionId: item.sessionId, error: caught instanceof Error ? caught.message : `Core could not ${removal} the chat.` });
+    }
+    onProgress?.(++done);
+  }
+  return { removed, failed };
 }
 
 /** A goal chat Butler proposed or started, from its tool receipt. */
