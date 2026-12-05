@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .runtime_holds import routable
 from .project_hold_gate import ProjectHoldConflict, active_hold, held_detail
 from .async_utils import MaybeAsync, call_async
 
@@ -480,7 +481,7 @@ class MissionService:
         allow_cloud_tool_results = (
             allow_cloud_tool_results or profile.privacy.auto_share_tool_results
         )
-        if not profile.enabled:
+        if not routable(profile):
             raise MissionConfigurationError(
                 f"provider profile {clean_provider_id!r} is disabled"
             )

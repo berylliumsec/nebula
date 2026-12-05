@@ -1393,6 +1393,12 @@ export interface ModelDescriptor {
   expirationDate?: string | null;
 }
 
+/** An operator hold: the runtime stays configured, but Core routes no new work to it. */
+export interface RuntimeHold {
+  reason?: string;
+  placedAt: string;
+}
+
 export interface ProviderHealth {
   id: Identifier;
   revision: number;
@@ -1402,6 +1408,7 @@ export interface ProviderHealth {
   local: boolean;
   state: "healthy" | "degraded" | "offline" | "unconfigured" | "unchecked";
   enabled: boolean;
+  hold?: RuntimeHold;
   endpoint?: string;
   models: string[];
   availableModels?: string[];
@@ -2526,6 +2533,7 @@ export interface HarnessProfile {
   models: string[];
   modelOptions?: HarnessModelOptions[];
   enabled: boolean;
+  hold?: RuntimeHold;
   localOnly: boolean;
   permitsSensitiveData: boolean;
   /** Standing consent: send tool results without the per-turn prompt. */

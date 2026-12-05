@@ -8,6 +8,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Request, Response, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import func, literal, select
+from .runtime_holds import routable, unavailable_detail
 from .stored_entities import decode_stored
 from .project_hold_gate import is_held
 from .async_utils import cancel_and_join
@@ -430,8 +431,10 @@ class ChatQueueService:
                 else ProviderProfile,
                 expected_profile,
             )
-            if not profile.enabled:
-                raise HTTPException(409, "The selected runtime is disabled")
+            if not routable(profile):
+                raise HTTPException(
+                    409, unavailable_detail(profile, "The selected runtime")
+                )
             if request.backend == ChatBackend.HARNESS and any(
                 block.type != "text" for block in request.messages[0].content_blocks
             ):
@@ -610,7 +613,7 @@ class ChatQueueService:
             if request.backend == ChatBackend.HARNESS
             else request.provider_id,
         )
-        if not profile.enabled or not _authorization_unchanged(item, profile):
+        if not routable(profile) or not _authorization_unchanged(item, profile):
             raise ConflictError(
                 "Runtime configuration changed. Review and edit the follow-up before resuming"
             )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .runtime_holds import routable
 from .recovery_markers import (
     GOAL_CALLBACK_STALL,
     GOAL_PROVIDER_RETRY,
@@ -707,7 +708,7 @@ class ChatGoalService:
         """Build a provider draft for an ordinary create or an atomic handoff."""
 
         provider = await self.store.get(ProviderProfile, body.provider_id or "")
-        if not provider.enabled:
+        if not routable(provider):
             raise ConflictError("the selected provider is disabled")
         if provider.model_allowlist and body.model not in provider.model_allowlist:
             raise ConflictError(
@@ -878,7 +879,7 @@ class ChatGoalService:
             raise ConflictError("saved provider and model are missing")
         provider = await self.store.get(ProviderProfile, profile_id)
         if (
-            not provider.enabled
+            not routable(provider)
             or (provider.model_allowlist and model not in provider.model_allowlist)
             or not provider.tools_verified_for(model)
         ):

@@ -2521,12 +2521,27 @@ class OperatorProfile(Entity):
         return value.astimezone(timezone.utc) if value is not None else None
 
 
+class RuntimeHold(NebulaModel):
+    """An operator's hold on one provider or harness profile.
+
+    A held profile stays configured, signed in and health-probed, but Core
+    routes no new work to it: no chat turn, goal, subagent, failover, Butler
+    pick or scheduled run starts on it until the hold is released. Turns
+    already running finish.
+    """
+
+    reason: str | None = Field(default=None, max_length=500)
+    placed_at: datetime = Field(default_factory=utc_now)
+    placed_by: str | None = Field(default=None, max_length=200)
+
+
 class ProviderProfile(Entity):
     entity_kind: ClassVar[str] = "providers"
     name: str
     provider_type: str
     endpoint: str | None = None
     enabled: bool = True
+    hold: RuntimeHold | None = None
     is_local: bool = False
     secret_ref: str | None = None
     # OpenRouter account-credit checks require an administrative key that must
@@ -2732,6 +2747,7 @@ class HarnessProfile(Entity):
     default_model: str | None = Field(default=None, max_length=500)
     permission_mode: Literal["managed", "unrestricted"] = "managed"
     enabled: bool = True
+    hold: RuntimeHold | None = None
     privacy: ProviderPrivacy = Field(default_factory=ProviderPrivacy)
     capabilities: HarnessCapabilities = Field(default_factory=HarnessCapabilities)
     native_capabilities: HarnessNativeCapabilities = Field(
