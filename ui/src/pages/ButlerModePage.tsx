@@ -35,6 +35,7 @@ import { useButlerPanelBridge } from "../state/ButlerPanelBridge";
 import { useOptionalWorkbenchDrafts } from "../state/WorkbenchDraftContext";
 import type { ButlerBrief } from "../api/butlerBrief";
 // Loaded when first opened, so the board itself stays as light as before.
+const ProjectSnapshotPanel = lazy(() => import("../components/structured-result/ProjectSnapshotPanel").then((module) => ({ default: module.ProjectSnapshotPanel })));
 const ButlerChatBrief = lazy(() => import("./ButlerChatBrief").then((module) => ({ default: module.ButlerChatBrief })));
 const ButlerCodeSection = lazy(() => import("./ButlerCodeSection").then((module) => ({ default: module.ButlerCodeSection })));
 const ButlerCheckIns = lazy(() => import("../components/ButlerCheckIns").then((module) => ({ default: module.ButlerCheckIns })));
@@ -619,6 +620,7 @@ export function ButlerModePage() {
 
   // A chat's transcript opens over Butler mode; clicking outside returns to the board.
   const [popup, setPopup] = useState<{ sessionId: string; title: string; projectId: string }>();
+  const [snapshot, setSnapshot] = useState<{ projectId: string; projectName: string; sessionId: string; minimized: boolean }>();
   const openPopup = (sessionId: string, title: string, projectId: string) => setPopup({ sessionId, title, projectId });
 
   const decideAction = async (sessionId: string, actionId: string, decision: "approve" | "reject") => {
@@ -1365,6 +1367,7 @@ export function ButlerModePage() {
     onBack={closeBrief}
     onAsk={(value) => askAbout(briefItem ?? itemFromBrief(value))}
     onOpenChat={(projectId) => openPopup(briefId, briefItem?.title ?? "Chat", projectId)}
+    onOpenSnapshot={nativeShell ? undefined : (project) => setSnapshot({ projectId: project.id, projectName: project.name, sessionId: briefId, minimized: false })}
     onOpenTurn={(projectId) => openPopup(briefId, briefItem?.title ?? "Chat", projectId)}
     onOpenFile={nativeShell ? undefined : openFile}
     onDecide={(actionId, decision) => void decideAction(briefId, actionId, decision)}
@@ -1475,6 +1478,11 @@ export function ButlerModePage() {
       {leftColumn}
       {!boardHidden && <>{columns.middleHandle}{workspace}</>}
     </div>}
+    {snapshot && <Suspense fallback={null}><ProjectSnapshotPanel key={`${snapshot.projectId}:${snapshot.sessionId}`} projectId={snapshot.projectId} projectName={snapshot.projectName} sessionId={snapshot.sessionId}
+      minimized={snapshot.minimized}
+      onMinimize={() => setSnapshot((current) => current && { ...current, minimized: true })}
+      onRestore={() => setSnapshot((current) => current && { ...current, minimized: false })}
+      onClose={() => setSnapshot(undefined)} /></Suspense>}
     {popup && api && <Suspense fallback={null}><ButlerChatPopup api={api} sessionId={popup.sessionId} title={popup.title}
       live={allItems.some((item) => item.sessionId === popup.sessionId && (item.state === "working" || item.state === "waiting"))}
       onClose={() => setPopup(undefined)}

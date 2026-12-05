@@ -6,6 +6,9 @@ import { projectRoot, projectSurface, resourcePath } from "../../resourceRoutes"
 import { currentProjectWorkItem, type ProjectWorkItem, type ProjectWorkUpdate } from "../../projectWorkProgress";
 import { ProjectSummaryCards } from "../ProjectSummaryCards";
 import { useWorkspace, useWorkspaceMissions } from "../../state/WorkspaceContext";
+import type { ApiClient } from "../../api/client";
+import type { AgentRunSummary, ApprovalSummary, AssetSummary, FindingSummary } from "../../api/types";
+import { logCaughtDiagnostic } from "../../diagnostics";
 import { IconAction } from "../IconAction";
 import {
   arrowDirection,
@@ -85,11 +88,48 @@ export function currentSnapshotItem(items: SnapshotWorkItem[], sessionId?: strin
 
 export interface ProjectSnapshotPanelProps {
   projectId: string;
+  /** The project's name, where the opener knows it and Workspace has another project selected (Butler mode). */
+  projectName?: string;
   sessionId?: string;
   minimized: boolean;
   onMinimize: () => void;
   onRestore: () => void;
   onClose: () => void;
+}
+
+type ProjectSummary = { assets: AssetSummary[]; findings: FindingSummary[]; run?: AgentRunSummary; approvals: ApprovalSummary[] };
+
+/**
+ * Core's summary for a project Workspace has not selected. Butler mode shows
+ * chats from every project, and selecting one here would move Butler's scope.
+ */
+function useOtherProjectSummary(api: ApiClient | undefined, projectId: string, enabled: boolean): ProjectSummary | undefined {
+  const [summary, setSummary] = useState<ProjectSummary>();
+  useEffect(() => {
+    setSummary(undefined);
+    if (!enabled || !api) return;
+    const controller = new AbortController();
+    void Promise.allSettled([
+      api.listAssets(projectId, controller.signal),
+      api.listFindings(projectId, controller.signal),
+      api.listRuns(projectId, controller.signal),
+      api.listApprovals(projectId, controller.signal),
+    ]).then(([assets, findings, runs, approvals]) => {
+      if (controller.signal.aborted) return;
+      const failed = [assets, findings, runs, approvals].find((result) => result.status === "rejected");
+      // A collection Core could not read shows as empty; the dashboard reads it again.
+      if (failed) void logCaughtDiagnostic("interface.project_snapshot.summary_failed", "Project Snapshot could not read part of another project's summary.", (failed as PromiseRejectedResult).reason, "project_snapshot");
+      const runItems = runs.status === "fulfilled" ? runs.value.items : [];
+      setSummary({
+        assets: assets.status === "fulfilled" ? assets.value.items : [],
+        findings: findings.status === "fulfilled" ? findings.value.items : [],
+        run: runItems[runItems.length - 1],
+        approvals: approvals.status === "fulfilled" ? approvals.value.items : [],
+      });
+    });
+    return () => controller.abort();
+  }, [api, projectId, enabled]);
+  return summary;
 }
 
 /** The project dashboard summary beside the conversation, using Workspace's Core state. */
@@ -105,7 +145,7 @@ export function ProjectSnapshotPanel(props: ProjectSnapshotPanelProps) {
 }
 
 function FloatingProjectSnapshot({
-  projectId, sessionId, onMinimize, onClose, rect, onRect, sheet,
+  projectId, projectName, sessionId, onMinimize, onClose, rect, onRect, sheet,
 }: ProjectSnapshotPanelProps & {
   rect: ProjectSnapshotRect;
   onRect: (rect: ProjectSnapshotRect) => void;
@@ -114,8 +154,15 @@ function FloatingProjectSnapshot({
   const titleId = useId();
   const panel = useRef<HTMLElement>(null);
   const gesture = useRef<Gesture | undefined>(undefined);
-  const { api, engagement, assets, findings, approvals } = useWorkspace();
-  const { run } = useWorkspaceMissions();
+  const workspace = useWorkspace();
+  const { run: workspaceRun } = useWorkspaceMissions();
+  const { api, engagement } = workspace;
+  const selected = engagement?.id === projectId;
+  const other = useOtherProjectSummary(api, projectId, !selected);
+  const { assets, findings, approvals, run } = selected
+    ? { assets: workspace.assets, findings: workspace.findings, approvals: workspace.approvals, run: workspaceRun }
+    : other ?? { assets: [], findings: [], approvals: [], run: undefined };
+  const title = selected ? engagement?.name : projectName ?? workspace.engagements?.find((item) => item.id === projectId)?.name;
   const [currentWork, setCurrentWork] = useState<CurrentWork | null>(null);
   const [workLoading, setWorkLoading] = useState(true);
   const [workError, setWorkError] = useState<string>();
@@ -238,7 +285,7 @@ function FloatingProjectSnapshot({
       ><GripHorizontal size={18} aria-hidden="true" /></button>}
       <div className="project-snapshot-title">
         <h2 id={titleId}><LayoutDashboard size={14} aria-hidden="true" /> Project Snapshot</h2>
-        <small role="status">{engagement?.name ?? "Project status"}</small>
+        <small role="status">{title ?? "Project status"}</small>
       </div>
       <IconAction icon={Minimize2} label="Minimize Project Snapshot" title="Minimize Project Snapshot" onClick={onMinimize} />
       <IconAction icon={X} label="Close Project Snapshot" onClick={onClose} />
