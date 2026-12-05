@@ -1291,3 +1291,20 @@ async def test_settings_policy_refuses_a_concurrent_operator_edit(tmp_path):
 
 
 pytestmark = pytest.mark.anyio
+
+
+async def test_settings_api_reads_recent_chat_turn_timing(tmp_path):
+    store = NebulaStore(tmp_path / "core.db")
+    project = await store.create(Engagement(name="Selected"))
+    gateway = SettingsAssistantApi(create_app(store, auth_token="test-token"), "test-token")
+    schema = gateway.schema(path="diagnostics/performance/turns", method="GET")
+    assert schema["path"] == "/api/v1/diagnostics/performance/turns"
+
+    async def journey():
+        observed = await gateway.request(
+            project.id, method="GET", path="diagnostics/performance/turns"
+        )
+        assert observed["result"]["schema_version"] == "nebula.turn-timing-summary/v1"
+        assert observed["result"]["turns"] == 0
+
+    (await journey())

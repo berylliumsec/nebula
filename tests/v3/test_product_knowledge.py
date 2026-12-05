@@ -241,6 +241,15 @@ def test_product_search_finds_core_performance_telemetry(monkeypatch):
     assert "performance.json" in content
 
 
+def test_product_search_finds_chat_turn_time_breakdown(monkeypatch):
+    monkeypatch.setattr("nebula.v3.product_knowledge._dense_query", lambda _: None)
+    matches = search_product_knowledge(
+        "slow chat turn time to first token where did the time go model tools queued"
+    )
+    content = "\n".join(str(item["text"]) for item in matches)
+    assert "diagnostics/performance/turns" in content
+
+
 def test_product_search_finds_postgresql_migration_and_offline_cutover(monkeypatch):
     monkeypatch.setattr("nebula.v3.product_knowledge._dense_query", lambda _: None)
     for question in (

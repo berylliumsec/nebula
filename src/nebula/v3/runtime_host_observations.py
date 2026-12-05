@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 
 from fastapi import Depends, HTTPException, Query, Response
+from fastapi.responses import JSONResponse
 
 from .butler_instructions_management import butler_instructions_router
 from .diagnostic_requests import BrowserDiagnosticBatch, DiagnosticsSettingsRequest
@@ -25,6 +26,7 @@ from .memory_policy import (
 from .sandbox import SandboxUnavailable
 from .runtime_integration_effects import HOST_INTEGRATION_WRITES, HostIntegrationEffects
 from .runtime_usage import RuntimeUsageResponse, RuntimeUsageService
+from .turn_timing_reads import recent_turn_timings
 
 HOST_OBSERVATION_ROUTES = {
     ("GET", "/api/v1/host-cpu-budget"),
@@ -36,6 +38,8 @@ HOST_OBSERVATION_ROUTES = {
     ("PUT", "/api/v1/diagnostics/settings"),
     ("GET", "/api/v1/diagnostics/files"),
     ("GET", "/api/v1/diagnostics/errors"),
+    ("GET", "/api/v1/diagnostics/performance"),
+    ("GET", "/api/v1/diagnostics/performance/turns"),
     ("POST", "/api/v1/diagnostics/events"),
     ("GET", "/api/v1/butler/instructions"),
     ("PUT", "/api/v1/butler/instructions"),
@@ -241,6 +245,28 @@ class HostObservations:
             manager = self.manager()
             return await asyncio.to_thread(
                 lambda: {"files": manager.list_files(), "health": manager.status()}
+            )
+
+        @app.get("/api/v1/diagnostics/performance", dependencies=dependencies)
+        async def performance():
+            # This process's own timings; each project worker keeps its own.
+            snapshot = await asyncio.to_thread(
+                self.settings.store.database.performance.snapshot
+            )
+            return JSONResponse(
+                snapshot, headers={"Cache-Control": "private, no-store"}
+            )
+
+        @app.get("/api/v1/diagnostics/performance/turns", dependencies=dependencies)
+        async def turn_performance(
+            limit: int = Query(50, ge=1, le=200),
+            engagement_id: str | None = Query(None, max_length=200),
+        ):
+            summary = await recent_turn_timings(
+                self.settings.store, limit=limit, engagement_id=engagement_id
+            )
+            return JSONResponse(
+                summary, headers={"Cache-Control": "private, no-store"}
             )
 
         @app.get("/api/v1/diagnostics/errors", dependencies=dependencies)

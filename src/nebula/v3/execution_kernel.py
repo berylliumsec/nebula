@@ -647,6 +647,8 @@ from .terminal_history import (
     TerminalRecordingToolsUpdate,
 )
 from .runtime_platform import RuntimePlatform, RuntimePlatformError
+from .turn_timing import TurnTiming
+from .turn_timing_reads import chat_turn_timing, message_turn, recent_turn_timings
 from .tool_results import (
     ToolOutputAccessError,
     ToolOutputQueryError,
@@ -4121,6 +4123,22 @@ def create_execution_kernel(
         """Inspect bounded local timings, slow operations, and request breakdowns."""
         snapshot = await asyncio.to_thread(performance.snapshot)
         return JSONResponse(snapshot, headers={"Cache-Control": "private, no-store"})
+
+    @app.get(
+        f"{API_PREFIX}/diagnostics/performance/turns",
+        tags=["diagnostics"],
+        dependencies=[Depends(require_auth)],
+    )
+    async def get_turn_timing_summary(
+        limit: int = Query(default=50, ge=1, le=200),
+        engagement_id: str | None = Query(default=None, max_length=200),
+    ) -> JSONResponse:
+        """p50, p95, max and share of each part of the newest finished turns."""
+
+        summary = await recent_turn_timings(
+            store, limit=limit, engagement_id=engagement_id
+        )
+        return JSONResponse(summary, headers={"Cache-Control": "private, no-store"})
 
     @app.get(
         f"{API_PREFIX}/diagnostics/settings",
@@ -12018,6 +12036,21 @@ def create_execution_kernel(
             )
             for item in (await chat_service().list_turn_hook_executions(turn_id))
         ]
+
+    @app.get(
+        f"{API_PREFIX}/chat/sessions/{{session_id}}/messages/{{message_id}}/timing",
+        response_model=TurnTiming,
+        tags=["chat"],
+        dependencies=[Depends(require_auth)],
+    )
+    async def get_chat_message_turn_timing(
+        session_id: str, message_id: str
+    ) -> TurnTiming:
+        """Where the turn that wrote this answer spent its time."""
+
+        return await chat_turn_timing(
+            store, await message_turn(store, session_id, message_id)
+        )
 
     @app.get(
         f"{API_PREFIX}/chat/sessions/{{session_id}}/hooks",
