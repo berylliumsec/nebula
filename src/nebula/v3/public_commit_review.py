@@ -29,6 +29,7 @@ from typing import Any
 
 from pydantic import Field
 
+from .runtime_holds import routable
 from .butler_supervisor_policy import REVIEW_HARNESS_ENV
 from .domain import HarnessProfile, NebulaModel
 from .storage import NebulaStore, NotFoundError
@@ -153,7 +154,7 @@ async def review_public_commit(
         # diagnostic-expected: a deleted reviewer profile is reported to the guard, which asks the next one.
         return unavailable(f"{profile_id}: harness profile not found")
     label = f"{profile.name} ({profile_id})"
-    if not profile.enabled:
+    if not routable(profile):
         return unavailable(f"{label}: disabled")
     if not profile.privacy.local_only and not profile.privacy.permits_sensitive_data:
         return unavailable(f"{label}: not cleared for sensitive data")

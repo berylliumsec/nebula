@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from sqlalchemy import select
 
+from .runtime_holds import routable
 from .stored_entities import decode_stored
 from .chat_turn_headers import session_turn_headers
 from .database import EntityRow
@@ -545,7 +546,7 @@ class RuntimeSwitchService:
                     HarnessProfile, binding["harness_profile_id"]
                 )
                 if (
-                    not profile.enabled
+                    not routable(profile)
                     or binding["model"] not in profile.capabilities.models
                 ):
                     await self._review(

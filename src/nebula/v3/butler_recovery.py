@@ -6,6 +6,7 @@ project-scoped tools; it cannot turn an untrusted report into authority.
 
 from __future__ import annotations
 
+from .runtime_holds import routable
 from .async_utils import async_any
 
 import asyncio
@@ -946,7 +947,7 @@ class ButlerRecoveryAgent:
         eligible: list[HarnessProfile] = []
         async for profile in self.store.iter_readable_entities(HarnessProfile):
             if (
-                not profile.enabled
+                not routable(profile)
                 or profile.kind != preferred.kind
                 or model not in profile.capabilities.models
             ):
@@ -1427,11 +1428,11 @@ class ButlerRecoveryAgent:
         if backend == ChatBackend.HARNESS:
             profile = await self.store.get(HarnessProfile, profile_id)
             local = profile.privacy.local_only
-            available = profile.enabled and model in profile.capabilities.models
+            available = routable(profile) and model in profile.capabilities.models
         else:
             profile = await self.store.get(ProviderProfile, profile_id)
             local = profile.is_local
-            available = profile.enabled and profile.tools_verified_for(model)
+            available = routable(profile) and profile.tools_verified_for(model)
         if not available:
             raise ValueError("Butler's configured model is unavailable")
         if not local and not (
@@ -1523,7 +1524,7 @@ class ButlerRecoveryAgent:
                     "Butler's subagent runtime is not authorized for unattended tool results"
                 )
             if isinstance(child_profile, HarnessProfile) and (
-                not child_profile.enabled
+                not routable(child_profile)
                 or child_setting["model"] not in child_profile.capabilities.models
             ):
                 # Every start would be refused; check without delegation.

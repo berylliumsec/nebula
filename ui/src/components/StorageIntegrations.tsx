@@ -61,8 +61,8 @@ export function StorageIntegrations() {
   }, [sources, sourcesLoaded]);
 
   const runtimes = useMemo(() => [
-    ...providers.filter((item) => item.enabled).map((item) => ({ key: `provider:${item.id}`, name: item.name, models: item.models, defaultModel: item.effectiveDefaultModel ?? item.defaultModel })),
-    ...harnesses.filter((item) => item.enabled).map((item) => ({ key: `harness:${item.id}`, name: item.name, models: item.models, defaultModel: item.defaultModel })),
+    ...providers.filter((item) => item.enabled && !item.hold).map((item) => ({ key: `provider:${item.id}`, name: item.name, models: item.models, defaultModel: item.effectiveDefaultModel ?? item.defaultModel })),
+    ...harnesses.filter((item) => item.enabled && !item.hold).map((item) => ({ key: `harness:${item.id}`, name: item.name, models: item.models, defaultModel: item.defaultModel })),
   ], [providers, harnesses]);
   useEffect(() => {
     if (!runtime && runtimes.length) {

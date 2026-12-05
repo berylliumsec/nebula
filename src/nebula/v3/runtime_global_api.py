@@ -93,6 +93,11 @@ class RuntimeGlobalApi:
                 listing_capacity=capacity,
                 actor_id=authenticated,
             )
+        from .runtime_holds import runtime_holds_router
+
+        self.app.include_router(
+            runtime_holds_router(self.store, self.actor.get), prefix="/api/v1"
+        )
         # Mission runs are read-only here; every run action stays with the
         # project's execution owner.
         _register_crud_routes(

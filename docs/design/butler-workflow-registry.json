@@ -1357,12 +1357,13 @@
     },
     {
       "id": "providers.profile_lifecycle",
-      "entry_point": "Settings or Butler: discover, create, edit, enable, disable or delete a nonsecret provider profile",
+      "entry_point": "Settings or Butler: discover, create, edit, enable, disable or delete a nonsecret provider profile; hold or release so Core routes no new work to the profile",
       "ui_calls": [
         "ui/src/state/WorkspaceContext.tsx::createProvider",
         "ui/src/state/WorkspaceContext.tsx::updateProvider",
         "ui/src/state/WorkspaceContext.tsx::deleteProvider",
         "ui/src/state/WorkspaceContext.tsx::setProviderEnabled",
+        "ui/src/state/WorkspaceContext.tsx::setProviderHold",
         "ui/src/state/WorkspaceContext.tsx::listProviders",
         "ui/src/components/WorkbenchBrowser.tsx::listProviders"
       ],
@@ -1379,7 +1380,7 @@
     },
     {
       "id": "harnesses.profile_lifecycle",
-      "entry_point": "Settings or Butler: manage a constrained endpoint profile, or metadata of an existing trusted spawned harness",
+      "entry_point": "Settings or Butler: manage a constrained endpoint profile, or metadata of an existing trusted spawned harness; hold or release so Core routes no new work to the profile",
       "ui_calls": [
         "ui/src/components/HarnessSettings.tsx::createHarness",
         "ui/src/components/HarnessSettings.tsx::updateHarness",
@@ -1387,7 +1388,8 @@
         "ui/src/state/WorkspaceContext.tsx::listHarnesses",
         "ui/src/components/ButlerIssues.tsx::listHarnesses",
         "ui/src/components/PostToolAssistantSettings.tsx::listHarnesses",
-        "ui/src/components/WorkbenchBrowser.tsx::listHarnesses"
+        "ui/src/components/WorkbenchBrowser.tsx::listHarnesses",
+        "ui/src/components/HarnessSettings.tsx::setHarnessHold"
       ],
       "core_owner": "Core profile validator, revision guard, dependency-aware delete and exact resource GET",
       "butler": {
@@ -3666,7 +3668,7 @@
     },
     {
       "id": "host.cpu_budget",
-      "entry_point": "Settings → Setup → CPU budget, or an explicit Butler request to configure this Core host",
+      "entry_point": "Settings \u2192 Setup \u2192 CPU budget, or an explicit Butler request to configure this Core host",
       "ui_calls": [
         "ui/src/api/hostCpuBudget.ts::request::GET \"host-cpu-budget\"",
         "ui/src/api/hostCpuBudget.ts::request::\"PUT\" \"host-cpu-budget\""
@@ -3679,7 +3681,7 @@
       },
       "authority": "Explicit host CPU budget request; enabling/disabling additionally requires an explicit activation request. Use fresh host_id/expected_revision and enabled only when requested; omission preserves state. Core persists and reads back policy. Running requires observed live workers/affinity with executor_state=running and apply_state=applied; disabled requires zero workers. Resize/disable drains accepted PDF work.",
       "observed_result_test": "tests/v3/test_report_cpu_activation.py::test_butler_activates_and_reads_actual_running_then_disabled_workers",
-      "result": "One PDF worker pool shared across this host’s projects. Saving, starting, draining, running, failure and disabled states have distinct observed receipts; other hosts and external chat/tool/LLM/GPU execution are separate.",
+      "result": "One PDF worker pool shared across this host\u2019s projects. Saving, starting, draining, running, failure and disabled states have distinct observed receipts; other hosts and external chat/tool/LLM/GPU execution are separate.",
       "status": "supported"
     },
     {
@@ -4498,6 +4500,10 @@
     {
       "key": "ui/src/components/HarnessSettings.tsx::probeMcpServer",
       "count": 2
+    },
+    {
+      "key": "ui/src/components/HarnessSettings.tsx::setHarnessHold",
+      "count": 1
     },
     {
       "key": "ui/src/components/HarnessSettings.tsx::testHarnessTurn",
@@ -6269,6 +6275,10 @@
     },
     {
       "key": "ui/src/state/WorkspaceContext.tsx::setProviderEnabled",
+      "count": 1
+    },
+    {
+      "key": "ui/src/state/WorkspaceContext.tsx::setProviderHold",
       "count": 1
     },
     {

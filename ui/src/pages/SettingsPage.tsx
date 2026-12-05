@@ -126,6 +126,7 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
     addProvider,
     updateProvider,
     setProviderEnabled,
+    setProviderHold,
     deleteProvider,
     operatorProfiles,
     createOperatorProfile,
@@ -702,6 +703,19 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
     }
   };
 
+  const holdProvider = async (provider: ProviderHealth) => {
+    setProviderBusy(provider.id);
+    setProviderActionError(undefined);
+    try {
+      await setProviderHold(provider.id, !provider.hold);
+    } catch (error) {
+      void logCaughtDiagnostic("interface.settings_page.provider_hold_failed", "A provider hold could not be changed.", error, "settings_page");
+      setProviderActionError(error instanceof Error ? error.message : "Could not change the provider hold.");
+    } finally {
+      setProviderBusy(undefined);
+    }
+  };
+
   const removeProvider = async (provider: ProviderHealth) => {
     if (!await confirm({
       title: `Delete ${provider.name}?`,
@@ -971,7 +985,7 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
         <div className="section-heading"><div><h2>Model providers</h2><p>Models and capabilities</p></div><a className="button quiet" href="#usage-settings">Usage</a><ShowMeHow guide="provider-env-key" label="Keys from environment" /><button className="button primary" type="button" data-guide="add-provider" disabled={previewMode || providerCatalog.length === 0} onClick={openProviderDialog}><Plus size={16} /> Add provider</button></div>
         {providerActionError && <DiagnosticErrorNotice error={providerActionError} fallback="The provider operation could not be completed." />}
         {providers.length > 0 ? (
-          <div className="provider-grid">{providers.map((provider) => <ProviderHealthCard provider={provider} preview={previewMode} busy={providerBusy === provider.id} onRefresh={refreshProvider} onReverify={reverifyProvider} onEdit={openProviderEdit} onToggle={toggleProvider} onDelete={removeProvider} key={provider.id} />)}</div>
+          <div className="provider-grid">{providers.map((provider) => <ProviderHealthCard provider={provider} preview={previewMode} busy={providerBusy === provider.id} onRefresh={refreshProvider} onReverify={reverifyProvider} onEdit={openProviderEdit} onToggle={toggleProvider} onHold={holdProvider} onDelete={removeProvider} key={provider.id} />)}</div>
         ) : (
           <StandardEmptyState compact icon={<Server size={23} />} title="No provider profiles" explanation="Add a provider here, then choose its discovered model for chat or missions." />
         )}

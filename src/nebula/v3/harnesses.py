@@ -6,6 +6,7 @@ records contain only normalized, bounded events and credential-free snapshots.
 
 from __future__ import annotations
 
+from .runtime_holds import held, routable, unavailable_detail
 from .stored_entities import decode_stored
 from .async_utils import MaybeAsync
 
@@ -11242,8 +11243,8 @@ class HarnessRuntimeService:
         if self._closed:
             raise HarnessUnavailableError("harness runtime is shut down")
         profile = await self.store.get(HarnessProfile, profile_id)
-        if not profile.enabled:
-            raise HarnessConfigurationError(f"harness {profile.id!r} is disabled")
+        if not routable(profile):
+            raise HarnessConfigurationError(unavailable_detail(profile))
         if core_plan_isolated and profile.kind != HarnessKind.GROK_ACP:
             raise HarnessConfigurationError(
                 "Core plan isolation is available only for Grok chat sessions"
@@ -12507,6 +12508,10 @@ class HarnessRuntimeService:
             await self.store.get(Engagement, engagement_id)
         ).workspace_path
         profile = await self.store.get(HarnessProfile, profile_id)
+        if held(profile):
+            # An open session would otherwise keep taking turns on a held
+            # harness until it rolled over.
+            raise HarnessConfigurationError(unavailable_detail(profile))
         from .chat_agent_messages import resolve_agent_messaging_choice
 
         saved_chat = (

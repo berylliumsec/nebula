@@ -135,6 +135,7 @@ interface WorkspaceContextValue {
   addProvider: (request: ProviderCreateRequest) => Promise<void>;
   updateProvider: (id: string, request: ProviderUpdateRequest) => Promise<ProviderHealth>;
   setProviderEnabled: (id: string, enabled: boolean, expectedRevision: number) => Promise<ProviderHealth>;
+  setProviderHold: (id: string, held: boolean, reason?: string) => Promise<ProviderHealth>;
   deleteProvider: (id: string, expectedRevision: number) => Promise<void>;
   selectEngagement: (id: string) => void;
   createEngagement: (request: EngagementCreateRequest, options?: { select?: boolean }) => Promise<EngagementSummary>;
@@ -989,6 +990,15 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
     return updated;
   }, [api, coreState]);
 
+  const setProviderHold = useCallback(async (id: string, held: boolean, reason?: string) => {
+    if (coreState !== "online" || !api) {
+      throw new Error("Nebula Core must be online to change a provider.");
+    }
+    const updated = await api.setProviderHold(id, held, reason);
+    setProviders((current) => current.map((provider) => provider.id === id ? providerWithDiscoveredModels(provider, updated) : provider));
+    return updated;
+  }, [api, coreState]);
+
   const deleteProvider = useCallback(async (id: string, expectedRevision: number) => {
     if (coreState !== "online" || !api) {
       throw new Error("Nebula Core must be online to delete a provider.");
@@ -1339,6 +1349,7 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
       addProvider,
       updateProvider,
       setProviderEnabled,
+      setProviderHold,
       deleteProvider,
       selectEngagement,
       createEngagement,
@@ -1409,6 +1420,7 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
       addProvider,
       updateProvider,
       setProviderEnabled,
+      setProviderHold,
       deleteProvider,
       selectEngagement,
       createEngagement,

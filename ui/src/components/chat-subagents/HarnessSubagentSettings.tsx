@@ -28,7 +28,7 @@ interface HarnessSubagentSettingsProps {
 
 /** Providers a harness chat can hand project work to. */
 export function subagentProviders(providers: ProviderHealth[]): ProviderHealth[] {
-  return providers.filter((provider) => provider.enabled && (provider.local || provider.permitsSensitiveData));
+  return providers.filter((provider) => provider.enabled && !provider.hold && (provider.local || provider.permitsSensitiveData));
 }
 
 function providerModels(provider: ProviderHealth | undefined, current: string): string[] {
@@ -55,7 +55,7 @@ export function defaultSubagentChoice(providers: ProviderHealth[]): Pick<Harness
  */
 export function HarnessSubagentSettings({ providers, harnesses = [], choice, harnessName, disabled = false, onChange }: HarnessSubagentSettingsProps) {
   const eligible = subagentProviders(providers);
-  const eligibleHarnesses = harnesses.filter((item) => item.enabled && (item.localOnly || item.permitsSensitiveData));
+  const eligibleHarnesses = harnesses.filter((item) => item.enabled && !item.hold && (item.localOnly || item.permitsSensitiveData));
   const childHarness = eligibleHarnesses.find((item) => item.id === choice.harnessId);
   const provider = eligible.find((item) => item.id === choice.providerId);
   const models = childHarness

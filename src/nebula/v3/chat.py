@@ -6,6 +6,7 @@ but can never supply or broaden capabilities.
 
 from __future__ import annotations
 
+from .runtime_holds import routable, unavailable_detail
 from .stored_entities import decode_stored
 import os
 
@@ -7196,10 +7197,8 @@ class ChatService:
                 "harness chat requests must be dispatched through HarnessRuntimeService"
             )
         profile = await self.store.get(ProviderProfile, request.provider_id)
-        if not profile.enabled:
-            raise ChatConfigurationError(
-                f"provider {request.provider_id!r} is disabled"
-            )
+        if not routable(profile):
+            raise ChatConfigurationError(unavailable_detail(profile))
         provider = self.provider_factory(profile)
 
         session: ChatSession | None = None
@@ -15975,8 +15974,10 @@ class ChatService:
         if turn.provider_profile_id is None:
             raise ChatConfigurationError("chat turn no longer identifies a provider")
         profile = await self.store.get(ProviderProfile, turn.provider_profile_id)
-        if not profile.enabled:
-            raise ChatConfigurationError("the chat provider is no longer enabled")
+        if not routable(profile):
+            raise ChatConfigurationError(
+                unavailable_detail(profile, "the chat provider")
+            )
         provider = self.provider_factory(profile)
         # The write-once request values live beside the turn row.
         snapshot = await resolve_request_snapshot(
@@ -18503,7 +18504,7 @@ class ChatService:
         reason = await self.runtime_switcher.reason(session)
         current["activation"] = "after_active_work" if reason else "immediate"
         current["activation_reason"] = reason
-        if not profile.enabled:
+        if not routable(profile):
             return ChatRuntimeSwitchPreflight(
                 **current,
                 compatible=False,
@@ -19438,7 +19439,7 @@ class ChatService:
             # The operator switched runtime for the next turn.
             return None, "runtime_changed"
         profile = await self.store.get(ProviderProfile, profile_id)
-        if not profile.enabled:
+        if not routable(profile):
             return None, "provider_disabled"
         messages = await self._session_messages(session)
         if not messages:

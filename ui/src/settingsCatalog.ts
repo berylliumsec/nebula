@@ -144,11 +144,11 @@ export const settingCatalog: SettingCatalogEntry[] = [
   {
     id: "settings.providers",
     label: "Model providers",
-    description: "Add model providers, including OpenAI API keys and optional Daybreak Blue access, then discover models and verify capabilities",
+    description: "Add model providers, including OpenAI API keys and optional Daybreak Blue access, then discover models and verify capabilities. Hold a provider to stop routing new work to it without removing it",
     category: "Models",
     scope: "Workspace",
     target: "provider-settings",
-    keywords: ["provider", "model", "models", "openai", "openai api", "daybreak", "daybreak blue", "cyber access", "anthropic", "gemini", "ollama", "vllm", "credential", "api key", "api keys"],
+    keywords: ["provider", "model", "models", "openai", "openai api", "daybreak", "daybreak blue", "cyber access", "anthropic", "gemini", "ollama", "vllm", "credential", "api key", "api keys", "hold provider", "pause provider", "provider hold", "stop routing", "no routing", "release hold"],
   },
   {
     id: "settings.skills",
@@ -207,11 +207,11 @@ export const settingCatalog: SettingCatalogEntry[] = [
   {
     id: "settings.harnesses",
     label: "Assistant harnesses",
-    description: "Configure assistant harnesses, independent provider or harness subagents, project lifecycle guards and optional task plans. Core goals follow the selected runtime in the same chat at a safe turn boundary; paused and blocked goals keep their state",
+    description: "Configure assistant harnesses, hold a harness so no new work is routed to it, independent provider or harness subagents, project lifecycle guards and optional task plans. Core goals follow the selected runtime in the same chat at a safe turn boundary; paused and blocked goals keep their state",
     category: "Automation",
     scope: "Workspace",
     target: "harness-settings",
-    keywords: ["harness", "codex", "grok", "claude", "claude agent sdk", "claude code", "add claude", "unrestricted host access", "claude bypass permissions", "harness permissions", "provider", "assistant", "steer", "interrupt", "capabilities", "plan before acting", "ask for a plan", "advisory plan", "share plan", "main agent planning", "subagent plan", "mixed runtimes", "lifecycle hooks", "guarded workers", "plan only", "safe handoff", "provider goal", "main agent switch", "pending runtime switch", "harness to provider", "goal resume", "clone goal", "copy goal to a new chat", "rerun a goal in a new chat", "goal closure review", "hold completion for review", "approve goal completion", "send goal back", "test turn", "external session", "import session history", "standing instructions", "instruction updates", "compaction", "reconnect"],
+    keywords: ["harness", "codex", "grok", "claude", "claude agent sdk", "claude code", "add claude", "unrestricted host access", "claude bypass permissions", "harness permissions", "provider", "assistant", "steer", "interrupt", "capabilities", "plan before acting", "ask for a plan", "advisory plan", "share plan", "main agent planning", "subagent plan", "mixed runtimes", "lifecycle hooks", "guarded workers", "plan only", "safe handoff", "provider goal", "main agent switch", "pending runtime switch", "harness to provider", "goal resume", "clone goal", "copy goal to a new chat", "rerun a goal in a new chat", "goal closure review", "hold completion for review", "approve goal completion", "send goal back", "test turn", "external session", "import session history", "standing instructions", "instruction updates", "compaction", "reconnect", "hold harness", "pause harness", "harness hold", "stop routing", "release hold"],
   },
   {
     id: "settings.mcp",

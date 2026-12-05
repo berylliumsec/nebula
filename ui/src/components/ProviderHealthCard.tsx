@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Activity, Cloud, Cpu, KeyRound, Laptop, Pencil, Power, RefreshCw, ShieldCheck, Trash2 } from "lucide-react";
+import { Activity, Cloud, Cpu, KeyRound, Laptop, Pause, Pencil, Play, Power, RefreshCw, ShieldCheck, Trash2 } from "lucide-react";
 import { providerVerificationModel } from "../api/providerCapabilities";
 import type { ProviderHealth } from "../api/types";
 
@@ -11,10 +11,12 @@ interface ProviderHealthCardProps {
   onReverify?: (id: string) => Promise<void>;
   onEdit?: (provider: ProviderHealth) => void;
   onToggle?: (provider: ProviderHealth) => Promise<void>;
+  /** Places or releases a hold: a held provider stays configured but receives no new work. */
+  onHold?: (provider: ProviderHealth) => Promise<void>;
   onDelete?: (provider: ProviderHealth) => Promise<void>;
 }
 
-export function ProviderHealthCard({ provider, preview = false, busy = false, onRefresh, onReverify, onEdit, onToggle, onDelete }: ProviderHealthCardProps) {
+export function ProviderHealthCard({ provider, preview = false, busy = false, onRefresh, onReverify, onEdit, onToggle, onHold, onDelete }: ProviderHealthCardProps) {
   const [refreshing, setRefreshing] = useState(false);
   const KindIcon = provider.kind === "local" ? Laptop : provider.kind === "gateway" ? Cpu : Cloud;
   const verificationModel = providerVerificationModel(provider);
@@ -38,9 +40,13 @@ export function ProviderHealthCard({ provider, preview = false, busy = false, on
           <h3 title={provider.name}>{provider.name}</h3>
           <p>{provider.kind === "local" ? "Local inference" : provider.kind}</p>
         </div>
-        <span className={`health-label ${provider.state}`}>
-          <span aria-hidden="true" /> {provider.state}
-        </span>
+        {provider.hold && provider.enabled
+          ? <span className="health-label degraded" title={provider.hold.reason}>
+              <span aria-hidden="true" /> on hold
+            </span>
+          : <span className={`health-label ${provider.state}`}>
+              <span aria-hidden="true" /> {provider.state}
+            </span>}
       </div>
       <div className="provider-metrics">
         <span>
@@ -70,6 +76,7 @@ export function ProviderHealthCard({ provider, preview = false, busy = false, on
               : "Configure a model to verify tool calling."}
       </p>
       {provider.message && <p className="provider-message">{provider.message}</p>}
+      {provider.hold && <p className="provider-message" role="status">On hold since {new Date(provider.hold.placedAt).toLocaleString()}{provider.hold.reason ? `: ${provider.hold.reason}` : ""}. No new work is routed here.</p>}
       <footer>
         <span>
           {provider.state === "unconfigured" ? <KeyRound size={14} /> : <Activity size={14} />}
@@ -82,6 +89,7 @@ export function ProviderHealthCard({ provider, preview = false, busy = false, on
         <div className="provider-card-actions">
           <button className="icon-button subtle" type="button" title={verificationModel ? `Verify tool calling for ${verificationModel}` : "Discover or configure a model before verification"} aria-label={`Reverify ${provider.name} tool calling`} disabled={!onReverify || preview || busy || !provider.enabled || !verificationModel} onClick={() => void onReverify?.(provider.id)}><ShieldCheck size={14} aria-hidden="true" /></button>
           <button className="icon-button subtle" type="button" aria-label={`Edit ${provider.name}`} disabled={!onEdit || preview || busy} onClick={() => onEdit?.(provider)}><Pencil size={14} aria-hidden="true" /></button>
+          <button className="icon-button subtle" type="button" title={provider.hold ? "Release hold" : "Hold: route no new work here"} aria-label={`${provider.hold ? "Release hold on" : "Hold"} ${provider.name}`} aria-pressed={Boolean(provider.hold)} disabled={!onHold || preview || busy} onClick={() => void onHold?.(provider)}>{provider.hold ? <Play size={14} aria-hidden="true" /> : <Pause size={14} aria-hidden="true" />}</button>
           <button className="icon-button subtle" type="button" aria-label={`${provider.enabled ? "Disable" : "Enable"} ${provider.name}`} disabled={!onToggle || preview || busy} onClick={() => void onToggle?.(provider)}><Power size={14} aria-hidden="true" /></button>
           <button className="icon-button subtle" type="button" aria-label={`Delete ${provider.name}`} disabled={!onDelete || preview || busy} onClick={() => void onDelete?.(provider)}><Trash2 size={14} aria-hidden="true" /></button>
           <button

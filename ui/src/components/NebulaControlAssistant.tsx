@@ -573,8 +573,8 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
     : runtime;
   const runtimeKey = (value: { kind: string; id: string; model: string } | undefined) => value ? `${value.kind}\u0000${value.id}\u0000${value.model}` : "";
   const runtimeChoices = [
-    ...providers.filter((item) => item.enabled && item.models.length).flatMap((item) => item.models.map((model) => ({ kind: "provider" as const, id: item.id, model, label: `${item.name} · ${model}` }))),
-    ...harnesses.filter((item) => item.enabled).flatMap((item) => (item.models.length ? item.models : item.defaultModel ? [item.defaultModel] : []).map((model) => ({ kind: "harness" as const, id: item.id, model, label: `${item.name} · ${model}` }))),
+    ...providers.filter((item) => item.enabled && !item.hold && item.models.length).flatMap((item) => item.models.map((model) => ({ kind: "provider" as const, id: item.id, model, label: `${item.name} · ${model}` }))),
+    ...harnesses.filter((item) => item.enabled && !item.hold).flatMap((item) => (item.models.length ? item.models : item.defaultModel ? [item.defaultModel] : []).map((model) => ({ kind: "harness" as const, id: item.id, model, label: `${item.name} · ${model}` }))),
   ];
   const draftRuntime = runtimeDraft ? runtimeChoices.find((item) => runtimeKey(item) === runtimeDraft) : undefined;
   const selectedSettingsRuntime = draftRuntime ?? savedSettingsRuntime;

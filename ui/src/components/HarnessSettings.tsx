@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { Bot, FileUp, Network, Pencil, Plus, RefreshCw, ShieldAlert, Trash2, X } from "lucide-react";
+import { Bot, FileUp, Network, Pause, Pencil, Play, Plus, RefreshCw, ShieldAlert, Trash2, X } from "lucide-react";
 import type { HarnessNativeCapabilities, HarnessProfile, McpImportReport, McpServerProfile } from "../api/types";
 import { useCredentialVault, vaultUnavailableNote } from "../hooks/useCredentialVault";
 import { useWorkspace } from "../state/WorkspaceContext";
@@ -398,6 +398,18 @@ export function HarnessSettings() {
     } finally { setBusy(undefined); }
   };
 
+  const holdHarness = async (profile: HarnessProfile) => {
+    if (!api) return;
+    setBusy(profile.id);
+    try {
+      await api.setHarnessHold(profile.id, !profile.hold);
+      await reload();
+    } catch (actionError) {
+      void logCaughtDiagnostic("interface.harness_settings.hold_failed", "A harness hold could not be changed.", actionError, "harness_settings");
+      setError(actionError instanceof Error ? actionError.message : "Harness hold failed.");
+    } finally { setBusy(undefined); }
+  };
+
   const updateServer = async (server: McpServerProfile, changes: Record<string, unknown>) => {
     if (!api) return;
     setBusy(server.id);
@@ -441,7 +453,8 @@ export function HarnessSettings() {
       {catalogError && <div role="status"><p>{catalogError}</p><button className="button quiet" type="button" onClick={() => void reload()}>Retry catalogs</button></div>}
       {error && <DiagnosticErrorNotice error={error} fallback="The operation could not be completed." />}
       {harnesses.length ? <div className="provider-grid">{harnesses.map((profile) => <article className="panel provider-card integration-card harness-settings-card" key={profile.id}>
-        <header className="integration-card-heading"><span className={`status-dot ${profile.enabled ? profile.healthy ? "healthy" : "warning" : "unavailable"}`} /><div><small>{harnessVendorLabel(profile.kind)}</small><h3>{profile.name}</h3></div></header>
+        <header className="integration-card-heading"><span className={`status-dot ${profile.enabled ? profile.healthy && !profile.hold ? "healthy" : "warning" : "unavailable"}`} /><div><small>{harnessVendorLabel(profile.kind)}{profile.hold ? " · On hold" : ""}</small><h3>{profile.name}</h3></div></header>
+        {profile.hold && <p className="integration-card-summary" role="status">On hold since {new Date(profile.hold.placedAt).toLocaleString()}{profile.hold.reason ? `: ${profile.hold.reason}` : ""}. No new work is routed here.</p>}
         <p className="integration-card-summary">{profile.detail ?? `${profile.connectionMode} · ${profile.transport}${profile.transport === "websocket" ? " · experimental" : ""}`}</p>
         <p className="integration-card-summary" role="status">Sign-in: {profile.authenticationState ?? "unverified"} · Session: {profile.sessionState ?? "unverified"} · Model turn: {profile.turnState ?? "unverified"}{profile.lastSuccessfulTurnAt ? ` · Last success ${new Date(profile.lastSuccessfulTurnAt).toLocaleString()}` : ""}{profile.lastTurnFailureReason ? ` · ${profile.lastTurnFailureReason.replaceAll("_", " ")}` : ""}</p>
         {!!profile.exercisedCapabilities?.length && <p className="integration-card-summary">Verified in use: {profile.exercisedCapabilities.map(item => item.replaceAll("_", " ")).join(", ")}.</p>}
@@ -455,7 +468,7 @@ export function HarnessSettings() {
           <label className="provider-consent"><input type="checkbox" checked={profile.nativeCapabilities.skills} disabled={busy === profile.id} onChange={(event) => void updateNativeCapabilities(profile, { skills: event.target.checked })} /><span><strong>Installed skills</strong><small>Expose already-installed vendor skills.</small></span></label>
           <label className="provider-consent"><input type="checkbox" checked={profile.nativeCapabilities.subagents} disabled={busy === profile.id} onChange={(event) => void updateNativeCapabilities(profile, { subagents: event.target.checked })} /><span><strong>Subagents</strong><small>Delegated analysis in the bounded session.</small></span></label>
         </details>
-        <footer><button className="button quiet" type="button" disabled={busy === profile.id} onClick={() => { setBusy(profile.id); void checkSavedHarness(profile).finally(() => setBusy(undefined)); }}><RefreshCw className={busy === profile.id ? "spin" : undefined} size={14} /> Check</button><button className="button quiet" type="button" title="Runs a small real model turn and uses provider quota" disabled={busy === profile.id || !profile.enabled} onClick={() => void testSavedHarness(profile)}>Test turn</button><div className="integration-card-actions"><button className="icon-button subtle" aria-label={`Edit ${profile.name}`} title="Edit harness" type="button" onClick={() => openHarness(profile)}><Pencil size={14} /></button><button className="button quiet" type="button" disabled={busy === profile.id} onClick={() => void updateHarness(profile, { enabled: !profile.enabled })}>{profile.enabled ? "Disable" : "Enable"}</button><button className="icon-button subtle" aria-label={`Delete ${profile.name}`} title="Delete harness" type="button" disabled={busy === profile.id} onClick={() => void removeHarness(profile)}><Trash2 size={14} /></button></div></footer>
+        <footer><button className="button quiet" type="button" disabled={busy === profile.id} onClick={() => { setBusy(profile.id); void checkSavedHarness(profile).finally(() => setBusy(undefined)); }}><RefreshCw className={busy === profile.id ? "spin" : undefined} size={14} /> Check</button><button className="button quiet" type="button" title="Runs a small real model turn and uses provider quota" disabled={busy === profile.id || !profile.enabled} onClick={() => void testSavedHarness(profile)}>Test turn</button><div className="integration-card-actions"><button className="icon-button subtle" aria-label={`Edit ${profile.name}`} title="Edit harness" type="button" onClick={() => openHarness(profile)}><Pencil size={14} /></button><button className="icon-button subtle" type="button" title={profile.hold ? "Release hold" : "Hold: route no new work here"} aria-label={`${profile.hold ? "Release hold on" : "Hold"} ${profile.name}`} aria-pressed={Boolean(profile.hold)} disabled={busy === profile.id} onClick={() => void holdHarness(profile)}>{profile.hold ? <Play size={14} /> : <Pause size={14} />}</button><button className="button quiet" type="button" disabled={busy === profile.id} onClick={() => void updateHarness(profile, { enabled: !profile.enabled })}>{profile.enabled ? "Disable" : "Enable"}</button><button className="icon-button subtle" aria-label={`Delete ${profile.name}`} title="Delete harness" type="button" disabled={busy === profile.id} onClick={() => void removeHarness(profile)}><Trash2 size={14} /></button></div></footer>
         {busy === profile.id && <p role="status" className="integration-card-summary">Working on this harness…</p>}
         {deleteError?.id === profile.id && <div role="alert" className="integration-card-summary"><p>{deleteError.message}</p><button className="button quiet" type="button" onClick={() => void removeHarness(profile)}>Retry delete</button></div>}
       </article>)}</div> : <div className="empty-state compact"><Bot size={23} /><strong>No agent harnesses</strong><p>Add Codex, Grok or Claude when you want vendor-managed sessions.</p></div>}

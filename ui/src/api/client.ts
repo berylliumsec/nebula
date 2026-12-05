@@ -151,6 +151,7 @@ import type {
   ProviderCatalogEntry,
   ProviderCreateRequest,
   ProviderHealth,
+  RuntimeHold,
   OpenRouterCreditSnapshot,
   RuntimeUsageResponse,
   ProviderRuntimeHealth,
@@ -985,6 +986,7 @@ interface WireProvider extends WireEntity {
   provider_type: string;
   endpoint?: string | null;
   enabled?: boolean;
+  hold?: WireRuntimeHold | null;
   is_local?: boolean;
   secret_ref?: string | null;
   openrouter_management_secret_ref?: string | null;
@@ -1400,6 +1402,15 @@ interface WireChatSession extends WireEntity {
   metadata?: JsonObject;
 }
 
+interface WireRuntimeHold {
+  reason?: string | null;
+  placed_at: string;
+}
+
+function mapRuntimeHold(value: WireRuntimeHold | null | undefined): RuntimeHold | undefined {
+  return value ? { reason: value.reason ?? undefined, placedAt: value.placed_at } : undefined;
+}
+
 interface WireHarnessProfile extends WireEntity {
   name: string;
   kind: HarnessProfile["kind"];
@@ -1413,6 +1424,7 @@ interface WireHarnessProfile extends WireEntity {
   default_model?: string | null;
   permission_mode?: HarnessProfile["permissionMode"];
   enabled: boolean;
+  hold?: WireRuntimeHold | null;
   privacy?: {
     local_only?: boolean;
     permits_sensitive_data?: boolean;
@@ -2677,6 +2689,7 @@ function mapProvider(value: WireProvider): ProviderHealth {
     local: value.is_local === true,
     state,
     enabled: value.enabled !== false,
+    hold: mapRuntimeHold(value.hold),
     endpoint: value.endpoint ?? undefined,
     // A stored profile carries no runtime catalog, so the allowed models stand in
     // until a health check discovers the real list. Folding one of these records
@@ -3751,6 +3764,7 @@ function mapHarnessProfile(value: WireHarnessProfile): HarnessProfile {
     secretRef: value.secret_ref ?? undefined,
     defaultModel: value.default_model ?? undefined,
     permissionMode: value.permission_mode === "unrestricted" ? "unrestricted" : "managed",
+    hold: mapRuntimeHold(value.hold),
     authenticationState: value.capabilities?.authentication_state ?? "unverified",
     sessionState: value.capabilities?.session_state ?? "unverified",
     turnState: value.capabilities?.turn_state ?? "unverified",
@@ -8351,6 +8365,27 @@ export class ApiClient {
         expected_revision: expectedRevision,
       }),
     }).then(mapProvider);
+  }
+
+  /** Hold or release a provider or harness: a held runtime receives no new work. */
+  setRuntimeHold(
+    kind: "providers" | "harnesses",
+    id: string,
+    held: boolean,
+    reason?: string,
+  ): Promise<WireProvider | WireHarnessProfile> {
+    return this.request<WireProvider | WireHarnessProfile>(`${kind}/${encodeURIComponent(id)}/hold`, {
+      method: held ? "POST" : "DELETE",
+      ...(held ? { body: JSON.stringify({ reason: reason?.trim() || null }) } : {}),
+    });
+  }
+
+  setProviderHold(id: string, held: boolean, reason?: string): Promise<ProviderHealth> {
+    return this.setRuntimeHold("providers", id, held, reason).then((value) => mapProvider(value as WireProvider));
+  }
+
+  setHarnessHold(id: string, held: boolean, reason?: string): Promise<HarnessProfile> {
+    return this.setRuntimeHold("harnesses", id, held, reason).then((value) => mapHarnessProfile(value as WireHarnessProfile));
   }
 
   async deleteProvider(id: string, expectedRevision: number): Promise<void> {

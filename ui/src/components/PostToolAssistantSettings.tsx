@@ -81,8 +81,8 @@ export function PostToolAssistantSettings({ api, engagementId, providers, previe
     return () => window.removeEventListener(PROJECT_DATA_CHANGED_EVENT, changed);
   }, [engagementId]);
 
-  const enabledProviders = providers.filter((item) => item.enabled);
-  const enabledHarnesses = harnesses.filter((item) => item.enabled);
+  const enabledProviders = providers.filter((item) => item.enabled && !item.hold);
+  const enabledHarnesses = harnesses.filter((item) => item.enabled && !item.hold);
   const selectedProvider = config.backendKind === "provider"
     ? enabledProviders.find((item) => item.id === config.providerId)
     : undefined;

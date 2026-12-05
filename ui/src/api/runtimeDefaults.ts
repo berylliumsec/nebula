@@ -1,8 +1,8 @@
 import type { HarnessProfile, ProviderHealth } from "./types";
 
-type ProviderCandidate = Pick<ProviderHealth, "defaultModel" | "effectiveDefaultModel" | "enabled" | "id" | "models" | "state">;
+type ProviderCandidate = Pick<ProviderHealth, "defaultModel" | "effectiveDefaultModel" | "enabled" | "hold" | "id" | "models" | "state">;
 type ProviderModelCandidate = Pick<ProviderHealth, "defaultModel" | "effectiveDefaultModel" | "models">;
-type HarnessCandidate = Pick<HarnessProfile, "enabled" | "healthy" | "id" | "models" | "defaultModel">;
+type HarnessCandidate = Pick<HarnessProfile, "enabled" | "hold" | "healthy" | "id" | "models" | "defaultModel">;
 
 export type DefaultModelRuntime =
   | { kind: "harness"; id: string; model: string }
@@ -34,7 +34,7 @@ export function defaultModelRuntime(
 ): DefaultModelRuntime | undefined {
   for (const harness of harnesses) {
     const model = harness.defaultModel?.trim() || firstModel(harness.models);
-    if (harness.enabled && harness.healthy && model) {
+    if (harness.enabled && !harness.hold && harness.healthy && model) {
       return { kind: "harness", id: harness.id, model };
     }
   }
@@ -43,6 +43,7 @@ export function defaultModelRuntime(
     const model = providerDefaultModel(provider);
     if (
       provider.enabled
+      && !provider.hold
       && (provider.state === "healthy" || provider.state === "unchecked")
       && model
     ) {

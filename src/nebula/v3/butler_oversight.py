@@ -19,6 +19,7 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException
 from pydantic import Field, field_validator, model_validator
 
+from .runtime_holds import routable
 from .stored_entities import decode_stored
 from .project_hold_gate import is_held
 from .database import EntityRow
@@ -1658,7 +1659,7 @@ def butler_router(service: ButlerOversightService) -> APIRouter:
                 harness_profile = await service.store.get(
                     HarnessProfile, quota.harness_profile_id
                 )
-                available = harness_profile.enabled
+                available = routable(harness_profile)
             except NotFoundError:
                 # diagnostic-expected: a removed harness is shown as unavailable.
                 harness_profile = None

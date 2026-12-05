@@ -12305,6 +12305,13 @@ def create_execution_kernel(
         prefix=API_PREFIX,
         dependencies=[Depends(require_auth)],
     )
+    from .runtime_holds import runtime_holds_router
+
+    app.include_router(
+        runtime_holds_router(store),
+        prefix=API_PREFIX,
+        dependencies=[Depends(require_auth)],
+    )
 
     app.include_router(
         goals_router(

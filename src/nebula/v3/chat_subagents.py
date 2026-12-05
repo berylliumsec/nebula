@@ -41,6 +41,7 @@ received is handed to it at the start of its next turn.
 
 from __future__ import annotations
 
+from .runtime_holds import routable, unavailable_detail
 from .async_utils import MaybeAsync, call_async
 
 from .async_utils import async_done_callback
@@ -3955,9 +3956,9 @@ class SubagentService:
                 raise ChatConfigurationError(
                     f"subagent harness {harness_profile_id!r} does not exist"
                 ) from exc
-            if not profile.enabled:
+            if not routable(profile):
                 raise ChatConfigurationError(
-                    f"subagent harness {profile.name!r} is disabled"
+                    unavailable_detail(profile, f"subagent harness {profile.name!r}")
                 )
             if not model or (
                 profile.capabilities.models and model not in profile.capabilities.models
@@ -4002,9 +4003,11 @@ class SubagentService:
             raise ChatConfigurationError(
                 f"subagent provider {provider_profile_id!r} does not exist"
             ) from exc
-        if not provider_profile.enabled:
+        if not routable(provider_profile):
             raise ChatConfigurationError(
-                f"subagent provider {provider_profile.name!r} is disabled"
+                unavailable_detail(
+                    provider_profile, f"subagent provider {provider_profile.name!r}"
+                )
             )
         if (
             provider_profile.model_allowlist

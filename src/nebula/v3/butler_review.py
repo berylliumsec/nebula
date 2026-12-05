@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Callable, Literal, Protocol
 
 from pydantic import Field, model_validator
 
+from .runtime_holds import routable
 from .butler_oversight import (
     LEASE_DURATION,
     ButlerEventPayload,
@@ -185,7 +186,7 @@ class ProviderButlerReviewer:
             profile = await self.store.get(ProviderProfile, session.provider_profile_id)
         except NotFoundError as exc:
             raise ReviewUnavailable("runtime_unavailable") from exc
-        if not profile.enabled or (
+        if not routable(profile) or (
             profile.model_allowlist and session.model not in profile.model_allowlist
         ):
             raise ReviewUnavailable("runtime_unavailable")
@@ -261,7 +262,7 @@ class ProviderButlerReviewer:
         except NotFoundError as exc:
             raise ReviewUnavailable("runtime_unavailable") from exc
         if (
-            not profile.enabled
+            not routable(profile)
             or not session.model
             or (
                 profile.capabilities.models

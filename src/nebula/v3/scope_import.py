@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .runtime_holds import routable
 from .async_utils import MaybeAsync
 
 from .async_utils import call_async
@@ -567,7 +568,7 @@ class ScopeImportService:
         model: str,
         cloud_confirmed: bool,
     ) -> None:
-        if not profile.enabled:
+        if not routable(profile):
             raise ScopeImportError(
                 "provider_unavailable", "provider profile is disabled"
             )
@@ -610,7 +611,7 @@ class ScopeImportService:
         model: str,
         cloud_confirmed: bool,
     ) -> None:
-        if not profile.enabled:
+        if not routable(profile):
             raise ScopeImportError("harness_unavailable", "harness profile is disabled")
         if profile.capabilities.models and model not in profile.capabilities.models:
             raise ScopeImportError(
