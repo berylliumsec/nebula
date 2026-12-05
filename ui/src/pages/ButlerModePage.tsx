@@ -39,6 +39,8 @@ import type { ButlerBrief } from "../api/butlerBrief";
 const ProjectSnapshotPanel = lazy(() => import("../components/structured-result/ProjectSnapshotPanel").then((module) => ({ default: module.ProjectSnapshotPanel })));
 const ButlerChatBrief = lazy(() => import("./ButlerChatBrief").then((module) => ({ default: module.ButlerChatBrief })));
 const ButlerCodeSection = lazy(() => import("./ButlerCodeSection").then((module) => ({ default: module.ButlerCodeSection })));
+const ButlerPhoneFiles = lazy(() => import("./ButlerPhoneFiles").then((module) => ({ default: module.ButlerPhoneFiles })));
+const ButlerProjectsList = lazy(() => import("./ButlerProjectsList").then((module) => ({ default: module.ButlerProjectsList })));
 const ButlerCheckIns = lazy(() => import("../components/ButlerCheckIns").then((module) => ({ default: module.ButlerCheckIns })));
 const ButlerChatPopup = lazy(() => import("./ButlerChatPopup").then((module) => ({ default: module.ButlerChatPopup })));
 
@@ -65,7 +67,7 @@ function parseHiddenPanels(value: string | null): HiddenPanels {
 const LATEST_SLACK_PX = 80;
 const THREAD_STATE_LABEL = { waiting: "Needs you", working: "Working", idle: "Answered" } as const;
 
-type Section = "board" | "checkins" | "code" | "oversight" | "memory" | "settings";
+type Section = "board" | "checkins" | "code" | "oversight" | "memory" | "settings" | "projects";
 const SECTIONS: Array<{ id: Section; label: string }> = [
   { id: "board", label: "Board" },
   { id: "checkins", label: "Check-ins" },
@@ -73,6 +75,8 @@ const SECTIONS: Array<{ id: Section; label: string }> = [
   { id: "oversight", label: "Oversight" },
   { id: "memory", label: "Memory" },
   { id: "settings", label: "Settings" },
+  // The iPhone app's All projects; desktop and the browser link to the All projects page instead.
+  { id: "projects", label: "All projects" },
 ];
 
 function isSection(value: string | null): value is Section {
@@ -143,8 +147,8 @@ export function ButlerModePage() {
   const openThreadId = params.get("thread") ?? undefined;
   const phoneTab = params.get("tab") === "threads" ? "threads" : "board";
   const sectionParam = params.get("section");
-  // The iPhone app has no code editor: Code & files is a desktop and browser section.
-  const availableSections = nativeShell ? SECTIONS.filter((item) => item.id !== "code") : SECTIONS;
+  // The iPhone app reads files and lists projects inside Butler mode; elsewhere All projects is its own page.
+  const availableSections = nativeShell ? SECTIONS : SECTIONS.filter((item) => item.id !== "projects");
   const section: Section = isSection(sectionParam) && availableSections.some((item) => item.id === sectionParam) ? sectionParam : "board";
   // The chat whose brief is open, a project's ongoing Butler thread, and a file to open in Code & files.
   const briefId = params.get("chat") ?? undefined;
@@ -660,7 +664,7 @@ export function ButlerModePage() {
 
   // A chat's transcript opens over Butler mode; clicking outside returns to the board.
   const [popup, setPopup] = useState<{ sessionId: string; title: string; projectId: string }>();
-  const [snapshot, setSnapshot] = useState<{ projectId: string; projectName: string; sessionId: string; minimized: boolean }>();
+  const [snapshot, setSnapshot] = useState<{ projectId: string; projectName: string; sessionId?: string; minimized: boolean }>();
   const openPopup = (sessionId: string, title: string, projectId: string) => setPopup({ sessionId, title, projectId });
 
   const decideAction = async (sessionId: string, actionId: string, decision: "approve" | "reject") => {
@@ -1541,9 +1545,9 @@ export function ButlerModePage() {
     onAsk={(value) => askAbout(briefItem ?? itemFromBrief(value))}
     asking={about.some((entry) => entry.sessionId === briefId)}
     onOpenChat={(projectId) => openPopup(briefId, briefItem?.title ?? "Chat", projectId)}
-    onOpenSnapshot={nativeShell ? undefined : (project) => setSnapshot({ projectId: project.id, projectName: project.name, sessionId: briefId, minimized: false })}
+    onOpenSnapshot={(project) => setSnapshot({ projectId: project.id, projectName: project.name, sessionId: briefId, minimized: false })}
     onOpenTurn={(projectId) => openPopup(briefId, briefItem?.title ?? "Chat", projectId)}
-    onOpenFile={nativeShell ? undefined : openFile}
+    onOpenFile={openFile}
     onDecide={(actionId, decision) => void decideAction(briefId, actionId, decision)}
     deciding={deciding === briefId}
     note={actionNote[briefId]}
@@ -1569,7 +1573,9 @@ export function ButlerModePage() {
     updateParams((next) => { next.delete("pthread"); next.set("tab", "threads"); });
     window.setTimeout(() => composerRef.current?.focus(), 0);
   };
-  const workspace = section === "checkins" ? <section className={styles.pane} aria-label="Check-ins">
+  const openProjectSnapshot = (project: { id: string; name: string }) => setSnapshot({ projectId: project.id, projectName: project.name, minimized: false });
+  const workspace = section === "projects" ? <Suspense fallback={loading}><ButlerProjectsList projects={visibleProjects} board={board} onOpenSnapshot={openProjectSnapshot} /></Suspense>
+    : section === "checkins" ? <section className={styles.pane} aria-label="Check-ins">
       <div className={styles.paneHead}><h2>Check-ins</h2><span className={styles.muted}>Butler's latest check results</span></div>
       {api ? <Suspense fallback={loading}><ButlerCheckIns api={api} projects={visibleProjects} onOpenChat={openPopup} onAsk={askAboutCheckIn} /></Suspense> : null}
     </section>
@@ -1600,9 +1606,16 @@ export function ButlerModePage() {
     {engagement?.id === projectThreadId ? <div ref={setChatHost} className={styles.embedHost} /> : loading}
   </section> : null;
 
-  const codeSection = api && scopeProject ? <Suspense fallback={loading}><ButlerCodeSection api={api} projectId={scopeProject} openPath={openFilePath}
-    onOpenBrief={openBrief}
-    onAskAbout={(path) => { setDraft((current) => current || `About ${path}: `); updateParams((next) => { next.delete("section"); next.delete("pthread"); next.set("tab", "threads"); }); window.setTimeout(() => composerRef.current?.focus(), 0); }} /></Suspense> : noProject;
+  const askAboutFile = (path: string) => { setDraft((current) => current || `About ${path}: `); updateParams((next) => { next.delete("section"); next.delete("file"); next.delete("pthread"); next.set("tab", "threads"); }); window.setTimeout(() => composerRef.current?.focus(), 0); };
+  const codeSection = !api || !scopeProject ? noProject
+    // The iPhone app reads files on the phone; the editor stays on desktop and the browser.
+    : nativeShell ? <Suspense fallback={loading}><ButlerPhoneFiles api={api} projectId={scopeProject} projectPicker={projectPicker} openPath={openFilePath}
+      onOpenPath={(path) => updateParams((next) => { if (path) next.set("file", path); else next.delete("file"); })}
+      onOpenBrief={openBrief}
+      onAskAbout={askAboutFile} /></Suspense>
+    : <Suspense fallback={loading}><ButlerCodeSection api={api} projectId={scopeProject} openPath={openFilePath}
+      onOpenBrief={openBrief}
+      onAskAbout={askAboutFile} /></Suspense>;
 
   const sectionTabs = <nav className={styles.sections} aria-label="Butler sections">
     {availableSections.map((item) => <button key={item.id} type="button" className={styles.sectionTab} aria-current={section === item.id ? "page" : undefined} onClick={() => setSection(item.id)}>
@@ -1618,7 +1631,15 @@ export function ButlerModePage() {
 
   return <div className={styles.mode} data-compact={compact ? "true" : "false"} data-selection-recipient="butler">
     <header className={styles.topBar}>
-      <h1>Butler</h1>
+      {compact && states ? <div className={styles.titleStack}>
+        <h1>Butler</h1>
+        {/* The desktop top bar's goal-chat pulse, under the title at phone width. */}
+        <p className={styles.pulseLine} aria-label="Goal chat status across projects">
+          <span><i className={styles.dot} data-state="waiting" aria-hidden="true" />{states.waiting} need you</span>
+          <span><i className={styles.dot} data-state="working" aria-hidden="true" />{states.working} working</span>
+          {states.failed > 0 && <span><i className={styles.dot} data-state="failed" aria-hidden="true" />{states.failed} failed</span>}
+        </p>
+      </div> : <h1>Butler</h1>}
       {!compact && sectionTabs}
       <span className={styles.spacer} />
       {states && !compact && <div className={styles.pulse} aria-label="Goal chat status across projects">
@@ -1638,7 +1659,7 @@ export function ButlerModePage() {
         <button type="button" role="tab" aria-selected={phoneTab === "board" && section === "checkins"} onClick={() => setSection("checkins")}>Check-ins{checkInsNeedingYou ? <span className={styles.tabCount} data-state="waiting">{checkInsNeedingYou}</span> : null}</button>
         <button type="button" role="tab" aria-selected={phoneTab === "threads"} onClick={() => setPhoneTab("threads")}>Threads{runningThreads ? <span className={styles.tabCount} data-state="working">{runningThreads}</span> : null}</button>
         <button type="button" role="tab" aria-selected={phoneTab === "board" && section === "oversight"} onClick={() => setSection("oversight")}>Oversight{bridge?.attentionCount ? <span className={styles.tabCount} data-state="failed">{bridge.attentionCount}</span> : null}</button>
-        <button type="button" role="tab" aria-selected={phoneTab === "board" && (section === "code" || section === "memory" || section === "settings")} aria-haspopup="dialog" aria-expanded={moreOpen} onClick={() => setMoreOpen(true)} aria-label="More" title="More"><MoreHorizontal size={18} aria-hidden="true" /></button>
+        <button type="button" role="tab" aria-selected={phoneTab === "board" && (section === "code" || section === "memory" || section === "settings" || section === "projects")} aria-haspopup="dialog" aria-expanded={moreOpen} onClick={() => setMoreOpen(true)} aria-label="More" title="More"><MoreHorizontal size={18} aria-hidden="true" /></button>
       </div>
       <div className={styles.phoneBody}>{phoneTab === "threads" ? phoneThreads : section === "code" ? codeSection : workspace}</div>
       {phoneTab === "board" && about.length > 0 && <div className={styles.askBar} role="region" aria-label="Your question to Butler">
@@ -1650,7 +1671,7 @@ export function ButlerModePage() {
       {moreOpen && <div className={styles.sheetLayer}>
         <button type="button" className={styles.sheetScrim} aria-label="Close" tabIndex={-1} onClick={() => setMoreOpen(false)} />
         <div className={styles.sheet} role="dialog" aria-label="More in Butler">
-          {(nativeShell ? ["memory", "settings"] as const : ["code", "memory", "settings"] as const).map((value) => <button key={value} type="button" className={styles.sheetRow} onClick={() => setSection(value)}>{SECTIONS.find((item) => item.id === value)?.label}<ChevronRight size={16} aria-hidden="true" /></button>)}
+          {(nativeShell ? ["projects", "code", "memory", "settings"] as const : ["code", "memory", "settings"] as const).map((value) => <button key={value} type="button" className={styles.sheetRow} aria-current={section === value ? "page" : undefined} onClick={() => setSection(value)}>{SECTIONS.find((item) => item.id === value)?.label}<ChevronRight size={16} aria-hidden="true" /></button>)}
           {!nativeShell && <Link className={styles.sheetRow} to="/projects">All projects<ChevronRight size={16} aria-hidden="true" /></Link>}
           {!nativeShell && <button type="button" className={styles.sheetRow} onClick={exit}>Open full Nebula<ChevronRight size={16} aria-hidden="true" /></button>}
         </div>
@@ -1665,11 +1686,13 @@ export function ButlerModePage() {
       minimized={snapshot.minimized}
       onMinimize={() => setSnapshot((current) => current && { ...current, minimized: true })}
       onRestore={() => setSnapshot((current) => current && { ...current, minimized: false })}
-      onClose={() => setSnapshot(undefined)} /></Suspense>}
+      onClose={() => setSnapshot(undefined)}
+      onAsk={nativeShell ? () => { const target = snapshot; setSnapshot(undefined); setDraft((current) => current || `About ${target.projectName}: `); updateParams((next) => { next.delete("section"); next.delete("chat"); next.delete("pthread"); next.set("tab", "threads"); }); window.setTimeout(() => composerRef.current?.focus(), 0); } : undefined} /></Suspense>}
     {popup && api && <Suspense fallback={null}><ButlerChatPopup api={api} sessionId={popup.sessionId} title={popup.title}
       live={allItems.some((item) => item.sessionId === popup.sessionId && (item.state === "working" || item.state === "waiting"))}
       onClose={() => setPopup(undefined)}
-      onOpenFull={nativeShell ? undefined : () => { const target = popup; setPopup(undefined); navigate(chatPath(target.projectId, target.sessionId)); }} /></Suspense>}
+      openFullLabel={nativeShell ? "Open full chat" : undefined}
+      onOpenFull={() => { const target = popup; setPopup(undefined); navigate(chatPath(target.projectId, target.sessionId), { state: { fromButler: true } }); }} /></Suspense>}
   </div>;
 }
 

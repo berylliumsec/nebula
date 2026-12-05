@@ -101,10 +101,13 @@ Entry: the persistent assistant icon in the shared shell opens one movable,
 hideable control conversation. Closing the window preserves its Core transcript.
 The operator may open Settings from a catalog result without losing the draft.
 
-The installed iPhone app presents project agent conversations directly. It does
-not mount this Settings assistant or its destination and mutation tools. The
-app can choose among already configured agent runtimes and routes its App
-connection action to native settings. Full Nebula in a browser retains this
+The installed iPhone app is Butler mode, the same page desktop shows, laid out
+for a phone: the board with its status line, Check-ins, Threads, Oversight, and
+under More: All projects, Code & files (read-only), Memory and Settings. A
+chat brief opens the Project Snapshot as a sheet and Open full chat shows the
+goal chat itself full screen, with Back to Butler. It does not mount this
+Settings assistant or its destination and mutation tools, and its App
+connection action routes to native settings. Full Nebula in a browser retains this
 Settings assistant and the complete destination catalog.
 
 | Journey | Observable invariant | Authority | Test layer |

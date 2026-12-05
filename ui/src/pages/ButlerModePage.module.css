@@ -1011,6 +1011,11 @@
 .mode[data-compact="true"] .topBar { gap: 8px; padding-left: 16px; }
 .mode[data-compact="true"] .pulse { display: none; }
 .mode[data-compact="true"] .topBar h1 { flex: none; }
+/* Phone: the goal-chat pulse sits under the title instead of across the top bar. */
+.titleStack { display: grid; min-width: 0; gap: 2px; padding-block: 6px; }
+.pulseLine { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 0; color: var(--muted); font-size: var(--type-meta); }
+.pulseLine span { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.pulseLine .dot { width: 7px; height: 7px; }
 .mode[data-compact="true"] .board { flex: 1; padding: 8px 16px 16px; }
 .mode[data-compact="true"] .rail { flex: none; max-height: 45%; border-right: 0; border-bottom: 1px solid var(--border-soft); }
 .mode[data-compact="true"] .conversation { flex: 1; border-right: 0; }

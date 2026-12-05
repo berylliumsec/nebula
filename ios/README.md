@@ -44,9 +44,16 @@ from the Core commit the phone talks to, then bundle it before `xcodegen`:
 If the bundle is missing or the port cannot be opened, the app loads the server's
 own UI as before.
 
-The installed app is Butler mode only: it opens Butler mode (`/butler?project=<id>`,
-the same page desktop shows) and every other link, including `/projects`, lands back
-there. There is no Projects tab, All projects link or Exit Butler mode.
+The installed app is Butler mode: it opens Butler mode (`/butler?project=<id>`, the
+same page desktop shows, laid out for the phone) and every link other than a goal
+chat, including `/projects`, lands back there. Everything desktop Butler mode does
+works on the phone: the goal-chat status line under the title; chat briefs with
+Project Snapshot (a sheet whose footer asks Butler about the project), tappable
+files and Open full chat; More → All projects (stage filter, search, a card per
+project that opens its Snapshot) and Code & files (folders, a read-only file view,
+who changed it, Ask Butler). Open full chat shows the goal chat itself
+(`/projects/<id>/workbench?view=chat&session=<id>`, chat only) with Back to Butler.
+There is no Exit Butler mode.
 
 Butler notifications (build 9+): on launch the app asks for notification permission,
 gets an APNs device token and hands it to the page through a one-way user script
@@ -58,8 +65,9 @@ needs the Push Notifications capability (Xcode adds it with
 `-allowProvisioningUpdates`). Core needs an APNs `.p8` key; see
 `docs/PUSH-NOTIFICATIONS.md`.
 
-Project chats, Terminal, Missions, Activity, and other Workbench tools stay in full
-Nebula on desktop or mobile web; ask Butler to act on them from the phone.
+Editing files, Terminal, Missions, Activity, project settings and other Workbench
+tools stay in full Nebula on desktop or mobile web; ask Butler to act on them from
+the phone.
 Build 5 adds the microphone permission description for Nebula Voice. The Core UI
 also exposes the Nebula assistant and Voice from this shell. Voice needs a trusted
 HTTPS server address; HTTP LAN addresses continue to support text chat and show

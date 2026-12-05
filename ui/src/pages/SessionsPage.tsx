@@ -126,6 +126,7 @@ import {
   SquareTerminal,
   Trash2,
   X,
+  ArrowLeft,
 } from "lucide-react";
 import { ApiError, type ApiClient } from "../api/client";
 import { RequestNotSentError } from "../api/durableRequests";
@@ -133,7 +134,8 @@ import { ChatPreviewCache } from "./chatPreviewCache";
 import { chatImageKey, chatImagePalette, chatImageWidth, ChatImagePreviewCache, renderChatImagePreview, type ChatImagePreview } from "./chatImagePreview";
 import { groupByAssistantId } from "./chatRenderGroups";
 import { startHarnessActivityPolling } from "./harnessActivityPolling";
-import { Link, useNavigate, useParams, useSearchParams, type NavigateOptions } from "react-router-dom";
+import { Link, useLocation, useNavigate, useParams, useSearchParams, type NavigateOptions } from "react-router-dom";
+import { shellButlerPath } from "../components/shellPaths";
 import { projectSurface } from "../resourceRoutes";
 import { providerModelVerification } from "../api/providerCapabilities";
 import { defaultModelRuntime, providerDefaultModel } from "../api/runtimeDefaults";
@@ -1287,6 +1289,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
   const compactLayout = useCompactLayout();
   const compact = compactLayout || shellOnly;
   const navigate = useNavigate();
+  const routerLocation = useLocation();
   const [studioGoalOpen, setStudioGoalOpen] = useState(false);
   const [expandedButlerArchives, setExpandedButlerArchives] = useState<ReadonlySet<string>>(() => new Set());
   const [prioritySessionId, setPrioritySessionId] = useState<string>();
@@ -7557,6 +7560,8 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
 
           {compact && (view === "activity" || view === "workspace" || view === "notes" || view === "missions") && <header className="mobile-view-header"><h2>{({ activity: "Activity", workspace: "Files", notes: "Notes", missions: "Missions" } as const)[view]}</h2></header>}
           {view === "chat" && compact && <header className="conversation-toolbar mobile-conversation-header">
+            {/* The iPhone app opens a goal chat from Butler mode; back returns to where Butler mode was (the brief), or to Butler from a link or another chat. */}
+            {shellOnly && <button className="icon-button subtle mobile-back-to-butler" type="button" aria-label="Back to Butler" title="Back to Butler" onClick={() => { if ((routerLocation.state as { fromButler?: boolean } | null)?.fromButler) navigate(-1); else navigate(shellButlerPath(engagement?.id ?? routeProjectId ?? "")); }}><ArrowLeft size={20} aria-hidden="true" /></button>}
             <button className="icon-button subtle mobile-drawer-toggle" type="button" aria-label="Open conversations" title="Open conversations" aria-expanded={mobileListOpen} aria-controls="workbench-conversations" onClick={() => { setMobileMoreOpen(false); setMobileListOpen(true); }}><PanelLeft size={20} aria-hidden="true" /></button>
             <button className="mobile-conversation-title" type="button" data-assistant-settings-trigger aria-haspopup="dialog" aria-expanded={assistantSettingsOpen} aria-controls={`assistant-settings-popover${panelIdSuffix}`} onClick={() => setAssistantSettingsOpen((open) => !open)}>
               <span className="mobile-conversation-title-row"><strong>{conversationTitle}</strong>{openConversation?.workStage && <WorkStageLabel stage={openConversation.workStage} />}{openConversationStage && <ButlerStageLabel stage={openConversationStage} className="conversation-heading-stage" />}</span>

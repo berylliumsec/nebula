@@ -200,6 +200,20 @@ describe("the floating Project Snapshot", () => {
     expect(screen.queryByRole("button", { name: "Move Project Snapshot" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Resize Project Snapshot" })).not.toBeInTheDocument();
   });
+
+  it("asks Butler about the project where there are no project pages (the iPhone app)", async () => {
+    setNarrow(true);
+    const onAsk = vi.fn();
+    panel({ onAsk, sessionId: "session-1" });
+    const progress = await screen.findByRole("region", { name: "Current progress" });
+    expect(progress).toHaveTextContent(workUpdate.summary);
+    // No project pages behind it: no work item or dashboard links; the chat itself still opens.
+    expect(screen.queryByRole("link", { name: "Open work item" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Open dashboard" })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Open conversation" })).toHaveAttribute("href", "/projects/project-1/workbench?view=chat&session=session-1");
+    await userEvent.click(screen.getByRole("button", { name: "Ask Butler about this project" }));
+    expect(onAsk).toHaveBeenCalledOnce();
+  });
 });
 
 it("chooses the current conversation's check-in ahead of another active item", () => {

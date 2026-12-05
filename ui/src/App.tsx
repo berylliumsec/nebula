@@ -201,10 +201,12 @@ function ApplicationRoutes({ entry }: { entry?: WorkbenchEntryRead }) {
     <Route path="butler" element={route(<ButlerModePage />)} />
     <Route path="projects/:projectId" element={<CanonicalProjectBoundary />}>
       <Route index element={<ShellProjectRedirect />} />
+      {/* Open full chat from Butler mode: the goal chat itself, chat only (WorkbenchRoute keeps the view to chat). */}
+      <Route path="workbench" element={route(<WorkbenchRoute entry={entry} />)} />
       <Route path="*" element={<ShellProjectRedirect />} />
     </Route>
     <Route index element={<AssistantShellLanding />} />
-    {/* The app is Butler mode only: every other link, including /projects, lands back in Butler. */}
+    {/* The app is Butler mode plus the goal chats it opens: every other link, including /projects, lands back in Butler. */}
     <Route path="*" element={<Navigate to="/" replace />} />
   </Route></Routes>;
   return <Routes><Route element={<AppShell />}>

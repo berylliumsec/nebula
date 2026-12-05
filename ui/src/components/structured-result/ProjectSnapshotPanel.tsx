@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
 import { createPortal } from "react-dom";
-import { ExternalLink, GripHorizontal, LayoutDashboard, Minimize2, MoveDiagonal2, X } from "lucide-react";
+import { ExternalLink, GripHorizontal, LayoutDashboard, MessageSquare, Minimize2, MoveDiagonal2, X } from "lucide-react";
 import { Link } from "react-router-dom";
 import { projectRoot, projectSurface, resourcePath } from "../../resourceRoutes";
 import { currentProjectWorkItem, type ProjectWorkItem, type ProjectWorkUpdate } from "../../projectWorkProgress";
@@ -97,6 +97,8 @@ export interface ProjectSnapshotPanelProps {
   onMinimize: () => void;
   onRestore: () => void;
   onClose: () => void;
+  /** Where there are no project pages to open (the iPhone app): the footer asks Butler about the project instead. */
+  onAsk?: () => void;
 }
 
 type ProjectSummary = { assets: AssetSummary[]; findings: FindingSummary[]; run?: AgentRunSummary; approvals: ApprovalSummary[] };
@@ -147,7 +149,7 @@ export function ProjectSnapshotPanel(props: ProjectSnapshotPanelProps) {
 }
 
 function FloatingProjectSnapshot({
-  projectId, projectName, sessionId, layerClassName, onMinimize, onClose, rect, onRect, sheet,
+  projectId, projectName, sessionId, layerClassName, onMinimize, onClose, onAsk, rect, onRect, sheet,
 }: ProjectSnapshotPanelProps & {
   rect: ProjectSnapshotRect;
   onRect: (rect: ProjectSnapshotRect) => void;
@@ -301,7 +303,7 @@ function FloatingProjectSnapshot({
           <p>{currentWork.update.summary}</p>
           {currentWork.update.next_step && <small>Next: {currentWork.update.next_step}</small>}
           {currentWork.update.blocker && <small className="project-snapshot-blocker">Blocked: {currentWork.update.blocker}</small>}
-          <div className="project-snapshot-work-links"><Link to={projectSurface(currentWork.item.engagement_id, "work", currentWork.item.id)}>Open work item</Link>{(sessionId ?? currentWork.update.source_session_id) && <Link to={resourcePath(sessionId ? projectId : currentWork.update.source_engagement_id ?? projectId, "conversation", (sessionId ?? currentWork.update.source_session_id)!)}>Open conversation</Link>}</div>
+          <div className="project-snapshot-work-links">{!onAsk && <Link to={projectSurface(currentWork.item.engagement_id, "work", currentWork.item.id)}>Open work item</Link>}{(sessionId ?? currentWork.update.source_session_id) && <Link to={resourcePath(sessionId ? projectId : currentWork.update.source_engagement_id ?? projectId, "conversation", (sessionId ?? currentWork.update.source_session_id)!)}>Open conversation</Link>}</div>
         </> : workError ? <div role="alert" className="project-snapshot-work-state">Could not load Work progress. <button type="button" className="button quiet" onClick={() => { setWorkLoading(true); void loadWork(); }}>Retry</button></div>
           : <p className="project-snapshot-work-state">{workLoading ? "Loading Work progress…" : "No Work check-in has been saved for this project."}</p>}
       </section>
@@ -311,9 +313,11 @@ function FloatingProjectSnapshot({
     </div>
 
     <div className="project-snapshot-footer">
-      <Link className="button quiet" to={projectRoot(projectId)}>
-        <ExternalLink size={14} aria-hidden="true" /> Open dashboard
-      </Link>
+      {onAsk
+        ? <button type="button" className="button primary" onClick={onAsk}><MessageSquare size={14} aria-hidden="true" /> Ask Butler about this project</button>
+        : <Link className="button quiet" to={projectRoot(projectId)}>
+          <ExternalLink size={14} aria-hidden="true" /> Open dashboard
+        </Link>}
       {!sheet && <button
         type="button"
         className="icon-button subtle project-snapshot-resize"

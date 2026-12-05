@@ -299,6 +299,9 @@
   border-bottom: 1px solid var(--border-soft);
 }
 :root[data-theme] .assistant-only-page .mobile-conversation-header > .mobile-drawer-toggle { grid-column: 1; grid-row: 1; }
+/* Opened from Butler mode, the chat's first control returns there; the project's chat list stays in full Nebula. */
+:root[data-theme] .assistant-only-page .mobile-conversation-header > .mobile-back-to-butler { grid-column: 1; grid-row: 1; color: var(--accent); }
+:root[data-theme] .assistant-only-page .mobile-conversation-header:has(> .mobile-back-to-butler) > .mobile-drawer-toggle { display: none; }
 :root[data-theme] .assistant-only-page .mobile-conversation-header > .mobile-conversation-title { grid-column: 2; grid-row: 1; }
 :root[data-theme] .assistant-only-page .mobile-conversation-header > .mobile-new-chat { grid-column: 3; grid-row: 1; }
 :root[data-theme] .assistant-only-page .mobile-conversation-header > .mobile-conversation-menu { grid-column: 1; grid-row: 2; }
