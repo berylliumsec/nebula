@@ -7,6 +7,7 @@ import json
 from importlib import resources
 from typing import Any
 
+from .runtime_holds import routable
 from .settings_assistant_api import SettingsAssistantApi
 
 from .domain import (
@@ -632,7 +633,7 @@ async def model_choices(store: NebulaStore) -> dict[str, Any]:
                 "default_model": item.metadata.get("default_model"),
             }
             for item in providers
-            if item.enabled and item.model_allowlist
+            if routable(item) and item.model_allowlist
         ],
         "harnesses": [
             {
@@ -642,7 +643,7 @@ async def model_choices(store: NebulaStore) -> dict[str, Any]:
                 "default_model": item.default_model,
             }
             for item in harnesses
-            if item.enabled and item.capabilities.models
+            if routable(item) and item.capabilities.models
         ],
     }
 
@@ -665,7 +666,7 @@ async def set_default_model(
     if kind == "provider":
 
         def provider_default(latest: ProviderProfile) -> dict[str, Any]:
-            if not latest.enabled or model not in latest.model_allowlist:
+            if not routable(latest) or model not in latest.model_allowlist:
                 raise ValueError(
                     "choose an enabled provider and one of its allowed models"
                 )
