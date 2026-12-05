@@ -1,6 +1,8 @@
 # Butler push notifications
 
-The Nebula iPhone app opens straight into Butler mode and stays there. When a
+The Nebula iPhone app opens straight into Butler mode, the same page desktop
+shows, laid out for the phone. From it you can read a goal chat full screen,
+open a project's Snapshot, list All projects and read project files. When a
 project needs you or is blocked, Butler sends an alert to the phone, even when
 the app is closed or the phone is locked. Tapping the alert opens that project's
 **Oversight** in Butler mode.

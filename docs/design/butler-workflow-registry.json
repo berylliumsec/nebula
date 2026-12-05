@@ -437,6 +437,8 @@
         "ui/src/components/ChatAttachments.tsx::previewWorkspaceFile",
         "ui/src/components/WorkspaceExplorer.tsx::listWorkspace",
         "ui/src/components/WorkspacePanel.tsx::previewWorkspaceFile",
+        "ui/src/pages/ButlerPhoneFiles.tsx::listWorkspace",
+        "ui/src/pages/ButlerPhoneFiles.tsx::previewWorkspaceFile",
         "ui/src/components/AIWritingDialog.tsx::transformWriting"
       ],
       "core_owner": "WorkspaceService and linked-folder policy",
@@ -5654,6 +5656,14 @@
     },
     {
       "key": "ui/src/pages/ButlerModePage.tsx::streamChat",
+      "count": 1
+    },
+    {
+      "key": "ui/src/pages/ButlerPhoneFiles.tsx::listWorkspace",
+      "count": 2
+    },
+    {
+      "key": "ui/src/pages/ButlerPhoneFiles.tsx::previewWorkspaceFile",
       "count": 1
     },
     {
