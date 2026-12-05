@@ -29,6 +29,7 @@ export function aiRuntimeOptions(
   const providerOptions = providers
     .filter((provider) =>
       provider.enabled
+      && !provider.hold
       && provider.models.length > 0
       && (!options.requireStructuredProvider || providerSupportsStructuredOutput(provider)))
     .map((provider): AIRuntimeOption => ({
@@ -47,7 +48,7 @@ export function aiRuntimeOptions(
       permitsSensitiveData: provider.permitsSensitiveData,
     }));
   const harnessOptions = harnesses
-    .filter((harness) => harness.enabled && harness.models.length > 0)
+    .filter((harness) => harness.enabled && !harness.hold && harness.models.length > 0)
     .map((harness): AIRuntimeOption => ({
       key: `harness:${harness.id}`,
       kind: "harness",

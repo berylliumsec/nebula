@@ -2,6 +2,17 @@ import { describe, expect, it } from "vitest";
 import { defaultModelRuntime, providerDefaultModel } from "./runtimeDefaults";
 
 describe("defaultModelRuntime", () => {
+  it("never picks a held harness or provider for new work", () => {
+    const hold = { placedAt: "2026-12-05T12:00:00Z" };
+    expect(defaultModelRuntime(
+      [
+        { id: "held-provider", enabled: true, hold, state: "healthy", models: ["held-model"] },
+        { id: "provider-1", enabled: true, state: "healthy", models: ["provider-model"] },
+      ],
+      [{ id: "held-harness", enabled: true, hold, healthy: true, models: ["harness-model"] }],
+    )).toEqual({ kind: "provider", id: "provider-1", model: "provider-model" });
+  });
+
   it.each([["second", ["first", "second"]], ["configured", []], ["configured", ["stale"]]])("honors configured harness default %s even when discovery is incomplete", (defaultModel, models) => {
     expect(defaultModelRuntime([], [{ id: "harness", enabled: true, healthy: true, defaultModel, models }]))
       .toEqual({ kind: "harness", id: "harness", model: defaultModel });

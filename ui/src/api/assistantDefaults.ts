@@ -30,7 +30,7 @@ export function preferredAssistantRuntime(
   harnesses: readonly HarnessProfile[],
 ): DefaultModelRuntime | undefined {
   if (defaults.backend === "provider") {
-    const provider = providers.find((item) => item.id === defaults.providerId && item.enabled);
+    const provider = providers.find((item) => item.id === defaults.providerId && item.enabled && !item.hold);
     if (provider && (provider.state === "healthy" || provider.state === "unchecked")) {
       const model = defaults.model && provider.models.includes(defaults.model)
         ? defaults.model : providerDefaultModel(provider);
@@ -38,7 +38,7 @@ export function preferredAssistantRuntime(
     }
   }
   if (defaults.backend === "harness") {
-    const harness = harnesses.find((item) => item.id === defaults.harnessId && item.enabled && item.healthy);
+    const harness = harnesses.find((item) => item.id === defaults.harnessId && item.enabled && !item.hold && item.healthy);
     if (harness) {
       const model = defaults.model && harness.models.includes(defaults.model)
         ? defaults.model : harness.defaultModel?.trim() || harness.models[0];

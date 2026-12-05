@@ -711,9 +711,9 @@ export function WorkbenchBrowser({ active, initialOpenUrl, initialOpenRequest, a
     let disposed = false;
     void Promise.all([api.listProviders(), api.listHarnesses()]).then(([page, harnesses]) => {
       if (disposed) return;
-      const available = page.items.filter((provider) => provider.enabled && provider.state !== "offline" && provider.state !== "unconfigured");
+      const available = page.items.filter((provider) => provider.enabled && !provider.hold && provider.state !== "offline" && provider.state !== "unconfigured");
       setAutomationProviders(available);
-      const availableHarnesses = harnesses.filter((harness) => harness.enabled && harness.models.length > 0);
+      const availableHarnesses = harnesses.filter((harness) => harness.enabled && !harness.hold && harness.models.length > 0);
       setAutomationHarnesses(availableHarnesses);
       const options = aiRuntimeOptions(available, availableHarnesses);
       setAutomationRuntimeKey((current) => options.some((runtime) => runtime.key === current) ? current : options[0]?.key ?? "");
