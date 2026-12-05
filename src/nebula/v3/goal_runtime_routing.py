@@ -57,6 +57,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from .runtime_holds import routable
 from .diagnostics import record_caught_exception, record_diagnostic
 from .domain import (
     ChatBackend,
@@ -474,7 +475,7 @@ def _harness_ready(
     profile: HarnessProfile, model: str, *, rate_limited: bool = False
 ) -> str | None:
     caps = profile.capabilities
-    if not profile.enabled:
+    if not routable(profile):
         return f"harness profile {profile.id} is disabled"
     if caps.models and model not in caps.models:
         return f"harness profile {profile.id} does not advertise {model}"
@@ -529,7 +530,7 @@ async def check_route_ready(
                 provider = await store.get(ProviderProfile, profile_id)
                 problem = (
                     None
-                    if provider.enabled
+                    if routable(provider)
                     and (
                         not provider.model_allowlist
                         or model in provider.model_allowlist
