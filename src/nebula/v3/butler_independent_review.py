@@ -64,6 +64,7 @@ from typing import Any, Literal
 
 from pydantic import Field, model_validator
 
+from .runtime_holds import routable
 from .butler_review_gating import (
     APPROVAL_PROVENANCE_KEY,
     open_must_dos,
@@ -575,7 +576,7 @@ class ButlerIndependentReview:
     ) -> tuple[HarnessProfile, HarnessReviewRunner]:
         assert policy.review_harness_profile_id is not None
         profile = await self.store.get(HarnessProfile, policy.review_harness_profile_id)
-        if not profile.enabled:
+        if not routable(profile):
             raise ReviewUnavailable("reviewer_disabled")
         if profile.capabilities.models and model not in profile.capabilities.models:
             raise ReviewUnavailable(
@@ -600,7 +601,7 @@ class ButlerIndependentReview:
                 "NEBULA_BUTLER_REVIEW_HARNESS_PROFILE_ID to a harness profile",
             )
         profile = await self.store.get(ProviderProfile, policy.review_provider_id)
-        if not profile.enabled:
+        if not routable(profile):
             raise ReviewUnavailable("reviewer_disabled")
         if (
             profile.model_allowlist

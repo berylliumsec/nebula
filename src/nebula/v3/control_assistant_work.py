@@ -5,6 +5,7 @@ This is a project-bound control plane over Core's chat and mission services.
 
 from __future__ import annotations
 
+from .runtime_holds import routable
 from .work_priority import marked_high
 from .async_utils import resolve_workspace
 
@@ -2646,7 +2647,7 @@ class ControlAssistantWork:
         )
         available: list[tuple[tuple[int, float], bool, HarnessProfile]] = []
         for profile in profiles:
-            if not profile.enabled or profile.kind != HarnessKind.CODEX_APP_SERVER:
+            if not routable(profile) or profile.kind != HarnessKind.CODEX_APP_SERVER:
                 continue
             option = next(
                 (
@@ -4126,12 +4127,12 @@ class ControlAssistantWork:
             provider_profile = await self.store.get(ProviderProfile, profile_id)
             choices = provider_profile.model_allowlist
             default = provider_profile.metadata.get("default_model")
-            enabled = provider_profile.enabled
+            enabled = routable(provider_profile)
         else:
             harness_profile = await self.store.get(HarnessProfile, profile_id)
             choices = harness_profile.capabilities.models
             default = harness_profile.default_model
-            enabled = harness_profile.enabled
+            enabled = routable(harness_profile)
         model = (
             requested_model
             or (default if default in choices else None)
