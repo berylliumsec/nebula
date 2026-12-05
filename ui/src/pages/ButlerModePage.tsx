@@ -1613,9 +1613,7 @@ export function ButlerModePage() {
       onOpenPath={(path) => updateParams((next) => { if (path) next.set("file", path); else next.delete("file"); })}
       onOpenBrief={openBrief}
       onAskAbout={askAboutFile} /></Suspense>
-    : <Suspense fallback={loading}><ButlerCodeSection api={api} projectId={scopeProject} openPath={openFilePath}
-      onOpenBrief={openBrief}
-      onAskAbout={askAboutFile} /></Suspense>;
+    : <Suspense fallback={loading}><ButlerCodeSection api={api} projectId={scopeProject} openPath={openFilePath} /></Suspense>;
 
   const sectionTabs = <nav className={styles.sections} aria-label="Butler sections">
     {availableSections.map((item) => <button key={item.id} type="button" className={styles.sectionTab} aria-current={section === item.id ? "page" : undefined} onClick={() => setSection(item.id)}>

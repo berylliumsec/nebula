@@ -1,6 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ApiClient } from "../api/client";
-import { boardElapsed } from "../api/butlerBoard";
 import { fileMarks, getFileAttributionIfChanged, getFileHistory, type FileAttribution, type FileChangeEvent } from "../api/fileAttribution";
 import { startVisiblePoll } from "../api/visiblePoll";
 import type { AgentChangeMark } from "../components/CodeMirrorSurface";
@@ -29,30 +28,24 @@ function changeMarksFor(events: FileChangeEvent[]): AgentChangeMark[] {
 
 /**
  * Code & files inside Butler mode: the project's editor, with the files and
- * lines chats changed marked, and who changed the open file beside it. Core
- * owns the attribution; the editor keeps its own tabs and drafts.
+ * lines chats changed marked. Core owns the attribution; the editor keeps its
+ * own tabs and drafts.
  */
-export function ButlerCodeSection({ api, projectId, openPath, onOpenBrief, onAskAbout }: {
+export function ButlerCodeSection({ api, projectId, openPath }: {
   api: ApiClient;
   projectId: string;
   openPath?: string;
-  onOpenBrief: (sessionId: string) => void;
-  onAskAbout: (path: string) => void;
 }) {
   const { engagements, providers, harnesses } = useWorkspace();
   const project = engagements.find((item) => item.id === projectId);
   const [files, setFiles] = useState<FileAttribution[]>([]);
-  const [filesError, setFilesError] = useState("");
   const [activePath, setActivePath] = useState<string>();
   const [filesOpen, setFilesOpen] = useState(false);
   const [managedFile, setManagedFile] = useState<{ path: string; request: string }>();
   useEffect(() => { setManagedFile(undefined); setFilesOpen(false); }, [openPath, projectId]);
   const openManager = useCallback(() => setFilesOpen(true), []);
-  const [history, setHistory] = useState<{ path: string; events?: FileChangeEvent[]; error?: string }>();
+  const [history, setHistory] = useState<{ path: string; events?: FileChangeEvent[] }>();
   const etag = useRef<string | undefined>(undefined);
-  const [clock, setClock] = useState(() => Date.now());
-
-  useEffect(() => { const timer = window.setInterval(() => setClock(Date.now()), 30_000); return () => window.clearInterval(timer); }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -65,7 +58,6 @@ export function ButlerCodeSection({ api, projectId, openPath, onOpenBrief, onAsk
       read: async (signal) => {
         try {
           const answer = await getFileAttributionIfChanged(api, projectId, etag.current, signal);
-          setFilesError("");
           if (!answer) return "idle";
           etag.current = answer.etag;
           setFiles(answer.files);
@@ -73,7 +65,6 @@ export function ButlerCodeSection({ api, projectId, openPath, onOpenBrief, onAsk
         } catch (caught) {
           if (signal.aborted) return "stop";
           void logCaughtDiagnostic("interface.butler_mode.file_attribution_failed", "Butler mode could not read which chats changed files.", caught, "butler_mode");
-          setFilesError(caught instanceof Error ? caught.message : "Core could not read file changes.");
           return "idle";
         }
       },
@@ -91,7 +82,6 @@ export function ButlerCodeSection({ api, projectId, openPath, onOpenBrief, onAsk
     }).catch((caught: unknown) => {
       if (controller.signal.aborted) return;
       void logCaughtDiagnostic("interface.butler_mode.file_history_failed", "Butler mode could not read a file's change history.", caught, "butler_mode");
-      setHistory({ path: activePath, error: caught instanceof Error ? caught.message : "Core could not read this file's history." });
     });
     return () => controller.abort();
     // A new change to the open file (its latest change time moves) reads the history again.
@@ -100,7 +90,6 @@ export function ButlerCodeSection({ api, projectId, openPath, onOpenBrief, onAsk
   const marks = useMemo(() => fileMarks(files), [files]);
   const changeMarks = useMemo(() => history?.events ? { [history.path]: changeMarksFor(history.events) } : undefined, [history]);
   const onActiveFileChange = useCallback((path: string | undefined) => setActivePath(path), []);
-  const latest = history?.events?.[0];
 
   return <div className={`${styles.section}${filesOpen ? ` ${styles.managingFiles}` : ""}`}>
     <div className={styles.editor} hidden={filesOpen}>
@@ -111,21 +100,5 @@ export function ButlerCodeSection({ api, projectId, openPath, onOpenBrief, onAsk
     {filesOpen && <div className={styles.manager}>
       <WorkspacePanel key={projectId} api={api} engagementId={projectId} engagementName={project?.name ?? "Workspace"} onBackToEditor={() => setFilesOpen(false)} onOpenInEditor={(path) => { setManagedFile({ path, request: String(Date.now()) }); setFilesOpen(false); }} />
     </div>}
-    <aside className={styles.activity} aria-label="Who changed this file" hidden={filesOpen}>
-      <h2>Who changed this file</h2>
-      {filesError && <p className={styles.error} role="alert">{filesError} Retrying on its own.</p>}
-      {!activePath && <p className={styles.muted}>Open a file to see which chats changed it. Dots in the file list mark files chats changed this week.</p>}
-      {activePath && !history?.events && !history?.error && <p className={styles.muted} role="status">Reading changes…</p>}
-      {history?.error && <p className={styles.error} role="alert">{history.error}</p>}
-      {history?.events && history.events.length === 0 && <p className={styles.muted}>No chat changed {activePath?.split("/").pop()} in the last 30 days.</p>}
-      {latest && <p className={styles.muted}>Last changed by {latest.sessionTitle} {boardElapsed(latest.at, clock) ?? ""} ago.</p>}
-      <ol className={styles.events}>{history?.events?.map((event, index) => <li key={`${event.sessionId}:${event.turnId ?? index}:${event.at}`} className={styles.event}>
-        <div className={styles.eventHead}><i className={styles.dot} data-kind={event.kind} aria-hidden="true" /><strong>{event.sessionTitle}{event.turnIndex ? ` · turn ${event.turnIndex}` : ""}</strong><span className={styles.muted}>{boardElapsed(event.at, clock)}</span></div>
-        <p className={styles.muted}>{event.kind === "created" ? "Created the file" : event.kind === "deleted" ? "Deleted the file" : "Changed the file"}{event.added !== undefined || event.removed !== undefined ? ` · +${event.added ?? 0} −${event.removed ?? 0}` : ""}{event.attribution === "uncertain" ? " · another chat ran at the same time" : ""}</p>
-        <button type="button" className={styles.link} onClick={() => onOpenBrief(event.sessionId)}>Open brief</button>
-      </li>)}</ol>
-      {activePath && <button type="button" className={styles.ask} onClick={() => onAskAbout(activePath)}>Ask Butler about this file</button>}
-      <p className={styles.muted}>Bars beside line numbers: green lines a chat added, orange lines it changed. Chats see your edits on their next turn.</p>
-    </aside>
   </div>;
 }

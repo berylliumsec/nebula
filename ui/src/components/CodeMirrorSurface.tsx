@@ -12,6 +12,8 @@ import { stickyScroll } from "./editorStickyScroll";
 import { nebulaEditorTheme, nebulaHighlightStyle } from "./editorTheme";
 import { createLanguageServer, type LanguageServerState } from "../api/languageServer";
 import { findReferences, formatDocument, jumpToDefinition, renameSymbol } from "@codemirror/lsp-client";
+import { useOptionalSelectionActions } from "./selection/SelectionActionsProvider";
+import type { PresentSelectionInput } from "./selection/selectionActions";
 
 export interface EditorViewport {
   anchor: number;
@@ -181,6 +183,56 @@ export function CodeMirrorSurface({ active, ariaLabel = "Code editor", filePath,
   onSaveRef.current = onSave;
   onSelectionChangeRef.current = onSelectionChange;
   completionSourceRef.current = completionSource;
+  const selectionActions = useOptionalSelectionActions();
+
+  useEffect(() => {
+    // The editor lives in a shadow root, so the document selection never sees
+    // a highlight here. Present CodeMirror's own selection after a pointer or
+    // keyboard selection ends, never while typing.
+    const host = hostRef.current;
+    if (!host || !selectionActions) return;
+    let frame: number | undefined;
+    const present = () => {
+      frame = undefined;
+      const view = viewRef.current;
+      if (!view || host.closest("[data-nebula-sensitive], [data-selection-actions='off']")) return;
+      const range = view.state.selection.main;
+      if (range.empty) return;
+      let anchorRect: PresentSelectionInput["anchorRect"] = host.getBoundingClientRect();
+      try {
+        const start = view.coordsAtPos(range.from, 1);
+        const end = view.coordsAtPos(range.to, -1);
+        if (start && end) anchorRect = { left: Math.min(start.left, end.left), top: start.top, right: Math.max(start.right, end.right), bottom: end.bottom };
+      } catch {
+        // diagnostic-expected: an unmeasured editor has no text coordinates; anchor to the editor instead.
+      }
+      const path = filePathRef.current;
+      selectionActions.presentSelection({
+        text: view.state.sliceDoc(range.from, range.to),
+        source: {
+          kind: "workspace_file",
+          id: path,
+          label: path.split("/").pop() || path,
+          metadata: host.closest("[data-selection-recipient='butler']") ? { recipient: "butler" } : undefined,
+        },
+        anchorRect,
+      });
+    };
+    const schedule = () => {
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(present);
+    };
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.shiftKey || event.key === "Shift" || ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "a")) schedule();
+    };
+    host.addEventListener("pointerup", schedule);
+    host.addEventListener("keyup", onKeyUp);
+    return () => {
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      host.removeEventListener("pointerup", schedule);
+      host.removeEventListener("keyup", onKeyUp);
+    };
+  }, [selectionActions]);
 
   useEffect(() => {
     if (!hostRef.current) return;
