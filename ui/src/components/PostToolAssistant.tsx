@@ -33,10 +33,10 @@ interface ToolFeedback {
 
 function analysisRuntimeStatus(config: PostToolAssistantConfig, providers: ProviderHealth[], harnesses: HarnessProfile[]): AnalysisRuntimeStatus {
   const harness = config.backendKind === "harness"
-    ? harnesses.find((item) => item.id === config.harnessProfileId && item.enabled)
+    ? harnesses.find((item) => item.id === config.harnessProfileId && item.enabled && !item.hold)
     : undefined;
   const provider = config.backendKind === "provider"
-    ? providers.find((item) => item.id === config.providerId && item.enabled)
+    ? providers.find((item) => item.id === config.providerId && item.enabled && !item.hold)
     : undefined;
   const backend = harness ?? provider;
   const remote = harness ? !harness.localOnly : provider ? !provider.local : false;

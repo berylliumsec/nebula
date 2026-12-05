@@ -26,7 +26,7 @@ interface NewMissionButtonProps {
 export function NewMissionButton({ className = "button primary", children, showSetupGuidance = true }: NewMissionButtonProps) {
   const confirm = useConfirmation();
   const { api, applyProviderToolSharing, coreState, engagement, previewMode, providers, reverifyProvider, startMission } = useWorkspace();
-  const availableProviders = useMemo(() => providers.filter((provider) => provider.enabled), [providers]);
+  const availableProviders = useMemo(() => providers.filter((provider) => provider.enabled && !provider.hold), [providers]);
   const [runtimeKind, setRuntimeKind] = useState<"native" | "harness">("native");
   const [harnesses, setHarnesses] = useState<HarnessProfile[]>([]);
   const [harnessesLoaded, setHarnessesLoaded] = useState(false);
@@ -110,7 +110,7 @@ export function NewMissionButton({ className = "button primary", children, showS
     void Promise.all([api.listHarnesses(), api.listMcpServers(), api.listHarnessSessions(engagement?.id)])
       .then(([nextHarnesses, nextServers, nextSessions]) => {
         if (!active) return;
-        const enabled = nextHarnesses.filter((item) => item.enabled);
+        const enabled = nextHarnesses.filter((item) => item.enabled && !item.hold);
         setHarnesses(enabled);
         setMcpServers(nextServers.filter((item) => item.enabled && (!item.projectId || item.projectId === engagement?.id)));
         setHarnessSessions(nextSessions.filter((item) => item.status !== "closed"));

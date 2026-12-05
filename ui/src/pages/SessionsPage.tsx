@@ -1564,7 +1564,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
 
   const [providerId, setProviderId] = useState("");
   const [runtimeKind, setRuntimeKind] = useState<"provider" | "harness">("provider");
-  const harnesses = useMemo(() => workspaceHarnesses.filter(profile => profile.enabled), [workspaceHarnesses]);
+  const harnesses = useMemo(() => workspaceHarnesses.filter(profile => profile.enabled && !profile.hold), [workspaceHarnesses]);
   // Delegation is opt-in per conversation; Core remembers the choice. A
   // harness chat also picks the provider model its subagents run on.
   const [allowSubagents, setAllowSubagents] = useState(false);
@@ -2326,7 +2326,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
   }, [activeChatSession?.id, activeChatSession?.revision]);
   const activeContextStatus = contextStatus?.ownerId === sessionId ? contextStatus : undefined;
   const contextPercent = contextUsePercent(activeContextStatus);
-  const enabledProviders = useMemo(() => providers.filter((provider) => provider.enabled), [providers]);
+  const enabledProviders = useMemo(() => providers.filter((provider) => provider.enabled && !provider.hold), [providers]);
   const selectedProvider = enabledProviders.find((provider) => provider.id === runtimeProviderId);
   const selectedHarness = harnesses.find((harness) => harness.id === harnessId);
   const runtimeReady = !runtimeProfilesLoading && (runtimeKind === "provider" ? Boolean(selectedProvider) : Boolean(selectedHarness));
@@ -2391,7 +2391,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
   const modelVerified = modelVerification?.status === "verified";
   const subagentProvider = enabledProviders.find((provider) => provider.id === subagentProviderId);
   const subagentModelVerification = providerModelVerification(subagentProvider, subagentModel);
-  const subagentHarness = harnesses.find((harness) => harness.id === subagentHarnessId && harness.enabled);
+  const subagentHarness = harnesses.find((harness) => harness.id === subagentHarnessId && harness.enabled && !harness.hold);
   // Only a checked model can run subagents; Core refuses anything else.
   const harnessSubagentsReady = Boolean(
     allowSubagents && subagentModel && (
