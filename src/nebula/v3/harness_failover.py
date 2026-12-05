@@ -31,6 +31,7 @@ from __future__ import annotations
 from typing import Any
 from uuid import uuid4
 
+from .runtime_holds import routable
 from .diagnostics import record_caught_exception, record_diagnostic
 from .domain import (
     ChatBackend,
@@ -108,6 +109,8 @@ def fallback_problem(
     caps = profile.capabilities
     if not profile.enabled:
         return f"{profile.name} is turned off"
+    if not routable(profile):
+        return f"{profile.name} is on hold"
     if caps.authentication_state == "failed":
         return f"{profile.name} is signed out"
     if caps.turn_state != "verified":
