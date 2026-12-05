@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .runtime_holds import routable
 from .async_utils import MaybeAsync
 
 from .async_utils import async_done_callback, call_async
@@ -1048,7 +1049,7 @@ class ExecutionAIService:
         model: str,
         cloud_confirmed: bool,
     ) -> None:
-        if not profile.enabled:
+        if not routable(profile):
             raise ExecutionAIError("harness_unavailable", "harness profile is disabled")
         if profile.capabilities.models and model not in profile.capabilities.models:
             raise ExecutionAIError(
@@ -1109,7 +1110,7 @@ class ExecutionAIService:
         execution = await self.store.get(OperatorExecution, execution_id)
         engagement = await self.store.get(Engagement, execution.engagement_id)
         profile = await self.store.get(ProviderProfile, provider_id)
-        if not profile.enabled:
+        if not routable(profile):
             raise ExecutionAIError(
                 "provider_unavailable", "provider profile is disabled"
             )
@@ -1171,7 +1172,7 @@ class ExecutionAIService:
     ) -> tuple[ProviderProfile, ModelProvider]:
         engagement = await self.store.get(Engagement, engagement_id)
         profile = await self.store.get(ProviderProfile, provider_id)
-        if not profile.enabled:
+        if not routable(profile):
             raise ExecutionAIError(
                 "provider_unavailable", "provider profile is disabled"
             )
