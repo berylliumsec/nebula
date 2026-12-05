@@ -700,6 +700,42 @@ describe("NebulaControlAssistant", () => {
     }), expect.any(Function), expect.any(AbortSignal)));
   });
 
+  it("warns instead of sending when a picked Butler model is not saved", async () => {
+    const user = userEvent.setup();
+    const saved = {...savedButler, harnessProfileId: "codex", model: "gpt-6-sol"};
+    const config = {backend: "harness" as const, profileId: "codex", model: "gpt-6-sol", harnessReasoningEffort: "max",
+      harnessCyberAccessProgram: "automatic", allowSubagents: false};
+    const streamChat = vi.fn().mockResolvedValue({
+      sessionId: "control", backend: "harness", harnessProfileId: "codex", model: "gpt-6-sol",
+      message: {id: "answer", role: "assistant", content: "Ready."},
+    });
+    const harness = (id: string, name: string, model: string) => ({id, name, kind: "codex_app_server", enabled: true, healthy: true,
+      localOnly: true, permitsSensitiveData: true, models: [model], defaultModel: model,
+      modelOptions: [{model, reasoningEfforts: [{id: "max", label: "Max", description: ""}], serviceTiers: []}]});
+    vi.mocked(useWorkspace).mockReturnValue({
+      api: {getOrCreateControlAssistantSession: vi.fn().mockResolvedValue(saved), getControlAssistantSession: vi.fn().mockResolvedValue(saved),
+        getChatAssistantConfig: vi.fn().mockResolvedValue({sessionId: "control", revision: 3, settings: config}),
+        updateChatAssistantConfig: vi.fn(), listChatMessages: vi.fn().mockResolvedValue([]), streamChat},
+      engagement: {id: "project", name: "Project"}, providers: [],
+      harnesses: [harness("codex", "Codex", "gpt-6-sol"), harness("claude", "Claude", "claude-opus-5-5")],
+    } as unknown as ReturnType<typeof useWorkspace>);
+    render(<DialogProvider><ThemeProvider><NebulaControlAssistant onNavigate={vi.fn()} onOpenSetting={vi.fn()} /></ThemeProvider></DialogProvider>);
+    await user.click(screen.getByRole("button", {name: "Open Butler"}));
+    await user.click(screen.getByRole("button", {name: "Butler settings"}));
+    await waitFor(() => expect(screen.getByRole("combobox", {name: "Butler effort"})).toHaveValue("max"));
+    expect(screen.queryByText(/Not saved/)).not.toBeInTheDocument();
+    await user.selectOptions(screen.getByRole("combobox", {name: "Butler model"}), "Claude · claude-opus-5-5");
+    expect(screen.getByText("Not saved. Butler still answers with gpt-6-sol.")).toBeInTheDocument();
+    await user.type(screen.getByRole("textbox", {name: "Ask Butler a question"}), "Which model?{enter}");
+    expect(screen.getByRole("alert")).toHaveTextContent("Not saved. Butler still answers with gpt-6-sol. Save or discard, then send.");
+    expect(streamChat).not.toHaveBeenCalled();
+    expect(screen.getByRole("textbox", {name: "Ask Butler a question"})).toHaveValue("Which model?");
+    await user.click(screen.getByRole("button", {name: "Discard"}));
+    expect(screen.queryByText(/Not saved/)).not.toBeInTheDocument();
+    await user.type(screen.getByRole("textbox", {name: "Ask Butler a question"}), "{enter}");
+    await waitFor(() => expect(streamChat).toHaveBeenCalledWith(expect.objectContaining({model: "gpt-6-sol"}), expect.any(Function), expect.any(AbortSignal)));
+  });
+
   it("loads saved settings when the panel opens before conversation restore finishes", async () => {
     const user = userEvent.setup();
     const saved = {

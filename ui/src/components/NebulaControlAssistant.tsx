@@ -59,6 +59,7 @@ import { readButlerReportTransform, settleButlerReportTransform, type ButlerRepo
 import { useButlerOverview } from "./useButlerOverview";
 import { beginButlerFeedback, feedbackFromButlerEvent, feedbackFromPendingTurn, formatButlerDuration, type ButlerTurnFeedback } from "./butlerTurnFeedback";
 import { ChatSubagentPostedResult, ChatSubagentResultCard, HarnessSubagentSettings, SubagentLimitField, useChatSubagents, type HarnessSubagentChoice } from "./chat-subagents";
+import { butlerSettingsDraft, butlerSettingsUnsaved } from "./butlerSettingsDraft";
 import { ButlerSubagentActivity, butlerActivityRows, hasUnreadReport } from "./ButlerSubagentActivity";
 import { ButlerLiveWorkBlock, ButlerSavedWorkBlock, butlerAnswerText, butlerLiveWork, type ButlerLiveWork } from "./ButlerWork";
 import { activityFromEvent, type ThreadActivity } from "../pages/butlerThreadActivity";
@@ -201,6 +202,7 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
   const [effortDraft, setEffortDraft] = useState("");
   // Butler's model, as "kind:profile:model"; empty keeps the saved one.
   const [runtimeDraft, setRuntimeDraft] = useState("");
+  const [unsavedSendBlocked, setUnsavedSendBlocked] = useState(false);
   const [cyberDraft, setCyberDraft] = useState<ChatAssistantConfig["harnessCyberAccessProgram"]>("automatic");
   const [subagentsDraft, setSubagentsDraft] = useState(false);
   const [subagentLimitDraft, setSubagentLimitDraft] = useState<number>();
@@ -577,6 +579,12 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
   const draftRuntime = runtimeDraft ? runtimeChoices.find((item) => runtimeKey(item) === runtimeDraft) : undefined;
   const selectedSettingsRuntime = draftRuntime ?? savedSettingsRuntime;
   const runtimeChanged = Boolean(draftRuntime && runtimeKey(draftRuntime) !== runtimeKey(savedSettingsRuntime));
+  // A picked model or effort is only a draft until Save; Butler keeps the saved one.
+  const settingsUnsaved = settingsOpen && !settingsBusy && !settingsError && butlerSettingsUnsaved(
+    butlerSettingsDraft(sessionConfig, runtime?.kind === "provider"),
+    { effort: effortDraft, cyber: cyberDraft, subagents: subagentsDraft, subagentLimit: subagentLimitDraft, harnessSubagent: harnessSubagentDraft },
+    runtimeChanged,
+  );
   const selectedHarness = selectedSettingsRuntime?.kind === "harness"
     ? harnesses.find((item) => item.id === selectedSettingsRuntime.id) : undefined;
   const selectedModelOptions = selectedHarness?.modelOptions?.find((item) => item.model === selectedSettingsRuntime?.model);
@@ -627,18 +635,10 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
   };
 
   const applySubagentDrafts = (config?: ChatAssistantConfig) => {
-    // Before Butler's first conversation, mirror Core's default: a provider
-    // Butler delegates until the operator saves otherwise.
-    setSubagentsDraft(config ? config.allowSubagents : runtime?.kind === "provider");
-    setSubagentLimitDraft(config?.maxActiveSubagents ?? undefined);
-    setHarnessSubagentDraft({
-      enabled: Boolean(config?.allowSubagents && (config.subagentProviderId || config.subagentHarnessProfileId)),
-      providerId: config?.subagentProviderId ?? "",
-      harnessId: config?.subagentHarnessProfileId,
-      model: config?.subagentModel ?? "",
-      limit: config?.maxActiveSubagents ?? undefined,
-      reasoningEffort: config?.subagentReasoningEffort,
-    });
+    const saved = butlerSettingsDraft(config, runtime?.kind === "provider");
+    setSubagentsDraft(saved.subagents);
+    setSubagentLimitDraft(saved.subagentLimit);
+    setHarnessSubagentDraft(saved.harnessSubagent);
   };
 
   const openSettings = () => {
@@ -722,11 +722,22 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [embed]);
 
+  const discardSettings = () => {
+    const saved = butlerSettingsDraft(sessionConfig, runtime?.kind === "provider");
+    setRuntimeDraft("");
+    setEffortDraft(saved.effort);
+    setCyberDraft(saved.cyber);
+    applySubagentDrafts(sessionConfig);
+    setSettingsStatus("");
+    setUnsavedSendBlocked(false);
+  };
+
   const saveSettings = async () => {
     if (!api || !selectedSettingsRuntime || settingsBusy || busy) return;
     setSettingsBusy(true);
     setSettingsError("");
     setSettingsStatus("");
+    setUnsavedSendBlocked(false);
     try {
       const targetSessionId = sessionId ?? (await getSavedSessionForTurn()).session.id;
       const current = settingsRevision === undefined || !sessionId
@@ -2479,6 +2490,8 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
   const send = async (currentText = draft, interrupt = false) => {
     const prompt = currentText.trim() || (pendingImages.length ? "Attached image" : "");
     if (!prompt || deviceBusy || loadingHistory || uploadingImage || !pendingReady) return;
+    // Butler would answer with the saved model: show the unsaved change instead.
+    if (settingsUnsaved) { setView("more"); setUnsavedSendBlocked(true); return; }
     setView("chat");
     const hasImages = pendingImages.length > 0;
     if (hasImages && !imageInputSupported) { setImageHelp(true); return; }
@@ -2890,7 +2903,7 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
       </section>
       <section id="butler-view-more" className={styles.viewPanel} aria-labelledby="butler-tab-more" hidden={view !== "more"}>
       {settingsOpen && <section id="butler-settings" className={styles.ownSettings} aria-label="Butler settings">
-        <div className={styles.settingsHeading}><strong>Butler settings</strong><span>{selectedSettingsRuntime?.model ?? ""}</span></div>
+        <div className={styles.settingsHeading}><strong>Butler settings</strong><span>{selectedSettingsRuntime?.model ?? ""}{settingsUnsaved ? " · unsaved" : ""}</span></div>
         <form onSubmit={(event) => { event.preventDefault(); void saveSettings(); }}>
           {runtimeChoices.length > 0 && <label>Model<select aria-label="Butler model" value={runtimeDraft || runtimeKey(savedSettingsRuntime)} disabled={settingsBusy || Boolean(settingsError)} onChange={(event) => { setRuntimeDraft(event.target.value); setEffortDraft(""); setCyberDraft("automatic"); }}>
             {savedSettingsRuntime && !runtimeChoices.some((item) => runtimeKey(item) === runtimeKey(savedSettingsRuntime)) && <option value={runtimeKey(savedSettingsRuntime)}>{savedSettingsRuntime.model} · saved</option>}
@@ -2905,8 +2918,9 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
             {subagentsDraft && <SubagentLimitField limit={subagentLimitDraft} delegator="Butler" disabled={settingsBusy || Boolean(settingsError)} onChange={setSubagentLimitDraft} />}
           </>}
           {selectedSettingsRuntime?.kind === "harness" && <HarnessSubagentSettings providers={providers} harnesses={harnesses} choice={harnessSubagentDraft} harnessName={selectedHarness?.name ?? "Butler"} disabled={settingsBusy || Boolean(settingsError)} onChange={setHarnessSubagentDraft} />}
-          <div className={styles.settingsActions}><button className="button quiet" type="submit" disabled={settingsBusy || Boolean(settingsError) || busy || (selectedSettingsRuntime?.kind === "harness" && harnessSubagentDraft.enabled && !((harnessSubagentDraft.providerId || harnessSubagentDraft.harnessId) && harnessSubagentDraft.model))}>Save</button>{sessionId && engagement && <button className="button quiet" type="button" onClick={() => { setHidden(true); onNavigate(`/projects/${encodeURIComponent(engagement.id)}/workbench?view=chat&session=${encodeURIComponent(sessionId)}&assistantSettings=open`); }}>Full Assistant settings</button>}</div>
+          <div className={styles.settingsActions}><button className="button quiet" type="submit" disabled={settingsBusy || Boolean(settingsError) || busy || (selectedSettingsRuntime?.kind === "harness" && harnessSubagentDraft.enabled && !((harnessSubagentDraft.providerId || harnessSubagentDraft.harnessId) && harnessSubagentDraft.model))}>Save</button>{settingsUnsaved && <button className="button quiet" type="button" onClick={discardSettings}>Discard</button>}{sessionId && engagement && <button className="button quiet" type="button" onClick={() => { setHidden(true); onNavigate(`/projects/${encodeURIComponent(engagement.id)}/workbench?view=chat&session=${encodeURIComponent(sessionId)}&assistantSettings=open`); }}>Full Assistant settings</button>}</div>
           {settingsBusy && <p role="status">{!api ? "Connect to Core to load Butler settings." : !engagement ? "Choose a project to load Butler settings." : "Loading Butler settings…"}</p>}
+          {settingsUnsaved && <p role={unsavedSendBlocked ? "alert" : "status"}>Not saved. Butler still answers with {savedSettingsRuntime?.model ?? "its saved model"}.{unsavedSendBlocked ? " Save or discard, then send." : ""}</p>}
           {settingsStatus && <p role="status">{settingsStatus}</p>}
           {settingsError && <p role="alert">{settingsError}</p>}
         </form>
@@ -3097,7 +3111,7 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
   const attentionLabel = `${attentionCount} open incident${attentionCount === 1 ? "" : "s"} ${attentionCount === 1 ? "needs" : "need"} attention in the selected project`;
   const toggleFloating = () => { if (open) setHidden((value) => !value); else { setOpen(true); setHidden(false); } };
   return <NebulaAssistantLauncherContext.Provider value={{ opened: open, visible: open && !hidden, attentionCount, toggle: nativeShell ? toggleFloating : () => { setHidden(true); onNavigate(butlerModePath(engagement?.id ?? projectIdFromPath(window.location.pathname))); } }}>
-    <ButlerPanelBridgeContext.Provider value={{ embed: setEmbed, startVoice: startVoiceFromButlerMode, voiceAvailable: Boolean(api && engagement && runtime && !busy && !loadingHistory), attentionCount }}>
+    <ButlerPanelBridgeContext.Provider value={{ embed: setEmbed, startVoice: startVoiceFromButlerMode, voiceAvailable: Boolean(api && engagement && runtime && !busy && !loadingHistory), attentionCount, unsavedSettings: settingsUnsaved && engagement ? { projectId: engagement.id, savedModel: savedSettingsRuntime?.model } : undefined }}>
     {children}
     </ButlerPanelBridgeContext.Provider>
     {!children && (!open || hidden) ? <button className={styles.launcher} type="button" aria-label={`${hidden ? "Show Butler" : "Open Butler"}${attentionCount ? `; ${attentionLabel}` : ""}`} title={attentionCount ? attentionLabel : "Butler"} onClick={() => { setOpen(true); setHidden(false); }}><img src="/nebula-logo.svg" width="22" height="36" alt="" aria-hidden="true" />{attentionCount > 0 && <span className={styles.launcherAttention} aria-hidden="true" />}</button> : null}

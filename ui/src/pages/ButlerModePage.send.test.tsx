@@ -42,7 +42,8 @@ function queueAnswer(path: string) {
 vi.mock("../state/WorkspaceContext", () => ({
   useWorkspace: () => ({ api, coreState: "online", engagement: project, engagements: [project], providers: [provider], harnesses: [], selectEngagement: vi.fn() }),
 }));
-vi.mock("../state/ButlerPanelBridge", () => ({ useButlerPanelBridge: () => null }));
+let bridge: { unsavedSettings?: { projectId: string; savedModel?: string } } | null = null;
+vi.mock("../state/ButlerPanelBridge", () => ({ useButlerPanelBridge: () => bridge }));
 vi.mock("../components/DialogSystem", () => ({ useConfirmation: () => vi.fn() }));
 vi.mock("../hooks/useCompactLayout", () => ({ useCompactLayout: () => false, isNebulaShell: () => false }));
 vi.mock("../components/NebulaVoice", () => ({ MicrophoneIcon: () => null }));
@@ -54,6 +55,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   localStorage.clear();
   sessionStorage.clear();
+  bridge = null;
   threadQueue = { revision: 0, paused: false, items: [] };
   queueWrites.length = 0;
   request.mockImplementation(async (path: string, init?: { method?: string; body?: string }) => {
@@ -329,3 +331,14 @@ it("reads the thread again when Core sends a queued reply, even if the thread li
   // Saved messages, including posted Butler check summaries, show when Core saved them (Eastern by default).
   expect(within(log()).getByText(/^Nov 28(, 2026)?, 3:42\s?PM EST$/)).toHaveAttribute("datetime", "2026-11-28T20:42:00Z");
 }, 30_000);
+
+it("keeps the message and warns when Butler's picked model is not saved", async () => {
+  bridge = { unsavedSettings: { projectId: "p1", savedModel: "gpt-6-sol" } };
+  mount();
+  const composer = screen.getByRole("textbox", { name: "Message Butler" });
+  await userEvent.type(composer, "Which model?{Enter}");
+  expect(screen.getByRole("alert")).toHaveTextContent("Butler settings aren't saved, so Butler would still answer with gpt-6-sol.");
+  expect(composer).toHaveValue("Which model?");
+  expect(getOrCreateControlAssistantSession).not.toHaveBeenCalled();
+  expect(streamChat).not.toHaveBeenCalled();
+});
