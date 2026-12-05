@@ -189,7 +189,13 @@ background action can be treated as verified solely because a tool returned.
 A check, scheduled or event-driven, that only reads live Core state resolves
 when no idle main goals require work. A check needs attention ("Needs you")
 only when it raised an operator action request that is still open; that is
-how Butler hands a person something only a person can do. Any other unsettled
+how Butler hands a person something only a person can do. The check's step
+records the request's ID (`operator_request_id`), and the label follows that
+request: when the operator marks it Done or Cancel on the board, or Butler or
+its auto-check closes it, Core moves the check to resolved, or to cancelled
+when every request it raised was cancelled. A check saved before steps named
+their request follows the rule that labelled it, and leaves Needs you once no
+request is open in its scope (any project, for a Nebula-wide check). Any other unsettled
 outcome is uncertain: idle main goals left after reads or changes, a saved
 change without a confirmed downstream result, a change whose side effects are
 unclear, or an investigation that did not finish. After a restart,

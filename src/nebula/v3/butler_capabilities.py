@@ -977,6 +977,12 @@ class ButlerCapabilities:
             )
             if index is None or steps[index].get("status") != "running":
                 return
+            from .operator_action_requests import (
+                CHECK_STEP_REQUEST_KEY,
+                CREATE_TOOL,
+                created_request_id,
+            )
+
             steps[index] = {
                 **steps[index],
                 "status": (
@@ -990,6 +996,13 @@ class ButlerCapabilities:
                 ),
                 "finished_at": utc_now().isoformat(),
                 **({"error_type": type(error).__name__} if error else {}),
+                **(
+                    {CHECK_STEP_REQUEST_KEY: request_id}
+                    if error is None
+                    and operation == CREATE_TOOL
+                    and (request_id := created_request_id(result))
+                    else {}
+                ),
             }
             updates: dict[str, Any] = {"steps": steps}
             parent_message = operation == "nebula.work.message_chat" or (

@@ -18,6 +18,7 @@ from nebula.v3.butler_board import butler_board_router
 from nebula.v3.chat_goals import ChatGoalService, GoalWrite
 from nebula.v3.domain import (
     ButlerIncident,
+    ButlerRecoveryCase,
     ChatGoal,
     ChatGoalStatus,
     ChatSession,
@@ -39,8 +40,11 @@ from nebula.v3.operator_action_requests import (
     DefaultCheckEvaluator,
     IncidentNotifier,
     OperatorActionRecord,
+    CHECK_STEP_REQUEST_KEY,
     close_request,
     create_request,
+    created_request_id,
+    settle_needs_you_checks,
     goal_wait_reason,
     list_requests,
     parse_record,
@@ -767,3 +771,113 @@ def test_goal_wait_reason_keeps_hygiene_away():
         blocked_reason=goal_wait_reason("req-1", record),
     )
     assert classify_reason(goal)[0] == "never"
+
+
+# Checks that raised a request ------------------------------------------------
+
+
+async def _needs_you_check(store, project_id, *request_ids, signal="butler.goal_blocked"):
+    steps = [
+        {"id": f"step-{index}", "operation": CREATE_TOOL, "status": "applied",
+         **({CHECK_STEP_REQUEST_KEY: request_id} if request_id else {})}
+        for index, request_id in enumerate(request_ids or (None,))
+    ]
+    return await store.create(
+        ButlerRecoveryCase(
+            engagement_id=project_id,
+            trigger="periodic",
+            signal=signal,
+            source_event_id="event-1",
+            source_event_sequence=1,
+            authority_revision=1,
+            status="needs_attention",
+            summary="Butler check",
+            outcome="Butler asked the operator to restart the host.",
+            steps=steps,
+            finished_at=utc_now(),
+        )
+    )
+
+
+async def _operator_closes(store, project_id, request_id, *, cancel=False):
+    # The board's Done and Cancel buttons post these Work check-ins.
+    summary = f"{CANCEL_SUMMARY_PREFIX}." if cancel else "Operator marked this request done."
+    await WorkService(store).check_in(
+        project_id, request_id, WorkCheckIn(summary=summary, status="done"),
+        actor_kind="operator", actor_id="operator",
+    )
+
+
+async def test_needs_you_check_settles_when_the_operator_closes_its_request(tmp_path):
+    store = NebulaStore(tmp_path / "core.db")
+    project, _ = await _project(store)
+    done = await create_request(store, _arguments(project.id), evaluator=FixedEvaluator(False))
+    cancel = await create_request(
+        store, _arguments(project.id, device_or_host="lab-host-2"), evaluator=FixedEvaluator(False)
+    )
+    assert created_request_id(done) == done["request"]["id"]
+    done_check = await _needs_you_check(store, project.id, done["request"]["id"])
+    cancel_check = await _needs_you_check(store, project.id, cancel["request"]["id"])
+
+    await _operator_closes(store, project.id, done["request"]["id"])
+    settled = await store.get(ButlerRecoveryCase, done_check.id)
+    assert settled.status == "resolved"
+    assert settled.outcome.endswith("The operator request it raised was closed.")
+    # A check whose own request is still open keeps Needs you.
+    assert (await store.get(ButlerRecoveryCase, cancel_check.id)).status == "needs_attention"
+
+    await _operator_closes(store, project.id, cancel["request"]["id"], cancel=True)
+    cancelled = await store.get(ButlerRecoveryCase, cancel_check.id)
+    assert cancelled.status == "cancelled"
+    assert cancelled.outcome.endswith("was cancelled.")
+
+
+async def test_needs_you_check_waits_for_every_request_it_raised(tmp_path):
+    store = NebulaStore(tmp_path / "core.db")
+    project, _ = await _project(store)
+    first = await create_request(store, _arguments(project.id), evaluator=FixedEvaluator(False))
+    second = await create_request(
+        store, _arguments(project.id, device_or_host="lab-host-2"), evaluator=FixedEvaluator(False)
+    )
+    check = await _needs_you_check(store, project.id, first["request"]["id"], second["request"]["id"])
+    await close_request(
+        store, project.id, first["request"]["id"], outcome="closed",
+        evidence=["Host answers again"], closed_by="butler", notifier=None,
+    )
+    assert (await store.get(ButlerRecoveryCase, check.id)).status == "needs_attention"
+    await close_request(
+        store, project.id, second["request"]["id"], outcome="cancelled",
+        evidence=["No longer needed"], closed_by="butler", notifier=None,
+    )
+    # One request was done, so the check resolved.
+    assert (await store.get(ButlerRecoveryCase, check.id)).status == "resolved"
+    assert await settle_needs_you_checks(store) == []
+
+
+async def test_older_needs_you_checks_follow_their_scope(tmp_path):
+    store = NebulaStore(tmp_path / "core.db")
+    project, _ = await _project(store)
+    other, _ = await _project(store, "Other")
+    mine = await create_request(store, _arguments(project.id), evaluator=FixedEvaluator(False))
+    theirs = await create_request(
+        store, _arguments(other.id, device_or_host="other-host"), evaluator=FixedEvaluator(False)
+    )
+    assert theirs["created"]
+    # Steps recorded before request IDs name no request.
+    project_check = await _needs_you_check(store, project.id)
+    global_check = await _needs_you_check(store, project.id, signal="butler.global_periodic_check")
+    unrelated = await store.create(
+        ButlerRecoveryCase(
+            engagement_id=project.id, trigger="periodic", signal="butler.goal_blocked",
+            source_event_id="event-2", source_event_sequence=2, authority_revision=1,
+            status="needs_attention", summary="No request", finished_at=utc_now(),
+        )
+    )
+    await _operator_closes(store, project.id, mine["request"]["id"])
+    assert (await store.get(ButlerRecoveryCase, project_check.id)).status == "resolved"
+    # A Nebula-wide check stays while any project's request is open.
+    assert (await store.get(ButlerRecoveryCase, global_check.id)).status == "needs_attention"
+    await _operator_closes(store, other.id, theirs["request"]["id"])
+    assert (await store.get(ButlerRecoveryCase, global_check.id)).status == "resolved"
+    # A check that raised no request is never changed here.
+    assert (await store.get(ButlerRecoveryCase, unrelated.id)).status == "needs_attention"

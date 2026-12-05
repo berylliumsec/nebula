@@ -52,6 +52,7 @@ from .database import EntityRow
 from .diagnostics import record_caught_exception
 from .domain import (
     ButlerIncident,
+    ButlerRecoveryCase,
     ChatGoal,
     ChatGoalStatus,
     ChatSession,
@@ -86,6 +87,9 @@ CANCEL_SUMMARY_PREFIX = "Operator cancelled this request"
 DONE_SUMMARY_PREFIX = "Operator marked this request done"
 GOAL_WAIT_MARKER = "operator-action:"
 GOAL_METADATA_KEY = "operator_action_request_id"
+# A Butler check's applied create step names the request it raised.
+CHECK_STEP_REQUEST_KEY = "operator_request_id"
+GLOBAL_CHECK_SIGNAL = "butler.global_periodic_check"
 INCIDENT_SOURCE = "operator_action"
 WORK_ACTOR = "butler"
 DESCRIPTION_LIMIT = 20_000
@@ -1249,6 +1253,7 @@ async def close_request(
         resumed = await _finish_resume(
             store, service, work, project_id, request_id, record
         )
+    await settle_needs_you_checks_safely(store)
     view = view_of(await service.get(project_id, request_id))
     return {"closed": True, "notified": notified, "resume": resumed, **view.summary()}
 
@@ -1381,6 +1386,131 @@ async def _block_goal(
 # ---------------------------------------------------------------------------
 # Sweep
 # ---------------------------------------------------------------------------
+
+
+def raised_request(steps: Iterable[Mapping[str, Any]]) -> bool:
+    """Whether a Butler check's steps include a request it raised."""
+
+    return any(
+        step.get("operation") == CREATE_TOOL and step.get("status") == "applied"
+        for step in steps
+    )
+
+
+def raised_request_ids(steps: Iterable[Mapping[str, Any]]) -> list[str]:
+    """The requests a Butler check raised, where its steps recorded them."""
+
+    return [
+        str(step[CHECK_STEP_REQUEST_KEY])
+        for step in steps
+        if step.get("operation") == CREATE_TOOL
+        and step.get("status") == "applied"
+        and step.get(CHECK_STEP_REQUEST_KEY)
+    ]
+
+
+def created_request_id(result: Mapping[str, Any] | None) -> str | None:
+    """The request a create call saved or found open (a duplicate)."""
+
+    request = result.get("request") if isinstance(result, Mapping) else None
+    value = request.get("id") if isinstance(request, Mapping) else None
+    return str(value) if value else None
+
+
+async def settle_needs_you_checks(store: NebulaStore) -> list[str]:
+    """Take finished checks off "Needs you" once nothing they raised is open.
+
+    A check finishes as ``needs_attention`` only while an operator action
+    request it raised is open (``ButlerRecovery._update_case``). When the
+    operator or Butler closes that request, the check becomes ``resolved``,
+    or ``cancelled`` when every request it raised was cancelled. A check whose
+    steps predate request IDs follows the rule that labelled it: it stays
+    while any request is open in its scope (every project for a Nebula-wide
+    check). Idempotent; a concurrent case write is left for the next call.
+    """
+
+    cases = [
+        case
+        for case in await store.find_entities(
+            ButlerRecoveryCase, {"status": "needs_attention"}
+        )
+        if raised_request(case.steps)
+    ]
+    if not cases:
+        return []
+    views = {
+        item.id: (item, view_of(item, name))
+        for item, name in await _request_rows(store, done=None)
+    }
+    open_projects = {
+        view.project_id for _item, view in views.values() if view.status == "open"
+    }
+    settled: list[str] = []
+    for case in cases:
+        ids = raised_request_ids(case.steps)
+        outcomes: list[str] = []
+        if ids:
+            for request_id in ids:
+                found = views.get(request_id)
+                if found is None:
+                    # Deleted, or its project archived: nothing is left to do.
+                    outcomes.append("closed")
+                    continue
+                item, view = found
+                if view.status == "open":
+                    break
+                outcomes.append(
+                    view.record.status
+                    if view.record is not None and view.record.status != "open"
+                    else await _closing_outcome(store, item)
+                )
+            if len(outcomes) != len(ids):
+                continue
+        else:
+            scope_open = (
+                bool(open_projects)
+                if case.signal == GLOBAL_CHECK_SIGNAL
+                else case.engagement_id in open_projects
+            )
+            if scope_open:
+                continue
+            outcomes.append("closed")
+        cancelled = all(outcome == "cancelled" for outcome in outcomes)
+        note = (
+            " The operator request it raised was cancelled."
+            if cancelled
+            else " The operator request it raised was closed."
+        )
+        try:
+            await store.update(
+                ButlerRecoveryCase,
+                case.id,
+                {
+                    "status": "cancelled" if cancelled else "resolved",
+                    "outcome": case.outcome[: 1000 - len(note)] + note,
+                },
+                expected_revision=case.revision,
+            )
+        except (ConflictError, NotFoundError):
+            # diagnostic-expected: a concurrent case write; the next request close settles it.
+            continue
+        settled.append(case.id)
+    return settled
+
+
+async def settle_needs_you_checks_safely(store: NebulaStore) -> None:
+    """Settle "Needs you" checks without failing the request close that asked."""
+
+    try:
+        (await settle_needs_you_checks(store))
+    except Exception as exc:
+        record_caught_exception(
+            "butler",
+            "butler.operator_action.settle_checks_failed",
+            "Butler checks that raised a closed operator request could not be updated; the next close retries.",
+            exc,
+            stage="operator-action-settle",
+        )
 
 
 async def _closing_outcome(
@@ -1549,6 +1679,8 @@ async def sweep_operator_actions(
     for entry in actions:
         key = f"{entry['action']}:{entry['outcome']}"
         counts[key] = counts.get(key, 0) + 1
+    # Catch up checks whose request closed while no close call settled them.
+    await settle_needs_you_checks_safely(store)
     return {
         "at": now.isoformat(),
         "counts": counts,

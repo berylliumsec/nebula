@@ -2739,12 +2739,13 @@ class ButlerRecoveryService:
     ) -> bool:
         """Whether this check raised an operator action request that is still open."""
 
-        from .operator_action_requests import CREATE_TOOL, list_requests
+        from .operator_action_requests import (
+            list_requests,
+            raised_request,
+            raised_request_ids,
+        )
 
-        if not any(
-            step.get("operation") == CREATE_TOOL and step.get("status") == "applied"
-            for step in steps
-        ):
+        if not raised_request(steps):
             return False
         # The global check may raise a request for any project it oversees.
         scope = (
@@ -2752,7 +2753,16 @@ class ButlerRecoveryService:
             if case.signal == "butler.global_periodic_check"
             else [case.engagement_id]
         )
-        return bool(await list_requests(self.store, project_ids=scope, limit=1))
+        ids = set(raised_request_ids(steps))
+        if not ids:
+            # Steps saved before they named their request.
+            return bool(await list_requests(self.store, project_ids=scope, limit=1))
+        return any(
+            view.id in ids
+            for view in await list_requests(
+                self.store, project_ids=scope, limit=1_000_000
+            )
+        )
 
     async def _claim_case(
         self, project_id: str, worker_id: str
