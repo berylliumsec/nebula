@@ -29,7 +29,17 @@ ANSWER_TIMING_KEY = "answer_timing"
 # Harness item kinds whose duration is the harness running something, as
 # opposed to the vendor model thinking or writing.
 HARNESS_COMMAND_KINDS = frozenset(
-    {"command", "file_change", "tool", "web_search", "browser", "image", "skill", "subagent", "hook"}
+    {
+        "command",
+        "file_change",
+        "tool",
+        "web_search",
+        "browser",
+        "image",
+        "skill",
+        "subagent",
+        "hook",
+    }
 )
 
 Interval = tuple[datetime, datetime]
@@ -249,9 +259,7 @@ def provider_turn_timing(
         for span in tool_calls
         if span.started_at is not None
     ]
-    waits = [
-        (item.requested_at, item.decided_at or ended_at) for item in approvals
-    ]
+    waits = [(item.requested_at, item.decided_at or ended_at) for item in approvals]
     return TurnTiming(
         turn_id=turn_id,
         backend="provider",
@@ -282,6 +290,7 @@ def harness_turn_timing(
     started_at: datetime,
     ended_at: datetime,
     queued_at: datetime | None,
+    admitted_at: datetime | None,
     harness_started_at: datetime | None,
     harness_completed_at: datetime | None,
     events: Sequence[Mapping[str, Any]],
@@ -297,11 +306,14 @@ def harness_turn_timing(
     vendor model reading, thinking and writing.
     """
 
+    # Only Core's capacity queue counts as queued. A direct-lane turn never
+    # queues; preparing it until the harness starts is Nebula's own time.
     queue: list[Interval] = []
     queue_start = _aware(queued_at)
+    queue_end = _aware(admitted_at)
+    if queue_start and queue_end and queue_end > queue_start:
+        queue.append((queue_start, queue_end))
     run_start = _aware(harness_started_at)
-    if queue_start and run_start and run_start > queue_start:
-        queue.append((queue_start, run_start))
     run_end = _aware(harness_completed_at) or ended_at
 
     opened: dict[str, tuple[datetime, str, str]] = {}

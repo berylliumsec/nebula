@@ -107,19 +107,54 @@ def test_parts_never_exceed_the_turn_or_go_negative() -> None:
     parts = timing.parts
     assert parts.model == 3_000
     assert parts.tools == 0
-    assert parts.queued + parts.model + parts.tools + parts.approval + parts.nebula == 3_000
+    assert (
+        parts.queued + parts.model + parts.tools + parts.approval + parts.nebula
+        == 3_000
+    )
 
 
 def test_harness_turn_splits_commands_from_the_vendor_model() -> None:
     events = [
-        {"type": "item_started", "item_id": "c1", "item_kind": "command", "title": "nmap", "occurred_at": iso(3)},
-        {"type": "item_started", "item_id": "r1", "item_kind": "reasoning", "occurred_at": iso(2)},
-        {"type": "item_completed", "item_id": "r1", "item_kind": "reasoning", "occurred_at": iso(3)},
+        {
+            "type": "item_started",
+            "item_id": "c1",
+            "item_kind": "command",
+            "title": "nmap",
+            "occurred_at": iso(3),
+        },
+        {
+            "type": "item_started",
+            "item_id": "r1",
+            "item_kind": "reasoning",
+            "occurred_at": iso(2),
+        },
+        {
+            "type": "item_completed",
+            "item_id": "r1",
+            "item_kind": "reasoning",
+            "occurred_at": iso(3),
+        },
         {"type": "approval_required", "approval_id": "a1", "occurred_at": iso(10)},
         {"type": "approval", "approval_id": "a1", "occurred_at": iso(12)},
-        {"type": "item_completed", "item_id": "c1", "item_kind": "command", "occurred_at": iso(15)},
-        {"type": "tool_started", "item_id": "t1", "item_kind": "tool", "tool_name": "web.search", "occurred_at": iso(16)},
-        {"type": "tool_completed", "item_id": "t1", "item_kind": "tool", "occurred_at": iso(17)},
+        {
+            "type": "item_completed",
+            "item_id": "c1",
+            "item_kind": "command",
+            "occurred_at": iso(15),
+        },
+        {
+            "type": "tool_started",
+            "item_id": "t1",
+            "item_kind": "tool",
+            "tool_name": "web.search",
+            "occurred_at": iso(16),
+        },
+        {
+            "type": "tool_completed",
+            "item_id": "t1",
+            "item_kind": "tool",
+            "occurred_at": iso(17),
+        },
     ]
     timing = harness_turn_timing(
         turn_id="turn-4",
@@ -128,6 +163,7 @@ def test_harness_turn_splits_commands_from_the_vendor_model() -> None:
         started_at=at(0),
         ended_at=at(21),
         queued_at=at(0),
+        admitted_at=at(1),
         harness_started_at=at(1),
         harness_completed_at=at(20),
         events=events,
@@ -147,6 +183,26 @@ def test_harness_turn_splits_commands_from_the_vendor_model() -> None:
     assert timing.harness_kind == "codex"
 
 
+def test_harness_startup_before_the_harness_runs_is_not_queued() -> None:
+    # A direct-lane turn never waits in Core's queue; preparing it is Nebula's time.
+    timing = harness_turn_timing(
+        turn_id="turn-5",
+        status="complete",
+        complete=True,
+        started_at=at(0),
+        ended_at=at(30),
+        queued_at=None,
+        admitted_at=None,
+        harness_started_at=at(10),
+        harness_completed_at=at(30),
+        events=[],
+    )
+
+    assert timing.parts.queued == 0
+    assert timing.parts.nebula == 10_000
+    assert timing.parts.model == 20_000
+
+
 def test_summary_reports_percentiles_and_shares() -> None:
     timings = [
         provider_turn_timing(
@@ -157,7 +213,13 @@ def test_summary_reports_percentiles_and_shares() -> None:
             ended_at=at(10),
             queued_at=at(0),
             admitted_at=at(1),
-            work_steps=[{"started_at": iso(1), "ended_at": iso(10), "first_output_at": iso(1 + index)}],
+            work_steps=[
+                {
+                    "started_at": iso(1),
+                    "ended_at": iso(10),
+                    "first_output_at": iso(1 + index),
+                }
+            ],
             tool_calls=[],
             approvals=[],
         )

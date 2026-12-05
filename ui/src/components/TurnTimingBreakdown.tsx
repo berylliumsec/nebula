@@ -36,7 +36,7 @@ export function partDetail(part: TurnTimingPart, timing: TurnTiming): string {
     case "queued":
       return "waiting for capacity";
     case "nebula":
-      return "context, saving, routing";
+      return "preparing, saving, routing";
   }
 }
 
