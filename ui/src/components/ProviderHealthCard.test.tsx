@@ -52,4 +52,17 @@ describe("ProviderHealthCard", () => {
     render(<ProviderHealthCard provider={{ ...discoveredProvider, providerType: "openai", name: "OpenAI API", options: { openai_cyber_access_program: "daybreak_blue" } }} />);
     expect(screen.getByText("Daybreak Blue requested")).toBeVisible();
   });
+
+  it("places and shows a hold that keeps new work off the provider", async () => {
+    const onHold = vi.fn(async () => undefined);
+    const user = userEvent.setup();
+    const { rerender } = render(<ProviderHealthCard provider={discoveredProvider} onHold={onHold} />);
+    await user.click(screen.getByRole("button", { name: "Hold Local vLLM" }));
+    expect(onHold).toHaveBeenCalledWith(discoveredProvider);
+
+    rerender(<ProviderHealthCard provider={{ ...discoveredProvider, hold: { reason: "vendor incident", placedAt: "2026-12-05T12:00:00Z" } }} onHold={onHold} />);
+    expect(screen.getByText("on hold")).toBeVisible();
+    expect(screen.getByText(/vendor incident\. No new work is routed here\./)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Release hold on Local vLLM" })).toHaveAttribute("aria-pressed", "true");
+  });
 });
