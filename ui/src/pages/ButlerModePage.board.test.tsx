@@ -31,6 +31,8 @@ vi.mock("../diagnostics", () => ({ logCaughtDiagnostic: vi.fn() }));
 vi.mock("../components/structured-result/ProjectSnapshotPanel", () => ({ ProjectSnapshotPanel: ({ projectId, projectName, sessionId, layerClassName, minimized, onClose }: { projectId: string; projectName?: string; sessionId?: string; layerClassName?: string; minimized: boolean; onClose: () => void }) => <div role="dialog" aria-label="Project Snapshot" data-layer={layerClassName}>
   {`${projectName} ${projectId} ${sessionId} ${minimized ? "minimized" : "open"}`}<button type="button" onClick={onClose}>Close Project Snapshot</button>
 </div> }));
+vi.mock("./ButlerPhoneFiles", () => ({ ButlerPhoneFiles: ({ projectId, openPath }: { projectId: string; openPath?: string }) => <p>{`Phone files ${projectId} ${openPath ?? ""}`}</p> }));
+vi.mock("./ButlerProjectsList", () => ({ ButlerProjectsList: ({ onOpenSnapshot }: { onOpenSnapshot: (project: { id: string; name: string }) => void }) => <button type="button" onClick={() => onOpenSnapshot({ id: "p1", name: "Research" })}>Research: open Project Snapshot</button> }));
 vi.mock("./ButlerChatBrief", () => ({ ButlerChatBrief: ({ onAsk, asking, onBack, onOpenSnapshot, sessionId, butlerCase }: { onAsk: (value: unknown) => void; asking?: boolean; onBack: () => void; onOpenSnapshot?: (project: { id: string; name: string }) => void; sessionId: string; butlerCase?: { stage: { label: string }; onOpen?: () => void } }) => <>
   <button type="button" onClick={() => onAsk(undefined)}>{asking ? "Added to question" : "Ask Butler about this"}</button>
   <button type="button" onClick={onBack}>Back to board</button>
@@ -366,19 +368,20 @@ describe("the All projects link", () => {
     expect(await screen.findByRole("heading", { name: "Projects page" })).toBeVisible();
   });
 
-  it("in the iPhone app, has no Code & files section, even from a code link", async () => {
+  it("in the iPhone app, reads Code & files on the phone, even from a code link", async () => {
     layout.shell = true;
     try {
-      render(<MemoryRouter initialEntries={["/butler?section=code"]}><ButlerModePage /></MemoryRouter>);
+      render(<MemoryRouter initialEntries={["/butler?section=code&project=p1&file=build/repro.sh"]}><ButlerModePage /></MemoryRouter>);
       expect(await screen.findByRole("navigation", { name: "Butler sections" })).toBeVisible();
-      expect(screen.queryByRole("button", { name: "Code & files" })).toBeNull();
-      expect(screen.getByRole("button", { name: /^Board/ })).toHaveAttribute("aria-current", "page");
+      expect(screen.getByRole("button", { name: "Code & files" })).toHaveAttribute("aria-current", "page");
+      // The phone's read-only file view, not the desktop editor, opens the linked file.
+      expect(await screen.findByText("Phone files p1 build/repro.sh")).toBeVisible();
     } finally {
       layout.shell = false;
     }
   });
 
-  it("in the iPhone app, has nothing to exit to and no way out to All projects", async () => {
+  it("in the iPhone app, has nothing to exit to and lists All projects inside Butler mode", async () => {
     layout.compact = true;
     layout.shell = true;
     try {
@@ -387,11 +390,18 @@ describe("the All projects link", () => {
       expect(screen.queryByRole("button", { name: "Exit Butler mode" })).toBeNull();
       await userEvent.keyboard("{Escape}");
       expect(screen.getByRole("heading", { name: "Butler", level: 1 })).toBeVisible();
+      // The desktop top bar's pulse sits under the title.
+      expect(await screen.findByLabelText("Goal chat status across projects")).toHaveTextContent("1 need you");
       await userEvent.click(screen.getByRole("tab", { name: /More/ }));
       const sheet = screen.getByRole("dialog", { name: "More in Butler" });
+      expect(within(sheet).getAllByRole("button").map((button) => button.textContent)).toEqual(["All projects", "Code & files", "Memory", "Settings"]);
       expect(within(sheet).queryByRole("button", { name: "Open full Nebula" })).toBeNull();
-      expect(within(sheet).queryByRole("link", { name: "All projects" })).toBeNull();
       expect(screen.queryByRole("link", { name: "All projects" })).toBeNull();
+      await userEvent.click(within(sheet).getByRole("button", { name: "All projects" }));
+      await userEvent.click(await screen.findByRole("button", { name: "Research: open Project Snapshot" }));
+      // A project's Snapshot, opened from no chat.
+      expect(await screen.findByRole("dialog", { name: "Project Snapshot" })).toHaveTextContent("Research p1 undefined open");
+      expect(screen.queryByRole("heading", { name: "Projects page" })).toBeNull();
     } finally {
       layout.shell = false;
     }

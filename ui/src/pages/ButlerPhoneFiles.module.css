@@ -1,0 +1,95 @@
+/* Code & files in the iPhone app: a folder list, then one read-only file. */
+.files {
+  display: flex;
+  min-height: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 8px;
+  padding: 4px 16px 16px;
+  overflow: auto;
+}
+
+.head { display: flex; align-items: center; gap: 4px; min-height: var(--touch-target, 44px); }
+.head h2 { min-width: 0; margin: 0; overflow: hidden; font-size: 17px; font-weight: var(--weight-semibold); text-overflow: ellipsis; white-space: nowrap; }
+
+.back {
+  display: inline-grid;
+  width: var(--touch-target, 44px);
+  height: var(--touch-target, 44px);
+  flex: 0 0 auto;
+  place-items: center;
+  margin-left: -12px;
+  border: 0;
+  border-radius: var(--radius-control);
+  color: var(--accent);
+  background: transparent;
+}
+
+.picker label { display: grid; gap: 4px; }
+.picker select { width: 100%; min-height: var(--touch-target, 44px); }
+
+.crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; color: var(--muted); font-family: var(--font-mono, ui-monospace, monospace); font-size: var(--type-meta); }
+.crumb { min-height: 32px; padding: 0 2px; border: 0; color: var(--accent); background: transparent; font: inherit; }
+.crumb[aria-current="page"] { color: var(--muted); }
+
+.list { display: grid; margin: 0; padding: 0; list-style: none; }
+.list li { border-bottom: 1px solid var(--border-soft); }
+.row {
+  display: flex;
+  width: 100%;
+  min-height: 52px;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 2px;
+  border: 0;
+  color: var(--muted);
+  background: transparent;
+  text-align: left;
+}
+.row:active { background: var(--surface-hover); }
+.name { display: grid; min-width: 0; flex: 1 1 auto; gap: 2px; color: var(--text); }
+.name > .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.name small { display: flex; align-items: center; gap: 5px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+
+.dot { display: inline-block; width: 7px; height: 7px; flex: 0 0 auto; border-radius: 50%; background: var(--muted); }
+.dot[data-state="working"] { background: var(--blue); }
+.dot[data-state="waiting"] { background: var(--orange); }
+.dot[data-state="failed"] { background: var(--red); }
+
+.mono { font-family: var(--font-mono, ui-monospace, monospace); }
+.muted { color: var(--muted); font-size: var(--type-secondary); }
+.error { color: var(--red); font-size: var(--type-secondary); }
+.where { margin: -4px 0 0; color: var(--muted); font-size: var(--type-meta); }
+
+.code {
+  min-height: 160px;
+  flex: 1 1 auto;
+  margin: 0 -16px;
+  padding: 10px 16px 10px 0;
+  overflow: auto;
+  border-block: 1px solid var(--border-soft);
+  background: var(--canvas);
+}
+.code > p { padding-left: 16px; }
+.lines { margin: 0; padding: 0; list-style: none; font-family: var(--font-mono, ui-monospace, monospace); font-size: 12px; line-height: 1.6; }
+.lines li { display: flex; gap: 12px; }
+.lines li > span { width: 4ch; flex: 0 0 auto; color: var(--muted); text-align: right; user-select: none; }
+.lines code { font: inherit; white-space: pre; }
+
+.who { padding: 4px 0; }
+.who summary { min-height: var(--touch-target, 44px); align-content: center; font-weight: var(--weight-semibold); }
+.who ol { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.who li { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: var(--type-secondary); }
+
+.actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(0, 1fr)); gap: 8px; padding-top: 4px; }
+.primary,
+.secondary {
+  min-height: var(--touch-target, 44px);
+  padding: 0 14px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-control);
+  font-weight: var(--weight-medium);
+}
+.primary { border-color: transparent; color: var(--canvas); background: var(--accent); }
+.secondary { color: var(--text); background: var(--surface-raised); }
+.link { min-height: 32px; border: 0; color: var(--accent); background: transparent; font-size: var(--type-secondary); }

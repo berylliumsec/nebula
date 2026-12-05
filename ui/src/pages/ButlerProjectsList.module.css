@@ -1,0 +1,48 @@
+/* All projects in the iPhone app: stage filter, search, one card per project. */
+.projects { display: flex; min-height: 0; flex: 1 1 auto; flex-direction: column; gap: 10px; padding: 4px 16px 16px; overflow: auto; }
+.head { display: flex; align-items: baseline; gap: 8px; min-height: 36px; }
+.head h2 { margin: 0; font-size: 17px; font-weight: var(--weight-semibold); }
+.muted { color: var(--muted); font-size: var(--type-secondary); }
+
+.stages { display: flex; gap: 6px; margin: 0 -16px; padding: 0 16px; overflow-x: auto; scrollbar-width: none; }
+.stages button {
+  min-height: 32px;
+  flex: 0 0 auto;
+  padding: 0 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 999px;
+  color: var(--muted);
+  background: transparent;
+  font-size: var(--type-meta);
+  font-weight: var(--weight-medium);
+}
+.stages button[aria-pressed="true"] { color: var(--text); background: var(--surface-raised); }
+
+.search { display: flex; align-items: center; gap: 8px; min-height: var(--touch-target, 44px); padding: 0 12px; border: 1px solid var(--border-soft); border-radius: var(--radius-control); color: var(--muted); }
+.search input { min-width: 0; flex: 1 1 auto; border: 0; color: var(--text); background: transparent; font-size: 16px; outline: none; }
+.search:focus-within { border-color: var(--focus, var(--border)); }
+
+.list { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.card {
+  display: grid;
+  width: 100%;
+  gap: 8px;
+  padding: 14px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-panel);
+  color: var(--text);
+  background: var(--surface);
+  text-align: left;
+}
+.card:active { background: var(--surface-hover); }
+.top { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.top strong { min-width: 0; flex: 1 1 auto; overflow: hidden; font-size: 15px; text-overflow: ellipsis; white-space: nowrap; }
+.stage { flex: 0 0 auto; padding: 3px 9px; border-radius: 999px; color: var(--text); background: var(--surface-raised); font-size: var(--type-meta); font-weight: var(--weight-medium); }
+.counts { display: flex; flex-wrap: wrap; gap: 12px; font-size: var(--type-meta); }
+.counts span { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); }
+.counts i { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+.counts [data-state="waiting"] { color: var(--orange); }
+.counts [data-state="waiting"] i { border: 1.5px solid var(--orange); background: transparent; }
+.counts [data-state="failed"] { color: var(--red); }
+.counts [data-state="failed"] i { background: var(--red); }
+.counts [data-state="working"] i { background: var(--blue); }
