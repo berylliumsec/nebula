@@ -642,6 +642,7 @@ class ChatGoalService:
                         ),
                         "allow_agent_messaging": body.allow_agent_messaging,
                         "planning_enabled": body.planning_enabled,
+                        "tools_enabled": body.tools_enabled,
                         **(
                             {"butler_initiated": True}
                             if body.butler_initiated or body.butler_recovery_case_id

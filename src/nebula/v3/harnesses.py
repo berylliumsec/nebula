@@ -1055,6 +1055,35 @@ def _native_capabilities_for_execution_mode(
     return _container_only_native_capabilities(capabilities)
 
 
+def _session_created_without_tools(session: HarnessSession) -> bool:
+    """Whether an ordinary chat session was created with its tools turned off.
+
+    Such a session has no native capabilities and a command runtime that was
+    never resolved (no unavailable detail). Those choices are frozen on the
+    session, so a chat whose tools were turned on later needs a new session.
+    Butler, recovery, guarded and analysis sessions withhold tools on purpose.
+    """
+
+    metadata = session.metadata
+    if (
+        metadata.get("control_assistant")
+        or metadata.get("butler_recovery_case_id")
+        or metadata.get("core_guarded_tools")
+        or metadata.get("analysis_only")
+    ):
+        return False
+    if "tools_enabled" in metadata:
+        return metadata["tools_enabled"] is False
+    raw = metadata.get("native_capabilities")
+    return (
+        metadata.get("command_runtime_enabled") is False
+        and "command_runtime_unavailable" not in metadata
+        and isinstance(raw, dict)
+        and HarnessNativeCapabilities.model_validate(raw)
+        == HarnessNativeCapabilities()
+    )
+
+
 def _session_execution_mode(session: HarnessSession) -> Literal["docker", "host"]:
     """Read the mode frozen on the session; anything unknown stays contained."""
 
@@ -11370,6 +11399,7 @@ class HarnessRuntimeService:
             "harness_permission_mode": profile.permission_mode,
             "approval_policy": (await self._project_approval_policy(engagement_id)),
             "native_capabilities": native_capabilities.model_dump(mode="json"),
+            "tools_enabled": tools_enabled,
             "command_runtime_enabled": (
                 oci_snapshot is not None and command_runtime_unavailable is None
             ),
@@ -12851,6 +12881,10 @@ class HarnessRuntimeService:
                 or effort != frozen_options.get("reasoning_effort")
                 or tier != frozen_options.get("service_tier")
                 or cyber_program != frozen_options.get("cyber_access_program")
+                or (
+                    chat.metadata.get("tools_enabled") is True
+                    and _session_created_without_tools(session)
+                )
             )
             (
                 await self._validate_harness_privacy(
