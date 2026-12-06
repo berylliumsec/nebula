@@ -10,6 +10,7 @@ from tests.v3.async_test_support import (
     close_database_handles as close_database_handles,
 )
 
+import asyncio
 from datetime import timedelta
 
 import pytest
@@ -101,6 +102,7 @@ async def test_chat_hold_freezes_only_that_chat_and_new_work_still_starts(tmp_pa
     resumed = await goals.get("session")
     assert resumed.status == ChatGoalStatus.RUNNING
     assert HOLD_MARKER not in resumed.metadata
+    await service.settle_dispatches()
     assert recorder.dispatched == ["session"]
     await chat.require_project_open("project", "session")
 
@@ -229,8 +231,52 @@ async def test_operator_release_resumes_a_goal_paused_before_the_hold(tmp_path):
 
     assert (await goals.get("session")).status == ChatGoalStatus.RUNNING
     assert [item.outcome for item in released[0].restored_goals] == ["resumed"]
+    await service.settle_dispatches()
     assert recorder.dispatched == ["session"]
 
+
+
+async def test_release_returns_before_resumed_goals_finish_starting(tmp_path):
+    """Releasing many chats never waits for their next turns to be prepared.
+
+    On 2026-12-06 releasing 30 held chats took 17 minutes: each resumed goal's
+    turn was prepared inline, one after another, while the release held the
+    project's lock and its command lane.
+    """
+
+    store, goals, service, _recorder = await _setup(tmp_path)
+    sessions = ["session", "second", "third"]
+    for session_id in sessions:
+        await _goal(store, session_id)
+    batch_id, _holds = await service.place_chats(
+        "project", ChatHoldPlace(session_ids=sessions)
+    )
+    gate = asyncio.Event()
+    started: list[str] = []
+
+    async def slow_dispatch(session_id: str, _instruction: str) -> None:
+        started.append(session_id)
+        await gate.wait()
+
+    service.dispatch_goal = slow_dispatch
+
+    released = await asyncio.wait_for(
+        service.release_chats("project", ChatHoldRelease(batch_id=batch_id)), 5
+    )
+
+    assert [hold.status for hold in released] == ["released"] * 3
+    for session_id in sessions:
+        assert (await goals.get(session_id)).status == ChatGoalStatus.RUNNING
+    # Every start is under way at once; none had to finish first.
+    for _ in range(100):
+        if len(started) == len(sessions):
+            break
+        await asyncio.sleep(0)
+    assert sorted(started) == sorted(sessions)
+    # The project's lock is free while the starts run.
+    await asyncio.wait_for(service.view("project"), 5)
+    gate.set()
+    await service.settle_dispatches()
 
 async def test_goal_moves_to_the_hold_that_still_covers_it(tmp_path):
     store, goals, service, _recorder = await _setup(tmp_path)
