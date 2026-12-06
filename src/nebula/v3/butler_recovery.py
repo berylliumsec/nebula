@@ -577,6 +577,21 @@ def _root_butler_sessions(store: NebulaStore, project_id: str):
     )
 
 
+def _main_butler_sessions(store: NebulaStore, project_id: str):
+    """The project's main Butler chats: root Butler chats that are not threads.
+
+    A Butler mode thread is a side conversation the operator opened about one
+    question. Background checks never parent under one, and their summaries
+    never land in one.
+    """
+
+    return (
+        session
+        async for session in _root_butler_sessions(store, project_id)
+        if not session.metadata.get("butler_thread")
+    )
+
+
 async def _focus_runtime(
     store: NebulaStore, project_id: str
 ) -> ButlerFocusRuntime | None:
@@ -768,7 +783,7 @@ class ButlerRecoveryAgent:
         from .chat import ChatConfigurationError
 
         session = max(
-            [item async for item in _root_butler_sessions(self.store, project_id)],
+            [item async for item in _main_butler_sessions(self.store, project_id)],
             key=lambda item: item.created_at,
             default=None,
         )
@@ -2464,7 +2479,7 @@ class ButlerRecoveryService:
         session = max(
             [
                 item
-                async for item in _root_butler_sessions(self.store, project_id)
+                async for item in _main_butler_sessions(self.store, project_id)
                 if not item.metadata.get("butler_recovery_case_id")
             ],
             key=lambda item: item.created_at,

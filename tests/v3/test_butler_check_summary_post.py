@@ -21,7 +21,12 @@ from nebula.v3.butler_check_summary import (
     says_no_change,
 )
 from nebula.v3.butler_oversight import project_state_id
-from nebula.v3.butler_recovery import GLOBAL_STATE_ID, ButlerRecoveryService
+from nebula.v3.butler_sessions import record_focus_runtime
+from nebula.v3.butler_recovery import (
+    GLOBAL_STATE_ID,
+    ButlerRecoveryAgent,
+    ButlerRecoveryService,
+)
 from nebula.v3.domain import (
     ButlerAuthorityPolicy,
     ButlerGlobalState,
@@ -540,3 +545,34 @@ async def test_check_that_never_ran_posts_nothing(tmp_path):
 
 
 pytestmark = pytest.mark.anyio
+
+
+async def test_summary_skips_the_butler_thread_the_operator_has_open(tmp_path):
+    store = NebulaStore(tmp_path / "core.db")
+    project, butler = await _project(store, "Anchor")
+    thread = await store.create(
+        ChatSession(
+            engagement_id=project.id,
+            title="what is the status of this",
+            provider_profile_id=await _provider(store),
+            model="model-a",
+            metadata={"control_assistant": True, "butler_thread": True},
+        )
+    )
+    # Opening the thread makes it the newest and the recent Butler chat.
+    await record_focus_runtime(store, thread, "*")
+    await _anchor(store, project.id)
+    case = await _case(store, project)
+
+    # The real agent picks the check's parent chat; only its store is used.
+    recovery_agent = ButlerRecoveryAgent.__new__(ButlerRecoveryAgent)
+    recovery_agent.store = store
+    parent = await recovery_agent._butler_session(project.id)
+    assert parent.id == butler.id
+    await _run(store, project.id, _agent(store, parent, "Goal advanced.", READ))
+
+    settled = await store.get(ButlerRecoveryCase, case.id)
+    assert settled.summary_post is not None
+    assert await _summaries(store, thread.id) == []
+    [message] = await _summaries(store, butler.id)
+    assert message.metadata["target_source"] == "global_anchor"

@@ -40,8 +40,9 @@ Rules:
   ``summary_target``). Otherwise Core uses the Butler chat of the project
   that hosts the Nebula-wide check (the global Butler instructions' anchor),
   then the most recently recorded Butler chat, then the check's own project
-  Butler chat. A target that is deleted, archived, no longer a root Butler
-  chat, or in an archived project falls back to the next candidate; Core
+  Butler chat. Butler mode threads are never a target: a recent Butler chat
+  that is a thread resolves to its project's main Butler chat. A target that
+  is deleted, archived, no longer a main Butler chat, or in an archived project falls back to the next candidate; Core
   records each fallback on the message, in ``check_summary_last_fallback``
   and as a diagnostic.
 * **Project ownership.** A project worker may write only its own project's
@@ -226,6 +227,21 @@ async def _recent_butler_chat(store: NebulaStore) -> ButlerFocusRuntime | None:
     return newest
 
 
+async def _recent_target(
+    store: NebulaStore, runtime: ButlerFocusRuntime
+) -> str | None:
+    """The recent Butler chat, or None (its project's main chat) for a thread.
+
+    Opening a Butler mode thread records it as the recent Butler chat, so a
+    summary would follow the operator into whichever thread they last used.
+    """
+
+    session = await store.find_entity(ChatSession, "id", runtime.session_id)
+    if session is not None and session.metadata.get("butler_thread"):
+        return None
+    return runtime.session_id
+
+
 async def candidate_targets(
     store: NebulaStore, case: ButlerRecoveryCase, state: ButlerGlobalState | None
 ) -> list[dict[str, Any]]:
@@ -254,7 +270,7 @@ async def candidate_targets(
             {
                 "source": "recent_butler_chat",
                 "project_id": recent.source_project,
-                "session_id": recent.session_id,
+                "session_id": await _recent_target(store, recent),
             }
         )
     parent: str | None = None
@@ -263,6 +279,11 @@ async def candidate_targets(
             ChatSession, "id", case.investigation_session_id
         )
         parent = child.parent_session_id if child is not None else None
+    if parent is not None:
+        # A check started before threads were excluded may sit under one.
+        parent_chat = await store.find_entity(ChatSession, "id", parent)
+        if parent_chat is not None and parent_chat.metadata.get("butler_thread"):
+            parent = None
     candidates.append(
         {
             "source": "check_project",
@@ -286,6 +307,7 @@ def _is_root_butler_chat(session: ChatSession) -> bool:
         session.metadata.get("control_assistant") is True
         and not session.metadata.get("archived_at")
         and not session.parent_session_id
+        and not session.metadata.get("butler_thread")
     )
 
 
@@ -294,7 +316,7 @@ async def resolve_target(
 ) -> tuple[ChatSession | None, str | None]:
     """The usable target chat in ``project_id``, or why it cannot be used."""
 
-    from .butler_recovery import _root_butler_sessions
+    from .butler_recovery import _main_butler_sessions
 
     project = await store.find_entity(Engagement, "id", project_id)
     if project is None:
@@ -302,7 +324,7 @@ async def resolve_target(
     if project.status == EngagementStatus.ARCHIVED:
         return None, "project is archived"
     if session_id is None:
-        sessions = [item async for item in _root_butler_sessions(store, project_id)]
+        sessions = [item async for item in _main_butler_sessions(store, project_id)]
         if not sessions:
             return None, "project has no Butler chat"
         return max(sessions, key=lambda item: item.created_at), None
@@ -724,7 +746,13 @@ async def summary_target_snapshot(store: NebulaStore) -> dict[str, Any]:
         sources.append(("global_anchor", state.last_project_id, None))
     recent = await _recent_butler_chat(store)
     if recent is not None:
-        sources.append(("recent_butler_chat", recent.source_project, recent.session_id))
+        sources.append(
+            (
+                "recent_butler_chat",
+                recent.source_project,
+                await _recent_target(store, recent),
+            )
+        )
     problems: list[dict[str, Any]] = []
     for source, target_project, target_session in sources:
         assert target_project is not None
