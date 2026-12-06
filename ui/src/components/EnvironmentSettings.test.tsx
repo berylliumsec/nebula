@@ -7,7 +7,7 @@ import {DialogProvider} from "./DialogSystem";
 import {EnvironmentSettings, hostStatus} from "./EnvironmentSettings";
 import {notifyRuntimeSettingsChanged} from "../api/runtimeSettingsEvents";
 
-const api = {discoverSshEnvironments: vi.fn(), saveSshEnvironment: vi.fn(), probeSshEnvironment: vi.fn(), forgetSshEnvironment: vi.fn()};
+const api = {discoverSshEnvironments: vi.fn(), saveSshEnvironment: vi.fn(), probeSshEnvironment: vi.fn(), forgetSshEnvironment: vi.fn(), installSshMemoryRunner: vi.fn()};
 vi.mock("../state/WorkspaceContext", () => ({useWorkspace: () => ({api, previewMode: false})}));
 vi.mock("../diagnostics", () => ({logCaughtDiagnostic: vi.fn(), DiagnosticErrorNotice: ({error}: {error: string}) => <div role="alert">{error}</div>}));
 
@@ -15,7 +15,8 @@ function environment(alias: string, overrides: Partial<SshEnvironment> = {}): Ss
   return {id: `ssh:${alias}`, revision: 1, alias, displayName: "", label: alias, enabled: false, notes: "", commandApproval: "ask", ...overrides};
 }
 
-const reachable = {status: "reachable" as const, latencyMs: 38, system: "Darwin", osVersion: "macOS 27.0", arch: "arm64", model: "Mac17,5", tools: ["python3", "git"], passwordlessSudo: false, detail: "", checkedAt: "2026-09-19T12:00:00Z"};
+const reachable = {status: "reachable" as const, latencyMs: 38, system: "Darwin", osVersion: "macOS 27.0", arch: "arm64", model: "Mac17,5", tools: ["python3", "git"], passwordlessSudo: false, detail: "", memoryRunner: "" as const, memoryRunnerDetail: "", checkedAt: "2026-09-19T12:00:00Z"};
+const linux = {...reachable, system: "Linux", osVersion: "Ubuntu 24.04", arch: "x86_64", model: "", passwordlessSudo: true};
 
 function host(alias: string, extra: Partial<SshEnvironmentHost> = {}): SshEnvironmentHost {
   return {alias, aliases: [alias], comment: "", inConfig: true, resolved: {hostname: `${alias}.local`, user: "research", port: 22, identityFiles: ["~/.ssh/id_ed25519"], options: {}}, ...extra};
@@ -159,6 +160,41 @@ describe("host details dialog", () => {
 
     expect(await within(dialog).findByRole("alert")).toHaveTextContent("Permission denied (publickey).");
     expect(screen.getByRole("dialog")).toBe(dialog);
+  });
+
+  it("holds a host without a memory runner, installs it, and shows the verified result", async () => {
+    const missing = environment("lab", {enabled: true, revision: 3, lastProbe: {...linux, memoryRunner: "missing"}});
+    api.discoverSshEnvironments.mockResolvedValue(discovery([host("lab", {environment: missing})]));
+    api.installSshMemoryRunner.mockResolvedValue(environment("lab", {enabled: true, revision: 4, lastProbe: {...linux, memoryRunner: "ready", memoryCapacityBytes: 64 * 2 ** 30}}));
+    const user = userEvent.setup();
+    renderSettings();
+
+    expect(await screen.findByText(/Commands held: no memory runner on this host/)).toBeVisible();
+    await user.click(screen.getByRole("button", {name: "lab details"}));
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).getByText(/Missing · Not installed — commands on this host are held/)).toBeVisible();
+    await user.click(within(dialog).getByRole("button", {name: "Install memory runner"}));
+
+    expect(api.installSshMemoryRunner).toHaveBeenCalledWith("lab");
+    expect(await within(dialog).findByText("64 GiB host · each command runs under its memory limit")).toBeVisible();
+    expect(within(dialog).queryByRole("button", {name: "Install memory runner"})).toBeNull();
+    expect(screen.queryByText(/Commands held/)).toBeNull();
+    expect(screen.getByText("Memory limit")).toBeVisible();
+  });
+
+  it("explains a failed install in place and keeps the install action", async () => {
+    const missing = environment("lab", {enabled: true, revision: 3, lastProbe: {...linux, memoryRunner: "missing"}});
+    api.discoverSshEnvironments.mockResolvedValue(discovery([host("lab", {environment: missing})]));
+    api.installSshMemoryRunner.mockResolvedValue(environment("lab", {enabled: true, revision: 4, lastProbe: {...linux, passwordlessSudo: false, memoryRunner: "missing", memoryRunnerDetail: "sudo on lab needs a password, so Nebula cannot install the runner itself."}}));
+    const user = userEvent.setup();
+    renderSettings();
+
+    await user.click(await screen.findByRole("button", {name: "lab details"}));
+    const dialog = screen.getByRole("dialog");
+    await user.click(within(dialog).getByRole("button", {name: "Install memory runner"}));
+
+    expect(await within(dialog).findByText(/sudo on lab needs a password/)).toBeVisible();
+    expect(within(dialog).getByRole("button", {name: "Install memory runner"})).toBeEnabled();
   });
 
   it("keeps the dialog open while a save is in flight", async () => {

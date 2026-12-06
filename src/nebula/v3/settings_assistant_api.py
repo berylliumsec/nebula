@@ -453,6 +453,17 @@ async def _check_runtime_mutation(
     path: str,
     body: dict[str, Any] | list[Any] | None,
 ) -> dict[str, Any] | list[Any] | None:
+    if method == "POST" and re.fullmatch(
+        r"/api/v1/ssh-environments/[^/]+/memory-runner", path
+    ):
+        raise GuidedToolError(
+            "installing an SSH memory runner belongs in the requesting browser",
+            code="ssh_memory_runner_install_required",
+            category="policy_denied",
+            problem="Installing the memory runner adds a root service on the SSH host, so only the operator can start it.",
+            next_action="Use nebula.settings.open setting_id=ssh-environments, then open the host's details and choose Install memory runner.",
+            before_execution=True,
+        )
     route = re.fullmatch(r"/api/v1/(runner-profiles|ssh-environments)/([^/]+)", path)
     if method != "PUT" or route is None:
         return body

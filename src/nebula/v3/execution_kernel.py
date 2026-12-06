@@ -3491,8 +3491,14 @@ def create_execution_kernel(
     async def resolve_memory_cleanup_runner(job):
         from .host_memory_client import HOST_RUNNER_PROFILE_ID, HostMemoryRunner
 
+        from .ssh_memory_client import cleanup_runner_for_profile
+
         if job.snapshot.profile_id == HOST_RUNNER_PROFILE_ID:
             return HostMemoryRunner.from_environment()
+        if (
+            ssh_runner := cleanup_runner_for_profile(job.snapshot.profile_id)
+        ) is not None:
+            return ssh_runner
         if automation_runtime is None or job.snapshot.profile_id is None:
             from .memory_policy import MemoryEnforcementUnavailable
 
@@ -5297,6 +5303,15 @@ def create_execution_kernel(
     )
     async def probe_ssh_environment(alias: str) -> SshEnvironment:
         return await ssh_environments.probe(alias)
+
+    @app.post(
+        f"{API_PREFIX}/ssh-environments/{{alias}}/memory-runner",
+        response_model=SshEnvironment,
+        tags=["environments"],
+        dependencies=[Depends(require_auth)],
+    )
+    async def install_ssh_memory_runner(alias: str) -> SshEnvironment:
+        return await ssh_environments.install_memory_runner(alias)
 
     @app.delete(
         f"{API_PREFIX}/ssh-environments/{{alias}}",

@@ -23,6 +23,7 @@ from nebula.v3.memory_policy import (
     GIB,
     MemoryAdministratorLimits,
     MemoryEnforcementUnavailable,
+    MemoryRunnerCapabilities,
 )
 from nebula.v3.memory_runtime import MemoryComputeController, managed_compute
 from nebula.v3.notebooks import NotebookService
@@ -168,6 +169,18 @@ async def test_temporary_override_is_exact_project_only(memory, tmp_path, monkey
     await manager.close_session(session.entity.id)
 
 
+class _NoSshRunner:
+    """An SSH host without the protected memory runner."""
+
+    def __init__(self, alias, **_options):
+        self.alias = alias
+
+    async def capabilities(self):
+        return MemoryRunnerCapabilities(
+            environment="ssh", detail=f"SSH host {self.alias} has no memory runner"
+        )
+
+
 async def test_temporary_override_all_projects_for_chat_commands(
     memory, tmp_path, monkeypatch
 ):
@@ -180,6 +193,7 @@ async def test_temporary_override_all_projects_for_chat_commands(
     async def synthetic_remote(*_args, **_kwargs):
         return 0, b"ready\n", b"", False
 
+    monkeypatch.setattr(environments, "SshMemoryRunner", _NoSshRunner)
     monkeypatch.setattr(environments, "run_remote_command", synthetic_remote)
     plugin = build_ssh_tool_plugins(
         (SshEnvironment(alias="synthetic-host", enabled=True),),
@@ -229,6 +243,7 @@ async def test_temporary_override_runs_ssh_for_exact_project(memory, monkeypatch
     async def synthetic_remote(*_args, **_kwargs):
         return 0, b"ready\n", b"", False
 
+    monkeypatch.setattr(environments, "SshMemoryRunner", _NoSshRunner)
     monkeypatch.setattr(environments, "run_remote_command", synthetic_remote)
     plugin = build_ssh_tool_plugins(
         (SshEnvironment(alias="synthetic-host", enabled=True),),
@@ -267,8 +282,11 @@ async def test_host_notebook_kernel_does_not_spawn_before_enforcement(memory, tm
     await held(controller, "notebook_kernel")
 
 
-async def test_raw_ssh_command_is_held_without_a_remote_memory_agent(memory):
+async def test_raw_ssh_command_is_held_without_a_remote_memory_agent(
+    memory, monkeypatch
+):
     _store, controller = memory
+    monkeypatch.setattr(environments, "SshMemoryRunner", _NoSshRunner)
     environment = SshEnvironment(
         alias="synthetic-host", display_name="Synthetic host", enabled=True
     )

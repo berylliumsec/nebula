@@ -229,7 +229,11 @@ forget saved settings at the observed revision. The first standing Allow grant
 belongs in the browser's Environments control. Initial metadata creation asserts
 absence; an existing revision cannot recreate deleted settings. Core readback
 refreshes the relevant catalog while open forms retain their original revisions
-and unsaved values. Saving metadata does not establish runtime or SSH health.
+and unsaved values. Saving metadata does not establish runtime or SSH health. An SSH
+host's memory runner state comes from its probe. Installing the runner adds a
+root service on that host, so Butler refuses the install route
+(`ssh_memory_runner_install_required`) and opens `setting_id=ssh-environments`,
+where the operator chooses Install memory runner in the host's details.
 
 Spawned Assistant harness creation and changes to its program, account home,
 kind or connection configuration require `setting_id=harnesses`, even while the

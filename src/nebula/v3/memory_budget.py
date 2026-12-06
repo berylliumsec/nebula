@@ -241,6 +241,60 @@ def administrator_memory_limits() -> MemoryAdministratorLimits:
     )
 
 
+def _capacity_domain(snapshot: dict[str, Any] | None) -> str | None:
+    """The machine a job's memory comes from: ``None`` is the Core host.
+
+    A command on an SSH host uses that host's memory, so it is charged to that
+    host's own budget and never to Core's.
+    """
+
+    if isinstance(snapshot, dict) and snapshot.get("environment") == "ssh":
+        return "ssh:" + str(snapshot.get("profile_id"))
+    return None
+
+
+async def _held_bytes(session, domain: str | None) -> int:
+    rows = await session.execute(
+        select(MemoryJobRow.reserved_bytes, MemoryJobRow.snapshot).where(
+            MemoryJobRow.state.in_(_HELD), MemoryJobRow.reserved_bytes > 0
+        )
+    )
+    return sum(
+        int(reserved)
+        for reserved, snapshot in rows
+        if _capacity_domain(snapshot) == domain
+    )
+
+
+def _domain_capacity(
+    domain: str | None,
+    policy: MemoryBudgetPolicy,
+    administrator: MemoryAdministratorLimits,
+    runner_capacity: int | None,
+) -> int:
+    """Bytes jobs on one machine may reserve in total.
+
+    The Core host keeps its reserve for Core and services. An SSH host gets the
+    same job budget, bounded by its own memory less the minimum reserve.
+    """
+
+    if domain is not None:
+        capacity = policy.aggregate_bytes
+        if runner_capacity is not None:
+            capacity = min(
+                capacity, runner_capacity - administrator.minimum_reserve_bytes
+            )
+        return capacity
+    capacity = min(
+        policy.aggregate_bytes,
+        administrator.maximum_aggregate_bytes,
+        administrator.capacity_bytes - policy.reserve_bytes,
+    )
+    if runner_capacity is not None:
+        capacity = min(capacity, runner_capacity - policy.reserve_bytes)
+    return capacity
+
+
 def _job(row: MemoryJobRow) -> MemoryJob:
     return MemoryJob.model_validate(
         {
@@ -463,14 +517,8 @@ class MemoryBudgetService:
         async with self._write() as session:
             row = await self._policy(session)
             policy = MemoryBudgetPolicy.model_validate(row.policy)
-            reserved = int(
-                await session.scalar(
-                    select(func.sum(MemoryJobRow.reserved_bytes)).where(
-                        MemoryJobRow.state.in_(_HELD)
-                    )
-                )
-                or 0
-            )
+            # Core's own budget; SSH hosts' jobs use their hosts' memory.
+            reserved = await _held_bytes(session, None)
             held = int(
                 await session.scalar(
                     select(func.count())
@@ -715,32 +763,23 @@ class MemoryBudgetService:
             require_memory_enforcement(snapshot.limits, capabilities)
             policy = MemoryBudgetPolicy.model_validate(policy_row.policy)
             validate_policy(policy, self.administrator())
-            used = int(
-                await session.scalar(
-                    select(func.sum(MemoryJobRow.reserved_bytes)).where(
-                        MemoryJobRow.state.in_(_HELD)
-                    )
-                )
-                or 0
-            )
+            domain = _capacity_domain(job.snapshot)
+            used = await _held_bytes(session, domain)
             administrator = self.administrator()
-            from .runtime_memory import runtime_memory_footprint
+            if domain is None:
+                from .runtime_memory import runtime_memory_footprint
 
-            runtime_memory = await runtime_memory_footprint(
-                session, services_floor=administrator.minimum_reserve_bytes
-            )
-            reserve_gap = (
-                runtime_memory.minimum_core_reserve_bytes > policy.reserve_bytes
-            )
-            capacity = min(
-                policy.aggregate_bytes,
-                administrator.maximum_aggregate_bytes,
-                administrator.capacity_bytes - policy.reserve_bytes,
-            )
-            if capabilities.capacity_bytes is not None:
-                capacity = min(
-                    capacity, capabilities.capacity_bytes - policy.reserve_bytes
+                runtime_memory = await runtime_memory_footprint(
+                    session, services_floor=administrator.minimum_reserve_bytes
                 )
+                reserve_gap = (
+                    runtime_memory.minimum_core_reserve_bytes > policy.reserve_bytes
+                )
+            else:
+                reserve_gap = False
+            capacity = _domain_capacity(
+                domain, policy, administrator, capabilities.capacity_bytes
+            )
             waiting_turn = None
             if job.resource_kind == HOST_COMMAND_KIND:
                 waiting_turn = await self._host_command_turn(session, job)
@@ -1592,24 +1631,12 @@ class MemoryBudgetService:
             )
             intermediate += snapshot.runner_overhead_bytes
             extra = max(0, intermediate - job.reserved_bytes)
-            used = int(
-                await session.scalar(
-                    select(func.sum(MemoryJobRow.reserved_bytes)).where(
-                        MemoryJobRow.state.in_(_HELD)
-                    )
-                )
-                or 0
-            )
+            domain = _capacity_domain(job.snapshot)
+            used = await _held_bytes(session, domain)
             policy = MemoryBudgetPolicy.model_validate(row.policy)
-            capacity = min(
-                policy.aggregate_bytes,
-                administrator.maximum_aggregate_bytes,
-                administrator.capacity_bytes - policy.reserve_bytes,
+            capacity = _domain_capacity(
+                domain, policy, administrator, capability.capacity_bytes
             )
-            if capability.capacity_bytes is not None:
-                capacity = min(
-                    capacity, capability.capacity_bytes - policy.reserve_bytes
-                )
             if used + extra > capacity:
                 raise MemoryBudgetError(
                     "aggregate capacity is unavailable for the increased running limit"

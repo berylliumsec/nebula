@@ -116,6 +116,11 @@ class SshProbeResult:
     tools: tuple[str, ...] = ()
     passwordless_sudo: bool | None = None
     detail: str = ""
+    # ``ready``, ``stopped`` (installed, not running), ``missing``,
+    # ``unsupported`` (not Linux) or ``""`` when unknown.
+    memory_runner: str = ""
+    memory_runner_detail: str = ""
+    memory_capacity_bytes: int | None = None
 
 
 def config_path(path: Path | str | None = None) -> Path:
@@ -318,35 +323,44 @@ def remote_command_argv(
     cwd: str | None = None,
     path: Path | str | None = None,
     connect_timeout: int = CONNECT_TIMEOUT_SECONDS,
+    options: tuple[str, ...] = (),
 ) -> list[str]:
     """Build a non-interactive ``ssh`` invocation that runs ``command`` in ``/bin/sh``.
 
     The remote login shell may be zsh, fish, or anything else, so the command is
     handed to ``/bin/sh -c`` as one quoted word; ``cwd`` is entered first when
-    given (a leading ``~`` is expanded by the remote shell).
+    given (a leading ``~`` is expanded by the remote shell). ``options`` are
+    extra ``-o`` settings.
     """
 
     _validate_alias(alias)
-    script = command
-    if cwd:
-        target = cwd.strip()
-        quoted = (
-            '"$HOME"' + shlex.quote(target[1:])
-            if target == "~" or target.startswith("~/")
-            else shlex.quote(target)
-        )
-        script = f"cd {quoted} && {command}"
+    extra = [part for option in options for part in ("-o", option)]
     return [
         *_base_command(path),
         "-o",
         "BatchMode=yes",
         "-o",
         f"ConnectTimeout={connect_timeout}",
+        *extra,
         "-T",
         "--",
         alias,
-        f"exec /bin/sh -c {shlex.quote(script)}",
+        f"exec /bin/sh -c {shlex.quote(remote_script(command, cwd))}",
     ]
+
+
+def remote_script(command: str, cwd: str | None) -> str:
+    """``command`` preceded by entering ``cwd`` (``~`` is the remote home)."""
+
+    if not cwd:
+        return command
+    target = cwd.strip()
+    quoted = (
+        '"$HOME"' + shlex.quote(target[1:])
+        if target == "~" or target.startswith("~/")
+        else shlex.quote(target)
+    )
+    return f"cd {quoted} && {command}"
 
 
 _PROBE_SCRIPT = r"""
@@ -360,6 +374,10 @@ tools=""
 for t in python3 git rsync docker xcrun gcc clang make; do command -v "$t" >/dev/null 2>&1 && tools="$tools $t"; done
 echo "tools=$tools"
 if sudo -n true >/dev/null 2>&1; then echo "sudo=yes"; else echo "sudo=no"; fi
+runner=/usr/lib/nebula/memory-runner/host_memory_runner.py
+if [ "$(uname -s)" != Linux ]; then echo "memory_runner=unsupported";
+elif [ ! -r "$runner" ]; then echo "memory_runner=missing";
+else echo "memory_runner=$(echo '{"op":"info"}' | /usr/bin/python3 -I "$runner" client 2>&1 | tail -n 1)"; fi
 """.strip()
 
 
@@ -391,8 +409,19 @@ def parse_probe_output(alias: str, output: str, latency_ms: int) -> SshProbeResu
     facts: dict[str, str] = {}
     for line in output.splitlines():
         key, sep, value = line.partition("=")
-        if sep and key in {"system", "arch", "os", "model", "tools", "sudo"}:
+        if sep and key in {
+            "system",
+            "arch",
+            "os",
+            "model",
+            "tools",
+            "sudo",
+            "memory_runner",
+        }:
             facts[key] = value.strip()
+    runner, runner_detail, capacity = parse_memory_runner(
+        facts.get("memory_runner", "")
+    )
     return SshProbeResult(
         alias=alias,
         status="reachable",
@@ -403,7 +432,36 @@ def parse_probe_output(alias: str, output: str, latency_ms: int) -> SshProbeResu
         model=facts.get("model", ""),
         tools=tuple(facts.get("tools", "").split()),
         passwordless_sudo=None if "sudo" not in facts else facts["sudo"] == "yes",
+        memory_runner=runner,
+        memory_runner_detail=runner_detail,
+        memory_capacity_bytes=capacity,
     )
+
+
+def parse_memory_runner(value: str) -> tuple[str, str, int | None]:
+    """The probe's memory-runner line as ``(status, detail, capacity)``."""
+
+    import json
+
+    if not value:
+        return "", "", None
+    if value in {"missing", "unsupported"}:
+        return value, "", None
+    try:
+        reply = json.loads(value)
+    except ValueError:  # diagnostic-expected: shown as the runner's state
+        return "stopped", value[:500], None
+    result = reply.get("result") if isinstance(reply, dict) else None
+    if (
+        isinstance(result, dict)
+        and reply.get("ok") is True
+        and result.get("protocol") == "nebula.memory-runner/v1"
+        and result.get("kernel_enforced") is True
+    ):
+        capacity = result.get("capacity_bytes")
+        return "ready", "", capacity if type(capacity) is int else None
+    detail = reply.get("detail") if isinstance(reply, dict) else None
+    return "stopped", str(detail or value)[:500], None
 
 
 def probe_host(alias: str, path: Path | str | None = None) -> SshProbeResult:

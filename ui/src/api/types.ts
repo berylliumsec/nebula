@@ -2646,8 +2646,14 @@ export interface SshEnvironmentProbe {
   tools: string[];
   passwordlessSudo?: boolean;
   detail: string;
+  /** Nebula's protected memory runner on the host; "" when not reported. */
+  memoryRunner: SshMemoryRunnerState;
+  memoryRunnerDetail: string;
+  memoryCapacityBytes?: number;
   checkedAt: string;
 }
+
+export type SshMemoryRunnerState = "" | "ready" | "stopped" | "missing" | "unsupported";
 
 /** Nebula's saved settings for one Host alias in the Core's ~/.ssh/config. */
 export interface SshEnvironment {

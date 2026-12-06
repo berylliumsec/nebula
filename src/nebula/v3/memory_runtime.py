@@ -123,8 +123,9 @@ class HostMemoryJob:
     async def _sample(self) -> None:
         from .host_memory_client import host_evidence
 
+        interval = getattr(self.runner, "sample_seconds", 0.7)
         while True:
-            await asyncio.sleep(0.7)
+            await asyncio.sleep(interval)
             report = await self.runner.observe(self.job_id)
             if report is None:
                 # The runner restarted or the group vanished; nothing can run in

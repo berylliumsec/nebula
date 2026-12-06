@@ -40,8 +40,12 @@ class HostMemoryRecovery:
         from .host_memory_client import HOST_RUNNER_PROFILE_ID, HostMemoryRunner
 
         profile_id = job.snapshot.profile_id
+        from .ssh_memory_client import cleanup_runner_for_profile
+
         if profile_id == HOST_RUNNER_PROFILE_ID:
             return HostMemoryRunner.from_environment()
+        if (ssh_runner := cleanup_runner_for_profile(profile_id)) is not None:
+            return ssh_runner
         if profile_id is None:
             raise MemoryEnforcementUnavailable(
                 "Reconnect this job's original execution profile before verifying cleanup"

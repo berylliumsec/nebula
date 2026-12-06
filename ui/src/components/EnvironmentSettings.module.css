@@ -57,6 +57,7 @@
 .name:hover strong { text-decoration: underline; }
 .name:focus-visible, .moreToggle:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 4px; }
 .hint { color: var(--muted); font-size: var(--type-meta); white-space: normal; }
+.held { color: var(--orange); font-size: var(--type-meta); white-space: normal; }
 
 .facts { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
 .chip {
@@ -160,3 +161,6 @@
   .skipped { text-align: left; }
   .columns { grid-template-columns: minmax(0, 1fr); }
 }
+
+.chip.limited { color: var(--green); }
+.testActions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
