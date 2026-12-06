@@ -31,11 +31,17 @@ from .domain import (
     ToolCallOrigin,
     utc_now,
 )
+from .ssh_memory_client import SshMemoryRunner
 from .storage import ConflictError, NebulaStore, NotFoundError
 
 MAX_STREAM_BYTES = 1_000_000
 DEFAULT_COMMAND_TIMEOUT_SECONDS = 300
 MAX_COMMAND_TIMEOUT_SECONDS = 3_600
+# Memory jobs of SSH commands; each runs in its own group on its host.
+SSH_COMMAND_KIND = "ssh_command"
+# How often a group left populated by a finished command is checked again.
+DETACHED_CHECK_SECONDS = 30.0
+_settling: set[asyncio.Task[None]] = set()
 
 
 class SshEnvironmentResolved(NebulaModel):
@@ -203,6 +209,41 @@ class SshEnvironmentService:
             )
         )
 
+    async def install_memory_runner(self, alias: str) -> SshEnvironment:
+        """Install the protected memory runner on the host, then test it again.
+
+        The result is in the returned host's ``last_probe``; a failed install
+        keeps the probe's status and explains why in ``memory_runner_detail``.
+        """
+
+        from .ssh_memory_client import install_runner
+
+        existing = await self.get(alias)
+        if existing is None:
+            self._require_configured(alias)
+        installed, detail = await install_runner(alias, config_path=self.config_path)
+        environment = await self.probe(alias)
+        probe = environment.last_probe
+        if installed and probe is not None and probe.memory_runner == "ready":
+            return environment
+        if probe is None:
+            return environment
+        return await self.store.update(
+            SshEnvironment,
+            environment.id,
+            {
+                "last_probe": probe.model_copy(
+                    update={
+                        "memory_runner_detail": (
+                            detail
+                            if not installed
+                            else probe.memory_runner_detail or detail
+                        )[:500]
+                    }
+                )
+            },
+        )
+
     async def probe(self, alias: str) -> SshEnvironment:
         existing = await self.get(alias)
         if existing is None:
@@ -218,6 +259,9 @@ class SshEnvironmentService:
             tools=list(result.tools)[:64],
             passwordless_sudo=result.passwordless_sudo,
             detail=result.detail[:1_000],
+            memory_runner=result.memory_runner,
+            memory_runner_detail=result.memory_runner_detail[:500],
+            memory_capacity_bytes=result.memory_capacity_bytes,
         )
         if existing is None:
             return await self.store.create(
@@ -419,6 +463,99 @@ async def run_remote_command(
     return (None if timed_out else process.returncode), stdout, stderr, timed_out
 
 
+async def run_managed_remote_command(
+    memory_compute: Any,
+    runner: SshMemoryRunner,
+    script: str,
+    *,
+    project_id: str | None,
+    resource_id: str,
+    timeout_seconds: int,
+) -> tuple[int | None, bytes, bytes, bool, str, str]:
+    """Run one command inside its own memory group on the SSH host.
+
+    Returns ``(exit_code, stdout, stderr, timed_out, job_id, note)``. A command
+    that timed out, was stopped, or failed has its group removed at once, which
+    ends every process it started. After a normal exit, processes it left
+    running keep the group, and its reservation, until they exit.
+    """
+
+    from uuid import uuid4
+
+    job_id = f"ssh-{uuid4().hex}"
+    job = await memory_compute.open_host_job(
+        runner,
+        job_id=job_id,
+        project_id=project_id,
+        resource_kind=SSH_COMMAND_KIND,
+        resource_id=resource_id,
+        labels={"ssh_alias": runner.alias},
+    )
+    reason = "failed"
+    try:
+        exit_code, stdout, stderr, timed_out = await runner.run(
+            job_id, script, timeout_seconds=timeout_seconds
+        )
+        reason = "cancelled" if timed_out else "completed"
+    except asyncio.CancelledError:  # diagnostic-expected: a stopped turn
+        reason = "cancelled"
+        raise
+    finally:
+        if reason != "completed":
+            await asyncio.shield(job.close(reason))
+    report = await runner.observe(job_id)
+    if report is not None and report.get("populated"):
+        task = asyncio.create_task(_settle_detached(runner, job))
+        _settling.add(task)
+        task.add_done_callback(_settling.discard)
+    else:
+        await job.close("completed")
+    note = ""
+    if job.outcome == "memory_limit_exceeded" or (
+        report is not None and report.get("oom_kill_count")
+    ):
+        limit = (report or {}).get("max_bytes")
+        size = f" of {limit // (1 << 20)} MiB" if type(limit) is int else ""
+        note = (
+            f"The kernel killed a process for exceeding this command's memory "
+            f"limit{size} on {runner.alias}."
+        )
+    return exit_code, stdout, stderr, timed_out, job_id, note
+
+
+async def _settle_detached(runner: SshMemoryRunner, job: Any) -> None:
+    """Release a finished command's group once what it left running exits."""
+
+    try:
+        while not job.ended:
+            await asyncio.sleep(DETACHED_CHECK_SECONDS)
+            try:
+                report = await runner.observe(job.job_id)
+            except Exception as error:
+                # An unreadable group keeps its charge: releasing it could
+                # leave an unseen process running without a reservation.
+                record_caught_exception(
+                    "runtime",
+                    "runtime.ssh.command_unobserved",
+                    "An SSH command's group could not be read; its memory stays held.",
+                    error,
+                    stage="ssh-command-settle",
+                )
+                continue
+            if not (report and report.get("populated")):
+                break
+        if not job.ended:
+            await job.close("completed")
+    except Exception as error:
+        record_caught_exception(
+            "runtime",
+            "runtime.ssh.command_settle_failed",
+            "An SSH command's memory could not be released yet; cleanup recovery keeps it charged.",
+            error,
+            stage="ssh-command-settle",
+        )
+
+
 def build_ssh_tool_plugins(
     environments: tuple[SshEnvironment, ...],
     *,
@@ -475,17 +612,27 @@ def build_ssh_tool_plugins(
             ) == ToolCallOrigin.CHAT and unmanaged_commands_allowed(
                 invocation.engagement_id
             )
-            if memory_compute is None and not bypass:
+            # A host with the protected memory runner always uses it. Without
+            # one, only the operator's temporary exception runs raw SSH.
+            managed = None
+            if memory_compute is not None:
+                candidate = SshMemoryRunner(
+                    self.environment.alias, config_path=config_path
+                )
+                capability = await candidate.capabilities()
+                if capability.kernel_enforced and capability.protected_process_tree:
+                    managed = candidate
+                elif not bypass:
+                    await memory_compute.reject_unsupported(
+                        "ssh",
+                        project_id=invocation.engagement_id,
+                        resource_kind=SSH_COMMAND_KIND,
+                        resource_id=invocation.id,
+                        detail=capability.detail,
+                    )
+            elif not bypass:
                 raise ValueError(
                     "SSH compute requires a memory-runner/v1 agent; no unrestricted SSH fallback is permitted"
-                )
-            if memory_compute is not None and not bypass:
-                await memory_compute.reject_unsupported(
-                    "ssh",
-                    project_id=invocation.engagement_id,
-                    resource_kind="ssh_command",
-                    resource_id=invocation.id,
-                    detail="This SSH host has no authenticated memory-runner/v1 agent that verifies descendant cleanup. Connect a supported remote runner before running compute; raw SSH is unavailable for required budgets.",
                 )
             arguments = invocation.arguments
             cwd = arguments.get("cwd") or self.environment.working_directory
@@ -497,14 +644,32 @@ def build_ssh_tool_plugins(
             exit_code: int | None = None
             stdout = stderr = b""
             timed_out = False
+            memory_job_id: str | None = None
             try:
-                exit_code, stdout, stderr, timed_out = await run_remote_command(
-                    self.environment.alias,
-                    str(arguments["command"]),
-                    cwd=cwd,
-                    timeout_seconds=timeout,
-                    config_path=config_path,
-                )
+                if managed is not None:
+                    (
+                        exit_code,
+                        stdout,
+                        stderr,
+                        timed_out,
+                        memory_job_id,
+                        failure,
+                    ) = await run_managed_remote_command(
+                        memory_compute,
+                        managed,
+                        ssh.remote_script(str(arguments["command"]), cwd),
+                        project_id=invocation.engagement_id,
+                        resource_id=invocation.id,
+                        timeout_seconds=timeout,
+                    )
+                else:
+                    exit_code, stdout, stderr, timed_out = await run_remote_command(
+                        self.environment.alias,
+                        str(arguments["command"]),
+                        cwd=cwd,
+                        timeout_seconds=timeout,
+                        config_path=config_path,
+                    )
             except Exception as exc:
                 record_caught_exception(
                     "runtime",
@@ -542,6 +707,8 @@ def build_ssh_tool_plugins(
                     "completed_at": completed.isoformat(),
                     "duration_seconds": max(0.0, (completed - started).total_seconds()),
                     "timed_out": timed_out,
+                    "memory_managed": managed is not None,
+                    "memory_job_id": memory_job_id,
                 },
             )
 

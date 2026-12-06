@@ -676,7 +676,195 @@ def _reply_error(connection, code: str, detail: str) -> None:
         pass
 
 
+# -- unprivileged client for SSH hosts -----------------------------------------
+#
+# On an SSH host Core cannot reach the runner socket directly. It runs this
+# module over SSH as the login user (``host_memory_runner.py client``) and
+# writes one JSON request line on stdin. The client relays it to the local
+# runner, which applies the same peer-credential check a local Core gets. It
+# prints the runner's reply as one JSON line; for ``spawn`` it relays the
+# command's output and exits with its status. A refusal is one
+# ``CLIENT_MARKER`` line on stderr and exit status ``CLIENT_REFUSED``.
+
+CLIENT_MARKER = "nebula-memory-runner-refused:"
+CLIENT_REFUSED = 125
+CLIENT_OPERATIONS = {"info", "create", "observe", "update", "remove", "spawn"}
+# After the command exits, output still held open by a process it left running
+# is not waited for; that process stays in the job group until Core removes it.
+CLIENT_DRAIN_SECONDS = 2.0
+
+
+def _client_socket(value: str | None) -> Path:
+    if value:
+        return Path(value)
+    import pwd
+
+    return DEFAULT_SOCKET.parent / f"{pwd.getpwuid(os.getuid()).pw_name}.sock"
+
+
+def _client_connect(path: Path) -> socket.socket:
+    connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    deadline = time.monotonic() + 30
+    delay = 0.005
+    while True:
+        try:
+            connection.connect(str(path))
+            return connection
+        except BlockingIOError:
+            # diagnostic-expected: a full accept backlog is retried until the deadline.
+            if time.monotonic() + delay > deadline:
+                connection.close()
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2, 0.2)
+        except OSError:
+            connection.close()
+            raise
+
+
+def _client_request() -> dict[str, Any]:
+    buffer = b""
+    while not buffer.endswith(b"\n"):
+        chunk = os.read(0, 65536)
+        if not chunk:
+            break
+        buffer += chunk
+        if len(buffer) > MAX_REQUEST_BYTES:
+            raise RunnerError("invalid", "request is too large")
+    try:
+        request = json.loads(buffer)
+    except ValueError as error:
+        raise RunnerError("invalid", "request is not JSON") from error
+    if not isinstance(request, dict) or request.get("op") not in CLIENT_OPERATIONS:
+        raise RunnerError("invalid", "unknown operation")
+    return request
+
+
+def _client_refuse(code: str, detail: str) -> int:
+    sys.stderr.write(f"{CLIENT_MARKER} {code}: {detail[:2000]}\n")
+    sys.stderr.flush()
+    return CLIENT_REFUSED
+
+
+def _relay(source: int, target: int) -> None:
+    try:
+        while chunk := os.read(source, 65536):
+            view = memoryview(chunk)
+            while view:
+                view = view[os.write(target, view) :]
+    except OSError:
+        # diagnostic-expected: the SSH channel closed; the command keeps its group.
+        pass
+    finally:
+        os.close(source)
+
+
+def _client_spawn(path: Path, request: dict[str, Any]) -> int:
+    command = request.get("command")
+    if not isinstance(command, str) or not command or "\0" in command:
+        return _client_refuse("invalid", "command is invalid")
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if ENV_KEY.fullmatch(key) and "\0" not in value
+    }
+    message = {
+        "op": "spawn",
+        "job_id": request.get("job_id"),
+        # The login environment and home directory a plain SSH command gets.
+        "argv": ["/bin/sh", "-c", command],
+        "cwd": environment.get("HOME") or "/",
+        "env": environment,
+    }
+    stdin = os.open(os.devnull, os.O_RDONLY)
+    out_read, out_write = os.pipe()
+    err_read, err_write = os.pipe()
+    try:
+        connection = _client_connect(path)
+    except OSError as error:
+        for descriptor in (stdin, out_read, out_write, err_read, err_write):
+            os.close(descriptor)
+        return _client_refuse(
+            "unavailable", f"the memory runner is not running: {error}"
+        )
+    try:
+        socket.send_fds(
+            connection,
+            [json.dumps(message, separators=(",", ":")).encode() + b"\n"],
+            [stdin, out_write, err_write],
+        )
+    finally:
+        for descriptor in (stdin, out_write, err_write):
+            os.close(descriptor)
+    relays = [
+        threading.Thread(target=_relay, args=(out_read, 1), daemon=True),
+        threading.Thread(target=_relay, args=(err_read, 2), daemon=True),
+    ]
+    for relay in relays:
+        relay.start()
+    code: int | None = None
+    try:
+        for line in connection.makefile("rb"):
+            event = json.loads(line)
+            if not isinstance(event, dict):
+                break
+            if event.get("ok") is False:
+                return _client_refuse(
+                    str(event.get("error") or "failed"), str(event.get("detail") or "")
+                )
+            if event.get("event") == "exit" and type(event.get("returncode")) is int:
+                code = event["returncode"]
+                break
+    except (OSError, ValueError):
+        # diagnostic-expected: a lost runner connection is reported below.
+        pass
+    finally:
+        connection.close()
+    deadline = time.monotonic() + CLIENT_DRAIN_SECONDS
+    for relay in relays:
+        relay.join(max(0.0, deadline - time.monotonic()))
+    if code is None:
+        return _client_refuse("unavailable", "the memory runner disconnected")
+    return 128 - code if code < 0 else code
+
+
+def client_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Nebula memory runner client")
+    parser.add_argument("--socket", default=None)
+    arguments = parser.parse_args(argv)
+    path = _client_socket(arguments.socket)
+    try:
+        request = _client_request()
+    except RunnerError as error:
+        # diagnostic-expected: a malformed request is refused to Core.
+        return _client_refuse(error.code, error.detail)
+    if request["op"] == "spawn":
+        return _client_spawn(path, request)
+    try:
+        connection = _client_connect(path)
+    except OSError as error:
+        # diagnostic-expected: an absent runner is reported to Core as unavailable.
+        reply = {
+            "ok": False,
+            "error": "unavailable",
+            "detail": f"the memory runner is not running: {error}",
+        }
+        print(json.dumps(reply), flush=True)
+        return 0
+    try:
+        _send(connection, request)
+        line = connection.makefile("rb").readline()
+    finally:
+        connection.close()
+    sys.stdout.buffer.write(line if line.endswith(b"\n") else line + b"\n")
+    sys.stdout.flush()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["client"]:
+        return client_main(argv[1:])
     parser = argparse.ArgumentParser(description="Nebula protected memory runner")
     parser.add_argument("--client-user", required=True, help="Core's OS user")
     parser.add_argument("--socket", type=Path, default=DEFAULT_SOCKET)
