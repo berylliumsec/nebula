@@ -117,10 +117,13 @@ class SshProbeResult:
     passwordless_sudo: bool | None = None
     detail: str = ""
     # ``ready``, ``stopped`` (installed, not running), ``missing``,
-    # ``unsupported`` (not Linux) or ``""`` when unknown.
+    # ``unsupported`` (neither Linux nor macOS) or ``""`` when unknown.
     memory_runner: str = ""
     memory_runner_detail: str = ""
     memory_capacity_bytes: int | None = None
+    # How a ready runner bounds memory: ``kernel`` (Linux cgroup) or
+    # ``watchdog`` (macOS best-effort sampling and process-tree kill).
+    memory_enforcement: str = ""
 
 
 def config_path(path: Path | str | None = None) -> Path:
@@ -374,8 +377,12 @@ tools=""
 for t in python3 git rsync docker xcrun gcc clang make; do command -v "$t" >/dev/null 2>&1 && tools="$tools $t"; done
 echo "tools=$tools"
 if sudo -n true >/dev/null 2>&1; then echo "sudo=yes"; else echo "sudo=no"; fi
-runner=/usr/lib/nebula/memory-runner/host_memory_runner.py
-if [ "$(uname -s)" != Linux ]; then echo "memory_runner=unsupported";
+case "$(uname -s)" in
+Linux) runner=/usr/lib/nebula/memory-runner/host_memory_runner.py ;;
+Darwin) runner="$HOME/Library/Application Support/Nebula/memory-runner/mac_memory_watchdog.py" ;;
+*) runner= ;;
+esac
+if [ -z "$runner" ]; then echo "memory_runner=unsupported";
 elif [ ! -r "$runner" ]; then echo "memory_runner=missing";
 else echo "memory_runner=$(echo '{"op":"info"}' | /usr/bin/python3 -I "$runner" client 2>&1 | tail -n 1)"; fi
 """.strip()
@@ -419,7 +426,7 @@ def parse_probe_output(alias: str, output: str, latency_ms: int) -> SshProbeResu
             "memory_runner",
         }:
             facts[key] = value.strip()
-    runner, runner_detail, capacity = parse_memory_runner(
+    runner, runner_detail, capacity, enforcement = parse_memory_runner(
         facts.get("memory_runner", "")
     )
     return SshProbeResult(
@@ -435,33 +442,50 @@ def parse_probe_output(alias: str, output: str, latency_ms: int) -> SshProbeResu
         memory_runner=runner,
         memory_runner_detail=runner_detail,
         memory_capacity_bytes=capacity,
+        memory_enforcement=enforcement,
     )
 
 
-def parse_memory_runner(value: str) -> tuple[str, str, int | None]:
-    """The probe's memory-runner line as ``(status, detail, capacity)``."""
+def parse_memory_runner(value: str) -> tuple[str, str, int | None, str]:
+    """The probe's memory-runner line as ``(status, detail, capacity, enforcement)``.
+
+    ``enforcement`` is ``kernel`` for the Linux cgroup runner and ``watchdog``
+    for the macOS best-effort watchdog; both are ``ready``.
+    """
 
     import json
 
     if not value:
-        return "", "", None
+        return "", "", None, ""
     if value in {"missing", "unsupported"}:
-        return value, "", None
+        return value, "", None, ""
     try:
         reply = json.loads(value)
     except ValueError:  # diagnostic-expected: shown as the runner's state
-        return "stopped", value[:500], None
+        return "stopped", value[:500], None, ""
     result = reply.get("result") if isinstance(reply, dict) else None
     if (
         isinstance(result, dict)
         and reply.get("ok") is True
         and result.get("protocol") == "nebula.memory-runner/v1"
-        and result.get("kernel_enforced") is True
     ):
-        capacity = result.get("capacity_bytes")
-        return "ready", "", capacity if type(capacity) is int else None
+        enforcement = (
+            "kernel"
+            if result.get("kernel_enforced") is True
+            else "watchdog"
+            if result.get("enforcement") == "watchdog"
+            else ""
+        )
+        if enforcement:
+            capacity = result.get("capacity_bytes")
+            return (
+                "ready",
+                "",
+                capacity if type(capacity) is int else None,
+                enforcement,
+            )
     detail = reply.get("detail") if isinstance(reply, dict) else None
-    return "stopped", str(detail or value)[:500], None
+    return "stopped", str(detail or value)[:500], None, ""
 
 
 def probe_host(alias: str, path: Path | str | None = None) -> SshProbeResult:

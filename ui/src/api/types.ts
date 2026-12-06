@@ -2650,10 +2650,13 @@ export interface SshEnvironmentProbe {
   memoryRunner: SshMemoryRunnerState;
   memoryRunnerDetail: string;
   memoryCapacityBytes?: number;
+  /** How a ready runner bounds memory: Linux kernel cgroup, or the best-effort macOS watchdog. */
+  memoryEnforcement: SshMemoryEnforcement;
   checkedAt: string;
 }
 
 export type SshMemoryRunnerState = "" | "ready" | "stopped" | "missing" | "unsupported";
+export type SshMemoryEnforcement = "" | "kernel" | "watchdog";
 
 /** Nebula's saved settings for one Host alias in the Core's ~/.ssh/config. */
 export interface SshEnvironment {

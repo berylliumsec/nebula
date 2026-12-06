@@ -734,6 +734,7 @@ describe("settings assistant actions", () => {
       ["where can I add an MCP server?", "settings.mcp"],
       ["which setting manages remote SSH machines?", "settings.ssh-environments"],
       ["where do I install the memory runner on an SSH host?", "settings.ssh-environments"],
+      ["where is the watchdog limit?", "settings.ssh-environments"],
       ["where is the automation runtime?", "settings.automation-runtime"],
       ["where do I upload an OpenVPN tunnel profile?", "settings.vpn-egress"],
       ["where is the Podman runner config?", "settings.runners"],

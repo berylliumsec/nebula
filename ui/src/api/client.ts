@@ -134,6 +134,7 @@ import type {
   SshEnvironment,
   SshEnvironmentDiscovery,
   SshEnvironmentHost,
+  SshMemoryEnforcement,
   SshMemoryRunnerState,
   SshEnvironmentSettingsChange,
   OperatorExecution,
@@ -3949,6 +3950,7 @@ interface WireSshEnvironment {
     memory_runner?: SshMemoryRunnerState;
     memory_runner_detail?: string;
     memory_capacity_bytes?: number | null;
+    memory_enforcement?: SshMemoryEnforcement;
     checked_at: string;
   } | null;
 }
@@ -4001,6 +4003,7 @@ export function mapSshEnvironment(value: WireSshEnvironment): SshEnvironment {
       memoryRunner: probe.memory_runner ?? "",
       memoryRunnerDetail: probe.memory_runner_detail ?? "",
       memoryCapacityBytes: probe.memory_capacity_bytes ?? undefined,
+      memoryEnforcement: probe.memory_enforcement ?? "",
       checkedAt: probe.checked_at,
     } : undefined,
   };

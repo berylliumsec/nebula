@@ -460,7 +460,7 @@ async def _check_runtime_mutation(
             "installing an SSH memory runner belongs in the requesting browser",
             code="ssh_memory_runner_install_required",
             category="policy_denied",
-            problem="Installing the memory runner adds a root service on the SSH host, so only the operator can start it.",
+            problem="Installing the memory runner adds a service on the SSH host (a root unit on Linux, a memory watchdog in the user's home on macOS), so only the operator can start it.",
             next_action="Use nebula.settings.open setting_id=ssh-environments, then open the host's details and choose Install memory runner.",
             before_execution=True,
         )

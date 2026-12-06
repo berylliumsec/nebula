@@ -408,6 +408,15 @@ def test_product_search_explains_approving_a_needs_you_request(monkeypatch):
     assert "approve_change" in content and "**Deny**" in content
 
 
+def test_product_search_explains_the_macos_memory_watchdog(monkeypatch):
+    monkeypatch.setattr("nebula.v3.product_knowledge._dense_query", lambda _: None)
+    matches = search_product_knowledge(
+        "Why does my Mac SSH host show a Watchdog limit instead of a memory limit?"
+    )
+    content = "\n".join(str(item["text"]) for item in matches)
+    assert "best-effort watchdog" in content and "kernel containment" in content
+
+
 def test_product_search_finds_nebula_wide_butler_instructions(monkeypatch):
     monkeypatch.setattr("nebula.v3.product_knowledge._dense_query", lambda _: None)
     matches = search_product_knowledge(

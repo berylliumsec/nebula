@@ -2998,6 +2998,9 @@ class SshEnvironmentProbe(NebulaModel):
     memory_runner: Literal["", "ready", "stopped", "missing", "unsupported"] = ""
     memory_runner_detail: str = Field(default="", max_length=500)
     memory_capacity_bytes: int | None = Field(default=None, ge=0)
+    # How a ready runner bounds memory: ``kernel`` (Linux cgroup-v2) or
+    # ``watchdog`` (macOS best-effort sampling and process-tree kill).
+    memory_enforcement: Literal["", "kernel", "watchdog"] = ""
     checked_at: datetime = Field(default_factory=utc_now)
 
 
