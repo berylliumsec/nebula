@@ -15,7 +15,7 @@ function environment(alias: string, overrides: Partial<SshEnvironment> = {}): Ss
   return {id: `ssh:${alias}`, revision: 1, alias, displayName: "", label: alias, enabled: false, notes: "", commandApproval: "ask", ...overrides};
 }
 
-const reachable = {status: "reachable" as const, latencyMs: 38, system: "Darwin", osVersion: "macOS 27.0", arch: "arm64", model: "Mac17,5", tools: ["python3", "git"], passwordlessSudo: false, detail: "", memoryRunner: "" as const, memoryRunnerDetail: "", checkedAt: "2026-09-19T12:00:00Z"};
+const reachable = {status: "reachable" as const, latencyMs: 38, system: "Darwin", osVersion: "macOS 27.0", arch: "arm64", model: "Mac17,5", tools: ["python3", "git"], passwordlessSudo: false, detail: "", memoryRunner: "" as const, memoryRunnerDetail: "", memoryEnforcement: "" as const, checkedAt: "2026-09-19T12:00:00Z"};
 const linux = {...reachable, system: "Linux", osVersion: "Ubuntu 24.04", arch: "x86_64", model: "", passwordlessSudo: true};
 
 function host(alias: string, extra: Partial<SshEnvironmentHost> = {}): SshEnvironmentHost {
@@ -180,6 +180,25 @@ describe("host details dialog", () => {
     expect(within(dialog).queryByRole("button", {name: "Install memory runner"})).toBeNull();
     expect(screen.queryByText(/Commands held/)).toBeNull();
     expect(screen.getByText("Memory limit")).toBeVisible();
+  });
+
+  it("holds a Mac without the watchdog, installs it, and labels it a watchdog limit", async () => {
+    const missing = environment("mac", {enabled: true, revision: 3, lastProbe: {...reachable, memoryRunner: "missing"}});
+    api.discoverSshEnvironments.mockResolvedValue(discovery([host("mac", {environment: missing})]));
+    api.installSshMemoryRunner.mockResolvedValue(environment("mac", {enabled: true, revision: 4, lastProbe: {...reachable, memoryRunner: "ready", memoryEnforcement: "watchdog", memoryCapacityBytes: 8 * 2 ** 30}}));
+    const user = userEvent.setup();
+    renderSettings();
+
+    expect(await screen.findByText(/Commands held: no memory runner on this host/)).toBeVisible();
+    await user.click(screen.getByRole("button", {name: "mac details"}));
+    const dialog = screen.getByRole("dialog");
+    await user.click(within(dialog).getByRole("button", {name: "Install memory runner"}));
+
+    expect(await within(dialog).findByText(/8 GiB host · Best-effort: samples each command's memory .* Not kernel containment\./)).toBeVisible();
+    expect(within(dialog).getByText("Watchdog limit")).toBeVisible();
+    expect(screen.queryByText(/Commands held/)).toBeNull();
+    expect(screen.queryByText("Memory limit")).toBeNull();
+    expect(screen.getAllByText("Watchdog limit").length).toBe(2);
   });
 
   it("explains a failed install in place and keeps the install action", async () => {

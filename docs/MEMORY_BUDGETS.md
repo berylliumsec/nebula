@@ -239,9 +239,9 @@ runner checks the SSH login user's peer credentials exactly as it checks Core's
 locally.
 
 - **Install.** Settings > Environments shows each host's memory runner. A
-  Linux host without one shows "Commands held"; its details offer **Install
-  memory runner**, which copies the runner and unit over SSH and enables it
-  with `sudo -n`. It needs passwordless sudo on that host. Otherwise the dialog
+  Linux or macOS host without one shows "Commands held"; its details offer
+  **Install memory runner**. On Linux it copies the runner and unit over SSH
+  and enables it with `sudo -n`. It needs passwordless sudo on that host. Otherwise the dialog
   shows the commands to run by hand. Install restarts the runner only when its
   files changed or it is stopped. Butler cannot install it; it opens this
   control.
@@ -259,8 +259,66 @@ locally.
 - **Connections.** Control operations share one SSH ControlMaster per host;
   each command uses its own connection, so killing a timed-out command cannot
   leave it attached to a shared master.
-- **Unsupported hosts.** macOS hosts have no cgroup boundary, so their SSH
-  commands stay held. A host whose runner is missing or stopped is held with
-  that explanation; nothing falls back to raw SSH. The only exception is the
+- **Unsupported hosts.** Hosts that are neither Linux nor macOS stay held. A
+  host whose runner is missing or stopped is held with that explanation;
+  nothing falls back to raw SSH. The only exception is the
   operator's temporary per-project override (`NEBULA_TEMP_UNMANAGED_COMMAND_PROJECT_IDS`),
   which bypasses admission and provides no containment.
+
+## macOS SSH hosts: best-effort watchdog
+
+macOS has no cgroups, so a Mac cannot get the kernel containment above. Its SSH
+commands instead run under a **watchdog limit**: `mac_memory_watchdog.py`, a
+stdlib-only supervisor that speaks the same `nebula.memory-runner/v1` client
+protocol. Settings > Environments labels these hosts "Watchdog limit", never
+"Memory limit", and the runner's `info` reports `enforcement: "watchdog"` and
+`kernel_enforced: false`.
+
+- **Install.** **Install memory runner** on a Mac copies the script to
+  `~/Library/Application Support/Nebula/memory-runner/` as the login user. It
+  needs no sudo and installs no launchd agent. It needs the Command Line Tools
+  Python 3 (`/usr/bin/python3`, 3.9 or later); without it the dialog tells the
+  operator to run `xcode-select --install` on the Mac and then retry. Core runs
+  it as `/usr/bin/python3 -I … client`.
+- **Supervisor.** The client mode starts the supervisor on first use, detached
+  in its own session, so it outlives the SSH connection. It is started from SSH
+  rather than launchd, so commands keep the macOS privacy (TCC) permissions a
+  plain SSH command has. It keeps each job's tracked processes on disk under
+  `state/jobs`, so `observe` and `remove` work from later connections and after
+  a supervisor restart. It exits after 15 minutes with no jobs. Upgrading the
+  script stops an idle supervisor; a busy one keeps running the old code until
+  it goes idle.
+- **Tracking.** Each command starts as `/bin/sh -c` in a new session, with
+  `NEBULA_MEMORY_JOB=<group>` in its environment. A process joins the job when
+  its parent is tracked, when it is in the command's session or process group,
+  or when its exec environment (`KERN_PROCARGS2`) carries the job's marker.
+  Tracked processes stay tracked after reparenting to launchd; each is
+  remembered by PID and start time, so a reused PID is never mistaken for it.
+- **Limit.** About every 0.25 s the watchdog sums the tracked processes'
+  `phys_footprint` (`proc_pid_rusage`). Compressed and swapped pages are part of
+  that footprint, so they count against `max_bytes` and the swap allowance is
+  not added on top. Above the limit it stops and kills every tracked process,
+  and the job settles as `memory_limit_exceeded`. A pressure threshold
+  (`high_bytes`) cannot be applied, so a policy that sets one keeps Mac
+  commands held.
+- **Cleanup.** Timeout, cancel and `remove` stop and kill the tracked tree and
+  report it empty only after no tracked process remains. A command that leaves a
+  detached process keeps its reservation until that process exits, checked by
+  the same 30 s settle as Linux.
+
+Honest limits. This is sampling, not containment:
+
+- **Sampling gap.** Memory allocated between samples is seen up to about
+  0.25 s late. A fast allocation can exceed the limit, and use real memory on
+  the Mac, before it is killed.
+- **Fast-detach escape.** A process that clears `NEBULA_MEMORY_JOB` from its
+  environment, starts a new session, and whose parents exit within one sample
+  interval is never seen. The same applies to work handed to a daemon outside
+  the tree, such as `launchctl`, `open`, or an XPC service.
+- **Same-user processes.** The supervisor and workloads run as the same login
+  user. A command can signal, inspect or stop the supervisor, and its processes
+  are not hidden from the user's other processes. A workload that connects to
+  the supervisor's socket is refused.
+- **Other users' processes.** An unprivileged watchdog cannot read processes
+  that run as another user. A `sudo` or setuid child running as root is neither
+  measured nor killed.

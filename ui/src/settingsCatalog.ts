@@ -229,7 +229,7 @@ export const settingCatalog: SettingCatalogEntry[] = [
     category: "Environments",
     scope: "Security",
     target: "ssh-environment-settings",
-    keywords: ["environment", "ssh", "remote", "host", "mac", "linux", "machine", "ssh config", "server", "memory runner", "memory limit", "install runner", "commands held"],
+    keywords: ["environment", "ssh", "remote", "host", "mac", "linux", "machine", "ssh config", "server", "memory runner", "memory limit", "install runner", "commands held", "watchdog", "watchdog limit", "mac memory limit", "macos"],
   },
   {
     id: "settings.automation-runtime",

@@ -27,22 +27,30 @@ export function hostStatus(host: SshEnvironmentHost): { label: string; tone: Ton
   }
 }
 
+/** What a Mac's watchdog does, said the same way on the row chip and in details. */
+export const WATCHDOG_EXPLANATION = "Best-effort: samples each command's memory a few times a second and kills its processes above the limit. Not kernel containment.";
+
 /**
- * The host's protected memory runner, from the last connection test. Commands
- * on a host whose runner is not ready are held, so the row says so.
+ * The host's memory runner, from the last connection test. Commands on a host
+ * whose runner is not ready are held, so the row says so. A Mac's runner is a
+ * best-effort watchdog, labelled as such rather than as a memory limit.
  */
-export function memoryRunnerLine(environment?: SshEnvironment): { ok: boolean; label: string; value: string; installable: boolean } | undefined {
+export function memoryRunnerLine(environment?: SshEnvironment): { ok: boolean; title: string; label: string; value: string; installable: boolean; watchdog: boolean } | undefined {
   const probe = environment?.lastProbe;
   if (!probe || probe.status !== "reachable" || !probe.memoryRunner) return undefined;
   const detail = probe.memoryRunnerDetail;
+  const watchdog = probe.memoryEnforcement === "watchdog";
+  const title = watchdog ? "Watchdog limit" : "Memory runner";
   switch (probe.memoryRunner) {
     case "ready": {
       const size = probe.memoryCapacityBytes ? `${Math.round(probe.memoryCapacityBytes / 2 ** 30)} GiB host · ` : "";
-      return { ok: true, label: "Ready", value: `${size}each command runs under its memory limit`, installable: false };
+      return watchdog
+        ? { ok: true, title, label: "Watchdog limit", value: `${size}${WATCHDOG_EXPLANATION}`, installable: false, watchdog }
+        : { ok: true, title, label: "Ready", value: `${size}each command runs under its memory limit`, installable: false, watchdog };
     }
-    case "unsupported": return { ok: false, label: "Unsupported", value: "Not Linux — commands on this host stay held", installable: false };
-    case "stopped": return { ok: false, label: "Stopped", value: detail || "Installed, not running — commands are held", installable: true };
-    default: return { ok: false, label: "Missing", value: detail || "Not installed — commands on this host are held", installable: true };
+    case "unsupported": return { ok: false, title, label: "Unsupported", value: "Not Linux or macOS — commands on this host stay held", installable: false, watchdog };
+    case "stopped": return { ok: false, title, label: "Stopped", value: detail || "Installed, not running — commands are held", installable: true, watchdog };
+    default: return { ok: false, title, label: "Missing", value: detail || "Not installed — commands on this host are held", installable: true, watchdog };
   }
 }
 
@@ -267,6 +275,7 @@ function HostRow({ host, busy, disabled, onTest, onToggle, onOpen }: HostRowProp
   const hint = recoveryHint(host);
   const held = hint ? undefined : heldHint(host);
   const limited = environment?.lastProbe?.status === "reachable" && environment.lastProbe.memoryRunner === "ready";
+  const watchdog = limited && environment?.lastProbe?.memoryEnforcement === "watchdog";
   const Glyph = isMac(host) ? Command : TerminalSquare;
   return <li className={`${styles.row} ${enabled ? "" : styles.inactive}`}>
     <span className={styles.glyph} aria-hidden="true"><Glyph size={15} /></span>
@@ -278,7 +287,9 @@ function HostRow({ host, busy, disabled, onTest, onToggle, onOpen }: HostRowProp
     </button>
     <span className={styles.facts}>
       {hostFacts(environment).map((fact) => <span key={fact} className={styles.chip}>{fact}</span>)}
-      {limited && <span className={`${styles.chip} ${styles.limited}`} title="Each command runs under its memory limit on this host">Memory limit</span>}
+      {limited && (watchdog
+        ? <span className={`${styles.chip} ${styles.limited}`} title={WATCHDOG_EXPLANATION}>Watchdog limit</span>
+        : <span className={`${styles.chip} ${styles.limited}`} title="Each command runs under its memory limit on this host">Memory limit</span>)}
     </span>
     <span className={`${styles.status} ${styles[status.tone]}`} role="status"><span className={styles.dot} aria-hidden="true" />{status.label}</span>
     <button className={`button quiet ${styles.test}`} type="button" disabled={busy || disabled || !host.inConfig} onClick={() => void onTest(host)} aria-label={`Test connection to ${label}`}>
@@ -353,7 +364,7 @@ function HostDetailsDialog({ api, host, busy, onTest, onClose, onSaved, onInstal
     try {
       const saved = await api.installSshMemoryRunner(host.alias);
       onInstalled(saved);
-      if (saved.lastProbe?.memoryRunner === "ready") announceSettingsSaved(`Memory runner running on ${saved.label}`);
+      if (saved.lastProbe?.memoryRunner === "ready") announceSettingsSaved(saved.lastProbe.memoryEnforcement === "watchdog" ? `Memory watchdog running on ${saved.label}` : `Memory runner running on ${saved.label}`);
     } catch (installError) {
       void logCaughtDiagnostic("interface.environment_settings.caught_failure_06", "A handled interface operation failed.", installError, "environment_settings");
       setError(failureMessage(installError, "Could not install the memory runner."));
@@ -379,7 +390,7 @@ function HostDetailsDialog({ api, host, busy, onTest, onClose, onSaved, onInstal
     { ok: true, label: "System", value: [probe.osVersion || probe.system, probe.arch, probe.model].filter(Boolean).join(" · ") },
     { ok: probe.tools.length > 0, label: "Tools", value: probe.tools.length ? probe.tools.join(" · ") : "None of the common tools found" },
     { ok: probe.passwordlessSudo === true, label: "sudo", value: probe.passwordlessSudo ? "Works without a password" : "Needs a password; agents will avoid it" },
-    ...(runner ? [{ ok: runner.ok, label: "Memory runner", value: runner.ok ? runner.value : `${runner.label} · ${runner.value}` }] : []),
+    ...(runner ? [{ ok: runner.ok, label: runner.title, value: runner.ok ? runner.value : `${runner.label} · ${runner.value}` }] : []),
   ] : probe ? [{ ok: false, label: "SSH", value: hostStatus(host).label + (probe.detail ? ` — ${probe.detail}` : "") }] : [];
 
   const close = () => { if (!saving) onClose(); };
