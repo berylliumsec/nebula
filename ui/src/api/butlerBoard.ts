@@ -54,6 +54,8 @@ export interface ButlerBoardItem {
   butlerCase?: { id: string; status: ButlerCaseStatus; sessionId?: string; updatedAt?: string };
   /** The project Work stage of the Work item assigned to this chat. */
   workStage?: ChatWorkStage;
+  /** What the chat's newest turn ran on; its configured runtime may have changed since. */
+  lastTurn?: { backend: "provider" | "harness"; providerProfileId?: string; model: string; at: string };
 }
 
 /** Model refusals Core recorded on a goal; ``paused`` while one holds the goal for the operator's review. */
@@ -164,6 +166,7 @@ interface WireItem {
   hold?: { id: string; batch_id?: string | null; reason: string; created_at: string } | null;
   butler_case?: { id: string; status: string; session_id?: string | null; updated_at?: string | null } | null;
   work_stage?: unknown;
+  last_turn?: { backend: "provider" | "harness"; provider_profile_id?: string | null; model: string; created_at: string } | null;
 }
 
 interface WireBoard {
@@ -266,6 +269,12 @@ function mapItem(item: WireItem): ButlerBoardItem {
     providerProfileId: item.provider_profile_id ?? undefined,
     harnessProfileId: item.harness_profile_id ?? undefined,
     model: item.model ?? undefined,
+    lastTurn: item.last_turn?.model ? {
+      backend: item.last_turn.backend === "harness" ? "harness" : "provider",
+      providerProfileId: item.last_turn.provider_profile_id ?? undefined,
+      model: item.last_turn.model,
+      at: item.last_turn.created_at,
+    } : undefined,
     parentSessionId: item.parent_session_id ?? undefined,
     isSubagent: item.is_subagent,
     turnId: item.turn_id ?? undefined,

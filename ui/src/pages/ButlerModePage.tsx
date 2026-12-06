@@ -1274,7 +1274,8 @@ export function ButlerModePage() {
   const selectedHoldable = selectedItems.filter(isHoldable);
   const selectedHeld = selectedItems.filter((item) => Boolean(item.hold));
   const selectionBusy = Boolean(resumeRun) || holdBusy || Boolean(removeRun) || Boolean(runtimeRun);
-  const card = (item: ButlerBoardItem) => <BoardCard key={item.sessionId} item={item} clock={clock} expanded={expanded === item.sessionId} approval={approval} deciding={deciding === item.sessionId} note={actionNote[item.sessionId]} onToggle={() => openBrief(item.sessionId)} onDecide={(decision) => void decide(item, decision)} onStop={() => void stopChat(item)} onAsk={() => askAbout(item)} asking={about.some((entry) => entry.sessionId === item.sessionId)} onOpen={() => openPopup(item.sessionId, item.title, item.project.id)} showProject={grouping !== "project"} selectable selected={selected.has(item.sessionId)} selectDisabled={selectionBusy} onSelect={() => toggleSelected(item)} onRelease={() => releaseItems([item])} onPriority={(high) => void setPriority(item, high)} releaseDisabled={holdBusy} />;
+  const profileName = useCallback((kind: "provider" | "harness", id?: string) => id ? (kind === "harness" ? harnesses : providers).find((profile) => profile.id === id)?.name : undefined, [harnesses, providers]);
+  const card = (item: ButlerBoardItem) => <BoardCard key={item.sessionId} item={item} clock={clock} expanded={expanded === item.sessionId} approval={approval} deciding={deciding === item.sessionId} note={actionNote[item.sessionId]} onToggle={() => openBrief(item.sessionId)} onDecide={(decision) => void decide(item, decision)} onStop={() => void stopChat(item)} onAsk={() => askAbout(item)} asking={about.some((entry) => entry.sessionId === item.sessionId)} onOpen={() => openPopup(item.sessionId, item.title, item.project.id)} showProject={grouping !== "project"} selectable selected={selected.has(item.sessionId)} selectDisabled={selectionBusy} onSelect={() => toggleSelected(item)} onRelease={() => releaseItems([item])} onPriority={(high) => void setPriority(item, high)} releaseDisabled={holdBusy} profileName={profileName} />;
   // One section of a project (or of every project, grouped by status): Completed starts collapsed.
   const sectionView = (group: ButlerBoardGroup, entry: ButlerBoardSectionGroup) => {
     const open = boardSectionOpen(sectionOpen, group.key, entry.section);
@@ -1822,8 +1823,36 @@ function OperatorActionsPanel({ requests, busy, error, onResolve }: { requests: 
   </section>;
 }
 
-function BoardCard({ item, clock, expanded, approval, deciding, note, onToggle, onDecide, onStop, onAsk, asking, onOpen, showProject, selectable, selected, selectDisabled, onSelect, onRelease, onPriority, releaseDisabled }: {
+/**
+ * The runtime a card names: the model the chat's newest turn ran on (so a held
+ * or idle chat shows what it last used), then the configured model when the
+ * next turn will run on another one. The model leads the line so a narrow card
+ * cuts the project name, not the model.
+ */
+export function cardRuntime(item: ButlerBoardItem, profileName: (kind: "provider" | "harness", id?: string) => string | undefined = () => undefined): { kind: "provider" | "harness"; label?: string; title?: string } {
+  const last = item.lastTurn;
+  const kind = last?.backend ?? item.backend;
+  const model = last?.model ?? item.model;
+  if (!model) return { kind };
+  // A turn records its provider profile but not its harness profile.
+  const profile = kind === "provider"
+    ? profileName("provider", last ? last.providerProfileId : item.providerProfileId)
+    : item.backend === "harness" ? profileName("harness", item.harnessProfileId) : undefined;
+  const moved = last && item.model && (last.backend !== item.backend || item.model !== last.model)
+    ? item.model === last.model ? (item.backend === "harness" ? "Harness" : "Provider") : item.model
+    : undefined;
+  const ran = [kind === "harness" ? "Harness" : "Provider", profile, model].filter(Boolean).join(" · ");
+  return {
+    kind,
+    label: moved ? `${model} → ${moved}` : model,
+    title: `${last ? "Last turn ran on" : "Runs on"} ${ran}${moved ? `; the next turn runs on ${moved}` : ""}`,
+  };
+}
+
+function BoardCard({ item, clock, expanded, approval, deciding, note, onToggle, onDecide, onStop, onAsk, asking, onOpen, showProject, selectable, selected, selectDisabled, onSelect, onRelease, onPriority, releaseDisabled, profileName }: {
   item: ButlerBoardItem;
+  /** The provider or harness profile's name, for the runtime tooltip. */
+  profileName: (kind: "provider" | "harness", id?: string) => string | undefined;
   clock: number;
   expanded: boolean;
   approval?: { id: string; value?: Approval; error?: string };
@@ -1846,7 +1875,8 @@ function BoardCard({ item, clock, expanded, approval, deciding, note, onToggle, 
   releaseDisabled: boolean;
 }) {
   const elapsed = boardElapsed(item.section !== "active" || item.state === "idle" || item.state === "failed" ? item.updatedAt : item.turnStartedAt ?? item.updatedAt, clock);
-  const runtime = [showProject ? item.project.name : undefined, item.model, item.isSubagent ? "Subagent" : undefined, item.proposedBy ? "Proposed by Butler" : item.startedBy ? "Started by Butler" : undefined].filter(Boolean).join(" · ");
+  const ran = cardRuntime(item, profileName);
+  const runtime = [ran.label, showProject ? item.project.name : undefined, item.isSubagent ? "Subagent" : undefined, item.proposedBy ? "Proposed by Butler" : item.startedBy ? "Started by Butler" : undefined].filter(Boolean).join(" · ");
   const goal = item.goal ? `Goal ${Math.min(item.goal.currentStep + 1, Math.max(item.goal.planLength, 1))}/${Math.max(item.goal.planLength, 1)} · ${item.goal.status}` : undefined;
   const pendingApproval = item.attention?.kind === "approval" && approval?.id === item.attention.actionId ? approval : undefined;
   // The section's name is in the label too: the dot's colour and shape are not the only cue.
@@ -1861,7 +1891,7 @@ function BoardCard({ item, clock, expanded, approval, deciding, note, onToggle, 
     </label>}
     <button type="button" className={styles.cardSummary} aria-expanded={expanded} onClick={onToggle}>
       <span className={styles.cardHead}><i className={styles.sectionDot} data-section={held ? "held" : item.section} data-goal={item.goal?.status} aria-hidden="true" />{high && <ChevronUp className={styles.priorityMark} size={14} aria-hidden="true" />}<span className={styles.cardTitle}>{item.title}</span>{asking && <span className={styles.askingTag}><Check size={11} aria-hidden="true" />In question</span>}{elapsed && <span className={styles.muted}>{elapsed}</span>}</span>
-      <span className={styles.cardMeta}><span className={styles.kindChip}>{item.backend === "harness" ? "Harness" : "Provider"}</span>{runtime}</span>
+      <span className={styles.cardMeta} title={ran.title}><span className={styles.kindChip}>{ran.kind === "harness" ? "Harness" : "Provider"}</span>{runtime}</span>
       {item.now && <span className={styles.cardNow} data-state={item.state}>{item.now}</span>}
       {refusal && <span className={styles.refusalBadge} data-paused={refusal.paused ? "true" : undefined} title={refusal.reason ?? "Model refusals recorded on this goal"}>{refusal.paused ? "Model refusal" : "Model refusals"} · {refusal.count}</span>}
       {(item.workStage || butlerStage) && <span className={styles.cardStage}>{item.workStage && <WorkStageLabel stage={item.workStage} />}{butlerStage && <ButlerStageLabel stage={butlerStage} />}</span>}

@@ -556,6 +556,9 @@ def butler_board_router(store: NebulaStore) -> APIRouter:
             shown_ids = [entry[0].id for _name, entry in shown]
             shown_projects = {entry[0].engagement_id for _name, entry in shown}
             cases = await cases_for_goal_chats(database, shown_ids, shown_projects)
+            # The runtime each shown chat last ran on: a held or idle chat's
+            # configured runtime may have changed since.
+            last_turns = await latest_turn_headers(database, shown_ids)
             work_stages = await work_stages_for_chats(
                 database, shown_ids, shown_projects
             )
@@ -571,6 +574,17 @@ def butler_board_router(store: NebulaStore) -> APIRouter:
             item["butler_case"] = cases.get(item["session_id"])
             # The project Work stage of the chat's assigned Work item.
             item["work_stage"] = work_stages.get(item["session_id"])
+            last = last_turns.get(item["session_id"])
+            item["last_turn"] = (
+                {
+                    "backend": last.backend,
+                    "provider_profile_id": last.provider_profile_id,
+                    "model": last.model,
+                    "created_at": last.created_at,
+                }
+                if last is not None and last.model
+                else None
+            )
         body = {
             "counts": totals,
             "states": states,
