@@ -1708,6 +1708,13 @@ goal chats** entry opens the board.
 
 ### Changing the runtime of several goal chats
 
+Every Butler board card, held ones included, leads its runtime line with the
+model the chat's newest turn ran on, so a held or idle card shows what it last
+used. When the chat's setting changed since, the line reads "last → next"
+(for example `gpt-6-sol → claude-opus-5-5`), and hovering it names the
+provider or harness profile too. A chat that never ran shows its configured
+model.
+
 Tick goal chats on the Butler board (each card's **Provider** or **Harness**
 tag and runtime line show what it runs on; **Select all** ticks a section) and
 press **Runtime** in the selection bar. The panel has four fields, and each

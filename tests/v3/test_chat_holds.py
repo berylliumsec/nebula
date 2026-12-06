@@ -470,6 +470,74 @@ async def test_butler_board_marks_held_chats_with_their_batch(tmp_path):
     assert items["New direction"]["hold"] is None
 
 
+async def test_butler_board_names_the_model_a_held_chat_last_ran_on(tmp_path):
+    """A held card shows what the chat last used, not only its current setting."""
+
+    from tests.v3.async_test_support import AsyncTestClient as TestClient
+    from tests.v3.test_control_assistant_work import _app
+    from nebula.v3.chat_goals import ChatGoalService, GoalCreate
+    from nebula.v3.domain import Engagement, ProviderProfile
+
+    store, app, _ = _app(tmp_path)
+    project = await store.create(Engagement(name="Research"))
+    profile = await store.create(
+        ProviderProfile(
+            name="Local",
+            provider_type="ollama",
+            is_local=True,
+            model_allowlist=["model-a", "model-b"],
+        )
+    )
+    chat = await store.create(
+        ChatSession(
+            engagement_id=project.id,
+            title="Parked fuzzing",
+            provider_profile_id=profile.id,
+            model="model-a",
+        )
+    )
+    draft = await ChatGoalService(store).create(
+        chat.id, GoalCreate(objective="Fuzz", completion_criteria=["Done"])
+    )
+    await store.update(
+        ChatGoal,
+        draft.id,
+        {"status": ChatGoalStatus.PAUSED, "started_at": utc_now()},
+        expected_revision=draft.revision,
+    )
+    await store.create(
+        ChatTurn(
+            engagement_id=project.id,
+            session_id=chat.id,
+            provider_profile_id=profile.id,
+            model="model-a",
+            status=ChatTurnStatus.COMPLETE,
+        )
+    )
+    # The operator chose another model after the last turn.
+    await store.update(
+        ChatSession, chat.id, {"model": "model-b"}, expected_revision=chat.revision
+    )
+    client = TestClient(app)
+    auth = {"Authorization": "Bearer test-token"}
+    placed = await client.post(
+        f"/api/v1/engagements/{project.id}/holds",
+        headers=auth,
+        json={"session_ids": [chat.id]},
+    )
+    assert placed.status_code == 200, placed.text
+
+    board = await client.get("/api/v1/butler/board", headers=auth)
+
+    assert board.status_code == 200, board.text
+    (item,) = [i for i in board.json()["items"] if i["session_id"] == chat.id]
+    assert item["hold"] is not None
+    assert item["model"] == "model-b"
+    assert item["last_turn"]["model"] == "model-a"
+    assert item["last_turn"]["backend"] == "provider"
+    assert item["last_turn"]["provider_profile_id"] == profile.id
+
+
 async def test_a_held_goal_keeps_its_running_turn_until_the_grace_ends(tmp_path):
     """The hold's pause must not fail the goal's in-flight turn.
 

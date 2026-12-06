@@ -928,6 +928,8 @@ test("Butler bulk runtime switches ticked goal chats and Undo restores them on p
       const idle = board.getByRole("article", {name: /^Idle triage: /});
       await expect(working).toBeVisible({timeout: 60_000});
       await expect(working).toContainText("Provider");
+      // The runtime line leads with the model the chat's newest turn ran on.
+      await expect(working.locator('[title^="Last turn ran on Provider · First model · security-model"]')).toBeVisible();
       await working.getByRole("checkbox", {name: "Select Fuzz parser"}).check();
       await idle.getByRole("checkbox", {name: "Select Idle triage"}).check();
       const runtimeButton = board.getByRole("button", {name: "Runtime", exact: true});
@@ -965,6 +967,18 @@ test("Butler bulk runtime switches ticked goal chats and Undo restores them on p
       await expect(board.getByRole("status").filter({hasText: /put back/})).toContainText("2 put back.", {timeout: 60_000});
       expect((await session(idleId)).provider_profile_id).toBe(first);
       expect((await session(workId)).metadata.pending_runtime_switch).toBeUndefined();
+      // A held card still names the model the chat last used, ahead of the project.
+      const held = await coreMutation(api, "post", `engagements/${projectId}/holds`, {session_ids: [idleId]});
+      expect(held.ok(), await held.text()).toBe(true);
+      const heldCard = board.getByRole("article", {name: /^Idle triage: Held/});
+      await expect(heldCard).toBeVisible({timeout: 60_000});
+      const heldRuntime = heldCard.locator('[title*="Provider · First model · security-model"]');
+      await expect(heldRuntime).toBeVisible();
+      await expect(heldRuntime).toHaveText(/^Providersecurity-model/);
+      const metaBox = await heldRuntime.boundingBox();
+      const cardBox = await heldCard.boundingBox();
+      expect(metaBox && cardBox && metaBox.x + metaBox.width <= cardBox.x + cardBox.width + 1, "runtime line stays inside the held card").toBe(true);
+      await testInfo.attach("held-card-model", {body: await heldCard.screenshot(), contentType: "image/png"});
       await testInfo.attach("bulk-runtime-lan", {body: JSON.stringify({origin: core.origin, build: "production", project: testInfo.project.name, viewport: page.viewportSize(),
         result: "Two ticked goal chats opened Change runtime with a per-chat preview (Now for the idle chat, After turn for the working one); Switch 2 chats moved the idle chat to the second provider at once and left the working chat's switch pending in Core; Undo put the idle chat back and withdrew the pending switch."}), contentType: "application/json"});
     } finally {

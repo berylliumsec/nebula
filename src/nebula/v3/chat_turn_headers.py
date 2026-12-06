@@ -51,6 +51,9 @@ class ChatTurnHeader:
     engagement_id: str
     status: str
     backend: str
+    # What the turn ran on; a harness turn records no harness profile.
+    provider_profile_id: str | None
+    model: str | None
     harness_turn_id: str | None
     approval_id: str | None
     final_message_id: str | None
@@ -127,6 +130,8 @@ def _header(payload: dict[str, Any], revision: int) -> ChatTurnHeader:
         engagement_id=str(payload.get("engagement_id") or ""),
         status=str(payload.get("status") or "routing"),
         backend=str(payload.get("backend") or "provider"),
+        provider_profile_id=_optional_text(payload.get("provider_profile_id")),
+        model=_optional_text(payload.get("model")),
         harness_turn_id=_optional_text(payload.get("harness_turn_id")),
         approval_id=_optional_text(payload.get("approval_id")),
         final_message_id=_optional_text(payload.get("final_message_id")),
@@ -152,6 +157,8 @@ _HEADER_FIELDS = (
     "engagement_id",
     "status",
     "backend",
+    "provider_profile_id",
+    "model",
     "harness_turn_id",
     "approval_id",
     "final_message_id",
