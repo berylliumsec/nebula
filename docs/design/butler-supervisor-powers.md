@@ -377,6 +377,14 @@ fourth open request for one goal. `block_goal: true` blocks the goal on
 `operator-action:<id>`, and the periodic sweep resumes it when the request
 closes.
 
+The request tools are offered to every Butler conversation and check while the
+kill switch is on, including event-started checks (a blocked goal, a refusal)
+that get no other supervisor tools. Only these tools write a `Needs you:` Work
+item: the agent Work tools (`work.create`, `work_create`) and Butler's own Work
+item create and title edit refuse an agent title that starts `Needs you:`,
+because such an item has no typed record and the board could only offer Done
+and Cancel. The operator can still title Work items freely.
+
 Opening and closing a request notify the operator. Every open (Butler, Core or
 a goal) adds the `Needs you:` Work item, which the Butler board lists at the
 top, and opens a Butler incident (`source=operator_action`, event

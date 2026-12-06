@@ -90,6 +90,24 @@ def is_needs_you_title(title: str) -> bool:
     return title.strip().casefold().startswith(NEEDS_YOU_TITLE_PREFIX.casefold())
 
 
+# Only the typed request tools write a Needs-you item: one an agent titles by
+# hand has no typed record, so the board can neither approve it nor auto-check it.
+NEEDS_YOU_CREATE_REFUSAL = (
+    "Work tools cannot open a Needs-you request: a hand-titled item has no "
+    "typed record, so the operator cannot approve or deny it. Butler: use "
+    "nebula.supervisor.request_operator_action (approve_change for a yes/no "
+    "approval such as a code change). A goal agent: use "
+    "goal.request_operator_action. Otherwise title the item as your own task."
+)
+
+
+def refuse_agent_needs_you(title: str) -> None:
+    """Refuse an agent-created Work item that would pose as a Needs-you request."""
+
+    if is_needs_you_title(title):
+        raise ConflictError(NEEDS_YOU_CREATE_REFUSAL)
+
+
 class WorkCheckIn(NebulaModel):
     summary: str = Field(min_length=1, max_length=MAX_CHECK_IN_SUMMARY)
     next_step: str | None = Field(default=None, max_length=2_000)
@@ -1522,6 +1540,7 @@ class WorkBroker:
             data = WorkCreate.model_validate(
                 {k: v for k, v in invocation.arguments.items() if k != "project_name"}
             )
+            refuse_agent_needs_you(data.title)
             item, created = await self.service.create_with_outcome(
                 target_id,
                 data,

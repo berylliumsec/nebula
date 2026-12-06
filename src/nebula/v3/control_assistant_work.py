@@ -105,6 +105,8 @@ from .work import (
     WorkService,
     WorkSettingPatch,
     WorkStagesPatch,
+    is_needs_you_title,
+    refuse_agent_needs_you,
 )
 
 
@@ -2036,6 +2038,7 @@ class ControlAssistantWork:
         request = WorkCreate.model_validate(
             {**arguments, "status": arguments.get("status", "ready")}
         )
+        refuse_agent_needs_you(request.title)
         created = await self._request(
             "POST",
             f"/api/v1/engagements/{quote(project_id, safe='')}/work",
@@ -2058,6 +2061,8 @@ class ControlAssistantWork:
         if set(changes) == {"expected_revision"}:
             raise ValueError("provide a Work item field to update")
         request = WorkPatch.model_validate(changes)
+        if request.title is not None and not is_needs_you_title(current.title):
+            refuse_agent_needs_you(request.title)
         await self._request(
             "PATCH",
             f"/api/v1/engagements/{quote(project_id, safe='')}/work/{quote(item_id, safe='')}",
