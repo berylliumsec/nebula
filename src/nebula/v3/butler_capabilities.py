@@ -665,15 +665,26 @@ class ButlerCapabilities:
                     )
                 }
             )
-        elif _unrestricted():
-            self._actions.update(
-                {
-                    plugin.spec.name: plugin
-                    for plugin in self._host_supervisor_actions(
-                        store, project_id, actor=actor
-                    )
-                }
-            )
+        else:
+            if _unrestricted():
+                self._actions.update(
+                    {
+                        plugin.spec.name: plugin
+                        for plugin in self._host_supervisor_actions(
+                            store, project_id, actor=actor
+                        )
+                    }
+                )
+            if not observer and work is not None:
+                # An event check (a goal blocked, a refusal) is often what
+                # needs the operator; without the typed tools it can only
+                # hand-title a Work item the board cannot approve.
+                self._actions.update(
+                    {
+                        plugin.spec.name: plugin
+                        for plugin in self._operator_action_tools(store, work)
+                    }
+                )
         if not observer and closure_goal_session and work is not None:
             # A held completion's case may review and resolve must-dos for
             # its own goal only; the tools re-check the kill switch per call.
@@ -740,6 +751,21 @@ class ButlerCapabilities:
             )
             if plugin.spec.name in HOST_SUPERVISOR_ACTIONS
         ]
+
+    @staticmethod
+    def _operator_action_tools(store: NebulaStore, work: Any) -> list[AnalysisTool]:
+        """The typed Needs-you request tools, while the kill switch is on."""
+
+        from .butler_supervisor_policy import load_policy
+        from .operator_action_requests import ButlerOperatorActions
+
+        try:
+            if not load_policy().enabled:
+                return []
+        except ValueError:
+            # diagnostic-expected: a malformed host allowlist keeps the tools off.
+            return []
+        return ButlerOperatorActions(store, work).actions()
 
     @staticmethod
     def _supervisor_actions(

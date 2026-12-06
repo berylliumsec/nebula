@@ -324,6 +324,19 @@ async def test_provider_work_tools_use_chat_scope_and_opt_out(tmp_path):
     ).output["item"]
     assert created["assignee_session_id"] == chat.id
     assert created["source_id"] == chat.id
+    # A hand-titled Needs-you item has no typed record: the board could only
+    # offer Done/Cancel for an approval, so the typed request tool must raise it.
+    with pytest.raises(ConflictError, match="request_operator_action"):
+        await call(
+            "work_create",
+            {
+                "title": "Needs you: Approve change on apple_security_rnd",
+                "request_id": "create-needs-you",
+            },
+        )
+    assert [item.title for item in await service.list(project.id)] == [
+        "Prepare notes"
+    ]
     updated = (
         await call(
             "work_check_in",
@@ -1274,3 +1287,12 @@ async def test_agent_check_in_cannot_reopen_a_closed_needs_you_request(tmp_path)
             actor_id="goal-agent",
         )
     )
+
+
+def test_agents_cannot_hand_title_a_needs_you_request():
+    from nebula.v3.work import refuse_agent_needs_you
+
+    refuse_agent_needs_you("Fix the libarchive slicer")
+    for title in ("Needs you: Approve change on host", "  needs YOU: plug in"):
+        with pytest.raises(ConflictError, match="approve_change"):
+            refuse_agent_needs_you(title)

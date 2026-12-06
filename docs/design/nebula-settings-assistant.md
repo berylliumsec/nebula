@@ -679,7 +679,10 @@ request** for an ask that no longer applies. The choice is saved on the request
 (`decision: approved | denied`), the blocked goal resumes told which one the
 operator chose (a denied change is not made), and the Butler check that raised
 it records the decision. Goal agents cannot raise approvals; older free-text
-"Needs you:" items keep Done and Cancel.
+"Needs you:" items keep Done and Cancel. Every Butler check, including one an
+event such as a blocked goal started, can raise typed requests, and Work tools
+refuse an agent-created item titled "Needs you:", so an approval Butler asks
+for always gets Approve and Deny.
 
 ### Recoverable refusals
 

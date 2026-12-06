@@ -2778,6 +2778,61 @@ async def test_closure_review_case_gets_review_tools_for_its_own_goal(
     (await scenario())
 
 
+async def test_event_check_gets_the_typed_operator_request_tools(
+    tmp_path, monkeypatch
+):
+    """A goal-blocked check can raise an approval the board answers with
+    Approve/Deny instead of hand-titling a Work item (#537's card)."""
+
+    from nebula.v3.operator_action_requests import CLOSE_TOOL, CREATE_TOOL, LIST_TOOL
+
+    monkeypatch.setenv("NEBULA_BUTLER_SUPERVISOR_ENABLED", "1")
+    store, selected, parent, _, ordinary = await _capabilities(tmp_path)
+    policy = await store.create(
+        ButlerAuthorityPolicy(
+            id=policy_id(selected.id), engagement_id=selected.id, authority="act"
+        )
+    )
+    case = await store.create(
+        ButlerRecoveryCase(
+            engagement_id=selected.id,
+            trigger="immediate",
+            signal="goal.blocked",
+            source_event_id="event-blocked",
+            source_event_sequence=1,
+            source_session_id=parent.id,
+            authority_revision=policy.revision,
+            status="investigating",
+            summary="Goal blocked",
+        )
+    )
+
+    async def blocked_check() -> ButlerCapabilities:
+        return await ButlerCapabilities.create(
+            store,
+            ArtifactStore(tmp_path / "artifacts"),
+            selected.id,
+            work=ordinary._work,
+            background_case_id=case.id,
+        )
+
+    check = await blocked_check()
+    assert (await check.describe({"operation": CREATE_TOOL}))[
+        "invoke_with"
+    ] == "nebula.capabilities.change"
+    assert (await check.describe({"operation": CLOSE_TOOL}))[
+        "invoke_with"
+    ] == "nebula.capabilities.change"
+    assert (await check.describe({"operation": LIST_TOOL}))["invoke_with"] in {
+        "nebula.capabilities.read",
+        "nebula.capabilities.change",
+    }
+    # The operator's kill switch still removes them.
+    monkeypatch.setenv("NEBULA_BUTLER_SUPERVISOR_ENABLED", "0")
+    with pytest.raises(CapabilityInputError, match="listed operation"):
+        await (await blocked_check()).describe({"operation": CREATE_TOOL})
+
+
 async def test_check_step_names_the_operator_request_it_raised(tmp_path):
     from nebula.v3.operator_action_requests import (
         CHECK_STEP_REQUEST_KEY,
