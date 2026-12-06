@@ -460,6 +460,10 @@ async def update_chat_assistant_config(
             confirmation_token=confirmation_token,
             reviewed=reviewed,
         )
+    if {"backend", "profile_id", "model"} & changes.keys():
+        # Choosing the runtime the chat already has withdraws a switch still
+        # waiting for its turn to end (Butler mode's bulk Undo relies on this).
+        metadata.pop("pending_runtime_switch", None)
     return await store.update(
         ChatSession,
         session.id,

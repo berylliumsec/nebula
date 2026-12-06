@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
-import { ArrowDown, ArrowLeft, ArrowUp, Check, ChevronDown, ChevronUp, Columns3, Square, ChevronRight, ExternalLink, Archive, Trash2, ListTodo, MoreHorizontal, PanelLeft, PanelRight, Pause, Play, Plus, Search, SlidersHorizontal, Workflow, Send, X } from "lucide-react";
+import { ArrowDown, ArrowLeft, ArrowUp, Cpu, Check, ChevronDown, ChevronUp, Columns3, Square, ChevronRight, ExternalLink, Archive, Trash2, ListTodo, MoreHorizontal, PanelLeft, PanelRight, Pause, Play, Plus, Search, SlidersHorizontal, Workflow, Send, X } from "lucide-react";
 import type { ApiClient } from "../api/client";
 import { butlerCaseStage } from "../butlerStage";
 import { chatStageName } from "./workStages";
@@ -21,6 +21,8 @@ import { readStorage, writeStorage } from "../state/browserStorage";
 import { useWorkspace } from "../state/WorkspaceContext";
 import { askAboutTarget, askTrayProjects, askTraySummary, butlerQuestionAboutGoals, butlerThreadRequest, parseButlerQuestion, readAskTray, writeAskTray, butlerThreadReservation, butlerThreadRuntime, butlerThreadTitle, filterBoardItems, projectPickerGroups } from "./butlerThreads";
 import { ButlerProjectPicker } from "./ButlerProjectPicker";
+import { ButlerRuntimePanel } from "./ButlerRuntimePanel";
+import { applyBulkRuntime, bulkRuntimeTally, runtimeLabel, undoPlans, type BulkRuntimeOutcome, type BulkRuntimePlan } from "./butlerBulkRuntime";
 import styles from "./ButlerModePage.module.css";
 import { ButlerMarkdown } from "../components/ButlerMarkdown";
 import { useButlerColumns } from "./useButlerColumns";
@@ -186,6 +188,11 @@ export function ButlerModePage() {
   const [selecting, setSelecting] = useState<string>();
   const [resumeRun, setResumeRun] = useState<{ done: number; total: number }>();
   const [resumeSummary, setResumeSummary] = useState<{ text: string; failed: boolean }>();
+  // Bulk runtime change: the panel, the running batch and its last result.
+  const [runtimeOpen, setRuntimeOpen] = useState(false);
+  const [runtimeRun, setRuntimeRun] = useState<{ done: number; total: number; undo: boolean }>();
+  const runtimeStop = useRef(false);
+  const [runtimeResult, setRuntimeResult] = useState<{ plans: BulkRuntimePlan[]; outcomes: BulkRuntimeOutcome[]; undo: boolean; stopped: number }>();
   // Chats just held, for Undo; holding never asks first because release restores exactly what was held.
   const [heldUndo, setHeldUndo] = useState<{ placed: PlacedHold[]; count: number }>();
   const [holdBusy, setHoldBusy] = useState(false);
@@ -688,6 +695,12 @@ export function ButlerModePage() {
     if (next.has(item.sessionId)) next.delete(item.sessionId); else next.set(item.sessionId, item);
     return next;
   });
+  // Select or clear every card a section shows (Active, Held): the cards the poll returned.
+  const toggleLoaded = (items: ButlerBoardItem[], on: boolean) => setSelected((current) => {
+    const next = new Map(current);
+    for (const item of items) { if (on) next.set(item.sessionId, item); else next.delete(item.sessionId); }
+    return next;
+  });
   const clearSelected = () => { setSelected(new Map()); setSelectedAll({}); };
   const allSelectedIn = (groupKey: string) => (selectedAll[groupKey]?.length ?? 0) > 0 && selectedAll[groupKey].every((id) => selected.has(id));
   // Select all reads Core's full idle list for the group, not only the cards the poll returned.
@@ -711,6 +724,63 @@ export function ButlerModePage() {
     } finally {
       setSelecting(undefined);
     }
+  };
+  const runtimeCatalog = useMemo(() => ({ providers, harnesses }), [providers, harnesses]);
+  // Switch the runtime one Core write per chat; each card keeps its own outcome.
+  const runRuntime = async (plans: BulkRuntimePlan[], undo = false) => {
+    if (!api || runtimeRun) return;
+    const work = plans.filter((plan) => !plan.skip);
+    setRuntimeOpen(false);
+    setRuntimeResult(undefined);
+    runtimeStop.current = false;
+    setRuntimeRun({ done: 0, total: work.length, undo });
+    const byId = new Map(plans.map((plan) => [plan.item.sessionId, plan]));
+    setActionNote((current) => {
+      const next = { ...current };
+      for (const plan of plans) {
+        if (plan.skip) next[plan.item.sessionId] = plan.skip === "Already on this runtime" ? plan.skip : `Not switched: ${plan.skip}`;
+        else next[plan.item.sessionId] = "Switching runtime…";
+      }
+      return next;
+    });
+    const outcomes = await applyBulkRuntime(api, plans, (done, outcome) => {
+      setRuntimeRun({ done, total: work.length, undo });
+      const plan = byId.get(outcome.sessionId);
+      const label = plan?.to ? runtimeLabel(runtimeCatalog, plan.to, plan.effort?.value) : plan?.effort ? `${plan.effort.value} effort` : "the new runtime";
+      setActionNote((current) => ({
+        ...current,
+        [outcome.sessionId]: outcome.error
+          ? `Not switched: ${outcome.error}`
+          : outcome.queued
+            ? `Switches to ${label} when this turn ends`
+            : undo ? `Back on ${label}` : `Switched to ${label}`,
+      }));
+    }, () => runtimeStop.current);
+    const finished = new Set(outcomes.map((outcome) => outcome.sessionId));
+    const stopped = work.filter((plan) => !finished.has(plan.item.sessionId));
+    if (stopped.length) setActionNote((current) => {
+      const next = { ...current };
+      for (const plan of stopped) next[plan.item.sessionId] = "Not switched: stopped before this chat";
+      return next;
+    });
+    const failed = new Set(outcomes.filter((outcome) => outcome.error).map((outcome) => outcome.sessionId));
+    if (failed.size) void logCaughtDiagnostic("interface.butler_mode.runtime_switch_refused", "Core did not switch the runtime of some goal chats.", new Error(`${failed.size} of ${work.length} runtime switches refused: ${outcomes.find((outcome) => outcome.error)?.error}`), "butler_mode");
+    // Failures stay selected, so Retry acts only on them.
+    setSelected((current) => new Map([...current].filter(([id]) => failed.has(id))));
+    setSelectedAll({});
+    setRuntimeResult({ plans, outcomes, undo, stopped: stopped.length });
+    setRuntimeRun(undefined);
+    boardEtag.current = undefined;
+    boardPoll.current?.poke();
+  };
+  const retryRuntime = () => {
+    if (!runtimeResult) return;
+    const failed = new Set(runtimeResult.outcomes.filter((outcome) => outcome.error).map((outcome) => outcome.sessionId));
+    void runRuntime(runtimeResult.plans.filter((plan) => failed.has(plan.item.sessionId)), runtimeResult.undo);
+  };
+  const undoRuntime = () => {
+    if (!runtimeResult) return;
+    void runRuntime(undoPlans(runtimeResult.plans.map((plan) => plan.item), runtimeResult.outcomes), true);
   };
   // Resume goals one Core action each; a goal Core refuses keeps its reason on its card.
   const runResume = async (items: ButlerBoardItem[]) => {
@@ -1203,7 +1273,7 @@ export function ButlerModePage() {
   const selectedResumable = selectedItems.filter(isResumableIdle);
   const selectedHoldable = selectedItems.filter(isHoldable);
   const selectedHeld = selectedItems.filter((item) => Boolean(item.hold));
-  const selectionBusy = Boolean(resumeRun) || holdBusy || Boolean(removeRun);
+  const selectionBusy = Boolean(resumeRun) || holdBusy || Boolean(removeRun) || Boolean(runtimeRun);
   const card = (item: ButlerBoardItem) => <BoardCard key={item.sessionId} item={item} clock={clock} expanded={expanded === item.sessionId} approval={approval} deciding={deciding === item.sessionId} note={actionNote[item.sessionId]} onToggle={() => openBrief(item.sessionId)} onDecide={(decision) => void decide(item, decision)} onStop={() => void stopChat(item)} onAsk={() => askAbout(item)} asking={about.some((entry) => entry.sessionId === item.sessionId)} onOpen={() => openPopup(item.sessionId, item.title, item.project.id)} showProject={grouping !== "project"} selectable selected={selected.has(item.sessionId)} selectDisabled={selectionBusy} onSelect={() => toggleSelected(item)} onRelease={() => releaseItems([item])} onPriority={(high) => void setPriority(item, high)} releaseDisabled={holdBusy} />;
   // One section of a project (or of every project, grouped by status): Completed starts collapsed.
   const sectionView = (group: ButlerBoardGroup, entry: ButlerBoardSectionGroup) => {
@@ -1228,6 +1298,13 @@ export function ButlerModePage() {
           <input type="checkbox" checked={allSelectedIn(group.key)} disabled={selecting !== undefined || Boolean(resumeRun)} onChange={() => void toggleSelectAll(group.key)} aria-label={group.label ? `Select all paused or blocked goals in ${group.label}` : "Select all paused or blocked goals"} />
           {selecting === group.key ? "Selecting…" : "Select all"}
         </label>}
+        {entry.section !== "idle" && entry.section !== "completed" && open && entry.items.length > 1 && (() => {
+          const all = entry.items.every((item) => selected.has(item.sessionId));
+          return <label className={styles.selectAll}>
+            <input type="checkbox" checked={all} disabled={selectionBusy} onChange={() => toggleLoaded(entry.items, !all)} aria-label={`Select all ${VIEW_SECTION_LABEL[entry.section].toLowerCase()} goal chats${group.label ? ` in ${group.label}` : ""}`} />
+            Select all
+          </label>;
+        })()}
       </div>
       {open && <>
         {entry.items.length > 0 && <div className={styles.cards}>{entry.items.map(card)}</div>}
@@ -1281,6 +1358,17 @@ export function ButlerModePage() {
     </div>
     {board && board.operatorActions.length > 0 && <OperatorActionsPanel requests={board.operatorActions} busy={resolvingRequest} error={requestError} onResolve={(request, outcome) => void resolveRequest(request, outcome)} />}
     {resumeRun && <p className={styles.resumeStatus} role="status">Resuming {resumeRun.done.toLocaleString()} of {resumeRun.total.toLocaleString()}…</p>}
+    {runtimeRun && <p className={styles.resumeStatus} role="status">{runtimeRun.undo ? "Undoing" : "Switching"} {runtimeRun.done.toLocaleString()} of {runtimeRun.total.toLocaleString()}… <button type="button" className={styles.link} onClick={() => { runtimeStop.current = true; }}>Stop the rest</button></p>}
+    {!runtimeRun && runtimeResult && (() => {
+      const tally = bulkRuntimeTally(runtimeResult.outcomes);
+      const parts = [tally.switched ? `${tally.switched} ${runtimeResult.undo ? "put back" : "switched"}` : "", tally.queued ? `${tally.queued} after ${tally.queued === 1 ? "its" : "their"} turn` : "", runtimeResult.stopped ? `${runtimeResult.stopped} stopped` : ""].filter(Boolean);
+      return <p className={styles.resumeStatus} role="status" data-failed={tally.failed ? "true" : undefined}>
+        {parts.join(" · ") || "Nothing switched"}{tally.failed ? `${parts.length ? " · " : ""}${tally.failed} failed; ${tally.failed === 1 ? "its card says" : "their cards say"} why.` : "."}
+        {tally.failed > 0 && <button type="button" className={styles.link} disabled={selectionBusy} onClick={retryRuntime}>Retry {tally.failed}</button>}
+        {!runtimeResult.undo && tally.switched + tally.queued > 0 && <button type="button" className={styles.link} disabled={selectionBusy} onClick={undoRuntime}>Undo</button>}
+        <button type="button" className={styles.link} onClick={() => setRuntimeResult(undefined)}>Dismiss</button>
+      </p>;
+    })()}
     {!resumeRun && resumeSummary && <p className={styles.resumeStatus} role="status" data-failed={resumeSummary.failed ? "true" : undefined}>{resumeSummary.text} <button type="button" className={styles.link} onClick={() => setResumeSummary(undefined)}>Dismiss</button></p>}
     {board && searching && groups.length > 0 && <p className={styles.searchCount} role="status">{matchedChats} {matchedChats === 1 ? "goal chat" : "goal chats"} in {matchedProjects} {matchedProjects === 1 ? "project" : "projects"} match{search !== query ? " · searching Core…" : ""}</p>}
     {boardError && <div className={styles.error} role="alert">{boardError} The board retries on its own.</div>}
@@ -1315,6 +1403,10 @@ export function ButlerModePage() {
       {selectedHeld.length > 0 && <button type="button" className={selectedHeld.length === selectedItems.length ? styles.primary : styles.secondary} disabled={selectionBusy} onClick={() => releaseItems(selectedHeld)}>
         <Play size={13} aria-hidden="true" /> {`Release ${selectedHeld.length.toLocaleString()}`}
       </button>}
+      <button type="button" className={styles.secondary} disabled={selectionBusy} aria-expanded={runtimeOpen} aria-haspopup="dialog" data-active={runtimeOpen ? "true" : undefined} onClick={() => setRuntimeOpen((open) => !open)}>
+        <Cpu size={13} aria-hidden="true" /> Runtime
+      </button>
+      {runtimeOpen && <ButlerRuntimePanel catalog={runtimeCatalog} items={selectedItems} compact={compact} onClose={() => setRuntimeOpen(false)} onApply={(plans) => void runRuntime(plans)} />}
       <button type="button" className={styles.secondary} disabled={selectionBusy} onClick={() => void removeChats(selectedItems, "archive")}>
         <Archive size={13} aria-hidden="true" /> {removeRun?.removal === "archive" ? `Archiving ${removeRun.done} of ${removeRun.total}…` : `Archive ${selectedItems.length.toLocaleString()}`}
       </button>
@@ -1769,13 +1861,13 @@ function BoardCard({ item, clock, expanded, approval, deciding, note, onToggle, 
     </label>}
     <button type="button" className={styles.cardSummary} aria-expanded={expanded} onClick={onToggle}>
       <span className={styles.cardHead}><i className={styles.sectionDot} data-section={held ? "held" : item.section} data-goal={item.goal?.status} aria-hidden="true" />{high && <ChevronUp className={styles.priorityMark} size={14} aria-hidden="true" />}<span className={styles.cardTitle}>{item.title}</span>{asking && <span className={styles.askingTag}><Check size={11} aria-hidden="true" />In question</span>}{elapsed && <span className={styles.muted}>{elapsed}</span>}</span>
-      {runtime && <span className={styles.cardMeta}>{runtime}</span>}
+      <span className={styles.cardMeta}><span className={styles.kindChip}>{item.backend === "harness" ? "Harness" : "Provider"}</span>{runtime}</span>
       {item.now && <span className={styles.cardNow} data-state={item.state}>{item.now}</span>}
       {refusal && <span className={styles.refusalBadge} data-paused={refusal.paused ? "true" : undefined} title={refusal.reason ?? "Model refusals recorded on this goal"}>{refusal.paused ? "Model refusal" : "Model refusals"} · {refusal.count}</span>}
       {(item.workStage || butlerStage) && <span className={styles.cardStage}>{item.workStage && <WorkStageLabel stage={item.workStage} />}{butlerStage && <ButlerStageLabel stage={butlerStage} />}</span>}
       {goal && !expanded && <span className={styles.cardMeta}>{goal}</span>}
       {held && item.hold && <span className={styles.cardMeta}>On hold · {item.hold.reason}</span>}
-      {note && !expanded && <span className={styles.cardNote} role="status" data-failed={note.startsWith("Not resumed") ? "true" : undefined}>{note}</span>}
+      {note && !expanded && <span className={styles.cardNote} role="status" data-failed={note.startsWith("Not resumed") || note.startsWith("Not switched") ? "true" : undefined}>{note}</span>}
     </button>
     {held && <button type="button" className={styles.iconButton} disabled={releaseDisabled} aria-label={`Release ${item.title}`} title="Release" onClick={onRelease}><Play size={14} aria-hidden="true" /></button>}
     </div>

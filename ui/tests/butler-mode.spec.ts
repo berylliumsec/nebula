@@ -847,3 +847,132 @@ test("assistant upgrade Butler mode runs parallel threads beside every project's
     {name: "Butler mode fixture Core", dispose: async () => { if (core) await stopCore(core); }},
   ]);
 });
+
+/*
+ * Butler bulk runtime: tick a working and an idle goal chat, press Runtime,
+ * move both to another provider. Core switches the idle chat at once and keeps
+ * the working chat's switch pending until its turn ends; Undo puts the idle
+ * chat back and withdraws the pending switch.
+ */
+test("Butler bulk runtime switches ticked goal chats and Undo restores them on production LAN Core", async ({page}, testInfo) => {
+  test.setTimeout(420_000);
+  let releaseWork!: () => void;
+  const holdWork = new Promise<void>(resolve => { releaseWork = resolve; });
+  const stub = await startModelStub(Promise.resolve(), holdWork);
+  let core: TestCore | undefined;
+  let running: Promise<unknown> | undefined;
+  await withOwnedCleanup(async () => {
+    core = await startCore();
+    const api = await playwrightRequest.newContext({baseURL: `${core.origin}/api/v1/`, extraHTTPHeaders: {Authorization: `Bearer ${core.token}`}});
+    try {
+      await waitForCoreApi(api, 90_000);
+      const created = await coreMutation(api, "post", "engagements", {name: "Runtime fixture", status: "active", metadata: {}});
+      expect(created.ok(), await created.text()).toBe(true);
+      const projectId = (await created.json() as {id: string}).id;
+      const provider = async (name: string) => {
+        const response = await coreMutation(api, "post", "providers", {name, provider_type: "vllm", endpoint: `${stub.origin}/v1`, enabled: true,
+          is_local: true, model_allowlist: ["security-model"], privacy: {local_only: true, residency: [], permits_sensitive_data: false},
+          metadata: {default_model: "security-model", options: {context_window: 32768}}});
+        expect(response.ok(), await response.text()).toBe(true);
+        const saved = await response.json() as {id: string; revision: number};
+        const verified = await coreMutation(api, "post", `providers/${saved.id}/capabilities/verify`, {model: "security-model", expected_revision: saved.revision});
+        expect(verified.ok(), await verified.text()).toBe(true);
+        return saved.id;
+      };
+      const first = await provider("First model");
+      const second = await provider("Second model");
+      const goalChat = async (title: string) => {
+        const response = await coreMutation(api, "post", "chat/goal-conversations", {engagement_id: projectId, backend: "provider", provider_id: first,
+          model: "security-model", title, objective: `${title}: find a reproducible crash`, completion_criteria: ["A reproducible crash"]});
+        expect(response.ok(), await response.text()).toBe(true);
+        return (await response.json() as {session: {id: string}}).session.id;
+      };
+      const workId = await goalChat("Fuzz parser");
+      const idleId = await goalChat("Idle triage");
+      running = api.post("chat/completions", {headers: {"Idempotency-Key": `bulk-runtime-work-${Date.now()}`}, timeout: 300_000, data: {
+        engagement_id: projectId, session_id: workId, provider_id: first, model: "security-model", tools_enabled: false, include_knowledge: false,
+        allow_agent_messaging: false, messages: [{role: "user", content: PROMPTS.work}], stream: false}}).catch(error => error);
+      await expect.poll(async () => {
+        const activity = await (await api.get(`chat/session-activity?engagement_id=${projectId}`)).json() as Array<{session_id: string; state: string}>;
+        return activity.find(item => item.session_id === workId)?.state ?? "";
+      }, {timeout: 90_000}).toBe("working");
+      // The board lists started goals: the working one runs, the other is paused.
+      const goalAction = async (sessionId: string, action: string) => {
+        const goal = await (await api.get(`chat/sessions/${sessionId}/goal`)).json() as {revision: number};
+        const written = await coreMutation(api, "post", `chat/sessions/${sessionId}/goal/actions`, {expected_revision: goal.revision, action});
+        expect(written.ok(), await written.text()).toBe(true);
+      };
+      await goalAction(workId, "start");
+      await goalAction(idleId, "start");
+      // Starting bumps the goal's revision as its first step begins; re-read until the pause lands.
+      await expect.poll(async () => {
+        const goal = await (await api.get(`chat/sessions/${idleId}/goal`)).json() as {revision: number; status: string};
+        if (goal.status !== "running") return goal.status;
+        await coreMutation(api, "post", `chat/sessions/${idleId}/goal/actions`, {expected_revision: goal.revision, action: "pause"});
+        return "retry";
+      }, {timeout: 60_000}).toBe("paused");
+      await expect.poll(async () => {
+        const activity = await (await api.get(`chat/session-activity?engagement_id=${projectId}`)).json() as Array<{session_id: string; state: string}>;
+        return activity.find(item => item.session_id === idleId)?.state ?? "idle";
+      }, {timeout: 90_000}).not.toBe("working");
+      type Session = {provider_profile_id?: string; metadata: {pending_runtime_switch?: {status: string; binding: {provider_profile_id?: string}}}};
+      const session = async (id: string) => await (await api.get(`chat-sessions/${id}`)).json() as Session;
+
+      await page.addInitScript(id => localStorage.setItem("nebula.engagement", id), projectId);
+      await pairBrowser(page, core, "Bulk runtime LAN browser");
+      await page.goto(`${core.origin}/butler?project=${projectId}`);
+      await expect(page.getByRole("heading", {name: "Butler", exact: true})).toBeVisible({timeout: 60_000});
+      await showBoard(page);
+      const board = page.getByRole("region", {name: "Status board"});
+      const working = board.getByRole("article", {name: /^Fuzz parser: /});
+      const idle = board.getByRole("article", {name: /^Idle triage: /});
+      await expect(working).toBeVisible({timeout: 60_000});
+      await expect(working).toContainText("Provider");
+      await working.getByRole("checkbox", {name: "Select Fuzz parser"}).check();
+      await idle.getByRole("checkbox", {name: "Select Idle triage"}).check();
+      const runtimeButton = board.getByRole("button", {name: "Runtime", exact: true});
+      await runtimeButton.click();
+      const panel = page.getByRole("dialog", {name: "Change runtime"});
+      await expect(panel).toContainText("2 chats · 0 harness · 2 provider");
+      await panel.getByRole("radio", {name: "Provider"}).click();
+      await panel.getByRole("combobox", {name: "Agent"}).selectOption({label: "Second model"});
+      const rows = panel.getByRole("list", {name: "Chats that switch"});
+      if (await panel.getByRole("button", {name: /^Preview/}).getAttribute("aria-expanded") === "false") await panel.getByRole("button", {name: /^Preview/}).click();
+      await expect(rows.getByRole("listitem").filter({hasText: "Fuzz parser"})).toContainText("After turn");
+      await expect(rows.getByRole("listitem").filter({hasText: "Idle triage"})).toContainText("Now");
+      await expect(rows).toContainText("First model · security-model  →  Second model · security-model");
+      // The panel and its controls stay inside the viewport.
+      const width = page.viewportSize()!.width;
+      const box = await panel.boundingBox();
+      expect(box && box.x >= 0 && box.x + box.width <= width + 1, `Change runtime fits ${width}px`).toBe(true);
+      const switchButton = panel.getByRole("button", {name: "Switch 2 chats"});
+      const target = await switchButton.boundingBox();
+      expect(target && target.height >= 44, "Switch is a 44 px target").toBe(true);
+      await testInfo.attach("bulk-runtime-panel", {body: await page.screenshot(), contentType: "image/png"});
+      await switchButton.click();
+
+      const status = board.getByRole("status").filter({hasText: /switched/});
+      await expect(status).toContainText("1 switched · 1 after its turn.", {timeout: 60_000});
+      await expect(idle).toContainText("Switched to Second model · security-model");
+      await expect(working).toContainText("Switches to Second model · security-model when this turn ends");
+      expect((await session(idleId)).provider_profile_id).toBe(second);
+      const pending = (await session(workId)).metadata.pending_runtime_switch;
+      expect(pending?.status).toBe("waiting_for_idle");
+      expect(pending?.binding.provider_profile_id).toBe(second);
+      await testInfo.attach("bulk-runtime-result", {body: await page.screenshot(), contentType: "image/png"});
+
+      await status.getByRole("button", {name: "Undo"}).click();
+      await expect(board.getByRole("status").filter({hasText: /put back/})).toContainText("2 put back.", {timeout: 60_000});
+      expect((await session(idleId)).provider_profile_id).toBe(first);
+      expect((await session(workId)).metadata.pending_runtime_switch).toBeUndefined();
+      await testInfo.attach("bulk-runtime-lan", {body: JSON.stringify({origin: core.origin, build: "production", project: testInfo.project.name, viewport: page.viewportSize(),
+        result: "Two ticked goal chats opened Change runtime with a per-chat preview (Now for the idle chat, After turn for the working one); Switch 2 chats moved the idle chat to the second provider at once and left the working chat's switch pending in Core; Undo put the idle chat back and withdrew the pending switch."}), contentType: "application/json"});
+    } finally {
+      await api.dispose();
+    }
+  }, [
+    {name: "release held chat", dispose: async () => { releaseWork(); await running; }},
+    {name: "model stub", dispose: () => stopModelStub(stub)},
+    {name: "bulk runtime fixture Core", dispose: async () => { if (core) await stopCore(core); }},
+  ]);
+});

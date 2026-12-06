@@ -1706,6 +1706,35 @@ Core's reason and stays ticked, and a status line counts the result ("Deleted
 4 of 5. 1 stayed; its card says why."). The settings assistant's **Butler board
 goal chats** entry opens the board.
 
+### Changing the runtime of several goal chats
+
+Tick goal chats on the Butler board (each card's **Provider** or **Harness**
+tag and runtime line show what it runs on; **Select all** ticks a section) and
+press **Runtime** in the selection bar. The panel has four fields, and each
+starts at **Keep each**, so opening it changes nothing: **Runs on** (Provider
+or Harness, in either direction), **Agent** (the provider or harness profile),
+**Model** and **Effort**. Choosing Runs on asks for an agent and a model;
+Effort alone applies where each chat's model offers that level. The preview
+lists every chat as old → new with when it applies: **Now** for an idle chat,
+**After turn** for a chat whose turn is still running (Core keeps that switch
+pending until the turn ends). Chats that cannot switch are listed under **Not
+switched** with the reason, such as "Already on this runtime" or a model
+without that effort, and the button counts only the rest ("Switch 5 of 7").
+Moving between a provider and a harness keeps each chat's Nebula transcript;
+the harness starts a fresh session from it, and a former harness session
+closes.
+
+Each chat is one Core Assistant settings write, so Core checks it exactly as
+the chat's own settings would (enabled profile, listed model, tool
+verification, context compaction). While it runs, each card shows its own
+step, and **Stop the rest** leaves the remaining chats unchanged. Afterwards a
+status line counts the result ("2 switched · 1 after its turn · 1 failed"):
+refused chats keep "Not switched:" with Core's reason and stay ticked, so
+**Retry** acts only on them, and **Undo** puts every switched or pending chat
+back on the runtime and effort it had. On a phone the panel opens as a bottom
+sheet with the preview collapsed. The settings assistant's **Change runtime of
+several goal chats** entry opens the board.
+
 ### High-priority chats and projects
 
 Mark a chat **High priority** in its conversation menu (or for several chats
