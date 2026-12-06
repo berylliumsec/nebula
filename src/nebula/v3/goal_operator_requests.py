@@ -17,7 +17,8 @@ what it can check deterministically (see ``guardrail_refusal``) and leaves the
 rest to the tool description:
 
 * the caller must be the turn that owns a running Core goal;
-* Core-only actions (``review_model_refusal``, ``answer_question``) are
+* Core-only actions (``review_model_refusal``, ``answer_question``) and
+  Butler's ``approve_change`` are
   refused;
 * a physical action must name a concrete device or host, not a placeholder;
 * a reason that asks for a decision ("should I", "which ... should",
@@ -86,7 +87,10 @@ from .tools import (
 
 GOAL_REQUEST_TOOL = "goal.request_operator_action"
 # Raised by Core itself, never by a goal agent through the tool.
-CORE_ONLY_ACTIONS = frozenset({"review_model_refusal", "answer_question"})
+# approve_change asks the operator for a decision; goals decide themselves.
+CORE_ONLY_ACTIONS = frozenset(
+    {"review_model_refusal", "answer_question", "approve_change"}
+)
 GOAL_ACTIONS: tuple[str, ...] = tuple(
     action for action in ACTIONS if action not in CORE_ONLY_ACTIONS
 )

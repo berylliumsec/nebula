@@ -29,7 +29,9 @@ from nebula.v3.domain import (
     utc_now,
 )
 from nebula.v3.operator_action_requests import (
+    APPROVE_SUMMARY_PREFIX,
     CANCEL_SUMMARY_PREFIX,
+    DENY_SUMMARY_PREFIX,
     CLOSE_TOOL,
     CREATE_TOOL,
     GOAL_WAIT_MARKER,
@@ -437,6 +439,67 @@ async def test_operator_done_and_cancel_from_work_check_in(tmp_path):
     assert cancelled is not None and cancelled.status == "cancelled"
     assert sorted(event[2] for event in notifier.events) == ["cancelled", "closed"]
     assert await list_requests(store) == []
+
+
+async def test_operator_approve_and_deny_reach_the_waiting_goal_and_check(tmp_path):
+    store = NebulaStore(tmp_path / "core.db")
+    project, profile = await _project(store)
+    work = FakeWork(store)
+    service = WorkService(store)
+    answers = {}
+    for decision, prefix, change in (
+        ("approved", APPROVE_SUMMARY_PREFIX, "apple_security_rnd#476"),
+        ("denied", DENY_SUMMARY_PREFIX, "apple_security_rnd#477"),
+    ):
+        goal = await _goal(store, project, profile)
+        created = await create_request(
+            store,
+            _arguments(
+                project.id,
+                action="approve_change",
+                device_or_host=change,
+                reason="Code change for the planner error blocks the runtime.",
+                goal_session_id=goal.session_id,
+                check=None,
+                block_goal=True,
+            ),
+            work=work,
+        )
+        request = created["request"]
+        assert request["approval"] is True and request["decision"] is None
+        check = await _needs_you_check(store, project.id, request["id"])
+        # The board's Approve or Deny posts this Work check-in.
+        await service.check_in(
+            project.id,
+            request["id"],
+            WorkCheckIn(summary=f"{prefix} from the Butler board.", status="done"),
+            actor_kind="operator",
+            actor_id="operator",
+        )
+        answers[decision] = (goal, request["id"], check)
+
+    result = await sweep_operator_actions(store, work, evaluator=FixedEvaluator(False))
+    assert result["counts"] == {"finish:closed": 2}
+    for decision, (goal, request_id, check) in answers.items():
+        record = parse_record((await store.get(WorkItem, request_id)).description)
+        assert record is not None
+        assert (record.status, record.decision) == ("closed", decision)
+        assert record.resume_outcome == "resumed"
+        assert (await store.get(ChatGoal, goal.id)).status == ChatGoalStatus.RUNNING
+        settled = await store.get(ButlerRecoveryCase, check.id)
+        assert settled.status == "resolved"
+        assert settled.outcome.endswith(f"The operator {decision} the request it raised.")
+    reasons = [call["reason"] for call in work.calls if call["action"] == "resume"]
+    assert reasons[0].startswith("Operator approved: Approve change on apple_security_rnd#476")
+    assert reasons[1].startswith("Operator denied: Approve change on apple_security_rnd#477")
+    assert "Do not make that change" in reasons[1]
+    # A decision only answers an approval request.
+    plain = await create_request(store, _arguments(project.id), evaluator=FixedEvaluator(False))
+    with pytest.raises(ValueError, match="does not ask for approval"):
+        await close_request(
+            store, project.id, plain["request"]["id"], outcome="closed",
+            evidence=["approved"], closed_by="operator", decision="approved",
+        )
 
 
 async def test_butler_close_is_idempotent(tmp_path):

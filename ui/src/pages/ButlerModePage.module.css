@@ -1364,7 +1364,7 @@ a.sheetRow { text-decoration: none; }
 }
 
 .operatorActionMeta [data-check="passes"] { color: var(--text); }
-.operatorActionButtons { display: flex; gap: 8px; }
+.operatorActionButtons { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 
 /* Replies queued in the open thread, docked to the composer. */
 .threadQueue { margin: 0; }

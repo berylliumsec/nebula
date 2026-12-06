@@ -89,6 +89,7 @@ def test_guardrails_refuse_research_questions_and_vague_devices():
     assert guardrail_refusal(_request()) is None
     assert "review_model_refusal" not in GOAL_ACTIONS
     assert "answer_question" not in GOAL_ACTIONS
+    assert "approve_change" not in GOAL_ACTIONS
     assert guardrail_refusal(_request(action="answer_question"))[0] == (
         "action_not_allowed"
     )

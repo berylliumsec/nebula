@@ -20,7 +20,12 @@ rewritten (never edited in place) whenever the record changes.
 Lifecycle. ``open`` while the item is not done. Butler closes it (``closed``)
 when its auto-check passes or on request; the operator closes it by marking
 the Work item done (the board's Done and Cancel buttons post a Work check-in;
-Cancel's summary starts with ``CANCEL_SUMMARY_PREFIX``). The sweep finishes a
+Cancel's summary starts with ``CANCEL_SUMMARY_PREFIX``). A request raised as
+an approval (``approval``; always for ``approve_change``) is answered with the
+board's Approve or Deny instead: the check-in starts with
+``APPROVE_SUMMARY_PREFIX`` or ``DENY_SUMMARY_PREFIX``, the request closes with
+that ``decision``, and the waiting goal resumes told which one the operator
+chose (a denied change is not made). The sweep finishes a
 record whose item was marked done outside this module, notifies, and resumes
 a goal that was paused or blocked waiting on the request: the goal's blocked
 reason carries ``operator-action:<request id>`` (``goal_wait_reason``) or its
@@ -85,6 +90,9 @@ SCHEMA_VERSION = "nebula.operator-action/v1"
 # A board Cancel posts a Work check-in whose summary starts with this.
 CANCEL_SUMMARY_PREFIX = "Operator cancelled this request"
 DONE_SUMMARY_PREFIX = "Operator marked this request done"
+# The board's Approve and Deny on an approval request post these.
+APPROVE_SUMMARY_PREFIX = "Operator approved this request"
+DENY_SUMMARY_PREFIX = "Operator denied this request"
 GOAL_WAIT_MARKER = "operator-action:"
 GOAL_METADATA_KEY = "operator_action_request_id"
 # A Butler check's applied create step names the request it raised.
@@ -102,6 +110,7 @@ OperatorAction = Literal[
     "attach_credential",
     "physical_check",
     "approve_account_change",
+    "approve_change",
     "review_model_refusal",
     "answer_question",
     "other",
@@ -113,6 +122,7 @@ ACTIONS: tuple[str, ...] = (
     "attach_credential",
     "physical_check",
     "approve_account_change",
+    "approve_change",
     "review_model_refusal",
     "answer_question",
     "other",
@@ -124,6 +134,9 @@ ACTION_LABEL: dict[str, str] = {
     "attach_credential": "Attach credential",
     "physical_check": "Physical check",
     "approve_account_change": "Approve account change",
+    # A yes/no the operator gives on the board (a code change, a plan step);
+    # always an approval request.
+    "approve_change": "Approve change",
     # Raised by Core (model_refusal); resuming or ending the goal closes it,
     # and closing it never resumes the goal.
     "review_model_refusal": "Review model refusal",
@@ -137,6 +150,10 @@ ACTION_LABEL: dict[str, str] = {
 HOST_ACTIONS = frozenset(
     {"restart_host", "power_cycle_device", "plug_in_device", "physical_check"}
 )
+# Actions that always ask the operator to approve or deny.
+APPROVAL_ACTIONS = frozenset({"approve_change"})
+Decision = Literal["approved", "denied"]
+DECISION_LABEL: dict[str, str] = {"approved": "approved", "denied": "denied"}
 Urgency = Literal["low", "normal", "high", "blocking"]
 URGENCY_RANK = {"blocking": 0, "high": 1, "normal": 2, "low": 3}
 _WORK_PRIORITY = {
@@ -272,11 +289,21 @@ class OperatorActionRecord(NebulaModel):
     closing_evidence: list[str] = Field(default_factory=list, max_length=6)
     resumed_at: datetime | None = None
     resume_outcome: str | None = Field(default=None, max_length=300)
+    # Set when the request is raised: the operator answers Approve or Deny.
+    approval: bool = False
+    decision: Decision | None = None
 
     @field_validator("evidence", "verification", "closing_evidence")
     @classmethod
     def bounded_lines(cls, values: list[str]) -> list[str]:
         return _lines(values)
+
+    @model_validator(mode="before")
+    @classmethod
+    def approval_action(cls, data: Any) -> Any:
+        if isinstance(data, Mapping) and data.get("action") in APPROVAL_ACTIONS:
+            return {**data, "approval": True}
+        return data
 
     @model_validator(mode="after")
     def coherent(self) -> "OperatorActionRecord":
@@ -286,6 +313,10 @@ class OperatorActionRecord(NebulaModel):
             )
         if self.status != "open" and self.closed_at is None:
             raise ValueError("a closed or cancelled request records closed_at")
+        if self.decision is not None and (
+            not self.approval or self.status != "closed"
+        ):
+            raise ValueError("only a closed approval request records a decision")
         return self
 
 
@@ -348,6 +379,8 @@ class OperatorActionView(NebulaModel):
             else None,
             "closed_by": record.closed_by if record else None,
             "closing_evidence": list(record.closing_evidence) if record else [],
+            "approval": bool(record and record.approval),
+            "decision": record.decision if record else None,
             "work_revision": self.work_revision,
         }
 
@@ -385,6 +418,8 @@ def render_description(record: OperatorActionRecord) -> str:
         f"Urgency: {record.urgency}",
         f"Status: {record.status}",
     ]
+    if record.approval:
+        head.append(f"Decision: {record.decision or 'waiting for Approve or Deny'}")
     if record.goal_session_id:
         head.append(f"Goal chat: {record.goal_session_id}")
     if record.check:
@@ -406,7 +441,9 @@ def render_description(record: OperatorActionRecord) -> str:
         )
     sections.append(
         [
-            "Mark this item done when it is finished. Butler also closes it when "
+            "Approve or deny this request on the Butler board."
+            if record.approval
+            else "Mark this item done when it is finished. Butler also closes it when "
             "the auto-check passes."
         ]
     )
@@ -941,7 +978,11 @@ class IncidentNotifier:
                         verification_state="agent_reported",
                         summary=heading,
                         impact=record.reason,
-                        next_action=f"{ACTION_LABEL[record.action]} on {record.device_or_host}, then mark the request done on the Butler board.",
+                        next_action=(
+                            f"Approve or deny {ACTION_LABEL[record.action]} on {record.device_or_host} on the Butler board."
+                            if record.approval
+                            else f"{ACTION_LABEL[record.action]} on {record.device_or_host}, then mark the request done on the Butler board."
+                        ),
                         evidence_summary=[line[:300] for line in record.evidence[:8]],
                         goal_ids=goal_ids,
                         session_ids=[record.goal_session_id]
@@ -988,7 +1029,7 @@ class IncidentNotifier:
                     actor_role="core",
                     summary=heading
                     if opened
-                    else f"Operator action request {record.status}: {ACTION_LABEL[record.action]} on {record.device_or_host}."[
+                    else f"Operator action request {record.decision or record.status}: {ACTION_LABEL[record.action]} on {record.device_or_host}."[
                         :500
                     ],
                     metrics={
@@ -1139,8 +1180,7 @@ async def resume_waiting_goal(
             "expected_revision": goal.revision,
             "action": "resume",
             "reason": (
-                f"Operator action done: {ACTION_LABEL[record.action]} on "
-                f"{record.device_or_host}."
+                _resume_reason(record)
                 + (
                     f" Read Work item {request_id} and its updates for the answer."
                     if record.action == "answer_question"
@@ -1150,6 +1190,20 @@ async def resume_waiting_goal(
         },
     )
     return "resumed"
+
+
+def _resume_reason(record: OperatorActionRecord) -> str:
+    """What the resumed goal is told: done, or the operator's decision."""
+
+    subject = f"{ACTION_LABEL[record.action]} on {record.device_or_host}"
+    if record.decision == "approved":
+        return f"Operator approved: {subject}. Go ahead with it."
+    if record.decision == "denied":
+        return (
+            f"Operator denied: {subject}. Do not make that change; continue "
+            "without it, or block with the reason it cannot continue."
+        )
+    return f"Operator action done: {subject}."
 
 
 async def _finish_resume(
@@ -1203,8 +1257,13 @@ async def close_request(
     closed_by: str,
     work: Any = None,
     notifier: OperatorActionNotifier | None = DEFAULT_NOTIFIER,
+    decision: Decision | None = None,
 ) -> dict[str, Any]:
-    """Close or cancel one request, notify, and resume a goal waiting on it."""
+    """Close or cancel one request, notify, and resume a goal waiting on it.
+
+    ``decision`` answers an approval request (closing it); the resumed goal
+    is told which one the operator chose.
+    """
 
     notifier = _notifier_for(store, notifier)
     service = WorkService(store)
@@ -1216,6 +1275,11 @@ async def close_request(
     before = view_of(item)
     if before.record is not None and before.record.status != "open":
         return {"closed": False, "already": before.record.status, **before.summary()}
+    if decision is not None:
+        if outcome != "closed":
+            raise ValueError("a decision closes the request; it cannot cancel it")
+        if before.record is None or not before.record.approval:
+            raise ValueError("that request does not ask for approval")
 
     def close(current: OperatorActionRecord) -> OperatorActionRecord | None:
         if current.status != "open":
@@ -1226,13 +1290,20 @@ async def close_request(
                 "closed_at": now,
                 "closed_by": closed_by,
                 "closing_evidence": lines,
+                "decision": decision,
             }
         )
 
     item, record = await _save_record(service, project_id, request_id, close)
     if item.status != "done":
         summary = (
-            CANCEL_SUMMARY_PREFIX if outcome == "cancelled" else "Operator action done"
+            CANCEL_SUMMARY_PREFIX
+            if outcome == "cancelled"
+            else APPROVE_SUMMARY_PREFIX
+            if decision == "approved"
+            else DENY_SUMMARY_PREFIX
+            if decision == "denied"
+            else "Operator action done"
         )
         detail = f"{summary}: {'; '.join(lines)}" if lines else f"{summary}."
         await service.check_in(
@@ -1300,6 +1371,7 @@ async def create_request(
             "urgency": arguments.get("urgency", "normal"),
             "check": arguments.get("check"),
             "created_by": str(arguments.get("created_by") or WORK_ACTOR),
+            "approval": bool(arguments.get("approval", False)),
         }
     )
     async with _CREATE_LOCK:
@@ -1449,6 +1521,7 @@ async def settle_needs_you_checks(store: NebulaStore) -> list[str]:
     for case in cases:
         ids = raised_request_ids(case.steps)
         outcomes: list[str] = []
+        decisions: list[str] = []
         if ids:
             for request_id in ids:
                 found = views.get(request_id)
@@ -1459,11 +1532,16 @@ async def settle_needs_you_checks(store: NebulaStore) -> list[str]:
                 item, view = found
                 if view.status == "open":
                     break
-                outcomes.append(
-                    view.record.status
-                    if view.record is not None and view.record.status != "open"
-                    else await _closing_outcome(store, item)
-                )
+                record = view.record
+                if record is not None and record.status != "open":
+                    outcome, decision = record.status, record.decision
+                else:
+                    outcome, decision = await _closing_check_in(store, item)
+                    if record is None or not record.approval:
+                        decision = None
+                outcomes.append(outcome)
+                if decision:
+                    decisions.append(decision)
             if len(outcomes) != len(ids):
                 continue
         else:
@@ -1479,6 +1557,8 @@ async def settle_needs_you_checks(store: NebulaStore) -> list[str]:
         note = (
             " The operator request it raised was cancelled."
             if cancelled
+            else f" The operator {' and '.join(sorted(set(decisions)))} the request it raised."
+            if decisions
             else " The operator request it raised was closed."
         )
         try:
@@ -1518,6 +1598,14 @@ async def _closing_outcome(
 ) -> Literal["closed", "cancelled"]:
     """Whether the item's newest check-in cancelled it (the board's Cancel)."""
 
+    return (await _closing_check_in(store, item))[0]
+
+
+async def _closing_check_in(
+    store: NebulaStore, item: WorkItem
+) -> tuple[Literal["closed", "cancelled"], Decision | None]:
+    """The board's answer in the item's newest check-in: Cancel, Approve or Deny."""
+
     updates = await store.find_entities(
         WorkUpdate,
         {"item_id": item.id},
@@ -1525,9 +1613,14 @@ async def _closing_outcome(
         newest_first=True,
         limit=1,
     )
-    if updates and updates[0].summary.startswith(CANCEL_SUMMARY_PREFIX):
-        return "cancelled"
-    return "closed"
+    summary = updates[0].summary if updates else ""
+    if summary.startswith(CANCEL_SUMMARY_PREFIX):
+        return "cancelled", None
+    if summary.startswith(APPROVE_SUMMARY_PREFIX):
+        return "closed", "approved"
+    if summary.startswith(DENY_SUMMARY_PREFIX):
+        return "closed", "denied"
+    return "closed", None
 
 
 async def sweep_operator_actions(
@@ -1625,16 +1718,23 @@ async def sweep_operator_actions(
         if record is None or record.status != "open":
             continue
         try:
-            outcome = await _closing_outcome(store, item)
+            outcome, decision = await _closing_check_in(store, item)
+            if decision is not None and not record.approval:
+                decision = None
             closed = await close_request(
                 store,
                 item.engagement_id,
                 item.id,
                 outcome=outcome,
-                evidence=["The operator marked the Work item done."],
+                evidence=[
+                    f"The operator {decision} it on the Butler board."
+                    if decision
+                    else "The operator marked the Work item done."
+                ],
                 closed_by="operator",
                 work=work,
                 notifier=notifier,
+                decision=decision,
             )
             note(item, "finish", outcome, resume=closed.get("resume"))
         except Exception as exc:
@@ -1748,6 +1848,14 @@ _CREATE_INPUT = {
             "default": False,
             "description": "Block the running goal on this request; it resumes when the request closes.",
         },
+        "approval": {
+            "type": "boolean",
+            "default": False,
+            "description": (
+                "The operator answers Approve or Deny instead of Done (always "
+                "for approve_change). The goal resumes told which one."
+            ),
+        },
     },
     "required": ["action", "device_or_host", "reason", "verification"],
     "additionalProperties": False,
@@ -1848,7 +1956,11 @@ class ButlerOperatorActions:
                     description=(
                         "Ask the operator for something only a person can do: restart a "
                         "host, power-cycle or plug in a device, attach a credential, a "
-                        "physical check, or approve an account change. Verify first and "
+                        "physical check, or approve an account change. For a yes/no "
+                        "approval (a code change, a plan step) use approve_change "
+                        "(device_or_host names what it changes): the board shows "
+                        "Approve and Deny, and a goal blocked on it resumes told the "
+                        "decision. Verify first and "
                         "pass what you checked as verification. Give an auto-check that "
                         "shows when it is done (required for host actions); if it already "
                         "passes the request is refused. An open request for the same "

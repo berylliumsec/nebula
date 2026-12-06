@@ -399,6 +399,15 @@ def test_product_search_explains_goal_operator_action_requests(monkeypatch):
     )
 
 
+def test_product_search_explains_approving_a_needs_you_request(monkeypatch):
+    monkeypatch.setattr("nebula.v3.product_knowledge._dense_query", lambda _: None)
+    matches = search_product_knowledge(
+        "How do I approve or deny a Needs you request on the Butler board?"
+    )
+    content = "\n".join(str(item["text"]) for item in matches)
+    assert "approve_change" in content and "**Deny**" in content
+
+
 def test_product_search_finds_nebula_wide_butler_instructions(monkeypatch):
     monkeypatch.setattr("nebula.v3.product_knowledge._dense_query", lambda _: None)
     matches = search_product_knowledge(
