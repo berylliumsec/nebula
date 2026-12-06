@@ -429,6 +429,8 @@ it("holds ticked chats at once, with no confirmation, and Undo releases the batc
   await userEvent.click(within(toast).getByRole("button", { name: "Undo" }));
   await within(board).findByText(/Released 1 chat/);
   expect(releaseChats).toHaveBeenCalledWith("p1", expect.objectContaining({ batchId: "batch-1" }));
+  // Undo puts things back as they were: it resumes only what the hold paused.
+  expect(releaseChats.mock.calls.at(-1)?.[1]).not.toHaveProperty("resumePaused");
   expect(within(board).queryByRole("status", { name: "Held chats" })).not.toBeInTheDocument();
 });
 
@@ -463,9 +465,10 @@ it("shows held chats under Held with their reason, and releases one or all", asy
   // Core counted it as idle; the board shows it under Held instead.
   expect(within(projectGroup).queryByRole("button", { name: /^Idle/ })).not.toBeInTheDocument();
 
+  releaseChats.mockResolvedValueOnce({ restoredGoals: [{ goalId: "g1", outcome: "resumed" }] });
   await userEvent.click(within(held).getByRole("button", { name: "Release Old research" }));
-  await within(board).findByText(/Released 1 chat/);
-  expect(releaseChats).toHaveBeenLastCalledWith("p1", { projectId: "p1", sessionIds: ["Old research"] });
+  await within(board).findByText("Released 1 chat; 1 goal resumed.");
+  expect(releaseChats).toHaveBeenLastCalledWith("p1", { projectId: "p1", sessionIds: ["Old research"], resumePaused: true });
   await userEvent.click(within(projectGroup).getByRole("button", { name: "Release all" }));
   await waitFor(() => expect(releaseChats).toHaveBeenCalledTimes(2));
 
@@ -479,7 +482,8 @@ it("shows held chats under Held with their reason, and releases one or all", asy
 });
 
 it("releases only the clicked chat when several were held together", async () => {
-  releaseChats.mockResolvedValue({});
+  // Core resumed nothing here: the goal could not restart.
+  releaseChats.mockResolvedValue({ restoredGoals: [{ goalId: "g1", outcome: "left paused: the goal's budget is spent" }] });
   const hold = { id: "h1", batch_id: "batch-7", reason: "Priorities changed", created_at: "2026-11-20T09:00:00Z" };
   requestIfChanged.mockImplementation(async (path: string) => {
     if (path.startsWith("butler/threads")) return { value: { items: [] }, etag: '"t"' };
@@ -493,9 +497,11 @@ it("releases only the clicked chat when several were held together", async () =>
   const held = await within(board).findByRole("article", { name: "Old research: Held, Held" });
   await userEvent.click(within(held).getByRole("button", { name: "Release Old research" }));
   await within(board).findByText(/Released 1 chat/);
+  // The message is Core's outcome, not a promise that the goal resumes.
+  expect(within(board).getByText("Released 1 chat; 1 goal stayed paused: the goal's budget is spent.")).toBeVisible();
   // Both share batch-7; only the clicked chat goes to Core.
   expect(releaseChats).toHaveBeenCalledTimes(1);
-  expect(releaseChats).toHaveBeenCalledWith("p1", { projectId: "p1", sessionIds: ["Old research"] });
+  expect(releaseChats).toHaveBeenCalledWith("p1", { projectId: "p1", sessionIds: ["Old research"], resumePaused: true });
 });
 
 it("archives and deletes ticked goal chats after confirming, and keeps Core's refusal on the card", async () => {

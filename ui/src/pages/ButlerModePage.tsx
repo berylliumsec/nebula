@@ -7,7 +7,7 @@ import { chatStageName } from "./workStages";
 import { Timestamp } from "../components/Timestamp";
 import { ButlerStageLabel } from "../components/ButlerStageLabel";
 import { WorkStageLabel } from "../components/WorkStageLabel";
-import { ALL_PROJECTS, NO_STAGE_FILTER, parseStageFilter, stageFilterActive, stageFilterOptions, stageFilterSummary, toggleStageFilter, type BoardStageFilter, SECTION_LABEL, VIEW_SECTION_LABEL, holdAllActive, holdBoardChats, isHoldable, releaseBoardHolds, type BoardViewSection, type PlacedHold, boardElapsed, boardSectionOpen, boardStatusLabel, cancelProposedGoalChat, removeBoardChats, type BoardChatRemoval, isResumableIdle, listResumableIdle, resumeIdleGoals, goalChatProposalFromReceipt, parseBoardSectionState, sectionOfGoalStatus, startProposedGoalChat, toggleBoardSection, type BoardSectionOpenState, type GoalChatProposal, getButlerBoardIfChanged, groupButlerBoard, operatorActionCheckLabel, resolveOperatorAction, type OperatorActionRequest, listButlerThreadsIfChanged, type ButlerBoard, type ButlerBoardGroup, type ButlerBoardGrouping, type ButlerBoardItem, type ButlerBoardSectionGroup, type ButlerThread } from "../api/butlerBoard";
+import { ALL_PROJECTS, NO_STAGE_FILTER, parseStageFilter, stageFilterActive, stageFilterOptions, stageFilterSummary, toggleStageFilter, type BoardStageFilter, SECTION_LABEL, VIEW_SECTION_LABEL, holdAllActive, holdBoardChats, isHoldable, releaseBoardHolds, releaseSummary, type BoardViewSection, type PlacedHold, boardElapsed, boardSectionOpen, boardStatusLabel, cancelProposedGoalChat, removeBoardChats, type BoardChatRemoval, isResumableIdle, listResumableIdle, resumeIdleGoals, goalChatProposalFromReceipt, parseBoardSectionState, sectionOfGoalStatus, startProposedGoalChat, toggleBoardSection, type BoardSectionOpenState, type GoalChatProposal, getButlerBoardIfChanged, groupButlerBoard, operatorActionCheckLabel, resolveOperatorAction, type OperatorActionRequest, listButlerThreadsIfChanged, type ButlerBoard, type ButlerBoardGroup, type ButlerBoardGrouping, type ButlerBoardItem, type ButlerBoardSectionGroup, type ButlerThread } from "../api/butlerBoard";
 import type { ChatStreamEvent, PersistedChatMessage } from "../api/types";
 import { ButlerLiveWorkBlock, ButlerSavedWorkBlock, butlerAnswerText, butlerLiveWork, type ButlerLiveWork } from "../components/ButlerWork";
 import { activityFromEvent, activityFromPendingTurn, type ThreadActivity } from "./butlerThreadActivity";
@@ -819,25 +819,26 @@ export function ButlerModePage() {
       finishHold(placed, failed);
     } finally { setHoldBusy(false); }
   };
-  const release = async (releases: Array<{ projectId: string; batchId?: string; sessionIds?: string[] }>, count: number) => {
+  const release = async (releases: Array<{ projectId: string; batchId?: string; sessionIds?: string[]; resumePaused?: boolean }>, count: number) => {
     if (!api || holdBusy || !releases.length) return;
     setHoldBusy(true); setResumeSummary(undefined);
     try {
-      await releaseBoardHolds(api, releases);
+      const outcomes = await releaseBoardHolds(api, releases);
       setHeldUndo(undefined);
-      setResumeSummary({ text: `Released ${count} ${count === 1 ? "chat" : "chats"}; ${count === 1 ? "its goal resumes" : "their goals resume"} from saved progress.`, failed: false });
+      setResumeSummary(releaseSummary(count, outcomes));
     } catch (caught) {
       void logCaughtDiagnostic("interface.butler_mode.release_failed", "Butler mode could not release held goal chats.", caught, "butler_mode");
       setResumeSummary({ text: `${caught instanceof Error ? caught.message : "Core could not release the chats."} Retry Release.`, failed: true });
     } finally { setHoldBusy(false); refreshBoard(); }
   };
   // Release names the chats shown, never their hold batch: chats held together
-  // share a batch, and releasing one card must not release the others.
-  // Undo alone releases the whole batch it placed.
+  // share a batch, and releasing one card must not release the others. It
+  // also resumes each chat's goal that was paused before the hold. Undo alone
+  // releases the whole batch it placed and restores only what that paused.
   const releaseItems = (items: ButlerBoardItem[]) => {
     const byProject = new Map<string, string[]>();
     for (const item of items) byProject.set(item.project.id, [...new Set([...(byProject.get(item.project.id) ?? []), item.sessionId])]);
-    void release([...byProject].map(([projectId, sessionIds]) => ({ projectId, sessionIds })), items.length);
+    void release([...byProject].map(([projectId, sessionIds]) => ({ projectId, sessionIds, resumePaused: true })), items.length);
   };
   const undoHold = () => heldUndo && void release(heldUndo.placed.map((entry) => ({ projectId: entry.projectId, batchId: entry.batchId, sessionIds: entry.batchId ? undefined : entry.sessionIds })), heldUndo.count);
   useEffect(() => {

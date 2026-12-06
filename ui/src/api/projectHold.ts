@@ -20,6 +20,7 @@ export interface ProjectHoldRecord {
   held_at?: string | null;
   released_at?: string | null;
   paused_goals: { goal_id: string; session_id: string }[];
+  restored_goals?: { goal_id: string; outcome: string }[];
   session_id?: string | null;
   batch_id?: string | null;
 }
@@ -53,6 +54,12 @@ export interface ProjectHoldState {
   activeTurns: number;
   /** Chats on hold while the project stays open. */
   chatHolds: ChatHold[];
+}
+
+/** Core's outcome for one goal on release: "resumed", "left paused: <why>", or "still held by <hold>". */
+export interface ReleasedGoal {
+  goalId: string;
+  outcome: string;
 }
 
 export const OPEN_PROJECT: ProjectHoldState = { held: false, pausedGoals: 0, activeTurns: 0, chatHolds: [] };
@@ -190,18 +197,25 @@ export class ProjectHoldWatch {
     };
   }
 
-  /** Release a batch, or the holds on chosen chats; Core resumes what each paused. */
-  async releaseChats(projectId: string, choice: { batchId?: string; sessionIds?: string[] }): Promise<ProjectHoldState> {
-    const view = await this.request<ProjectHoldView>(`engagements/${encodeURIComponent(projectId)}/holds/release`, {
+  /**
+   * Release a batch, or the holds on chosen chats; Core resumes what each
+   * paused. With ``resumePaused`` (the operator's Release) Core also resumes
+   * each released chat's own goal that was already paused or blocked.
+   * ``restoredGoals`` is what Core did for each goal, never assumed.
+   */
+  async releaseChats(projectId: string, choice: { batchId?: string; sessionIds?: string[]; resumePaused?: boolean }): Promise<ProjectHoldState & { restoredGoals: ReleasedGoal[] }> {
+    const view = await this.request<ProjectHoldView & { released?: ProjectHoldRecord[] }>(`engagements/${encodeURIComponent(projectId)}/holds/release`, {
       method: "POST",
       body: JSON.stringify({
         ...(choice.batchId ? { batch_id: choice.batchId } : {}),
         session_ids: choice.sessionIds ?? [],
+        ...(choice.resumePaused ? { resume_paused: true } : {}),
         reason: "Released from the interface",
       }),
     });
     this.publish(projectId, holdState(view));
-    return holdState(view);
+    const restoredGoals = (view.released ?? []).flatMap((hold) => (hold.restored_goals ?? []).map((item) => ({ goalId: item.goal_id, outcome: item.outcome })));
+    return { ...holdState(view), restoredGoals };
   }
 
   private async read(projectId: string): Promise<void> {
