@@ -206,6 +206,32 @@ async def test_release_one_chat_of_a_batch_keeps_the_rest_held(tmp_path):
     assert (await goals.get("session")).status == ChatGoalStatus.RUNNING
 
 
+async def test_operator_release_resumes_a_goal_paused_before_the_hold(tmp_path):
+    store, goals, service, recorder = await _setup(tmp_path)
+    goal = await _goal(store)
+    await goals.write(
+        "session", GoalWrite(expected_revision=goal.revision, action="pause")
+    )
+    _batch, holds = await service.place_chats(
+        "project", ChatHoldPlace(session_ids=["session"])
+    )
+    # Nothing was running, so the hold paused nothing.
+    assert holds[0].paused_goals == []
+
+    # A plain release (Butler's tool, Undo) restores only what the hold paused.
+    await service.release_chats("project", ChatHoldRelease(session_ids=["session"]))
+    assert (await goals.get("session")).status == ChatGoalStatus.PAUSED
+
+    await service.place_chats("project", ChatHoldPlace(session_ids=["session"]))
+    released = await service.release_chats(
+        "project", ChatHoldRelease(session_ids=["session"], resume_paused=True)
+    )
+
+    assert (await goals.get("session")).status == ChatGoalStatus.RUNNING
+    assert [item.outcome for item in released[0].restored_goals] == ["resumed"]
+    assert recorder.dispatched == ["session"]
+
+
 async def test_goal_moves_to_the_hold_that_still_covers_it(tmp_path):
     store, goals, service, _recorder = await _setup(tmp_path)
     await _goal(store)

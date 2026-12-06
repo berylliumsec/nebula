@@ -59,7 +59,7 @@ progress and keeps starting new work in the same project. A chat hold is a
 | Coverage | The chat and every subagent or goal-child chat beneath it (walking `parent_session_id` through those links only). Forks and chats started later are not covered, so new chats and goals start normally. |
 | Holding | The same contract as a project hold, limited to covered chats: their goals pause with the hold's mark (children before parents, so release restores both), their turns get the grace period and are then stopped, and their subagent reports, follow-ups, schedules and callbacks wait. Sending to a held chat answers 409 `project_held`. |
 | Read | `GET .../hold` lists active `chat_holds`; `GET /api/v1/chat-sessions/{id}/hold` says whether a chat is held and by which hold. |
-| Release | `POST /api/v1/engagements/{project}/holds/release` with `batch_id` and/or `session_ids`. A goal another active hold still covers (a project hold placed meanwhile, say) moves to that hold instead of resuming or losing its mark. |
+| Release | `POST /api/v1/engagements/{project}/holds/release` with `batch_id` and/or `session_ids`. A goal another active hold still covers (a project hold placed meanwhile, say) moves to that hold instead of resuming or losing its mark. The interface's Release (Butler board, chat menu) also sends `resume_paused: true`: Core then resumes each released chat's own goal that was already paused or blocked when it was held, unless another hold covers it, and records the outcome in `restored_goals`. Undo, Butler's tool and deployment holds leave it off and restore only what the hold paused. |
 
 Interactive Butler has the same controls as `nebula.work.holds`,
 `hold_chats`, `release_chats`, `hold_project` and `release_project`, and uses

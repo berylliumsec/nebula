@@ -105,6 +105,9 @@ class ChatHoldRelease(BaseModel):
     batch_id: str | None = Field(default=None, max_length=200)
     session_ids: list[str] = Field(default_factory=list, max_length=MAX_CHAT_HOLDS)
     reason: str | None = Field(default=None, max_length=500)
+    # The operator's Release also resumes each released chat's own goal when
+    # it was already paused or blocked: a hold restores only what it paused.
+    resume_paused: bool = False
 
 
 class ProjectHoldService:
@@ -262,10 +265,60 @@ class ProjectHoldService:
         ]
         released: list[ProjectHold] = []
         for hold in chosen:
-            released.append(
-                await self.release(project_id, hold.id, HoldRelease(reason=body.reason))
+            released_hold = await self.release(
+                project_id, hold.id, HoldRelease(reason=body.reason)
             )
+            if body.resume_paused:
+                released_hold = await self._resume_released_chat(released_hold)
+            released.append(released_hold)
         return released
+
+    async def _resume_released_chat(self, hold: ProjectHold) -> ProjectHold:
+        """Resume the released chat's own paused or blocked goal.
+
+        Only when no other hold still covers it and the hold did not already
+        resume it. The outcome joins the hold's ``restored_goals``, so a goal
+        Core could not resume (a spent budget, say) is reported, not hidden.
+        """
+
+        if not hold.session_id:
+            return hold
+        try:
+            goal = await self.goals.get(hold.session_id)
+        except NotFoundError:
+            return hold
+        if (
+            goal.status not in {ChatGoalStatus.PAUSED, ChatGoalStatus.BLOCKED}
+            or goal.metadata.get(HOLD_MARKER) is not None
+            or any(item.goal_id == goal.id for item in hold.restored_goals)
+            or await active_hold(self.store, goal.engagement_id, goal.session_id)
+            is not None
+        ):
+            return hold
+        try:
+            resumed = await self.goals.write_latest(goal.session_id, "resume")
+            outcome = "resumed"
+            if self.dispatch_goal is not None:
+                try:
+                    await self.dispatch_goal(goal.session_id, resumed.resume_instruction)
+                except Exception as exc:
+                    record_caught_exception(
+                        "chat",
+                        "chat.project_hold.dispatch_failed",
+                        "A goal resumed on release could not start at once; its reconciler continues it.",
+                        exc,
+                        stage="project-hold",
+                    )
+        except Exception as exc:
+            # diagnostic-expected: the refusal is the outcome the operator sees.
+            outcome = f"left paused: {str(exc)[:300] or type(exc).__name__}"
+        restore = ProjectHoldRestore(goal_id=goal.id, outcome=outcome)
+        return await revise_latest(
+            self.store,
+            ProjectHold,
+            hold.id,
+            lambda latest: {"restored_goals": [*latest.restored_goals, restore][-1000:]},
+        )
 
     async def _active_roots(self, project_id: str) -> list[str]:
         """Top chats of every chat with a running goal or an active turn."""

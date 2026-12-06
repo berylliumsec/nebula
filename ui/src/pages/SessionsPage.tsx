@@ -3605,7 +3605,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     }
   };
 
-  // Hold sets this chat's current work aside while the rest of the project keeps working; release resumes exactly what it paused.
+  // Hold sets this chat's current work aside while the rest of the project keeps working; release resumes what it paused and this chat's own paused goal.
   const setConversationHold = async (session: ChatSessionSummary, hold: boolean) => {
     if (!api || !engagement || prioritySessionId) return;
     setSessionActionsId(undefined);
@@ -3613,7 +3613,13 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     setChatError(undefined);
     try {
       if (hold) await api.projectHolds.holdChats(engagement.id, { sessionIds: [session.id] });
-      else await api.projectHolds.releaseChats(engagement.id, { sessionIds: [chatHoldOf(session.id)?.sessionId ?? session.id] });
+      else {
+        const holder = chatHoldOf(session.id)?.sessionId ?? session.id;
+        // Releasing this chat's own hold also resumes its goal paused before the hold.
+        const { restoredGoals } = await api.projectHolds.releaseChats(engagement.id, { sessionIds: [holder], resumePaused: holder === session.id });
+        const stayed = restoredGoals.find((item) => item.outcome.startsWith("left paused"));
+        if (stayed) setChatError(`Released, but the goal stayed paused: ${stayed.outcome.replace(/^left paused:\s*/, "")}`);
+      }
     } catch (error) {
       void logCaughtDiagnostic("interface.sessions_page.hold_failed", "A conversation could not be held or released.", error, "sessions_page");
       setChatError(error instanceof Error ? error.message : hold ? "Could not hold this conversation. Try again." : "Could not release this conversation. Try again.");

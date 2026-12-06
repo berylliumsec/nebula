@@ -631,12 +631,28 @@ async function placeHolds(
   return { placed, failed };
 }
 
-/** Release whole batches (Undo, Release all) or single chats; Core resumes what each hold paused. */
+/**
+ * Release whole batches (Undo) or chosen chats; Core resumes what each hold
+ * paused, and with ``resumePaused`` also each chat's already-paused goal.
+ * Returns Core's outcome for every goal it touched.
+ */
 export async function releaseBoardHolds(
   api: ApiClient,
-  releases: ReadonlyArray<{ projectId: string; batchId?: string; sessionIds?: string[] }>,
-): Promise<void> {
-  await Promise.all(releases.map((release) => api.projectHolds.releaseChats(release.projectId, release)));
+  releases: ReadonlyArray<{ projectId: string; batchId?: string; sessionIds?: string[]; resumePaused?: boolean }>,
+): Promise<Array<{ goalId: string; outcome: string }>> {
+  const answers = await Promise.all(releases.map((release) => api.projectHolds.releaseChats(release.projectId, release)));
+  return answers.flatMap((answer) => answer?.restoredGoals ?? []);
+}
+
+/** The operator-facing summary of a release, from Core's per-goal outcomes. */
+export function releaseSummary(count: number, outcomes: ReadonlyArray<{ outcome: string }>): { text: string; failed: boolean } {
+  const chats = `Released ${count} ${count === 1 ? "chat" : "chats"}`;
+  const resumed = outcomes.filter((item) => item.outcome === "resumed").length;
+  const stayed = outcomes.filter((item) => item.outcome.startsWith("left paused"));
+  const parts = [chats];
+  if (resumed) parts.push(`${resumed} ${resumed === 1 ? "goal resumed" : "goals resumed"}`);
+  if (stayed.length) parts.push(`${stayed.length} ${stayed.length === 1 ? "goal stayed" : "goals stayed"} paused: ${stayed[0].outcome.replace(/^left paused:\s*/, "")}`);
+  return { text: `${parts.join("; ")}.`, failed: stayed.length > 0 };
 }
 
 /**
