@@ -800,3 +800,58 @@ async def test_session_secret_rpc_requires_the_exact_lease_and_current_provider_
             await credentials.resolve(profile.id, reference)
     finally:
         await remote.client.close()
+
+
+async def test_ssh_host_settings_and_actions_are_served_without_a_project(
+    settings, tmp_path, monkeypatch
+):
+    # The enable toggle, Test, Install memory runner and Forget name no
+    # project. Routed as project work they failed with "project does not exist".
+    from nebula.v3 import environments
+    from nebula.v3.domain import SshEnvironment, SshEnvironmentProbe
+
+    config = tmp_path / "ssh_config"
+    config.write_text("Host lab\n  HostName lab.invalid\n")
+    settings.host.ssh_config_path = config
+    actions = []
+
+    async def probe(self, alias):
+        actions.append(("probe", alias))
+        current = await self.get(alias)
+        return await self.store.update(
+            SshEnvironment,
+            current.id,
+            {"last_probe": SshEnvironmentProbe(status="reachable", system="Darwin")},
+        )
+
+    async def install(self, alias):
+        actions.append(("install", alias))
+        return await self.get(alias)
+
+    monkeypatch.setattr(environments.SshEnvironmentService, "probe", probe)
+    monkeypatch.setattr(
+        environments.SshEnvironmentService, "install_memory_runner", install
+    )
+
+    enabled = await settings.mutate(
+        "ssh-environments/lab", method="PUT", body={"enabled": True}, key="enable"
+    )
+    assert enabled.status_code == 200, enabled.text
+    assert enabled.json()["enabled"] is True
+    tested = await settings.mutate("ssh-environments/lab/probe", key="test")
+    assert (
+        tested.status_code == 200 and tested.json()["last_probe"]["system"] == "Darwin"
+    )
+    installed = await settings.mutate(
+        "ssh-environments/lab/memory-runner", key="install"
+    )
+    assert installed.status_code == 200, installed.text
+    assert actions == [("probe", "lab"), ("install", "lab")]
+    revision = installed.json()["revision"]
+    forgotten = await settings.mutate(
+        f"ssh-environments/lab?expected_revision={revision}",
+        method="DELETE",
+        key="forget",
+    )
+    assert forgotten.status_code == 204, forgotten.text
+    assert await settings.store.list_entities(SshEnvironment) == []
