@@ -16,7 +16,11 @@ starting new turns. A hold is enforced by Core itself:
   project's command lane for as long as every stop took. The periodic pass
   stops turns concurrently, outside the project's lock.
 * Release resumes exactly the goals carrying its mark, then wakes the
-  subagent deliveries and queued follow-ups it deferred.
+  subagent deliveries and queued follow-ups it deferred. Each resumed goal's
+  next turn starts in the background, all at once, after the project's lock
+  is free: preparing a turn can take a minute in a busy project, and a
+  request that waited for every one held the project's command lane for the
+  sum of them (releasing 30 chats once took 17 minutes).
 
 The record keeps what the hold paused, stopped and restored, so a deployment
 record reads it from Core instead of from an agent's summary.
@@ -133,6 +137,8 @@ class ProjectHoldService:
         self._stopping: set[str] = set()
         # The periodic pass per project, so a slow one is never started twice.
         self._passes: dict[str, asyncio.Task[Any]] = {}
+        # Background starts of goals a release resumed.
+        self._dispatches: set[asyncio.Task[Any]] = set()
 
     def _lock(self, project_id: str) -> asyncio.Lock:
         return self._locks.setdefault(project_id, asyncio.Lock())
@@ -264,16 +270,70 @@ class ProjectHoldService:
             )
         ]
         released: list[ProjectHold] = []
+        starts: list[tuple[str, str]] = []
         for hold in chosen:
-            released_hold = await self.release(
-                project_id, hold.id, HoldRelease(reason=body.reason)
+            released_hold = await self._release(
+                project_id, hold.id, HoldRelease(reason=body.reason), starts
             )
             if body.resume_paused:
-                released_hold = await self._resume_released_chat(released_hold)
+                released_hold = await self._resume_released_chat(
+                    released_hold, starts
+                )
             released.append(released_hold)
+        self._start_dispatches(starts)
+        if chosen:
+            await self._wake(project_id)
         return released
 
-    async def _resume_released_chat(self, hold: ProjectHold) -> ProjectHold:
+    def _start_dispatches(self, starts: list[tuple[str, str]]) -> None:
+        """Start the resumed goals' next turns together, without waiting.
+
+        The release is saved before this runs, so a slow or failed start never
+        holds the request, the project's lock or its command lane.
+        """
+
+        if not starts or self.dispatch_goal is None:
+            return
+        task = create_diagnostic_task(
+            self._dispatch_all(starts),
+            feature="chat",
+            event_code="chat.project_hold.dispatch",
+            failure_message="Goals resumed by a released hold could not start.",
+            name="project-hold-dispatch",
+        )
+        self._dispatches.add(task)
+        task.add_done_callback(self._dispatches.discard)
+
+    async def _dispatch_all(self, starts: list[tuple[str, str]]) -> None:
+        await asyncio.gather(
+            *(self._dispatch_one(session_id, text) for session_id, text in starts)
+        )
+
+    async def _dispatch_one(self, session_id: str, instruction: str) -> None:
+        assert self.dispatch_goal is not None
+        try:
+            await self.dispatch_goal(session_id, instruction)
+        except Exception as exc:
+            # diagnostic-expected: the goal stays running and the outcome
+            # is recorded; the operator sees it in the chat.
+            record_caught_exception(
+                "chat",
+                "chat.project_hold.dispatch_failed",
+                "A goal resumed by a released hold could not start its next turn.",
+                exc,
+                stage="project-hold",
+                metadata={"session_id": session_id},
+            )
+
+    async def settle_dispatches(self) -> None:
+        """Wait for the background goal starts begun so far (tests, shutdown)."""
+
+        while self._dispatches:
+            await asyncio.gather(*list(self._dispatches), return_exceptions=True)
+
+    async def _resume_released_chat(
+        self, hold: ProjectHold, starts: list[tuple[str, str]]
+    ) -> ProjectHold:
         """Resume the released chat's own paused or blocked goal.
 
         Only when no other hold still covers it and the hold did not already
@@ -298,17 +358,7 @@ class ProjectHoldService:
         try:
             resumed = await self.goals.write_latest(goal.session_id, "resume")
             outcome = "resumed"
-            if self.dispatch_goal is not None:
-                try:
-                    await self.dispatch_goal(goal.session_id, resumed.resume_instruction)
-                except Exception as exc:
-                    record_caught_exception(
-                        "chat",
-                        "chat.project_hold.dispatch_failed",
-                        "A goal resumed on release could not start at once; its reconciler continues it.",
-                        exc,
-                        stage="project-hold",
-                    )
+            starts.append((goal.session_id, resumed.resume_instruction))
         except Exception as exc:
             # diagnostic-expected: the refusal is the outcome the operator sees.
             outcome = f"left paused: {str(exc)[:300] or type(exc).__name__}"
@@ -568,6 +618,21 @@ class ProjectHoldService:
     async def release(
         self, project_id: str, hold_id: str, body: HoldRelease
     ) -> ProjectHold:
+        starts: list[tuple[str, str]] = []
+        hold = await self._release(project_id, hold_id, body, starts)
+        self._start_dispatches(starts)
+        await self._wake(project_id)
+        return hold
+
+    async def _release(
+        self,
+        project_id: str,
+        hold_id: str,
+        body: HoldRelease,
+        starts: list[tuple[str, str]],
+    ) -> ProjectHold:
+        """Save the release and resume its goals; ``starts`` collects their turns."""
+
         async with self._lock(project_id):
             hold = await self.store.get(ProjectHold, hold_id)
             if hold.engagement_id != project_id:
@@ -589,7 +654,7 @@ class ProjectHoldService:
                         }
                     ),
                 )
-            restored = await self._restore_goals(hold)
+            restored = await self._restore_goals(hold, starts)
             if restored:
                 hold = await revise_latest(
                     self.store,
@@ -599,14 +664,17 @@ class ProjectHoldService:
                         "restored_goals": [*latest.restored_goals, *restored][-1000:]
                     },
                 )
-        await self._wake(project_id)
         return hold
 
-    async def _restore_goals(self, hold: ProjectHold) -> list[ProjectHoldRestore]:
+    async def _restore_goals(
+        self, hold: ProjectHold, starts: list[tuple[str, str]]
+    ) -> list[ProjectHoldRestore]:
         """Resume every goal still carrying this hold's mark, and only those.
 
         Parents resume before their children. A goal another active hold still
-        covers moves to that hold, whose release resumes it.
+        covers moves to that hold, whose release resumes it. Each resumed
+        goal's next turn joins ``starts``; the caller starts them after the
+        project's lock is free.
         """
 
         restored: list[ProjectHoldRestore] = []
@@ -629,20 +697,7 @@ class ProjectHoldService:
                     check=lambda latest: _require_marked(latest, hold.id),
                 )
                 outcome = "resumed"
-                if self.dispatch_goal is not None:
-                    try:
-                        await self.dispatch_goal(
-                            goal.session_id, resumed.resume_instruction
-                        )
-                    except Exception as exc:
-                        # The running goal's reconciler continues it later.
-                        record_caught_exception(
-                            "chat",
-                            "chat.project_hold.dispatch_failed",
-                            "A goal resumed after a project hold could not start at once; its reconciler continues it.",
-                            exc,
-                            stage="project-hold",
-                        )
+                starts.append((goal.session_id, resumed.resume_instruction))
             except Exception as exc:
                 # diagnostic-expected: the refusal is recorded in the hold's
                 # restored_goals. A goal that cannot resume (a spent budget,
