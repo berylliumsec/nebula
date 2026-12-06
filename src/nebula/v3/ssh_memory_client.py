@@ -9,6 +9,13 @@ A command therefore starts inside a kernel-enforced memory group on that host,
 and its reservation is released only after the runner removed the group and
 the kernel reported it empty.
 
+A macOS host has no cgroups. It runs :mod:`nebula.v3.mac_memory_watchdog`
+instead: a best-effort watchdog, installed in the login user's
+``~/Library/Application Support/Nebula/memory-runner``, that speaks the same
+client protocol, samples the command's process tree and kills it above the
+limit. Its ``info`` reports ``enforcement: "watchdog"`` and
+``kernel_enforced: false``, and Core labels it that way.
+
 Every operation is a separate SSH channel over one shared connection that
 Core starts per host (``ControlMaster``), so an operation costs one channel,
 not one login.
@@ -31,6 +38,9 @@ from .memory_policy import MemoryLimits, MemoryRunnerCapabilities
 
 SSH_RUNNER_PROFILE_PREFIX = "ssh-memory-runner:"
 REMOTE_RUNNER_PATH = "/usr/lib/nebula/memory-runner/host_memory_runner.py"
+# Under the login user's home on a macOS host; no root is involved.
+MAC_RUNNER_DIRECTORY = "Library/Application Support/Nebula/memory-runner"
+MAC_RUNNER_NAME = "mac_memory_watchdog.py"
 REQUEST_TIMEOUT_SECONDS = 30
 MAX_STREAM_BYTES = 1_000_000
 # Must match ``host_memory_runner.CLIENT_MARKER`` / ``CLIENT_REFUSED``. The
@@ -86,6 +96,10 @@ WantedBy=multi-user.target
 """
 
 
+def _mac_runner() -> str:
+    return f"\"$HOME\"/'{MAC_RUNNER_DIRECTORY}/{MAC_RUNNER_NAME}'"
+
+
 def unavailable_detail(alias: str, reason: str = "") -> str:
     detail = (
         f"SSH host {alias} has no running Nebula memory runner, so its commands "
@@ -109,8 +123,37 @@ def install_script() -> str:
     runner = (Path(__file__).with_name("host_memory_runner.py")).read_bytes()
     encoded_runner = base64.b64encode(runner).decode("ascii")
     encoded_unit = base64.b64encode(RUNNER_UNIT.encode()).decode("ascii")
+    watchdog = Path(__file__).with_name(MAC_RUNNER_NAME).read_bytes()
+    encoded_watchdog = base64.b64encode(watchdog).decode("ascii")
     return f"""set -eu
-[ "$(uname -s)" = Linux ] || {{ echo "Only Linux hosts can run the memory runner." >&2; exit 3; }}
+if [ "$(uname -s)" = Darwin ]; then
+  # The macOS watchdog runs as the login user from its home; no sudo.
+  if ! xcode-select -p >/dev/null 2>&1 || ! /usr/bin/python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 9))' >/dev/null 2>&1; then
+    echo "This Mac has no Command Line Tools Python 3." >&2; exit 6
+  fi
+  directory="$HOME/{MAC_RUNNER_DIRECTORY}"
+  mkdir -p "$directory"
+  chmod 700 "$directory"
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+  echo {shlex.quote(encoded_watchdog)} | base64 -d > "$work/watchdog.py"
+  if ! cmp -s "$work/watchdog.py" "$directory/{MAC_RUNNER_NAME}"; then
+    install -m 0600 "$work/watchdog.py" "$directory/{MAC_RUNNER_NAME}"
+    # A supervisor without jobs restarts on the new code at its next use;
+    # one with jobs keeps them and is replaced once it goes idle.
+    pid=$(cat "$directory/state/daemon.pid" 2>/dev/null || true)
+    if [ -n "$pid" ] && ! ls "$directory/state/jobs/"*.json >/dev/null 2>&1 \\
+      && ps -p "$pid" -o command= 2>/dev/null | grep -q "{MAC_RUNNER_NAME} serve"; then
+      kill "$pid" 2>/dev/null || true
+      sleep 0.5
+    fi
+  fi
+  reply=$(echo '{{"op":"info"}}' | /usr/bin/python3 -I "$directory/{MAC_RUNNER_NAME}" client 2>&1 | tail -n 1)
+  case "$reply" in *'"ok":true'*) exit 0 ;; esac
+  echo "$reply" >&2
+  exit 5
+fi
+[ "$(uname -s)" = Linux ] || {{ echo "Only Linux and macOS hosts can run the memory runner." >&2; exit 3; }}
 sudo -n true 2>/dev/null || {{ echo "sudo on this host needs a password." >&2; exit 4; }}
 user=$(id -un)
 work=$(mktemp -d)
@@ -182,7 +225,13 @@ async def install_runner(
             f"({ssh.classify_ssh_failure(text)}): {text[-300:]}"
         )
     if process.returncode == 3:
-        return False, f"{alias} is not Linux; its commands stay held."
+        return False, f"{alias} is neither Linux nor macOS; its commands stay held."
+    if process.returncode == 6:
+        return False, (
+            f"{alias} has no Command Line Tools Python 3, which the macOS memory "
+            "watchdog needs. On the Mac, run xcode-select --install (or install "
+            "Xcode), accept the dialog, then choose Install memory runner again."
+        )
     if process.returncode == 4:
         return False, (
             f"sudo on {alias} needs a password, so Nebula cannot install the "
@@ -268,12 +317,26 @@ async def _ensure_master(alias: str, config_path: Path | str | None) -> None:
 
 
 def _client_command(
-    socket_path: str | None = None, runner_path: str = REMOTE_RUNNER_PATH
+    socket_path: str | None = None, runner_path: str | None = None
 ) -> str:
+    """The remote ``/bin/sh`` command that runs the runner's client mode.
+
+    Without an explicit ``runner_path`` the host picks its own runner: the
+    root cgroup runner on Linux, the user's watchdog on macOS.
+    """
+
     import shlex
 
-    command = f"exec /usr/bin/python3 -I {shlex.quote(runner_path)} client"
-    return command + (f" --socket {shlex.quote(socket_path)}" if socket_path else "")
+    suffix = " client" + (
+        f" --socket {shlex.quote(socket_path)}" if socket_path else ""
+    )
+    if runner_path is not None:
+        return f"exec /usr/bin/python3 -I {shlex.quote(runner_path)}{suffix}"
+    return (
+        f"runner={shlex.quote(REMOTE_RUNNER_PATH)}; "
+        f'[ "$(uname -s)" = Darwin ] && runner={_mac_runner()}; '
+        f'exec /usr/bin/python3 -I "$runner"{suffix}'
+    )
 
 
 def refusal(stderr: str) -> tuple[str, str] | None:
@@ -313,7 +376,7 @@ class SshMemoryRunner:
         *,
         config_path: Path | str | None = None,
         socket_path: str | None = None,
-        runner_path: str = REMOTE_RUNNER_PATH,
+        runner_path: str | None = None,
     ):
         ssh._validate_alias(alias)
         self.alias = alias
@@ -430,6 +493,24 @@ class SshMemoryRunner:
                 detail=str(error),
             )
         capacity = document.get("capacity_bytes")
+        if document.get("kernel_enforced") is not True and (
+            document.get("enforcement") == "watchdog"
+            and document.get("tracked_process_tree") is True
+        ):
+            return MemoryRunnerCapabilities(
+                environment="ssh",
+                profile_id=self.memory_profile_id,
+                enforcement="watchdog",
+                explicit_swap=document.get("explicit_swap") is True,
+                live_update=document.get("live_update") is True,
+                capacity_bytes=capacity
+                if type(capacity) is int and capacity >= 16 * 1024 * 1024
+                else None,
+                detail=f"Commands on {self.alias} run under a watchdog limit: a "
+                "best-effort supervisor samples the memory of the command's "
+                "process tree a few times a second and kills the whole tree "
+                "above the limit. This is not kernel containment.",
+            )
         enforced = (
             document.get("kernel_enforced") is True
             and document.get("protected_process_tree") is True
@@ -450,6 +531,7 @@ class SshMemoryRunner:
             "process they start is removed before the reservation is released."
             if enforced
             else unavailable_detail(self.alias),
+            enforcement="kernel" if enforced else None,
         )
 
     # -- group lifecycle ------------------------------------------------------

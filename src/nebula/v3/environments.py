@@ -262,6 +262,7 @@ class SshEnvironmentService:
             memory_runner=result.memory_runner,
             memory_runner_detail=result.memory_runner_detail[:500],
             memory_capacity_bytes=result.memory_capacity_bytes,
+            memory_enforcement=result.memory_enforcement,
         )
         if existing is None:
             return await self.store.create(
@@ -516,9 +517,14 @@ async def run_managed_remote_command(
     ):
         limit = (report or {}).get("max_bytes")
         size = f" of {limit // (1 << 20)} MiB" if type(limit) is int else ""
+        killer = (
+            "Nebula's memory watchdog killed the command's processes"
+            if (report or {}).get("enforcement") == "watchdog"
+            else "The kernel killed a process"
+        )
         note = (
-            f"The kernel killed a process for exceeding this command's memory "
-            f"limit{size} on {runner.alias}."
+            f"{killer} for exceeding this command's memory limit{size} "
+            f"on {runner.alias}."
         )
     return exit_code, stdout, stderr, timed_out, job_id, note
 
@@ -620,7 +626,7 @@ def build_ssh_tool_plugins(
                     self.environment.alias, config_path=config_path
                 )
                 capability = await candidate.capabilities()
-                if capability.kernel_enforced and capability.protected_process_tree:
+                if capability.enforced:
                     managed = candidate
                 elif not bypass:
                     await memory_compute.reject_unsupported(

@@ -111,7 +111,17 @@ class MemoryRunnerCapabilities(NebulaModel):
     pressure_threshold: bool = False
     live_update: bool = False
     capacity_bytes: MemoryBytes | None = None
+    # ``watchdog``: a best-effort sampling supervisor that tracks and kills the
+    # command's process tree (macOS SSH hosts), not kernel containment.
+    enforcement: Literal["kernel", "watchdog"] | None = None
     detail: str
+
+    @property
+    def enforced(self) -> bool:
+        """Kernel containment, or a watchdog that tracks the whole process tree."""
+        if self.enforcement == "watchdog":
+            return True
+        return self.kernel_enforced and self.protected_process_tree
 
 
 class EffectiveMemoryPolicy(NebulaModel):
@@ -232,7 +242,7 @@ def select_memory_policy(
 def require_memory_enforcement(
     limits: MemoryLimits, capabilities: MemoryRunnerCapabilities
 ) -> None:
-    if not capabilities.kernel_enforced or not capabilities.protected_process_tree:
+    if not capabilities.enforced:
         raise MemoryEnforcementUnavailable(capabilities.detail)
     if not capabilities.explicit_swap:
         raise MemoryEnforcementUnavailable(

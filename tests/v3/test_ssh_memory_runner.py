@@ -271,12 +271,17 @@ def test_probe_reports_the_hosts_memory_runner_state():
         '{"ok":true,"result":{"protocol":"nebula.memory-runner/v1",'
         '"kernel_enforced":true,"capacity_bytes":8589934592}}'
     )
-    assert parse_memory_runner(ready) == ("ready", "", 8 * GIB)
+    assert parse_memory_runner(ready) == ("ready", "", 8 * GIB, "kernel")
+    watchdog = (
+        '{"ok":true,"result":{"protocol":"nebula.memory-runner/v1",'
+        '"enforcement":"watchdog","kernel_enforced":false,"capacity_bytes":8589934592}}'
+    )
+    assert parse_memory_runner(watchdog) == ("ready", "", 8 * GIB, "watchdog")
     stopped = '{"ok":false,"error":"unavailable","detail":"not running"}'
-    assert parse_memory_runner(stopped) == ("stopped", "not running", None)
-    assert parse_memory_runner("missing") == ("missing", "", None)
-    assert parse_memory_runner("unsupported") == ("unsupported", "", None)
-    assert parse_memory_runner("") == ("", "", None)
+    assert parse_memory_runner(stopped) == ("stopped", "not running", None, "")
+    assert parse_memory_runner("missing") == ("missing", "", None, "")
+    assert parse_memory_runner("unsupported") == ("unsupported", "", None, "")
+    assert parse_memory_runner("") == ("", "", None, "")
 
 
 def test_runner_refusals_and_recovery_identity():

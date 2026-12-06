@@ -152,7 +152,9 @@ class HostMemoryJob:
                         report,
                         self.job_id,
                         termination_reason="running",
-                        detail="Kernel memory limits and usage observed on the protected host group.",
+                        detail="Watchdog limit and sampled usage observed for the command's process tree."
+                        if report.get("enforcement") == "watchdog"
+                        else "Kernel memory limits and usage observed on the protected host group.",
                     ),
                 )
             except MemoryBudgetConflict:
@@ -191,13 +193,22 @@ class HostMemoryJob:
                 type(report.get("oom_kill_count")) is int
                 and report["oom_kill_count"] > 0
             )
+            watchdog = report.get("enforcement") == "watchdog"
             evidence = host_evidence(
                 report,
                 self.job_id,
                 termination_reason="memory_limit_exceeded" if oom else reason,
-                detail="Kernel reported a memory-limit kill in this host group; every descendant was removed."
+                detail=(
+                    "The memory watchdog killed this command's process tree for exceeding its limit; no tracked process remains."
+                    if watchdog
+                    else "Kernel reported a memory-limit kill in this host group; every descendant was removed."
+                )
                 if oom
-                else "Host memory group and every descendant were removed.",
+                else (
+                    "Every process the watchdog tracked for this command was removed."
+                    if watchdog
+                    else "Host memory group and every descendant were removed."
+                ),
                 fallback_limits=current.evidence.applied,
                 peak_bytes=self._peak or current.evidence.peak_bytes,
             )
