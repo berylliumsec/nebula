@@ -2993,6 +2993,11 @@ class SshEnvironmentProbe(NebulaModel):
     tools: list[str] = Field(default_factory=list, max_length=64)
     passwordless_sudo: bool | None = None
     detail: str = Field(default="", max_length=1_000)
+    # Protected memory runner on the host: ``ready``, ``stopped`` (installed,
+    # not running), ``missing``, ``unsupported`` (not Linux), or ``""``.
+    memory_runner: Literal["", "ready", "stopped", "missing", "unsupported"] = ""
+    memory_runner_detail: str = Field(default="", max_length=500)
+    memory_capacity_bytes: int | None = Field(default=None, ge=0)
     checked_at: datetime = Field(default_factory=utc_now)
 
 
