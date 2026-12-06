@@ -134,6 +134,7 @@ import type {
   SshEnvironment,
   SshEnvironmentDiscovery,
   SshEnvironmentHost,
+  SshMemoryRunnerState,
   SshEnvironmentSettingsChange,
   OperatorExecution,
   ObservationSummary,
@@ -3945,6 +3946,9 @@ interface WireSshEnvironment {
     tools?: string[];
     passwordless_sudo?: boolean | null;
     detail?: string;
+    memory_runner?: SshMemoryRunnerState;
+    memory_runner_detail?: string;
+    memory_capacity_bytes?: number | null;
     checked_at: string;
   } | null;
 }
@@ -3994,6 +3998,9 @@ export function mapSshEnvironment(value: WireSshEnvironment): SshEnvironment {
       tools: probe.tools ?? [],
       passwordlessSudo: probe.passwordless_sudo ?? undefined,
       detail: probe.detail ?? "",
+      memoryRunner: probe.memory_runner ?? "",
+      memoryRunnerDetail: probe.memory_runner_detail ?? "",
+      memoryCapacityBytes: probe.memory_capacity_bytes ?? undefined,
       checkedAt: probe.checked_at,
     } : undefined,
   };
@@ -7262,6 +7269,11 @@ export class ApiClient {
 
   probeSshEnvironment(alias: string): Promise<SshEnvironment> {
     return this.request<WireSshEnvironment>(`ssh-environments/${encodeURIComponent(alias)}/probe`, { method: "POST" }).then(mapSshEnvironment);
+  }
+
+  /** Installs and starts the memory runner on the host, then tests it again. */
+  installSshMemoryRunner(alias: string): Promise<SshEnvironment> {
+    return this.request<WireSshEnvironment>(`ssh-environments/${encodeURIComponent(alias)}/memory-runner`, { method: "POST" }).then(mapSshEnvironment);
   }
 
   async forgetSshEnvironment(alias: string, expectedRevision?: number): Promise<void> {

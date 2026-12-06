@@ -184,6 +184,27 @@ async def test_butler_cannot_grant_first_standing_ssh_approval(runtime_settings,
     assert (await service.get(alias)) == before
 
 
+async def test_butler_cannot_install_ssh_memory_runner(runtime_settings, monkeypatch):
+    _, project, _, service, _, gateway = runtime_settings
+
+    async def forbidden(alias):
+        raise AssertionError("Butler must not install a root service")
+
+    monkeypatch.setattr(service, "install_memory_runner", forbidden)
+    with pytest.raises(GuidedToolError) as refusal:
+        (
+            await gateway.request(
+                project.id,
+                method="POST",
+                path="ssh-environments/fixture-ask/memory-runner",
+                body={},
+            )
+        )
+    assert refusal.value.code == "ssh_memory_runner_install_required"
+    assert "setting_id=ssh-environments" in refusal.value.next_action
+    assert "Install memory runner" in refusal.value.next_action
+
+
 @pytest.mark.parametrize(
     "alias,approval",
     [

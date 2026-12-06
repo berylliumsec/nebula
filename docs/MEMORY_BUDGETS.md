@@ -164,8 +164,8 @@ Docker, BuildKit or a host shell.
 
 Host commands use the protected local memory runner described below. Host
 Notebook kernels still need that runner integration; PDF CPU work needs a
-contained CPU runner; raw SSH needs an authenticated remote agent that can
-verify both kernel application and descendant cleanup; interactive terminals
+contained CPU runner; SSH commands use the remote memory runner described
+below, and hosts without one stay held; interactive terminals
 need a memory-managed PTY adapter. Unsupported paths are
 held or rejected with a durable explanation. They cannot fall back to a host
 thread, raw shell or SSH after queue failure. These integrations require explicit
@@ -226,3 +226,41 @@ filesystem and network access. The runner prevents them from leaving the
 memory group through the kernel, setuid programs or local service sockets. It
 does not stop a command from asking a network service, for example `ssh
 localhost` with the user's own keys, to run work outside Nebula.
+
+## Remote runner for SSH commands
+
+An SSH command runs through the same runner, installed on the SSH host as
+`nebula-memory-runner@<login user>`. Core does not trust the remote host's
+own reports beyond the kernel readback: it connects with the system `ssh`
+and runs the runner's unprivileged `client` mode
+(`python3 -I /usr/lib/nebula/memory-runner/host_memory_runner.py client`),
+which forwards one JSON request on stdin to the root runner's socket. The
+runner checks the SSH login user's peer credentials exactly as it checks Core's
+locally.
+
+- **Install.** Settings > Environments shows each host's memory runner. A
+  Linux host without one shows "Commands held"; its details offer **Install
+  memory runner**, which copies the runner and unit over SSH and enables it
+  with `sudo -n`. It needs passwordless sudo on that host. Otherwise the dialog
+  shows the commands to run by hand. Install restarts the runner only when its
+  files changed or it is stopped. Butler cannot install it; it opens this
+  control.
+- **Budget.** Each SSH host has its own capacity domain
+  (`ssh-memory-runner:<alias>`). Its jobs count against the smaller of the
+  aggregate compute budget and the host's reported capacity minus the
+  minimum reserve, never against Core's own host. Core's memory status lists
+  only Core-host reservations.
+- **Lifecycle.** Each command is one job group. Output is relayed through the
+  SSH connection and the command's exit status is returned. Timeout,
+  cancellation and failure remove the group (`cgroup.kill`, verified empty). A
+  command that leaves a detached process keeps its reservation until the group
+  is empty, checked every 30 seconds. Recovery after a Core crash asks the same
+  remote runner to remove groups by job identity.
+- **Connections.** Control operations share one SSH ControlMaster per host;
+  each command uses its own connection, so killing a timed-out command cannot
+  leave it attached to a shared master.
+- **Unsupported hosts.** macOS hosts have no cgroup boundary, so their SSH
+  commands stay held. A host whose runner is missing or stopped is held with
+  that explanation; nothing falls back to raw SSH. The only exception is the
+  operator's temporary per-project override (`NEBULA_TEMP_UNMANAGED_COMMAND_PROJECT_IDS`),
+  which bypasses admission and provides no containment.

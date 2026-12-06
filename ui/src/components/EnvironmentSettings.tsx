@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
-import { ChevronRight, Command, FileText, RefreshCw, Server, TerminalSquare, X } from "lucide-react";
+import { ChevronRight, Command, Download, FileText, RefreshCw, Server, TerminalSquare, X } from "lucide-react";
 import type { ApiClient } from "../api/client";
 import { RUNTIME_SETTINGS_CHANGED_EVENT } from "../api/runtimeSettingsEvents";
 import type { SshEnvironment, SshEnvironmentApproval, SshEnvironmentDiscovery, SshEnvironmentHost } from "../api/types";
@@ -25,6 +25,33 @@ export function hostStatus(host: SshEnvironmentHost): { label: string; tone: Ton
     case "unreachable": return { label: "Unreachable", tone: "critical" };
     default: return { label: "Test failed", tone: "critical" };
   }
+}
+
+/**
+ * The host's protected memory runner, from the last connection test. Commands
+ * on a host whose runner is not ready are held, so the row says so.
+ */
+export function memoryRunnerLine(environment?: SshEnvironment): { ok: boolean; label: string; value: string; installable: boolean } | undefined {
+  const probe = environment?.lastProbe;
+  if (!probe || probe.status !== "reachable" || !probe.memoryRunner) return undefined;
+  const detail = probe.memoryRunnerDetail;
+  switch (probe.memoryRunner) {
+    case "ready": {
+      const size = probe.memoryCapacityBytes ? `${Math.round(probe.memoryCapacityBytes / 2 ** 30)} GiB host · ` : "";
+      return { ok: true, label: "Ready", value: `${size}each command runs under its memory limit`, installable: false };
+    }
+    case "unsupported": return { ok: false, label: "Unsupported", value: "Not Linux — commands on this host stay held", installable: false };
+    case "stopped": return { ok: false, label: "Stopped", value: detail || "Installed, not running — commands are held", installable: true };
+    default: return { ok: false, label: "Missing", value: detail || "Not installed — commands on this host are held", installable: true };
+  }
+}
+
+function heldHint(host: SshEnvironmentHost): string | undefined {
+  const runner = host.environment?.lastProbe?.memoryRunner;
+  if (!host.environment?.enabled || !runner || runner === "ready") return undefined;
+  return runner === "unsupported"
+    ? "Commands held · this OS can't run the memory runner"
+    : "Commands held: no memory runner on this host. Open details to install it.";
 }
 
 function hostFacts(environment?: SshEnvironment): string[] {
@@ -217,6 +244,7 @@ export function EnvironmentSettings() {
       onTest={test}
       onClose={() => setDetailsAlias(undefined)}
       onSaved={(saved) => { replaceEnvironment(saved); announceSettingsSaved(`${saved.label} saved`); }}
+      onInstalled={replaceEnvironment}
       onForgotten={() => { setDetailsAlias(undefined); void reload(); }}
     />}
   </section>;
@@ -237,6 +265,8 @@ function HostRow({ host, busy, disabled, onTest, onToggle, onOpen }: HostRowProp
   const label = environment?.label ?? host.alias;
   const status = hostStatus(host);
   const hint = recoveryHint(host);
+  const held = hint ? undefined : heldHint(host);
+  const limited = environment?.lastProbe?.status === "reachable" && environment.lastProbe.memoryRunner === "ready";
   const Glyph = isMac(host) ? Command : TerminalSquare;
   return <li className={`${styles.row} ${enabled ? "" : styles.inactive}`}>
     <span className={styles.glyph} aria-hidden="true"><Glyph size={15} /></span>
@@ -244,8 +274,12 @@ function HostRow({ host, busy, disabled, onTest, onToggle, onOpen }: HostRowProp
       <strong>{label}</strong>
       <code>{connectionLabel(host)}</code>
       {hint && <small className={styles.hint}>{hint}</small>}
+      {held && <small className={styles.held}>{held}</small>}
     </button>
-    <span className={styles.facts}>{hostFacts(environment).map((fact) => <span key={fact} className={styles.chip}>{fact}</span>)}</span>
+    <span className={styles.facts}>
+      {hostFacts(environment).map((fact) => <span key={fact} className={styles.chip}>{fact}</span>)}
+      {limited && <span className={`${styles.chip} ${styles.limited}`} title="Each command runs under its memory limit on this host">Memory limit</span>}
+    </span>
     <span className={`${styles.status} ${styles[status.tone]}`} role="status"><span className={styles.dot} aria-hidden="true" />{status.label}</span>
     <button className={`button quiet ${styles.test}`} type="button" disabled={busy || disabled || !host.inConfig} onClick={() => void onTest(host)} aria-label={`Test connection to ${label}`}>
       <RefreshCw className={busy ? "spin" : undefined} size={14} /><span className={styles.testLabel}>{busy ? "Testing" : "Test"}</span>
@@ -264,10 +298,11 @@ interface HostDetailsDialogProps {
   onTest: (host: SshEnvironmentHost, onError: (message: string) => void) => Promise<void>;
   onClose: () => void;
   onSaved: (environment: SshEnvironment) => void;
+  onInstalled: (environment: SshEnvironment) => void;
   onForgotten: () => void;
 }
 
-function HostDetailsDialog({ api, host, busy, onTest, onClose, onSaved, onForgotten }: HostDetailsDialogProps) {
+function HostDetailsDialog({ api, host, busy, onTest, onClose, onSaved, onInstalled, onForgotten }: HostDetailsDialogProps) {
   const environment = host.environment;
   const [observedRevision] = useState(environment?.revision);
   const changed = observedRevision !== environment?.revision;
@@ -277,8 +312,10 @@ function HostDetailsDialog({ api, host, busy, onTest, onClose, onSaved, onForgot
   const [enabled, setEnabled] = useState(Boolean(environment?.enabled));
   const [approval, setApproval] = useState<SshEnvironmentApproval>(environment?.commandApproval ?? "ask");
   const [saving, setSaving] = useState(false);
+  const [installing, setInstalling] = useState(false);
   const [error, setError] = useState<string>();
   const probe = environment?.lastProbe;
+  const runner = memoryRunnerLine(environment);
   const label = displayName.trim() || host.alias;
 
   const facts = useMemo(() => {
@@ -309,6 +346,22 @@ function HostDetailsDialog({ api, host, busy, onTest, onClose, onSaved, onForgot
     }
   }
 
+  // Core reports the result as a fresh connection test; it is authoritative.
+  async function install() {
+    setInstalling(true);
+    setError(undefined);
+    try {
+      const saved = await api.installSshMemoryRunner(host.alias);
+      onInstalled(saved);
+      if (saved.lastProbe?.memoryRunner === "ready") announceSettingsSaved(`Memory runner running on ${saved.label}`);
+    } catch (installError) {
+      void logCaughtDiagnostic("interface.environment_settings.caught_failure_06", "A handled interface operation failed.", installError, "environment_settings");
+      setError(failureMessage(installError, "Could not install the memory runner."));
+    } finally {
+      setInstalling(false);
+    }
+  }
+
   async function forget() {
     setSaving(true);
     try {
@@ -326,6 +379,7 @@ function HostDetailsDialog({ api, host, busy, onTest, onClose, onSaved, onForgot
     { ok: true, label: "System", value: [probe.osVersion || probe.system, probe.arch, probe.model].filter(Boolean).join(" · ") },
     { ok: probe.tools.length > 0, label: "Tools", value: probe.tools.length ? probe.tools.join(" · ") : "None of the common tools found" },
     { ok: probe.passwordlessSudo === true, label: "sudo", value: probe.passwordlessSudo ? "Works without a password" : "Needs a password; agents will avoid it" },
+    ...(runner ? [{ ok: runner.ok, label: "Memory runner", value: runner.ok ? runner.value : `${runner.label} · ${runner.value}` }] : []),
   ] : probe ? [{ ok: false, label: "SSH", value: hostStatus(host).label + (probe.detail ? ` — ${probe.detail}` : "") }] : [];
 
   const close = () => { if (!saving) onClose(); };
@@ -365,7 +419,10 @@ function HostDetailsDialog({ api, host, busy, onTest, onClose, onSaved, onForgot
           <h3 id="ssh-test-heading">Last connection test</h3>
           {probe ? <p className={styles.muted}>{new Date(probe.checkedAt).toLocaleString()}</p> : <p className={styles.muted}>Not tested yet.</p>}
           {checks.length > 0 && <ul className={styles.checks}>{checks.map((check) => <li key={check.label}><span className={check.ok ? styles.healthy : styles.warning} aria-label={check.ok ? "passed" : "attention"}>{check.ok ? "✓" : "!"}</span><strong>{check.label}</strong><span>{check.value}</span></li>)}</ul>}
-          <button className="button secondary" type="button" disabled={busy || !host.inConfig} onClick={() => { setError(undefined); void onTest(host, setError); }}><RefreshCw className={busy ? "spin" : undefined} size={14} /> {busy ? "Testing" : probe ? "Test again" : "Test connection"}</button>
+          <div className={styles.testActions}>
+            <button className="button secondary" type="button" disabled={busy || installing || !host.inConfig} onClick={() => { setError(undefined); void onTest(host, setError); }}><RefreshCw className={busy ? "spin" : undefined} size={14} /> {busy ? "Testing" : probe ? "Test again" : "Test connection"}</button>
+            {runner?.installable && <button className="button primary" type="button" disabled={busy || installing || !host.inConfig} onClick={() => void install()}><Download size={14} /> {installing ? "Installing…" : "Install memory runner"}</button>}
+          </div>
         </section>
       </div>
     </div>

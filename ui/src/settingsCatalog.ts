@@ -225,11 +225,11 @@ export const settingCatalog: SettingCatalogEntry[] = [
   {
     id: "settings.ssh-environments",
     label: "Environments",
-    description: "Manage SSH host metadata; grant standing command approval in this browser",
+    description: "Manage SSH host metadata, install a host's memory runner and grant standing command approval in this browser",
     category: "Environments",
     scope: "Security",
     target: "ssh-environment-settings",
-    keywords: ["environment", "ssh", "remote", "host", "mac", "linux", "machine", "ssh config", "server"],
+    keywords: ["environment", "ssh", "remote", "host", "mac", "linux", "machine", "ssh config", "server", "memory runner", "memory limit", "install runner", "commands held"],
   },
   {
     id: "settings.automation-runtime",
