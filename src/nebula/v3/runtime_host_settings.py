@@ -69,6 +69,7 @@ from .runtime_host_operator import (
 from .runtime_integration_effects import is_host_integration_write
 from .runtime_global_settings import is_global_settings_host_route
 from .runtime_vault import RuntimeVault
+from .environments import SshEnvironmentSettings
 from .storage import ConflictError, NebulaStore, NotFoundError
 
 _MEMORY_JOB = re.compile(r"/api/v1/memory-budgets/jobs/([A-Za-z0-9_.:-]{1,200})")
@@ -76,6 +77,18 @@ _MEMORY_APPLY = re.compile(
     r"/api/v1/memory-budgets/jobs/([A-Za-z0-9_.:-]{1,200})/apply"
 )
 MAX_HOST_LIBRARY_PAYLOAD_BYTES = 40 * 1024**2
+# SSH host settings and actions. They name no project, so the host serves them:
+# probe and memory-runner install also connect over SSH from Core's host.
+_SSH_ENVIRONMENT = re.compile(r"/api/v1/ssh-environments/[^/]{1,200}")
+_SSH_ENVIRONMENT_ACTION = re.compile(
+    r"/api/v1/ssh-environments/[^/]{1,200}/(?:probe|memory-runner)"
+)
+
+
+def is_ssh_environment_write(method, path):
+    return (
+        method in {"PUT", "DELETE"} and _SSH_ENVIRONMENT.fullmatch(path) is not None
+    ) or (method == "POST" and _SSH_ENVIRONMENT_ACTION.fullmatch(path) is not None)
 
 
 class _Forward(Response):
@@ -115,6 +128,7 @@ def is_host_settings_route(method, path):
         or is_global_settings_host_route(method, path)
         or is_host_operator_route(method, path)
         or is_host_library_route(method, path)
+        or is_ssh_environment_write(method, path)
         or (
             (
                 method == "GET"
@@ -156,6 +170,8 @@ class HostSettings:
         self.directory_transport = self.credit_transport = None
         self.usage_transport = None
         self.ssh_discover = None
+        # ~/.ssh/config by default; tests point it at a fixture file.
+        self.ssh_config_path = None
         self._directory = None
         self._directory_at = 0.0
         self.actor = ContextVar("host_settings_actor", default="")
@@ -282,6 +298,32 @@ class HostSettings:
             from .environments import SshEnvironmentService
 
             return await SshEnvironmentService(self.store).discover(resolve=resolve)
+
+        def ssh_service():
+            from .environments import SshEnvironmentService
+
+            return SshEnvironmentService(self.store, config_path=self.ssh_config_path)
+
+        @app.put("/api/v1/ssh-environments/{alias}", dependencies=auth)
+        async def save_ssh_environment(alias: str, body: SshEnvironmentSettings):
+            return await ssh_service().save(alias, body)
+
+        @app.delete(
+            "/api/v1/ssh-environments/{alias}", status_code=204, dependencies=auth
+        )
+        async def forget_ssh_environment(
+            alias: str, expected_revision: int | None = Query(default=None, ge=1)
+        ):
+            await ssh_service().forget(alias, expected_revision=expected_revision)
+            return Response(status_code=204)
+
+        @app.post("/api/v1/ssh-environments/{alias}/probe", dependencies=auth)
+        async def probe_ssh_environment(alias: str):
+            return await ssh_service().probe(alias)
+
+        @app.post("/api/v1/ssh-environments/{alias}/memory-runner", dependencies=auth)
+        async def install_ssh_memory_runner(alias: str):
+            return await ssh_service().install_memory_runner(alias)
 
         @app.exception_handler(NotFoundError)
         async def missing(_request, error):
@@ -638,6 +680,9 @@ class HostSettings:
         for path, methods in (
             ("/api/v1/desktop-browser-mode", ["GET"]),
             ("/api/v1/ssh-environments", ["GET"]),
+            ("/api/v1/ssh-environments/{alias}", ["PUT", "DELETE"]),
+            ("/api/v1/ssh-environments/{alias}/probe", ["POST"]),
+            ("/api/v1/ssh-environments/{alias}/memory-runner", ["POST"]),
             ("/api/v1/providers/{path:path}", ["GET", "POST"]),
             ("/api/v1/provider-health/refresh", ["POST"]),
             ("/api/v1/runner-profiles/{profile_id}/probe", ["POST"]),
