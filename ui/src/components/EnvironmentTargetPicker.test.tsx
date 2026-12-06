@@ -10,7 +10,7 @@ vi.mock("../diagnostics", () => ({logCaughtDiagnostic: vi.fn()}));
 
 const researchMac: SshEnvironment = {
   id: "ssh:research3", revision: 2, alias: "research3", displayName: "Research Mac", label: "Research Mac", enabled: true, notes: "", commandApproval: "ask",
-  lastProbe: {status: "reachable", latencyMs: 38, system: "Darwin", osVersion: "macOS 27.0", arch: "arm64", model: "Mac17,5", tools: [], detail: "", checkedAt: "2026-09-19T12:00:00Z"},
+  lastProbe: {status: "reachable", latencyMs: 38, system: "Darwin", osVersion: "macOS 27.0", arch: "arm64", model: "Mac17,5", tools: [], detail: "", memoryRunner: "unsupported", memoryRunnerDetail: "", checkedAt: "2026-09-19T12:00:00Z"},
 };
 const discover = vi.fn();
 const api = {discoverSshEnvironments: discover} as unknown as ApiClient;
