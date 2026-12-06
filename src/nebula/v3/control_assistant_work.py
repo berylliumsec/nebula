@@ -824,7 +824,10 @@ START_GOAL_CONVERSATION_SCHEMA: dict[str, Any] = {
             + BUTLER_GOAL_ROUTE_TEXT
             + ". A Codex harness always runs that route.",
         },
-        "tools_enabled": {"type": "boolean"},
+        "tools_enabled": {
+            "type": "boolean",
+            "description": "Defaults to true: the goal gets the project's command tools and, in Host mode, the harness shell and workspace. Pass false only for a discussion-only goal that must not run commands.",
+        },
         "planning_enabled": {"type": "boolean"},
         "mcp_server_ids": {
             "type": "array",
@@ -2504,7 +2507,9 @@ class ControlAssistantWork:
             if key in GoalCreate.model_fields
         }
         goal = GoalCreate.model_validate(fields)
-        enabled = arguments.get("tools_enabled", False)
+        # A goal is work: without tools a harness goal has no shell, workspace
+        # or command runtime, and that choice is frozen on its session.
+        enabled = arguments.get("tools_enabled", True)
         if type(enabled) is not bool:
             raise ValueError("tools_enabled must be true or false")
         harness = backend == "harness"

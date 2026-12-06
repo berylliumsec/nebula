@@ -914,6 +914,10 @@ async def test_new_goal_conversation_is_draft_until_explicit_start(tmp_path):
         )
         assert session.metadata["provider_subagent"]["harness_profile_id"] == codex.id
         assert session.metadata["provider_subagent"]["model"] == "gpt-6-sol"
+        # A goal is work: Butler omitting tools_enabled must not freeze the
+        # goal's harness session without its command tools.
+        assert session.metadata["tools_enabled"] is True
+        assert harness.metadata["tools_enabled"] is True
 
     (await scenario())
 
