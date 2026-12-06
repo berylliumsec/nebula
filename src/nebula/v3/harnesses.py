@@ -155,6 +155,7 @@ from .work import (
     WorkGetRequest,
     WorkListRequest,
     WorkService,
+    refuse_agent_needs_you,
 )
 from .automation_runtime import AutomationRuntimeUnavailable
 from .butler_memory import BUTLER_MEMORY_INSTRUCTION
@@ -19568,6 +19569,7 @@ class HarnessRuntimeService:
                         if key != "project_name"
                     }
                 )
+                refuse_agent_needs_you(data.title)
                 if turn.chat_session_id is None:
                     data = data.model_copy(
                         update={"source_kind": "mission", "source_id": turn.run_id}
