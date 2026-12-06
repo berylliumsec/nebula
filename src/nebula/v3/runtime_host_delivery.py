@@ -225,6 +225,7 @@ class HostEffectDelivery(GlobalSqlDelivery):
                 "A host request did not confirm its effect and needs reconciliation.",
                 error,
                 stage="delivery",
+                operation_failed=True,
             )
 
             async def uncertain():

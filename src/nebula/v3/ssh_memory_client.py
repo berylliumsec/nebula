@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from . import ssh_environments as ssh
+from .diagnostics import record_caught_exception
 from .host_memory_client import HostRunnerError, _result
 from .memory_policy import MemoryLimits, MemoryRunnerCapabilities
 
@@ -200,6 +201,24 @@ async def install_runner(
 ) -> tuple[bool, str]:
     """Install and start the runner on ``alias``. Returns ``(installed, detail)``."""
 
+    # Read the bundled runner files before connecting, so a Core build that
+    # lacks them reports it instead of leaving the request unconfirmed.
+    try:
+        script = install_script()
+    except OSError as error:
+        record_caught_exception(
+            "runtime",
+            "runtime.ssh_memory_runner.bundle_missing",
+            "This Core build does not include the memory runner files.",
+            error,
+            stage="install",
+            operation_failed=True,
+        )
+        return False, (
+            "This Nebula Core build does not include the memory runner files, "
+            f"so nothing was installed on {alias}. Update Core, then choose "
+            "Install memory runner again."
+        )
     argv = ssh.remote_command_argv(alias, "exec /bin/sh -s", path=config_path)
     process = await asyncio.create_subprocess_exec(
         *argv,
@@ -210,7 +229,7 @@ async def install_runner(
     )
     try:
         _stdout, stderr = await asyncio.wait_for(
-            process.communicate(install_script().encode()),
+            process.communicate(script.encode()),
             timeout=INSTALL_TIMEOUT_SECONDS,
         )
     except BaseException:

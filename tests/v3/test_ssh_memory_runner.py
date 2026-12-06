@@ -302,6 +302,29 @@ def test_installed_unit_matches_the_packaged_unit():
     assert RUNNER_UNIT == packaged.read_text()
 
 
+async def test_install_without_bundled_runner_files_reports_and_never_connects(
+    monkeypatch,
+):
+    # A frozen Core that lacks the runner files must say so, not leave the
+    # host request unconfirmed after starting ssh.
+    import nebula.v3.ssh_memory_client as client
+
+    def missing():
+        raise FileNotFoundError("host_memory_runner.py")
+
+    async def connect(*_args, **_kwargs):
+        raise AssertionError("ssh must not start without the runner files")
+
+    monkeypatch.setattr(client, "install_script", missing)
+    monkeypatch.setattr(client.asyncio, "create_subprocess_exec", connect)
+
+    installed, detail = await client.install_runner("neo")
+
+    assert installed is False
+    assert "does not include the memory runner files" in detail
+    assert "nothing was installed on neo" in detail
+
+
 REAL_ALIAS = os.environ.get("NEBULA_TEST_SSH_MEMORY_RUNNER")
 real = pytest.mark.skipif(
     not REAL_ALIAS, reason="set NEBULA_TEST_SSH_MEMORY_RUNNER to an SSH alias"
