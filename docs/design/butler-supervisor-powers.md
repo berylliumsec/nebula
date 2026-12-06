@@ -346,6 +346,15 @@ and an open request for the same action and device is returned instead of a
 duplicate. The periodic check closes requests whose check passes and resumes
 the waiting goal. Open requests appear at the top of the Butler board.
 
+A request raised as an approval (action `approve_change`, or `approval: true`
+on another action; set when it is raised, never inferred from its text) is
+answered on the board with **Approve** or **Deny**. The board posts a Work
+check-in starting with "Operator approved this request" or "Operator denied
+this request"; the sweep closes the record with `decision`, resumes the
+blocked goal with "Operator approved: …" or "Operator denied: … Do not make
+that change", and the Butler check that raised it records the decision in its
+outcome. Goal agents cannot raise `approve_change`.
+
 Goal agents raise the same requests with `goal.request_operator_action`
 (`goal_request_operator_action` for provider goals; a native gateway tool for
 harness goals). It is only for operator-only physical or account actions:
@@ -355,7 +364,7 @@ so goals decide research questions themselves. Core links the request to the
 calling goal (project, goal chat and the turn in `created_by`), keeps the
 verification, auto-check and de-duplication (same action, device and goal)
 rules, and refuses: a turn that does not own the running goal; Core-only
-actions (`review_model_refusal`, `answer_question`); a physical action whose
+actions (`review_model_refusal`, `answer_question`, `approve_change`); a physical action whose
 device or host is a placeholder ("device", "the host"); a reason that asks for
 a decision ("should I", "which ... should"), or any question for `other`; an
 `other` request that hands over a step the agent's own shell can do (a git

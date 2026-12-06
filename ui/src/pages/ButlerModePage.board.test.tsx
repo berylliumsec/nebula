@@ -720,7 +720,7 @@ describe("operator action requests", () => {
   };
   const legacy = { ...needsYou, id: "w2", typed: false, title: "Needs you: plug the probe back in", action: "other", action_label: "Operator action", device_or_host: "", reason: "The bench probe is unplugged.", urgency: "low", goal: null, check: null, last_check: null };
 
-  let open: Array<typeof needsYou | typeof legacy> = [];
+  let open: Array<{ id: string } & Record<string, unknown>> = [];
   beforeEach(() => {
     open = [legacy, needsYou];
     requestIfChanged.mockImplementation(async (path: string) => {
@@ -767,6 +767,23 @@ describe("operator action requests", () => {
     await userEvent.click(within(panel).getByRole("button", { name: "Cancel request: Needs you: plug the probe back in" }));
     await waitFor(() => expect(request).toHaveBeenCalledTimes(2));
     expect(JSON.parse(request.mock.calls[1][1].body)).toMatchObject({ status: "done", summary: "Operator cancelled this request from the Butler board." });
+  });
+
+  it("answers an approval request with Approve or Deny instead of Done", async () => {
+    const approve = { ...needsYou, id: "w3", title: "Needs you: Approve change on rnd#476", action: "approve_change", action_label: "Approve change", device_or_host: "rnd#476", urgency: "high", check: null, last_check: null, approval: true };
+    const deny = { ...approve, id: "w4", title: "Needs you: Approve change on rnd#477", device_or_host: "rnd#477" };
+    open = [approve, deny];
+    mount();
+    const panel = await screen.findByRole("region", { name: "Needs you" });
+    expect(within(panel).queryByRole("button", { name: /^Mark done/ })).not.toBeInTheDocument();
+    expect(within(panel).getAllByText("Waiting for your decision")).toHaveLength(2);
+    await userEvent.click(within(panel).getByRole("button", { name: "Approve: Needs you: Approve change on rnd#476" }));
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(1));
+    expect(request.mock.calls[0][0]).toBe("engagements/p1/work/w3/updates");
+    expect(JSON.parse(request.mock.calls[0][1].body)).toMatchObject({ status: "done", summary: "Operator approved this request from the Butler board." });
+    await userEvent.click(await within(panel).findByRole("button", { name: "Deny: Needs you: Approve change on rnd#477" }));
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+    expect(JSON.parse(request.mock.calls[1][1].body)).toMatchObject({ status: "done", summary: "Operator denied this request from the Butler board." });
   });
 
   it("keeps a request and says so when Core refuses the check-in", async () => {

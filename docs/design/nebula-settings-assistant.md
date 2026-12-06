@@ -663,6 +663,16 @@ Claude harness goal that calls `AskUserQuestion` gets the same treatment: a
 research question is answered with "decide this yourself", and an
 operator-only one becomes a request that blocks the goal.
 
+Butler can raise a request as an approval: action `approve_change` (a code
+change or plan step it may not make alone), or `approval: true` on another
+action. Its **Needs you** card shows **Approve** and **Deny** instead of
+**Done**, says "Waiting for your decision", and keeps a quiet **Cancel
+request** for an ask that no longer applies. The choice is saved on the request
+(`decision: approved | denied`), the blocked goal resumes told which one the
+operator chose (a denied change is not made), and the Butler check that raised
+it records the decision. Goal agents cannot raise approvals; older free-text
+"Needs you:" items keep Done and Cancel.
+
 ### Recoverable refusals
 
 A tool or project hook can mark a refusal as recoverable with a

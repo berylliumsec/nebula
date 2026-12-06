@@ -7,7 +7,7 @@ import { chatStageName } from "./workStages";
 import { Timestamp } from "../components/Timestamp";
 import { ButlerStageLabel } from "../components/ButlerStageLabel";
 import { WorkStageLabel } from "../components/WorkStageLabel";
-import { ALL_PROJECTS, NO_STAGE_FILTER, parseStageFilter, stageFilterActive, stageFilterOptions, stageFilterSummary, toggleStageFilter, type BoardStageFilter, SECTION_LABEL, VIEW_SECTION_LABEL, holdAllActive, holdBoardChats, isHoldable, releaseBoardHolds, releaseSummary, type BoardViewSection, type PlacedHold, boardElapsed, boardSectionOpen, boardStatusLabel, cancelProposedGoalChat, removeBoardChats, type BoardChatRemoval, isResumableIdle, listResumableIdle, resumeIdleGoals, goalChatProposalFromReceipt, parseBoardSectionState, sectionOfGoalStatus, startProposedGoalChat, toggleBoardSection, type BoardSectionOpenState, type GoalChatProposal, getButlerBoardIfChanged, groupButlerBoard, operatorActionCheckLabel, resolveOperatorAction, type OperatorActionRequest, listButlerThreadsIfChanged, type ButlerBoard, type ButlerBoardGroup, type ButlerBoardGrouping, type ButlerBoardItem, type ButlerBoardSectionGroup, type ButlerThread } from "../api/butlerBoard";
+import { ALL_PROJECTS, NO_STAGE_FILTER, parseStageFilter, stageFilterActive, stageFilterOptions, stageFilterSummary, toggleStageFilter, type BoardStageFilter, SECTION_LABEL, VIEW_SECTION_LABEL, holdAllActive, holdBoardChats, isHoldable, releaseBoardHolds, releaseSummary, type BoardViewSection, type PlacedHold, boardElapsed, boardSectionOpen, boardStatusLabel, cancelProposedGoalChat, removeBoardChats, type BoardChatRemoval, isResumableIdle, listResumableIdle, resumeIdleGoals, goalChatProposalFromReceipt, parseBoardSectionState, sectionOfGoalStatus, startProposedGoalChat, toggleBoardSection, type BoardSectionOpenState, type GoalChatProposal, getButlerBoardIfChanged, groupButlerBoard, operatorActionCheckLabel, resolveOperatorAction, type OperatorActionOutcome, type OperatorActionRequest, listButlerThreadsIfChanged, type ButlerBoard, type ButlerBoardGroup, type ButlerBoardGrouping, type ButlerBoardItem, type ButlerBoardSectionGroup, type ButlerThread } from "../api/butlerBoard";
 import type { ChatStreamEvent, PersistedChatMessage } from "../api/types";
 import { ButlerLiveWorkBlock, ButlerSavedWorkBlock, butlerAnswerText, butlerLiveWork, type ButlerLiveWork } from "../components/ButlerWork";
 import { activityFromEvent, activityFromPendingTurn, type ThreadActivity } from "./butlerThreadActivity";
@@ -759,7 +759,7 @@ export function ButlerModePage() {
     if (approved) await runResume(items);
   };
   const refreshBoard = () => { boardEtag.current = undefined; boardPoll.current?.poke(); };
-  const resolveRequest = async (request: OperatorActionRequest, outcome: "done" | "cancelled") => {
+  const resolveRequest = async (request: OperatorActionRequest, outcome: OperatorActionOutcome) => {
     if (!api || resolvingRequest) return;
     setResolvingRequest(request.id);
     setRequestError("");
@@ -1701,7 +1701,7 @@ export function ButlerModePage() {
 const URGENCY_LABEL: Record<OperatorActionRequest["urgency"], string> = { blocking: "Blocking", high: "High", normal: "Normal", low: "Low" };
 
 /** Things only the operator can do, at the top of the board until done, cancelled or closed by their auto-check. */
-function OperatorActionsPanel({ requests, busy, error, onResolve }: { requests: OperatorActionRequest[]; busy?: string; error: string; onResolve: (request: OperatorActionRequest, outcome: "done" | "cancelled") => void }) {
+function OperatorActionsPanel({ requests, busy, error, onResolve }: { requests: OperatorActionRequest[]; busy?: string; error: string; onResolve: (request: OperatorActionRequest, outcome: OperatorActionOutcome) => void }) {
   return <section className={styles.operatorActions} aria-label="Needs you">
     <h2 className={styles.operatorActionsHead}>Needs you <span className={styles.muted}>{requests.length.toLocaleString()} {requests.length === 1 ? "request" : "requests"}</span></h2>
     {error && <div className={styles.error} role="alert">{error}</div>}
@@ -1718,10 +1718,14 @@ function OperatorActionsPanel({ requests, busy, error, onResolve }: { requests: 
         <span data-check={request.lastCheck?.passed === true ? "passes" : undefined}>{operatorActionCheckLabel(request)}</span>
         <Timestamp value={request.createdAt} prefix="Asked " />
       </div>
-      <div className={styles.operatorActionButtons}>
+      {request.approval ? <div className={styles.operatorActionButtons}>
+        <button type="button" className={styles.primary} disabled={busy !== undefined} aria-label={`Approve: ${request.title}`} onClick={() => onResolve(request, "approved")}>{busy === request.id ? "Saving…" : "Approve"}</button>
+        <button type="button" className={styles.secondary} disabled={busy !== undefined} aria-label={`Deny: ${request.title}`} onClick={() => onResolve(request, "denied")}>Deny</button>
+        <button type="button" className={styles.link} disabled={busy !== undefined} aria-label={`Cancel request: ${request.title}`} onClick={() => onResolve(request, "cancelled")}>Cancel request</button>
+      </div> : <div className={styles.operatorActionButtons}>
         <button type="button" className={styles.primary} disabled={busy !== undefined} aria-label={`Mark done: ${request.title}`} onClick={() => onResolve(request, "done")}>{busy === request.id ? "Saving…" : "Done"}</button>
         <button type="button" className={styles.secondary} disabled={busy !== undefined} aria-label={`Cancel request: ${request.title}`} onClick={() => onResolve(request, "cancelled")}>Cancel</button>
-      </div>
+      </div>}
     </li>)}</ul>
   </section>;
 }

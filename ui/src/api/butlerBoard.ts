@@ -105,8 +105,13 @@ export interface OperatorActionRequest {
   check?: { kind: string; params: Record<string, unknown> };
   /** Butler's newest evaluation of the auto-check; ``passed`` is null when it could not tell. */
   lastCheck?: { passed: boolean | null; detail: string; checkedAt: string };
+  /** Raised as an approval: the operator answers Approve or Deny instead of Done. */
+  approval: boolean;
   createdAt: string;
 }
+
+/** How the operator answers a request on the board. */
+export type OperatorActionOutcome = "done" | "cancelled" | "approved" | "denied";
 
 interface WireOperatorAction {
   id: string;
@@ -123,6 +128,7 @@ interface WireOperatorAction {
   evidence?: string[] | null;
   check?: { kind: string; params?: Record<string, unknown> | null } | null;
   last_check?: { passed: boolean | null; detail?: string | null; checked_at: string } | null;
+  approval?: boolean | null;
   created_at: string;
 }
 
@@ -192,6 +198,7 @@ function mapOperatorAction(wire: WireOperatorAction): OperatorActionRequest {
     evidence: wire.evidence ?? [],
     check: wire.check ? { kind: wire.check.kind, params: wire.check.params ?? {} } : undefined,
     lastCheck: wire.last_check ? { passed: wire.last_check.passed, detail: wire.last_check.detail ?? "", checkedAt: wire.last_check.checked_at } : undefined,
+    approval: wire.approval === true,
     createdAt: wire.created_at,
   };
 }
@@ -202,8 +209,8 @@ export function sortOperatorActions(requests: readonly OperatorActionRequest[]):
 }
 
 /** What a request's auto-check says now. */
-export function operatorActionCheckLabel(request: Pick<OperatorActionRequest, "check" | "lastCheck">): string {
-  if (!request.check) return "No auto-check: mark it done when finished";
+export function operatorActionCheckLabel(request: Pick<OperatorActionRequest, "check" | "lastCheck"> & { approval?: boolean }): string {
+  if (!request.check) return request.approval ? "Waiting for your decision" : "No auto-check: mark it done when finished";
   const last = request.lastCheck;
   if (!last) return `Auto-check ${request.check.kind}: not run yet`;
   const detail = last.detail ? ` (${last.detail})` : "";
@@ -215,17 +222,26 @@ export function operatorActionCheckLabel(request: Pick<OperatorActionRequest, "c
 /** Summaries Core reads back: a check-in starting with the cancel text cancels the request. */
 export const OPERATOR_ACTION_DONE_SUMMARY = "Operator marked this request done from the Butler board.";
 export const OPERATOR_ACTION_CANCEL_SUMMARY = "Operator cancelled this request from the Butler board.";
+/** Core reads these back as the operator's decision on an approval request. */
+export const OPERATOR_ACTION_APPROVE_SUMMARY = "Operator approved this request from the Butler board.";
+export const OPERATOR_ACTION_DENY_SUMMARY = "Operator denied this request from the Butler board.";
+const OUTCOME_SUMMARY: Record<OperatorActionOutcome, string> = {
+  done: OPERATOR_ACTION_DONE_SUMMARY,
+  cancelled: OPERATOR_ACTION_CANCEL_SUMMARY,
+  approved: OPERATOR_ACTION_APPROVE_SUMMARY,
+  denied: OPERATOR_ACTION_DENY_SUMMARY,
+};
 
 /**
- * Mark a request done or cancel it: a Work check-in that closes its Work
- * item. Butler's next check records the outcome and resumes a goal that was
- * waiting on a done request.
+ * Mark a request done, approve or deny it, or cancel it: a Work check-in that
+ * closes its Work item. Butler's next check records the outcome (and the
+ * decision) and resumes a goal that was waiting on a done or decided request.
  */
-export async function resolveOperatorAction(api: ApiClient, request: Pick<OperatorActionRequest, "id" | "project">, outcome: "done" | "cancelled"): Promise<void> {
+export async function resolveOperatorAction(api: ApiClient, request: Pick<OperatorActionRequest, "id" | "project">, outcome: OperatorActionOutcome): Promise<void> {
   await api.request(`engagements/${encodeURIComponent(request.project.id)}/work/${encodeURIComponent(request.id)}/updates`, {
     method: "POST",
     body: JSON.stringify({
-      summary: outcome === "cancelled" ? OPERATOR_ACTION_CANCEL_SUMMARY : OPERATOR_ACTION_DONE_SUMMARY,
+      summary: OUTCOME_SUMMARY[outcome],
       status: "done",
       request_id: `board-operator-action:${request.id}`,
     }),
