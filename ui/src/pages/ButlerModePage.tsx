@@ -831,12 +831,14 @@ export function ButlerModePage() {
       setResumeSummary({ text: `${caught instanceof Error ? caught.message : "Core could not release the chats."} Retry Release.`, failed: true });
     } finally { setHoldBusy(false); refreshBoard(); }
   };
-  const releaseItems = (items: ButlerBoardItem[]) => void release(
-    [...new Map(items.map((item) => [`${item.project.id}:${item.hold?.batchId ?? item.sessionId}`, item.hold?.batchId
-      ? { projectId: item.project.id, batchId: item.hold.batchId }
-      : { projectId: item.project.id, sessionIds: [item.sessionId] }])).values()],
-    items.length,
-  );
+  // Release names the chats shown, never their hold batch: chats held together
+  // share a batch, and releasing one card must not release the others.
+  // Undo alone releases the whole batch it placed.
+  const releaseItems = (items: ButlerBoardItem[]) => {
+    const byProject = new Map<string, string[]>();
+    for (const item of items) byProject.set(item.project.id, [...new Set([...(byProject.get(item.project.id) ?? []), item.sessionId])]);
+    void release([...byProject].map(([projectId, sessionIds]) => ({ projectId, sessionIds })), items.length);
+  };
   const undoHold = () => heldUndo && void release(heldUndo.placed.map((entry) => ({ projectId: entry.projectId, batchId: entry.batchId, sessionIds: entry.batchId ? undefined : entry.sessionIds })), heldUndo.count);
   useEffect(() => {
     if (!heldUndo) return;

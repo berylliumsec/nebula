@@ -465,7 +465,7 @@ it("shows held chats under Held with their reason, and releases one or all", asy
 
   await userEvent.click(within(held).getByRole("button", { name: "Release Old research" }));
   await within(board).findByText(/Released 1 chat/);
-  expect(releaseChats).toHaveBeenLastCalledWith("p1", expect.objectContaining({ batchId: "batch-9" }));
+  expect(releaseChats).toHaveBeenLastCalledWith("p1", { projectId: "p1", sessionIds: ["Old research"] });
   await userEvent.click(within(projectGroup).getByRole("button", { name: "Release all" }));
   await waitFor(() => expect(releaseChats).toHaveBeenCalledTimes(2));
 
@@ -476,6 +476,26 @@ it("shows held chats under Held with their reason, and releases one or all", asy
   expect(within(bar).queryByRole("button", { name: /^Hold/ })).not.toBeInTheDocument();
   await userEvent.click(within(bar).getByRole("button", { name: "Release 1" }));
   await waitFor(() => expect(releaseChats).toHaveBeenCalledTimes(3));
+});
+
+it("releases only the clicked chat when several were held together", async () => {
+  releaseChats.mockResolvedValue({});
+  const hold = { id: "h1", batch_id: "batch-7", reason: "Priorities changed", created_at: "2026-11-20T09:00:00Z" };
+  requestIfChanged.mockImplementation(async (path: string) => {
+    if (path.startsWith("butler/threads")) return { value: { items: [] }, etag: '"t"' };
+    return { value: { ...poll, items: [
+      { ...wire("Old research", research, "idle", "idle", "paused", "Paused"), hold },
+      { ...wire("Fuzz parser", research, "idle", "idle", "paused", "Paused"), hold: { ...hold, id: "h2" } },
+    ] }, etag: '"h"' };
+  });
+  mount();
+  const board = screen.getByRole("region", { name: "Status board" });
+  const held = await within(board).findByRole("article", { name: "Old research: Held, Held" });
+  await userEvent.click(within(held).getByRole("button", { name: "Release Old research" }));
+  await within(board).findByText(/Released 1 chat/);
+  // Both share batch-7; only the clicked chat goes to Core.
+  expect(releaseChats).toHaveBeenCalledTimes(1);
+  expect(releaseChats).toHaveBeenCalledWith("p1", { projectId: "p1", sessionIds: ["Old research"] });
 });
 
 it("archives and deletes ticked goal chats after confirming, and keeps Core's refusal on the card", async () => {
