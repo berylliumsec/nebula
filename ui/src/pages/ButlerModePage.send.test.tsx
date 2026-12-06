@@ -241,6 +241,35 @@ it("stops a harness-backed thread by its chat turn after a tool step ran", async
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 });
 
+it("stops a just-started thread without switching the composer to Reply", async () => {
+  getControlAssistantSession.mockResolvedValue({ id: "butler" });
+  getOrCreateControlAssistantSession.mockResolvedValue({ id: "thread-1" });
+  cancelChatTurn.mockResolvedValue({ id: "chat-turn", status: "cancelled" });
+  const thread = { session_id: "thread-1", title: "Which kernel binary handles wifi?", project, state: "working", turn_id: "chat-turn", updated_at: "2026-12-05T00:00:00Z" };
+  requestIfChanged.mockImplementation(async (path: string) => {
+    const queued = queueAnswer(path);
+    if (queued) return queued;
+    if (path.startsWith("butler/threads")) return { value: { items: [thread] }, etag: '"t1"' };
+    return { value: { counts: { active: 0, idle: 0, completed: 0 }, states: { waiting: 0, working: 0, failed: 0 }, projects: [], items: [], next_offset: null, truncated: false }, etag: '"b"' };
+  });
+  streamChat.mockImplementation((_request: unknown, onEvent: (event: unknown) => void) => {
+    onEvent({ type: "started", turnId: "chat-turn", model: "m" });
+    return new Promise(() => undefined);
+  });
+  mount();
+  const composer = screen.getByRole("textbox", { name: "Message Butler" });
+  await userEvent.type(composer, "Which kernel binary handles wifi?{Enter}");
+  await waitFor(() => expect(streamChat).toHaveBeenCalledTimes(1));
+  // The composer stays on New thread so another question can go out in parallel.
+  expect(screen.getByRole("button", { name: "New thread" })).toHaveAttribute("aria-pressed", "true");
+  await userEvent.click(await screen.findByRole("button", { name: "Stop response" }));
+  await waitFor(() => expect(cancelChatTurn).toHaveBeenCalledWith("chat-turn"));
+  // Typing a question still starts a new thread rather than queueing a reply.
+  await userEvent.type(composer, "Another question");
+  expect(screen.getByRole("button", { name: "Start thread" })).toBeEnabled();
+  expect(screen.queryByRole("button", { name: "Stop response" })).not.toBeInTheDocument();
+});
+
 let finishStream: () => void = () => undefined;
 /** A thread Butler is still answering, opened and set to reply. */
 async function answeringThread() {

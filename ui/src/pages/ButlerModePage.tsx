@@ -1381,11 +1381,12 @@ export function ButlerModePage() {
   const openLive = openThreadId ? live[openThreadId] : undefined;
   const openActivity = openThreadId ? activity[openThreadId] : undefined;
   const openLiveWork = openThreadId ? liveWork[openThreadId] : undefined;
-  // Replying to a thread Butler is still answering: with nothing typed the
-  // button stops it; a typed reply queues, or Send now interrupts.
+  // While the open thread is answering, an empty composer offers Stop, also
+  // in New thread mode (a just-started thread stays there); a typed reply
+  // queues, or Send now interrupts, and a typed new question starts a thread.
   const openAnswering = Boolean(openThreadSummary && (openThreadSummary.state === "working" || streams.current.has(openThreadSummary.sessionId) || (openLive && !openLive.error)));
   const replyQueues = target === "reply" && openAnswering;
-  const showStop = replyQueues && !draft.trim();
+  const showStop = openAnswering && !draft.trim();
   const stopOpenThread = async () => {
     if (!api || !openThreadSummary || stopping) return;
     const sessionId = openThreadSummary.sessionId;
