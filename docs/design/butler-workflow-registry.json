@@ -2781,6 +2781,31 @@
       }
     },
     {
+      "id": "ssh.memory_runner_install",
+      "entry_point": "Install memory runner in an SSH host's details installs and starts the protected memory runner on that host with sudo -n, then re-probes it.",
+      "ui_calls": [
+        "ui/src/components/EnvironmentSettings.tsx::installSshMemoryRunner"
+      ],
+      "core_owner": "Requesting browser operator consent control",
+      "butler": {
+        "discover": "nebula.settings.open",
+        "read": "Nonsecret current settings via nebula.settings.api_request",
+        "change": "nebula.settings.open setting_id=ssh-environments"
+      },
+      "authority": "Installing the memory runner adds a root service on the SSH host, so only the operator can start it from the host's details.",
+      "observed_result_test": "tests/v3/test_butler_runtime_settings.py::test_butler_cannot_install_ssh_memory_runner",
+      "result": "Only the exact Settings control opens. Butler cannot install a remote root service through its generic Settings request.",
+      "status": "device_handoff",
+      "handoff": {
+        "operation": "nebula.settings.open",
+        "target_id": "ssh-environments",
+        "owner": "requesting_browser",
+        "boundary": "operator_authority",
+        "reason": "Installing the memory runner adds a root service on the SSH host, so only the operator can start it from the host's details.",
+        "observed_result": "opened"
+      }
+    },
+    {
       "id": "harnesses.operator_program_trust",
       "entry_point": "Creating a spawned harness, changing its program/account home/connection configuration, or granting unrestricted mode requires operator program review. Disabled programs can still be invoked by explicit health/quota reads.",
       "ui_calls": [
@@ -4428,6 +4453,10 @@
     },
     {
       "key": "ui/src/components/EnvironmentSettings.tsx::forgetSshEnvironment",
+      "count": 1
+    },
+    {
+      "key": "ui/src/components/EnvironmentSettings.tsx::installSshMemoryRunner",
       "count": 1
     },
     {
