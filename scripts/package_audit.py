@@ -112,6 +112,9 @@ REQUIRED_MEMBERS = (
     ("nebula/v3/terminal_entrypoint.sh",),
     # The harness MCP gateway shim runs from this bundled source file.
     ("nebula/v3/mcp_gateway.py",),
+    # Install memory runner copies these to SSH hosts.
+    ("nebula/v3/host_memory_runner.py",),
+    ("nebula/v3/mac_memory_watchdog.py",),
     ("nebula/v3/operator_help.md",),
     ("nebula/v3/product_knowledge.sqlite3.b85",),
     ("nebula/v3/diagnostic_guidance.json",),

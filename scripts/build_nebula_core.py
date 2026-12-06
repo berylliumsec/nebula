@@ -198,6 +198,13 @@ def main() -> None:
     terminal_entrypoint = root / "src" / "nebula" / "v3" / "terminal_entrypoint.sh"
     if not terminal_entrypoint.is_file():
         raise RuntimeError("the Kali terminal entrypoint is required")
+    # "Install memory runner" sends these to SSH hosts from the bundle.
+    host_memory_runner = root / "src" / "nebula" / "v3" / "host_memory_runner.py"
+    if not host_memory_runner.is_file():
+        raise RuntimeError("the protected host memory runner is required")
+    mac_memory_watchdog = root / "src" / "nebula" / "v3" / "mac_memory_watchdog.py"
+    if not mac_memory_watchdog.is_file():
+        raise RuntimeError("the macOS memory watchdog is required")
     # Harness connections run this as a script, so the shim never imports Core.
     gateway_shim = root / "src" / "nebula" / "v3" / "mcp_gateway.py"
     if not gateway_shim.is_file():
@@ -299,6 +306,10 @@ def main() -> None:
         f"{terminal_entrypoint}:nebula/v3",
         "--add-data",
         f"{gateway_shim}:nebula/v3",
+        "--add-data",
+        f"{host_memory_runner}:nebula/v3",
+        "--add-data",
+        f"{mac_memory_watchdog}:nebula/v3",
     ]
     # Exclusions are defense in depth for developer/QA environments that may
     # contain unrelated global packages. The post-build audit is authoritative.

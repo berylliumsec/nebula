@@ -700,6 +700,8 @@ def test_artifact_member_audit_accepts_only_complete_v3_payload():
             "nebula/v3/public_ip_update.py",
             "nebula/v3/terminal_entrypoint.sh",
             "nebula/v3/mcp_gateway.py",
+            "nebula/v3/host_memory_runner.py",
+            "nebula/v3/mac_memory_watchdog.py",
             "nebula/v3/operator_help.md",
             "nebula/v3/product_knowledge.sqlite3.b85",
             "nebula/v3/diagnostic_guidance.json",
@@ -723,18 +725,41 @@ def test_core_bundles_and_audits_every_source_file_read_beside_its_module():
     source_root = ROOT / "src" / "nebula" / "v3"
     read_beside_module: set[str] = set()
     for module in source_root.glob("*.py"):
-        for node in ast.walk(ast.parse(module.read_text(encoding="utf-8"))):
-            if (
+        tree = ast.parse(module.read_text(encoding="utf-8"))
+        # A file name can also come from a module-level string constant.
+        constants = {
+            target.id: node.value.value
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+            for target in node.targets
+            if isinstance(target, ast.Name)
+        }
+        for node in ast.walk(tree):
+            if not (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Attribute)
                 and node.func.attr == "with_name"
                 and ast.unparse(node.func.value) == "Path(__file__)"
                 and node.args
-                and isinstance(node.args[0], ast.Constant)
-                and (source_root / str(node.args[0].value)).is_file()
             ):
-                read_beside_module.add(str(node.args[0].value))
-    assert {"public_ip_update.py", "terminal_entrypoint.sh"} <= read_beside_module
+                continue
+            argument = node.args[0]
+            if isinstance(argument, ast.Constant):
+                name = str(argument.value)
+            elif isinstance(argument, ast.Name) and argument.id in constants:
+                name = constants[argument.id]
+            else:
+                continue
+            if (source_root / name).is_file():
+                read_beside_module.add(name)
+    assert {
+        "public_ip_update.py",
+        "terminal_entrypoint.sh",
+        "host_memory_runner.py",
+        "mac_memory_watchdog.py",
+    } <= read_beside_module
 
     build_script = (ROOT / "scripts" / "build_nebula_core.py").read_text(
         encoding="utf-8"
