@@ -1401,3 +1401,20 @@ a.sheetRow { text-decoration: none; }
 .snapshotLayer {
   z-index: 83;
 }
+
+/* Bulk runtime change: the card says what it runs on; the bar's Runtime action anchors the panel. */
+.kindChip {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 6px;
+  border-radius: 5px;
+  background: var(--surface-raised);
+  color: var(--muted);
+  font-size: var(--type-meta);
+  font-weight: var(--weight-medium);
+}
+.secondary[data-active="true"] { border-color: var(--blue); }
+/* The bar wraps in a narrow board column instead of squeezing its labels. */
+.selectionBar { flex-wrap: wrap; justify-content: center; row-gap: 6px; border-radius: 26px; }
+.selectionBar > button { white-space: nowrap; }
+.mode[data-compact="true"] .selectionBar { gap: 8px; border-radius: var(--radius-panel); }

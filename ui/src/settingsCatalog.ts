@@ -88,6 +88,15 @@ export const settingCatalog: SettingCatalogEntry[] = [
     keywords: ["butler", "butler board", "status board", "goal chats", "delete goal", "delete goal chat", "archive goal", "archive goal chat", "remove goal", "bulk delete", "bulk archive", "select held chats", "release held chats", "multi-select"],
   },
   {
+    id: "settings.butler-bulk-runtime",
+    label: "Change runtime of several goal chats",
+    description: "Tick goal chats on the Butler board and press Runtime to move them together between a provider and a harness, or change their agent, model or effort; a preview shows each chat's old and new runtime and when it switches",
+    category: "Models",
+    scope: "Workspace",
+    target: "butler-board",
+    keywords: ["butler", "butler board", "bulk runtime", "change runtime", "switch runtime", "switch model", "change model", "bulk model change", "harness to provider", "provider to harness", "switch agent", "change agent", "reasoning effort", "effort", "several chats", "many chats", "multi-select", "undo runtime"],
+  },
+  {
     id: "settings.butler-ask-goals",
     label: "Ask Butler about several goals",
     description: "In Butler mode, Ask Butler about this adds each goal to one question instead of replacing the last; goals from several projects start one thread in each project",

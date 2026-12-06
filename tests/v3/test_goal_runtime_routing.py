@@ -557,6 +557,48 @@ async def test_queued_manual_switch_matching_route_is_in_policy_without_duplicat
         await env.close()
 
 
+async def test_choosing_current_runtime_withdraws_pending_switch(tmp_path, monkeypatch):
+    """Butler mode's bulk Undo: naming the chat's runtime cancels the queued switch."""
+
+    _enable(monkeypatch)
+    env = await _env(tmp_path)
+    try:
+        session = await _provider_goal(env, subagents=False, mcp=False)
+        goal = await env.goals.get(session.id)
+        await env.store.update(
+            ChatGoal,
+            goal.id,
+            {
+                "status": ChatGoalStatus.RUNNING,
+                "execution_claim_id": "turn-held",
+                "execution_owner_id": "worker",
+                "execution_claimed_at": utc_now(),
+            },
+            expected_revision=goal.revision,
+        )
+        session = await _manual_harness(
+            env, await env.store.get(ChatSession, session.id)
+        )
+        assert (
+            session.metadata["pending_runtime_switch"]["status"] == "waiting_for_idle"
+        )
+
+        saved = await update_chat_assistant_config(
+            env.store,
+            session,
+            ChatAssistantConfigPatch(
+                backend=ChatBackend.PROVIDER, profile_id="bulk", model=BULK_MODEL
+            ),
+            expected_revision=session.revision,
+            workspace_resolver=lambda _: env.tmp_path,
+        )
+        assert "pending_runtime_switch" not in saved.metadata
+        assert saved.backend == ChatBackend.PROVIDER
+        assert saved.model == BULK_MODEL
+    finally:
+        await env.close()
+
+
 async def test_manual_choice_outside_policy_is_recorded_not_overwritten(
     tmp_path, monkeypatch
 ):
