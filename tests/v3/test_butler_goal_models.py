@@ -331,3 +331,34 @@ async def test_a_goal_models_switch_confirms_the_compaction_it_needs(tmp_path, m
         ]
     finally:
         await env.close()
+
+
+async def test_a_provider_with_no_allowlist_takes_goal_subagents_too(tmp_path):
+    from nebula.v3.domain import ProviderProfile
+
+    env = await _env(tmp_path)
+    try:
+        provider = await env.store.get(ProviderProfile, "bulk")
+        await env.store.update(
+            ProviderProfile, "bulk", {"model_allowlist": []}, expected_revision=provider.revision
+        )
+        session = await _provider_goal(env)
+        await save_goal_models(env.store, tmp_path, _update(default={"main": HARNESS}, stages=[]))
+        await apply_saved_goal_models(env.store)
+        on_harness = await env.chat.runtime_switcher.settle(session.id)
+        assert on_harness is not None and on_harness.backend == ChatBackend.HARNESS
+        assert (await chat_assistant_config(env.store, on_harness))["allow_subagents"] is True
+
+        # Back to the provider: an empty allowlist allows any model, subagents included.
+        revision = (await goal_models_snapshot(env.store, tmp_path))["revision"]
+        await save_goal_models(
+            env.store, tmp_path, _update(revision=revision, default={"main": PROVIDER}, stages=[])
+        )
+        await apply_saved_goal_models(env.store)
+        back = await env.chat.runtime_switcher.settle(session.id)
+        assert back is not None and back.backend == ChatBackend.PROVIDER
+        config = await chat_assistant_config(env.store, back)
+        assert config["subagent_provider_id"] == "bulk"
+        assert config["subagent_model"] == BULK_MODEL
+    finally:
+        await env.close()

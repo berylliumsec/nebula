@@ -13,6 +13,7 @@ import {
   type GoalModelsGoal,
 } from "../api/butlerGoalModels";
 import { REASONING_EFFORTS, type HarnessProfile, type ProviderHealth } from "../api/types";
+import { providerPickableModels } from "../api/providerRuntime";
 import { logCaughtDiagnostic } from "../diagnostics/logger";
 import { useWorkspace } from "../state/WorkspaceContext";
 import { announceSettingsSaved } from "./SettingsSaveFeedback";
@@ -120,7 +121,7 @@ export function RuntimePicker({ id, label, value, empty, harnesses, providers, d
         const runtime: GoalModelRuntime = { backend: "harness", profile_id: profile.id, model };
         return { value: encode(runtime), runtime };
       }) })) },
-      { kind: "Provider", items: ready(providers).map((profile) => ({ name: profile.name, choices: profile.models.map((model): Choice => {
+      { kind: "Provider", items: ready(providers.map((profile) => ({ ...profile, models: providerPickableModels(profile) }))).map((profile) => ({ name: profile.name, choices: profile.models.map((model): Choice => {
         const runtime: GoalModelRuntime = { backend: "provider", profile_id: profile.id, model };
         return { value: encode(runtime), runtime };
       }) })) },
