@@ -4077,6 +4077,38 @@ class ButlerGoalModels(Entity):
     applied_at: datetime | None = None
 
 
+class ReviewerRuntime(NebulaModel):
+    """One reviewer in the operator's Independent reviewer setting."""
+
+    backend: Literal["provider", "harness"]
+    profile_id: str = Field(min_length=1, max_length=200)
+    model: str = Field(min_length=1, max_length=500)
+
+
+class ReviewerRow(NebulaModel):
+    """A Work stage label and the reviewers Core tries, in order.
+
+    An empty ``stage`` is the Any stage row. An empty ``reviewers`` list on a
+    stage row follows the Any stage row.
+    """
+
+    stage: str = Field(default="", max_length=120)
+    reviewers: list[ReviewerRuntime] = Field(default_factory=list, max_length=8)
+
+
+class ButlerReviewerModels(Entity):
+    """The operator's Independent reviewer setting (one row, ``REVIEWER_MODELS_ID``).
+
+    Core reads it on every independent review, so a saved change needs no
+    restart. See butler_reviewer_models.py.
+    """
+
+    entity_kind: ClassVar[str] = "butler_reviewer_models"
+    default: ReviewerRow | None = None
+    stages: list[ReviewerRow] = Field(default_factory=list, max_length=64)
+    saved_at: datetime | None = None
+
+
 class PushNotificationSettings(Entity):
     """How Core reaches Apple's push service (one row, ``PUSH_SETTINGS_ID``).
 
@@ -5796,6 +5828,7 @@ ENTITY_MODELS: tuple[type[Entity], ...] = (
     ButlerProjectState,
     ButlerGlobalState,
     ButlerGoalModels,
+    ButlerReviewerModels,
     PushNotificationSettings,
     PushDevice,
     PushIncidentDelivery,
