@@ -177,3 +177,67 @@ test("Butler goal models save by Work stage on production LAN Core", async ({ pa
     }
   }, [{ name: "Butler goal models fixture Core", dispose: async () => { if (core) await stopCore(core); } }]);
 });
+
+test("Butler independent reviewers save by Work stage on production LAN Core", async ({ page }, testInfo) => {
+  test.setTimeout(240_000);
+  let core: TestCore | undefined;
+  await withOwnedCleanup(async () => {
+    core = await startCore();
+    const api = await playwrightRequest.newContext({ baseURL: `${core.origin}/api/v1/`, extraHTTPHeaders: { Authorization: `Bearer ${core.token}` } });
+    try {
+      await waitForCoreApi(api, 90_000);
+      const project = await coreMutation(api, "post", "engagements", { name: "Reviewer fixture", status: "active", metadata: {},
+        work_stages: [{ key: "discovery", label: "Discovery" }, { key: "build", label: "Build" }] });
+      expect(project.ok(), await project.text()).toBe(true);
+      const provider = async (name: string, model: string) => {
+        const response = await coreMutation(api, "post", "providers", { name, provider_type: "vllm", endpoint: "http://127.0.0.1:9/v1", enabled: true,
+          is_local: true, model_allowlist: [model], privacy: { local_only: true, residency: [], permits_sensitive_data: false },
+          metadata: { default_model: model, options: { context_window: 32768 } } });
+        expect(response.ok(), await response.text()).toBe(true);
+        return (await response.json() as { id: string }).id;
+      };
+      const first = await provider("First reviewer fixture", "review-a");
+      const second = await provider("Second reviewer fixture", "review-b");
+      type Read = { revision: number; source: string; default: { reviewers: Array<{ model: string }> } | null; stages: Array<{ stage: string; reviewers: Array<{ profile_id: string; model: string }> }> };
+      const before = await (await api.get("butler/reviewer-models")).json() as Read;
+
+      await pairBrowser(page, core, "Reviewer LAN browser");
+      await page.goto(`${core.origin}/settings#butler-reviewer-models-settings`);
+      const section = page.locator("#butler-reviewer-models-settings");
+      await expect(section.getByRole("button", { name: "Add a reviewer to Build" })).toBeVisible({ timeout: 30_000 });
+      await expect(section.getByRole("button", { name: "Save reviewers" })).toBeDisabled();
+      await section.getByRole("button", { name: "Add a reviewer to Any stage" }).click();
+      await section.getByRole("combobox", { name: "Any stage reviewer 1", exact: true }).selectOption(`provider|${first}|review-a`);
+      await section.getByRole("button", { name: "Add a reviewer to Build" }).click();
+      await section.getByRole("combobox", { name: "Build reviewer 1", exact: true }).selectOption(`provider|${second}|review-b`);
+      await section.getByRole("button", { name: "Add a reviewer to Build" }).click();
+      const buildSecond = section.getByRole("combobox", { name: "Build reviewer 2", exact: true });
+      await buildSecond.selectOption(`provider|${first}|review-a`);
+      const width = page.viewportSize()!.width;
+      for (const control of [buildSecond, section.getByRole("button", { name: "Save reviewers" })]) {
+        const box = await control.boundingBox();
+        expect(box && box.x >= 0 && box.x + box.width <= width + 1, `control fits ${width}px`).toBe(true);
+      }
+      await section.getByRole("button", { name: "Save reviewers" }).click();
+      await expect(section.getByText("Saved. The next review uses it.")).toBeVisible({ timeout: 30_000 });
+      await expect(section.getByText(/in use/)).toBeVisible();
+      await page.screenshot({ path: testInfo.outputPath("reviewer-models.png"), fullPage: false });
+      await testInfo.attach("reviewer-models", { path: testInfo.outputPath("reviewer-models.png"), contentType: "image/png" });
+
+      // Core holds what the browser saved, in order, and uses it from the next review.
+      const saved = await (await api.get("butler/reviewer-models")).json() as Read;
+      expect(saved.revision).toBeGreaterThan(before.revision);
+      expect(saved.source).toBe("settings");
+      expect(saved.default?.reviewers.map(item => item.model)).toEqual(["review-a"]);
+      expect(saved.stages.map(row => [row.stage, ...row.reviewers.map(item => item.model)])).toEqual([["Build", "review-b", "review-a"]]);
+
+      await page.reload();
+      const reloaded = page.locator("#butler-reviewer-models-settings");
+      await expect(reloaded.getByRole("combobox", { name: "Build reviewer 2", exact: true })).toHaveValue(`provider|${first}|review-a`, { timeout: 30_000 });
+      await expect(reloaded.getByRole("combobox", { name: "Build reviewer 1", exact: true })).toHaveValue(`provider|${second}|review-b`);
+      await expect(reloaded.getByRole("combobox", { name: "Any stage reviewer 1", exact: true })).toHaveValue(`provider|${first}|review-a`);
+    } finally {
+      await api.dispose();
+    }
+  }, [{ name: "Butler reviewer fixture Core", dispose: async () => { if (core) await stopCore(core); } }]);
+});

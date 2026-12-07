@@ -397,13 +397,19 @@ def render_rows(
 
 
 async def render_goal_models_block(store: NebulaStore) -> str:
+    from .butler_reviewer_models import read_reviewer_models, render_reviewer_lines
+
     models = await read_goal_models(store)
+    names = await _profile_names(store)
+    reviewers = render_reviewer_lines(await read_reviewer_models(store), names)
     if models is None or not models.applied:
-        return (
+        block = (
             "## Goal models (from Nebula settings)\n"
             "- No goal models are applied yet; goals keep the runtime they start on."
         )
-    return render_rows(*_rows(models.applied), await _profile_names(store))
+    else:
+        block = render_rows(*_rows(models.applied), names)
+    return "\n".join([block, *reviewers])
 
 
 async def expand_goal_models(store: NebulaStore | None, text: str) -> str:

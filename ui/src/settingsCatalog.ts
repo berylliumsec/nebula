@@ -61,6 +61,15 @@ export const settingCatalog: SettingCatalogEntry[] = [
     keywords: ["butler", "goal models", "goal model", "stage", "work stage", "stages", "model per stage", "several models", "multiple models", "quota", "credits", "assign model", "route", "routing", "runtime routing", "goal runtime", "harness", "provider", "effort", "fallback", "rate limit", "pin goal", "unpin goal", "butler.md", "template", "nebula.goal_models", "check-in", "switch goals"],
   },
   {
+    id: "settings.butler-reviewer-models",
+    label: "Butler independent reviewers by Work stage",
+    description: "Choose the harness or provider models that review a goal before Butler closes it, per Work stage and in order; Core skips a reviewer that is out of usage or credits for the next one, and a saved change applies to the next review without a restart",
+    category: "Automation",
+    scope: "Workspace",
+    target: "butler-reviewer-models-settings",
+    keywords: ["butler", "reviewer", "reviewers", "independent review", "independent reviewer", "closure review", "review model", "review goals", "verdict", "accept", "reject", "stage", "work stage", "several reviewers", "fallback reviewer", "quota", "usage limit", "credits", "no restart", "NEBULA_BUTLER_REVIEW"],
+  },
+  {
     id: "settings.butler-effort",
     label: "Butler model and effort",
     description: "Choose Butler's model and reasoning effort for direct messages and scheduled checks",

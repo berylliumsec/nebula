@@ -770,6 +770,9 @@ CUSTOM_RESOURCES = {
     # Goal models change only through PUT /butler/goal-models and the
     # scheduled check-in that applies them (butler_goal_models.py).
     "butler_goal_models",
+    # The Independent reviewer setting changes only through
+    # PUT /butler/reviewer-models (butler_reviewer_models.py).
+    "butler_reviewer_models",
     # Butler phone alerts: settings, phones and sent incidents change only
     # through push_notifications.py.
     "push_notification_settings",

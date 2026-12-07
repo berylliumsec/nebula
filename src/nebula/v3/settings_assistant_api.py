@@ -42,7 +42,7 @@ _GLOBAL_SETTINGS = re.compile(
     r"^/api/v1/(?:"
     r"providers|provider-catalog|harnesses|mcp-servers|ssh-environments|"
     r"runner-profiles|vpn-profiles|operator-profiles|credentials/(?:vault|[A-Za-z0-9_.~:-]+/status)|saved-credentials|skills|"
-    r"integrations|automation/runtime|diagnostics/(?:settings|performance)|voice/settings|butler/(?:instructions|check-interval|goal-models)|"
+    r"integrations|automation/runtime|diagnostics/(?:settings|performance)|voice/settings|butler/(?:instructions|check-interval|goal-models|reviewer-models)|"
     r"hooks|project-instructions|runtime-usage|host-load|host-pressure|host-cpu-budget|memory-budgets|setup|release"
     r")(?:/[A-Za-z0-9_.~%:-]+)*$"
 )
@@ -1075,7 +1075,8 @@ async def execute_settings_api(
         if (
             selected == "PUT"
             and observed is not None
-            and candidate == "/api/v1/butler/goal-models"
+            and candidate
+            in {"/api/v1/butler/goal-models", "/api/v1/butler/reviewer-models"}
         ):
             outcome.update(
                 state="core_settings_saved",

@@ -214,6 +214,6 @@ async def test_a_failed_reviewer_run_names_its_reason(
     assert refusal.category == "unavailable_dependency"
     assert str(error) in refusal.problem
     assert "'Claude reviewer' (claude-reviewer, claude_agent_sdk" in refusal.problem
-    assert "Core restart" in refusal.next_action
+    assert "Independent reviewer" in refusal.next_action
     assert getattr(refusal, "_nebula_before_execution", False) is before_execution
     assert REVIEW_KEY not in work.goals.goal.metadata
