@@ -314,3 +314,35 @@ async def test_one_host_index_serves_workers_and_deleted_vectors_do_not_resurrec
         assert not (await boundary.proxies[0].search("project", "proof evidence")).items
         assert boundary.host._collection.count() == 0
     assert all(not hasattr(proxy, "_collection") for proxy in boundary.proxies)
+
+
+async def test_reads_do_not_wait_for_a_held_project_fence(boundary):
+    own = boundary.proxies[0]
+    lease = boundary.leases[0]
+    with execution_context(lease):
+        saved = await remember(own)
+    held, release = asyncio.Event(), asyncio.Event()
+
+    async def busy_owner():
+        # Any fenced write of the project (a long worker transaction, a
+        # handoff) holds what a fenced read would have to wait for.
+        async with boundary.coordinators[0].fenced(lease):
+            held.set()
+            await release.wait()
+
+    holder = asyncio.create_task(busy_owner())
+    await held.wait()
+    try:
+        with execution_context(lease):
+            listed = await asyncio.wait_for(own.list("project"), 5)
+            found = await asyncio.wait_for(own.search("project", "source evidence"), 5)
+        operator = await asyncio.wait_for(boundary.host.operator_list("project"), 5)
+    finally:
+        release.set()
+        await holder
+    assert [item.id for item in listed.items] == [saved.id]
+    assert [item.id for item in found.items] == [saved.id]
+    assert [item.id for item in operator.items] == [saved.id]
+    # Without a lease the read is still refused: only the lock is gone.
+    with pytest.raises(LeaseLost):
+        await own.list("project")

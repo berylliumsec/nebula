@@ -172,6 +172,16 @@ class ButlerMemoryEditRequest(BaseModel):
     expected_revision: int = Field(ge=1)
 
 
+def _list_limit(limit: int) -> None:
+    if not 1 <= limit <= 200:
+        raise ValueError("Memory list limit must be 1 through 200")
+
+
+def _search_bounds(query: str, limit: int) -> None:
+    if not 1 <= limit <= 50 or not 1 <= len(query.strip()) <= 500:
+        raise ValueError("Provide a short memory search and limit of 1 through 50")
+
+
 class ButlerMemoryService:
     """A single-operator memory store, scoped by the Core-selected project."""
 
@@ -1067,11 +1077,16 @@ class ButlerMemoryService:
             ).fetchall()
 
     async def list(self, engagement_id: str, *, limit: int = 100) -> ButlerMemoryList:
-        if not 1 <= limit <= 200:
-            raise ValueError("Memory list limit must be 1 through 200")
-        rows = (await self._authorized_rows(engagement_id))[:limit]
+        _list_limit(limit)
+        return self._listed(
+            await self._authorized_rows(engagement_id), engagement_id, limit
+        )
+
+    def _listed(
+        self, rows: Sequence[MemoryRow], engagement_id: str, limit: int
+    ) -> ButlerMemoryList:
         return ButlerMemoryList(
-            items=[self._public(row, engagement_id) for row in rows],
+            items=[self._public(row, engagement_id) for row in rows[:limit]],
             index_status=self._index_status(),
         )
 
@@ -1141,8 +1156,7 @@ class ButlerMemoryService:
     async def search(
         self, engagement_id: str, query: str, *, limit: int = 20
     ) -> ButlerMemoryList:
-        if not 1 <= limit <= 50 or not 1 <= len(query.strip()) <= 500:
-            raise ValueError("Provide a short memory search and limit of 1 through 50")
+        _search_bounds(query, limit)
         rows = await self._authorized_rows(engagement_id)
         return await asyncio.to_thread(
             self._search_rows, engagement_id, query, limit, rows
