@@ -10672,6 +10672,7 @@ class ChatService:
                             specs=components.specs
                             if prepared.tool_manifest is not None
                             else None,
+                            frozen_profiles=prepared.tool_source_profiles,
                             spec=components.specs.get(call.name),
                         )
                         output = result.model_result()
@@ -11539,6 +11540,7 @@ class ChatService:
                             specs=components.specs
                             if prepared.tool_manifest is not None
                             else None,
+                            frozen_profiles=prepared.tool_source_profiles,
                             spec=spec,
                             admission=admission,
                         )
@@ -13577,9 +13579,13 @@ class ChatService:
                 original.input_schema != tool.input_schema
                 or original.description != tool.description
             ):
-                raise ChatHistoryConflict(
-                    "a connected tool definition changed during this response; start a new response to use its current schema"
-                )
+                # The response keeps running without this tool: its frozen
+                # definition is stale and the current one has not been
+                # introduced, so the manifest retires it and calls are refused
+                # like a revoked tool's. The next response loads the current
+                # definition. Failing the response here discarded hours of
+                # unrelated work whenever an MCP server was re-probed.
+                continue
             eligible[name] = spec
         return eligible
 
@@ -13921,6 +13927,7 @@ class ChatService:
         specs: Mapping[str, ToolSpec] | None = None,
         spec: ToolSpec | None = None,
         admission: ToolCapacityAdmission | None = None,
+        frozen_profiles: Mapping[str, McpServerProfile] | None = None,
     ):
         """Run ``invocation`` under tool capacity.
 
@@ -13933,7 +13940,10 @@ class ChatService:
             if specs is not None:
                 try:
                     eligible = await self._eligible_provider_specs(
-                        specs, scope, invocation.engagement_id
+                        specs,
+                        scope,
+                        invocation.engagement_id,
+                        frozen_profiles=frozen_profiles,
                     )
                 except ChatHistoryConflict as exc:
                     setattr(exc, "_nebula_before_execution", True)
@@ -14112,6 +14122,7 @@ class ChatService:
                 components.scope,
                 parallel=True,
                 specs=components.specs if prepared.tool_manifest is not None else None,
+                frozen_profiles=prepared.tool_source_profiles,
                 spec=spec,
             )
 
@@ -15212,6 +15223,7 @@ class ChatService:
                 components.scope,
                 approval=approval,
                 specs=components.specs if prepared.tool_manifest is not None else None,
+                frozen_profiles=prepared.tool_source_profiles,
                 spec=components.specs.get(invocation.tool_name),
             )
         except PolicyDenied as exc:
