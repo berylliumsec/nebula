@@ -8,6 +8,7 @@ from .async_utils import MaybeAsync
 
 import hashlib
 import json
+import math
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -28,6 +29,13 @@ from .tool_results import without_results_api_key
 # tokens of them, have left the recent window since the last advance.
 CHECKPOINT_STEP_INTERVAL = 16
 CHECKPOINT_TOKEN_TRIGGER = 24_000
+# Every advance changes the request from the checkpoint on, so the provider
+# resends the checkpoint and the recent window uncached. Where cached input
+# is much cheaper than uncached, folding less often costs less: the trigger
+# grows to the size that balances those rewrites against the cached tokens
+# the unfolded steps add (``checkpoint_token_trigger``), up to this ceiling,
+# which bounds how long a request may grow between advances.
+CHECKPOINT_TOKEN_TRIGGER_CEILING = 96_000
 # The receipts' byte bound. It grows with the model's input capacity, from
 # this floor to the ceiling: a 1M-token model can hold far more of a long
 # turn's index than a 32K one, and the floor is what every model had before.
@@ -121,6 +129,33 @@ def _group_wire_tokens(entries: list[dict[str, Any]]) -> int:
     if isinstance(state, dict):
         form["reasoning"] = _reasoning_text(state)
     return _token_estimate(form)
+
+
+def checkpoint_token_trigger(
+    rewrite_tokens: int, step_tokens: float, cache_discount: float | None
+) -> int:
+    """Unfolded tokens that advance the checkpoint, for the route's prices.
+
+    An advance resends ``rewrite_tokens`` (the checkpoint and the recent
+    window) uncached; between advances, each step resends the unfolded steps
+    from the cache, about half the trigger on average. With uncached input
+    ``cache_discount`` times the cached price and ``step_tokens`` added per
+    step, the cost per step is lowest at sqrt(2 * rewrite * step * discount).
+    Never below ``CHECKPOINT_TOKEN_TRIGGER``, which suits a route without a
+    cache discount, nor above ``CHECKPOINT_TOKEN_TRIGGER_CEILING``.
+    """
+
+    if (
+        cache_discount is None
+        or cache_discount <= 1
+        or rewrite_tokens <= 0
+        or step_tokens <= 0
+    ):
+        return CHECKPOINT_TOKEN_TRIGGER
+    balanced = math.sqrt(2 * rewrite_tokens * step_tokens * cache_discount)
+    return int(
+        min(CHECKPOINT_TOKEN_TRIGGER_CEILING, max(CHECKPOINT_TOKEN_TRIGGER, balanced))
+    )
 
 
 def recent_window_tokens(input_capacity: int) -> int:
@@ -846,6 +881,7 @@ class ChatTurnLedger:
         working_notes: (MaybeAsync[[], dict[str, Any] | None] | None) = None,
         recent_groups: int = RECENT_RESPONSE_GROUPS,
         recent_tokens: int | None = None,
+        cache_discount: float | None = None,
     ) -> tuple[TurnCheckpoint | None, list[dict[str, Any]]]:
         """The turn's checkpoint and the entries replayed whole after it.
 
@@ -873,6 +909,11 @@ class ChatTurnLedger:
         kept newest first only while they fit it, never fewer than the
         newest. It only decides which steps may fold; they still fold in
         blocks, so the prefix stays stable between advances.
+
+        ``cache_discount`` (how many times cheaper the route bills cached
+        input) raises both block sizes in step (``checkpoint_token_trigger``):
+        on a route with cheap cache reads, an advance's uncached rewrite costs
+        more than replaying a few more steps from the cache.
         """
 
         history = await self.history(turn)
@@ -891,10 +932,27 @@ class ChatTurnLedger:
             for entry in fold
             if checkpoint is None or not checkpoint.covers(entry)
         ]
+        token_trigger, step_interval = (
+            CHECKPOINT_TOKEN_TRIGGER,
+            CHECKPOINT_STEP_INTERVAL,
+        )
+        if cache_discount is not None and uncheckpointed and not advance:
+            members: dict[str, list[dict[str, Any]]] = {}
+            for entry in history:
+                if self._group(entry) in keep_groups:
+                    members.setdefault(self._group(entry), []).append(entry)
+            window = sum(_group_wire_tokens(group) for group in members.values())
+            rewrite = window + (checkpoint.token_estimate if checkpoint else 0)
+            token_trigger = checkpoint_token_trigger(
+                rewrite, window / max(1, len(keep_groups)), cache_discount
+            )
+            step_interval = math.ceil(
+                CHECKPOINT_STEP_INTERVAL * token_trigger / CHECKPOINT_TOKEN_TRIGGER
+            )
         should_checkpoint = bool(uncheckpointed) and (
             advance
-            or len(uncheckpointed) >= CHECKPOINT_STEP_INTERVAL
-            or _token_estimate(uncheckpointed) >= CHECKPOINT_TOKEN_TRIGGER
+            or len(uncheckpointed) >= step_interval
+            or _token_estimate(uncheckpointed) >= token_trigger
         )
         if should_checkpoint:
             checkpoint = await self._write_checkpoint(

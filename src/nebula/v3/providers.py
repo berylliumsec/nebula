@@ -23,6 +23,7 @@ import re
 import time
 import uuid
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
@@ -297,6 +298,10 @@ class ProviderConfig(BaseModel):
     # Per-token prices each exact model's catalog entry publishes (OpenRouter
     # ``pricing``: decimal strings by billing unit), for cost estimates.
     model_prices: dict[str, dict[str, str]] = Field(default_factory=dict)
+    # OpenRouter upstream slugs by display name, casefolded (the profile's
+    # ``openrouter_provider_catalog``): a reply names its upstream by display
+    # name, and a routing preference takes the slug.
+    openrouter_provider_slugs: dict[str, str] = Field(default_factory=dict)
 
     @field_validator("base_url")
     @classmethod
@@ -4079,6 +4084,7 @@ def _adapter_response(request: ModelRequest, **fields: Any) -> ModelResponse:
 
     if fields.get("upstream_provider") is None:
         fields["upstream_provider"] = _upstream_provider(fields.get("raw"))
+    _remember_session_upstream(request, fields.get("upstream_provider"))
     usage = fields.get("usage")
     if (
         fields.get("reasoning_visibility") is None
@@ -4094,6 +4100,32 @@ def _bedrock_http_status(data: Any) -> int | None:
     metadata = data.get("ResponseMetadata") if isinstance(data, dict) else None
     status = metadata.get("HTTPStatusCode") if isinstance(metadata, dict) else None
     return status if isinstance(status, int) and not isinstance(status, bool) else None
+
+
+# The upstream that last answered each chat session, newest last. OpenRouter
+# keeps a session on one upstream only while its sticky key is fresh; across a
+# pause between turns it can pick another, whose prompt cache holds nothing of
+# the conversation. The next request asks for the same upstream first.
+_SESSION_UPSTREAMS: OrderedDict[str, str] = OrderedDict()
+_SESSION_UPSTREAMS_LIMIT = 4096
+
+
+def _remember_session_upstream(request: ModelRequest, upstream: Any) -> None:
+    session_id = request.metadata.get("chat_session_id")
+    if not isinstance(session_id, str) or not session_id:
+        return
+    if not isinstance(upstream, str) or not upstream:
+        return
+    _SESSION_UPSTREAMS[session_id] = upstream
+    _SESSION_UPSTREAMS.move_to_end(session_id)
+    while len(_SESSION_UPSTREAMS) > _SESSION_UPSTREAMS_LIMIT:
+        _SESSION_UPSTREAMS.popitem(last=False)
+
+
+def session_upstream(session_id: str) -> str | None:
+    """The upstream that last answered ``session_id`` in this process."""
+
+    return _SESSION_UPSTREAMS.get(session_id)
 
 
 def _upstream_provider(data: Any) -> str | None:
@@ -4601,6 +4633,19 @@ class OpenAICompatibleProvider(ModelProvider):
                 payload["provider"] = {**payload.get("provider", {}), "only": allowed}
             if self.openrouter_require_zdr:
                 payload["provider"] = {**payload.get("provider", {}), "zdr": True}
+            previous = session_upstream(session_id) if session_id else None
+            preferred = (
+                self.config.openrouter_provider_slugs.get(previous.casefold())
+                if previous
+                else None
+            )
+            if preferred and (not allowed or preferred in allowed):
+                # The upstream whose prompt cache holds this conversation goes
+                # first; fallbacks stay on, so it is a preference, not a pin.
+                payload["provider"] = {
+                    **payload.get("provider", {}),
+                    "order": [preferred],
+                }
             payload["reasoning"] = _openrouter_reasoning(
                 request,
                 set(self.config.model_parameters.get(model, ())),
@@ -7409,6 +7454,21 @@ def provider_from_profile(
                     if isinstance(item.get("reasoning_supported_efforts"), list)
                 },
                 "model_prices": _catalog_prices(described),
+            }
+        )
+    catalog = profile.metadata.get("openrouter_provider_catalog")
+    if isinstance(catalog, list):
+        config = config.model_copy(
+            update={
+                "openrouter_provider_slugs": {
+                    item["name"].strip().casefold(): item["slug"].strip().lower()
+                    for item in catalog
+                    if isinstance(item, dict)
+                    and isinstance(item.get("name"), str)
+                    and isinstance(item.get("slug"), str)
+                    and item["name"].strip()
+                    and item["slug"].strip()
+                }
             }
         )
     return build_provider(config)

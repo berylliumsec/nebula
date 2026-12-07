@@ -23,8 +23,11 @@ from sqlalchemy import select
 from nebula.v3.chat import ChatService, PreparedChat
 from nebula.v3.chat_turn_ledger import (
     CHECKPOINT_STEP_INTERVAL,
+    CHECKPOINT_TOKEN_TRIGGER,
+    CHECKPOINT_TOKEN_TRIGGER_CEILING,
     RECENT_RESPONSE_GROUPS,
     ChatTurnLedger,
+    checkpoint_token_trigger,
 )
 from nebula.v3.database import (
     ChatTurnCheckpointRow,
@@ -552,6 +555,43 @@ async def test_checkpoint_advances_in_blocks_and_replay_only_grows_between(tmp_p
         previous = (checkpoint, replay)
     # The first checkpoint included: one per block that left the window.
     assert advances == (80 - RECENT_RESPONSE_GROUPS) // CHECKPOINT_STEP_INTERVAL
+
+
+def test_checkpoint_trigger_grows_with_the_routes_cache_discount():
+    assert checkpoint_token_trigger(35_000, 4_000, None) == CHECKPOINT_TOKEN_TRIGGER
+    assert checkpoint_token_trigger(35_000, 4_000, 1.0) == CHECKPOINT_TOKEN_TRIGGER
+    # sqrt(2 * 35K * 4K * 10) is about 53K.
+    assert 52_000 < checkpoint_token_trigger(35_000, 4_000, 10.0) < 54_000
+    assert (
+        checkpoint_token_trigger(35_000, 4_000, 1_000.0)
+        == CHECKPOINT_TOKEN_TRIGGER_CEILING
+    )
+
+
+async def test_cheap_cache_reads_advance_the_checkpoint_less_often(tmp_path):
+    async def advances(cache_discount: float | None) -> int:
+        root = tmp_path / str(cache_discount)
+        root.mkdir()
+        _, turn, ledger = await _ledger_turn(root)
+        previous, count = None, 0
+        for step in range(120):
+            await ledger.append(
+                turn.id,
+                _entry(step, provider_result=json.dumps({"preview": "y" * 3_000})),
+            )
+            checkpoint, replay = await ledger.compacted_history(
+                turn, cache_discount=cache_discount
+            )
+            if previous is not None and checkpoint != previous[0]:
+                count += 1
+            elif previous is not None:
+                assert replay[: len(previous[1])] == previous[1]
+            previous = (checkpoint, replay)
+        return count
+
+    default, discounted = await advances(None), await advances(30.0)
+    assert default == await advances(1.0)
+    assert 0 < discounted < default
 
 
 async def test_a_waiting_step_stays_whole_until_it_is_settled_and_folded(tmp_path):

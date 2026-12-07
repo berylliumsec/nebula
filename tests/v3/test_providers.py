@@ -1199,6 +1199,55 @@ def test_openrouter_payload_keeps_chat_requests_on_one_routing_session():
     assert payload["session_id"] == "chat-session-a"
 
 
+def test_openrouter_prefers_the_upstream_that_last_answered_the_session():
+    from nebula.v3.providers import _adapter_response
+
+    provider = OpenAICompatibleProvider(
+        config_from_catalog(
+            provider_id="openrouter-upstream",
+            flavor=ProviderFlavor.OPENROUTER,
+            api_key_value="test-key",
+            default_model="test/model",
+            options={"openrouter_providers": ["deepinfra", "relace"]},
+        ).model_copy(
+            update={
+                "openrouter_provider_slugs": {
+                    "deepinfra": "deepinfra",
+                    "relace": "relace",
+                    "morph": "morph",
+                }
+            }
+        )
+    )
+    request = ModelRequest(
+        messages=[ModelMessage(role="user", content="Continue the turn")],
+        metadata={"chat_session_id": "chat-session-upstream"},
+    )
+    first = provider._payload(request, provider.require(request))
+    assert "order" not in first.get("provider", {})
+
+    _adapter_response(
+        request,
+        provider_id="openrouter-upstream",
+        model="test/model",
+        upstream_provider="Relace",
+    )
+    again = provider._payload(request, provider.require(request))
+    assert again["provider"]["order"] == ["relace"]
+    assert again["provider"]["only"] == ["deepinfra", "relace"]
+
+    # An upstream the operator no longer allows is never asked for.
+    _adapter_response(
+        request,
+        provider_id="openrouter-upstream",
+        model="test/model",
+        upstream_provider="Morph",
+    )
+    assert (
+        "order" not in provider._payload(request, provider.require(request))["provider"]
+    )
+
+
 def test_context_compression_is_disabled_only_for_openrouter():
     def payload(flavor: ProviderFlavor) -> dict:
         provider = OpenAICompatibleProvider(
