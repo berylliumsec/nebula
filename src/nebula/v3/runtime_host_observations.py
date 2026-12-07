@@ -8,8 +8,10 @@ from fastapi import Depends, HTTPException, Query, Response
 from fastapi.responses import JSONResponse
 
 from .butler_instructions_management import butler_instructions_router
+from .butler_memory import ButlerMemoryList, ButlerMemorySearchRequest
 from .diagnostic_requests import BrowserDiagnosticBatch, DiagnosticsSettingsRequest
 from .diagnostics import DiagnosticsError, get_diagnostics
+from .domain import Engagement
 from .host_cpu_budget import HostCpuBudget, HostCpuConflict, HostCpuUpdate
 from .host_load import HostLoadGate
 from .host_pressure import (
@@ -44,6 +46,9 @@ HOST_OBSERVATION_ROUTES = {
     ("GET", "/api/v1/butler/instructions"),
     ("PUT", "/api/v1/butler/instructions"),
     ("GET", "/api/v1/butler/check-interval"),
+    # Butler memory is one host store. Reads need no project worker or fence.
+    ("GET", "/api/v1/butler/memory"),
+    ("POST", "/api/v1/butler/memory/search"),
     ("PUT", "/api/v1/butler/check-interval"),
     ("GET", "/api/v1/butler/goal-models"),
     ("PUT", "/api/v1/butler/goal-models"),
@@ -189,6 +194,30 @@ class HostObservations:
             dependencies=dependencies,
         )
 
+        @app.get(
+            "/api/v1/butler/memory",
+            response_model=ButlerMemoryList,
+            dependencies=dependencies,
+        )
+        async def butler_memory(
+            engagement_id: str, limit: int = Query(default=100, ge=1, le=200)
+        ):
+            await self.settings.store.get(Engagement, engagement_id)
+            return await self.host.shared_services.memory.operator_list(
+                engagement_id, limit=limit
+            )
+
+        @app.post(
+            "/api/v1/butler/memory/search",
+            response_model=ButlerMemoryList,
+            dependencies=dependencies,
+        )
+        async def search_butler_memory(request: ButlerMemorySearchRequest):
+            await self.settings.store.get(Engagement, request.engagement_id)
+            return await self.host.shared_services.memory.operator_search(
+                request.engagement_id, request.query, limit=request.limit
+            )
+
         @app.get("/api/v1/host-cpu-budget", dependencies=dependencies)
         async def cpu(response: Response):
             response.headers["Cache-Control"] = "private, no-store"
@@ -267,9 +296,7 @@ class HostObservations:
             summary = await recent_turn_timings(
                 self.settings.store, limit=limit, engagement_id=engagement_id
             )
-            return JSONResponse(
-                summary, headers={"Cache-Control": "private, no-store"}
-            )
+            return JSONResponse(summary, headers={"Cache-Control": "private, no-store"})
 
         @app.get("/api/v1/diagnostics/errors", dependencies=dependencies)
         async def errors(

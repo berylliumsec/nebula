@@ -630,7 +630,11 @@ class HostSettings:
                     return _Forward(proxy)
             if request.method == "GET":
                 return await observe(intent_for(request), actor)
-            telemetry = request.url.path == "/api/v1/diagnostics/events"
+            # Telemetry and memory search post a body but change nothing.
+            telemetry = request.url.path in {
+                "/api/v1/diagnostics/events",
+                "/api/v1/butler/memory/search",
+            }
             key = request.headers.get("Idempotency-Key", "")
             if not telemetry and re.fullmatch(r"[!-~]{1,200}", key) is None:
                 raise HTTPException(

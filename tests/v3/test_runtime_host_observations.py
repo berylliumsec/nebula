@@ -6,9 +6,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from nebula.v3.database import RuntimeCommandRow
+from nebula.v3.database import ButlerMemoryItemRow, RuntimeCommandRow
 from nebula.v3.diagnostics import DiagnosticManager
 from nebula.v3.domain import (
+    Engagement,
     RunnerProfile,
     ToolSuggestionSettings,
     VpnProfile,
@@ -350,3 +351,54 @@ async def test_performance_and_recent_turn_timing_are_served_by_the_host(setting
     assert (
         await settings.client.get("/api/v1/diagnostics/performance/turns?limit=201")
     ).status_code == 422
+
+
+async def test_butler_memory_reads_serve_a_project_without_a_worker(settings):
+    database = settings.root.coordinator.database
+    store = settings.host.store
+    await store.create(Engagement(id="idle-project", name="Idle synthetic project"))
+    now = "2026-12-07T00:00:00+00:00"
+    async with database.session() as session:
+        for item_id, scope, key in (
+            ("preference", "global_preference", "global"),
+            ("lesson", "project_lesson", "idle-project"),
+            ("elsewhere", "project_lesson", "another-project"),
+        ):
+            session.add(
+                ButlerMemoryItemRow(
+                    id=item_id,
+                    scope=scope,
+                    scope_key=key,
+                    source_project_id=key,
+                    content=f"Synthetic {item_id} memory about release checks.",
+                    content_hash=item_id,
+                    source_kind="operator",
+                    source_label="Synthetic",
+                    created_at=now,
+                    updated_at=now,
+                    revision=1,
+                )
+            )
+        await session.commit()
+    async with database.session() as session:
+        commands = await session.scalar(
+            select(func.count()).select_from(RuntimeCommandRow)
+        )
+    listed = await settings.client.get(
+        "/api/v1/butler/memory?engagement_id=idle-project&limit=50"
+    )
+    assert listed.status_code == 200, listed.text
+    assert {item["id"] for item in listed.json()["items"]} == {"preference", "lesson"}
+    # Search is a read: no project worker, durable command or Idempotency-Key.
+    found = await settings.client.post(
+        "/api/v1/butler/memory/search",
+        json={"engagement_id": "idle-project", "query": "release", "limit": 10},
+    )
+    assert found.status_code == 200, found.text
+    assert {item["id"] for item in found.json()["items"]} == {"preference", "lesson"}
+    async with database.session() as session:
+        assert commands == await session.scalar(
+            select(func.count()).select_from(RuntimeCommandRow)
+        )
+    missing = await settings.client.get("/api/v1/butler/memory?engagement_id=nowhere")
+    assert missing.status_code == 404

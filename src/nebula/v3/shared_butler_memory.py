@@ -18,12 +18,15 @@ from sqlalchemy.exc import IntegrityError
 
 from .butler_memory import (
     ButlerMemoryItem,
+    ButlerMemoryList,
     ButlerMemoryService,
     MemoryConflictError,
     MemoryNotFoundError,
     MemoryRow,
     MemoryScope,
     UnsafeMemoryError,
+    _list_limit,
+    _search_bounds,
 )
 from .database import ButlerMemoryCursorRow, ButlerMemoryItemRow
 from .deployment_protocol import BUTLER_HOME_PROJECT, RESERVED_PROJECT_IDS
@@ -67,8 +70,8 @@ class SharedButlerMemory(ButlerMemoryService):
         # Schema ownership belongs to the supervisor, not to a memory caller.
         return
 
-    @asynccontextmanager
-    async def _authority(self, project_id: str, *, read: bool = False):
+    @staticmethod
+    def _caller(project_id: str, *, read: bool = False):
         lease = current_execution_lease()
         # Butler's home worker may READ another project's memories (global
         # ones plus that project's lessons) for the project a Butler session
@@ -81,6 +84,11 @@ class SharedButlerMemory(ButlerMemoryService):
         )
         if lease is None or (lease.project_id != project_id and not home_read):
             raise LeaseLost("Shared Butler memory requires exact project ownership")
+        return lease
+
+    @asynccontextmanager
+    async def _authority(self, project_id: str):
+        lease = self._caller(project_id)
         async with self.coordination.fenced(lease) as session:
             # Global preferences and lessons can deduplicate across two projects.
             # Serialize their uniqueness and edits even on different project rows.
@@ -151,25 +159,53 @@ class SharedButlerMemory(ButlerMemoryService):
             await asyncio.to_thread(self._index_one, saved)
         return self._public(saved, source_project_id)
 
+    @staticmethod
+    def _visible_rows(engagement_id: str):
+        return (
+            select(ButlerMemoryItemRow)
+            .where(
+                or_(
+                    ButlerMemoryItemRow.scope.in_(
+                        ("global_preference", "global_lesson")
+                    ),
+                    (ButlerMemoryItemRow.scope == "project_lesson")
+                    & (ButlerMemoryItemRow.scope_key == engagement_id),
+                )
+            )
+            .order_by(ButlerMemoryItemRow.updated_at.desc())
+            .limit(5000)
+        )
+
     async def _authorized_rows(self, engagement_id: str) -> list[MemoryRow]:
-        async with self._authority(engagement_id, read=True) as session:
+        self._caller(engagement_id, read=True)
+        return await self._committed_rows(engagement_id)
+
+    async def _committed_rows(self, engagement_id: str) -> list[MemoryRow]:
+        # Reads change nothing, so they take no project fence or memory lock.
+        # The fence locks the ownership row FOR UPDATE behind every open
+        # transaction of a busy worker; an idle project has no worker at all.
+        async with self.coordination.database.session() as session:
             return [
                 _data(row)
-                for row in await session.scalars(
-                    select(ButlerMemoryItemRow)
-                    .where(
-                        or_(
-                            ButlerMemoryItemRow.scope.in_(
-                                ("global_preference", "global_lesson")
-                            ),
-                            (ButlerMemoryItemRow.scope == "project_lesson")
-                            & (ButlerMemoryItemRow.scope_key == engagement_id),
-                        )
-                    )
-                    .order_by(ButlerMemoryItemRow.updated_at.desc())
-                    .limit(5000)
-                )
+                for row in await session.scalars(self._visible_rows(engagement_id))
             ]
+
+    async def operator_list(
+        self, engagement_id: str, *, limit: int = 100
+    ) -> ButlerMemoryList:
+        _list_limit(limit)
+        return self._listed(
+            await self._committed_rows(engagement_id), engagement_id, limit
+        )
+
+    async def operator_search(
+        self, engagement_id: str, query: str, *, limit: int = 20
+    ) -> ButlerMemoryList:
+        _search_bounds(query, limit)
+        rows = await self._committed_rows(engagement_id)
+        return await asyncio.to_thread(
+            self._search_rows, engagement_id, query, limit, rows
+        )
 
     async def _review_lesson_contents(self, project_id: str) -> list[str]:
         async with self._authority(project_id) as session:
