@@ -33,6 +33,8 @@ from nebula.v3.domain import (
     HarnessWorkspaceAccess,
 )
 from nebula.v3.harness_diagnostics import run_harness_one_shot
+from nebula.v3.harnesses import HarnessTurnFailedError
+from nebula.v3.tools import GuidedToolError
 from tests.v3.test_butler_claude_harness import CLAUDE_MODEL, _claude_harness
 from tests.v3.test_butler_harness_parity import (
     _event,
@@ -172,4 +174,46 @@ async def test_a_proposal_changed_during_review_is_not_recorded(tmp_path):
     )
     with pytest.raises(ReviewUnavailable, match="goal_changed_during_review"):
         await service.review("s1", ["result.md"])
+    assert REVIEW_KEY not in work.goals.goal.metadata
+
+
+@pytest.mark.parametrize(
+    ("error", "code", "before_execution"),
+    [
+        (
+            HarnessTurnFailedError(
+                "You've hit your usage limit. Try again at Dec 10th, 2026 7:37 AM.",
+                reason_code="quota_exhausted",
+            ),
+            "reviewer_quota_exhausted",
+            True,
+        ),
+        (
+            HarnessTurnFailedError("Failed to authenticate: OAuth session expired"),
+            "reviewer_failed",
+            False,
+        ),
+    ],
+)
+async def test_a_failed_reviewer_run_names_its_reason(
+    tmp_path, error, code, before_execution
+):
+    # #1540: a vendor refusal of the reviewer turn left only an opaque
+    # execution_failed; the refusal now names the runtime and its reason.
+    async def runner(profile, model, prompt, **access) -> str:
+        raise error
+
+    service, work, _ = _review(
+        tmp_path, runner, NEBULA_BUTLER_SUPERVISOR_UNRESTRICTED="1"
+    )
+    with pytest.raises(GuidedToolError) as raised:
+        await service.request({"session_id": "s1", "evidence_paths": ["result.md"]})
+
+    refusal = raised.value
+    assert refusal.code == f"independent_review.{code}"
+    assert refusal.category == "unavailable_dependency"
+    assert str(error) in refusal.problem
+    assert "'Claude reviewer' (claude-reviewer, claude_agent_sdk" in refusal.problem
+    assert "Core restart" in refusal.next_action
+    assert getattr(refusal, "_nebula_before_execution", False) is before_execution
     assert REVIEW_KEY not in work.goals.goal.metadata
