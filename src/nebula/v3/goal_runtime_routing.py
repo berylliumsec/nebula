@@ -816,8 +816,13 @@ async def _switch(
     actor: str,
     action: str,
     extra_state: Mapping[str, Any] | None = None,
+    accept_compaction: bool = False,
 ) -> ChatSession:
-    """Record the intended runtime, then apply it through the settings writer."""
+    """Record the intended runtime, then apply it through the settings writer.
+
+    ``accept_compaction`` confirms a context compaction the switch needs; the
+    operator's Goal models setting (an adopting policy) authorizes it.
+    """
 
     from .chat_assistant_config import update_chat_assistant_config
 
@@ -846,6 +851,7 @@ async def _switch(
             expected_revision=session.revision,
             workspace_resolver=_workspace_resolver(store),
             preserve_selection=True,
+            accept_compaction=accept_compaction,
         )
     except Exception as exc:
         record_caught_exception(
@@ -1161,6 +1167,7 @@ async def evaluate_goal_runtime_route(
         reason=reason,
         actor="core",
         action="routed",
+        accept_compaction=policy.adopt,
     )
     return {
         "outcome": "routed",
@@ -1408,6 +1415,7 @@ async def route_goal_runtime(
         actor=actor,
         action="routed",
         extra_state={"override": planned["override"], "released": False, "release_kind": None, "noted": None},
+        accept_compaction=policy.adopt,
     )
     return {
         "outcome": (saved.metadata.get(ROUTING_KEY) or {}).get("status", "routed"),
@@ -1565,6 +1573,7 @@ async def run_goal_turn_on_fallback(
                     "turn_id": turn.id,
                 }
             },
+            accept_compaction=policy.adopt,
         )
     except Exception:  # diagnostic-expected: _switch recorded the cause
         return False
