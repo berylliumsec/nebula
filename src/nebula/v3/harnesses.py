@@ -417,6 +417,23 @@ _HARNESS_GOAL_CONTINUE_INSTRUCTION = (
     "Do not stop merely to report status."
 )
 _GOAL_NO_TOOL_TURN_LIMIT = 3
+# Status and coordination reads that cannot advance a goal by themselves. A
+# continuation that calls only these, such as checking for peer messages, made
+# no progress: three in a row pause the goal like tool-free ones. Reads of
+# files, commands and every write still count as activity.
+_GOAL_IDLE_READ_TOOLS = frozenset(
+    {
+        "agent.list",
+        "agent.read",
+        "subagent.list",
+        "work.agents",
+        "work.get",
+        "work.list",
+    }
+)
+_GOAL_IDLE_READ_GATEWAY_TOOLS = frozenset(
+    name.replace(".", "_") for name in _GOAL_IDLE_READ_TOOLS
+)
 _GOAL_CAPACITY_RECOVERY_INSTRUCTION = (
     "The previous Core-owned goal turn stopped because the selected model was at "
     "capacity. Read the current goal, chat, and saved tool results before acting. "
@@ -14359,7 +14376,6 @@ class HarnessRuntimeService:
                     chat_turn.goal_id != goal.id
                     or chat_turn.status != ChatTurnStatus.COMPLETE
                     or not chat_turn.harness_turn_id
-                    or chat_turn.tool_call_ids
                 ):
                     return False
                 harness_turn = await self.store.get(
@@ -14368,16 +14384,26 @@ class HarnessRuntimeService:
                 if (
                     harness_turn.metadata.get("user_prompt")
                     != _HARNESS_GOAL_CONTINUE_INSTRUCTION
-                    or harness_turn.tool_call_ids
-                    or (
-                        await self.store.replay_operation_events(
-                            harness_turn.id,
-                            limit=1,
-                            payload_values={"item_kind": activity_kinds},
-                        )
-                    )
                 ):
                     return False
+                for call_id in {*chat_turn.tool_call_ids, *harness_turn.tool_call_ids}:
+                    call = await self.store.get(ToolCall, call_id)
+                    if call.tool_name not in _GOAL_IDLE_READ_TOOLS:
+                        return False
+                events = await self.store.replay_operation_events(
+                    harness_turn.id,
+                    limit=1000,
+                    payload_values={"item_kind": activity_kinds},
+                )
+                if len(events) >= 1000:
+                    return False
+                for event in events:
+                    if not (
+                        event.payload.get("server_id") == "nebula"
+                        and event.payload.get("tool_name")
+                        in _GOAL_IDLE_READ_GATEWAY_TOOLS
+                    ):
+                        return False
             except NotFoundError:  # diagnostic-expected: an incomplete turn chain is not evidence of a stall
                 return False
         return True
@@ -14656,6 +14682,7 @@ class HarnessRuntimeService:
                     await self._pause_goal(
                         session_id,
                         "Three automatic goal responses had no recorded tool activity. "
+                        "Status reads such as peer messages or Work do not count. "
                         "Review their saved replies, then resume when concrete work can continue.",
                     )
                 )

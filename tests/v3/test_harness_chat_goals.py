@@ -348,6 +348,71 @@ async def test_tool_free_harness_goal_continuations_pause_for_review(tmp_path):
     (await scenario())
 
 
+async def test_status_read_only_continuations_pause_like_tool_free_ones(tmp_path):
+    async def scenario() -> None:
+        store, _engagement, _profile, _mcp, adapter, runtime = await _runtime(tmp_path)
+        goals = ChatGoalService(store, runtime)
+        created = await _new_goal(goals, step_budget=None)
+        (
+            await goals.write(
+                created.session.id,
+                GoalWrite(expected_revision=created.goal.revision, action="start"),
+            )
+        )
+        reads: list[dict] = []
+
+        class PeerCheckConnection(FakeConnection):
+            async def run_turn(
+                self, prompt: str, *, model: str, images=None
+            ) -> AsyncIterator[HarnessEvent]:
+                self.prompts.append(prompt)
+                yield HarnessEvent(type="started", external_session_id="status-check")
+                item_id = f"status-read-{len(self.prompts)}"
+                yield HarnessEvent(
+                    type="tool_started",
+                    item_id=item_id,
+                    item_kind="tool",
+                    item_status="running",
+                    title="work_list",
+                    server_id="nebula",
+                    tool_name="work_list",
+                )
+                reads.append(
+                    await runtime._gateway_call(self.request.session, "work.list", {})
+                )
+                yield HarnessEvent(
+                    type="tool_completed",
+                    item_id=item_id,
+                    item_kind="tool",
+                    item_status="completed",
+                    title="work_list",
+                    server_id="nebula",
+                    tool_name="work_list",
+                )
+                yield HarnessEvent(
+                    type="completed", message="Nothing changed; still blocked."
+                )
+
+        async def open_peer_check(request):
+            connection = PeerCheckConnection(request)
+            adapter.connections.append(connection)
+            return connection
+
+        adapter.open = open_peer_check
+        assert await runtime.dispatch_running_goal(created.session.id, "Begin work")
+        await _wait_for_goal(goals, created.session.id, ChatGoalStatus.PAUSED)
+        goal = await goals.get(created.session.id)
+        assert goal.current_step == 4
+        assert "Status reads such as peer messages" in (goal.blocked_reason or "")
+        assert all(read.get("isError") is not True for read in reads)
+        calls = await store.list_session_entities(ToolCall, created.session.id)
+        assert {call.tool_name for call in calls} == {"work.list"}
+        assert len(adapter.connections[0].prompts) == 4
+        await runtime.shutdown()
+
+    (await scenario())
+
+
 async def test_native_tool_activity_resets_harness_goal_continuation_guard(tmp_path):
     async def scenario() -> None:
         store, _engagement, _profile, _mcp, adapter, runtime = await _runtime(tmp_path)
