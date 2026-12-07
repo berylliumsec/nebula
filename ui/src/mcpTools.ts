@@ -11,7 +11,8 @@
  * that name existed.
  */
 
-import type { McpServerProfile, NotebookStatus } from "./api/types";
+import type { ApiClient } from "./api/client";
+import type { McpServerProfile } from "./api/types";
 
 /** Core's broker names, whose digest distinguishes two servers sharing a tool name. */
 const CORE_MCP_TOOL = /^mcp\.[0-9a-f]{12}\.(.+)$/;
@@ -61,12 +62,14 @@ export function isConnectedMcpServer(serverId: string | undefined): boolean {
  * (an idle project answers 503) must not hide the shared servers.
  */
 export async function loadProjectMcpServers(
-  api: { notebookStatus(projectId: string): Promise<NotebookStatus>; listMcpServers(): Promise<McpServerProfile[]> },
+  api: Pick<ApiClient, "notebookStatus" | "listMcpServers">,
   projectId: string,
 ): Promise<McpServerProfile[]> {
-  await api.notebookStatus(projectId).catch(() => {
+  try {
+    await api.notebookStatus(projectId);
+  } catch {
     // diagnostic-expected: the API client already logs the failed request; the shared catalog does not depend on it.
-  });
+  }
   const servers = await api.listMcpServers();
   return servers.filter(item => item.enabled && (!item.projectId || item.projectId === projectId));
 }
