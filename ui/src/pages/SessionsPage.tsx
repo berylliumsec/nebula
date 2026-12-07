@@ -182,6 +182,7 @@ import type {
   ReasoningEffort,
 } from "../api/types";
 import { REASONING_EFFORTS } from "../api/types";
+import { loadProjectMcpServers } from "../mcpTools";
 import { AssistantMarkdown, type FencedRunCandidate } from "../components/AssistantMarkdown";
 import { ToolSuggestionChip } from "../components/ToolSuggestionChip";
 import { McpServerChoices } from "../components/McpServerChoices";
@@ -2764,8 +2765,8 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       if (active) setHarnessSessions([]);
     });
     if (!embeddedSideChat) {
-      void api.notebookStatus(engagement.id).then(() => api.listMcpServers()).then((nextServers) => {
-        if (active) setMcpServers(nextServers.filter((item) => item.enabled && (!item.projectId || item.projectId === engagement.id)));
+      void loadProjectMcpServers(api, engagement.id).then((nextServers) => {
+        if (active) setMcpServers(nextServers);
       }).catch((caughtError) => {
         void logCaughtDiagnostic("interface.sessions_page.mcp_servers", "MCP servers could not be loaded.", caughtError, "sessions_page");
         if (active) setMcpServers([]);

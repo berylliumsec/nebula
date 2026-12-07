@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { formatMcpToolLabel, isConnectedMcpServer, mcpToolIdentity, mcpToolLabel } from "./mcpTools";
+import { formatMcpToolLabel, isConnectedMcpServer, loadProjectMcpServers, mcpToolIdentity, mcpToolLabel } from "./mcpTools";
+import type { McpServerProfile } from "./api/types";
 
 describe("MCP tool identities", () => {
   it("splits a harness vendor name into its server and tool", () => {
@@ -31,5 +32,21 @@ describe("MCP tool identities", () => {
     expect(isConnectedMcpServer("Codex")).toBe(false);
     expect(isConnectedMcpServer(undefined)).toBe(false);
     expect(isConnectedMcpServer("design_system")).toBe(true);
+  });
+});
+
+describe("project MCP servers", () => {
+  it("still lists shared servers when an idle project cannot report notebook status", async () => {
+    const server = (id: string, extra: Partial<McpServerProfile> = {}) => ({id, name: id, enabled: true, ...extra}) as McpServerProfile;
+    const api = {
+      notebookStatus: () => Promise.reject(new Error("The project is idle.")),
+      listMcpServers: () => Promise.resolve([
+        server("macos_control"),
+        server("disabled", {enabled: false}),
+        server("notebook-a", {projectId: "project-a"}),
+        server("notebook-b", {projectId: "project-b"}),
+      ]),
+    };
+    expect((await loadProjectMcpServers(api, "project-a")).map(item => item.id)).toEqual(["macos_control", "notebook-a"]);
   });
 });

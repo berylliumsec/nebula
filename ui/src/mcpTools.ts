@@ -11,6 +11,8 @@
  * that name existed.
  */
 
+import type { McpServerProfile, NotebookStatus } from "./api/types";
+
 /** Core's broker names, whose digest distinguishes two servers sharing a tool name. */
 const CORE_MCP_TOOL = /^mcp\.[0-9a-f]{12}\.(.+)$/;
 // Kept in step with `_parse_claude_mcp_name`: a server name may hold single
@@ -50,4 +52,21 @@ const BUILT_IN_SERVERS = new Set(["claude", "codex", "grok", "nebula"]);
 /** Whether a harness activity item's server is a connected MCP server. */
 export function isConnectedMcpServer(serverId: string | undefined): boolean {
   return Boolean(serverId && !BUILT_IN_SERVERS.has(serverId.toLowerCase()));
+}
+
+/**
+ * The MCP servers a project's chat can offer: every enabled shared server plus
+ * the project's own. The catalog is global. Asking for notebook status first
+ * only makes sure the project's Notebook server exists, so a failed status call
+ * (an idle project answers 503) must not hide the shared servers.
+ */
+export async function loadProjectMcpServers(
+  api: { notebookStatus(projectId: string): Promise<NotebookStatus>; listMcpServers(): Promise<McpServerProfile[]> },
+  projectId: string,
+): Promise<McpServerProfile[]> {
+  await api.notebookStatus(projectId).catch(() => {
+    // diagnostic-expected: the API client already logs the failed request; the shared catalog does not depend on it.
+  });
+  const servers = await api.listMcpServers();
+  return servers.filter(item => item.enabled && (!item.projectId || item.projectId === projectId));
 }
