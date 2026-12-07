@@ -455,6 +455,7 @@ from .tool_results import (
     ToolTimingReceipt,
     artifact_ref,
     preserve_oversized_model_result,
+    compact_model_receipt,
     sanitize_model_history_result,
     serialize_model_result,
 )
@@ -2903,13 +2904,18 @@ def _with_provider_timing(
     group: int,
     requested_at: datetime,
     responded_at: datetime,
+    response: ModelResponse | None = None,
 ) -> list[_RoutedCall]:
     """Stamp each call with the routing request that issued it.
 
     Every step the response produces records its ordinal in the turn
     (``provider_group``, the step ledger's column) and when the request left
     and the answer arrived, so a step's wall time splits into provider latency
-    and Core's own work before and after it. No provider sees these fields.
+    and Core's own work before and after it. The group's first call also
+    records that request's token usage and the upstream that served it, so a
+    turn's prompt-cache hits and misses can be read per request instead of
+    only as turn totals; summing ``provider_usage`` over a turn's steps counts
+    each request once. No provider sees these fields.
     """
 
     timing = {
@@ -2920,9 +2926,17 @@ def _with_provider_timing(
             0, round((responded_at - requested_at).total_seconds() * 1000)
         ),
     }
+    request: dict[str, Any] = {}
+    if response is not None:
+        request["provider_usage"] = response.usage.model_dump(mode="json")
+        if response.upstream_provider:
+            request["provider_upstream"] = response.upstream_provider[:200]
     return [
-        dataclass_replace(routed, replay={**routed.replay, **timing})
-        for routed in batch
+        dataclass_replace(
+            routed,
+            replay={**routed.replay, **timing, **(request if index == 0 else {})},
+        )
+        for index, routed in enumerate(batch)
     ]
 
 
@@ -11310,6 +11324,7 @@ class ChatService:
                         group=(await self.turn_ledger.next_provider_group(turn.id)),
                         requested_at=requested_at,
                         responded_at=responded_at,
+                        response=response,
                     )
                     if prepared.tool_manifest is not None:
                         for routed in batched_calls:
@@ -14408,11 +14423,15 @@ class ChatService:
             persisted = entry.get("provider_result")
             if not isinstance(persisted, (dict, str)):
                 continue
-            output: dict[str, Any] | str = sanitize_model_history_result(
-                persisted,
-                tool_call_id=str(entry.get("tool_call_id") or entry["model_call_id"]),
-                tool_name=str(entry["name"]),
-                trusted_result=entry.get("trusted_result") is True,
+            output: dict[str, Any] | str = compact_model_receipt(
+                sanitize_model_history_result(
+                    persisted,
+                    tool_call_id=str(
+                        entry.get("tool_call_id") or entry["model_call_id"]
+                    ),
+                    tool_name=str(entry["name"]),
+                    trusted_result=entry.get("trusted_result") is True,
+                )
             )
             if len(history) < cleared:
                 output = _cleared_tool_result(entry, output)

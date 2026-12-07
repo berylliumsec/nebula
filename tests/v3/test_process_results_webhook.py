@@ -56,6 +56,7 @@ from nebula.v3.tool_results import (
     ToolArtifactRef,
     ToolOutputService,
     ToolResultReceipt,
+    compact_model_receipt,
     sanitize_model_history_result,
     serialize_model_result,
 )
@@ -732,7 +733,7 @@ async def test_approval_and_results_webhook_resume_through_provider_admission(tm
         assert isinstance(replayed, dict)
         assert replayed["status"] == "completed"
         assert replayed["summary"] == "ports enumerated"
-        assert replayed["results_api_key"] is None
+        assert replayed.get("results_api_key") is None
         await chat.shutdown()
 
     (await scenario())
@@ -955,7 +956,12 @@ async def test_callback_result_reaches_the_model_through_the_results_webhook(
 
         routed = provider.routed()
         replayed = _assert_bounded_history_result(routed[1].tool_results[-1].output)
-        receipt = ToolResultReceipt.model_validate(replayed)
+        # The durable tool row keeps the whole receipt; the model routes on its
+        # compact view.
+        call = await store.get(DurableToolCall, replayed["tool_call_id"])
+        assert call.status == ToolCallStatus.COMPLETE
+        receipt = ToolResultReceipt.model_validate(call.result)
+        assert replayed == compact_model_receipt(receipt.as_model_result())
         assert receipt.status.value == "completed"
         assert receipt.exit_code == 0
         assert receipt.incomplete is False
@@ -987,18 +993,15 @@ async def test_callback_result_reaches_the_model_through_the_results_webhook(
         assert completed["artifacts"] == [
             item.model_dump(mode="json") for item in receipt.artifacts
         ]
-        # The durable tool row records the same valid receipt.
-        call = await store.get(DurableToolCall, receipt.tool_call_id)
-        assert call.status == ToolCallStatus.COMPLETE
-        assert ToolResultReceipt.model_validate(call.result) == receipt
 
         # The posted output is evidence the model can read on demand.
         read = routed[2].tool_results[-1].output
         assert isinstance(read, dict)
         assert read["schema"] == "nebula.tool-output.read/v1"
         assert [line["text"] for line in read["lines"][:2]] == ["started", nonce]
-        # Replayed on the synthesis request, the typed query instructions persist.
-        assert routed[-1].tool_results[0].output["output_cleared"] is True
+        # Replayed on the synthesis request, the typed query instructions
+        # persist, whether the result was cleared or was already smaller than
+        # its cleared receipt.
         assert (
             routed[-1].tool_results[0].output["research_result"]
             == replayed["research_result"]
@@ -1055,18 +1058,17 @@ async def test_failed_callback_reaches_the_model_as_a_failed_receipt(tmp_path):
         assert isinstance(provider, _ReactiveProvider)
         result = provider.routed()[1].tool_results[-1]
         assert result.is_error is True
-        receipt = ToolResultReceipt.model_validate(
-            _assert_bounded_history_result(result.output)
-        )
+        replayed = _assert_bounded_history_result(result.output)
+        call = await store.get(DurableToolCall, replayed["tool_call_id"])
+        assert call.status == ToolCallStatus.FAILED
+        receipt = ToolResultReceipt.model_validate(call.result)
+        assert replayed == compact_model_receipt(receipt.as_model_result())
         assert receipt.status.value == "failed"
         assert receipt.exit_code == 2
         assert receipt.summary == "target 203.0.113.7 refused every probe"
         assert [item.kind for item in receipt.artifacts] == ["stdout"]
         (step,) = await chat._turn_history((await store.get(ChatTurn, turn.id)))
         assert step["status"] == "failed"
-        call = await store.get(DurableToolCall, receipt.tool_call_id)
-        assert call.status == ToolCallStatus.FAILED
-        assert ToolResultReceipt.model_validate(call.result) == receipt
         await chat.shutdown()
 
     (await scenario())
