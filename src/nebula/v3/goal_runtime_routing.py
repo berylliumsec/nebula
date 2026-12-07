@@ -125,6 +125,11 @@ class RouteMain(_Strict):
     harness_profile_id: str | None = Field(default=None, min_length=1, max_length=200)
     model: str = Field(min_length=1, max_length=500)
     reasoning_effort: str | None = Field(default=None, min_length=1, max_length=100)
+    # A harness route may name the cyber access program the model advertises
+    # (Codex Daybreak); unset, a switch to another harness resets it.
+    cyber_access_program: (
+        Literal["standard", "daybreakBlue", "daybreakRed"] | None
+    ) = None
 
     @model_validator(mode="after")
     def one_runtime(self) -> "RouteMain":
@@ -146,6 +151,8 @@ class RouteMain(_Strict):
             "xhigh",
         }:
             raise ValueError("choose a provider reasoning_effort Nebula supports")
+        if self.backend == "provider" and self.cyber_access_program is not None:
+            raise ValueError("cyber_access_program applies to a harness runtime only")
         return self
 
     @property
@@ -160,6 +167,9 @@ class RouteSubagents(_Strict):
     reasoning_effort: (
         Literal["none", "minimal", "low", "medium", "high", "xhigh"] | None
     ) = None
+    # Only for goals that already allow subagents: the route sets where they
+    # run but never turns subagents on (or off) for a goal.
+    only_if_allowed: bool = False
 
     @model_validator(mode="after")
     def one_runtime(self) -> "RouteSubagents":
@@ -189,6 +199,15 @@ class RoutingPolicy(_Strict):
     promotion: Promotion | None = None
     projects: list[str] = Field(min_length=1, max_length=200)
     goals: list[str] = Field(default_factory=list, max_length=500)
+    # The route for a goal whose stage no route lists (or that has none).
+    default_route: str | None = Field(default=None, pattern=_ROUTE_NAME)
+    # Own every goal in scope that is not pinned (released), instead of only
+    # goals already on their route; a goal changed by hand is then pinned.
+    # The operator's Goal models setting (butler_goal_models.py) sets it.
+    adopt: bool = False
+    # Also compare effort and cyber access, so a goal on the right model with
+    # another effort is brought to the route's effort.
+    strict: bool = False
 
     @model_validator(mode="after")
     def consistent(self) -> "RoutingPolicy":
@@ -210,6 +229,8 @@ class RoutingPolicy(_Strict):
                 raise ValueError(f"route {route.name} names an unknown fallback")
         if self.promotion is not None and self.promotion.route not in names:
             raise ValueError("the promotion rule names an unknown route")
+        if self.default_route is not None and self.default_route not in names:
+            raise ValueError("default_route names an unknown route")
         return self
 
     def route(self, name: str | None) -> Route | None:
@@ -221,6 +242,9 @@ class RoutingPolicy(_Strict):
             if wanted & {" ".join(s.split()).casefold() for s in route.stages}:
                 return route
         return None
+
+    def default(self) -> Route | None:
+        return self.route(self.default_route)
 
     def in_scope(self, project: Engagement, session_id: str, goal_id: str) -> bool:
         projects = set(self.projects)
@@ -253,6 +277,25 @@ def load_routing_policy(
     _POLICY_CACHE.clear()
     _POLICY_CACHE[raw] = policy
     return policy
+
+
+async def active_policy(
+    store: NebulaStore, environ: Mapping[str, str] | None = None
+) -> RoutingPolicy | None:
+    """The policy routing follows now.
+
+    The service environment's policy wins while its master switch is on;
+    otherwise the operator's Goal models setting, as Butler's latest check-in
+    applied it (``butler_goal_models.applied_policy``). ``None`` routes
+    nothing. Raises ``RoutingConfigError`` for an invalid environment policy.
+    """
+
+    policy = load_routing_policy(environ)
+    if policy is not None:
+        return policy
+    from .butler_goal_models import applied_policy
+
+    return await applied_policy(store)
 
 
 # --------------------------------------------------------------------------
@@ -297,6 +340,8 @@ def target_signature(route: Route, current: Mapping[str, Any]) -> dict[str, Any]
     subagent = _route_subagent(route)
     if route.subagents is None:
         subagent = None if route.main.backend == "harness" else current["subagent"]
+    elif route.subagents.only_if_allowed and current.get("subagent") is None:
+        subagent = None
     return {
         "backend": route.main.backend,
         "profile_id": route.main.profile_id,
@@ -305,9 +350,21 @@ def target_signature(route: Route, current: Mapping[str, Any]) -> dict[str, Any]
     }
 
 
-def matches_route(signature: Mapping[str, Any], route: Route) -> bool:
-    """Whether a runtime already is this route; efforts are not compared."""
+def matches_route(
+    signature: Mapping[str, Any],
+    route: Route,
+    config: Mapping[str, Any] | None = None,
+    *,
+    strict: bool = False,
+) -> bool:
+    """Whether a runtime already is this route.
 
+    Efforts and cyber access are compared only for a ``strict`` policy, from
+    the Assistant settings ``config``.
+    """
+
+    if strict and config is not None and not _settings_match(config, route):
+        return False
     if (
         signature.get("backend"),
         signature.get("profile_id"),
@@ -318,8 +375,22 @@ def matches_route(signature: Mapping[str, Any], route: Route) -> bool:
         route.main.model,
     ):
         return False
-    return route.subagents is None or signature.get("subagent") == _route_subagent(
-        route
+    if route.subagents is None:
+        return True
+    if route.subagents.only_if_allowed and signature.get("subagent") is None:
+        return True
+    return signature.get("subagent") == _route_subagent(route)
+
+
+def _settings_match(config: Mapping[str, Any], route: Route) -> bool:
+    main = route.main
+    field = (
+        "harness_reasoning_effort" if main.backend == "harness" else "reasoning_effort"
+    )
+    if main.reasoning_effort is not None and config.get(field) != main.reasoning_effort:
+        return False
+    return main.cyber_access_program is None or (
+        config.get("harness_cyber_access_program") == main.cyber_access_program
     )
 
 
@@ -449,6 +520,13 @@ async def desired_route(
             route = policy.route_for_stage(stage.get("key"), stage.get("label"))
             if route is not None:
                 reason = f"Work stage {stage.get('label') or stage.get('key')}"
+        if route is None and policy.default() is not None:
+            route = policy.default()
+            reason = (
+                f"Work stage {stage.get('label') or stage.get('key')} uses the default"
+                if stage is not None
+                else "no Work stage; the default"
+            )
     cooldown = state.get("cooldown")
     if route is not None and isinstance(cooldown, dict):
         until = _parse_time(cooldown.get("until"))
@@ -662,9 +740,18 @@ def route_patch(route: Route, current: Mapping[str, Any]) -> Any:
                 harness_mode=None,
                 harness_cyber_access_program="automatic",
             )
+        if route.main.cyber_access_program is not None:
+            values["harness_cyber_access_program"] = route.main.cyber_access_program
     elif route.main.reasoning_effort is not None:
         values["reasoning_effort"] = route.main.reasoning_effort
-    if route.subagents is not None:
+    if (
+        route.subagents is not None
+        and route.subagents.only_if_allowed
+        and not current.get("allow_subagents")
+    ):
+        # The goal does not delegate: the route leaves that choice alone.
+        values["allow_subagents"] = False
+    elif route.subagents is not None:
         sub = route.subagents
         values.update(
             allow_subagents=True,
@@ -817,8 +904,11 @@ async def evaluate_goal_runtime_route(
     Returns what was decided, or ``None`` when routing does not apply.
     """
 
+    session = await store.get(ChatSession, session_id)
+    if not _routable(session):
+        return None
     try:
-        policy = load_routing_policy(environ)
+        policy = await active_policy(store, environ)
     except RoutingConfigError as exc:
         record_caught_exception(
             "chat",
@@ -829,9 +919,6 @@ async def evaluate_goal_runtime_route(
         )
         return None
     if policy is None:
-        return None
-    session = await store.get(ChatSession, session_id)
-    if not _routable(session):
         return None
     goal = await _goal_for(store, session)
     if goal is None or goal.status not in _LIVE_GOAL:
@@ -861,9 +948,12 @@ async def evaluate_goal_runtime_route(
     applied = state.get("applied")
     if owned and isinstance(applied, dict) and signature != applied:
         # Someone changed the runtime by hand: theirs wins until an explicit
-        # route action takes the goal back.
+        # route action takes the goal back. Under an adopting policy the goal
+        # is pinned, so routing does not take it straight back.
         def release(updated: dict[str, Any]) -> dict[str, Any]:
             updated.update(owned=False, status="out_of_policy", applied=None)
+            if policy.adopt:
+                updated.update(released=True, status="released")
             return updated
 
         await _record(
@@ -876,8 +966,13 @@ async def evaluate_goal_runtime_route(
                 "route": route.name if route else None,
                 "from": describe(applied),
                 "to": describe(signature),
-                "reason": "the runtime was changed outside routing; routing leaves it "
-                "until an operator or Butler route action",
+                "reason": (
+                    "the runtime was changed by hand; the goal is pinned to it "
+                    "until it is unpinned"
+                    if policy.adopt
+                    else "the runtime was changed outside routing; routing leaves it "
+                    "until an operator or Butler route action"
+                ),
                 "actor": "core",
             },
         )
@@ -885,20 +980,24 @@ async def evaluate_goal_runtime_route(
     if route is None:
         return {"outcome": "no_route"}
     if not owned:
-        if matches_route(signature, route):
+        if matches_route(signature, route, current, strict=policy.strict):
             return await _adopt(store, session, goal, route, signature, reason)
-        return await _note_status(
-            store,
-            session,
-            goal,
-            state,
-            "out_of_policy",
-            route,
-            signature,
-            f"{reason} selects {route.name}, but the goal's runtime "
-            f"{describe(signature)} was chosen outside routing; it is left as is",
-        )
-    if matches_route(signature, route):
+        if policy.adopt:
+            # The operator's Goal models setting owns every unpinned goal.
+            owned = True
+        else:
+            return await _note_status(
+                store,
+                session,
+                goal,
+                state,
+                "out_of_policy",
+                route,
+                signature,
+                f"{reason} selects {route.name}, but the goal's runtime "
+                f"{describe(signature)} was chosen outside routing; it is left as is",
+            )
+    if matches_route(signature, route, current, strict=policy.strict):
         if state.get("route") != route.name or state.get("status") not in {
             "routed",
             "in_policy",
@@ -1060,13 +1159,14 @@ async def route_goal_runtime(
     """
 
     try:
-        policy = load_routing_policy(environ)
+        policy = await active_policy(store, environ)
     except RoutingConfigError as exc:
         raise RoutingRefused(str(exc)) from exc
     if policy is None:
         raise RoutingRefused(
-            f"goal runtime routing is off; the operator sets {ENABLED_ENV}=1 and "
-            f"{CONFIG_ENV} in Core's service environment"
+            "goal runtime routing is off; save Settings → Automation → Goal "
+            "models and wait for Butler's next check-in, or set "
+            f"{ENABLED_ENV}=1 and {CONFIG_ENV} in Core's service environment"
         )
     reason = " ".join(str(reason or "").split())[:500]
     if not reason:
@@ -1137,7 +1237,9 @@ async def route_goal_runtime(
         await check_route_ready(store, target_route, state=state)
     switcher = store.runtime_switch_service
     busy = await switcher.reason(session) if switcher is not None else None
-    in_policy = target_route is None or matches_route(signature, target_route)
+    in_policy = target_route is None or matches_route(
+        signature, target_route, current, strict=policy.strict
+    )
     plan = {
         "route": target_route.name if target_route else None,
         "why": why or "no route matches the goal's stage",
@@ -1208,7 +1310,7 @@ async def routing_status(
     """Read-only routing view of one goal chat."""
 
     try:
-        policy = load_routing_policy(environ)
+        policy = await active_policy(store, environ)
         problem = None
     except RoutingConfigError as exc:  # diagnostic-expected: returned as config_error
         policy, problem = None, str(exc)
@@ -1273,7 +1375,7 @@ async def run_goal_turn_on_fallback(
 
     store: NebulaStore = runtime.store
     try:
-        policy = load_routing_policy(environ)
+        policy = await active_policy(store, environ)
     except RoutingConfigError:  # diagnostic-expected: recorded at the next boundary
         return False
     if policy is None:

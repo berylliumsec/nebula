@@ -1,0 +1,343 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Copy, RotateCcw } from "lucide-react";
+import type { ApiClient } from "../api/client";
+import {
+  BUTLER_GOAL_MODELS_CHANGED_EVENT,
+  getButlerGoalModels,
+  routeGoalRuntime,
+  saveButlerGoalModels,
+  type ButlerGoalModels,
+  type CyberAccessProgram,
+  type GoalModelRow,
+  type GoalModelRuntime,
+  type GoalModelsGoal,
+} from "../api/butlerGoalModels";
+import { REASONING_EFFORTS, type HarnessProfile, type ProviderHealth } from "../api/types";
+import { logCaughtDiagnostic } from "../diagnostics/logger";
+import { useWorkspace } from "../state/WorkspaceContext";
+import { announceSettingsSaved } from "./SettingsSaveFeedback";
+import { Timestamp } from "./Timestamp";
+import styles from "./ButlerGoalModelsSettings.module.css";
+
+type Part = "main" | "subagents" | "fallback";
+type Rows = { default: GoalModelRow; stages: Record<string, GoalModelRow> };
+
+const CYBER_LABELS: Record<CyberAccessProgram, string> = {
+  standard: "Standard",
+  daybreakBlue: "Daybreak Blue",
+  daybreakRed: "Daybreak Red",
+};
+const WHEN_LABELS: Record<GoalModelsGoal["when"], string> = {
+  pinned: "Pinned",
+  after_running_turn: "After running turn",
+  next_check_in: "Next check-in",
+  next_turn: "Next turn",
+};
+const GOALS_SHOWN = 8;
+
+function key(label: string): string {
+  return label.trim().replace(/\s+/g, " ").toLocaleLowerCase();
+}
+
+function rowsFrom(data: ButlerGoalModels): Rows {
+  const stages: Record<string, GoalModelRow> = {};
+  for (const row of data.stages) stages[key(row.stage)] = { ...row };
+  return { default: { stage: "", ...(data.default ?? {}) }, stages };
+}
+
+function payload(rows: Rows, order: string[]): { default: GoalModelRow | null; stages: GoalModelRow[] } {
+  const clean = (row: GoalModelRow): GoalModelRow => ({
+    stage: row.stage,
+    main: row.main ?? null,
+    subagents: row.main ? row.subagents ?? null : null,
+    fallback: row.main?.backend === "harness" ? row.fallback ?? null : null,
+  });
+  return {
+    default: rows.default.main ? clean({ ...rows.default, stage: "" }) : null,
+    stages: order.map((label) => rows.stages[key(label)]).filter((row): row is GoalModelRow => Boolean(row?.main)).map(clean),
+  };
+}
+
+interface Choice {
+  value: string;
+  runtime: GoalModelRuntime;
+}
+
+function encode(runtime: Pick<GoalModelRuntime, "backend" | "profile_id" | "model">): string {
+  return `${runtime.backend}|${runtime.profile_id}|${runtime.model}`;
+}
+
+function harnessOption(harnesses: HarnessProfile[], runtime?: GoalModelRuntime | null) {
+  if (runtime?.backend !== "harness") return undefined;
+  return harnesses.find((item) => item.id === runtime.profile_id)?.modelOptions?.find((item) => item.model === runtime.model);
+}
+
+function effortsFor(harnesses: HarnessProfile[], runtime?: GoalModelRuntime | null): string[] {
+  if (!runtime) return [];
+  if (runtime.backend === "provider") return REASONING_EFFORTS.filter((item) => item !== "minimal");
+  return harnessOption(harnesses, runtime)?.reasoningEfforts.map((item) => item.id) ?? [];
+}
+
+function unavailable(runtime: GoalModelRuntime | null | undefined, harnesses: HarnessProfile[], providers: ProviderHealth[]): string | undefined {
+  if (!runtime) return undefined;
+  const profile = runtime.backend === "harness"
+    ? harnesses.find((item) => item.id === runtime.profile_id)
+    : providers.find((item) => item.id === runtime.profile_id);
+  if (!profile) return "This profile no longer exists. Goals keep their runtime until you pick another.";
+  if (profile.hold) return `${profile.name} is held. Goals keep their runtime until you pick another.`;
+  if (!profile.enabled) return `${profile.name} is disabled. Goals keep their runtime until you pick another.`;
+  if (profile.models.length && !profile.models.includes(runtime.model)) return `${profile.name} no longer offers ${runtime.model}.`;
+  return undefined;
+}
+
+function RuntimePicker({ id, label, value, empty, harnesses, providers, disabled, onChange }: {
+  id: string;
+  label: string;
+  value?: GoalModelRuntime | null;
+  empty: string;
+  harnesses: HarnessProfile[];
+  providers: ProviderHealth[];
+  disabled?: boolean;
+  onChange: (runtime: GoalModelRuntime | null) => void;
+}) {
+  const groups = useMemo(() => {
+    const ready = <T extends { enabled: boolean; hold?: unknown; models: string[] }>(items: T[]) => items.filter((item) => item.enabled && !item.hold && item.models.length);
+    return [
+      { kind: "Harness", items: ready(harnesses).map((profile) => ({ name: profile.name, choices: profile.models.map((model): Choice => {
+        const runtime: GoalModelRuntime = { backend: "harness", profile_id: profile.id, model };
+        return { value: encode(runtime), runtime };
+      }) })) },
+      { kind: "Provider", items: ready(providers).map((profile) => ({ name: profile.name, choices: profile.models.map((model): Choice => {
+        const runtime: GoalModelRuntime = { backend: "provider", profile_id: profile.id, model };
+        return { value: encode(runtime), runtime };
+      }) })) },
+    ];
+  }, [harnesses, providers]);
+  const current = value ? encode(value) : "";
+  const listed = groups.some((group) => group.items.some((item) => item.choices.some((choice) => choice.value === current)));
+  const efforts = effortsFor(harnesses, value);
+  const programs = harnessOption(harnesses, value)?.cyberAccessPrograms ?? [];
+  const warning = unavailable(value, harnesses, providers);
+  const pick = (encoded: string) => {
+    if (!encoded) { onChange(null); return; }
+    const [backend, profileId, ...model] = encoded.split("|");
+    const runtime: GoalModelRuntime = { backend: backend as GoalModelRuntime["backend"], profile_id: profileId, model: model.join("|") };
+    const option = harnessOption(harnesses, runtime);
+    runtime.effort = backend === "harness" ? option?.defaultReasoningEffort ?? null : value?.backend === "provider" ? value.effort ?? null : null;
+    onChange(runtime);
+  };
+  return <div className={styles.picker}>
+    <select id={id} aria-label={label} value={current} disabled={disabled} onChange={(event) => pick(event.target.value)}>
+      <option value="">{empty}</option>
+      {value && !listed && <option value={current}>{value.model} (unavailable)</option>}
+      {groups.flatMap((group) => group.items.map((item) => <optgroup key={`${group.kind}:${item.name}`} label={`${group.kind} · ${item.name}`}>
+        {item.choices.map((choice) => <option key={choice.value} value={choice.value}>{choice.runtime.model}</option>)}
+      </optgroup>))}
+    </select>
+    {value && efforts.length > 0 && <select aria-label={`${label} effort`} value={value.effort ?? ""} disabled={disabled} onChange={(event) => onChange({ ...value, effort: event.target.value || null })}>
+      <option value="">Default effort</option>
+      {efforts.map((effort) => <option key={effort} value={effort}>{effort}</option>)}
+    </select>}
+    {value && programs.length > 0 && <select aria-label={`${label} cyber access`} value={value.cyber_access_program ?? ""} disabled={disabled} onChange={(event) => onChange({ ...value, cyber_access_program: (event.target.value || null) as CyberAccessProgram | null })}>
+      <option value="">Automatic access</option>
+      {programs.map((program) => <option key={program} value={program}>{CYBER_LABELS[program]}</option>)}
+    </select>}
+    {warning && <p className={styles.warning} role="status">{warning}</p>}
+  </div>;
+}
+
+/**
+ * Settings → Automation → Goal models: a runtime per Work stage for goals.
+ * Saving changes nothing at once; Butler's next scheduled check-in applies
+ * it, and each goal moves at its next turn. Core owns every saved value.
+ */
+export function ButlerGoalModelsSettings({ api, previewMode = false }: { api?: ApiClient; previewMode?: boolean }) {
+  const { harnesses, providers } = useWorkspace();
+  const [data, setData] = useState<ButlerGoalModels>();
+  const [rows, setRows] = useState<Rows>({ default: { stage: "" }, stages: {} });
+  const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string>();
+  const [notice, setNotice] = useState<string>();
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [allGoals, setAllGoals] = useState(false);
+  const [pinning, setPinning] = useState<string>();
+
+  const load = useCallback((signal?: AbortSignal) => {
+    if (!api || previewMode) return Promise.resolve();
+    setLoading(true);
+    return getButlerGoalModels(api, signal)
+      .then((next) => {
+        if (signal?.aborted) return;
+        setData(next);
+        setRows(rowsFrom(next));
+        setError(undefined);
+      })
+      .catch((caught) => {
+        if (signal?.aborted) return;
+        void logCaughtDiagnostic("interface.butler_goal_models.load_failed", "Goal models could not be loaded.", caught, "butler");
+        setError(caught instanceof Error ? caught.message : "Could not load goal models.");
+      })
+      .finally(() => { if (!signal?.aborted) setLoading(false); });
+  }, [api, previewMode]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void load(controller.signal);
+    return () => controller.abort();
+  }, [load, refreshKey]);
+
+  useEffect(() => {
+    const refresh = () => setRefreshKey((current) => current + 1);
+    window.addEventListener(BUTLER_GOAL_MODELS_CHANGED_EVENT, refresh);
+    return () => window.removeEventListener(BUTLER_GOAL_MODELS_CHANGED_EVENT, refresh);
+  }, []);
+
+  const order = useMemo(() => {
+    const labels = (data?.stage_catalog ?? []).map((item) => item.label);
+    const known = new Set(labels.map(key));
+    for (const row of data?.stages ?? []) if (!known.has(key(row.stage))) { labels.push(row.stage); known.add(key(row.stage)); }
+    return labels;
+  }, [data]);
+  const catalog = useMemo(() => new Map((data?.stage_catalog ?? []).map((item) => [key(item.label), item])), [data]);
+  const dirty = Boolean(data) && JSON.stringify(payload(rows, order)) !== JSON.stringify(payload(rowsFrom(data!), order));
+  const editable = Boolean(api) && !previewMode && !loading && !saving && Boolean(data);
+
+  const update = (label: string | null, part: Part, runtime: GoalModelRuntime | null) => {
+    setNotice(undefined);
+    setRows((current) => {
+      if (label === null) return { ...current, default: { ...current.default, [part]: runtime } };
+      const existing = current.stages[key(label)] ?? { stage: label };
+      return { ...current, stages: { ...current.stages, [key(label)]: { ...existing, stage: existing.stage || label, [part]: runtime } } };
+    });
+  };
+
+  const save = async () => {
+    if (!api || !data) return;
+    setSaving(true);
+    setError(undefined);
+    try {
+      const next = await saveButlerGoalModels(api, payload(rows, order), data.revision);
+      setData(next);
+      setRows(rowsFrom(next));
+      setNotice("Saved. Butler applies it at its next check-in.");
+      announceSettingsSaved("Goal models saved");
+    } catch (caught) {
+      void logCaughtDiagnostic("interface.butler_goal_models.save_failed", "Goal models could not be saved.", caught, "butler");
+      setError(caught instanceof Error ? caught.message : "Could not save goal models.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const pin = async (goal: GoalModelsGoal) => {
+    if (!api) return;
+    setPinning(goal.session_id);
+    setError(undefined);
+    try {
+      await routeGoalRuntime(api, goal.session_id, goal.pinned ? "auto" : "release");
+      await load();
+    } catch (caught) {
+      void logCaughtDiagnostic("interface.butler_goal_models.pin_failed", "A goal could not be pinned or unpinned.", caught, "butler");
+      setError(caught instanceof Error ? `${goal.title}: ${caught.message}` : "Could not change the goal's pin.");
+    } finally {
+      setPinning(undefined);
+    }
+  };
+
+  const copyTemplate = () => {
+    if (!data) return;
+    void navigator.clipboard?.writeText(data.template).then(() => setNotice("Template copied."), () => setNotice(`Copy ${data.template} into BUTLER.md.`));
+  };
+
+  const renderRow = (label: string | null) => {
+    const row = label === null ? rows.default : rows.stages[key(label)];
+    const name = label ?? "Any stage";
+    const idBase = `goal-models-${label === null ? "default" : key(label).replace(/[^a-z0-9]+/g, "-")}`;
+    const stage = label === null ? undefined : catalog.get(key(label));
+    const inherits = label !== null && !row?.main;
+    return <div className={styles.row} role="row" key={idBase} data-stage={name}>
+      <div className={styles.stage} role="rowheader">
+        <strong>{name}</strong>
+        <small>{label === null ? "Default, and every new goal" : stage ? `${stage.goals} ${stage.goals === 1 ? "goal" : "goals"} · ${stage.projects} ${stage.projects === 1 ? "project" : "projects"}` : "Not in any project's Work stages"}</small>
+      </div>
+      <div role="cell" className={styles.cell}>
+        <span className={styles.cellLabel}>Main agent</span>
+        <RuntimePicker id={`${idBase}-main`} label={`${name} main agent`} value={row?.main} empty={label === null ? "Not set (goals keep theirs)" : "Use Any stage"} harnesses={harnesses} providers={providers} disabled={!editable} onChange={(runtime) => update(label, "main", runtime)} />
+      </div>
+      <div role="cell" className={styles.cell}>
+        <span className={styles.cellLabel}>Subagents</span>
+        {inherits ? <span className={styles.muted}>Use Any stage</span> : <RuntimePicker id={`${idBase}-subagents`} label={`${name} subagents`} value={row?.subagents} empty="Same as main agent" harnesses={harnesses} providers={providers} disabled={!editable || !row?.main} onChange={(runtime) => update(label, "subagents", runtime)} />}
+      </div>
+      <div role="cell" className={styles.cell}>
+        <span className={styles.cellLabel}>If rate-limited</span>
+        {inherits ? <span className={styles.muted}>Use Any stage</span> : row?.main?.backend !== "harness" ? <span className={styles.muted}>{row?.main ? "Harness only" : "None"}</span> : <RuntimePicker id={`${idBase}-fallback`} label={`${name} when rate-limited`} value={row?.fallback} empty="None" harnesses={harnesses} providers={providers} disabled={!editable} onChange={(runtime) => update(label, "fallback", runtime)} />}
+      </div>
+    </div>;
+  };
+
+  const goals = data?.goals ?? [];
+  const shownGoals = allGoals ? goals : goals.slice(0, GOALS_SHOWN);
+
+  return <section className="settings-section" id="butler-goal-models-settings" aria-labelledby="butler-goal-models-title">
+    <div className="section-heading">
+      <div>
+        <h2 id="butler-goal-models-title">Goal models</h2>
+        <p>The runtime each goal runs on, by its Work stage. Butler applies a change at its next check-in; each goal switches after its running turn.</p>
+      </div>
+      <div className={styles.actions}>
+        <button type="button" className="icon-button subtle" disabled={!dirty || saving} onClick={() => data && setRows(rowsFrom(data))} aria-label="Discard goal model changes" title="Discard changes"><RotateCcw size={16} aria-hidden="true" /></button>
+        <button type="button" className="button primary" disabled={!dirty || !editable} onClick={() => void save()}>{saving ? "Saving…" : "Save"}</button>
+      </div>
+    </div>
+    {error && <p className="form-error" role="alert">{error}</p>}
+    {notice && <p className="setup-footnote" role="status">{notice}</p>}
+    {loading && !data && <p className="setup-footnote">Reading goal models…</p>}
+    {data && <>
+      {data.environment_policy && <p className={styles.warning} role="status">Core's service environment sets goal routing (NEBULA_GOAL_RUNTIME_ROUTING), so it wins over these rows until it is turned off.</p>}
+      <p className={styles.status} aria-live="polite">
+        {data.pending_apply
+          ? <>Saved <Timestamp value={data.saved_at} /> · applies at Butler's next check-in{data.next_check_at ? <> (<Timestamp value={data.next_check_at} />)</> : null}</>
+          : data.applied_at ? <>Applied at check-in <Timestamp value={data.applied_at} /></> : <>Not set. Goals keep the runtime they start on.</>}
+        {" · "}{data.counts.off_model} {data.counts.off_model === 1 ? "goal" : "goals"} off their model · {data.counts.pinned} pinned
+      </p>
+      <div className={styles.table} role="table" aria-label="Goal models by Work stage">
+        <div className={`${styles.row} ${styles.header}`} role="row">
+          <span role="columnheader">Stage</span><span role="columnheader">Main agent</span><span role="columnheader">Subagents</span><span role="columnheader">If rate-limited</span>
+        </div>
+        {renderRow(null)}
+        {order.map((label) => renderRow(label))}
+        {!order.length && <p className={styles.empty}>No project has Work stages yet. Every goal uses Any stage; add stages on the Work page.</p>}
+      </div>
+      {goals.length > 0 && <div className={styles.goals}>
+        <h3>Goals not on their stage's model <span className={styles.count}>{goals.length}</span></h3>
+        <ul>
+          {shownGoals.map((goal) => <li key={goal.session_id}>
+            <div>
+              <strong>{goal.title}</strong>
+              <small>{goal.project_name} · {goal.stage ?? "Any stage"} · {goal.from} → {goal.to}</small>
+            </div>
+            <span className={styles.when} data-when={goal.when}>{WHEN_LABELS[goal.when]}</span>
+            <button type="button" className="button quiet" disabled={pinning === goal.session_id || !api || previewMode} onClick={() => void pin(goal)} aria-label={goal.pinned ? `Unpin ${goal.title}` : `Pin ${goal.title} to its current model`} title={goal.pinned ? "Unpin: follow its stage" : "Pin to its current model"}>
+              {goal.pinned ? "Unpin" : "Pin"}
+            </button>
+          </li>)}
+        </ul>
+        {goals.length > GOALS_SHOWN && <button type="button" className="button quiet" onClick={() => setAllGoals((current) => !current)}>{allGoals ? "Show fewer" : `Show all ${goals.length}`}</button>}
+      </div>}
+      <div className={styles.template}>
+        <h3>In BUTLER.md</h3>
+        <p>Put this line where BUTLER.md lists models; Core fills it from the applied rows.</p>
+        <div className={styles.code}>
+          <code>{data.template}</code>
+          <button type="button" className="icon-button subtle" onClick={copyTemplate} aria-label="Copy BUTLER.md template" title="Copy"><Copy size={16} aria-hidden="true" /></button>
+        </div>
+        {data.template_in_butler_md !== null && <p className={styles.found} data-found={data.template_in_butler_md}>{data.template_in_butler_md ? "Found in BUTLER.md" : "Not in BUTLER.md yet"}</p>}
+        <details>
+          <summary>What Butler sees</summary>
+          <pre>{data.preview}</pre>
+        </details>
+      </div>
+    </>}
+  </section>;
+}

@@ -19,6 +19,7 @@ export type SettingClientAction =
   | { kind: "runtime_settings_refresh"; projectId: string; resource: "web-search" | "setup" | "automation-runtime" }
   | { kind: "post_tool_refresh"; projectId: string }
   | { kind: "butler_interval_refresh"; projectId: string }
+  | { kind: "butler_goal_models_refresh"; projectId: string }
   | { kind: "host_cpu_budget_refresh"; projectId: string }
   | { kind: "host_pressure_refresh"; projectId: string }
   | { kind: "open_setting"; setting: SettingCatalogEntry }
@@ -207,6 +208,11 @@ export function settingClientAction(event: ChatStreamEvent, projectId?: string):
         && operation === "nebula.settings.api_request" && receipt.read_back === true
         && value.kind === "butler_interval_refresh") {
       return {kind: "butler_interval_refresh", projectId};
+    }
+    if (projectAction && typeof projectId === "string" && value.project_id === projectId
+        && operation === "nebula.settings.api_request" && receipt.read_back === true
+        && value.kind === "butler_goal_models_refresh") {
+      return {kind: "butler_goal_models_refresh", projectId};
     }
     if (projectAction && typeof projectId === "string" && value.project_id === projectId
         && operation === "nebula.settings.api_request" && receipt.read_back === true

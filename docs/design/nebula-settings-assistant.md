@@ -752,6 +752,23 @@ to"), and Butler can read and change the same choice with
 `butler-check-interval` PUT body with the current revision. A chosen chat that
 is deleted or archived falls back to the next default, and Settings shows the
 last fallback and its reason.
+Settings → Automation → Goal models assigns the runtime goals run on by Work
+stage: one row per stage label the projects define, plus Any stage for goals
+whose stage has no row, goals without a stage, and new goals Butler starts.
+Each row picks a main agent, optional subagents (otherwise the main runtime)
+and, for a harness, a runtime to use while it is rate-limited, from the
+configured harness and provider profiles and the models, efforts and cyber
+access each advertises. Saving changes nothing at once: Butler's next
+scheduled check-in applies the saved rows, and each unpinned goal then moves
+to its stage's runtime after its running turn. A goal changed by hand stays
+pinned; Pin and Unpin in the section's off-model list do the same through
+`POST /chat/sessions/{id}/goal/runtime-route` (`release`, `auto`).
+Interactive Butler can discover `butler-goal-models`, read
+`GET /api/v1/butler/goal-models`, and save rows with the current revision in
+the `PUT` body; Core readback confirms the saved rows. `{{nebula.goal_models}}`
+in BUTLER.md is replaced with the applied rows each time Core gives BUTLER.md
+to Butler. When `NEBULA_GOAL_RUNTIME_ROUTING_ENABLED` is on, the service
+environment's policy wins and the section says so.
 The Nebula-wide check chat contains a Core goal for that check. Its standing
 prompt is the pinned BUTLER.md plus a short tool and roster frame. If Butler
 ends a turn without completing the goal, the same check continues in another

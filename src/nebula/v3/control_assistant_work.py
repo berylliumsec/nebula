@@ -1545,8 +1545,15 @@ class ControlAssistantWork:
         patch = ChatAssistantConfigPatch.model_validate(arguments.get("settings"))
         current = await chat_assistant_config(self.store, session)
         chosen = patch.model_dump(exclude_unset=True, mode="json")
-        if _RUNTIME_SETTINGS & chosen.keys() and await self._is_goal_chat(session):
-            # A goal Butler moves to Codex runs only on the pinned route.
+        from .butler_goal_models import applied_policy
+
+        if (
+            _RUNTIME_SETTINGS & chosen.keys()
+            and await self._is_goal_chat(session)
+            and await applied_policy(self.store) is None
+        ):
+            # A goal Butler moves to Codex runs only on the pinned route,
+            # unless the operator's Goal models setting chooses runtimes.
             routed = await self.butler_codex_route({**current, **chosen})
             chosen.update(
                 {
@@ -2481,8 +2488,35 @@ class ControlAssistantWork:
         self, project_id: str, arguments: dict[str, Any], **extra: Any
     ) -> GoalConversationCreate:
         (await self._project(project_id))
+        from .butler_goal_models import default_goal_runtime
+
+        configured = await default_goal_runtime(self.store)
         if {"backend", "profile_id", "model"} & arguments.keys():
             backend, profile_id, model = await self._runtime(arguments)
+        elif configured is not None:
+            # The operator's Goal models setting: a new goal starts on its
+            # default row; routing moves it to its stage's row later.
+            backend, profile_id, model = (
+                configured.backend,
+                configured.profile_id,
+                configured.model,
+            )
+            arguments = {
+                **arguments,
+                **(
+                    {
+                        "harness_reasoning_effort": arguments.get(
+                            "harness_reasoning_effort"
+                        )
+                        or configured.effort
+                    }
+                    if configured.backend == "harness"
+                    else {
+                        "reasoning_effort": arguments.get("reasoning_effort")
+                        or configured.effort
+                    }
+                ),
+            }
         else:
             preferred = arguments.get("preferred_harness_id")
             requested_effort = arguments.get("harness_reasoning_effort")
@@ -2496,14 +2530,25 @@ class ControlAssistantWork:
                 )
             ).id
             backend, model = "harness", BUTLER_GOAL_MODEL
-        runtime = await self.butler_codex_route(
-            {
-                "backend": backend,
-                "profile_id": profile_id,
-                "model": model,
-                "harness_reasoning_effort": arguments.get("harness_reasoning_effort"),
-                "harness_cyber_access_program": None,
-            }
+        selected = {
+            "backend": backend,
+            "profile_id": profile_id,
+            "model": model,
+            "harness_reasoning_effort": arguments.get("harness_reasoning_effort"),
+            "harness_cyber_access_program": (
+                configured.cyber_access_program
+                if configured is not None
+                and (configured.backend, configured.profile_id, configured.model)
+                == (backend, profile_id, model)
+                else None
+            ),
+        }
+        # With Goal models applied the operator's rows choose every runtime;
+        # otherwise a Codex goal keeps Core's built-in route.
+        runtime = (
+            selected
+            if configured is not None
+            else await self.butler_codex_route(selected)
         )
         allow_subagents = arguments.get("allow_subagents") is True
         fields = {

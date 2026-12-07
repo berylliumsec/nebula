@@ -89,6 +89,16 @@ def test_product_help_finds_scheduled_check_goal_and_overlap_rule(monkeypatch):
     assert "/settings#butler-instructions-settings" in text
 
 
+def test_product_help_finds_goal_models_by_work_stage(monkeypatch):
+    monkeypatch.setattr("nebula.v3.product_knowledge._dense_query", lambda _: None)
+    matches = search_product_knowledge(
+        "Which model do goals use at each Work stage goal models BUTLER.md template"
+    )
+    text = "\n".join(str(item["text"]) for item in matches).lower()
+    assert "/settings#butler-goal-models-settings" in text
+    assert "{{nebula.goal_models}}" in text
+
+
 def test_product_help_explains_butler_supervisor_powers(monkeypatch):
     monkeypatch.setattr("nebula.v3.product_knowledge._dense_query", lambda _: None)
     matches = search_product_knowledge(

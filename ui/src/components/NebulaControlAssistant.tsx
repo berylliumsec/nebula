@@ -6,6 +6,7 @@ import remarkGfm from "remark-gfm";
 import { createPortal } from "react-dom";
 import { defaultModelRuntime } from "../api/runtimeDefaults";
 import {BUTLER_INTERVAL_CHANGED_EVENT} from "../api/butlerInstructions";
+import {BUTLER_GOAL_MODELS_CHANGED_EVENT} from "../api/butlerGoalModels";
 import {HOST_PRESSURE_CHANGED} from "../api/hostPressure";
 import {HOST_CPU_BUDGET_CHANGED} from "../api/hostCpuBudget";
 import {notifyRuntimeSettingsChanged} from "../api/runtimeSettingsEvents";
@@ -2026,6 +2027,10 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
     if (action.kind === "butler_interval_refresh") {
       window.dispatchEvent(new Event(BUTLER_INTERVAL_CHANGED_EVENT));
       return "Core confirmed the Butler check interval. Its Settings control has been asked to refresh.";
+    }
+    if (action.kind === "butler_goal_models_refresh") {
+      window.dispatchEvent(new Event(BUTLER_GOAL_MODELS_CHANGED_EVENT));
+      return "Core confirmed the goal models. Butler applies them at its next check-in; Settings has been asked to refresh.";
     }
     if (action.kind === "host_pressure_refresh") {
       window.dispatchEvent(new Event(HOST_PRESSURE_CHANGED));

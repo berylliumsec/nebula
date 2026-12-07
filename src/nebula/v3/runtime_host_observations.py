@@ -45,6 +45,8 @@ HOST_OBSERVATION_ROUTES = {
     ("PUT", "/api/v1/butler/instructions"),
     ("GET", "/api/v1/butler/check-interval"),
     ("PUT", "/api/v1/butler/check-interval"),
+    ("GET", "/api/v1/butler/goal-models"),
+    ("PUT", "/api/v1/butler/goal-models"),
     ("GET", "/api/v1/automation/runtime"),
     ("POST", "/api/v1/automation/runtime/prepare"),
     ("GET", "/api/v1/vpn-profiles"),
