@@ -54,11 +54,11 @@ export const settingCatalog: SettingCatalogEntry[] = [
   {
     id: "settings.butler-goal-models",
     label: "Butler goal models by Work stage",
-    description: "Choose the provider or harness model, effort and rate-limit fallback goals run on at each Work stage; Butler's next check-in applies changes and goals switch after their running turn",
+    description: "Choose the provider or harness models, in order of preference, plus effort and rate-limit fallback, that goals may run on at each Work stage; Butler moves goals between a stage's models by quota, applies changes at its next check-in, and goals switch after their running turn",
     category: "Automation",
     scope: "Workspace",
     target: "butler-goal-models-settings",
-    keywords: ["butler", "goal models", "goal model", "stage", "work stage", "stages", "model per stage", "assign model", "route", "routing", "runtime routing", "goal runtime", "harness", "provider", "effort", "fallback", "rate limit", "pin goal", "unpin goal", "butler.md", "template", "nebula.goal_models", "check-in", "switch goals"],
+    keywords: ["butler", "goal models", "goal model", "stage", "work stage", "stages", "model per stage", "several models", "multiple models", "quota", "credits", "assign model", "route", "routing", "runtime routing", "goal runtime", "harness", "provider", "effort", "fallback", "rate limit", "pin goal", "unpin goal", "butler.md", "template", "nebula.goal_models", "check-in", "switch goals"],
   },
   {
     id: "settings.butler-effort",

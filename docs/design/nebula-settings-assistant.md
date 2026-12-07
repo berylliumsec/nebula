@@ -760,8 +760,11 @@ and, for a harness, a runtime to use while it is rate-limited, from the
 configured harness and provider profiles and the models, efforts and cyber
 access each advertises. Saving changes nothing at once: Butler's next
 scheduled check-in applies the saved rows, and each unpinned goal then moves
-to its stage's runtime after its running turn. A goal changed by hand stays
-pinned; Pin and Unpin in the section's off-model list do the same through
+to its stage's runtime after its running turn. A row may list several
+models, first preferred (`alternatives` in the row): a goal on any of them
+stays there, so Butler moves goals between them by quota and credits, and a
+goal on none of them moves to the first. A goal moved to a model its stage
+does not list stays pinned until it is back on a listed model; Pin and Unpin in the section's off-model list do the same through
 `POST /chat/sessions/{id}/goal/runtime-route` (`release`, `auto`).
 Interactive Butler can discover `butler-goal-models`, read
 `GET /api/v1/butler/goal-models`, and save rows with the current revision in

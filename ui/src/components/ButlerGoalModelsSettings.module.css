@@ -73,6 +73,40 @@
   flex: 1 1 160px;
 }
 
+.models {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0 0 6px;
+  padding: 0;
+  list-style: none;
+}
+
+.models li {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.models li > div {
+  flex: 1;
+}
+
+.rank {
+  flex: none;
+  min-width: 14px;
+  padding-top: 9px;
+  color: var(--muted);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  text-align: right;
+}
+
+.add {
+  margin-bottom: 4px;
+}
+
 .warning {
   flex-basis: 100%;
   margin: 2px 0 0;

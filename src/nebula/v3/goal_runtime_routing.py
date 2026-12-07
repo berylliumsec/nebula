@@ -184,6 +184,10 @@ class Route(_Strict):
     main: RouteMain
     subagents: RouteSubagents | None = None
     fallback: str | None = Field(default=None, pattern=_ROUTE_NAME)
+    # Other routes a goal of this route's stages may also run on. A goal on
+    # any of them is in policy; one on none moves to this route (the first
+    # choice). The Goal models setting lists them per stage row.
+    alternatives: list[str] = Field(default_factory=list, max_length=7)
     fallback_cooldown_seconds: int = Field(
         default=DEFAULT_COOLDOWN_SECONDS, ge=0, le=86_400
     )
@@ -227,6 +231,11 @@ class RoutingPolicy(_Strict):
                 route.fallback not in names or route.fallback == route.name
             ):
                 raise ValueError(f"route {route.name} names an unknown fallback")
+            for other in route.alternatives:
+                if other not in names or other == route.name:
+                    raise ValueError(
+                        f"route {route.name} names an unknown alternative {other}"
+                    )
         if self.promotion is not None and self.promotion.route not in names:
             raise ValueError("the promotion rule names an unknown route")
         if self.default_route is not None and self.default_route not in names:
@@ -245,6 +254,34 @@ class RoutingPolicy(_Strict):
 
     def default(self) -> Route | None:
         return self.route(self.default_route)
+
+    def group(self, route: Route) -> list[Route]:
+        """The route and its alternatives, first choice first."""
+
+        return [route, *(r for n in route.alternatives if (r := self.route(n)))]
+
+    def matching(
+        self,
+        route: Route,
+        signature: Mapping[str, Any],
+        config: Mapping[str, Any] | None = None,
+        *,
+        main_only: bool = False,
+    ) -> Route | None:
+        """The route of ``route``'s group the runtime is already on, if any.
+
+        ``main_only`` ignores subagents: a goal someone moved to one of the
+        stage's models keeps the subagents they chose.
+        """
+
+        def on(item: Route) -> bool:
+            if main_only:
+                item = item.model_copy(update={"subagents": None})
+                signature_ = {**signature, "subagent": None}
+                return matches_route(signature_, item, config, strict=self.strict)
+            return matches_route(signature, item, config, strict=self.strict)
+
+        return next((item for item in self.group(route) if on(item)), None)
 
     def in_scope(self, project: Engagement, session_id: str, goal_id: str) -> bool:
         projects = set(self.projects)
@@ -927,11 +964,48 @@ async def evaluate_goal_runtime_route(
     if not policy.in_scope(project, session.id, goal.id):
         return None
     state = dict(session.metadata.get(ROUTING_KEY) or {})
-    if state.get("released"):
+    if state.get("released") and state.get("release_kind") != "hand":
         return {"outcome": "released"}
     now = now or utc_now()
     current, pending = await effective_config(store, session)
     signature = config_signature(current)
+    if state.get("released"):
+        # A goal moved off its stage's models (by Butler for capacity, or by
+        # hand) is pinned there; once it is back on one of them it follows
+        # the setting again.
+        route, _reason = await desired_route(store, policy, session, goal, state, now)
+        back = (
+            policy.matching(route, signature, current, main_only=True) if route else None
+        )
+        if pending == "needs_review" or back is None:
+            return {"outcome": "released"}
+
+        def unpin(updated: dict[str, Any]) -> dict[str, Any]:
+            updated.update(
+                owned=True,
+                released=False,
+                release_kind=None,
+                applied=signature,
+                route=back.name,
+                status="in_policy",
+                deferred=None,
+            )
+            return updated
+
+        await _record(
+            store,
+            session,
+            goal,
+            unpin,
+            {
+                "action": "unpinned",
+                "route": back.name,
+                "to": describe(signature),
+                "reason": "the goal is back on one of its stage's models",
+                "actor": "core",
+            },
+        )
+        return {"outcome": "in_policy", "route": back.name}
     if pending == "needs_review":
         return await _note_status(
             store,
@@ -946,6 +1020,41 @@ async def evaluate_goal_runtime_route(
     route, reason = await desired_route(store, policy, session, goal, state, now)
     owned = state.get("owned") is True
     applied = state.get("applied")
+    matched = policy.matching(route, signature, current) if route else None
+    if matched is None and route and policy.adopt and owned and applied == signature:
+        # Core already accepted this runtime (a move between the stage's
+        # models keeps the subagents chosen with it).
+        matched = policy.matching(route, signature, current, main_only=True)
+    moved = (
+        policy.matching(route, signature, current, main_only=True)
+        if route and policy.adopt and owned and isinstance(applied, dict) and signature != applied
+        else None
+    )
+    if moved is not None:
+        matched = moved
+        # Moved to another of the stage's models (Butler balancing quota or
+        # credits): still in policy, and nothing is pinned.
+        def follow(updated: dict[str, Any]) -> dict[str, Any]:
+            updated.update(
+                applied=signature, route=matched.name, status="in_policy", deferred=None
+            )
+            return updated
+
+        await _record(
+            store,
+            session,
+            goal,
+            follow,
+            {
+                "action": "in_policy",
+                "route": matched.name,
+                "from": describe(applied),
+                "to": describe(signature),
+                "reason": "moved to another of its stage's models",
+                "actor": "core",
+            },
+        )
+        return {"outcome": "in_policy", "route": matched.name}
     if owned and isinstance(applied, dict) and signature != applied:
         # Someone changed the runtime by hand: theirs wins until an explicit
         # route action takes the goal back. Under an adopting policy the goal
@@ -953,7 +1062,7 @@ async def evaluate_goal_runtime_route(
         def release(updated: dict[str, Any]) -> dict[str, Any]:
             updated.update(owned=False, status="out_of_policy", applied=None)
             if policy.adopt:
-                updated.update(released=True, status="released")
+                updated.update(released=True, release_kind="hand", status="released")
             return updated
 
         await _record(
@@ -967,8 +1076,8 @@ async def evaluate_goal_runtime_route(
                 "from": describe(applied),
                 "to": describe(signature),
                 "reason": (
-                    "the runtime was changed by hand; the goal is pinned to it "
-                    "until it is unpinned"
+                    "the runtime was changed off its stage's models; the goal is "
+                    "pinned to it until it returns to one of them or is unpinned"
                     if policy.adopt
                     else "the runtime was changed outside routing; routing leaves it "
                     "until an operator or Butler route action"
@@ -980,8 +1089,8 @@ async def evaluate_goal_runtime_route(
     if route is None:
         return {"outcome": "no_route"}
     if not owned:
-        if matches_route(signature, route, current, strict=policy.strict):
-            return await _adopt(store, session, goal, route, signature, reason)
+        if matched is not None:
+            return await _adopt(store, session, goal, matched, signature, reason)
         if policy.adopt:
             # The operator's Goal models setting owns every unpinned goal.
             owned = True
@@ -997,7 +1106,8 @@ async def evaluate_goal_runtime_route(
                 f"{reason} selects {route.name}, but the goal's runtime "
                 f"{describe(signature)} was chosen outside routing; it is left as is",
             )
-    if matches_route(signature, route, current, strict=policy.strict):
+    if matched is not None:
+        route = matched
         if state.get("route") != route.name or state.get("status") not in {
             "routed",
             "in_policy",
@@ -1205,6 +1315,7 @@ async def route_goal_runtime(
             updated.update(
                 owned=False,
                 released=True,
+                release_kind="operator",
                 override=None,
                 applied=None,
                 status="released",
@@ -1237,6 +1348,8 @@ async def route_goal_runtime(
         await check_route_ready(store, target_route, state=state)
     switcher = store.runtime_switch_service
     busy = await switcher.reason(session) if switcher is not None else None
+    if target_route is not None and planned["override"] is None:
+        target_route = policy.matching(target_route, signature, current) or target_route
     in_policy = target_route is None or matches_route(
         signature, target_route, current, strict=policy.strict
     )
@@ -1260,6 +1373,7 @@ async def route_goal_runtime(
             override=planned["override"],
             owned=True,
             released=False,
+            release_kind=None,
             applied=signature,
             route=target_route.name if target_route else None,
             status="in_policy",
@@ -1293,7 +1407,7 @@ async def route_goal_runtime(
         reason=f"{reason} ({plan['why']})",
         actor=actor,
         action="routed",
-        extra_state={"override": planned["override"], "released": False, "noted": None},
+        extra_state={"override": planned["override"], "released": False, "release_kind": None, "noted": None},
     )
     return {
         "outcome": (saved.metadata.get(ROUTING_KEY) or {}).get("status", "routed"),

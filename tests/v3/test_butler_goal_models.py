@@ -177,3 +177,117 @@ async def test_butler_md_template_is_filled_from_applied_rows(tmp_path):
         assert await expand_goal_models(env.store, "No template.") == "No template."
     finally:
         await env.close()
+
+
+BULK_ANY_EFFORT = {"backend": "provider", "profile_id": "bulk", "model": BULK_MODEL}
+
+
+async def _manual_provider(env, session: ChatSession) -> ChatSession:
+    from nebula.v3.chat_assistant_config import (
+        ChatAssistantConfigPatch,
+        update_chat_assistant_config,
+    )
+
+    return await update_chat_assistant_config(
+        env.store,
+        session,
+        ChatAssistantConfigPatch(
+            backend=ChatBackend.PROVIDER, profile_id="bulk", model=BULK_MODEL
+        ),
+        expected_revision=session.revision,
+        workspace_resolver=lambda _: env.tmp_path,
+    )
+
+
+async def _save_apply(env, tmp_path, stages):
+    revision = (await goal_models_snapshot(env.store, tmp_path))["revision"]
+    await save_goal_models(
+        env.store,
+        tmp_path,
+        GoalModelsUpdate.model_validate(
+            {"default": None, "stages": stages, "expected_revision": revision}
+        ),
+    )
+    await apply_saved_goal_models(env.store)
+
+
+async def test_a_stage_with_several_models_leaves_goals_on_any_of_them(tmp_path):
+    env = await _env(tmp_path)
+    try:
+        session = await _provider_goal(env)
+        await _stage(env, session, "validation")
+        await _save_apply(
+            env,
+            tmp_path,
+            [{"stage": "Validation", "main": HARNESS, "alternatives": [BULK_ANY_EFFORT]}],
+        )
+        # The goal is on the second listed model: it stays there.
+        assert (await _evaluate(env, session))["outcome"] == "in_policy"
+        assert (await env.store.get(ChatSession, session.id)).backend == ChatBackend.PROVIDER
+        view = await goal_models_snapshot(env.store, tmp_path)
+        assert view["goals"] == []
+        assert view["stage_catalog"][1]["on_models"] == [
+            {"label": f"Bulk provider / {BULK_MODEL}", "goals": 1}
+        ]
+
+        # Butler moves it to the first model for quota: still in policy, not pinned.
+        moved = await _manual_harness(env, await env.store.get(ChatSession, session.id))
+        assert (await _evaluate(env, moved))["outcome"] == "in_policy"
+        assert not _state(await env.store.get(ChatSession, session.id)).get("released")
+
+        # A model the stage no longer lists pins the goal ...
+        await _save_apply(env, tmp_path, [{"stage": "Validation", "main": HARNESS}])
+        off = await _manual_provider(env, await env.store.get(ChatSession, session.id))
+        assert (await _evaluate(env, off))["outcome"] == "out_of_policy"
+        assert _state(await env.store.get(ChatSession, session.id))["released"] is True
+        assert (await _evaluate(env, off))["outcome"] == "released"
+        # ... until it is back on a listed model, which unpins it.
+        back = await _manual_harness(env, await env.store.get(ChatSession, session.id))
+        assert (await _evaluate(env, back))["outcome"] == "in_policy"
+        state = _state(await env.store.get(ChatSession, session.id))
+        assert not state.get("released") and state["owned"] is True
+
+        # The operator's own pin never lifts by itself.
+        await routing.route_goal_runtime(
+            env.store, session.id, route="release", reason="Pin", actor="operator"
+        )
+        assert (await _evaluate(env, back))["outcome"] == "released"
+    finally:
+        await env.close()
+
+
+async def test_a_goal_on_none_of_the_listed_models_moves_to_the_first(tmp_path):
+    env = await _env(tmp_path)
+    try:
+        session = await _provider_goal(env)
+        await _stage(env, session, "validation")
+        await _save_apply(
+            env,
+            tmp_path,
+            [{"stage": "Validation", "main": HARNESS, "alternatives": [HARNESS]}],
+        )
+    except GoalModelsError as exc:
+        assert "listed twice" in str(exc)
+    else:
+        raise AssertionError("a model listed twice in one row was saved")
+    try:
+        view = await goal_models_snapshot(env.store, tmp_path)
+        await save_goal_models(
+            env.store,
+            tmp_path,
+            GoalModelsUpdate.model_validate(
+                {
+                    "default": None,
+                    "stages": [{"stage": "Validation", "main": HARNESS, "alternatives": [PROVIDER]}],
+                    "expected_revision": view["revision"],
+                }
+            ),
+        )
+        await apply_saved_goal_models(env.store)
+        # The goal's provider effort differs from the listed one: first model.
+        switched = await env.chat.runtime_switcher.settle(session.id)
+        assert switched is not None and switched.backend == ChatBackend.HARNESS
+        filled = await expand_goal_models(env.store, "{{nebula.goal_models}}")
+        assert f"- Validation: Claude fixture / {HARNESS_MODEL}, or Bulk provider / {BULK_MODEL}, high effort" in filled
+    finally:
+        await env.close()

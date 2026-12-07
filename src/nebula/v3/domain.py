@@ -4048,11 +4048,14 @@ class GoalModelRow(NebulaModel):
 
     ``main`` unset follows the default row; ``subagents`` unset runs a goal's
     subagents on its main runtime; ``fallback`` is used while the main harness
-    is rate-limited.
+    is rate-limited. ``alternatives`` are further models the stage's goals may
+    run on: a goal on ``main`` or any alternative stays there (Butler moves
+    goals between them by quota and credits), and one on none moves to ``main``.
     """
 
     stage: str = Field(default="", max_length=120)
     main: GoalModelRuntime | None = None
+    alternatives: list[GoalModelRuntime] = Field(default_factory=list, max_length=7)
     subagents: GoalModelRuntime | None = None
     fallback: GoalModelRuntime | None = None
 
