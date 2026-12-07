@@ -2691,3 +2691,73 @@ async def test_saved_settings_naming_both_subagent_runtimes_follow_the_chat_choi
     )
     assert on_provider["subagent_provider_id"] == "old-provider"
     assert on_provider["subagent_harness_profile_id"] is None
+
+
+async def test_chat_stream_conflict_reference_is_recorded_as_an_error(
+    tmp_path, monkeypatch
+):
+    """A conflict that ends a chat stream shows a reference Diagnostics can find."""
+
+    from nebula.v3 import diagnostic_sensitive, diagnostics
+    from nebula.v3.storage import RevisionConflict
+
+    monkeypatch.setattr(diagnostic_sensitive.keyring, "get_keyring", lambda: None)
+    diagnostic_dir = tmp_path / "diagnostics"
+    diagnostic_dir.mkdir()
+    (diagnostic_dir / "diagnostics-settings.json").write_text(
+        json.dumps(
+            {
+                "schema": diagnostics.SETTINGS_SCHEMA,
+                "global_level": "error",
+                "feature_levels": {},
+                "sensitive_detail_capture": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    manager = diagnostics.DiagnosticManager(diagnostic_dir, watch_settings=False)
+    monkeypatch.setattr(diagnostics, "_manager", manager)
+
+    async def conflicting_stream(*_args, **_kwargs):
+        raise RevisionConflict("chat turn revision changed: expected 4, found 5")
+        yield  # pragma: no cover - makes this an async generator
+
+    monkeypatch.setattr(ChatService, "stream", conflicting_stream)
+    monkeypatch.setattr(ChatService, "follow_provider_turn", conflicting_stream)
+
+    store = NebulaStore(tmp_path / "conflict-stream.db")
+    engagement = await store.create(Engagement(name="Conflict reference"))
+    profile = await store.create(
+        ProviderProfile(
+            id="provider-conflict",
+            name="Conflict provider",
+            provider_type="openrouter",
+            endpoint="https://openrouter.ai/api/v1",
+            is_local=False,
+            model_allowlist=["model-a"],
+            capabilities={"streaming": True},
+            privacy={"permits_sensitive_data": True},
+        )
+    )
+    client = TestClient(create_app(store, auth_token="test-token"))
+
+    response = await client.post(
+        "/api/v1/chat/completions",
+        headers=_auth(),
+        json={
+            "engagement_id": engagement.id,
+            "provider_id": profile.id,
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stream": True,
+        },
+    )
+
+    assert response.status_code == 200
+    [frame] = [
+        json.loads(line.removeprefix("data: "))
+        for line in response.text.splitlines()
+        if line.startswith("data: ") and '"type":"error"' in line
+    ]
+    assert frame["code"] == "chat_stream_failed"
+    assert frame["error_id"].startswith("err_")
+    assert manager.incident(frame["error_id"]) is not None

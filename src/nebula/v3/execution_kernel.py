@@ -1886,6 +1886,9 @@ def create_execution_kernel(
                 execution_id=execution_id,
                 run_id=run_id,
                 metadata={"code": code},
+                # The frame shows this reference to the operator, so the
+                # record must exist whatever the configured diagnostics level.
+                force=True,
             )
         frame: dict[str, Any] = {
             "type": "error",
@@ -11478,7 +11481,8 @@ def create_execution_kernel(
                             detail=str(exc),
                             exception=exc,
                             retryable=not isinstance(exc, ConflictError),
-                            expected=isinstance(exc, ConflictError),
+                            # A conflict that ends the response is a failure the
+                            # operator sees, so its reference must be on file.
                             run_id=harness_turn.run_id,
                         ),
                     )
@@ -11608,7 +11612,8 @@ def create_execution_kernel(
                         detail=str(exc),
                         exception=exc,
                         retryable=isinstance(exc, ProviderError),
-                        expected=isinstance(exc, ConflictError),
+                        # A conflict that ends the response is a failure the
+                        # operator sees, so its reference must be on file.
                         session_id=chat_session.id if chat_session else None,
                     ),
                 )
@@ -11881,7 +11886,8 @@ def create_execution_kernel(
                         detail=str(exc),
                         exception=exc,
                         retryable=isinstance(exc, ProviderError),
-                        expected=isinstance(exc, ConflictError),
+                        # A conflict that ends the response is a failure the
+                        # operator sees, so its reference must be on file.
                         session_id=chat_session.id if chat_session else None,
                     ),
                 )
