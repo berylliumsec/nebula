@@ -193,11 +193,12 @@ on-demand catalog. Both paths retain project policy, data-transfer consent,
 tool approvals and narrowed child assignments. Notebook MCP requires explicit
 selection on both backends and is excluded from automatic discovery.
 
-The provider assistant receives a compact directory of each unloaded on-demand tool's name,
-server, and short purpose on each routing request. Nebula derives the purpose
-from the tool description supplied by the MCP server; an empty purpose means
-the server supplied none. The directory omits parameter schemas and lives in
-the request instructions, so conversation compaction does not remove it. The
+The provider assistant receives a compact directory of every on-demand tool's name,
+server, and short purpose on each routing request, whether or not its schema is
+loaded. Nebula derives the purpose from the tool description supplied by the MCP
+server; an empty purpose means the server supplied none. The directory omits
+parameter schemas and lives in the request instructions, so conversation
+compaction does not remove it, and loading a schema never changes it. The
 provider assistant also sees three fixed catalog tools. Managed harnesses expose
 the same catalog tools through their Core gateway and can search before loading
 an eligible tool's schema:
@@ -214,7 +215,11 @@ apply unchanged. Transcripts, approvals, and tool cards show the real tool name.
 Native function declarations remain stable for an admitted turn. Core records
 explicitly loaded definitions in immutable session-manifest revisions and restores
 the referenced context on resume. Each assembled request contains one canonical
-complete definition per loaded tool, outside summarizable transcript history.
+complete definition per loaded tool, rebuilt from that manifest rather than from
+summarizable transcript history: in the `tool_catalog.load` result that loaded it
+during the turn, or otherwise after the operator's latest message. Keeping
+schemas out of the instructions lets a provider's prompt cache keep serving the
+conversation when a tool loads.
 Compaction, reconnect and Core restart therefore preserve exact schemas. A later
 turn reconciles changed definitions or availability, and `on_demand` first clears
 schema presence for deferred tools without resetting revision history. Disabling or revoking a

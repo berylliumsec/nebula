@@ -634,7 +634,8 @@ A lesson is shown before the call, where the model reads the tool's
 definition:
 
 - **Deferred tools in provider chats:** a `usage_notes` field beside the tool's
-  `input_schema` in the `loaded` entries of the managed tools section. Directory
+  `input_schema` in each loaded definition (a `tool_catalog.load` result or the
+  loaded-definitions block on the operator's message). Directory
   entries for tools that are not loaded carry no notes.
 - **Always-loaded and native declarations:** appended to the declaration's
   description. Declarations are fixed when a turn is admitted.

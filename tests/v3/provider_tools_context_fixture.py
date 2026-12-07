@@ -239,7 +239,11 @@ def provider_factory(profile: Any, *, root: Path, lease: Any, version: str) -> A
             elif operation == "conversation_naming":
                 text, calls, stage = "Durable tools fixture", [], "title"
             else:
-                from nebula.v3.provider_tool_manifest import SECTION_START, SECTION_END
+                from nebula.v3.provider_tool_manifest import (
+                    LOADED_START,
+                    SECTION_END,
+                    SECTION_START,
+                )
 
                 blocks = (request.instructions or "").split(SECTION_START)
                 section = (
@@ -247,11 +251,33 @@ def provider_factory(profile: Any, *, root: Path, lease: Any, version: str) -> A
                     if len(blocks) == 2
                     else {}
                 )
-                definitions = [
-                    item
-                    for item in section.get("loaded", [])
-                    if item["name"] == tool_name
-                ]
+                # Every copy the request shows: an older execution version
+                # keeps loaded definitions in the instructions' section; the
+                # current one in load results or on the operator's message.
+                shown = list(section.get("loaded", []))
+                for message in request.messages:
+                    texts = (
+                        [message.content]
+                        if isinstance(message.content, str)
+                        else [part.get("text", "") for part in message.content]
+                    )
+                    for text in texts:
+                        if LOADED_START.strip() in text:
+                            shown.extend(
+                                json.JSONDecoder().raw_decode(
+                                    text.split(LOADED_START.strip(), 1)[1].lstrip()
+                                )[0]
+                            )
+                for result in request.tool_results:
+                    if result.name == "tool_catalog.load" and isinstance(
+                        result.output, dict
+                    ):
+                        shown.extend(
+                            item
+                            for item in result.output.get("loaded", [])
+                            if isinstance(item, dict) and "input_schema" in item
+                        )
+                definitions = [item for item in shown if item["name"] == tool_name]
                 known = (
                     len(definitions) == 1
                     and definitions[0]["input_schema"] == SCHEMA
@@ -339,6 +365,9 @@ def provider_factory(profile: Any, *, root: Path, lease: Any, version: str) -> A
                     revision=request.metadata.get("provider_tool_manifest_revision"),
                     digest=request.metadata.get("provider_tool_manifest_digest"),
                     canonical_sections=len(blocks) - 1,
+                    instruction_schema_count=(request.instructions or "").count(
+                        '"input_schema"'
+                    ),
                     complete_definition_count=len(definitions),
                     canonical_sha256=hashlib.sha256(
                         _json(section).encode()

@@ -31,6 +31,7 @@ from nebula.v3.providers import (
     ToolCall,
 )
 from nebula.v3.provider_tool_manifest import (
+    LOADED_START,
     MANIFEST_KEY,
     SECTION_START,
     read_manifest,
@@ -140,7 +141,49 @@ def _chat_requests(provider):
 
 
 def _section(request):
-    return json.loads(request.instructions.split(SECTION_START)[1].split("\n")[0])
+    """What the request tells the model about deferred tools.
+
+    The directory comes from the instructions; each loaded definition from
+    wherever the request carries it (a replayed load result or the block on
+    the operator's message), so a duplicate shows up as two entries.
+    """
+
+    directory = json.loads(request.instructions.split(SECTION_START)[1].split("\n")[0])[
+        "deferred"
+    ]
+    loaded = []
+    for message in request.messages:
+        parts = (
+            [message.content]
+            if isinstance(message.content, str)
+            else [part.get("text", "") for part in message.content]
+        )
+        for text in parts:
+            if LOADED_START.strip() in text:
+                block = text.split(LOADED_START.strip(), 1)[1].lstrip("\n")
+                loaded.extend(json.JSONDecoder().raw_decode(block)[0])
+    for result in request.tool_results:
+        if (
+            result.name == CATALOG_LOAD
+            and not result.is_error
+            and isinstance(result.output, dict)
+        ):
+            loaded.extend(
+                item
+                for item in result.output.get("loaded") or []
+                if isinstance(item, dict) and "input_schema" in item
+            )
+    loaded = [
+        {key: item[key] for key in ("name", "description", "input_schema")}
+        for item in loaded
+    ]
+    names = {item["name"] for item in loaded}
+    return {
+        "available_not_loaded": [
+            item for item in directory if item["name"] not in names
+        ],
+        "loaded": loaded,
+    }
 
 
 async def _manifest(service, session_id):
@@ -200,7 +243,13 @@ async def test_loaded_schema_is_single_canonical_definition_across_turns_compact
     assert all(len(_section(item)["loaded"]) == 1 for item in first_requests[1:])
     replay = first_requests[1].tool_results[0]
     assert replay.name == CATALOG_LOAD and replay.arguments == {"names": [MCP_TOOL]}
-    assert "input_schema" not in replay.output["loaded"][0]
+    # The load result is the one copy of the schema, and the instructions do
+    # not change when it loads, so the provider's cached prefix survives.
+    assert replay.output["loaded"][0]["input_schema"] == schema.input_schema
+    assert len({item.instructions for item in first_requests}) == 1
+    assert all(
+        '"input_schema"' not in (item.instructions or "") for item in first_requests
+    )
     assert all(
         MCP_TOOL not in {tool.name for tool in item.tools} for item in first_requests
     )
@@ -276,7 +325,7 @@ async def test_preloaded_definition_is_not_duplicated_by_a_catalog_load_or_ranke
     for item in _chat_requests(provider):
         assert len(_section(item)["loaded"]) == 1
         assert _section(item)["available_not_loaded"] == []
-        assert item.instructions.count('"input_schema"') == 1
+        assert '"input_schema"' not in item.instructions
         assert all(
             not isinstance(result.output, dict)
             or not result.output.get("loaded")

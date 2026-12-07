@@ -611,6 +611,17 @@ class InstructionSectionProvenance(BaseModel):
         return self
 
 
+class MessageBlockProvenance(BaseModel):
+    """Core's proof of the text it appended to one message; never a wire field."""
+
+    version: Literal[1] = 1
+    message_index: int = Field(ge=0, le=2**31 - 1)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    length: int = Field(gt=0, le=2**63 - 1)
+    # Core added the whole message (no operator message to carry the block).
+    whole_message: bool = False
+
+
 class ModelRequest(BaseModel):
     messages: list[ModelMessage]
     model: str | None = None
@@ -618,6 +629,11 @@ class ModelRequest(BaseModel):
     # Keep this out of metadata: Responses forwards metadata to the vendor.
     # Explicit payload builders omit it; request snapshots preserve it.
     core_tools_section: InstructionSectionProvenance | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    # The loaded deferred tool definitions Core carries on the operator's
+    # message (``provider_tool_manifest.with_loaded_tools``).
+    core_loaded_tools: MessageBlockProvenance | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     tools: list[ToolDefinition] = Field(default_factory=list)
