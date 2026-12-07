@@ -89,7 +89,7 @@ function effortsFor(harnesses: HarnessProfile[], runtime?: GoalModelRuntime | nu
   return harnessOption(harnesses, runtime)?.reasoningEfforts.map((item) => item.id) ?? [];
 }
 
-function unavailable(runtime: GoalModelRuntime | null | undefined, harnesses: HarnessProfile[], providers: ProviderHealth[]): string | undefined {
+export function unavailable(runtime: GoalModelRuntime | null | undefined, harnesses: HarnessProfile[], providers: ProviderHealth[]): string | undefined {
   if (!runtime) return undefined;
   const profile = runtime.backend === "harness"
     ? harnesses.find((item) => item.id === runtime.profile_id)
@@ -101,7 +101,7 @@ function unavailable(runtime: GoalModelRuntime | null | undefined, harnesses: Ha
   return undefined;
 }
 
-function RuntimePicker({ id, label, value, empty, harnesses, providers, disabled, onChange }: {
+export function RuntimePicker({ id, label, value, empty, harnesses, providers, disabled, modelOnly = false, onChange }: {
   id: string;
   label: string;
   value?: GoalModelRuntime | null;
@@ -109,6 +109,8 @@ function RuntimePicker({ id, label, value, empty, harnesses, providers, disabled
   harnesses: HarnessProfile[];
   providers: ProviderHealth[];
   disabled?: boolean;
+  /** Pick a model only, with no effort or cyber access (the reviewer has neither). */
+  modelOnly?: boolean;
   onChange: (runtime: GoalModelRuntime | null) => void;
 }) {
   const groups = useMemo(() => {
@@ -126,15 +128,15 @@ function RuntimePicker({ id, label, value, empty, harnesses, providers, disabled
   }, [harnesses, providers]);
   const current = value ? encode(value) : "";
   const listed = groups.some((group) => group.items.some((item) => item.choices.some((choice) => choice.value === current)));
-  const efforts = effortsFor(harnesses, value);
-  const programs = harnessOption(harnesses, value)?.cyberAccessPrograms ?? [];
+  const efforts = modelOnly ? [] : effortsFor(harnesses, value);
+  const programs = modelOnly ? [] : harnessOption(harnesses, value)?.cyberAccessPrograms ?? [];
   const warning = unavailable(value, harnesses, providers);
   const pick = (encoded: string) => {
     if (!encoded) { onChange(null); return; }
     const [backend, profileId, ...model] = encoded.split("|");
     const runtime: GoalModelRuntime = { backend: backend as GoalModelRuntime["backend"], profile_id: profileId, model: model.join("|") };
     const option = harnessOption(harnesses, runtime);
-    runtime.effort = backend === "harness" ? option?.defaultReasoningEffort ?? null : value?.backend === "provider" ? value.effort ?? null : null;
+    if (!modelOnly) runtime.effort = backend === "harness" ? option?.defaultReasoningEffort ?? null : value?.backend === "provider" ? value.effort ?? null : null;
     onChange(runtime);
   };
   return <div className={styles.picker}>

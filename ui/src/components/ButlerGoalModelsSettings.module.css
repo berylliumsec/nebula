@@ -251,3 +251,30 @@
     flex-basis: 100%;
   }
 }
+
+.reviewerRow {
+  grid-template-columns: minmax(140px, 0.8fr) minmax(0, 2.6fr) minmax(0, 1fr);
+}
+
+.reviewerRow > .cell:last-child {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 0.8125rem;
+}
+
+.skip {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 0 7px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  color: var(--orange, var(--warning));
+  font-size: 0.6875rem;
+}
+
+@media (max-width: 760px) {
+  .reviewerRow {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

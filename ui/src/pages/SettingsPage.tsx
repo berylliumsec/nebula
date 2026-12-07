@@ -24,6 +24,7 @@ import { RuntimeUsagePanel } from "../components/RuntimeUsagePanel";
 import { PostToolAssistantSettings } from "../components/PostToolAssistantSettings";
 import { ButlerInstructionsSettings } from "../components/ButlerInstructionsSettings";
 import { ButlerGoalModelsSettings } from "../components/ButlerGoalModelsSettings";
+import { ButlerReviewerSettings } from "../components/ButlerReviewerSettings";
 import { ButlerCheckIntervalSettings } from "../components/ButlerCheckIntervalSettings";
 import {HostPressureSettings} from "../components/HostPressureSettings";
 import { HostCpuBudgetSettings } from "../components/HostCpuBudgetSettings";
@@ -80,7 +81,7 @@ function elapsedLabel(startedAt: string | undefined, now: number): string | unde
 
 function advancedGroupFromHash(hash = window.location.hash.slice(1)): AdvancedSettingsGroup {
   if (["usage-settings", "runtime-usage"].includes(hash)) return "usage-settings";
-  if (["automation-settings", "memory-budget-settings", "host-command-settings", "butler-check-interval-settings", "butler-instructions-settings", "butler-goal-models-settings", "post-tool-assistant-settings", "harness-settings", "mcp-settings", "automation-runtime-settings", "runtime-settings"].includes(hash)) return "automation-settings";
+  if (["automation-settings", "memory-budget-settings", "host-command-settings", "butler-check-interval-settings", "butler-instructions-settings", "butler-goal-models-settings", "butler-reviewer-models-settings", "post-tool-assistant-settings", "harness-settings", "mcp-settings", "automation-runtime-settings", "runtime-settings"].includes(hash)) return "automation-settings";
   if (["environments-settings", "ssh-environment-settings"].includes(hash)) return "environments-settings";
   if (["integrations-settings", "storage-integration-settings", "saved-credential-settings", "typesafe-integration-settings", "web-search-runtime-settings"].includes(hash)) return "integrations-settings";
   if (["project-policy-settings", "engagement-policy-settings"].includes(hash)) return "project-policy-settings";
@@ -1007,6 +1008,7 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
       <ButlerCheckIntervalSettings api={api} previewMode={previewMode} />
       <ButlerInstructionsSettings api={api} previewMode={previewMode} openEditorOnLoad={embeddedTarget === "butler-instructions-settings"} />
       <ButlerGoalModelsSettings api={api} previewMode={previewMode} />
+      <ButlerReviewerSettings api={api} previewMode={previewMode} />
       <PostToolAssistantSettings api={api} engagementId={engagement?.id} providers={providers} previewMode={previewMode} />
       <HarnessSettings />
       <AutomationRuntimeSettings />

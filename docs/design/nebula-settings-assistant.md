@@ -772,6 +772,17 @@ the `PUT` body; Core readback confirms the saved rows. `{{nebula.goal_models}}`
 in BUTLER.md is replaced with the applied rows each time Core gives BUTLER.md
 to Butler. When `NEBULA_GOAL_RUNTIME_ROUTING_ENABLED` is on, the service
 environment's policy wins and the section says so.
+Settings → Automation → Independent reviewer lists, per Work stage label plus
+Any stage, the harness or provider models that review a goal's completion
+proposal before Butler closes it, tried in order. Core reads the setting on
+every review, so a saved change applies to the next review with no restart or
+check-in. A reviewer that cannot run (usage limit, no credits, held or
+removed profile, a failure before a verdict) is skipped for the next; a
+verdict is final. With nothing saved, Core uses `NEBULA_BUTLER_REVIEW_*`, and
+the section names that reviewer. Interactive Butler can discover
+`butler-reviewer-models`, read `GET /api/v1/butler/reviewer-models`, and save
+rows with the current revision in the `PUT` body; Core readback confirms them.
+`{{nebula.goal_models}}` also lists each stage's reviewers.
 The Nebula-wide check chat contains a Core goal for that check. Its standing
 prompt is the pinned BUTLER.md plus a short tool and roster frame. If Butler
 ends a turn without completing the goal, the same check continues in another

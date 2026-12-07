@@ -39,6 +39,11 @@ SETTING_DESTINATIONS: tuple[tuple[str, str, str], ...] = (
         "Butler goal models by Work stage",
         "butler-goal-models-settings",
     ),
+    (
+        "butler-reviewer-models",
+        "Butler independent reviewers by Work stage",
+        "butler-reviewer-models-settings",
+    ),
     ("butler-effort", "Butler model and effort", "butler-settings"),
     ("butler-activity", "Butler scheduled activity", "butler-oversight"),
     ("butler-checkins", "Butler check-ins", "butler-checkins"),

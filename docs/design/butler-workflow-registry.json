@@ -1512,6 +1512,24 @@
       "status": "supported"
     },
     {
+      "id": "butler.reviewer_models",
+      "entry_point": "Settings: list the independent reviewers, in order, for each Work stage label and Any stage",
+      "ui_calls": [
+        "ui/src/api/butlerReviewerModels.ts::request::GET \"butler/reviewer-models\"",
+        "ui/src/api/butlerReviewerModels.ts::request::\"PUT\" \"butler/reviewer-models\""
+      ],
+      "core_owner": "Core Butler reviewer models record (revision-checked), read by the independent reviewer on every review",
+      "butler": {
+        "discover": "nebula.settings.catalog and nebula.settings.api_schema",
+        "read": "nebula.settings.api_request GET butler/reviewer-models",
+        "change": "nebula.settings.api_request PUT butler/reviewer-models"
+      },
+      "authority": "Explicit operator setting; Core validates each reviewer against configured harness and provider profiles and rejects stale revisions; a saved change applies to the next review",
+      "observed_result_test": "ui/tests/butler-goal-models.spec.ts::Butler independent reviewers save by Work stage on production LAN Core",
+      "result": "Saved reviewers read back from Core, survive reload, and show as in use",
+      "status": "supported"
+    },
+    {
       "id": "butler.check_interval",
       "entry_point": "Settings or Butler: read and change the Butler check interval",
       "ui_calls": [
@@ -3942,6 +3960,14 @@
     },
     {
       "key": "ui/src/api/butlerOverview.ts::request::GET `engagements/${encodeURIComponent(projectId)}/butler/overview${query.size ? `?${query}` : \"\"}`",
+      "count": 1
+    },
+    {
+      "key": "ui/src/api/butlerReviewerModels.ts::request::\"PUT\" \"butler/reviewer-models\"",
+      "count": 1
+    },
+    {
+      "key": "ui/src/api/butlerReviewerModels.ts::request::GET \"butler/reviewer-models\"",
       "count": 1
     },
     {
