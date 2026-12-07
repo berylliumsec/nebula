@@ -571,3 +571,26 @@ def test_compaction_budget_counts_what_was_spent_at_cache_rates():
 
 
 pytestmark = pytest.mark.anyio
+
+
+def test_cache_read_discount_takes_the_smallest_ratio_any_route_bills():
+    from nebula.v3.model_pricing import cache_read_discount
+
+    descriptor = {
+        "pricing": {"prompt": "0.00000002", "input_cache_read": "0.000000001"},
+        "route_limits": [
+            {
+                "pricing": {
+                    "prompt": "0.0000000784",
+                    "input_cache_read": "0.000000002352",
+                }
+            },
+            {"pricing": {"prompt": "0.00000008", "input_cache_read": "0.000000008"}},
+            {"pricing": {"prompt": "0.0000001"}},
+        ],
+    }
+    assert abs(cache_read_discount({}, descriptor) - 10.0) < 1e-9
+    assert cache_read_discount({}, {"pricing": {"prompt": "0.000001"}}) is None
+    assert cache_read_discount({}, None) is None
+    configured = {"input_cost_per_million": 3, "cached_input_cost_per_million": 0.3}
+    assert abs(cache_read_discount(configured, descriptor) - 10.0) < 1e-9

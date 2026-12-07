@@ -265,7 +265,7 @@ from .model_catalog import (
     route_discovery_model,
     route_limits_verified,
 )
-from .model_pricing import combined_billed_cost
+from .model_pricing import cache_read_discount, combined_billed_cost
 from .privacy import ProviderPrivacyViolation, validate_engagement_provider_privacy
 from .environments import resolve_ssh_environments
 from .mcp import (
@@ -10214,6 +10214,7 @@ class ChatService:
             turn,
             self._request_limits(prepared.provider_profile, failed_request),
             messages=prepared.model_request.messages,
+            cache_discount=self._cache_discount(prepared),
         )
         replayed = await self._replayed_tool_history(
             prepared, turn, entries=replay_entries
@@ -12872,6 +12873,7 @@ class ChatService:
         advance: bool = False,
         recent_groups: int = RECENT_RESPONSE_GROUPS,
         messages: Sequence[ModelMessage] = (),
+        cache_discount: float | None = None,
     ) -> tuple[TurnCheckpoint | None, list[dict[str, Any]]]:
         """The turn's checkpoint and replay, sized for the request's model.
 
@@ -12900,6 +12902,23 @@ class ChatService:
             recent_tokens=recent_window_tokens(limits.working_input_capacity),
             byte_limit=checkpoint_byte_limit(limits.working_input_capacity),
             working_notes=notes,
+            cache_discount=cache_discount,
+        )
+
+    @staticmethod
+    def _cache_discount(prepared: PreparedChat) -> float | None:
+        """How many times cheaper the turn's route bills cached input.
+
+        Sizes the turn checkpoint's advances (``checkpoint_token_trigger``);
+        None when no price says, which keeps the default blocks.
+        """
+
+        profile = prepared.provider_profile
+        return cache_read_discount(
+            profile.metadata.get("options") or {},
+            find_model_descriptor(
+                profile.metadata.get("model_descriptors"), prepared.resolved_model
+            ),
         )
 
     async def _fold_deeper(
@@ -12928,6 +12947,7 @@ class ChatService:
             advance=True,
             recent_groups=recent_groups,
             messages=prepared.model_request.messages,
+            cache_discount=self._cache_discount(prepared),
         )
         if checkpoint is None or checkpoint == before:
             return False
@@ -13094,7 +13114,8 @@ class ChatService:
             )
 
         checkpoint, replay_entries = await self._compacted_turn_history(
-            turn, limits, messages=request.messages
+            turn, limits, messages=request.messages,
+            cache_discount=self._cache_discount(prepared),
         )
         fitted = await replayed(checkpoint, replay_entries)
         if not fitted.tool_results:
@@ -13240,7 +13261,8 @@ class ChatService:
         candidates, earlier, clearing, plan = ladder(fitted, receipts)
         if not short and plan(target - headroom, False) is not None:
             advanced, advanced_entries = await self._compacted_turn_history(
-                turn, limits, advance=True, messages=request.messages
+                turn, limits, advance=True, messages=request.messages,
+                cache_discount=self._cache_discount(prepared),
             )
             if advanced is not None and advanced != checkpoint:
                 checkpoint, replay_entries = advanced, advanced_entries
@@ -13258,6 +13280,7 @@ class ChatService:
                 advance=True,
                 recent_groups=1,
                 messages=request.messages,
+                cache_discount=self._cache_discount(prepared),
             )
             if advanced is not None and advanced != checkpoint:
                 checkpoint, replay_entries = advanced, advanced_entries
@@ -13400,6 +13423,7 @@ class ChatService:
             turn,
             self._request_limits(prepared.provider_profile, failed_request),
             messages=prepared.model_request.messages,
+            cache_discount=self._cache_discount(prepared),
         )
         whole = await self._replayed_tool_history(
             prepared, turn, entries=replay_entries

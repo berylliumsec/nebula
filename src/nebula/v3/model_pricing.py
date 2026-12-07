@@ -299,11 +299,53 @@ def provider_token_rates(
     )
 
 
+def cache_read_discount(
+    options: Mapping[str, Any], descriptor: Mapping[str, Any] | None = None
+) -> float | None:
+    """How many times cheaper a cached input token is than an uncached one.
+
+    The operator's configured rates win when they set both. Otherwise the
+    smallest ratio among the model's catalog price and each of its routes'
+    prices, since routing may serve any of them and the smallest ratio is
+    the one that argues least for keeping a long prefix cached. None when no
+    source publishes both rates.
+    """
+
+    configured_input = _rate(options.get(_RATE_OPTIONS["input"]))
+    configured_read = _rate(options.get(_RATE_OPTIONS["cache_read"]))
+    if configured_input is not None and configured_read is not None:
+        if configured_read <= 0:
+            return None
+        return float(configured_input / configured_read)
+    if not isinstance(descriptor, Mapping):
+        return None
+    routes = descriptor.get("route_limits")
+    sources = [
+        descriptor.get("pricing"),
+        *(
+            route.get("pricing")
+            for route in (routes if isinstance(routes, list) else [])
+            if isinstance(route, Mapping)
+        ),
+    ]
+    ratios: list[float] = []
+    for prices in sources:
+        if not isinstance(prices, Mapping):
+            continue
+        uncached = _rate(prices.get(_CATALOG_UNITS["input"]))
+        cached = _rate(prices.get(_CATALOG_UNITS["cache_read"]))
+        if uncached is None or cached is None or cached <= 0 or uncached <= 0:
+            continue
+        ratios.append(float(uncached / cached))
+    return min(ratios) if ratios else None
+
+
 __all__ = [
     "CATALOG_VERIFIED_ON",
     "CODEX_MODEL_PRICING",
     "ModelTokenPricing",
     "TokenRates",
+    "cache_read_discount",
     "codex_model_pricing",
     "combined_billed_cost",
     "provider_token_rates",
