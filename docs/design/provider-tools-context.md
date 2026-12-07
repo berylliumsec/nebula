@@ -20,6 +20,7 @@ request/response protocol. No browser state or provider cache owns tool knowledg
 | Retry/switch | Each request identifies its manifest revision; paused execution keeps existing revision guards | Core turn snapshot and current scope | Retry, approval and provider/model switch |
 | Fork | Only knowledge available at the selected message boundary is inherited, within allowed scope | Message revision reference and immutable manifest history | Historical fork regression |
 | Disable/revoke | Revoked definitions leave active context and cannot execute; historical calls remain | Current scope/catalog plus immutable history | Reconcile and execution regression |
+| Redefine mid-response | A source tool whose description or schema changes during a response (for example, an MCP re-probe) is retired like a revoked tool for the rest of that response, which keeps running; the next response loads the current definition | Frozen source profiles compared with the current catalog | Mid-response redefinition regression |
 | Delete | Session/project removal cleans up its manifests | Existing Core retention transaction | Storage regression |
 
 `provider_tool_manifests` is an additive table keyed by session and revision. Its

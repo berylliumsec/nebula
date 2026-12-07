@@ -19,6 +19,7 @@ from nebula.v3.domain import (
     ChatRole,
     ChatSession,
     ChatTurn,
+    ChatTurnStatus,
     McpServerProfile,
     ProviderProfile,
     ScopePolicy,
@@ -609,6 +610,52 @@ async def test_revocation_while_a_provider_request_is_in_flight_cannot_execute_a
     await service.complete(prepared)
     history = await service._turn_history(prepared.turn)
     assert history[-1]["status"] == "failed"
+    assert (
+        MCP_TOOL not in (await _manifest(service, prepared.session.id)).present_digests
+    )
+    assert all(
+        SECTION_START not in (item.instructions or "") or not _section(item)["loaded"]
+        for item in _chat_requests(provider)[1:]
+    )
+
+
+async def test_definition_change_mid_response_retires_the_tool_and_keeps_the_turn(
+    tmp_path, monkeypatch
+):
+    service, request, provider = await _service(tmp_path, monkeypatch, preload=True)
+    original = provider.complete
+    changed = False
+
+    async def redefine_before_response(model_request):
+        nonlocal changed
+        response = await original(model_request)
+        if not model_request.metadata.get("operation") and not changed:
+            changed = True
+            source = await service.store.get(McpServerProfile, "tracker")
+            redefined = source.capabilities.tools[0].model_copy(
+                update={"description": "Rediscovered purpose."}
+            )
+            await service.store.update(
+                McpServerProfile,
+                source.id,
+                {
+                    "capabilities": source.capabilities.model_copy(
+                        update={"tools": [redefined]}
+                    )
+                },
+                expected_revision=source.revision,
+            )
+        return response
+
+    monkeypatch.setattr(provider, "complete", redefine_before_response)
+    provider.script = [_use("redefined-call"), {"text": "Continued without it."}]
+    prepared = await service.prepare_async(request)
+    await service.complete(prepared)
+    turn = await service.store.get(ChatTurn, prepared.turn.id)
+    assert turn.status == ChatTurnStatus.COMPLETE, turn.error
+    history = await service._turn_history(prepared.turn)
+    assert history[-1]["status"] == "failed"
+    assert json.loads(history[-1]["provider_result"])["category"] == "invalid_arguments"
     assert (
         MCP_TOOL not in (await _manifest(service, prepared.session.id)).present_digests
     )
