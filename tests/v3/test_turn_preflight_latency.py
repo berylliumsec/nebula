@@ -37,6 +37,7 @@ from nebula.v3.domain import (
 from nebula.v3.providers import (
     ModelMessage,
     ModelRequest,
+    ModelUsage,
     ProviderOverloadedError,
     ToolCall,
     build_provider,
@@ -320,6 +321,56 @@ async def test_routing_steps_record_their_provider_request_timing(tmp_path):
     assert _at(completed[1].occurred_at) <= _at(
         started[2].payload["provider_requested_at"]
     )
+
+
+async def test_routing_steps_record_each_requests_usage_once(tmp_path):
+    first = _response(
+        calls=[
+            ToolCall(id="call-1", name="safe_read", arguments={"value": "a"}),
+            ToolCall(id="call-2", name="safe_read", arguments={"value": "b"}),
+        ]
+    ).model_copy(
+        update={
+            "usage": ModelUsage(
+                input_tokens=1_000,
+                cached_input_tokens=900,
+                output_tokens=20,
+                total_tokens=1_020,
+                cost_usd=0.001,
+            ),
+            "upstream_provider": "DeepInfra",
+        }
+    )
+    responses = [
+        first,
+        _response(
+            calls=[ToolCall(id="call-3", name="safe_read", arguments={"value": "c"})]
+        ),
+        _response(text="Read all three."),
+    ]
+    store, service, prepared, _ = await _tool_loop(
+        tmp_path, responses, RecordingBroker()
+    )
+
+    await service.complete(prepared)
+
+    async with store.database.session() as session:
+        rows = list(
+            await session.scalars(
+                select(ChatTurnStepEventRow).where(
+                    ChatTurnStepEventRow.turn_id == "turn",
+                    ChatTurnStepEventRow.event_type == "complete",
+                )
+            )
+        )
+    usage = {row.step: row.payload.get("provider_usage") for row in rows}
+    # The batched pair's request is counted on its first step only.
+    assert usage[0]["input_tokens"] == 1_000
+    assert usage[0]["cached_input_tokens"] == 900
+    assert usage[1] is None
+    assert usage[2]["input_tokens"] == 2
+    upstream = {row.step: row.payload.get("provider_upstream") for row in rows}
+    assert upstream == {0: "DeepInfra", 1: None, 2: None}
 
 
 def _at(value: str | datetime) -> datetime:

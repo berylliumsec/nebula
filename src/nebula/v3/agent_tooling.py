@@ -67,6 +67,7 @@ from .tool_failures import (
 )
 from .tool_results import (
     ToolResultStatus,
+    compact_model_receipt,
     sanitize_model_history_result,
     serialize_model_result,
 )
@@ -1509,11 +1510,13 @@ class BrokeredToolSpecialist:
                         call_id=call_id,
                         name=tool_name,
                         arguments=arguments if isinstance(arguments, dict) else {},
-                        output=sanitize_model_history_result(
-                            provider_result,
-                            tool_call_id=call_id,
-                            tool_name=tool_name,
-                            trusted_result=record.get("trusted_result") is True,
+                        output=compact_model_receipt(
+                            sanitize_model_history_result(
+                                provider_result,
+                                tool_call_id=call_id,
+                                tool_name=tool_name,
+                                trusted_result=record.get("trusted_result") is True,
+                            )
                         ),
                         is_error=record.get("status") != "complete",
                         # Turns recorded before these existed replay one call

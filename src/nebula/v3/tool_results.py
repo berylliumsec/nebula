@@ -2061,6 +2061,85 @@ def sanitize_model_history_result(
     ).as_model_result()
 
 
+def compact_model_receipt(value: dict[str, Any] | str) -> dict[str, Any] | str:
+    """The model's view of a ``nebula.tool-result/v2`` receipt.
+
+    Every routing step replays every earlier result, so envelope fields the
+    model never acts on are paid for again on each later step. This drops
+    them from the copy a provider sees; the stored receipt is unchanged.
+
+    Kept: status, exit code, summary, previews, ``tool_call_id`` (which
+    tool_output.search takes), typed research results, observations,
+    warnings and next actions. ``process_id`` stays while the process is
+    still running (process.io polls it). An artifact stays listed only when a
+    preview does not already carry all of it: truncated, previewed in part, or
+    not previewed and non-empty. Its digest and media type are dropped
+    (tool_output.read takes the artifact ID). The call already names the
+    tool, and Core's timestamps are not the model's concern.
+    """
+
+    if not isinstance(value, dict) or value.get("schema") != TOOL_RESULT_SCHEMA:
+        return value
+    result = dict(value)
+    for key in ("tool_name", "tool_version", "results_api_key"):
+        result.pop(key, None)
+    timing = result.pop("timing", None)
+    duration = timing.get("duration_seconds") if isinstance(timing, dict) else None
+    if duration is not None:
+        result["duration_seconds"] = duration
+    parser = result.get("parser")
+    if isinstance(parser, dict) and (
+        parser.get("state") == ParserState.NOT_CONFIGURED.value
+        and not parser.get("artifact_id")
+        and not parser.get("contract")
+    ):
+        result.pop("parser")
+    for key in ("research_result", "results_url", "exit_code", "summary"):
+        if result.get(key) is None:
+            result.pop(key, None)
+    for key in ("observations", "warnings", "next_actions", "truncated", "incomplete"):
+        if not result.get(key):
+            result.pop(key, None)
+    if not value.get("incomplete"):
+        result.pop("process_id", None)
+    previews = value.get("output_preview")
+    whole = {
+        preview.get("artifact_id")
+        for preview in (previews if isinstance(previews, list) else [])
+        if isinstance(preview, dict) and not preview.get("partial")
+    }
+    artifacts: list[dict[str, Any]] = []
+    raw_artifacts = value.get("artifacts")
+    for ref in raw_artifacts if isinstance(raw_artifacts, list) else []:
+        if not isinstance(ref, dict):
+            continue
+        truncated = ref.get("truncated") is True
+        byte_count = ref.get("byte_count")
+        observed = ref.get("observed_byte_count", byte_count)
+        empty = byte_count == 0 and not observed
+        if not truncated and (ref.get("artifact_id") in whole or empty):
+            continue
+        compact = {
+            "artifact_id": ref.get("artifact_id"),
+            "kind": ref.get("kind"),
+            "byte_count": byte_count,
+        }
+        if ref.get("filename"):
+            compact["filename"] = ref["filename"]
+        if truncated:
+            compact["truncated"] = True
+        if observed != byte_count:
+            compact["observed_byte_count"] = observed
+        if ref.get("searchable") is False:
+            compact["searchable"] = False
+        artifacts.append(compact)
+    if artifacts:
+        result["artifacts"] = artifacts
+    else:
+        result.pop("artifacts", None)
+    return result
+
+
 __all__ = [
     "MCP_RESULT_NOTE",
     "DEFAULT_TOOL_OUTPUT_READ_LINES",
@@ -2087,6 +2166,7 @@ __all__ = [
     "WorkspaceOutputService",
     "artifact_ref",
     "bytes_are_searchable",
+    "compact_model_receipt",
     "fit_model_result",
     "model_result_bytes",
     "preserve_oversized_model_result",
