@@ -52,6 +52,15 @@ export const settingCatalog: SettingCatalogEntry[] = [
     keywords: ["butler", "check", "interval", "frequency", "schedule", "scheduled", "5 minutes", "five minutes", "idle projects", "periodic", "check goal", "goal mode", "no overlap", "check summary", "summary chat", "main butler chat", "no change"],
   },
   {
+    id: "settings.butler-goal-models",
+    label: "Butler goal models by Work stage",
+    description: "Choose the provider or harness model, effort and rate-limit fallback goals run on at each Work stage; Butler's next check-in applies changes and goals switch after their running turn",
+    category: "Automation",
+    scope: "Workspace",
+    target: "butler-goal-models-settings",
+    keywords: ["butler", "goal models", "goal model", "stage", "work stage", "stages", "model per stage", "assign model", "route", "routing", "runtime routing", "goal runtime", "harness", "provider", "effort", "fallback", "rate limit", "pin goal", "unpin goal", "butler.md", "template", "nebula.goal_models", "check-in", "switch goals"],
+  },
+  {
     id: "settings.butler-effort",
     label: "Butler model and effort",
     description: "Choose Butler's model and reasoning effort for direct messages and scheduled checks",

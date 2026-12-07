@@ -1493,6 +1493,25 @@
       "status": "supported"
     },
     {
+      "id": "butler.goal_models",
+      "entry_point": "Settings: assign a model to each Work stage label for goals, then pin or unpin goals that are off their stage's model",
+      "ui_calls": [
+        "ui/src/api/butlerGoalModels.ts::request::GET \"butler/goal-models\"",
+        "ui/src/api/butlerGoalModels.ts::request::\"PUT\" \"butler/goal-models\"",
+        "ui/src/api/butlerGoalModels.ts::request::\"POST\" `chat/sessions/${encodeURIComponent(sessionId)}/goal/runtime-route`"
+      ],
+      "core_owner": "Core Butler goal models record (revision-checked), applied at Butler's scheduled check-in; goal runtime routing switches goals at turn boundaries",
+      "butler": {
+        "discover": "nebula.settings.catalog and nebula.settings.api_schema",
+        "read": "nebula.settings.api_request GET butler/goal-models",
+        "change": "nebula.settings.api_request PUT butler/goal-models; nebula.supervisor.route_goal_runtime pins (release) or unpins (auto) one goal"
+      },
+      "authority": "Explicit operator setting; Core validates each runtime against configured harness and provider profiles, rejects stale revisions, and applies saved rows only at the next scheduled check-in",
+      "observed_result_test": "ui/tests/butler-goal-models.spec.ts::Butler goal models save by Work stage on production LAN Core",
+      "result": "Saved rows read back from Core, survive reload, and show as pending until Butler's next check-in applies them",
+      "status": "supported"
+    },
+    {
       "id": "butler.check_interval",
       "entry_point": "Settings or Butler: read and change the Butler check interval",
       "ui_calls": [
@@ -3863,6 +3882,18 @@
     },
     {
       "key": "ui/src/api/butlerCheckIns.ts::requestIfChanged",
+      "count": 1
+    },
+    {
+      "key": "ui/src/api/butlerGoalModels.ts::request::\"POST\" `chat/sessions/${encodeURIComponent(sessionId)}/goal/runtime-route`",
+      "count": 1
+    },
+    {
+      "key": "ui/src/api/butlerGoalModels.ts::request::\"PUT\" \"butler/goal-models\"",
+      "count": 1
+    },
+    {
+      "key": "ui/src/api/butlerGoalModels.ts::request::GET \"butler/goal-models\"",
       "count": 1
     },
     {

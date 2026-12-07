@@ -37,18 +37,18 @@ def _write(tmp_path, text: str = MANDATE) -> None:
     (root / "BUTLER.md").write_text(text)
 
 
-def test_event_checks_keep_core_prompt_by_default(tmp_path, monkeypatch):
+async def test_event_checks_keep_core_prompt_by_default(tmp_path, monkeypatch):
     monkeypatch.delenv("NEBULA_BUTLER_CHECK_INSTRUCTIONS", raising=False)
     _write(tmp_path)
-    text = _agent(tmp_path)._event_instructions()
+    text = (await _agent(tmp_path)._event_instructions())
     assert text == butler_recovery._INSTRUCTIONS
     assert MANDATE not in text
 
 
-def test_event_checks_use_butler_md_when_configured(tmp_path, monkeypatch):
+async def test_event_checks_use_butler_md_when_configured(tmp_path, monkeypatch):
     monkeypatch.setenv("NEBULA_BUTLER_CHECK_INSTRUCTIONS", "butler_md")
     _write(tmp_path)
-    text = _agent(tmp_path)._event_instructions()
+    text = (await _agent(tmp_path)._event_instructions())
     assert MANDATE in text
     assert text.startswith(butler_recovery._EVENT_FRAME)
     for restriction in (
@@ -60,12 +60,12 @@ def test_event_checks_use_butler_md_when_configured(tmp_path, monkeypatch):
         assert restriction not in text
 
 
-def test_event_checks_fall_back_to_core_prompt_without_butler_md(tmp_path, monkeypatch):
+async def test_event_checks_fall_back_to_core_prompt_without_butler_md(tmp_path, monkeypatch):
     monkeypatch.setenv("NEBULA_BUTLER_CHECK_INSTRUCTIONS", "butler_md")
-    assert _agent(tmp_path)._event_instructions() == butler_recovery._INSTRUCTIONS
+    assert (await _agent(tmp_path)._event_instructions()) == butler_recovery._INSTRUCTIONS
 
 
-def test_event_checks_fall_back_to_core_prompt_when_butler_md_is_unreadable(
+async def test_event_checks_fall_back_to_core_prompt_when_butler_md_is_unreadable(
     tmp_path, monkeypatch
 ):
     # An over-cap BUTLER.md must not fail the check; Core's prompt applies.
@@ -78,7 +78,7 @@ def test_event_checks_fall_back_to_core_prompt_when_butler_md_is_unreadable(
         tmp_path / "diagnostics", watch_settings=False, level_override="debug"
     )
     try:
-        text = _agent(root)._event_instructions()
+        text = (await _agent(root)._event_instructions())
         diagnostics.flush()
     finally:
         shutdown_diagnostics()
@@ -122,15 +122,15 @@ async def test_scheduled_check_uses_butler_md_as_mandate(
     assert "Operator-only actions stay with the operator" not in text
 
 
-def test_interactive_butler_chat_mandate_follows_the_switch(tmp_path, monkeypatch):
+async def test_interactive_butler_chat_mandate_follows_the_switch(tmp_path, monkeypatch):
     from nebula.v3.butler_instructions import butler_chat_mandate
 
     _write(tmp_path)
     monkeypatch.delenv("NEBULA_BUTLER_CHECK_INSTRUCTIONS", raising=False)
-    assert butler_chat_mandate(tmp_path) == ""
+    assert (await butler_chat_mandate(tmp_path)) == ""
     monkeypatch.setenv("NEBULA_BUTLER_CHECK_INSTRUCTIONS", "butler_md")
-    text = butler_chat_mandate(tmp_path)
+    text = (await butler_chat_mandate(tmp_path))
     assert MANDATE in text and text.strip().startswith("<operator_butler_md>")
-    assert butler_chat_mandate(None) == ""
+    assert (await butler_chat_mandate(None)) == ""
     (tmp_path / ".butler" / "BUTLER.md").unlink()
-    assert butler_chat_mandate(tmp_path) == ""
+    assert (await butler_chat_mandate(tmp_path)) == ""

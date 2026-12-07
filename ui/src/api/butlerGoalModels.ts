@@ -1,0 +1,83 @@
+import type { ApiClient } from "./client";
+
+export const BUTLER_GOAL_MODELS_CHANGED_EVENT = "nebula:butler-goal-models-changed";
+
+export type CyberAccessProgram = "standard" | "daybreakBlue" | "daybreakRed";
+
+export interface GoalModelRuntime {
+  backend: "provider" | "harness";
+  profile_id: string;
+  model: string;
+  effort?: string | null;
+  cyber_access_program?: CyberAccessProgram | null;
+}
+
+/** A Work stage label and its runtimes; an unset main follows Any stage. */
+export interface GoalModelRow {
+  stage: string;
+  main?: GoalModelRuntime | null;
+  subagents?: GoalModelRuntime | null;
+  fallback?: GoalModelRuntime | null;
+}
+
+export interface GoalModelsStage {
+  label: string;
+  projects: number;
+  goals: number;
+}
+
+export interface GoalModelsGoal {
+  session_id: string;
+  project_id: string;
+  project_name: string;
+  title: string;
+  goal_status: string;
+  stage: string | null;
+  from: string;
+  to: string;
+  when: "pinned" | "after_running_turn" | "next_check_in" | "next_turn";
+  pinned: boolean;
+}
+
+export interface ButlerGoalModels {
+  default: GoalModelRow | null;
+  stages: GoalModelRow[];
+  revision: number;
+  saved_at: string | null;
+  applied_at: string | null;
+  pending_apply: boolean;
+  environment_policy: boolean;
+  next_check_at: string | null;
+  stage_catalog: GoalModelsStage[];
+  goals: GoalModelsGoal[];
+  counts: { goals: number; pinned: number; off_model: number };
+  template: string;
+  template_in_butler_md: boolean | null;
+  preview: string;
+}
+
+export function getButlerGoalModels(api: ApiClient, signal?: AbortSignal): Promise<ButlerGoalModels> {
+  return api.request<ButlerGoalModels>("butler/goal-models", { signal });
+}
+
+export function saveButlerGoalModels(
+  api: ApiClient,
+  rows: { default: GoalModelRow | null; stages: GoalModelRow[] },
+  expectedRevision: number,
+): Promise<ButlerGoalModels> {
+  return api.request<ButlerGoalModels>("butler/goal-models", {
+    method: "PUT",
+    body: JSON.stringify({ ...rows, expected_revision: expectedRevision }),
+  });
+}
+
+/** Pin a goal to its current runtime (release) or hand it back to the setting (auto). */
+export function routeGoalRuntime(api: ApiClient, sessionId: string, route: "release" | "auto"): Promise<unknown> {
+  return api.request(`chat/sessions/${encodeURIComponent(sessionId)}/goal/runtime-route`, {
+    method: "POST",
+    body: JSON.stringify({
+      route,
+      reason: route === "release" ? "Pinned from Settings → Goal models" : "Unpinned from Settings → Goal models",
+    }),
+  });
+}

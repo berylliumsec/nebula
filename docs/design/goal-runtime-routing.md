@@ -12,6 +12,23 @@ not own keep working exactly as before, and nothing switches silently.
 Code: `src/nebula/v3/goal_runtime_routing.py`. Tests:
 `tests/v3/test_goal_runtime_routing.py`.
 
+## Goal models setting (operator UI)
+
+Settings → Automation → Goal models (`src/nebula/v3/butler_goal_models.py`)
+is the usual way to configure routing. It saves one row per Work stage label
+plus an Any stage default; Butler's next scheduled check-in copies the saved
+rows to the applied set, and routing follows that set when the environment
+switch below is off. The applied rows become a policy with
+`projects: ["*"]`, `default_route` (Any stage), `adopt: true` (every
+unpinned goal is owned, so a goal on another runtime is switched at its next
+boundary, and a goal whose runtime is changed by hand is pinned through
+`released`) and `strict: true` (effort and cyber access are compared too).
+Subagent routes from the setting carry `only_if_allowed`, so they choose where
+a goal's subagents run without turning subagents on or off. A goal Butler
+starts without naming a runtime starts on the Any stage row, and while the
+setting is applied Core's built-in Codex goal route is not forced.
+`{{nebula.goal_models}}` in BUTLER.md is filled from the applied rows.
+
 ## Configuration (operator)
 
 Both variables are set in Core's service environment. The environment, not a

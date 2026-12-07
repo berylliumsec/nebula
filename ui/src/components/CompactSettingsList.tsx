@@ -24,6 +24,7 @@ import {
   Sparkles,
   SquareTerminal,
   UserRound,
+  Workflow,
   X,
   type LucideIcon,
 } from "lucide-react";
@@ -40,6 +41,7 @@ export const settingIcons: Record<string, LucideIcon> = {
   "settings.host-pressure": Activity,
   "settings.butler-instructions": BookOpen,
   "settings.butler-check-interval": Clock3,
+  "settings.butler-goal-models": Workflow,
   "settings.butler-effort": Bot,
   "settings.butler-activity": Activity,
   "settings.butler-voice": Activity,

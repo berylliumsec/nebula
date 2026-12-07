@@ -4031,6 +4031,49 @@ class ButlerGlobalState(Entity):
     )
 
 
+class GoalModelRuntime(NebulaModel):
+    """One runtime in the operator's Goal models setting."""
+
+    backend: Literal["provider", "harness"]
+    profile_id: str = Field(min_length=1, max_length=200)
+    model: str = Field(min_length=1, max_length=500)
+    effort: str | None = Field(default=None, min_length=1, max_length=100)
+    cyber_access_program: Literal["standard", "daybreakBlue", "daybreakRed"] | None = (
+        None
+    )
+
+
+class GoalModelRow(NebulaModel):
+    """A Work stage label and the runtimes its goals run on.
+
+    ``main`` unset follows the default row; ``subagents`` unset runs a goal's
+    subagents on its main runtime; ``fallback`` is used while the main harness
+    is rate-limited.
+    """
+
+    stage: str = Field(default="", max_length=120)
+    main: GoalModelRuntime | None = None
+    subagents: GoalModelRuntime | None = None
+    fallback: GoalModelRuntime | None = None
+
+
+class ButlerGoalModels(Entity):
+    """The operator's Goal models setting (one row, ``GOAL_MODELS_ID``).
+
+    Saved rows take effect when Butler's next scheduled check-in copies them
+    to ``applied``; goal runtime routing follows ``applied``. See
+    butler_goal_models.py.
+    """
+
+    entity_kind: ClassVar[str] = "butler_goal_models"
+    default: GoalModelRow | None = None
+    stages: list[GoalModelRow] = Field(default_factory=list, max_length=64)
+    saved_at: datetime | None = None
+    applied: dict[str, Any] | None = None
+    applied_revision: int | None = None
+    applied_at: datetime | None = None
+
+
 class PushNotificationSettings(Entity):
     """How Core reaches Apple's push service (one row, ``PUSH_SETTINGS_ID``).
 
@@ -5749,6 +5792,7 @@ ENTITY_MODELS: tuple[type[Entity], ...] = (
     ButlerGoalWatch,
     ButlerProjectState,
     ButlerGlobalState,
+    ButlerGoalModels,
     PushNotificationSettings,
     PushDevice,
     PushIncidentDelivery,

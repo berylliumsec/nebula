@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 
 from .stored_entities import decode_stored
 from .butler_check_summary import summary_target_snapshot, validate_summary_target
+from .butler_goal_models import GoalModelsUpdate
 from .butler_instructions import (
     LIMIT_DETAIL,
     MAX_INSTRUCTIONS_BYTES,
@@ -250,6 +251,27 @@ def butler_instructions_router(data_root: Path, store: NebulaStore) -> APIRouter
         except ButlerInstructionsConflict as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ButlerInstructionsError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/butler/goal-models")
+    async def read_goal_models() -> dict[str, Any]:
+        from .butler_goal_models import goal_models_snapshot
+
+        return await goal_models_snapshot(store, data_root)
+
+    @router.put("/butler/goal-models")
+    async def update_goal_models(request: GoalModelsUpdate) -> dict[str, Any]:
+        from .butler_goal_models import (
+            GoalModelsConflict,
+            GoalModelsError,
+            save_goal_models,
+        )
+
+        try:
+            return await save_goal_models(store, data_root, request)
+        except GoalModelsConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except GoalModelsError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.get("/butler/check-interval")

@@ -7635,8 +7635,9 @@ class ChatService:
             butler_mandate = (
                 ""
                 if request._butler_recovery_case_id
-                else butler_chat_mandate(
-                    getattr(self.tool_platform, "butler_instructions_root", None)
+                else await butler_chat_mandate(
+                    getattr(self.tool_platform, "butler_instructions_root", None),
+                    self.store,
                 )
             )
             instructions += (

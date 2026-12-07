@@ -1,0 +1,84 @@
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, expect, it, vi } from "vitest";
+import type { ApiClient } from "../api/client";
+import type { ButlerGoalModels } from "../api/butlerGoalModels";
+import { ButlerGoalModelsSettings } from "./ButlerGoalModelsSettings";
+
+const { workspace } = vi.hoisted(() => ({
+  workspace: {
+    harnesses: [{
+      id: "claude", name: "Claude team", enabled: true, models: ["opus", "sonnet"],
+      modelOptions: [{ model: "opus", reasoningEfforts: [{ id: "medium" }, { id: "high" }], defaultReasoningEffort: "high", serviceTiers: [] }],
+    }],
+    providers: [{ id: "router", name: "Router", enabled: true, models: ["flash"] }],
+  },
+}));
+vi.mock("../state/WorkspaceContext", () => ({ useWorkspace: () => workspace }));
+
+function snapshot(overrides: Partial<ButlerGoalModels> = {}): ButlerGoalModels {
+  return {
+    default: { stage: "", main: { backend: "provider", profile_id: "router", model: "flash", effort: "high" } },
+    stages: [],
+    revision: 3,
+    saved_at: null,
+    applied_at: "2026-12-07T14:05:00Z",
+    pending_apply: false,
+    environment_policy: false,
+    next_check_at: null,
+    stage_catalog: [{ label: "Discovery", projects: 2, goals: 4 }, { label: "Build", projects: 1, goals: 1 }],
+    goals: [{
+      session_id: "chat-1", project_id: "p1", project_name: "Parser", title: "Fuzz harness", goal_status: "running",
+      stage: "Build", from: "Router / flash", to: "Claude team / opus", when: "next_turn", pinned: false,
+    }],
+    counts: { goals: 5, pinned: 0, off_model: 1 },
+    template: "{{nebula.goal_models}}",
+    template_in_butler_md: false,
+    preview: "## Goal models (from Nebula settings)",
+    ...overrides,
+  };
+}
+
+const request = vi.fn();
+const api = { request } as unknown as ApiClient;
+
+beforeEach(() => { request.mockReset(); });
+
+it("saves a stage's model with Core's revision and shows Core's result", async () => {
+  request.mockImplementation(async (_path: string, init?: { method?: string; body?: string }) => {
+    if (init?.method === "PUT") {
+      const body = JSON.parse(init.body ?? "{}");
+      return snapshot({ stages: body.stages, revision: 4, pending_apply: true, saved_at: "2026-12-07T14:10:00Z" });
+    }
+    return snapshot();
+  });
+  render(<ButlerGoalModelsSettings api={api} />);
+  const build = await screen.findByRole("combobox", { name: "Build main agent" });
+  expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+  await userEvent.selectOptions(build, "harness|claude|opus");
+  expect(screen.getByRole("combobox", { name: "Build main agent effort" })).toHaveValue("high");
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(request).toHaveBeenCalledWith("butler/goal-models", expect.objectContaining({ method: "PUT" })));
+  const put = request.mock.calls.find(([, init]) => init?.method === "PUT")!;
+  expect(JSON.parse(put[1].body)).toEqual({
+    default: { stage: "", main: { backend: "provider", profile_id: "router", model: "flash", effort: "high" }, subagents: null, fallback: null },
+    stages: [{ stage: "Build", main: { backend: "harness", profile_id: "claude", model: "opus", effort: "high" }, subagents: null, fallback: null }],
+    expected_revision: 3,
+  });
+  expect(await screen.findByText(/applies at Butler's next check-in/)).toBeVisible();
+  expect(screen.getByRole("combobox", { name: "Build main agent" })).toHaveValue("harness|claude|opus");
+});
+
+it("pins an off-model goal through Core's route and reloads", async () => {
+  let pinned = false;
+  request.mockImplementation(async (path: string, init?: { method?: string; body?: string }) => {
+    if (path.endsWith("/goal/runtime-route")) { pinned = JSON.parse(init?.body ?? "{}").route === "release"; return {}; }
+    return snapshot(pinned ? { goals: [{ ...snapshot().goals[0], when: "pinned", pinned: true }], counts: { goals: 5, pinned: 1, off_model: 1 } } : {});
+  });
+  render(<ButlerGoalModelsSettings api={api} />);
+  const list = (await screen.findByText("Goals not on their stage's model")).closest("div")!;
+  await userEvent.click(within(list).getByRole("button", { name: "Pin Fuzz harness to its current model" }));
+  expect(request).toHaveBeenCalledWith("chat/sessions/chat-1/goal/runtime-route", expect.objectContaining({ method: "POST" }));
+  expect(await within(list).findByRole("button", { name: "Unpin Fuzz harness" })).toBeVisible();
+  expect(within(list).getByText("Pinned")).toBeVisible();
+});

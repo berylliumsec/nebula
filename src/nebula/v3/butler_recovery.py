@@ -67,6 +67,7 @@ from .domain import (
 )
 from .butler_capabilities import CLOSURE_REVIEW_SIGNAL, _BACKGROUND_CHANGES
 from .butler_global_capabilities import measured_harness_capacity
+from .butler_goal_models import expand_goal_models
 from .butler_instructions import ButlerInstructionsError, read_butler_instructions
 from .butler_precedent import read_precedents
 from .chat_assistant_config import chat_assistant_config
@@ -742,9 +743,11 @@ class ButlerRecoveryAgent:
             raise ButlerInstructionsError(
                 "Nebula-wide BUTLER.md changed; wait for the next scheduled check"
             )
-        return _with_butler_md(_SCHEDULED_FRAME, loaded.text)
+        return _with_butler_md(
+            _SCHEDULED_FRAME, await expand_goal_models(self.store, loaded.text)
+        )
 
-    def _event_instructions(self) -> str:
+    async def _event_instructions(self) -> str:
         """What an event-fired check is told: Core's prompt or BUTLER.md."""
 
         if check_instructions_mode() != "butler_md" or self.instructions_root is None:
@@ -763,7 +766,9 @@ class ButlerRecoveryAgent:
         if loaded is None:
             # diagnostic-expected: without BUTLER.md the built-in prompt applies.
             return _INSTRUCTIONS
-        return _with_butler_md(_EVENT_FRAME, loaded.text)
+        return _with_butler_md(
+            _EVENT_FRAME, await expand_goal_models(self.store, loaded.text)
+        )
 
     async def _butler_session(self, project_id: str) -> ChatSession:
         """The project's Butler chat, or one made on a shared Butler runtime.
@@ -1476,7 +1481,7 @@ class ButlerRecoveryAgent:
         check_goal = await self._scheduled_goal(case, session) if scheduled else None
         packet = await self._packet(case, runtime_local=local)
         instructions = (
-            ((await self._global_instructions(case)) or self._event_instructions())
+            ((await self._global_instructions(case)) or (await self._event_instructions()))
             + (
                 _STORAGE_INSTRUCTIONS
                 if case.signal == "storage.incident_reported"
@@ -2350,11 +2355,40 @@ class ButlerRecoveryService:
                         expected_revision=current.revision,
                     )
                 )
+        (await self._apply_goal_models())
         (await self._run_goal_hygiene())
         (await self._run_stuck_turn_sweep())
         (await self._run_operator_action_sweep())
         (await self._share_host_runtime(project_id))
         return True
+
+    async def _apply_goal_models(self) -> None:
+        """Apply the operator's saved Goal models at this scheduled check-in.
+
+        Goals then move to their stage's runtime at their next turn boundary
+        (butler_goal_models.py). A failure is recorded and the check still runs.
+        """
+
+        from .butler_goal_models import apply_saved_goal_models
+
+        try:
+            applied = await apply_saved_goal_models(self.store)
+        except Exception as caught_error:
+            record_caught_exception(
+                "butler",
+                "butler_recovery.goal_models_apply_failed",
+                "Saved goal models could not be applied at this check-in; the previous ones stay in effect.",
+                caught_error,
+                stage="goal-models",
+            )
+            return
+        if applied is not None:
+            record_diagnostic(
+                "info",
+                "butler",
+                "butler_recovery.goal_models_applied",
+                "Butler's check-in applied the saved goal models.",
+            )
 
     async def _run_stuck_turn_sweep(self) -> None:
         """Cancel and resume goal turns stuck without progress.

@@ -13376,7 +13376,9 @@ class HarnessRuntimeService:
         from .butler_instructions import butler_chat_mandate
 
         butler_mandate = (
-            butler_chat_mandate(getattr(self, "butler_instructions_root", None))
+            await butler_chat_mandate(
+                getattr(self, "butler_instructions_root", None), self.store
+            )
             if control_assistant and butler_recovery_case_id is None
             else ""
         )

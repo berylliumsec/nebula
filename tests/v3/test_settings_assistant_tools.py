@@ -72,8 +72,9 @@ def test_catalog_covers_settings_destinations_without_secrets():
         ]
         == "/projects"
     )
-    assert len(result["settings"]) == len(SETTING_DESTINATIONS) == 34
+    assert len(result["settings"]) == len(SETTING_DESTINATIONS) == 35
     assert any(item["id"] == "butler-check-interval" for item in result["settings"])
+    assert any(item["id"] == "butler-goal-models" for item in result["settings"])
     assert any(item["id"] == "typesafe" for item in result["settings"])
     assert (
         next(item for item in result["destinations"] if item["id"] == "storage")["path"]
@@ -569,6 +570,14 @@ async def test_control_session_lookup_is_authenticated_and_project_scoped(tmp_pa
 
 
 pytestmark = pytest.mark.anyio
+
+
+def test_goal_models_setting_is_a_settings_gateway_route():
+    from nebula.v3.settings_assistant_api import _GLOBAL_SETTINGS
+
+    destinations = {item[0]: item[2] for item in SETTING_DESTINATIONS}
+    assert destinations["butler-goal-models"] == "butler-goal-models-settings"
+    assert _GLOBAL_SETTINGS.match("/api/v1/butler/goal-models")
 
 
 def test_butler_subagents_setting_opens_butler_settings():

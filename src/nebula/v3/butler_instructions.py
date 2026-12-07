@@ -7,6 +7,7 @@ import os
 import stat
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 
 MAX_INSTRUCTIONS_BYTES = 65_536
@@ -81,13 +82,14 @@ def read_butler_instructions(data_root: Path) -> ButlerInstructions | None:
                 os.close(descriptor)
 
 
-def butler_chat_mandate(data_root: Path | None) -> str:
+async def butler_chat_mandate(data_root: Path | None, store: Any = None) -> str:
     """BUTLER.md for an interactive Butler chat, when the operator chose it.
 
     With ``NEBULA_BUTLER_CHECK_INSTRUCTIONS=butler_md`` the operator's
     BUTLER.md governs every Butler check; this gives the Butler chats the
     operator talks to (and Butler-mode threads) the same mandate. Anything
     else, or a missing or unreadable file, adds nothing.
+    ``{{nebula.goal_models}}`` is filled from ``store`` (butler_goal_models.py).
     """
 
     import os
@@ -105,4 +107,7 @@ def butler_chat_mandate(data_root: Path | None) -> str:
         return ""
     if loaded is None:
         return ""
-    return "\n\n<operator_butler_md>\n" + loaded.text + "\n</operator_butler_md>"
+    from .butler_goal_models import expand_goal_models
+
+    text = await expand_goal_models(store, loaded.text)
+    return "\n\n<operator_butler_md>\n" + text + "\n</operator_butler_md>"

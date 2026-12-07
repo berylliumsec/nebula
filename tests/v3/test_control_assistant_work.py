@@ -1052,6 +1052,52 @@ async def test_butler_goal_refuses_without_the_pinned_codex_route(tmp_path):
         )
 
 
+async def test_butler_goal_starts_on_the_applied_goal_models_default(tmp_path):
+    from nebula.v3.butler_goal_models import (
+        GoalModelsUpdate,
+        apply_saved_goal_models,
+        save_goal_models,
+    )
+
+    store, app, _ = _app(tmp_path)
+    project = await store.create(Engagement(name="Selected"))
+    provider = await store.create(
+        ProviderProfile(
+            name="Local",
+            provider_type="ollama",
+            is_local=True,
+            model_allowlist=["model-a"],
+        )
+    )
+    await save_goal_models(
+        store,
+        None,
+        GoalModelsUpdate(
+            default={
+                "main": {
+                    "backend": "provider",
+                    "profile_id": provider.id,
+                    "model": "model-a",
+                    "effort": "low",
+                }
+            },
+            expected_revision=0,
+        ),
+    )
+    await apply_saved_goal_models(store)
+    work = app.state.control_assistant_work
+    result = await dispatch_work_tool(
+        work,
+        project.id,
+        "nebula.work.create_goal_conversation",
+        {"objective": "Map the files", "completion_criteria": ["Report saved"]},
+    )
+    session = await store.get(ChatSession, result["session_id"])
+    assert session.provider_profile_id == provider.id
+    assert session.model == "model-a"
+    assert session.metadata["reasoning_effort"] == "low"
+
+
 async def test_goal_child_creation_keeps_lineage_and_project_scope(tmp_path):
     store, app, _ = _app(tmp_path)
     selected = await store.create(Engagement(name="Selected"))
