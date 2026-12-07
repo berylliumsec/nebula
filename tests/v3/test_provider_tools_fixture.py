@@ -70,4 +70,5 @@ async def test_retained_adapter_uses_real_catalog_broker_and_compaction(
         for item in requests
         if item["stage"] != "load"
     )
-    assert all(item["load_result_schema_count"] == 0 for item in requests)
+    # Loading never rewrites the instructions (the provider's cached prefix).
+    assert all(item["instruction_schema_count"] == 0 for item in requests)

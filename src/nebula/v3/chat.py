@@ -391,11 +391,14 @@ from .provider_tool_manifest import (
     read_manifest,
     reconcile as reconcile_tool_manifest,
     render_hints,
+    render_loaded,
     render_tools,
     reset_tools_instruction_base,
     stage_manifest,
     successful_load_names,
+    strip_loaded_tools,
     tools_instruction_base,
+    with_loaded_tools,
 )
 from .skill_catalog import (
     SkillSelection,
@@ -3087,6 +3090,16 @@ def _replays_restart_unknown(
     )
 
 
+def _keeps_load(result: ModelToolResult) -> bool:
+    """A successful catalog load, which clearing leaves in place.
+
+    It shows loaded definitions Core never evicts; clearing it would only move
+    them onto the operator's message (``with_loaded_tools``), freeing nothing.
+    """
+
+    return result.name == "tool_catalog.load" and not result.is_error
+
+
 def _cleared_tool_result(
     entry: Mapping[str, Any], output: dict[str, Any] | str
 ) -> dict[str, Any] | str:
@@ -3095,8 +3108,14 @@ def _cleared_tool_result(
     It keeps what the step was and where its full output is, as opencode's
     "[Old tool result content cleared]" and Codex's mid-turn compaction keep a
     turn going. A result already smaller than its receipt stays as it is.
+
+    A successful ``tool_catalog.load`` stays too: it shows loaded definitions
+    Core never evicts, which clearing would only move onto the operator's
+    message (``provider_tool_manifest.with_loaded_tools``), freeing nothing.
     """
 
+    if entry.get("name") == "tool_catalog.load" and entry.get("status") == "complete":
+        return output
     artifact_ids: list[str] = []
     for reference in entry.get("artifacts") or []:
         artifact_id = (
@@ -8414,7 +8433,9 @@ class ChatService:
                 fixed = ModelRequest(
                     model=selected_model,
                     messages=[],
-                    instructions=instructions + render_tools(selection),
+                    instructions=instructions
+                    + render_tools(selection)
+                    + render_loaded(selection),
                     tools=self._routing_tools(native.values()),
                     max_output_tokens=request.max_output_tokens,
                 )
@@ -8668,7 +8689,11 @@ class ChatService:
                 tool_catalog,
                 tool_manifest,
             )
-            self._ensure_request_capacity(profile, model_request, calibration)
+            # The saved request leaves out the loaded definitions: each step
+            # places them from the manifest (``_with_provider_tools``).
+            self._ensure_request_capacity(
+                profile, with_loaded_tools(model_request, tool_manifest), calibration
+            )
             session_id = (
                 session.id
                 if session is not None
@@ -12278,7 +12303,9 @@ class ChatService:
                 introduce=picks["preloaded"],
             )
             reserve += estimate_tokens(
-                render_tools(retained) + render_hints(picks, retained)
+                render_tools(retained)
+                + render_loaded(retained)
+                + render_hints(picks, retained)
             )
         elif deferred:
             reserve += estimate_tokens(
@@ -13018,7 +13045,11 @@ class ChatService:
         async def replayed(
             checkpoint: TurnCheckpoint | None, entries: list[dict[str, Any]]
         ) -> ModelRequest:
-            return request.model_copy(
+            # The loaded definitions are placed once the results and the
+            # checkpoint are final: which ones a load result already shows
+            # depends on them, and the block stays the message's last text.
+            base = strip_loaded_tools(request)
+            assembled = base.model_copy(
                 update={
                     "tool_results": (
                         await self._replayed_tool_history(
@@ -13026,12 +13057,15 @@ class ChatService:
                         )
                     ),
                     "messages": (
-                        request.messages
+                        base.messages
                         if checkpoint is None
-                        else _with_checkpoint(request.messages, checkpoint)
+                        else _with_checkpoint(base.messages, checkpoint)
                     ),
                 }
             )
+            if prepared.tool_manifest is None:
+                return assembled
+            return with_loaded_tools(assembled, prepared.tool_manifest)
 
         def cleared(
             fitted: ModelRequest,
@@ -13042,7 +13076,9 @@ class ChatService:
             whole = fitted.tool_results
             results = (
                 [
-                    receipt if result.call_id in call_ids else result
+                    receipt
+                    if result.call_id in call_ids and not _keeps_load(result)
+                    else result
                     for result, receipt in zip(whole, receipts, strict=True)
                 ]
                 if call_ids.intersection(result.call_id for result in whole)
@@ -13095,6 +13131,7 @@ class ChatService:
                 for retrieval in (False, True)
                 for result in whole[:-1]
                 if result.call_id not in sticky
+                and not _keeps_load(result)
                 and (result.name in RETRIEVAL_TOOL_NAMES) == retrieval
             ]
             earlier = _earlier_groups(whole) - thoughtless
@@ -13389,7 +13426,24 @@ class ChatService:
                     },
                 }
             )
-            if estimate_model_request(retry) < rejected:
+            # Sized as it will be sent: a load result's definitions are never
+            # evicted, so the send places them again (``_with_provider_tools``).
+            sent = (
+                with_loaded_tools(
+                    retry.model_copy(
+                        update={
+                            "tool_results": [
+                                managed_load_result(item, prepared.tool_manifest)
+                                for item in retry.tool_results
+                            ]
+                        }
+                    ),
+                    prepared.tool_manifest,
+                )
+                if prepared.tool_manifest is not None
+                else retry
+            )
+            if estimate_model_request(sent) < rejected:
                 # The provider counts more than Core estimates for this
                 # request, so later steps keep these cleared too rather than
                 # being rejected once more each.
@@ -13706,8 +13760,18 @@ class ChatService:
                 ],
             }
         )
+        # Loaded definitions ride outside the instructions, so loading one
+        # leaves the cached prefix intact.
+        result = with_loaded_tools(result, manifest)
         # A retained definition is never truncated or silently evicted.
-        fixed = result.model_copy(update={"messages": [], "tool_results": []})
+        fixed = result.model_copy(
+            update={
+                "instructions": (result.instructions or "") + render_loaded(manifest),
+                "messages": [],
+                "tool_results": [],
+                "core_loaded_tools": None,
+            }
+        )
         if not self._fits_request_capacity(
             prepared.provider_profile, fixed, prepared.estimate_calibration
         ):

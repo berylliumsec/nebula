@@ -5,8 +5,11 @@ deferred by default: the provider sees a compact directory and three fixed
 catalog tools instead of every schema. The model can choose from that directory,
 load the schemas it needs, and invoke a loaded tool through ``tool_catalog.call``.
 
-Native declarations stay stable within an admitted turn. Loaded schemas live in
-Core's canonical managed tools section, not repeated tool results. On-demand
+Native declarations stay stable within an admitted turn. The instructions hold
+a schema-free directory of every deferred tool; a loaded schema appears once per
+request, in its load result or on the operator's message
+(``provider_tool_manifest.with_loaded_tools``), so loading leaves the provider's
+cached prefix intact. On-demand
 context mode forgets those loaded schemas at the next new turn; always-loaded
 mode retains them across turns. The chat loop
 unwraps ``tool_catalog.call`` into the real tool before execution, so argument

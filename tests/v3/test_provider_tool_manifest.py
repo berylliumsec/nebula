@@ -18,6 +18,7 @@ from nebula.v3.runtime_coordination import LeaseLost
 from nebula.v3.providers import ModelMessage, ModelRequest, ModelToolResult
 from nebula.v3.provider_tool_manifest import (
     HINTS_START,
+    LOADED_START,
     SECTION_START,
     ToolManifest,
     absent_candidates,
@@ -29,6 +30,7 @@ from nebula.v3.provider_tool_manifest import (
     spec_digest,
     stage_manifest,
     legacy_present_names,
+    with_loaded_tools,
     with_tool_hints,
 )
 from nebula.v3.storage import ConflictError, NebulaStore
@@ -71,15 +73,35 @@ def test_one_canonical_section_preserves_the_complete_definition():
     )
     manifest = _manifest(spec, loaded=True)
     request = ModelRequest(messages=[ModelMessage(role="user", content="Use it")])
-    once = apply_tools_context(request, manifest)
-    twice = apply_tools_context(once, manifest)
+    once = with_loaded_tools(apply_tools_context(request, manifest), manifest)
+    twice = with_loaded_tools(apply_tools_context(once, manifest), manifest)
     assert once == twice
     assert once.instructions.count(SECTION_START) == 1
     value = json.loads(once.instructions.split(SECTION_START)[1].split("\n")[0])
-    assert value["loaded"][0]["description"] == description
-    assert value["loaded"][0]["input_schema"] == spec.input_schema
-    assert value["available_not_loaded"] == []
+    assert value["deferred"] == [
+        {
+            "name": MCP_TOOL,
+            "purpose": " ".join(description.split())[:120],
+            "source": spec.source_id,
+        }
+    ]
+    assert '"input_schema"' not in once.instructions
+    content = once.messages[0].content
+    assert content.startswith("Use it" + LOADED_START)
+    (loaded,) = json.loads(content.split(LOADED_START)[1])
+    assert loaded["description"] == description
+    assert loaded["input_schema"] == spec.input_schema
     assert spec.name not in {tool.name for tool in once.tools}
+
+
+def test_loading_a_schema_leaves_the_instructions_byte_identical():
+    """A load must not rewrite the request's leading bytes (prompt cache)."""
+
+    request = ModelRequest(messages=[ModelMessage(role="user", content="Use it")])
+    absent = apply_tools_context(request, _manifest())
+    loaded = apply_tools_context(absent, _manifest(loaded=True))
+    assert loaded.instructions == absent.instructions
+    assert with_loaded_tools(absent, _manifest()) == absent
 
 
 @pytest.mark.parametrize("constraint", ["required", "enum", "pattern", "maximum"])
@@ -162,19 +184,33 @@ def test_load_replay_retains_the_call_without_a_second_schema_copy():
         name="tool_catalog.load",
         arguments={"names": [MCP_TOOL]},
         output={
-            "loaded": [
-                {
-                    "name": MCP_TOOL,
-                    "description": spec.description,
-                    "input_schema": spec.input_schema,
-                }
-            ]
+            "loaded": [{"name": MCP_TOOL, "definition_digest": spec.definition_digest}]
         },
     )
     rendered = managed_load_result(result, manifest)
     assert rendered.call_id == result.call_id and rendered.arguments == result.arguments
-    assert "input_schema" not in rendered.output["loaded"][0]
-    assert rendered.output["loaded"][0]["definition_digest"] == spec.definition_digest
+    # The load result shows the current definition, so the operator's
+    # message does not carry a second copy.
+    assert rendered.output["loaded"][0]["input_schema"] == spec.input_schema
+    request = ModelRequest(
+        messages=[ModelMessage(role="user", content="Use it")],
+        tool_results=[rendered],
+    )
+    assert with_loaded_tools(request, manifest).messages == request.messages
+    # A tool that was already loaded stays on the operator's message: the
+    # repeated load replays without a schema.
+    again = managed_load_result(
+        result.model_copy(
+            update={"output": {"loaded": [{"name": MCP_TOOL, "already_loaded": True}]}}
+        ),
+        manifest,
+    )
+    assert "input_schema" not in again.output["loaded"][0]
+    carried = with_loaded_tools(
+        request.model_copy(update={"tool_results": [again]}), manifest
+    )
+    assert carried.messages[0].content.count(LOADED_START) == 1
+    assert with_loaded_tools(carried, manifest) == carried
     assert managed_load_result(
         result.model_copy(update={"is_error": True}), manifest
     ).is_error
@@ -399,3 +435,26 @@ async def test_native_harness_session_cannot_enter_provider_manifest_storage(tmp
             await stage_manifest(transaction, owner, _manifest(loaded=True))
     async with store.database.session() as session:
         assert list(await session.scalars(select(ProviderToolManifestRow))) == []
+
+
+@pytest.mark.parametrize("content", ["Use it", [{"type": "text", "text": "Use it"}]])
+def test_reapplying_after_a_trailing_checkpoint_keeps_one_definition_block(content):
+    """A turn checkpoint joins the operator message after the block; the next
+    application must still find and replace that block, not add a second."""
+
+    from nebula.v3.chat import TurnCheckpoint, _with_checkpoint
+
+    manifest = _manifest(loaded=True)
+    first = with_loaded_tools(
+        ModelRequest(messages=[ModelMessage(role="user", content=content)]), manifest
+    )
+    checkpoint = TurnCheckpoint(
+        through_step=1, summary={"done": "step 1"}, digest="d", token_estimate=1
+    )
+    folded = first.model_copy(
+        update={"messages": _with_checkpoint(first.messages, checkpoint)}
+    )
+    again = with_loaded_tools(folded, manifest)
+    text = json.dumps(again.model_dump(mode="json")["messages"])
+    assert text.count(LOADED_START.strip()) == 1
+    assert with_loaded_tools(again, manifest) == again

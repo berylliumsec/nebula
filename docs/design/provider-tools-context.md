@@ -31,10 +31,17 @@ reason. The search-index fingerprint is deliberately separate: it does not cover
 every schema constraint. Schema family 5 remains readable by older workers.
 
 The canonical representation is deterministic. Native tool declarations contain
-their definitions once; the managed tools section contains loaded deferred
-definitions once, plus a schema-free directory for absent definitions. Catalog
-load replay preserves the issued call and its result but refers to the managed
-definition, so replay does not introduce another authoritative schema copy.
+their definitions once. The managed tools section in the instructions is a
+schema-free directory of every deferred tool, loaded or not, so loading or
+forgetting a schema never changes the request's leading bytes and the provider's
+prefix cache survives it. Each loaded deferred definition appears once per
+request, rebuilt from the manifest: in the replayed `tool_catalog.load` result
+that introduced it, or else in a Core-owned block on the operator's latest
+message (schemas retained from earlier turns, preloads, and loads folded into a
+checkpoint). Core records the block's exact range on the request
+(`core_loaded_tools`) and replaces it on each application. A repeated load of a
+present definition replays as `already_loaded`, so the definition does not move.
+Tool-result clearing leaves successful load results in place.
 Suggestions name absent candidates and never establish presence.
 
 Tool manifests are not summarizer input. Ordinary, background and mid-turn

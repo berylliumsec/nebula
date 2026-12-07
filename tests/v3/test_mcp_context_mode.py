@@ -106,7 +106,10 @@ async def test_load_is_this_turn_only_and_old_manifest_and_replay_receipts_survi
         MCP_TOOL,
     }
     loaded_result = sent[1].tool_results[0].output["loaded"]
-    assert all(set(item) == {"name", "definition_digest"} for item in loaded_result)
+    # The load result is where this turn's definitions appear.
+    assert all(
+        set(item) == {"name", "description", "input_schema"} for item in loaded_result
+    )
     old = await _manifest(service, first.session.id)
     assert {SELECTED, MCP_TOOL} <= old.present_digests.keys()
     second = await service.prepare_async(_next(request, first.session.id))

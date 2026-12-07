@@ -1,9 +1,16 @@
 """Core-owned, revisioned tool knowledge for provider chats.
 
-Native declarations are the complete representation of native tools. Deferred
-definitions live in one managed instruction section, outside summarizable
-history. Discovery and ranking never establish schema presence. This module
-does not participate in native-harness loaded-tool tracking or context delivery.
+Native declarations are the complete representation of native tools. The
+instructions carry one managed section: a directory of every deferred tool,
+loaded or not, so loading a schema never changes the request's leading bytes
+and the provider's prompt cache keeps the conversation behind them. A loaded
+definition appears once per request: in the replayed ``tool_catalog.load``
+result that introduced it this turn, or else (schemas retained from earlier
+turns, preloads, results cleared or folded away) in a Core-owned block on the
+operator's message (``with_loaded_tools``). Both are rebuilt from the durable
+manifest, never from summarizable history. Discovery and ranking never
+establish schema presence. This module does not participate in native-harness
+loaded-tool tracking or context delivery.
 """
 
 from __future__ import annotations
@@ -21,6 +28,8 @@ from .database import EntityRow, ProviderToolManifestRow
 from .domain import ChatBackend, ChatSession, NebulaModel, utc_now
 from .providers import (
     InstructionSectionProvenance,
+    MessageBlockProvenance,
+    ModelMessage,
     ModelRequest,
     ModelToolResult,
     ToolDefinition,
@@ -32,6 +41,8 @@ MANIFEST_KEY = "provider_tool_manifest"
 SECTION_START = "\n\nBEGIN NEBULA MANAGED TOOLS (JSON DATA)\n"
 SECTION_END = "\nEND NEBULA MANAGED TOOLS"
 HINTS_START = "\n\nTool relevance hints (ranking only; no schemas): "
+LOADED_START = "\n\nLOADED NEBULA TOOL DEFINITIONS (Core-managed JSON data; call through tool_catalog.call)\n"
+_LOADED_NOTE = "Loaded. Call through tool_catalog.call."
 
 
 def canonical_json(value: Any) -> str:
@@ -272,6 +283,7 @@ def catalog_load_receipt(
         return None
     definitions = {item.name: item for item in manifest.definitions}
     facts: dict[str, str] = {}
+    already: list[str] = []
     for item in loaded:
         if not isinstance(item, Mapping) or not isinstance(item.get("name"), str):
             return None
@@ -282,13 +294,23 @@ def catalog_load_receipt(
             or item.get("input_schema") != definition.input_schema
         ):
             return None
+        if definition.schema_present:
+            # The request already shows this exact definition. Replaying it
+            # again here would move it out of the operator's message and
+            # rewrite the cached request from there.
+            if definition.name not in already:
+                already.append(definition.name)
+            continue
         facts[definition.name] = definition.definition_digest
     return {
         "loaded": [
-            {"name": name, "definition_digest": digest}
-            for name, digest in facts.items()
+            *(
+                {"name": name, "definition_digest": digest}
+                for name, digest in facts.items()
+            ),
+            *({"name": name, "already_loaded": True} for name in already),
         ],
-        "note": "Complete definitions are retained by Core in the managed tools section; call through tool_catalog.call.",
+        "note": _LOADED_NOTE,
     }, facts
 
 
@@ -312,23 +334,18 @@ def legacy_present_names(
 
 
 def render_tools(manifest: ToolManifest) -> str:
-    """One deterministic, schema-complete section; native schemas stay native."""
+    """The instructions' deterministic directory of every deferred tool.
+
+    It lists loaded and absent tools alike and holds no schema, so it changes
+    only when the eligible deferred tools or their descriptions change, never
+    when a schema is loaded or forgotten. Native schemas stay native.
+    """
 
     deferred = [
         item for item in manifest.definitions if item.representation == "deferred"
     ]
     if not deferred:
         return ""
-    loaded = [
-        {
-            "name": item.name,
-            "source": item.source_id,
-            "description": item.description,
-            "input_schema": item.input_schema,
-        }
-        for item in deferred
-        if item.schema_present
-    ]
     directory = [
         {
             "name": item.name,
@@ -336,19 +353,76 @@ def render_tools(manifest: ToolManifest) -> str:
             "purpose": " ".join(item.description.split())[:120],
         }
         for item in deferred
-        if not item.schema_present
     ]
     return (
         SECTION_START
         + canonical_json(
             {
-                "catalog": "Use tool_catalog.search to find tools, tool_catalog.load to load a schema, and tool_catalog.call to call a loaded tool. Loading grants no execution permission.",
-                "available_not_loaded": directory,
-                "loaded": loaded,
+                "catalog": "Use tool_catalog.search to find tools, tool_catalog.load to load a schema, and tool_catalog.call to call a loaded tool. Loading grants no execution permission. Loaded definitions appear in tool_catalog.load results and in the LOADED NEBULA TOOL DEFINITIONS block on the operator's message.",
+                "deferred": directory,
             }
         )
         + SECTION_END
     )
+
+
+def _loaded_entry(item: ToolKnowledge) -> dict[str, Any]:
+    return {
+        "name": item.name,
+        "source": item.source_id,
+        "description": item.description,
+        "input_schema": item.input_schema,
+    }
+
+
+def loaded_definitions(manifest: ToolManifest) -> list[ToolKnowledge]:
+    return [
+        item
+        for item in manifest.definitions
+        if item.representation == "deferred" and item.schema_present
+    ]
+
+
+def render_loaded(manifest: ToolManifest, *, exclude: Iterable[str] = ()) -> str:
+    """The loaded deferred definitions the request carries outside load results."""
+
+    skipped = set(exclude)
+    loaded = [
+        _loaded_entry(item)
+        for item in loaded_definitions(manifest)
+        if item.name not in skipped
+    ]
+    if not loaded:
+        return ""
+    return LOADED_START + canonical_json(loaded)
+
+
+def covered_by_load_results(
+    tool_results: Iterable[ModelToolResult], manifest: ToolManifest
+) -> set[str]:
+    """Loaded names whose current complete definition a replayed load result shows."""
+
+    current = {item.name: item for item in loaded_definitions(manifest)}
+    covered: set[str] = set()
+    for result in tool_results:
+        if (
+            result.name != "tool_catalog.load"
+            or result.is_error
+            or not isinstance(result.output, dict)
+            or not isinstance(result.output.get("loaded"), list)
+        ):
+            continue
+        for item in result.output["loaded"]:
+            if not isinstance(item, Mapping):
+                continue
+            definition = current.get(item.get("name"))  # type: ignore[arg-type]
+            if (
+                definition is not None
+                and item.get("description") == definition.description
+                and item.get("input_schema") == definition.input_schema
+            ):
+                covered.add(definition.name)
+    return covered
 
 
 def render_hints(receipt: Mapping[str, Any], manifest: ToolManifest) -> str:
@@ -563,7 +637,14 @@ def with_tool_hints(
 def managed_load_result(
     result: ModelToolResult, manifest: ToolManifest
 ) -> ModelToolResult:
-    """Keep replayed load outcomes while the manifest owns their full schemas."""
+    """A replayed load result showing the manifest's current complete definitions.
+
+    The result sits at its own place in the turn's history, so the schema it
+    introduces arrives after the cached prefix instead of rewriting the
+    instructions. The stored receipt names the tools; the definitions come
+    from the durable manifest. ``with_loaded_tools`` then omits them from the
+    operator's message, so the request still holds one copy.
+    """
 
     if (
         result.name != "tool_catalog.load"
@@ -574,24 +655,152 @@ def managed_load_result(
     loaded = result.output.get("loaded")
     if not isinstance(loaded, list):
         return result
-    present = manifest.present_digests
-    names: list[str] = []
+    present = {item.name: item for item in loaded_definitions(manifest)}
+    names: dict[str, bool] = {}
     for item in loaded:
         if isinstance(item, dict):
             name = item.get("name")
             if not isinstance(name, str):
                 return result
-            names.append(name)
+            names[name] = names.get(name, False) or item.get("already_loaded") is True
     if not names or any(name not in present for name in names):
         return result
     return result.model_copy(
         update={
             "output": {
                 "loaded": [
-                    {"name": name, "definition_digest": present[name]} for name in names
+                    {"name": name, "already_loaded": True}
+                    if already
+                    else {
+                        "name": name,
+                        "description": present[name].description,
+                        "input_schema": present[name].input_schema,
+                    }
+                    for name, already in names.items()
                 ],
-                "note": "Complete definitions are in the managed tools section; call through tool_catalog.call.",
+                "note": _LOADED_NOTE,
             }
+        }
+    )
+
+
+def _owned_block_range(text: str, proof: MessageBlockProvenance) -> int | None:
+    """Where the exact block Core recorded starts in ``text``, if it is there.
+
+    Text added after the block (a turn checkpoint, completion feedback) does
+    not hide it. The marker only narrows the search; the recorded hash and
+    length decide.
+    """
+
+    marker = LOADED_START.strip()
+    lead = len(LOADED_START) - len(LOADED_START.lstrip())
+    offset = 0
+    while (found := text.find(marker, offset)) >= 0:
+        for begin in (found - lead, found):
+            if (
+                begin >= 0
+                and _sha256(text[begin : begin + proof.length]) == proof.sha256
+            ):
+                return begin
+        offset = found + len(marker)
+    return None
+
+
+def strip_loaded_tools(request: ModelRequest) -> ModelRequest:
+    """``request`` without the block Core proved it added, wherever it now sits."""
+
+    proof = request.core_loaded_tools
+    if proof is None:
+        return request
+    cleared = request.model_copy(update={"core_loaded_tools": None})
+    messages = list(request.messages)
+    if proof.message_index >= len(messages):
+        return cleared
+    message = messages[proof.message_index]
+    content = message.content
+    if message.role != "user":
+        return cleared
+    remaining: str | list[dict[str, Any]]
+    if isinstance(content, str):
+        begin = _owned_block_range(content, proof)
+        if begin is None:
+            return cleared
+        remaining = content[:begin] + content[begin + proof.length :]
+        empty = not remaining.strip()
+    else:
+        index = next(
+            (
+                position
+                for position, part in enumerate(content)
+                if isinstance(part, dict)
+                and part.get("type") == "text"
+                and isinstance(part.get("text"), str)
+                and len(part["text"]) == proof.length
+                and _sha256(part["text"]) == proof.sha256
+            ),
+            None,
+        )
+        if index is None:
+            return cleared
+        remaining = [*content[:index], *content[index + 1 :]]
+        empty = not remaining
+    if proof.whole_message and empty:
+        del messages[proof.message_index]
+    else:
+        messages[proof.message_index] = message.model_copy(
+            update={"content": remaining}
+        )
+    return cleared.model_copy(update={"messages": messages})
+
+
+def with_loaded_tools(request: ModelRequest, manifest: ToolManifest) -> ModelRequest:
+    """``request`` carrying each loaded deferred definition exactly once.
+
+    A definition a replayed load result already shows stays there; the rest
+    (schemas retained from earlier turns, preloads, loads whose results were
+    cleared or folded into the checkpoint) ride on the operator's message,
+    after which only that message and what follows it change. The block is
+    recomputed from the manifest on every application and replaces the one
+    Core appended before, so applying this again changes nothing.
+    """
+
+    request = strip_loaded_tools(request)
+    block = render_loaded(
+        manifest, exclude=covered_by_load_results(request.tool_results, manifest)
+    )
+    if not block:
+        return request
+    messages = list(request.messages)
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if message.role != "user":
+            continue
+        if isinstance(message.content, str):
+            content: str | list[dict[str, Any]] = message.content + block
+            added = block
+        else:
+            added = block.lstrip()
+            content = [*message.content, {"type": "text", "text": added}]
+        messages[index] = message.model_copy(update={"content": content})
+        return request.model_copy(
+            update={
+                "messages": messages,
+                "core_loaded_tools": MessageBlockProvenance(
+                    message_index=index, sha256=_sha256(added), length=len(added)
+                ),
+            }
+        )
+    added = block.lstrip()
+    messages.append(ModelMessage(role="user", content=added))
+    return request.model_copy(
+        update={
+            "messages": messages,
+            "core_loaded_tools": MessageBlockProvenance(
+                message_index=len(messages) - 1,
+                sha256=_sha256(added),
+                length=len(added),
+                whole_message=True,
+            ),
         }
     )
 
