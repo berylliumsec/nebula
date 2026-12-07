@@ -523,7 +523,7 @@
         "ui/src/components/NotebookPanel.tsx::readNotebook",
         "ui/src/components/NotebookPanel.tsx::saveNotebookCell",
         "ui/src/components/NotebookPanel.tsx::notebookStatus",
-        "ui/src/pages/SessionsPage.tsx::notebookStatus"
+        "ui/src/mcpTools.ts::notebookStatus"
       ],
       "core_owner": "NotebookService, project workspace file and cell revisions",
       "butler": {
@@ -1242,7 +1242,7 @@
         "ui/src/pages/SessionsPage.tsx::updateEngagementAssistantDefaults",
         "ui/src/pages/SessionsPage.tsx::updateChatAssistantConfig",
         "ui/src/pages/SessionsPage.tsx::listHarnessSkills",
-        "ui/src/pages/SessionsPage.tsx::listMcpServers",
+        "ui/src/mcpTools.ts::listMcpServers",
         "ui/src/pages/SessionsPage.tsx::listSkills",
         "ui/src/pages/SessionsPage.tsx::preflightChatRuntimeSwitch",
         "ui/src/components/McpServerChoices.tsx::getEngagementScope",
@@ -5673,6 +5673,14 @@
       "count": 1
     },
     {
+      "key": "ui/src/mcpTools.ts::listMcpServers",
+      "count": 1
+    },
+    {
+      "key": "ui/src/mcpTools.ts::notebookStatus",
+      "count": 1
+    },
+    {
       "key": "ui/src/pages/AgentsPage.tsx::discussRun",
       "count": 1
     },
@@ -5941,10 +5949,6 @@
       "count": 1
     },
     {
-      "key": "ui/src/pages/SessionsPage.tsx::listMcpServers",
-      "count": 1
-    },
-    {
       "key": "ui/src/pages/SessionsPage.tsx::listNativeHooks",
       "count": 1
     },
@@ -5958,10 +5962,6 @@
     },
     {
       "key": "ui/src/pages/SessionsPage.tsx::listToolCallArtifacts",
-      "count": 1
-    },
-    {
-      "key": "ui/src/pages/SessionsPage.tsx::notebookStatus",
       "count": 1
     },
     {
