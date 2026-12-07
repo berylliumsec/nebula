@@ -12,10 +12,15 @@ export interface GoalModelRuntime {
   cyber_access_program?: CyberAccessProgram | null;
 }
 
-/** A Work stage label and its runtimes; an unset main follows Any stage. */
+/**
+ * A Work stage label and its runtimes; an unset main follows Any stage.
+ * `alternatives` are further models the stage allows: a goal on `main` or any
+ * of them stays there, so Butler can move goals between them by quota.
+ */
 export interface GoalModelRow {
   stage: string;
   main?: GoalModelRuntime | null;
+  alternatives?: GoalModelRuntime[];
   subagents?: GoalModelRuntime | null;
   fallback?: GoalModelRuntime | null;
 }
@@ -24,6 +29,8 @@ export interface GoalModelsStage {
   label: string;
   projects: number;
   goals: number;
+  /** Goals of this stage on each of its listed models. */
+  on_models?: { label: string; goals: number }[];
 }
 
 export interface GoalModelsGoal {

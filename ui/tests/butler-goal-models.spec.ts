@@ -13,7 +13,8 @@ import { withOwnedCleanup } from "./fixtures/owned-cleanup";
  * Butler goal models on a production-built LAN Core: Settings lists the Work
  * stage labels projects use, offers the configured providers' models, saves a
  * model for a stage through Core with its revision, shows that it applies at
- * Butler's next check-in, and the saved row survives a reload.
+ * Butler's next check-in, lists a second model for the stage in order, and
+ * the saved rows survive a reload.
  */
 
 interface TestCore {
@@ -118,7 +119,7 @@ test("Butler goal models save by Work stage on production LAN Core", async ({ pa
       };
       const fast = await provider("Fast fixture", "model-fast");
       const deep = await provider("Deep fixture", "model-deep");
-      type Read = { revision: number; stages: Array<{ stage: string; main: { profile_id: string; model: string } | null }>; stage_catalog: Array<{ label: string }>; pending_apply: boolean };
+      type Read = { revision: number; stages: Array<{ stage: string; main: { profile_id: string; model: string } | null; alternatives?: Array<{ model: string }> }>; stage_catalog: Array<{ label: string }>; pending_apply: boolean };
       const before = await (await api.get("butler/goal-models")).json() as Read;
       expect(before.stage_catalog.map(stage => stage.label)).toEqual(["Discovery", "Build"]);
 
@@ -154,8 +155,22 @@ test("Butler goal models save by Work stage on production LAN Core", async ({ pa
       expect(saved.pending_apply).toBe(true);
       expect(saved.stages.map(row => [row.stage, row.main?.profile_id, row.main?.model])).toEqual([["Build", deep, "model-deep"]]);
 
+      // A stage may list a second model, so Butler can move its goals between them.
+      await section.getByRole("button", { name: "Add a model to Build" }).click();
+      await section.getByRole("combobox", { name: "Build model 2", exact: true }).selectOption(`provider|${fast}|model-fast`);
+      const second = section.getByRole("combobox", { name: "Build model 2", exact: true });
+      const box = await second.boundingBox();
+      expect(box && box.x >= 0 && box.x + box.width <= width + 1, `second model fits ${width}px`).toBe(true);
+      await section.getByRole("button", { name: "Save" }).click();
+      await expect.poll(async () => ((await (await api.get("butler/goal-models")).json()) as Read).stages
+        .map(row => [row.stage, row.main?.model, ...(row.alternatives ?? []).map(item => item.model)]), { timeout: 30_000 })
+        .toEqual([["Build", "model-deep", "model-fast"]]);
+      await page.screenshot({ path: testInfo.outputPath("goal-models-two.png"), fullPage: false });
+      await testInfo.attach("goal-models-two", { path: testInfo.outputPath("goal-models-two.png"), contentType: "image/png" });
+
       await page.reload();
       await expect(page.locator("#butler-goal-models-settings").getByRole("combobox", { name: "Build main agent", exact: true })).toHaveValue(`provider|${deep}|model-deep`, { timeout: 30_000 });
+      await expect(page.locator("#butler-goal-models-settings").getByRole("combobox", { name: "Build model 2", exact: true })).toHaveValue(`provider|${fast}|model-fast`);
       await expect(page.locator("#butler-goal-models-settings").getByRole("combobox", { name: "Any stage main agent", exact: true })).toHaveValue(`provider|${fast}|model-fast`);
     } finally {
       await api.dispose();

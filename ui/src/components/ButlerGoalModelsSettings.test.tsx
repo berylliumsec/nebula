@@ -61,8 +61,8 @@ it("saves a stage's model with Core's revision and shows Core's result", async (
   await waitFor(() => expect(request).toHaveBeenCalledWith("butler/goal-models", expect.objectContaining({ method: "PUT" })));
   const put = request.mock.calls.find(([, init]) => init?.method === "PUT")!;
   expect(JSON.parse(put[1].body)).toEqual({
-    default: { stage: "", main: { backend: "provider", profile_id: "router", model: "flash", effort: "high" }, subagents: null, fallback: null },
-    stages: [{ stage: "Build", main: { backend: "harness", profile_id: "claude", model: "opus", effort: "high" }, subagents: null, fallback: null }],
+    default: { stage: "", main: { backend: "provider", profile_id: "router", model: "flash", effort: "high" }, alternatives: [], subagents: null, fallback: null },
+    stages: [{ stage: "Build", main: { backend: "harness", profile_id: "claude", model: "opus", effort: "high" }, alternatives: [], subagents: null, fallback: null }],
     expected_revision: 3,
   });
   expect(await screen.findByText(/applies at Butler's next check-in/)).toBeVisible();
@@ -81,4 +81,28 @@ it("pins an off-model goal through Core's route and reloads", async () => {
   expect(request).toHaveBeenCalledWith("chat/sessions/chat-1/goal/runtime-route", expect.objectContaining({ method: "POST" }));
   expect(await within(list).findByRole("button", { name: "Unpin Fuzz harness" })).toBeVisible();
   expect(within(list).getByText("Pinned")).toBeVisible();
+});
+
+it("lists a second model for a stage, saves both in order and removes one", async () => {
+  request.mockImplementation(async (_path: string, init?: { method?: string; body?: string }) => {
+    if (init?.method === "PUT") return snapshot({ stages: JSON.parse(init.body ?? "{}").stages, revision: 4, pending_apply: true });
+    return snapshot({ stages: [{ stage: "Discovery", main: { backend: "harness", profile_id: "claude", model: "opus", effort: "high" } }] });
+  });
+  render(<ButlerGoalModelsSettings api={api} />);
+  await userEvent.click(await screen.findByRole("button", { name: "Add a model to Discovery" }));
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: "Discovery model 2" }), "provider|router|flash");
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(request).toHaveBeenCalledWith("butler/goal-models", expect.objectContaining({ method: "PUT" })));
+  const put = request.mock.calls.find(([, init]) => init?.method === "PUT")!;
+  expect(JSON.parse(put[1].body).stages).toEqual([{
+    stage: "Discovery",
+    main: { backend: "harness", profile_id: "claude", model: "opus", effort: "high" },
+    alternatives: [{ backend: "provider", profile_id: "router", model: "flash", effort: null }],
+    subagents: null,
+    fallback: null,
+  }]);
+  expect(await screen.findByRole("combobox", { name: "Discovery model 2" })).toHaveValue("provider|router|flash");
+  await userEvent.click(screen.getByRole("button", { name: "Remove Discovery model 2" }));
+  expect(screen.queryByRole("combobox", { name: "Discovery model 2" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
 });

@@ -29,6 +29,16 @@ starts without naming a runtime starts on the Any stage row, and while the
 setting is applied Core's built-in Codex goal route is not forced.
 `{{nebula.goal_models}}` in BUTLER.md is filled from the applied rows.
 
+A row may list several models, first preferred (`alternatives`). Each becomes
+a route; the first carries the stage and names the others in `alternatives`.
+A goal on any of them is in policy and stays there, so Butler can move goals
+between a stage's models by quota and credits without pinning them; a goal on
+none of them moves to the first. A goal moved to a model its stage does not
+list (by Butler for capacity, or by hand) is pinned with
+`release_kind: "hand"`, and Core unpins it once it is back on a listed model.
+A pin placed with the `release` route action (`release_kind: "operator"`)
+stays until it is unpinned.
+
 ## Configuration (operator)
 
 Both variables are set in Core's service environment. The environment, not a

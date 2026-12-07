@@ -185,15 +185,8 @@ def policy_from_rows(
     taken = {DEFAULT_ROUTE}
 
     def add(name: str, labels: list[str], row: GoalModelRow, main: GoalModelRuntime) -> None:
-        route: dict[str, Any] = {
-            "name": name,
-            "stages": labels,
-            "main": _route_main(main),
-            "subagents": _route_subagents(row.subagents or main),
-        }
-        if row.fallback is not None and main.backend == "harness":
-            fallback = f"{name}.fallback"
-            route["fallback"] = fallback
+        fallback = f"{name}.fallback" if row.fallback is not None else None
+        if fallback is not None:
             routes.append(
                 {
                     "name": fallback,
@@ -202,7 +195,25 @@ def policy_from_rows(
                     "subagents": _route_subagents(row.fallback),
                 }
             )
-        routes.append(route)
+
+        def one(route_name: str, stages: list[str], runtime: GoalModelRuntime) -> dict[str, Any]:
+            route: dict[str, Any] = {
+                "name": route_name,
+                "stages": stages,
+                "main": _route_main(runtime),
+                "subagents": _route_subagents(row.subagents or runtime),
+            }
+            if fallback is not None and runtime.backend == "harness":
+                route["fallback"] = fallback
+            return route
+
+        others = [
+            one(f"{name}.{index}", [], runtime)
+            for index, runtime in enumerate(row.alternatives, start=2)
+        ]
+        first = one(name, labels, main)
+        first["alternatives"] = [item["name"] for item in others]
+        routes.extend([first, *others])
 
     if default is not None and default.main is not None:
         add(DEFAULT_ROUTE, [], default, default.main)
@@ -314,10 +325,22 @@ async def validate_rows(
             runtime = getattr(row, part)
             if runtime is not None:
                 await _validate_runtime(store, runtime, f"{name} {part}")
+        if row.alternatives and row.main is None:
+            raise GoalModelsError(f"{name}: choose a first model before adding more")
+        listed = {_runtime_key(row.main)} if row.main is not None else set()
+        for index, runtime in enumerate(row.alternatives, start=2):
+            await _validate_runtime(store, runtime, f"{name} model {index}")
+            if _runtime_key(runtime) in listed:
+                raise GoalModelsError(f"{name}: {runtime.model} is listed twice")
+            listed.add(_runtime_key(runtime))
         if row.main is None and (row.subagents or row.fallback) and name != "Any stage":
             raise GoalModelsError(f"{name}: choose a main runtime before its subagents or fallback")
     if default is not None and default.main is None and (default.subagents or default.fallback):
         raise GoalModelsError("Any stage: choose a main runtime first")
+
+
+def _runtime_key(runtime: GoalModelRuntime) -> tuple[str, str, str]:
+    return (runtime.backend, runtime.profile_id, runtime.model)
 
 
 async def _profile_names(store: NebulaStore) -> dict[tuple[str, str], str]:
@@ -347,6 +370,10 @@ def render_rows(
         if row is None or row.main is None:
             return f"- {label}: as Any stage"
         text = f"- {label}: {describe_runtime(row.main, names)}"
+        if row.alternatives:
+            text += "".join(
+                f", or {describe_runtime(other, names)}" for other in row.alternatives
+            )
         if row.subagents is not None:
             text += f"; subagents {describe_runtime(row.subagents, names)}"
         if row.fallback is not None and row.main.backend == "harness":
@@ -360,8 +387,11 @@ def render_rows(
         lines.append(line("Any stage (default, and new goals)", default))
     lines += [line(row.stage, row) for row in stages]
     lines.append(
-        "Core keeps each unpinned goal on its Work stage's runtime from its next "
-        "turn; a goal whose runtime is changed by hand stays pinned to it."
+        "Where a stage lists several models (first is preferred), a goal on any "
+        "of them stays there: move goals between them as quota and credits "
+        "require. Core moves an unpinned goal on none of them to the first at "
+        "its next turn. A goal moved to a model its stage does not list is "
+        "pinned there until it is moved back to a listed model."
     )
     return "\n".join(lines)
 
@@ -507,6 +537,7 @@ async def _goal_rows(
         )
     counts = {"goals": len(rows), "pinned": 0, "off_model": 0}
     stage_goals: dict[str, int] = {}
+    on_models: dict[str, dict[str, int]] = {}
     listed: list[dict[str, Any]] = []
     for payload, status, project_name in rows:
         session_id = payload.get("id")
@@ -520,12 +551,17 @@ async def _goal_rows(
         route = _target(saved_policy, label)
         if route is None:
             continue
-        wanted = {
-            "backend": route.main.backend,
-            "profile_id": route.main.profile_id,
-            "model": route.main.model,
-        }
-        if (runtime["queued"] or runtime["current"]) == wanted:
+        group = [
+            {"backend": item.main.backend, "profile_id": item.main.profile_id, "model": item.main.model}
+            for item in saved_policy.group(route)
+        ]
+        wanted = group[0]
+        effective = runtime["queued"] or runtime["current"]
+        if effective in group:
+            if label:
+                on = on_models.setdefault(label.casefold(), {})
+                key = _label(effective, names)
+                on[key] = on.get(key, 0) + 1
             continue
         counts["off_model"] += 1
         if pinned:
@@ -553,6 +589,13 @@ async def _goal_rows(
         )
     for entry in catalog:
         entry["goals"] = stage_goals.get(entry["label"].casefold(), 0)
+        entry["on_models"] = [
+            {"label": key, "goals": count}
+            for key, count in sorted(
+                on_models.get(entry["label"].casefold(), {}).items(),
+                key=lambda item: -item[1],
+            )
+        ]
     return listed, counts
 
 

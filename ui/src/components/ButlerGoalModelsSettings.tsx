@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Copy, RotateCcw } from "lucide-react";
+import { Copy, Plus, RotateCcw, X } from "lucide-react";
 import type { ApiClient } from "../api/client";
 import {
   BUTLER_GOAL_MODELS_CHANGED_EVENT,
@@ -20,7 +20,10 @@ import { Timestamp } from "./Timestamp";
 import styles from "./ButlerGoalModelsSettings.module.css";
 
 type Part = "main" | "subagents" | "fallback";
-type Rows = { default: GoalModelRow; stages: Record<string, GoalModelRow> };
+/** In the editor a just-added model slot is null until a model is picked. */
+type DraftRow = Omit<GoalModelRow, "alternatives"> & { alternatives?: (GoalModelRuntime | null)[] };
+type Rows = { default: DraftRow; stages: Record<string, DraftRow> };
+const MAX_MODELS = 8;
 
 const CYBER_LABELS: Record<CyberAccessProgram, string> = {
   standard: "Standard",
@@ -40,22 +43,30 @@ function key(label: string): string {
 }
 
 function rowsFrom(data: ButlerGoalModels): Rows {
-  const stages: Record<string, GoalModelRow> = {};
+  const stages: Record<string, DraftRow> = {};
   for (const row of data.stages) stages[key(row.stage)] = { ...row };
   return { default: { stage: "", ...(data.default ?? {}) }, stages };
 }
 
 function payload(rows: Rows, order: string[]): { default: GoalModelRow | null; stages: GoalModelRow[] } {
-  const clean = (row: GoalModelRow): GoalModelRow => ({
-    stage: row.stage,
-    main: row.main ?? null,
-    subagents: row.main ? row.subagents ?? null : null,
-    fallback: row.main?.backend === "harness" ? row.fallback ?? null : null,
-  });
+  const clean = (row: DraftRow): GoalModelRow => {
+    const alternatives = row.main ? (row.alternatives ?? []).filter((item): item is GoalModelRuntime => Boolean(item)) : [];
+    return {
+      stage: row.stage,
+      main: row.main ?? null,
+      alternatives,
+      subagents: row.main ? row.subagents ?? null : null,
+      fallback: hasHarness(row) ? row.fallback ?? null : null,
+    };
+  };
   return {
     default: rows.default.main ? clean({ ...rows.default, stage: "" }) : null,
-    stages: order.map((label) => rows.stages[key(label)]).filter((row): row is GoalModelRow => Boolean(row?.main)).map(clean),
+    stages: order.map((label) => rows.stages[key(label)]).filter((row): row is DraftRow => Boolean(row?.main)).map(clean),
   };
+}
+
+function hasHarness(row?: DraftRow): boolean {
+  return Boolean(row?.main) && [row!.main, ...(row!.alternatives ?? [])].some((item) => item?.backend === "harness");
 }
 
 interface Choice {
@@ -203,14 +214,27 @@ export function ButlerGoalModelsSettings({ api, previewMode = false }: { api?: A
   const dirty = Boolean(data) && JSON.stringify(payload(rows, order)) !== JSON.stringify(payload(rowsFrom(data!), order));
   const editable = Boolean(api) && !previewMode && !loading && !saving && Boolean(data);
 
-  const update = (label: string | null, part: Part, runtime: GoalModelRuntime | null) => {
+  const change = (label: string | null, edit: (row: DraftRow) => DraftRow) => {
     setNotice(undefined);
     setRows((current) => {
-      if (label === null) return { ...current, default: { ...current.default, [part]: runtime } };
+      if (label === null) return { ...current, default: edit(current.default) };
       const existing = current.stages[key(label)] ?? { stage: label };
-      return { ...current, stages: { ...current.stages, [key(label)]: { ...existing, stage: existing.stage || label, [part]: runtime } } };
+      return { ...current, stages: { ...current.stages, [key(label)]: edit({ ...existing, stage: existing.stage || label }) } };
     });
   };
+  const update = (label: string | null, part: Part, runtime: GoalModelRuntime | null) => change(label, (row) => {
+    // Clearing the first model promotes the next listed one.
+    if (part === "main" && !runtime && row.alternatives?.length) {
+      const [next, ...rest] = row.alternatives;
+      return { ...row, main: next, alternatives: rest };
+    }
+    return { ...row, [part]: runtime };
+  });
+  const setAlternative = (label: string | null, index: number, runtime: GoalModelRuntime | null | undefined) => change(label, (row) => {
+    const list = [...(row.alternatives ?? [])];
+    if (runtime === undefined) list.splice(index, 1); else list[index] = runtime;
+    return { ...row, alternatives: list };
+  });
 
   const save = async () => {
     if (!api || !data) return;
@@ -256,14 +280,28 @@ export function ButlerGoalModelsSettings({ api, previewMode = false }: { api?: A
     const idBase = `goal-models-${label === null ? "default" : key(label).replace(/[^a-z0-9]+/g, "-")}`;
     const stage = label === null ? undefined : catalog.get(key(label));
     const inherits = label !== null && !row?.main;
+    const alternatives = row?.alternatives ?? [];
+    const spread = stage?.on_models ?? [];
     return <div className={styles.row} role="row" key={idBase} data-stage={name}>
       <div className={styles.stage} role="rowheader">
         <strong>{name}</strong>
         <small>{label === null ? "Default, and every new goal" : stage ? `${stage.goals} ${stage.goals === 1 ? "goal" : "goals"} · ${stage.projects} ${stage.projects === 1 ? "project" : "projects"}` : "Not in any project's Work stages"}</small>
       </div>
       <div role="cell" className={styles.cell}>
-        <span className={styles.cellLabel}>Main agent</span>
-        <RuntimePicker id={`${idBase}-main`} label={`${name} main agent`} value={row?.main} empty={label === null ? "Not set (goals keep theirs)" : "Use Any stage"} harnesses={harnesses} providers={providers} disabled={!editable} onChange={(runtime) => update(label, "main", runtime)} />
+        <span className={styles.cellLabel}>Models · first is preferred</span>
+        <ol className={styles.models}>
+          <li>
+            {alternatives.length > 0 && <span className={styles.rank} aria-hidden="true">1</span>}
+            <RuntimePicker id={`${idBase}-main`} label={`${name} main agent`} value={row?.main} empty={label === null ? "Not set (goals keep theirs)" : "Use Any stage"} harnesses={harnesses} providers={providers} disabled={!editable} onChange={(runtime) => update(label, "main", runtime)} />
+          </li>
+          {alternatives.map((runtime, index) => <li key={index}>
+            <span className={styles.rank} aria-hidden="true">{index + 2}</span>
+            <RuntimePicker id={`${idBase}-model-${index + 2}`} label={`${name} model ${index + 2}`} value={runtime} empty="Choose a model" harnesses={harnesses} providers={providers} disabled={!editable} onChange={(next) => setAlternative(label, index, next)} />
+            <button type="button" className="icon-button subtle" disabled={!editable} onClick={() => setAlternative(label, index, undefined)} aria-label={`Remove ${name} model ${index + 2}`} title="Remove model"><X size={14} aria-hidden="true" /></button>
+          </li>)}
+        </ol>
+        {row?.main && alternatives.length + 1 < MAX_MODELS && <button type="button" className={`button quiet ${styles.add}`} disabled={!editable} onClick={() => setAlternative(label, alternatives.length, null)} aria-label={`Add a model to ${name}`}><Plus size={14} aria-hidden="true" /> Add model</button>}
+        {spread.length > 0 && (alternatives.length > 0 || spread.length > 1) && <small className={styles.muted}>{spread.map((item) => `${item.goals} on ${item.label}`).join(" · ")}</small>}
       </div>
       <div role="cell" className={styles.cell}>
         <span className={styles.cellLabel}>Subagents</span>
@@ -271,7 +309,7 @@ export function ButlerGoalModelsSettings({ api, previewMode = false }: { api?: A
       </div>
       <div role="cell" className={styles.cell}>
         <span className={styles.cellLabel}>If rate-limited</span>
-        {inherits ? <span className={styles.muted}>Use Any stage</span> : row?.main?.backend !== "harness" ? <span className={styles.muted}>{row?.main ? "Harness only" : "None"}</span> : <RuntimePicker id={`${idBase}-fallback`} label={`${name} when rate-limited`} value={row?.fallback} empty="None" harnesses={harnesses} providers={providers} disabled={!editable} onChange={(runtime) => update(label, "fallback", runtime)} />}
+        {inherits ? <span className={styles.muted}>Use Any stage</span> : !hasHarness(row) ? <span className={styles.muted}>{row?.main ? "Harness only" : "None"}</span> : <RuntimePicker id={`${idBase}-fallback`} label={`${name} when rate-limited`} value={row?.fallback} empty="None" harnesses={harnesses} providers={providers} disabled={!editable} onChange={(runtime) => update(label, "fallback", runtime)} />}
       </div>
     </div>;
   };
@@ -283,7 +321,7 @@ export function ButlerGoalModelsSettings({ api, previewMode = false }: { api?: A
     <div className="section-heading">
       <div>
         <h2 id="butler-goal-models-title">Goal models</h2>
-        <p>The runtime each goal runs on, by its Work stage. Butler applies a change at its next check-in; each goal switches after its running turn.</p>
+        <p>The models each goal may run on, by its Work stage, first preferred. A goal on any listed model stays there, so Butler can move goals between them by quota and credits. Butler applies a change at its next check-in; a goal on none of them switches to the first after its running turn.</p>
       </div>
       <div className={styles.actions}>
         <button type="button" className="icon-button subtle" disabled={!dirty || saving} onClick={() => data && setRows(rowsFrom(data))} aria-label="Discard goal model changes" title="Discard changes"><RotateCcw size={16} aria-hidden="true" /></button>
@@ -303,7 +341,7 @@ export function ButlerGoalModelsSettings({ api, previewMode = false }: { api?: A
       </p>
       <div className={styles.table} role="table" aria-label="Goal models by Work stage">
         <div className={`${styles.row} ${styles.header}`} role="row">
-          <span role="columnheader">Stage</span><span role="columnheader">Main agent</span><span role="columnheader">Subagents</span><span role="columnheader">If rate-limited</span>
+          <span role="columnheader">Stage</span><span role="columnheader">Models · first is preferred</span><span role="columnheader">Subagents</span><span role="columnheader">If rate-limited</span>
         </div>
         {renderRow(null)}
         {order.map((label) => renderRow(label))}
