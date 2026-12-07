@@ -106,3 +106,22 @@ it("lists a second model for a stage, saves both in order and removes one", asyn
   expect(screen.queryByRole("combobox", { name: "Discovery model 2" })).toBeNull();
   expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
 });
+
+it("offers a provider with no allowlist by the models its profile names", async () => {
+  const providers = workspace.providers;
+  workspace.providers = [...providers, {
+    id: "openai", name: "OpenAI", enabled: true, models: [], modelAllowlist: [], defaultModel: "gpt-sol",
+    metadata: { model_descriptors: [{ id: "gpt-sol" }, { id: "gpt-mini" }] },
+    capabilityVerifications: { "gpt-check": { model: "gpt-check", status: "verified" }, "gpt-bad": { model: "gpt-bad", status: "failed" } },
+  } as never];
+  try {
+    request.mockImplementation(async () => snapshot());
+    render(<ButlerGoalModelsSettings api={api} />);
+    const build = await screen.findByRole("combobox", { name: "Build main agent" });
+    const group = build.querySelector('optgroup[label="Provider · OpenAI"]');
+    expect(group).not.toBeNull();
+    expect([...group!.querySelectorAll("option")].map((option) => option.textContent)).toEqual(["gpt-sol", "gpt-mini", "gpt-check"]);
+  } finally {
+    workspace.providers = providers;
+  }
+});

@@ -70,3 +70,26 @@ export function providersWithDiscoveredModels(
     provider,
   ));
 }
+
+/**
+ * The models an operator can pick for a provider before a health check runs.
+ *
+ * A provider list read fills `models` from the allowed models only, so a profile
+ * with no allowlist (any model allowed) looks empty until it is checked. Fall back
+ * to the models its own record names: the saved default, its model descriptors
+ * and the models that passed the capability check.
+ */
+export function providerPickableModels(
+  provider: Pick<ProviderHealth, "models" | "modelAllowlist" | "defaultModel" | "metadata" | "capabilityVerifications">,
+): string[] {
+  if (provider.models.length || provider.modelAllowlist.length) return provider.models;
+  const descriptors = Array.isArray(provider.metadata?.model_descriptors) ? provider.metadata.model_descriptors : [];
+  const named = [
+    provider.defaultModel,
+    ...descriptors.map((item) => (item && typeof item === "object" ? (item as { id?: unknown }).id : undefined)),
+    ...Object.values(provider.capabilityVerifications ?? {})
+      .filter((item) => item.status === "verified")
+      .map((item) => item.model),
+  ];
+  return [...new Set(named.filter((model): model is string => typeof model === "string" && model.trim().length > 0).map((model) => model.trim()))];
+}

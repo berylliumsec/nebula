@@ -293,9 +293,10 @@ async def validate_chat_assistant_selection(
             raise ValueError("choose one listed subagent runtime and model")
         if provider_id:
             child_profile = await store.get(ProviderProfile, provider_id)
-            if (
-                not routable(child_profile)
-                or child_model not in child_profile.model_allowlist
+            # An empty allowlist allows any model, as for the main runtime.
+            if not routable(child_profile) or (
+                child_profile.model_allowlist
+                and child_model not in child_profile.model_allowlist
             ):
                 raise ValueError("choose an enabled subagent provider and listed model")
         else:
