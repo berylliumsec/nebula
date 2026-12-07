@@ -39,6 +39,11 @@ list (by Butler for capacity, or by hand) is pinned with
 A pin placed with the `release` route action (`release_kind: "operator"`)
 stays until it is unpinned.
 
+A switch the setting makes (an adopting policy) confirms any context
+compaction the target model needs (`accept_compaction`), as the operator would
+in the chat: saving the setting authorizes moving the goal. An environment
+policy still stops at the compaction review.
+
 ## Configuration (operator)
 
 Both variables are set in Core's service environment. The environment, not a

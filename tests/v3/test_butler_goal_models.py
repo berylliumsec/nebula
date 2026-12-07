@@ -291,3 +291,43 @@ async def test_a_goal_on_none_of_the_listed_models_moves_to_the_first(tmp_path):
         assert f"- Validation: Claude fixture / {HARNESS_MODEL}, or Bulk provider / {BULK_MODEL}, high effort" in filled
     finally:
         await env.close()
+
+
+async def test_a_goal_models_switch_confirms_the_compaction_it_needs(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    env = await _env(tmp_path)
+    try:
+        session = await _manual_harness(env, await _provider_goal(env))
+        await _stage(env, session, "validation")
+
+        async def too_long(*args, **kwargs):
+            return SimpleNamespace(
+                compatible=True,
+                requires_compaction_confirmation=True,
+                confirmation_token="compact-context",
+            )
+
+        monkeypatch.setattr(env.chat, "runtime_switch_preflight", too_long)
+        # The goal is on a harness; the setting sends every stage to a
+        # provider whose window needs the context compacted first.
+        await _save_apply(env, tmp_path, [])
+        revision = (await goal_models_snapshot(env.store, tmp_path))["revision"]
+        await save_goal_models(
+            env.store,
+            tmp_path,
+            GoalModelsUpdate.model_validate(
+                {"default": {"main": PROVIDER}, "stages": [], "expected_revision": revision}
+            ),
+        )
+        await apply_saved_goal_models(env.store)
+        switched = await env.chat.runtime_switcher.settle(session.id)
+        assert switched is not None and switched.backend == ChatBackend.PROVIDER
+        assert _state(switched)["status"] in {"routed", "pending"}
+        assert not [
+            event
+            for event in _state(switched)["events"]
+            if event["action"] == "switch_failed"
+        ]
+    finally:
+        await env.close()

@@ -295,8 +295,13 @@ class RuntimeSwitchService:
         confirmation_revision=None,
         preserve_selection=False,
         reviewed=None,
+        accept_compaction=False,
     ) -> ChatSession:
         """Save a runtime selection, or keep it pending while the chat is busy.
+
+        ``accept_compaction`` confirms a needed context compaction on the
+        caller's authority, as the operator's confirmation would: the
+        operator's Goal models setting passes it for the switches it makes.
 
         ``reviewed`` is a preflight the caller just ran for this selection. It
         stands in for the review here only when it reviewed the same request
@@ -356,6 +361,8 @@ class RuntimeSwitchService:
                 raise ChatConfigurationError(
                     preflight.reason or "The selected provider is incompatible."
                 )
+            if preflight.requires_compaction_confirmation and accept_compaction:
+                confirmation_token = preflight.confirmation_token
             if (
                 preflight.requires_compaction_confirmation
                 and confirmation_token != preflight.confirmation_token

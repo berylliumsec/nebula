@@ -321,8 +321,12 @@ async def update_chat_assistant_config(
     preserve_selection: bool = False,
     confirmation_token: str | None = None,
     reviewed: ChatRuntimeSwitchPreflight | None = None,
+    accept_compaction: bool = False,
 ) -> ChatSession:
     """Validate every supplied choice, save atomically, and retain chat binding.
+
+    ``accept_compaction`` confirms a context compaction the switch needs (see
+    ``RuntimeSwitchService.select``).
 
     ``preserve_selection`` keeps the MCP, hook and subagent choices of this
     selection when it moves a harness chat to a provider, which otherwise
@@ -459,6 +463,7 @@ async def update_chat_assistant_config(
             preserve_selection=preserve_selection,
             confirmation_token=confirmation_token,
             reviewed=reviewed,
+            accept_compaction=accept_compaction,
         )
     if {"backend", "profile_id", "model"} & changes.keys():
         # Choosing the runtime the chat already has withdraws a switch still
