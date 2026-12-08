@@ -899,7 +899,8 @@ def _gateway_subagent_tools(
             "runtime and model chosen for this conversation. It uses this "
             "project's permitted tools and MCP servers, cannot see this "
             "conversation, and returns immediately with its id. Pass "
-            "reasoning_effort for this task, or omit it for the model default. "
+            "reasoning_effort for this task, or omit it for low where the model "
+            "offers it. "
             "An operator effort setting overrides this choice.",
             {
                 "type": "object",
