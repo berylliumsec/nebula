@@ -927,3 +927,56 @@ async def test_api_butler_turn_model_saves_eastern_preference_and_reads_it_next_
 
 
 pytestmark = pytest.mark.anyio
+
+
+async def test_model_observation_needs_no_operator_quote_and_is_global(tmp_path):
+    store = NebulaStore(tmp_path / "core.sqlite3")
+    first = await store.create(Engagement(id="project-a", name="Project A"))
+    second = await store.create(Engagement(id="project-b", name="Project B"))
+    memory = _service(tmp_path)
+    capabilities = await ButlerCapabilities.create(
+        store, ArtifactStore(tmp_path / "artifacts"), second.id, memory=memory
+    )
+
+    async def scenario():
+        saved = await capabilities.invoke(
+            {
+                "operation": "nebula.memory.remember_model",
+                "arguments": {
+                    "model": "deepseek/deepseek-v4.1-flash-1017",
+                    "kind": "weakness",
+                    "observation": "Repeats a refuted claim after a corrective note.",
+                    "evidence": "goal 5a7aff8c turn 41",
+                },
+            },
+            change=True,
+        )
+        item = saved["item"]
+        assert item["scope"] == "global_lesson"
+        assert item["content"] == (
+            "deepseek/deepseek-v4.1-flash-1017 weakness: "
+            "Repeats a refuted claim after a corrective note."
+        )
+        assert item["source_label"] == "Model note · deepseek/deepseek-v4.1-flash-1017"
+        assert item["source_ref"] == "goal 5a7aff8c turn 41"
+        # Every project's Butler recalls it.
+        assert [row.id for row in (await memory.list(first.id)).items] == [item["id"]]
+        for arguments in (
+            {"evidence": "https://example.invalid/run"},
+            {"observation": "Project B goals stall on it."},
+            {"kind": "neutral"},
+        ):
+            with pytest.raises(UnsafeMemoryError):
+                await memory.remember_model_observation(
+                    second.id,
+                    **{
+                        "model": "m",
+                        "kind": "strength",
+                        "observation": "Reads disassembly accurately.",
+                        "evidence": "goal 1234",
+                        **arguments,
+                    },
+                    source_project_name="Project B",
+                )
+
+    await scenario()

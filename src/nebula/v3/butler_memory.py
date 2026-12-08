@@ -642,6 +642,45 @@ class ButlerMemoryService:
             # diagnostic-expected: Reject unsafe standing decisions before persistence.
             return None
 
+    async def remember_model_observation(
+        self,
+        engagement_id: str,
+        *,
+        model: str,
+        kind: Literal["strength", "weakness"],
+        observation: str,
+        evidence: str,
+        source_project_name: str = "",
+    ) -> ButlerMemoryItem:
+        """Save one evidence-backed note on a model's strength or weakness.
+
+        Butler records these from its own supervision (check-ins included), so
+        no operator quote is required. They are global lessons labelled with
+        the model, so every project's Butler recalls them when choosing a
+        runtime, effort, reviewer or subagent route. ``evidence`` names what
+        showed it (a goal, turn or result id) and is kept as the source.
+        """
+
+        name = " ".join(model.split()).strip()
+        if not 1 <= len(name) <= 200 or _SECRET.search(name):
+            raise UnsafeMemoryError("Name the model as its runtime lists it")
+        if kind not in ("strength", "weakness"):
+            raise UnsafeMemoryError("Choose strength or weakness")
+        reference = " ".join(evidence.split()).strip()
+        if not 4 <= len(reference) <= 200 or _SECRET.search(reference):
+            raise UnsafeMemoryError(
+                "Give short evidence: the goal, turn or result that showed it"
+            )
+        return await self._save(
+            source_project_id=engagement_id,
+            scope="global_lesson",
+            content=f"{name} {kind}: {' '.join(observation.split()).strip()}",
+            source_kind="butler_model_observation",
+            source_label=f"Model note · {name}"[:200],
+            source_ref=reference,
+            project_name=source_project_name,
+        )
+
     async def capture_verified_lesson(
         self,
         engagement_id: str,
