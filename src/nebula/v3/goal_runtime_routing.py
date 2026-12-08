@@ -419,12 +419,31 @@ def matches_route(
     return signature.get("subagent") == _route_subagent(route)
 
 
+PINNED_EFFORT_KEY = "reasoning_effort_pinned"
+
+
+def _effort_pinned(config: Mapping[str, Any], backend: str) -> bool:
+    """Butler chose this provider goal's effort for its task; routing keeps it."""
+
+    return backend == "provider" and config.get(PINNED_EFFORT_KEY) is True
+
+
+def _with_pin(config: dict[str, Any], session: ChatSession) -> dict[str, Any]:
+    if session.metadata.get(PINNED_EFFORT_KEY) is True:
+        return {**config, PINNED_EFFORT_KEY: True}
+    return config
+
+
 def _settings_match(config: Mapping[str, Any], route: Route) -> bool:
     main = route.main
     field = (
         "harness_reasoning_effort" if main.backend == "harness" else "reasoning_effort"
     )
-    if main.reasoning_effort is not None and config.get(field) != main.reasoning_effort:
+    if (
+        main.reasoning_effort is not None
+        and not _effort_pinned(config, main.backend)
+        and config.get(field) != main.reasoning_effort
+    ):
         return False
     return main.cyber_access_program is None or (
         config.get("harness_cyber_access_program") == main.cyber_access_program
@@ -455,9 +474,8 @@ async def effective_config(
 
     pending = session.metadata.get("pending_runtime_switch")
     if isinstance(pending, dict) and pending.get("status") == "needs_review":
-        return await chat_assistant_config(store, session, butler_default=False), (
-            "needs_review"
-        )
+        config = await chat_assistant_config(store, session, butler_default=False)
+        return _with_pin(config, session), "needs_review"
     if isinstance(pending, dict) and pending.get("status") == "waiting_for_idle":
         try:
             metadata = RuntimeSwitchService.pending_metadata(session, pending)
@@ -473,16 +491,15 @@ async def effective_config(
                     "metadata": metadata,
                 }
             )
-            return await chat_assistant_config(store, target, butler_default=False), (
-                "waiting"
-            )
+            config = await chat_assistant_config(store, target, butler_default=False)
+            return _with_pin(config, session), "waiting"
         except (KeyError, TypeError, ValueError):
             # diagnostic-expected: an unreadable pending switch is reviewed by
             # its own writer; routing reads it as needing review.
-            return await chat_assistant_config(store, session, butler_default=False), (
-                "needs_review"
-            )
-    return await chat_assistant_config(store, session, butler_default=False), "none"
+            config = await chat_assistant_config(store, session, butler_default=False)
+            return _with_pin(config, session), "needs_review"
+    config = await chat_assistant_config(store, session, butler_default=False)
+    return _with_pin(config, session), "none"
 
 
 # --------------------------------------------------------------------------
@@ -779,7 +796,9 @@ def route_patch(route: Route, current: Mapping[str, Any]) -> Any:
             )
         if route.main.cyber_access_program is not None:
             values["harness_cyber_access_program"] = route.main.cyber_access_program
-    elif route.main.reasoning_effort is not None:
+    elif route.main.reasoning_effort is not None and not _effort_pinned(
+        current, "provider"
+    ):
         values["reasoning_effort"] = route.main.reasoning_effort
     if (
         route.subagents is not None

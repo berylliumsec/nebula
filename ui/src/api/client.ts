@@ -3646,7 +3646,7 @@ function mapChatAssistantConfig(value: JsonObject): ChatAssistantConfig | undefi
     harnessCyberAccessProgram: value.harness_cyber_access_program as ChatAssistantConfig["harnessCyberAccessProgram"],
     mcpServerIds: Array.isArray(value.mcp_server_ids) ? value.mcp_server_ids.map(String) : [],
     excludedMcpServerIds: Array.isArray(value.excluded_mcp_server_ids) ? value.excluded_mcp_server_ids.map(String) : [],
-    mcpContextMode: value.mcp_context_mode === "on_demand" ? "on_demand" : "always_loaded",
+    mcpContextMode: value.mcp_context_mode === "always_loaded" ? "always_loaded" : "on_demand",
     hookIds: Array.isArray(value.hook_ids) ? value.hook_ids.map(String) : [],
     includeKnowledge: value.include_knowledge !== false,
     allowCloudKnowledge: value.allow_cloud_knowledge === true,

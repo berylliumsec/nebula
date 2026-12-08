@@ -2327,7 +2327,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     setSubagentLimit(next?.maxActiveSubagents ?? activeChatSession.subagentLimit);
     setSubagentReasoningEffort(next?.subagentReasoningEffort ?? activeChatSession.subagentReasoningEffort);
     setSelectedMcpIds(next?.mcpServerIds ?? activeChatSession.mcpServerIds);
-    setMcpContextMode(next?.mcpContextMode ?? "always_loaded");
+    setMcpContextMode(next?.mcpContextMode ?? "on_demand");
     setSelectedHookIds(next?.hookIds ?? activeChatSession.hookIds);
     if ((next?.backend ?? activeChatSession.backend) === "provider") {
       setReasoningEffort(next?.reasoningEffort ?? activeChatSession.reasoningEffort ?? "");
@@ -3975,7 +3975,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
         }, current.assistantConfig ?? {
           mcpServerIds: current.mcpServerIds,
           hookIds: current.hookIds,
-          mcpContextMode: "always_loaded",
+          mcpContextMode: "on_demand",
         });
         delete patch.mcpServerIds;
         delete patch.excludedMcpServerIds;
@@ -4348,7 +4348,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       setHarnessSessionId(summary.harnessSessionId ?? "");
       setModel(next?.backend === summary.backend ? next.model : summary.model ?? "");
       setSelectedMcpIds(next?.mcpServerIds ?? summary.mcpServerIds);
-      setMcpContextMode(next?.mcpContextMode ?? "always_loaded");
+      setMcpContextMode(next?.mcpContextMode ?? "on_demand");
       setSelectedHookIds(next?.hookIds ?? summary.hookIds);
       if (next) setHarnessMode(next.harnessMode ?? "");
       setPlanningEnabled(next?.planningEnabled ?? summary.planningEnabled === true);
@@ -5247,7 +5247,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       setHarnessSessionId(summary.harnessSessionId ?? "");
       setModel(next?.backend === summary.backend ? next.model : summary.model ?? "");
       setSelectedMcpIds(next?.mcpServerIds ?? summary.mcpServerIds);
-      setMcpContextMode(next?.mcpContextMode ?? "always_loaded");
+      setMcpContextMode(next?.mcpContextMode ?? "on_demand");
       setSelectedHookIds(next?.hookIds ?? summary.hookIds);
       if (next) setHarnessMode(next.harnessMode ?? "");
       setPlanningEnabled(next?.planningEnabled ?? summary.planningEnabled === true);
