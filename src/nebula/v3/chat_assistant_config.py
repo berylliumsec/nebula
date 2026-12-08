@@ -108,7 +108,7 @@ async def chat_assistant_config(
         or "automatic",
         "mcp_server_ids": list(metadata.get("mcp_server_ids") or []),
         "excluded_mcp_server_ids": list(metadata.get("excluded_mcp_server_ids") or []),
-        "mcp_context_mode": metadata.get("mcp_context_mode", "always_loaded"),
+        "mcp_context_mode": metadata.get("mcp_context_mode", "on_demand"),
         "hook_ids": list(metadata.get("hook_ids") or []),
         "include_knowledge": metadata.get("include_knowledge", True),
         "allow_cloud_knowledge": metadata.get("allow_cloud_knowledge", False),
@@ -323,8 +323,12 @@ async def update_chat_assistant_config(
     confirmation_token: str | None = None,
     reviewed: ChatRuntimeSwitchPreflight | None = None,
     accept_compaction: bool = False,
+    pin_reasoning_effort: bool = False,
 ) -> ChatSession:
     """Validate every supplied choice, save atomically, and retain chat binding.
+
+    ``pin_reasoning_effort`` marks a provider effort Butler chose for this
+    chat's task, which Goal models routing then keeps; clearing it unpins.
 
     ``accept_compaction`` confirms a context compaction the switch needs (see
     ``RuntimeSwitchService.select``).
@@ -415,6 +419,11 @@ async def update_chat_assistant_config(
         "harness_mode",
     ):
         metadata[key] = selected[key]
+    if pin_reasoning_effort and "reasoning_effort" in changes:
+        if selected["reasoning_effort"]:
+            metadata["reasoning_effort_pinned"] = True
+        else:
+            metadata.pop("reasoning_effort_pinned", None)
     if backend == "provider":
         metadata["allow_subagents"] = selected["allow_subagents"]
         metadata["max_active_subagents"] = selected["max_active_subagents"]

@@ -311,6 +311,7 @@ from .providers import (
     ToolCall as ModelToolCall,
     ToolChoice,
     ToolDefinition,
+    default_reasoning_effort,
     provider_from_profile,
 )
 from .redaction import redact_text, sanitize_display_text
@@ -517,6 +518,15 @@ class CompletionHookBlocked(ChatError):
             redact_text(execution.stdout or execution.stderr)
         ).strip()[:_HOOK_MODEL_FEEDBACK_CHARS]
         super().__init__(f"{message}; hook output: {detail}" if detail else message)
+
+
+def _unset_reasoning_effort(provider: Any, model: str) -> str | None:
+    """The effort a turn with no chosen effort runs at (low where supported)."""
+
+    config = getattr(provider, "config", None)
+    if config is None or not hasattr(config, "model_reasoning_efforts"):
+        return None
+    return default_reasoning_effort(config, model)
 
 
 def _goal_retryable_provider_failure(error: BaseException | None) -> bool:
@@ -797,7 +807,7 @@ class ChatCompletionRequest(NebulaModel):
     harness_session_id: str | None = Field(default=None, min_length=1, max_length=200)
     mcp_server_ids: list[str] = Field(default_factory=list, max_length=64)
     excluded_mcp_server_ids: list[str] = Field(default_factory=list, max_length=64)
-    mcp_context_mode: Literal["on_demand", "always_loaded"] = "always_loaded"
+    mcp_context_mode: Literal["on_demand", "always_loaded"] = "on_demand"
     # None: every enabled SSH environment when command tools are on; a list
     # narrows the turn to those hosts (empty means Core only).
     ssh_environment_ids: list[str] | None = Field(default=None, max_length=64)
@@ -7314,7 +7324,7 @@ class ChatService:
         request = request.model_copy(
             update={
                 "mcp_context_mode": (
-                    session.metadata.get("mcp_context_mode", "always_loaded")
+                    session.metadata.get("mcp_context_mode", "on_demand")
                     if session is not None
                     else request.mcp_context_mode
                 ),
@@ -8568,7 +8578,11 @@ class ChatService:
                 ),
                 max_output_tokens=request_limits.max_output_tokens,
                 temperature=request.temperature,
-                reasoning_effort=request.reasoning_effort,
+                reasoning_effort=(
+                    request.reasoning_effort
+                    if request.reasoning_effort is not None
+                    else _unset_reasoning_effort(provider, selected_model)
+                ),
                 metadata={
                     key: value
                     for key, value in {

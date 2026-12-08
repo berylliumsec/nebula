@@ -158,8 +158,9 @@ turn** drops their schema presence and loads again only when needed. Historical
 messages and immutable manifest revisions are not deleted.
 
 **Always load selected schemas** (`always_loaded`) explicitly sends every usable
-tool of checked servers as native declarations. Existing conversations missing
-the field retain this legacy mode. Changing modes applies to the next turn,
+tool of checked servers as native declarations. Conversations, goals,
+schedules and Butler-started chats missing the field use `on_demand`. Changing
+modes applies to the next turn,
 never a running or resumed turn. Project **Always loaded tools** pins remain
 protected in either mode.
 

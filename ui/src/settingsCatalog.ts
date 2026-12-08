@@ -247,7 +247,7 @@ export const settingCatalog: SettingCatalogEntry[] = [
     category: "Automation",
     scope: "Security",
     target: "mcp-settings",
-    keywords: ["mcp", "server", "tool", "integration", "stdio", "streamable http", "exclude server", "next turn", "not sent", "tool schemas", "on demand", "MCP tool context", "load schemas on demand", "always loaded", "always load selected schemas", "mcp_context_mode"],
+    keywords: ["mcp", "server", "tool", "integration", "stdio", "streamable http", "exclude server", "next turn", "not sent", "tool schemas", "on demand", "MCP tool context", "load schemas on demand", "always loaded", "always load selected schemas", "mcp_context_mode", "default reasoning effort", "low effort default", "pinned reasoning effort"],
   },
   {
     id: "settings.ssh-environments",

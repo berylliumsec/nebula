@@ -240,12 +240,15 @@ class GoalConversationCreate(GoalCreate):
     planning_enabled: bool = False
     mcp_server_ids: list[str] = Field(default_factory=list, max_length=64)
     excluded_mcp_server_ids: list[str] = Field(default_factory=list, max_length=64)
-    mcp_context_mode: Literal["on_demand", "always_loaded"] = "always_loaded"
+    mcp_context_mode: Literal["on_demand", "always_loaded"] = "on_demand"
     hook_ids: list[str] = Field(default_factory=list, max_length=32)
     # The rest of the composer's choices, saved as a send or the assistant
     # settings PATCH would save them: the goal's first turn is one Core
     # starts, and it reads them from the conversation.
     reasoning_effort: ReasoningEffort | None = None
+    # Butler chose this goal's effort for its task: Goal models routing keeps
+    # it instead of resetting the goal to its row's default effort.
+    reasoning_effort_pinned: bool = False
     harness_reasoning_effort: str | None = None
     harness_service_tier: str | None = None
     harness_cyber_access_program: str | None = None
@@ -737,6 +740,11 @@ class ChatGoalService:
                 "mcp_context_mode": body.mcp_context_mode,
                 "hook_ids": body.hook_ids,
                 "reasoning_effort": body.reasoning_effort,
+                **(
+                    {"reasoning_effort_pinned": True}
+                    if body.reasoning_effort_pinned and body.reasoning_effort
+                    else {}
+                ),
                 "allow_subagents": body.allow_subagents,
                 "provider_subagent": (
                     {
@@ -990,7 +998,7 @@ class ChatGoalService:
             planning_enabled=True,
             mcp_server_ids=mcp_ids,
             excluded_mcp_server_ids=selected.get("excluded_mcp_server_ids") or [],
-            mcp_context_mode=selected.get("mcp_context_mode", "always_loaded"),
+            mcp_context_mode=selected.get("mcp_context_mode", "on_demand"),
             reasoning_effort=selected.get("reasoning_effort"),
             allow_subagents=bool(selected.get("allow_subagents")),
             subagent_reasoning_effort=selected.get("subagent_reasoning_effort"),

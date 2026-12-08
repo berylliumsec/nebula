@@ -343,8 +343,9 @@ SUBAGENT_ROUTING_INSTRUCTIONS = """
 Subagents: start_subagent delegates one independent, multi-step task to a child
 assistant on the selected child runtime and, by default, the same tools; it returns immediately and runs in
 parallel. Give it a complete, self-contained task. Do not delegate single
-lookups. Choose reasoning_effort on start_subagent for each task; if omitted,
-the child provider uses its model default. An operator effort setting overrides
+lookups. Choose reasoning_effort on start_subagent for each task: high for
+complex or ambiguous work, low for routine work. If omitted, the child runs at
+low where its model offers it. An operator effort setting overrides
 your choice when present. Call list_subagent_capabilities to discover exact tool
 names, enabled MCP server IDs, project hooks and skill paths. Pass capabilities
 on a start to narrow tools or MCP servers and assign skills, lifecycle hooks,
@@ -361,8 +362,11 @@ ends. Reports name what failed: the error, failed tool steps and unread
 messages."""
 
 SUBAGENT_EFFORT_DESCRIPTION = (
-    "How hard the subagent reasons. Omit for the selected model default. "
-    "An operator effort setting overrides this choice."
+    "How hard the subagent reasons. Omit for low, Nebula's default where the "
+    "model offers it. Choose high for complex, ambiguous or multi-step work "
+    "such as vulnerability reasoning, root-causing, or design; keep low for "
+    "routine lookups, command runs, file reads and summaries. An operator "
+    "effort setting overrides this choice."
 )
 
 SUBAGENT_CHILD_INSTRUCTIONS = """
@@ -457,7 +461,12 @@ def harness_subagent_instructions(
         f"The operator set every subagent to {forced_effort} effort. "
         if forced_effort
         else "Choose reasoning_effort on subagent.start for each task; "
-        "omitted means the provider model default. "
+        + (
+            "omitted means the harness model default. "
+            if harness_profile_id
+            else "high for complex work, low for routine work; omitted means "
+            "low where the model offers it. "
+        )
     )
     return (
         ("Harness subagents: " if harness_profile_id else "Provider subagents: ")
@@ -6115,8 +6124,8 @@ def subagent_specs() -> dict[str, ToolSpec]:
             "start_subagent",
             "Delegate one independent multi-step task to a parallel subagent that "
             "uses the same model and tools. Returns immediately with its id. "
-            "Pass reasoning_effort for this task, or omit it for the model default. "
-            "An operator effort setting overrides this choice.",
+            "Pass reasoning_effort for this task, or omit it for low where the "
+            "model offers it. An operator effort setting overrides this choice.",
             {
                 "task": {
                     "type": "string",

@@ -169,6 +169,14 @@ CHAT_SETTINGS_FIELDS: dict[str, Any] = {
     "reasoning_effort": {
         "type": ["string", "null"],
         "enum": [None, "none", "minimal", "low", "medium", "high", "xhigh"],
+        "description": (
+            "Provider reasoning effort for this chat's task. Unset runs at low "
+            "where the model offers it. Choose high for complex, ambiguous or "
+            "multi-step work such as vulnerability reasoning, root-causing, or "
+            "design; keep low for routine lookups, command runs, file reads and "
+            "summaries. An effort you set is kept by Goal models routing; null "
+            "returns the chat to the default."
+        ),
     },
     "harness_reasoning_effort": {"type": ["string", "null"]},
     "harness_service_tier": {"type": ["string", "null"]},
@@ -192,7 +200,7 @@ CHAT_SETTINGS_FIELDS: dict[str, Any] = {
     "mcp_context_mode": {
         "type": "string",
         "enum": ["on_demand", "always_loaded"],
-        "description": "Provider next-turn MCP tool context. on_demand sends a brief directory and loads full schemas only on tool_catalog.load in this turn; the next new turn drops loaded schemas. always_loaded explicitly sends selected servers' full schemas. Existing chats without a value retain always_loaded. Read fresh settings; never change an active turn's snapshot. Project-pinned tools remain loaded and excluded servers remain absent.",
+        "description": "Provider next-turn MCP tool context. on_demand sends a brief directory and loads full schemas only on tool_catalog.load in this turn; the next new turn drops loaded schemas. always_loaded explicitly sends selected servers' full schemas. Chats without a saved value use on_demand. Read fresh settings; never change an active turn's snapshot. Project-pinned tools remain loaded and excluded servers remain absent.",
     },
     "hook_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 32},
     "include_knowledge": {"type": "boolean"},
@@ -840,7 +848,7 @@ START_GOAL_CONVERSATION_SCHEMA: dict[str, Any] = {
         "reasoning_effort": {
             "type": "string",
             "enum": ["none", "minimal", "low", "medium", "high", "xhigh"],
-            "description": "Provider-only reasoning effort. For a harness, use harness_reasoning_effort instead.",
+            "description": "Provider-only reasoning effort for this goal's task. Omit for the Goal models default, or low where none is set. Choose high for complex, ambiguous or multi-step work such as vulnerability reasoning, root-causing, or design; keep low for routine lookups, command runs, file reads and summaries. Goal models routing keeps the effort you choose. For a harness, use harness_reasoning_effort instead.",
         },
         "harness_reasoning_effort": {
             "type": "string",
@@ -1589,6 +1597,7 @@ class ControlAssistantWork:
             patch,
             expected_revision=expected_revision,
             workspace_resolver=self.chat.workspace_resolver,
+            pin_reasoning_effort=True,
         )
         return {
             "session_id": saved.id,
@@ -2491,6 +2500,7 @@ class ControlAssistantWork:
         from .butler_goal_models import default_goal_runtime
 
         configured = await default_goal_runtime(self.store)
+        effort_chosen = bool(arguments.get("reasoning_effort"))
         if {"backend", "profile_id", "model"} & arguments.keys():
             backend, profile_id, model = await self._runtime(arguments)
         elif configured is not None:
@@ -2570,6 +2580,7 @@ class ControlAssistantWork:
             harness_profile_id=profile_id if harness else None,
             model=runtime["model"],
             reasoning_effort=None if harness else arguments.get("reasoning_effort"),
+            reasoning_effort_pinned=effort_chosen and not harness,
             harness_reasoning_effort=runtime["harness_reasoning_effort"],
             harness_cyber_access_program=runtime["harness_cyber_access_program"],
             tools_enabled=enabled,
@@ -4241,7 +4252,7 @@ class ControlAssistantWork:
                 tools_enabled=tools_enabled,
                 planning_enabled=chosen.get("planning_enabled", False),
                 mcp_server_ids=chosen.get("mcp_server_ids", []),
-                mcp_context_mode=chosen.get("mcp_context_mode", "always_loaded"),
+                mcp_context_mode=chosen.get("mcp_context_mode", "on_demand"),
                 hook_ids=chosen.get("hook_ids", []),
                 include_knowledge=chosen.get("include_knowledge", True),
                 allow_cloud_knowledge=chosen.get("allow_cloud_knowledge", False),

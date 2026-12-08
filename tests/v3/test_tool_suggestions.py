@@ -674,6 +674,9 @@ async def _mcp_service(
         provider_id=profile.id,
         engagement_id=engagement.id,
         mcp_server_ids=list(selected),
+        # These journeys cover the explicit always-loaded mode; on_demand is
+        # the default and has its own tests in test_mcp_context_mode.
+        mcp_context_mode="always_loaded",
         skill=selection,
         messages=[{"role": "user", "content": "find the login bug"}],
         include_knowledge=False,
