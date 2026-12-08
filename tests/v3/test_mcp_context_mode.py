@@ -160,7 +160,7 @@ async def test_ranker_preloads_become_hints_only(tmp_path, monkeypatch, jev):
     assert _section(_chat_requests(provider)[0])["loaded"] == []
 
 
-async def test_missing_saved_mode_retains_legacy_despite_new_client_default(
+async def test_missing_saved_mode_uses_on_demand_despite_client_choice(
     tmp_path,
     monkeypatch,
 ):
@@ -182,11 +182,11 @@ async def test_missing_saved_mode_retains_legacy_despite_new_client_default(
     old = await service.store.get(ChatSession, session.id)
     assert (await chat_assistant_config(service.store, old))[
         "mcp_context_mode"
-    ] == "always_loaded"
-    request.mcp_context_mode = "on_demand"
+    ] == "on_demand"
+    request.mcp_context_mode = "always_loaded"
     second = await service.prepare_async(_next(request, session.id))
-    assert second.source_request.mcp_context_mode == "always_loaded"
-    assert SELECTED in second.tool_manifest.present_digests
+    assert second.source_request.mcp_context_mode == "on_demand"
+    assert SELECTED not in second.tool_manifest.present_digests
     await service.complete(second)
     with pytest.raises(ValueError, match="choose on_demand or always_loaded"):
         ChatAssistantConfigPatch(mcp_context_mode=None)

@@ -232,9 +232,9 @@ class ChatScheduleService:
             mcp_server_ids=mcp_server_ids,
             excluded_mcp_server_ids=list(chosen("excluded_mcp_server_ids") or []),
             mcp_context_mode=(
-                "on_demand"
-                if chosen("mcp_context_mode") == "on_demand"
-                else "always_loaded"
+                "always_loaded"
+                if chosen("mcp_context_mode") == "always_loaded"
+                else "on_demand"
             ),
             ssh_environment_ids=ssh_environment_ids,
             hook_ids=[

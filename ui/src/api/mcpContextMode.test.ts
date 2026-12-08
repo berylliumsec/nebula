@@ -22,15 +22,15 @@ it("defaults new UI conversations to on-demand and sends only provider modes", (
   expect(chatRequestBody({...body, backend: "harness"}, false)).not.toHaveProperty("mcp_context_mode");
 });
 
-it("reads legacy chats as always-loaded and patches an observed next-turn mode", async () => {
+it("reads chats without a saved mode as on-demand and patches an observed next-turn mode", async () => {
   const fetchMock = vi.fn<typeof fetch>()
     .mockResolvedValueOnce(response({session_id: "chat", revision: 1, settings}))
-    .mockResolvedValueOnce(response({session_id: "chat", revision: 2, settings: {...settings, mcp_context_mode: "on_demand"}}));
+    .mockResolvedValueOnce(response({session_id: "chat", revision: 2, settings: {...settings, mcp_context_mode: "always_loaded"}}));
   const client = clientWith(fetchMock);
-  expect((await client.getChatAssistantConfig("chat")).settings.mcpContextMode).toBe("always_loaded");
-  expect((await client.updateChatAssistantConfig("chat", 1, {mcpContextMode: "on_demand"})).settings.mcpContextMode).toBe("on_demand");
+  expect((await client.getChatAssistantConfig("chat")).settings.mcpContextMode).toBe("on_demand");
+  expect((await client.updateChatAssistantConfig("chat", 1, {mcpContextMode: "always_loaded"})).settings.mcpContextMode).toBe("always_loaded");
   expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toEqual({
-    expected_revision: 1, settings: {mcp_context_mode: "on_demand"},
+    expected_revision: 1, settings: {mcp_context_mode: "always_loaded"},
   });
 });
 

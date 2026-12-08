@@ -26,7 +26,7 @@ interface McpServerChoicesProps {
 }
 
 /** Provider-chat MCP access and the next turn's schema-loading policy. */
-export function McpServerChoices({ api, projectId, servers, selectedIds, excludedIds = [], contextMode = "always_loaded", onContextModeChange, disabled, onChange, onExclude }: McpServerChoicesProps) {
+export function McpServerChoices({ api, projectId, servers, selectedIds, excludedIds = [], contextMode = "on_demand", onContextModeChange, disabled, onChange, onExclude }: McpServerChoicesProps) {
   // Core defers tools unless the project turned that off, so assume on demand
   // until the project's scope says otherwise.
   const [onDemand, setOnDemand] = useState(true);
