@@ -273,7 +273,7 @@ async def test_goal_conversation_exists_before_its_first_message(api):
         "mcp_server_ids": [],
         # #974 (8770094): the goal composer saves next-turn MCP context choices.
         "excluded_mcp_server_ids": [],
-        "mcp_context_mode": "always_loaded",
+        "mcp_context_mode": "on_demand",
         "hook_ids": ["audit"],
         "reasoning_effort": None,
         "planning_enabled": False,

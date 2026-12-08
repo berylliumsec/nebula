@@ -933,11 +933,16 @@ turn clears deferred schema presence, not historical messages or manifest
 revisions. Routing, compaction, reconnect and resume within the current turn keep
 the exact manifest. The accessible mode selector also offers **Always load
 selected schemas** (`always_loaded`), the explicit opt-in to selected native
-schemas and legacy carried/preloaded catalog schemas. Existing saved chats
-missing this field retain `always_loaded`. A saved mode change applies next turn
+schemas and legacy carried/preloaded catalog schemas. Chats, goals, schedules
+and Butler-started chats missing this field use `on_demand`. A saved mode change applies next turn
 and never mutates an active request snapshot. Project-pinned tools stay loaded;
 mandatory Core tools and native harness behavior are unchanged. Conversation
 on-demand mode retains its catalog gateway even when project deferral is off.
+A provider turn with no saved reasoning effort runs at `low` where the model
+offers it (otherwise the model's default). Butler raises a goal's, chat's or
+subagent's effort to `high` for complex work through `reasoning_effort` on
+goal creation, `set_chat_settings` or a subagent start; an effort Butler sets is
+pinned, so Goal models routing keeps it instead of resetting the row's effort.
 `set_chat_settings` discovers and saves `mcp_context_mode` beside MCP selections;
 read current settings, preserve unrelated values, then read Core's observed
 saved value before saying it is saved. Defaults, forks, retries, goals and

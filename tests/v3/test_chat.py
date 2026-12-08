@@ -3918,7 +3918,7 @@ async def test_durable_session_rejects_divergent_or_forged_history(
         "tools_enabled": False,
         "initial_title_state": "generated",
         "mcp_server_ids": [],
-        "mcp_context_mode": "always_loaded",
+        "mcp_context_mode": "on_demand",
         "excluded_mcp_server_ids": [],
         "hook_ids": [],
         # Recorded even when unset: "the model's own default" is a choice the
@@ -4006,7 +4006,7 @@ async def test_existing_session_cursor_and_messages_roll_back_together(
         "tools_enabled": False,
         "initial_title_state": "generated",
         "mcp_server_ids": [],
-        "mcp_context_mode": "always_loaded",
+        "mcp_context_mode": "on_demand",
         "excluded_mcp_server_ids": [],
         "hook_ids": [],
         # Recorded even when unset: "the model's own default" is a choice the

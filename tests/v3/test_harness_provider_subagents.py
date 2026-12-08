@@ -1188,9 +1188,9 @@ def test_waits_stay_below_each_harness_tool_timeout(tmp_path):
     assert "waits up to 300 seconds" in instructions
     assert "Choose reasoning_effort on subagent.start" in instructions
     start = _gateway_subagent_tools(HarnessKind.GROK_ACP)["subagent.start"]
-    assert "omit it for the model default" in start[0]
+    assert "omit it for low where the model" in start[0]
     assert (
-        "Omit for the selected model default"
+        "Omit for low, Nebula's default"
         in start[1]["properties"]["reasoning_effort"]["description"]
     )
 
