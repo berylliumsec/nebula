@@ -2705,6 +2705,32 @@ _OPENROUTER_PINNED_REASONING_EFFORTS: dict[str, frozenset[str]] = {
     "deepseek/deepseek-v4.1-flash-1017": frozenset({"max", "high", "low", "none"}),
 }
 
+# The effort a provider turn runs at when no one chose one. Butler raises it
+# per task (goal, chat or subagent) when the work is complex.
+DEFAULT_REASONING_EFFORT = "low"
+
+
+def default_reasoning_effort(config: ProviderConfig, model: str) -> str | None:
+    """``low`` for a model known to take it, else ``None`` (the model's default).
+
+    A route that does not advertise the level is left alone: sending an effort
+    it does not take can cost the request.
+    """
+
+    efforts = config.model_reasoning_efforts.get(model)
+    known = (
+        set(efforts)
+        if efforts is not None
+        else _OPENROUTER_PINNED_REASONING_EFFORTS.get(model)
+    )
+    if known is not None:
+        return DEFAULT_REASONING_EFFORT if DEFAULT_REASONING_EFFORT in known else None
+    if config.flavor == ProviderFlavor.DEEPSEEK or _host_in(
+        config.base_url, _DEEPSEEK_HOSTS
+    ):
+        return DEFAULT_REASONING_EFFORT
+    return None
+
 
 def _openrouter_reasoning(
     request: "ModelRequest",

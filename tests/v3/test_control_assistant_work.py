@@ -1096,6 +1096,21 @@ async def test_butler_goal_starts_on_the_applied_goal_models_default(tmp_path):
     assert session.provider_profile_id == provider.id
     assert session.model == "model-a"
     assert session.metadata["reasoning_effort"] == "low"
+    assert "reasoning_effort_pinned" not in session.metadata
+    escalated = await dispatch_work_tool(
+        work,
+        project.id,
+        "nebula.work.create_goal_conversation",
+        {
+            "objective": "Root-cause the crash",
+            "completion_criteria": ["Cause proven"],
+            "reasoning_effort": "high",
+        },
+    )
+    session = await store.get(ChatSession, escalated["session_id"])
+    assert session.metadata["reasoning_effort"] == "high"
+    # Goal models routing keeps the effort Butler chose for this task.
+    assert session.metadata["reasoning_effort_pinned"] is True
 
 
 async def test_goal_child_creation_keeps_lineage_and_project_scope(tmp_path):
