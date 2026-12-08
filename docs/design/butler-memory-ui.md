@@ -16,6 +16,16 @@ If the save fails, Butler must report that failure and must not imply it kept
 the item in long-term memory. Project lessons stay in the selected project;
 global preferences and transferable lessons can be recalled elsewhere.
 
+Model notes are the one memory Butler writes without an operator quote. During
+a check-in or an ordinary turn, `nebula.memory.remember_model` records a
+strength or weakness of a named model with short evidence (the goal, turn, or
+result that showed it). Core saves it as a global lesson with source kind
+`butler_model_observation`, label `Model note · <model>`, and the evidence as
+its source reference, so every project's Butler can recall it when choosing a
+runtime. Background check-ins may call this tool and memory search or list, but
+not operator-quoted memory saves, edits, or deletes. The operator reviews,
+edits, or deletes model notes in the Memory panel like any other item.
+
 | Journey | Observable invariant | State authority | Test layer |
 | --- | --- | --- | --- |
 | Open Memory | No request occurs before the operator opens it; a compact list and search appear on demand | React owns open state; Core owns items | component, production browser |

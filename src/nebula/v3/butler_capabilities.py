@@ -701,7 +701,12 @@ class ButlerCapabilities:
                 name: plugin
                 for name, plugin in self._actions.items()
                 if name in _BACKGROUND_CHANGES
-                or name in {"nebula.memory.search", "nebula.memory.list"}
+                or name
+                in {
+                    "nebula.memory.search",
+                    "nebula.memory.list",
+                    "nebula.memory.remember_model",
+                }
                 or name.startswith("nebula.work.")
                 and name != "nebula.work.catalog"
                 and self._read_only(plugin)
@@ -1169,6 +1174,17 @@ class ButlerCapabilities:
             )
             return {"item": item.model_dump(mode="json")}
 
+        async def remember_model(arguments: dict[str, Any]) -> dict[str, Any]:
+            item = await self._memory.remember_model_observation(
+                self._project_id,
+                model=arguments["model"],
+                kind=arguments["kind"],
+                observation=arguments["observation"],
+                evidence=arguments["evidence"],
+                source_project_name=self._project_name,
+            )
+            return {"item": item.model_dump(mode="json")}
+
         async def edit_item(arguments: dict[str, Any]) -> dict[str, Any]:
             item = await self._memory.update(
                 self._project_id,
@@ -1243,6 +1259,27 @@ class ButlerCapabilities:
                 },
                 RiskClass.WORKSPACE_WRITE,
                 remember_item,
+            ),
+            (
+                "nebula.memory.remember_model",
+                "Save one evidence-backed strength or weakness of a model you supervised, as a global lesson every project's Butler recalls. Use it in check-ins and supervision: what a model did well (found lanes, held a long plan, read disassembly accurately, reviewed soundly) or badly (fabricated hashes or claims, refused, looped on a refuted claim, ignored notes, tool-call errors, stalled, raised effort did not help). Give the model as its runtime lists it, one observation in your own words without project names, and evidence naming the goal, turn or result that showed it. Search memory first and skip a repeat. Read these notes before choosing a goal's runtime, effort, reviewer or subagent route.",
+                {
+                    "type": "object",
+                    "properties": {
+                        "model": {"type": "string", "minLength": 1, "maxLength": 200},
+                        "kind": {"type": "string", "enum": ["strength", "weakness"]},
+                        "observation": {
+                            "type": "string",
+                            "minLength": 8,
+                            "maxLength": 700,
+                        },
+                        "evidence": {"type": "string", "minLength": 4, "maxLength": 200},
+                    },
+                    "required": ["model", "kind", "observation", "evidence"],
+                    "additionalProperties": False,
+                },
+                RiskClass.WORKSPACE_WRITE,
+                remember_model,
             ),
             (
                 "nebula.memory.update",

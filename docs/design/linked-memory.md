@@ -824,7 +824,7 @@ Mapping:
 | Butler scope | Card scope | Kind | Authority | Audience |
 | --- | --- | --- | --- | --- |
 | `global_preference` | global | preference | operator statement | `butler` |
-| `global_lesson` | global | lesson | operator statement or decision | `butler` |
+| `global_lesson` | global | lesson | operator statement or decision; Butler model note (`butler_model_observation`) | `butler` |
 | `project_lesson` | project | lesson | operator statement or decision | `butler` |
 
 Absorbed items keep `audience=butler` until the operator widens them, so other

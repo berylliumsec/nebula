@@ -2870,3 +2870,27 @@ async def test_check_step_names_the_operator_request_it_raised(tmp_path):
         None,
     ]
     assert raised_request_ids(steps) == ["request-1", "request-2"]
+
+
+async def test_scheduled_check_can_record_model_notes_but_not_operator_memories(
+    tmp_path,
+):
+    from nebula.v3.butler_memory import ButlerMemoryService
+
+    store, project, _, _, _, case, scheduled = await _scheduled_capabilities(tmp_path)
+    checked = await ButlerCapabilities.create(
+        store,
+        ArtifactStore(tmp_path / "artifacts-memory"),
+        project.id,
+        work=scheduled._work,
+        background_case_id=case.id,
+        instructions_root=tmp_path,
+        background_runtime_local=True,
+        memory=ButlerMemoryService(
+            tmp_path / "butler-memory.sqlite3",
+            index_path=tmp_path / "butler-memory-index",
+        ),
+    )
+    assert "nebula.memory.remember_model" in checked._actions
+    assert "nebula.memory.search" in checked._actions
+    assert "nebula.memory.remember" not in checked._actions
