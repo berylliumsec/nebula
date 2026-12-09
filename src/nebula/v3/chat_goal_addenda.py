@@ -38,6 +38,7 @@ from typing import Any, Awaitable, Callable, Collection, Mapping, Sequence
 
 from .domain import (
     GOAL_GUIDANCE_CHANGE_LIMIT,
+    GOAL_PRUNED_NOTE_ARCHIVE_LIMIT,
     ButlerGoalWatch,
     ChatGoal,
     ChatGoalStatus,
@@ -178,6 +179,50 @@ def retired_note_ids(goal: ChatGoal) -> set[str]:
         str(note_id)
         for note_id, entry in releases.items()
         if isinstance(entry, dict) and entry.get("retired_at")
+    }
+
+
+# Retired notes pruned from a full list to make room for a new one. Their
+# text stays here, bounded, for the operator's record; they are never
+# delivered again. Only notes Core retired are ever pruned.
+PRUNED_NOTES_KEY = "pruned_supervisor_notes"
+
+
+def prune_retired_notes(
+    goal: ChatGoal, *, room_for: int, limit: int
+) -> tuple[list[GoalSupervisorNote], dict[str, Any] | None]:
+    """Make room for ``room_for`` notes under ``limit`` by pruning retired notes.
+
+    Returns the kept notes and the goal metadata with the pruned notes
+    archived, or ``None`` for the metadata when nothing was pruned. Retired
+    notes go oldest first and only as many as needed; active notes are never
+    pruned, so the caller still refuses when active guidance fills the list.
+    """
+
+    excess = len(goal.supervisor_notes) + room_for - limit
+    retired = retired_note_ids(goal)
+    if excess <= 0 or not retired:
+        return list(goal.supervisor_notes), None
+    stamp = utc_now().isoformat()
+    kept: list[GoalSupervisorNote] = []
+    pruned: list[dict[str, Any]] = []
+    for note in goal.supervisor_notes:
+        if len(pruned) < excess and note.id in retired:
+            pruned.append(
+                {
+                    **note.model_dump(mode="json"),
+                    "pruned_at": stamp,
+                }
+            )
+        else:
+            kept.append(note)
+    if not pruned:
+        return kept, None
+    saved = goal.metadata.get(PRUNED_NOTES_KEY)
+    archive = [*(saved if isinstance(saved, list) else []), *pruned]
+    return kept, {
+        **goal.metadata,
+        PRUNED_NOTES_KEY: archive[-GOAL_PRUNED_NOTE_ARCHIVE_LIMIT:],
     }
 
 

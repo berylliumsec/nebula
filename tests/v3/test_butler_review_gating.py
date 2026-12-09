@@ -26,6 +26,7 @@ from tests.v3.test_butler_supervisor_powers import (
 )
 
 from nebula.v3.butler_independent_review import (
+    DELIVERY_FAILED,
     REVIEW_KEY,
     IndependentReviewOutput,
     independent_review_approves,
@@ -614,6 +615,84 @@ async def test_not_ready_reopens_a_completed_goal_in_place(tmp_path: Path) -> No
     assert not any(kind == "create" for kind, _ in work.calls)
     [item] = open_must_dos(work.goals.goal)
     assert item["text"] == "run it"
+
+
+@pytest.mark.anyio
+async def test_a_verdict_note_uses_the_reserved_review_slots(tmp_path: Path) -> None:
+    service, work, _ = _review_service(
+        tmp_path,
+        {"verdict": "REJECT", "summary": "no proof", "must_do": ["prove it"]},
+        session_model="goal-model-1",
+    )
+    result = await service.review("s1", [])
+    assert result["delivery"] == "delivered"
+    [note] = [arguments for kind, arguments in work.calls if kind == "note"]
+    assert note["purpose"] == "independent_review"
+    assert "delivery" not in work.goals.goal.metadata[REVIEW_KEY]
+
+
+@pytest.mark.anyio
+async def test_a_refused_verdict_note_still_resumes_and_says_delivery_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import nebula.v3.butler_independent_review as review_module
+
+    service, work, _ = _review_service(
+        tmp_path,
+        {"verdict": "REJECT", "summary": "no proof", "must_do": ["prove it"]},
+        session_model="goal-model-1",
+    )
+
+    async def refuse(project_id: str, arguments: dict[str, Any], **_: Any) -> dict:
+        work.calls.append(("note", arguments))
+        raise ValueError(
+            "Core rejected the work action (409): this goal already has 50 "
+            "active supervisor notes"
+        )
+
+    async def revise_latest(store: Any, kind: Any, goal_id: str, plan: Any) -> Any:
+        changes = plan(work.goals.goal)
+        if changes:
+            work.goals.goal = work.goals.goal.model_copy(update=changes)
+        return work.goals.goal
+
+    work.add_goal_note = refuse  # type: ignore[method-assign]
+    monkeypatch.setattr(review_module, "revise_latest", revise_latest)
+    result = await service.review("s1", [])
+
+    # The review is recorded, and the goal still goes back to work.
+    assert result["delivery"] == DELIVERY_FAILED
+    assert "409" in result["applied"]["note_error"]
+    assert result["applied"]["resumed_with_must_dos"] is True
+    assert [kind for kind, _ in work.calls] == ["note", "action"]
+    assert work.calls[1][1]["action"] == "resume"
+    assert "prove it" in work.calls[1][1]["reason"]
+    assert result["review"]["id"] in result["problem"]
+    record = work.goals.goal.metadata[REVIEW_KEY]
+    assert record["id"] == result["review"]["id"]
+    assert record["delivery"]["status"] == DELIVERY_FAILED
+    assert "note_error" in record["delivery"]["failures"]
+    assert [item["text"] for item in open_must_dos(work.goals.goal)] == ["prove it"]
+
+
+@pytest.mark.anyio
+async def test_a_failed_completion_after_recording_is_not_a_review_refusal(
+    tmp_path: Path,
+) -> None:
+    service, work, _ = _review_service(
+        tmp_path,
+        {"verdict": "ACCEPT", "summary": "holds"},
+        session_model="goal-model-1",
+    )
+
+    async def refuse(project_id: str, arguments: dict[str, Any]) -> dict:
+        raise ConflictError("goal changed before it could complete")
+
+    work.goal_action = refuse  # type: ignore[method-assign]
+    result = await service.review("s1", [])
+    assert result["delivery"] == DELIVERY_FAILED
+    assert "ConflictError" in result["applied"]["error"]
+    assert work.goals.goal.metadata[REVIEW_KEY]["verdict"] == "ACCEPT"
 
 
 @pytest.mark.anyio

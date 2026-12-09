@@ -16,6 +16,9 @@ import nebula.v3.chat as chat_module
 from nebula.v3.chat import ChatCompletionRequest, ChatService, _goal_progress_block
 from nebula.v3.chat_goal_addenda import (
     ADDENDUM_HEADING,
+    NOTE_RELEASES_KEY,
+    PRUNED_NOTES_KEY,
+    active_supervisor_notes,
     GOAL_READ_TOOL_NAME,
     SEEN_KEY,
     goal_guidance_text,
@@ -30,6 +33,7 @@ from nebula.v3.chat_goals import (
 )
 from nebula.v3.domain import (
     GOAL_SUPERVISOR_NOTE_LIMIT,
+    GOAL_SUPERVISOR_NOTE_RESERVE,
     ChatBackend,
     ChatGoal,
     ChatGoalStatus,
@@ -119,12 +123,28 @@ async def test_notes_append_render_and_refuse_past_the_cap(tmp_path):
     assert "Prioritize the heap crash." not in chat_module._goal_instructions(goal)
     assert "Prioritize the heap crash." in goal_guidance_text(goal)
 
-    for index in range(GOAL_SUPERVISOR_NOTE_LIMIT - 1):
+    ordinary = GOAL_SUPERVISOR_NOTE_LIMIT - GOAL_SUPERVISOR_NOTE_RESERVE
+    for index in range(ordinary - 1):
         await goals.add_note(
             "session", GoalNoteCreate(text=f"note {index} " + "é" * 300)
         )
-    with pytest.raises(ConflictError, match="already has 50 supervisor notes"):
+    with pytest.raises(ConflictError, match="already has 48 active supervisor"):
         await goals.add_note("session", GoalNoteCreate(text="one too many"))
+    # The reserved slots take independent-review verdicts, never guidance.
+    for index in range(GOAL_SUPERVISOR_NOTE_RESERVE):
+        await goals.add_note(
+            "session",
+            GoalNoteCreate(
+                text=f"verdict {index}", author="butler", purpose="independent_review"
+            ),
+        )
+    with pytest.raises(ConflictError, match="already has 50 active supervisor"):
+        await goals.add_note(
+            "session",
+            GoalNoteCreate(
+                text="verdict", author="butler", purpose="independent_review"
+            ),
+        )
     full = await goals.get("session")
     assert len(full.supervisor_notes) == GOAL_SUPERVISOR_NOTE_LIMIT
     # The delivery log stays bounded however many changes there were.
@@ -154,6 +174,71 @@ async def test_notes_append_render_and_refuse_past_the_cap(tmp_path):
     )
     with pytest.raises(ConflictError, match="cannot take supervisor notes"):
         await goals.add_note("session", GoalNoteCreate(text="too late"))
+
+
+async def test_a_full_list_prunes_retired_notes_but_never_active_ones(tmp_path):
+    store = await _setup(tmp_path)
+    goals = ChatGoalService(store)
+    await _running(goals)
+    ordinary = GOAL_SUPERVISOR_NOTE_LIMIT - GOAL_SUPERVISOR_NOTE_RESERVE
+    ids = [
+        (await goals.add_note("session", GoalNoteCreate(text=f"note {index}"))).note_id
+        for index in range(ordinary)
+    ]
+    # Core retired three notes (their release conditions held).
+    retired = [ids[3], ids[1], ids[7]]
+    goal = await goals.get("session")
+    await store.update(
+        ChatGoal,
+        goal.id,
+        {
+            "metadata": {
+                **goal.metadata,
+                NOTE_RELEASES_KEY: {
+                    note_id: {"retired_at": "2026-12-09T00:00:00+00:00"}
+                    for note_id in retired
+                },
+            }
+        },
+        expected_revision=goal.revision,
+    )
+
+    # Retired notes no longer count: the next note prunes the oldest one.
+    result = await goals.add_note("session", GoalNoteCreate(text="new guidance"))
+    assert result.pruned_note_ids == [ids[1]]
+    goal = result.goal
+    assert len(goal.supervisor_notes) == ordinary
+    assert goal.supervisor_notes[-1].text == "new guidance"
+    assert goal.guidance_changes[-1].note_id == result.note_id
+    [archived] = goal.metadata[PRUNED_NOTES_KEY]
+    assert archived["id"] == ids[1] and archived["text"] == "note 1"
+    assert archived["pruned_at"]
+
+    # A review verdict prunes nothing while a reserved slot is free.
+    verdict = await goals.add_note(
+        "session",
+        GoalNoteCreate(text="REJECT", author="butler", purpose="independent_review"),
+    )
+    assert verdict.pruned_note_ids == []
+
+    # Two retired notes remain. Guidance cannot use the verdict's reserved
+    # slot, so the next note prunes both; then active notes alone fill the
+    # list and the next note is refused.
+    pruned = await goals.add_note("session", GoalNoteCreate(text="a"))
+    assert pruned.pruned_note_ids == sorted([ids[3], ids[7]])
+    goal = pruned.goal
+    assert [entry["id"] for entry in goal.metadata[PRUNED_NOTES_KEY]] == [
+        ids[1],
+        ids[3],
+        ids[7],
+    ]
+    assert len(active_supervisor_notes(goal)) == len(goal.supervisor_notes)
+    before = [note.id for note in goal.supervisor_notes]
+    with pytest.raises(ConflictError, match="active supervisor notes"):
+        await goals.add_note("session", GoalNoteCreate(text="one too many"))
+    assert [note.id for note in (await goals.get("session")).supervisor_notes] == (
+        before
+    )
 
 
 async def test_only_running_goal_edits_record_a_guidance_change(tmp_path):

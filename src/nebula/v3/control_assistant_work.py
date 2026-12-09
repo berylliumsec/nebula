@@ -12,7 +12,7 @@ from .async_utils import resolve_workspace
 import asyncio
 import os
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -2954,9 +2954,17 @@ class ControlAssistantWork:
         return await self.goal_detail(project_id, session.id)
 
     async def add_goal_note(
-        self, project_id: str, arguments: dict[str, Any]
+        self,
+        project_id: str,
+        arguments: dict[str, Any],
+        *,
+        purpose: Literal["guidance", "independent_review"] = "guidance",
     ) -> dict[str, Any]:
-        """Append a supervisor note; the running turn hears it mid-turn."""
+        """Append a supervisor note; the running turn hears it mid-turn.
+
+        ``purpose`` is Core's, never a tool argument: only Core's independent
+        review delivers a verdict into the slots reserved for one.
+        """
 
         session = await self._chat(project_id, arguments.get("session_id"))
         await self.goals.get(session.id)
@@ -2965,6 +2973,7 @@ class ControlAssistantWork:
                 "text": arguments.get("text"),
                 "author": "butler",
                 "release_condition": arguments.get("release_condition"),
+                "purpose": purpose,
             }
         )
         from .butler_note_release import gating_refusal
@@ -2983,6 +2992,7 @@ class ControlAssistantWork:
             **(await self.goal_detail(project_id, session.id)),
             "note_id": result["note_id"],
             "delivery": result["delivery"],
+            "pruned_note_ids": result.get("pruned_note_ids") or [],
         }
 
     async def goal_action(
