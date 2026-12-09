@@ -39,6 +39,7 @@ from .chat_goal_addenda import (
     describe_guidance_change,
     describe_note,
     guidance_change_fields,
+    prune_retired_notes,
     GoalAddendum,
 )
 from .domain import (
@@ -46,6 +47,7 @@ from .domain import (
     GOAL_COMPLETION_PROPOSAL_KEY,
     GOAL_SUPERVISOR_NOTE_CHARACTERS,
     GOAL_SUPERVISOR_NOTE_LIMIT,
+    GOAL_SUPERVISOR_NOTE_RESERVE,
     GoalSupervisorNote,
     DEFAULT_GOAL_RESUME_INSTRUCTION,
     GOAL_START_INSTRUCTION,
@@ -201,6 +203,10 @@ class GoalNoteCreate(BaseModel):
     # Machine-checkable condition that retires the note (butler_note_release).
     # Required for a Butler note that stops or gates work.
     release_condition: dict[str, Any] | None = None
+    # "independent_review" is a Core-delivered closure-review verdict. It may
+    # use the GOAL_SUPERVISOR_NOTE_RESERVE slots ordinary guidance cannot, so
+    # a list full of guidance never stops a verdict from reaching the goal.
+    purpose: Literal["guidance", "independent_review"] = "guidance"
 
     @field_validator("text")
     @classmethod
@@ -221,6 +227,8 @@ class GoalNoteResult(BaseModel):
     goal: ChatGoal
     note_id: str
     delivery: GoalGuidanceDelivery
+    # Retired notes pruned to make room, archived in the goal's metadata.
+    pruned_note_ids: list[str] = Field(default_factory=list)
 
 
 class GoalSkillWrite(BaseModel):
@@ -1628,12 +1636,17 @@ class ChatGoalService:
     async def _revise_notes(
         self,
         session_id: str,
-        change: Callable[[ChatGoal], tuple[list[GoalSupervisorNote], str, str]],
+        change: Callable[
+            [ChatGoal],
+            tuple[list[GoalSupervisorNote], str, str, dict[str, Any] | None],
+        ],
         *,
         author: str,
     ) -> GoalNoteResult:
         """Apply a note change on the goal's newest revision.
 
+        ``change`` returns the new note list, the change summary, the note id
+        and, when it also changes the goal's metadata, that metadata.
         Usage charges bump a running goal's revision continually, and a note
         does not depend on what else changed, so a moved revision is read
         again and the change applied again rather than refused.
@@ -1645,14 +1658,19 @@ class ChatGoalService:
                 raise ConflictError(
                     "completed or cancelled goals cannot take supervisor notes"
                 )
-            notes, summary, note_id = change(goal)
-            added = len(notes) > len(goal.supervisor_notes)
+            notes, summary, note_id, metadata = change(goal)
+            before = {note.id for note in goal.supervisor_notes}
+            after = {note.id for note in notes}
+            # Pruning can keep the list the same length while a note is added.
+            added = note_id in after and note_id not in before
+            pruned = [other for other in before - after if other != note_id]
             try:
                 updated = await self.store.update(
                     ChatGoal,
                     goal.id,
                     {
                         "supervisor_notes": notes,
+                        **({"metadata": metadata} if metadata is not None else {}),
                         **guidance_change_fields(
                             goal,
                             summary,
@@ -1671,12 +1689,24 @@ class ChatGoalService:
             delivery = await self.deliver_guidance(
                 updated, f"{NOTE_ADDED}\n{notes[-1].text}" if added else summary
             )
-            return GoalNoteResult(goal=updated, note_id=note_id, delivery=delivery)
+            return GoalNoteResult(
+                goal=updated,
+                note_id=note_id,
+                delivery=delivery,
+                pruned_note_ids=sorted(pruned) if added else [],
+            )
         raise ConflictError("goal kept changing; retry the request")
 
     async def add_note(self, session_id: str, body: GoalNoteCreate) -> GoalNoteResult:
-        """Append one supervisor note. A full list refuses the note rather
-        than dropping older guidance the operator may still rely on."""
+        """Append one supervisor note.
+
+        Ordinary guidance may fill the list up to the limit less
+        ``GOAL_SUPERVISOR_NOTE_RESERVE``; an independent-review verdict may
+        use the whole list. When the list is full, notes Core already retired
+        are pruned first, oldest first, into a bounded archive in the goal's
+        metadata. Active guidance is never dropped: when it alone fills the
+        list, the note is refused.
+        """
 
         from .butler_note_release import (
             attach_release_condition,
@@ -1694,19 +1724,28 @@ class ChatGoalService:
         )
         note_id = str(uuid4())
 
+        limit = (
+            GOAL_SUPERVISOR_NOTE_LIMIT
+            if body.purpose == "independent_review"
+            else GOAL_SUPERVISOR_NOTE_LIMIT - GOAL_SUPERVISOR_NOTE_RESERVE
+        )
+
         def append(
             goal: ChatGoal,
-        ) -> tuple[list[GoalSupervisorNote], str, str]:
-            if len(goal.supervisor_notes) >= GOAL_SUPERVISOR_NOTE_LIMIT:
+        ) -> tuple[list[GoalSupervisorNote], str, str, dict[str, Any] | None]:
+            kept, metadata = prune_retired_notes(goal, room_for=1, limit=limit)
+            if len(kept) >= limit:
                 raise ConflictError(
-                    f"this goal already has {GOAL_SUPERVISOR_NOTE_LIMIT} "
-                    "supervisor notes; remove one or fold them into the "
-                    "objective before adding another"
+                    f"this goal already has {len(kept)} active supervisor "
+                    f"notes, the most it takes ({limit}; "
+                    f"{GOAL_SUPERVISOR_NOTE_RESERVE} more are kept for "
+                    "independent-review verdicts); remove one or fold them "
+                    "into the objective before adding another"
                 )
             note = GoalSupervisorNote(
                 id=note_id, text=body.text, author=body.author, created_at=utc_now()
             )
-            return [*goal.supervisor_notes, note], describe_note(body.text), note_id
+            return [*kept, note], describe_note(body.text), note_id, metadata
 
         result = await self._revise_notes(session_id, append, author=body.author)
         if condition is None:
@@ -1726,12 +1765,12 @@ class ChatGoalService:
     ) -> GoalNoteResult:
         def remove(
             goal: ChatGoal,
-        ) -> tuple[list[GoalSupervisorNote], str, str]:
+        ) -> tuple[list[GoalSupervisorNote], str, str, dict[str, Any] | None]:
             kept = [note for note in goal.supervisor_notes if note.id != note_id]
             if len(kept) == len(goal.supervisor_notes):
                 raise NotFoundError(f"supervisor note not found: {note_id}")
             removed = next(note for note in goal.supervisor_notes if note.id == note_id)
-            return kept, describe_note(removed.text, removed=True), note_id
+            return kept, describe_note(removed.text, removed=True), note_id, None
 
         return await self._revise_notes(session_id, remove, author=author)
 

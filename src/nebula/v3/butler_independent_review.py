@@ -99,7 +99,7 @@ from .domain import (
     ReviewerRuntime,
     RiskClass,
 )
-from .storage import NotFoundError
+from .storage import NotFoundError, revise_latest
 from .tools import AnalysisTool, GuidedToolError, IdempotencyBehavior, ToolSpec
 
 
@@ -596,6 +596,20 @@ def review_refusal(exc: GuardrailViolation | ReviewUnavailable) -> GuidedToolErr
     )
 
 
+DELIVERY_FAILED = "recorded_delivery_failed"
+"""The review is recorded on the goal, but its note or its resume/complete
+step did not reach the goal."""
+
+
+def delivery_error(exc: Exception) -> str:
+    """A bounded, redacted description of a failed delivery step."""
+
+    message = " ".join(str(exc).split()) or type(exc).__name__
+    return sanitize_display_text(redact_text(f"{type(exc).__name__}: {message}"))[
+        :400
+    ]
+
+
 class ButlerIndependentReview:
     """Butler tool that obtains, records and applies an independent review."""
 
@@ -928,10 +942,84 @@ class ButlerIndependentReview:
                 "packet_sha256": record["packet_sha256"],
             },
         )
-        applied = (
-            await self._apply(session_id, goal, record, on_residuals) if apply else None
-        )
-        return {"review": record, "applied": applied}
+        if not apply:
+            return {"review": record, "applied": None}
+        try:
+            applied = await self._apply(session_id, goal, record, on_residuals)
+        except Exception as exc:
+            # The verdict and its must-dos are already recorded on the goal;
+            # only applying it failed. Say so instead of a review refusal.
+            record_caught_exception(
+                "butler",
+                "butler.independent_review.apply_failed",
+                "Core recorded the independent review but could not apply it "
+                "to the goal.",
+                exc,
+                stage="independent_review",
+            )
+            applied = {"verdict": record["verdict"], "error": delivery_error(exc)}
+        failures = {
+            key: applied[key]
+            for key in ("note_error", "error")
+            if key in applied
+        }
+        if not failures:
+            return {"review": record, "applied": applied, "delivery": "delivered"}
+        await self._record_delivery_failure(session_id, record["id"], failures)
+        return {
+            "review": record,
+            "applied": applied,
+            "delivery": DELIVERY_FAILED,
+            "problem": (
+                f"Core recorded independent review {record['id']} "
+                f"({record['verdict']}) and its must-dos on the goal, but could "
+                "not fully deliver it: "
+                + "; ".join(f"{key}: {value}" for key, value in failures.items())
+            )[:1_000],
+            "next_action": (
+                "Do not run the review again: it is recorded. Fix the named "
+                "delivery problem (for example, remove or fold supervisor "
+                "notes), then post the verdict note or resume the goal."
+            ),
+        }
+
+    async def _record_delivery_failure(
+        self, session_id: str, review_id: str, failures: dict[str, str]
+    ) -> None:
+        """Mark the recorded review as not delivered, best effort."""
+
+        stamp = datetime.now(UTC).isoformat()
+
+        def plan(current: ChatGoal) -> dict[str, Any] | None:
+            saved = current.metadata.get(REVIEW_KEY)
+            if not isinstance(saved, dict) or saved.get("id") != review_id:
+                return None
+            return {
+                "metadata": {
+                    **current.metadata,
+                    REVIEW_KEY: {
+                        **saved,
+                        "delivery": {
+                            "status": DELIVERY_FAILED,
+                            "failures": failures,
+                            "at": stamp,
+                        },
+                    },
+                }
+            }
+
+        try:
+            goal = await self.work.goals.get(session_id)
+            await revise_latest(self.store, ChatGoal, goal.id, plan)
+        except Exception as exc:
+            record_caught_exception(
+                "butler",
+                "butler.independent_review.delivery_mark_failed",
+                "Core could not mark the recorded review as undelivered; the "
+                "tool result still says so.",
+                exc,
+                stage="independent_review",
+            )
 
     async def _review_with(
         self,
@@ -1157,23 +1245,31 @@ class ButlerIndependentReview:
                 )
                 actions["reopened"] = True
                 reopened = True
-            await self.work.add_goal_note(
-                self.project_id, {"session_id": session_id, "text": note[:4_000]}
-            )
-            actions["note_added"] = True
-            current = await self.work.goals.get(session_id)
-            if reopened:
-                await self.work.goal_action(
+            try:
+                # The verdict may use the note slots kept for reviews, and
+                # Core prunes retired notes first, so ordinary guidance
+                # filling the list does not stop it.
+                await self.work.add_goal_note(
                     self.project_id,
-                    {
-                        "session_id": session_id,
-                        "expected_revision": current.revision,
-                        "action": "resume",
-                        "reason": note[:2_000],
-                    },
+                    {"session_id": session_id, "text": note[:4_000]},
+                    purpose="independent_review",
                 )
-                actions["resumed_with_must_dos"] = True
-            elif current.awaiting_completion_review:
+                actions["note_added"] = True
+            except Exception as exc:
+                # The must-dos are recorded and the resume reason carries the
+                # verdict, so the goal still goes back to work.
+                record_caught_exception(
+                    "butler",
+                    "butler.independent_review.note_failed",
+                    "Core could not post the independent-review note; the goal "
+                    "is still resumed with the verdict as its reason.",
+                    exc,
+                    stage="independent_review",
+                )
+                actions["note_added"] = False
+                actions["note_error"] = delivery_error(exc)
+            current = await self.work.goals.get(session_id)
+            if reopened or current.awaiting_completion_review:
                 await self.work.goal_action(
                     self.project_id,
                     {

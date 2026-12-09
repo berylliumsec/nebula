@@ -589,8 +589,10 @@ class _FakeWork:
         self.goals = _FakeGoals(goal)
         self.calls: list[tuple[str, dict[str, Any]]] = []
 
-    async def add_goal_note(self, project_id: str, arguments: dict[str, Any]) -> dict:
-        self.calls.append(("note", arguments))
+    async def add_goal_note(
+        self, project_id: str, arguments: dict[str, Any], *, purpose: str = "guidance"
+    ) -> dict:
+        self.calls.append(("note", {**arguments, "purpose": purpose}))
         return {}
 
     async def goal_action(self, project_id: str, arguments: dict[str, Any]) -> dict:
@@ -616,6 +618,7 @@ class _FakeStore:
         )
         self.profile = SimpleNamespace(
             id="anthropic-1",
+            name="Anthropic",
             enabled=True,
             model_allowlist=["claude-opus-5-5"],
             is_local=False,
