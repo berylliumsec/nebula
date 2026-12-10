@@ -1497,6 +1497,10 @@ class HarnessStateError(HarnessError):
     """A requested session transition conflicts with active work."""
 
 
+class _HarnessGoalNoLongerRunning(HarnessStateError):
+    """Turn preparation observed a stopped goal after dispatch admission."""
+
+
 class HarnessTransportError(HarnessError):
     """A transport ended or returned a malformed message."""
 
@@ -13316,6 +13320,10 @@ class HarnessRuntimeService:
             else None
         )
         if goal_id is not None and goal is None:
+            if not butler_recovery_case_id:
+                raise _HarnessGoalNoLongerRunning(
+                    "goal must be running before a harness turn"
+                )
             raise HarnessStateError("goal must be running before a harness turn")
         goal_skills = []
         if goal is not None:
@@ -14744,8 +14752,9 @@ class HarnessRuntimeService:
         except (
             ChatHistoryConflict,
             ConflictError,
-        ) as exc:  # diagnostic-expected: another sender won the durable claim
-            # Another sender or a report callback won the durable turn claim.
+            _HarnessGoalNoLongerRunning,
+        ) as exc:  # diagnostic-expected: another sender or goal transition won
+            # A newer goal transition or turn owns the saved state.
             record_caught_exception(
                 "harnesses",
                 "harnesses.goal_dispatch.conflict",
