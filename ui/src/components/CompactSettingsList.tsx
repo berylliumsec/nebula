@@ -48,6 +48,7 @@ export const settingIcons: Record<string, LucideIcon> = {
   "settings.butler-goal-models": Workflow,
   "settings.butler-reviewer-models": ShieldCheck,
   "settings.butler-checkins": ListChecks,
+  "settings.butler-edit-message": MessageSquareText,
   "settings.butler-board-chats": LayoutGrid,
   "settings.butler-bulk-runtime": SlidersHorizontal,
   "settings.butler-ask-goals": MessageSquareText,

@@ -990,3 +990,113 @@ test("Butler bulk runtime switches ticked goal chats and Undo restores them on p
     {name: "bulk runtime fixture Core", dispose: async () => { if (core) await stopCore(core); }},
   ]);
 });
+
+test("Butler edits a previous message and resends it on production LAN Core", async ({page}, testInfo) => {
+  test.setTimeout(240_000);
+  let releaseAnswer!: () => void;
+  const holdAnswer = new Promise<void>(resolve => { releaseAnswer = resolve; });
+  const stub = await startModelStub(holdAnswer, Promise.resolve());
+  let core: TestCore | undefined;
+  await withOwnedCleanup(async () => {
+    core = await startCore();
+    const api = await playwrightRequest.newContext({baseURL: `${core.origin}/api/v1/`, extraHTTPHeaders: {Authorization: `Bearer ${core.token}`}});
+    try {
+      await waitForCoreApi(api, 90_000);
+      const create = async (route: string, data: object) => {
+        const result = await coreMutation(api, "post", route, data);
+        expect(result.ok(), await result.text()).toBe(true);
+        return await result.json();
+      };
+      const project = await create("engagements", {name: "Message edit fixture", status: "active", metadata: {}});
+      const provider = await create("providers", {name: "Edit fixture model", provider_type: "vllm", endpoint: `${stub.origin}/v1`,
+        enabled: true, is_local: true, model_allowlist: ["security-model"],
+        privacy: {local_only: true, residency: [], permits_sensitive_data: false}, metadata: {default_model: "security-model", options: {context_window: 131072}}});
+      await create(`providers/${provider.id}/capabilities/verify`, {model: "security-model", expected_revision: provider.revision});
+      const runtime = {engagement_id: project.id, backend: "provider", provider_id: provider.id, model: "security-model"};
+      await create("chat/control-assistant/session", runtime);
+      const title = "Weekly status";
+      const thread = await create("chat/control-assistant/session", {...runtime, title, thread: true});
+      const goal = await create("chat/goal-conversations", {...runtime, title: "Review release notes", objective: "Review the synthetic release notes",
+        completion_criteria: ["Record review feedback"]});
+      const goalPrefix = `About the chat "Review release notes" (conversation ${goal.session.id} in this project).\n\n`;
+      const initial = "Summarize this week.";
+      const original = "Is the draft ready?";
+      const later = "List the reviewers.";
+      for (const content of [initial, goalPrefix + original, later]) {
+        await create("chat/completions", {...runtime, control_assistant: true, session_id: thread.id, stream: false,
+          tools_enabled: false, include_knowledge: false, messages: [{role: "user", content}]});
+      }
+      type Saved = {id: string; role: string; content: string; metadata: {retracted_at?: string}};
+      const read = async (replaced = false) => {
+        const response = await api.get(`chat/sessions/${thread.id}/messages?include_replaced=${replaced}`);
+        expect(response.ok(), await response.text()).toBe(true);
+        return (await response.json() as Saved[]).filter(item => item.role === "user" || item.role === "assistant");
+      };
+      const before = await read();
+
+      const build = await (await page.request.get(`${core.origin}/web-build.json`)).json() as {assets: Record<string, string>};
+      const entry = Object.keys(build.assets).find(asset => /^assets\/index-.+\.js$/.test(asset))!;
+      expect(entry).toBeTruthy();
+      expect(createHash("sha256").update(await (await page.request.get(`${core.origin}/${entry}`)).body()).digest("hex")).toBe(build.assets[entry]);
+
+      await page.addInitScript(id => localStorage.setItem("nebula.engagement", id), project.id);
+      await pairBrowser(page, core, "Butler message edit LAN browser");
+      await page.goto(`${core.origin}/butler?tab=threads&project=${project.id}`);
+      await page.getByRole("navigation", {name: "Butler threads"}).getByRole("button", {name: new RegExp(title)}).click();
+      const log = page.getByRole("log", {name: "Butler thread messages"});
+      const edit = log.getByRole("button", {name: "Edit message", exact: true}).nth(1);
+      await expect(edit).toBeEnabled({timeout: 30_000});
+      expect((await edit.boundingBox())?.width).toBeGreaterThanOrEqual(44);
+      expect((await edit.boundingBox())?.height).toBeGreaterThanOrEqual(44);
+      await edit.focus();
+      await edit.press("Enter");
+      const editor = log.getByRole("textbox", {name: "Edit message"});
+      await expect(editor).toBeFocused();
+      await expect(editor).toHaveValue(original);
+      await editor.fill("Unsaved wording");
+      await editor.press("Escape");
+      await expect(edit).toBeFocused();
+      await expect(log.getByText(original)).toBeVisible();
+      expect(await read()).toEqual(before);
+
+      await edit.click();
+      await editor.fill(PROMPTS.held);
+      const pane = page.getByRole("region", {name: `Thread: ${title}`});
+      expect(await pane.evaluate(element => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
+      expect((await new AxeBuilder({page}).include('[role="log"][aria-label="Butler thread messages"]').analyze()).violations).toEqual([]);
+      const rewind = `**/chat/sessions/${thread.id}/rewind`;
+      await page.route(rewind, route => route.fulfill({status: 409, json: {detail: "Retryable fixture conflict"}}), {times: 1});
+      await log.getByRole("button", {name: "Send edited message"}).click();
+      await expect(log.getByRole("alert")).toContainText("Retryable fixture conflict");
+      await expect(editor).toHaveValue(PROMPTS.held);
+      expect(await read()).toEqual(before);
+
+      await page.route("**/api/v1/chat/completions", route => route.fulfill({status: 422, json: {detail: "Fixture rejected the send"}}), {times: 1});
+      await log.getByRole("button", {name: "Send edited message"}).click();
+      await expect(log.getByRole("button", {name: "Retry send"})).toBeEnabled({timeout: 30_000});
+      expect((await read()).map(item => item.content)).toEqual(before.slice(0, 2).map(item => item.content));
+      await expect(editor).toHaveValue(PROMPTS.held);
+      await log.getByRole("button", {name: "Retry send"}).click();
+      await expect.poll(() => stub.prompts().filter(prompt => prompt === goalPrefix + PROMPTS.held).length, {timeout: 30_000}).toBe(1);
+
+      await page.reload();
+      await expect.poll(() => new URL(page.url()).searchParams.get("thread")).toBe(thread.id);
+      await expect(log.getByText(PROMPTS.held)).toBeVisible({timeout: 30_000});
+      await expect(log.getByRole("button", {name: "Review release notes"})).toBeVisible();
+      releaseAnswer();
+      await expect(log.getByText(ANSWERS.held, {exact: true})).toBeVisible({timeout: 60_000});
+      await expect(log.getByText(later, {exact: true})).toHaveCount(0);
+      await expect.poll(async () => (await read()).map(item => item.content)).toEqual([initial, before[1].content, goalPrefix + PROMPTS.held, ANSWERS.held]);
+      expect((await read(true)).filter(item => item.metadata.retracted_at).map(item => item.id)).toEqual(before.slice(2).map(item => item.id));
+      await testInfo.attach("butler-edit-lan", {contentType: "application/json", body: JSON.stringify({
+        origin: core.origin, build: "production", asset: entry, assetSha256: build.assets[entry], profile: testInfo.project.name, viewport: page.viewportSize(),
+      })});
+    } finally {
+      await api.dispose();
+    }
+  }, [
+    {name: "release edited Butler answer", dispose: async () => releaseAnswer()},
+    {name: "model stub", dispose: () => stopModelStub(stub)},
+    {name: "Butler message edit Core", dispose: async () => { if (core) await stopCore(core); }},
+  ]);
+});

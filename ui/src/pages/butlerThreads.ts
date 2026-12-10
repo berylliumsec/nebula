@@ -48,7 +48,7 @@ export function butlerThreadRequest(
   runtime: Extract<ButlerThreadRuntime, { ok: true }>,
   harnesses: readonly HarnessProfile[],
   content: string,
-): ChatCompletionRequest {
+): ChatCompletionRequest & { sessionId: string } {
   const { config } = runtime;
   const turnOptions = assistantTurnOptions({ kind: config.backend, id: config.profileId, model: config.model }, harnesses);
   const harness = config.backend === "harness";

@@ -10313,6 +10313,7 @@ export class ApiClient {
   rewindChatSession(
     sessionId: string,
     beforeMessageId: string,
+    expectedRevision?: number,
   ): Promise<ChatSessionRewind> {
     return this.request<{
       session: WireChatSession;
@@ -10320,7 +10321,7 @@ export class ApiClient {
       replaced: WirePersistedChatMessage[];
     }>(`chat/sessions/${encodeURIComponent(sessionId)}/rewind`, {
       method: "POST",
-      body: JSON.stringify({ before_message_id: beforeMessageId }),
+      body: JSON.stringify({ before_message_id: beforeMessageId, expected_revision: expectedRevision }),
     }).then((value) => ({
       session: mapChatSession(value.session),
       messages: value.messages.map(mapPersistedChatMessage),
