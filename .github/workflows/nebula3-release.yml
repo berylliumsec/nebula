@@ -334,7 +334,7 @@ jobs:
           PLAYWRIGHT_BROWSERS_PATH: /usr/lib/Nebula/playwright-browsers
         run: |
           case_name='release core smoke pairs, creates a project, and retains one answer'
-          args=(tests/real-core.spec.ts --project=real-core --grep "$case_name" --workers=1 --retries=0)
+          args=(tests/release-core-smoke.spec.ts --project=real-core --grep "$case_name" --workers=1 --retries=0)
           npm --prefix ui run test:e2e -- "${args[@]}" --list > release-core-smoke-list.txt
           grep -F 'Total: 1 test in 1 file' release-core-smoke-list.txt
           export PLAYWRIGHT_JSON_OUTPUT_FILE="$GITHUB_WORKSPACE/release-core-smoke-playwright.json"

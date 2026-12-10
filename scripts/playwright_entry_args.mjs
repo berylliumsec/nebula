@@ -7,6 +7,7 @@ export const parallelCoreSpecs = [
   "tests/authentication-real-core.spec.ts",
   "tests/first-user-real-core.spec.ts",
   "tests/goal-note-archive.spec.ts",
+  "tests/release-core-smoke.spec.ts",
   "tests/runtime-settings-real-core.spec.ts",
 ];
 
