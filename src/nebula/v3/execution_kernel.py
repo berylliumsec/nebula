@@ -12377,6 +12377,7 @@ def create_execution_kernel(
         goals_router(
             store,
             goal_dispatcher=dispatch_conversation_goal,
+            schedule_provider_goal=provider_chat.schedule_goal_dispatch,
             skill_snapshot_resolver=resolve_goal_skill_snapshots,
             harness_runtime=harness_runtime,
         ),

@@ -92,8 +92,9 @@ class ChatGoalRead(ChatGoal):
 
 
 async def stored_chat_goal(store: NebulaStore, session_id: str) -> ChatGoal:
-    (await store.get(ChatSession, session_id))
-    goals = await store.list_session_entities(ChatGoal, session_id)
+    with store.database.read_only():
+        await store.get(ChatSession, session_id)
+        goals = await store.list_session_entities(ChatGoal, session_id)
     if not goals:
         raise NotFoundError(f"chat goal not found for session: {session_id}")
     if len(goals) > 1:

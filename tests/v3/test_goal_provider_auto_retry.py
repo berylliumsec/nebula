@@ -425,3 +425,101 @@ async def test_explicit_resume_survives_busy_dispatch_after_failed_turn(
         )
     finally:
         await chat.shutdown()
+
+
+async def test_saved_provider_goal_start_releases_request_and_honors_pause(
+    tmp_path, monkeypatch
+):
+    from fastapi import FastAPI
+
+    from nebula.v3.chat_goals import goals_router, saved_goal_dispatch
+    from nebula.v3.domain import ChatGoal, GOAL_START_INSTRUCTION
+    from tests.v3.async_test_support import AsyncTestClient
+
+    provider = ScriptedProvider([None])
+    store, goals, chat = await _setup(tmp_path, provider, step_budget=1)
+    goal = await goals.get("session")
+    draft = await store.update(
+        ChatGoal,
+        goal.id,
+        {"status": ChatGoalStatus.DRAFT},
+        expected_revision=goal.revision,
+    )
+    skip_wake = False
+
+    def schedule(goal):
+        if not skip_wake:
+            chat.schedule_goal_dispatch(goal)
+
+    app = FastAPI()
+    app.include_router(
+        goals_router(
+            store,
+            goal_dispatcher=chat.dispatch_running_goal,
+            schedule_provider_goal=schedule,
+        )
+    )
+    prepare = chat.prepare_async
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold_preparation(request):
+        entered.set()
+        await release.wait()
+        return await prepare(request)
+
+    monkeypatch.setattr(chat, "prepare_async", hold_preparation)
+    try:
+        async with AsyncTestClient(app) as client:
+            route = "/chat/sessions/session/goal/actions"
+            async with asyncio.timeout(2):
+                response = await client.post(
+                    route, json={"action": "start", "expected_revision": draft.revision}
+                )
+                assert response.status_code == 200
+                await entered.wait()
+            saved = await goals.get("session")
+            assert saved.status == ChatGoalStatus.RUNNING
+            assert saved_goal_dispatch(saved)[1] == GOAL_START_INSTRUCTION
+            assert not await _turns(store)
+            paused = await client.post(
+                route, json={"action": "pause", "expected_revision": saved.revision}
+            )
+            assert paused.status_code == 200
+            release.set()
+            await asyncio.gather(*chat._goal_dispatch_tasks.values())
+            assert not await _turns(store)
+            assert (await goals.get("session")).status == ChatGoalStatus.PAUSED
+
+            # A fresh resume targets its own saved intent, even after an
+            # older start task was in flight. Simulate a lost in-memory wake.
+            skip_wake = True
+            response = await client.post(
+                route,
+                json={
+                    "action": "resume",
+                    "expected_revision": paused.json()["revision"],
+                },
+            )
+            assert response.status_code == 200
+            assert not await _turns(store)
+            launch = chat.start_provider_turn
+
+            async def stop_before_launch(_prepared):
+                raise asyncio.CancelledError
+
+            monkeypatch.setattr(chat, "start_provider_turn", stop_before_launch)
+            assert await chat.reconcile_idle_running_goals() == []
+            with pytest.raises(asyncio.CancelledError):
+                await chat.reconcile_idle_running_goals()
+
+            [queued] = await _turns(store)
+            assert queued.status == ChatTurnStatus.QUEUED
+            assert saved_goal_dispatch(await goals.get("session")) is None
+            monkeypatch.setattr(chat, "start_provider_turn", launch)
+            await chat._restore_queued_turns()
+            [turn] = await _settled(store, chat, 1)
+            assert turn.id == queued.id and turn.status == ChatTurnStatus.COMPLETE
+    finally:
+        release.set()
+        await chat.shutdown()

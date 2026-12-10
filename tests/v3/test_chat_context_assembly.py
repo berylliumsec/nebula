@@ -904,3 +904,53 @@ async def test_conversation_compacts_only_above_sixty_percent_of_model_input(
 
 
 pytestmark = pytest.mark.anyio
+
+
+async def test_compaction_keeps_source_quote_for_omitted_pending_approval(tmp_path):
+    pending = "Database-change approval is still pending."
+    history = _history(36)
+    history[3] = pending + " " + history[3]
+    store, service, session, profile, provider = await _chat(
+        tmp_path, ReportingProvider, history=history
+    )
+    try:
+        original = await store.get(ChatMessage, "history-04")
+        for prompt in ("Summarize the staging work.", "What should I do next?"):
+            await _send(service, session, profile, prompt)
+            request = _turn_requests(provider)[-1]
+            [snapshot] = await store.list_entities(ContextSnapshot)
+            assert snapshot.compacted_through >= 4
+            assert snapshot.memory is not None and not snapshot.memory.open_questions
+            assert pending not in request.instructions
+            assert "historical quotes, not current approval state or authorization" in (
+                request.messages[-1].content
+            )
+            quote = json.dumps({"message_id": "history-04", "quote": pending})
+            assert quote in request.messages[-1].content.splitlines()
+            assert await store.get(ChatMessage, "history-04") == original
+    finally:
+        await service.shutdown()
+
+
+async def test_general_followup_recovers_source_sentence_omitted_by_compactor(tmp_path):
+    constraint = "Production deployment is prohibited."
+    history = _history(40, repeat=40)
+    history[3] = constraint + " " + history[3]
+    store, service, session, profile, provider = await _chat(
+        tmp_path, ReportingProvider, history=history
+    )
+    try:
+        await _send(service, session, profile, "What should I know before continuing?")
+        [request] = _turn_requests(provider)
+        [snapshot] = await store.list_entities(ContextSnapshot)
+        assert snapshot.compacted_through >= 4 and snapshot.memory is not None
+        assert not snapshot.memory.constraints
+        current = request.messages[-1].content
+        excerpts = json.loads(current.split(EXCERPTS_HEADING, 1)[1].split("\n", 1)[1])
+        assert any(
+            excerpt["message_id"] == "history-04" and excerpt["content"] == constraint
+            for excerpt in excerpts
+        )
+        assert constraint not in request.instructions
+    finally:
+        await service.shutdown()
