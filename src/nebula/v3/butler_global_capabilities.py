@@ -28,10 +28,12 @@ if TYPE_CHECKING:
 from jsonschema import Draft202012Validator, ValidationError
 
 from .butler_instructions import read_butler_instructions
+from .butler_review import COMPLETION_REVIEW_UNAVAILABLE
 from .execution_scope import global_check_reads
 from .storage import NotFoundError
 from .domain import (
     ButlerAuthorityPolicy,
+    ButlerIncident,
     ButlerRecoveryCase,
     ChatGoal,
     ChatGoalStatus,
@@ -426,6 +428,13 @@ class ButlerGlobalActions:
                         stages = await work_stages_for_chats(
                             database, [goal.session_id for goal in shown], [project.id]
                         )
+                completion_reviews = await self.store.find_entities(
+                    ButlerIncident,
+                    {"status": "open", "source": COMPLETION_REVIEW_UNAVAILABLE},
+                    engagement_id=project.id,
+                    newest_first=True,
+                    limit=3,
+                )
                 rows.append(
                     {
                         "project_id": project.id,
@@ -449,6 +458,20 @@ class ButlerGlobalActions:
                             for goal in shown
                         ],
                         "goals_omitted": total - len(shown),
+                        **(
+                            {
+                                "recent_unavailable_completion_reviews": [
+                                    {
+                                        "goal_id": item.goal_ids[0],
+                                        "session_id": item.session_ids[0],
+                                        "incident_id": item.id,
+                                    }
+                                    for item in completion_reviews
+                                ]
+                            }
+                            if completion_reviews
+                            else {}
+                        ),
                     }
                 )
         next_cursor = end if end < position else None

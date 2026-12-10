@@ -925,3 +925,73 @@ async def test_progress_report_packet_keeps_agent_claims_unverified(tmp_path):
 
 
 pytestmark = pytest.mark.anyio
+
+
+async def test_unavailable_completion_review_opens_one_follow_up(tmp_path):
+    from nebula.v3.butler_global_capabilities import ButlerGlobalActions
+    from nebula.v3.chat_goal_tools import (
+        GoalCompletionProposal,
+        agent_completion_changes,
+    )
+
+    _, store, _, goal, worker = await _setup(tmp_path)
+    assert not goal.completion_requires_review
+    completed = await store.update(
+        ChatGoal,
+        goal.id,
+        agent_completion_changes(
+            goal,
+            GoalCompletionProposal(
+                completion_summary="The expected report was saved.",
+                completion_evidence=["report.md"],
+            ),
+            turn_id="completed-turn",
+            now=utc_now(),
+        ),
+        expected_revision=goal.revision,
+    )
+    assert completed.status == "completed"
+
+    class UnavailableReviewer(CitingReviewer):
+        async def review(self, packet):
+            self.calls.append(packet)
+            raise semantic_review.ReviewUnavailable("invalid_model_output")
+
+    reviewer = UnavailableReviewer()
+    saved = await review_pending(store, "project", worker.worker_id, reviewer)
+    assert saved.source_event_type == "goal.completed"
+    assert saved.status == "unavailable"
+    assert saved.reason == "invalid_model_output"
+    assert await worker.replay_project("project")
+    assert await review_pending(store, "project", worker.worker_id, reviewer) is None
+
+    app = FastAPI()
+    app.include_router(butler_router(worker), prefix="/api/v1")
+    client = TestClient(app)
+    overview = (await client.get("/api/v1/engagements/project/butler/overview")).json()
+    assert overview["summary"]["open_incidents"] == 1
+    [incident] = overview["incidents"]
+    assert incident["goal_ids"] == [goal.id]
+    assert incident["verification_state"] == "core_observed"
+    assert "Completion review unavailable" in incident["summary"]
+    assert await store.get(ChatGoal, goal.id) == completed
+    assert len(reviewer.calls) == 1
+
+    await store.update(Engagement, "project", {"work_enabled": True})
+    await store.create(
+        ButlerAuthorityPolicy(
+            id=policy_id("project"), engagement_id="project", authority="act"
+        )
+    )
+    roster = await ButlerGlobalActions(
+        store, None, tmp_path, "scheduled-check", runtime_local=True
+    ).roster()
+    [project] = roster["act_projects"]
+    assert project["goals"] == []
+    assert project["recent_unavailable_completion_reviews"] == [
+        {
+            "goal_id": goal.id,
+            "session_id": goal.session_id,
+            "incident_id": incident["id"],
+        }
+    ]

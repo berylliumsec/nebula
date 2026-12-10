@@ -334,6 +334,8 @@ _GLOBAL_ROUTES = (
     "about another project's item means you used the host-only tool; retry "
     "with the nebula.global.* tool. Do in this check what the mandate calls "
     "for now; do not defer work you can do to a later check. "
+    "Follow up on recent_unavailable_completion_reviews in the roster by reading "
+    "the saved goal completion and reporting any review it still needs. "
     "Judge every open goal, but report decisions, changes and exceptions in "
     "the mandate's summary format rather than listing every goal by status. "
 )

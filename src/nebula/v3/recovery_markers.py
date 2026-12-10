@@ -22,6 +22,9 @@ OPERATOR_RECOVERY_STOP = "operator_stop_requested_at"
 # goal's turn and Core is continuing it on its own. Every such failure is
 # continued; a completed turn or an operator resume clears the mark.
 GOAL_PROVIDER_RETRY = "provider_auto_retry"
+# ChatGoal.metadata key: the last explicit resume and its dispatch instruction.
+# An idle worker can continue it if the latest turn predates that request.
+GOAL_RESUME_DISPATCH = "resume_dispatch"
 # ChatGoal.metadata key: when Core continued this goal by itself after its
 # runtime stopped mid-turn (a deployment handoff, a lost lease, a crash or a
 # Core restart). Recent entries are a record only: every stop is continued,

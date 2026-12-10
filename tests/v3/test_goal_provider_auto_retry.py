@@ -25,6 +25,7 @@ from nebula.v3.domain import (
     Engagement,
     ProjectHold,
     ProviderProfile,
+    ToolCall,
 )
 from nebula.v3.providers import (
     ModelRequest,
@@ -310,5 +311,117 @@ async def test_hold_placed_after_arming_defers_the_continuation(tmp_path):
         assert provider.goal_requests == 1
         # Left for the hold, which pauses the goal and resumes it on release.
         assert (await goals.get("session")).status == ChatGoalStatus.RUNNING
+    finally:
+        await chat.shutdown()
+
+
+async def test_pause_during_provider_tool_response_reports_goal_status(tmp_path):
+    from nebula.v3.providers import ToolCall as ModelToolCall
+
+    class PausingProvider(ScriptedProvider):
+        async def complete(self, request):
+            if request.tools:
+                current = await goals.get("session")
+                await goals.write(
+                    "session",
+                    GoalWrite(expected_revision=current.revision, action="pause"),
+                )
+                return ModelResponse(
+                    provider_id="provider",
+                    model="model",
+                    tool_calls=[
+                        ModelToolCall(id="call-test", name="goal_status", arguments={})
+                    ],
+                    finish_reason="tool_calls",
+                    usage={"input_tokens": 4, "output_tokens": 3, "total_tokens": 7},
+                )
+            return await super().complete(request)
+
+    provider = PausingProvider([])
+    provider.config.capabilities.tools = True
+    provider.config.local = True
+    store, goals, chat = await _setup(tmp_path, provider, step_budget=None)
+
+    await store.update(
+        ProviderProfile,
+        "provider",
+        {
+            "capabilities": {"tool_calling": True},
+            "metadata": {"options": {"context_window": 65536}},
+            "capability_verifications": {
+                "model": {"model": "model", "status": "verified"}
+            },
+        },
+    )
+    try:
+        assert await chat.dispatch_running_goal("session", "Begin the goal."), (
+            await goals.get("session")
+        ).blocked_reason
+        [stopped] = await _settled(store, chat, 1)
+        goal = await goals.get("session")
+        assert goal.status == ChatGoalStatus.PAUSED
+        assert goal.token_budget is goal.step_budget is goal.time_budget_seconds is None
+        assert "goal is paused" in stopped.error
+        assert "token budget" not in stopped.error
+        assert await store.count_entities(ToolCall, engagement_id="project") == 0
+    finally:
+        await chat.shutdown()
+
+
+async def test_explicit_resume_survives_busy_dispatch_after_failed_turn(
+    tmp_path, monkeypatch
+):
+    from fastapi import FastAPI
+
+    from nebula.v3.chat_goals import goals_router
+    from nebula.v3.database import DatabaseBusyError
+    from tests.v3.async_test_support import AsyncTestClient
+
+    provider = ScriptedProvider([ProviderError("Initial turn failed"), None])
+    store, goals, chat = await _setup(tmp_path, provider, step_budget=2)
+    try:
+        await chat.dispatch_running_goal("session", "Begin the goal.")
+        [failed] = await _settled(store, chat, 1)
+        assert failed.status == ChatTurnStatus.FAILED
+        paused = await goals.get("session")
+        assert paused.status == ChatGoalStatus.PAUSED
+        instruction = "Continue with the saved synthetic report."
+        paused = await store.update(
+            type(paused),
+            paused.id,
+            {"resume_instruction": instruction},
+            expected_revision=paused.revision,
+        )
+
+        app = FastAPI()
+        app.include_router(
+            goals_router(store, goal_dispatcher=chat.dispatch_running_goal)
+        )
+        client = AsyncTestClient(app)
+        prepare = chat.prepare_async
+
+        async def prepare_busy_once(*args, **kwargs):
+            monkeypatch.setattr(chat, "prepare_async", prepare)
+            raise DatabaseBusyError("Synthetic database capacity miss")
+
+        monkeypatch.setattr(chat, "prepare_async", prepare_busy_once)
+        response = await client.post(
+            "/chat/sessions/session/goal/actions",
+            json={"action": "resume", "expected_revision": paused.revision},
+        )
+        assert response.status_code == 200
+        assert response.json()["status"] == "running"
+        assert await chat.pending_turn("session") is None
+        assert await _reconcile(chat) == [paused.id]
+        after_resume = await goals.get("session")
+        assert not (after_resume.blocked_reason or "").startswith(
+            "The goal's latest response ended failed"
+        )
+        _, resumed = await _settled(store, chat, 2)
+        assert resumed.status == ChatTurnStatus.COMPLETE
+        assert any(
+            message.content == instruction
+            for message in await chat.session_messages("session")
+        )
     finally:
         await chat.shutdown()

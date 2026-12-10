@@ -6,6 +6,7 @@ from .runtime_holds import routable
 from .recovery_markers import (
     GOAL_CALLBACK_STALL,
     GOAL_PROVIDER_RETRY,
+    GOAL_RESUME_DISPATCH,
     GOAL_RUNTIME_STOP_CONTINUES,
     OPERATOR_RECOVERY_PAUSE,
 )
@@ -1257,6 +1258,7 @@ class ChatGoalService:
                 OPERATOR_RECOVERY_PAUSE,
                 HOLD_MARKER,
                 GOAL_PROVIDER_RETRY,
+                GOAL_RESUME_DISPATCH,
                 GOAL_COMPLETION_PROPOSAL_KEY,
                 GOAL_RUNTIME_STOP_CONTINUES,
             }
@@ -1276,6 +1278,17 @@ class ChatGoalService:
                     "reason": body.reason,
                     "proposal": goal.metadata[GOAL_COMPLETION_PROPOSAL_KEY],
                     "reviewed_at": now.isoformat(),
+                }
+            if not allow_pending_recovery:
+                changes.setdefault("metadata", dict(goal.metadata))[
+                    GOAL_RESUME_DISPATCH
+                ] = {
+                    "requested_at": now.timestamp(),
+                    "instruction": (
+                        sent_back_instruction(goal.resume_instruction, body.reason)
+                        if goal.awaiting_completion_review
+                        else goal.resume_instruction
+                    ),
                 }
         elif body.action == "cancel":
             if goal.status in {ChatGoalStatus.COMPLETED, ChatGoalStatus.CANCELLED}:
