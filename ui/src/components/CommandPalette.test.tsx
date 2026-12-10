@@ -89,7 +89,8 @@ describe("CommandPalette federated search", () => {
     expect(await screen.findByRole("option", { name: /Gateway/ })).toBeVisible();
 
     fireEvent.change(input, { target: { value: "report" } });
-    expect(await screen.findByText("Searching Nebula…")).toBeVisible();
+    expect(screen.getByText("Searching Nebula…")).toBeVisible();
+    await waitFor(() => expect(searchResources).toHaveBeenCalledTimes(2));
     expect(screen.queryByRole("option", { name: /Gateway/ })).not.toBeInTheDocument();
     resolveSecond({ items: [], partialIndex: false });
     await waitFor(() => expect(screen.queryByText("Searching Nebula…")).not.toBeInTheDocument());

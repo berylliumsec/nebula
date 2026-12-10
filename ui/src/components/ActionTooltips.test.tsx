@@ -19,6 +19,20 @@ describe("ActionTooltips", () => {
     expect(button).toHaveAttribute("title", "Attach files");
     expect(button).not.toHaveAttribute("aria-describedby");
   });
+  it("keeps visible action labels clear while honoring explicit help", () => {
+    vi.useFakeTimers();
+    render(<>
+      <button aria-label="Add a reviewer to Any stage"><svg /> Add reviewer</button>
+      <button title="Saves this review for the next goal">Save</button>
+      <ActionTooltips />
+    </>);
+    fireEvent.pointerOver(screen.getByRole("button", {name: "Add a reviewer to Any stage"}));
+    act(() => vi.advanceTimersByTime(250));
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    fireEvent.focusIn(screen.getByRole("button", {name: "Save"}));
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Saves this review for the next goal");
+  });
+
   it("supports keyboard focus and restores existing descriptions", () => {
     render(<><p id="help">Saved conversation</p><button aria-label="Results" aria-describedby="help"><svg /></button><ActionTooltips /></>);
     const button = screen.getByRole("button");

@@ -319,6 +319,23 @@
   white-space: nowrap;
 }
 
+.threadIdentity {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  gap: 2px;
+  overflow-wrap: anywhere;
+}
+
+.threadIdentity h2 {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+}
+
+.threadBar > .iconButton { flex: none; }
+
 .threadActions { display: inline-flex; flex: none; gap: 8px; margin-left: auto; }
 .panelToggleEnd { flex: none; margin-left: auto; }
 .threadActions + .panelToggleEnd { margin-left: 0; }
@@ -392,7 +409,6 @@
   white-space: nowrap;
 }
 
-/* In a narrowed thread column the title and project give way; Archive and Delete stay whole. */
 .threadBar > .muted { flex: 0 1 auto; min-width: 0; }
 .threadBar > .threadActions { max-width: none; overflow: visible; }
 
@@ -1022,6 +1038,7 @@
 .mode[data-compact="true"] .cards { grid-template-columns: minmax(0, 1fr); }
 .mode[data-compact="true"] .threadBar,
 .mode[data-compact="true"] .messages { padding-left: 16px; padding-right: 16px; }
+.mode[data-compact="true"] .threadActions button { min-height: var(--touch-target); }
 
 @media (max-width: 1100px) and (min-width: 761px) {
   .body { --butler-rail-default: 240px; --butler-middle-default: minmax(320px, 420px); }

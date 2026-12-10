@@ -290,7 +290,7 @@ export function ButlerGoalModelsSettings({ api, previewMode = false }: { api?: A
         <strong>{name}</strong>
         <small>{label === null ? "Default, and every new goal" : stage ? `${stage.goals} ${stage.goals === 1 ? "goal" : "goals"} · ${stage.projects} ${stage.projects === 1 ? "project" : "projects"}` : "Not in any project's Work stages"}</small>
       </div>
-      <div role="cell" className={styles.cell}>
+      <div role="cell" className={`${styles.cell} ${styles.modelControls}`}>
         <span className={styles.cellLabel}>Models · first is preferred</span>
         <ol className={styles.models}>
           <li>

@@ -2194,6 +2194,58 @@ test("assistant context pack handoff recovery keeps unsent bytes on the originat
   expect(accessibility.violations).toEqual([]);
 });
 
+test("phone shell terminal fits on startup and resize without observer errors", async ({page}) => {
+  const errors: string[] = [];
+  page.on("pageerror", (error) => { if (error.message.includes("ResizeObserver loop")) errors.push(error.message); });
+  await page.addInitScript(() => localStorage.setItem("nebula.theme", "quiet-lens"));
+  await page.goto("/?view=terminal");
+  await expect(page.locator(".terminal-connection-status")).toHaveAttribute("title", "Connected");
+  const latestWidth = () => page.evaluate(() => (globalThis as typeof globalThis & {
+    __terminalFrames?: Array<{ columns?: number; type?: string }>;
+  }).__terminalFrames?.filter(frame => frame.type === "resize").at(-1)?.columns ?? 0);
+  await expect.poll(latestWidth).toBeGreaterThan(0);
+  const columns = await latestWidth();
+  const viewport = page.viewportSize()!;
+  await page.setViewportSize({width: viewport.width + 44, height: viewport.height});
+  await expect.poll(latestWidth).toBeGreaterThan(columns);
+  await expect(page.locator(".xterm-rows")).toContainText("root@nebula");
+  expect(errors).toEqual([]);
+});
+
+test("phone shell Butler thread keeps its heading and actions legible", async ({page}, info) => {
+  const title = "Review the release handoff";
+  await page.route("**/api/v1/butler/threads", route => route.fulfill({json: {items: [{
+    session_id: "review-thread", title, project: {id: "scratch-project", name: "Scratch Project"},
+    state: "idle", updated_at: entity.updated_at,
+  }]}}));
+  await page.route("**/api/v1/butler/board*", route => route.fulfill({json: {
+    counts: {active: 0, idle: 0, completed: 0}, items: [], truncated: false,
+  }}));
+  await page.goto("/butler?project=scratch-project&tab=threads&thread=review-thread");
+  const thread = page.getByRole("region", {name: `Thread: ${title}`});
+  const heading = thread.getByRole("heading", {name: title});
+  await expect(heading).toBeVisible();
+  expect(await heading.evaluate(node => node.scrollWidth <= node.clientWidth + 1
+    && node.scrollHeight <= node.clientHeight + 1)).toBe(true);
+  for (const name of ["Archive", "Delete"]) {
+    const bounds = (await thread.getByRole("button", {name, exact: true}).boundingBox())!;
+    if (info.project.use.hasTouch) {
+      expectTouchTarget(bounds.width, name);
+      expectTouchTarget(bounds.height, name);
+    }
+  }
+  if (info.project.use.hasTouch) {
+    const back = (await thread.getByRole("button", {name: "Back to threads"}).boundingBox())!;
+    expectTouchTarget(back.width, "Back to threads");
+  }
+  await activateControl(thread.getByRole("button", {name: "Delete", exact: true}));
+  const confirm = thread.getByRole("group", {name: "Confirm delete"});
+  await expect(confirm).toBeVisible();
+  await activateControl(confirm.getByRole("button", {name: "Cancel"}));
+  await expect(confirm).toBeHidden();
+  await expect(heading).toBeVisible();
+});
+
 test("hidden terminal views stop emitting resize frames", async ({ page }, testInfo) => {
   test.skip(testInfo.project.name === "narrow", "The persistent terminal is intentionally unavailable in the mobile companion.");
   await openWorkspace(page, "/", "Workbench");
@@ -3233,6 +3285,85 @@ test("universal search opens a focused setting without leaving the active pane",
   await lens.getByRole("button", { name: "Done" }).click();
   await expect(lens).toBeHidden();
   await expect(search).toBeFocused();
+});
+
+test("universal search opens within the viewport and keeps the keyboard selection as results arrive", async ({ page }) => {
+  let releaseSearch!: () => void;
+  const searchReady = new Promise<void>((resolve) => { releaseSearch = resolve; });
+  await page.route("**/api/v1/search?*", async (route) => {
+    await searchReady;
+    await route.fulfill({json: {
+      items: [{
+        ref: { project_id: "scratch-project", kind: "asset", id: "gateway", revision: 1 },
+        project: "Scratch Project", label: "Network gateway", description: "Edge service",
+        snippet: "", breadcrumb: "Assets", updated_at: entity.updated_at, score: 1, actions: [],
+      }],
+      partial_index: false,
+    }});
+  });
+  await openWorkspace(page, "/findings", "Findings");
+  const trigger = page.getByRole("button", {name: "Search pages, actions, and settings"});
+  await activateControl(trigger);
+  const palette = page.getByRole("dialog", {name: "Command palette"});
+  const input = palette.getByRole("textbox");
+  await expect(input).toBeFocused();
+  const list = palette.getByRole("listbox");
+  const fitsViewport = () => palette.evaluate(element => {
+    const bounds = element.getBoundingClientRect();
+    return bounds.top >= 0 && bounds.bottom <= (visualViewport?.height ?? innerHeight) + 1
+      && bounds.left >= 0 && bounds.right <= innerWidth + 1;
+  });
+  expect(await fitsViewport()).toBe(true);
+  expect((await new AxeBuilder({page}).include(".command-palette").analyze()).violations).toEqual([]);
+  if (test.info().project.use.hasTouch) {
+    const close = palette.getByRole("button", {name: "Close search"});
+    const bounds = (await close.boundingBox())!;
+    expectTouchTarget(bounds.width);
+    expectTouchTarget(bounds.height);
+    await close.tap();
+    await expect(trigger).toBeFocused();
+    await trigger.tap();
+    await expect(input).toBeFocused();
+  }
+
+  await input.fill("go to reports");
+  await input.press("ArrowDown");
+  const action = list.getByRole("option", {name: /Go to Reports/});
+  await expect(action).toHaveAttribute("aria-selected", "true");
+  await expect(palette.getByRole("status")).toHaveText("Searching Nebula…");
+  releaseSearch();
+  await expect(list.getByRole("option", {name: /Network gateway/})).toBeVisible();
+  await expect(action).toHaveAttribute("aria-selected", "true");
+  await expect(input).toHaveAttribute("aria-activedescendant", (await action.getAttribute("id"))!);
+  expect(await fitsViewport()).toBe(true);
+  await input.press("Enter");
+  await expect(palette).toBeHidden();
+  await expect(page.getByRole("heading", {name: "Reports", exact: true})).toBeVisible();
+  await expect(page).toHaveURL(/\/reports$/);
+});
+
+test("phone shell Settings descriptions wrap and clearing search returns focus", async ({ page }) => {
+  test.skip((page.viewportSize()?.width ?? 1440) > 760, "Uses the phone Settings directory.");
+  await openWorkspace(page, "/settings", "Settings");
+  const search = page.getByRole("searchbox", {name: "Search settings"});
+  await search.fill("host pressure");
+  const row = page.getByRole("button", {name: /^Host pressure admission/});
+  await expect(row).toBeVisible();
+  const description = await row.locator("small").evaluate(element => {
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    const box = element.getBoundingClientRect();
+    const lines = [...range.getClientRects()];
+    return {
+      wraps: lines.length > 1,
+      fits: lines.every(line => line.right <= box.right + 1 && line.bottom <= box.bottom + 1),
+    };
+  });
+  expect(description).toEqual({wraps: true, fits: true});
+  await activateControl(page.getByRole("button", {name: "Clear settings search"}));
+  await expect(search).toHaveValue("");
+  await expect(search).toBeFocused();
+  await expect(page.getByRole("button", {name: /^Model providers/})).toBeVisible();
 });
 
 test("universal search reaches shared skills and focuses that section", async ({ page }) => {
@@ -16292,6 +16423,13 @@ reloadTest("notebook Workbench tab and chat companion keep the same Python file"
   await openWorkspace(page, "/?view=notebook&notebook=quick.ipynb&session=notebook-chat", "Workbench");
   const panel = page.getByRole("region", {name: "Project notebook"});
   await expect(panel.getByRole("combobox", {name: "Notebook"})).toHaveValue("quick.ipynb");
+  await expect(panel.getByRole("combobox", {name: "Notebook"})).toHaveCSS("appearance", "none");
+  for (const control of [panel.getByRole("combobox", {name: "Notebook"}), panel.getByRole("textbox", {name: "New notebook name"})]) {
+    await expect(control).toHaveCSS("border-top-style", "solid");
+    const height = (await control.boundingBox())!.height;
+    if (test.info().project.use.hasTouch) expectTouchTarget(height);
+    else expect(height).toBeGreaterThanOrEqual(36);
+  }
   await expect(panel.getByText("Host Python")).toBeVisible();
   await expect(panel.getByRole("button", {name: "Run cell"})).toBeVisible();
   await page.reload();

@@ -38,7 +38,11 @@ export function ActionTooltips() {
       if (next === anchor) return;
       hide();
       if (!next) return;
-      const text = next.getAttribute("title") || next.getAttribute("aria-label") ||
+      const title = next.getAttribute("title");
+      // Use accessible labels as visual hints for icon-only controls. A visible
+      // action label already supplies the hint unless an explicit title adds detail.
+      if (!title && (next.innerText ?? next.textContent)?.trim() && !next.querySelector(".sr-only")) return;
+      const text = title || next.getAttribute("aria-label") ||
         (next.getAttribute("aria-labelledby") || "").split(/\s+/).map(label => document.getElementById(label)?.textContent || "").join(" ").trim();
       if (!text) return;
       anchor = next;
