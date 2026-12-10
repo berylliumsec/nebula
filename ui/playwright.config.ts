@@ -90,7 +90,7 @@ export default selectedFixtures.find(Boolean) ?? defineConfig({
       { name: "browser-chromium-landscape", device: "Pixel 5" },
       { name: "browser-webkit-landscape", device: "iPhone 13" },
     ].map(({ name, device }) => ({
-      name, testMatch: "**/interface.spec.ts", grep: /browser Assistant /,
+      name, testMatch: "**/interface.spec.ts", grep: /browser Assistant |universal search opens within the viewport/,
       use: { ...devices[device], viewport: { width: 844, height: 390 } },
     })),
     {
@@ -118,7 +118,7 @@ export default selectedFixtures.find(Boolean) ?? defineConfig({
     {
       name: "mobile-chromium-ledger-390",
       testMatch: "**/interface.spec.ts",
-      grep: /assistant popup|stabilization Nebula Voice|Terminal opens Assistant beside the live shell|Assistant opens the live terminal beside the chat|browser Assistant |assistant upgrade|activity ledger groups repeated work|assistant follow-up queue|conversation switching|Phosphor icon pack|chat companions reveal Code, Browser, and Notes from the conversation|notebook Workbench tab and chat companion keep the same Python file/,
+      grep: /phone shell Settings descriptions|universal search opens within the viewport|assistant popup|stabilization Nebula Voice|Terminal opens Assistant beside the live shell|Assistant opens the live terminal beside the chat|browser Assistant |assistant upgrade|activity ledger groups repeated work|assistant follow-up queue|conversation switching|Phosphor icon pack|chat companions reveal Code, Browser, and Notes from the conversation|notebook Workbench tab and chat companion keep the same Python file/,
 
       use: { ...devices["Pixel 5"], viewport: { width: 390, height: 844 } },
     },

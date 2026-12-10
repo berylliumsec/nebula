@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import { ChevronRight, Command, Compass, FileSearch, PanelLeft, PanelRight, Search, SlidersHorizontal } from "lucide-react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { ChevronRight, Command, Compass, FileSearch, PanelLeft, PanelRight, Search, SlidersHorizontal, X } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import type { ApiClient } from "../api/client";
-import type { ActionDescriptor, SearchResult } from "../api/types";
+import type { ActionDescriptor, SearchResponse, SearchResult } from "../api/types";
 import { navigationItems } from "../navigation";
 import { resourcePath } from "../resourceRoutes";
 import { logCaughtDiagnostic } from "../diagnostics";
@@ -42,16 +42,24 @@ const FOCUSABLE = [
   "[tabindex]:not([tabindex='-1'])",
 ].join(",");
 
-export function CommandPalette({ open, onClose, onToggleActivity, onToggleSidebar, onOpenSetting, contextualCommands = [], api, activeProjectId }: CommandPaletteProps) {
+const NO_CONTEXTUAL_COMMANDS: ContextualCommand[] = [];
+
+export function CommandPalette({ open, onClose, onToggleActivity, onToggleSidebar, onOpenSetting, contextualCommands = NO_CONTEXTUAL_COMMANDS, api, activeProjectId }: CommandPaletteProps) {
   const navigate = useNavigate();
   const [query, setQuery] = useState("");
-  const [selected, setSelected] = useState(0);
+  const [selectedId, setSelectedId] = useState<string>();
+  const keyboardSelection = useRef(false);
   const [scope, setScope] = useState<"active" | "all">("active");
-  const [remoteResults, setRemoteResults] = useState<SearchResult[]>([]);
-  const [searchState, setSearchState] = useState<"idle" | "loading" | "ready" | "offline">("idle");
-  const [partialIndex, setPartialIndex] = useState(false);
+  const [resourceSearch, setResourceSearch] = useState<{
+    api: ApiClient;
+    term: string;
+    projectId?: string;
+    scope: "active" | "all";
+    response: SearchResponse | null;
+  }>();
   const [actionResult, setActionResult] = useState<SearchResult>();
   const inputRef = useRef<HTMLInputElement>(null);
+  const backdropRef = useRef<HTMLDivElement>(null);
   const paletteRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
@@ -119,8 +127,14 @@ export function CommandPalette({ open, onClose, onToggleActivity, onToggleSideba
     [contextualCommands, guides, navigate, onOpenSetting, onToggleActivity, onToggleSidebar],
   );
 
+  const term = query.trim();
+  const currentSearch = resourceSearch && resourceSearch.api === api && resourceSearch.term === term
+    && resourceSearch.projectId === activeProjectId && resourceSearch.scope === scope ? resourceSearch : undefined;
+  const searching = Boolean(api && term.length >= 2 && !currentSearch);
+  const response = currentSearch?.response;
+
   const results = useMemo(() => {
-    const needle = query.trim().toLowerCase();
+    const needle = term.toLowerCase();
     if (!needle) return actions;
     const terms = needle.split(/\s+/).filter(Boolean);
     const local = actions
@@ -135,8 +149,8 @@ export function CommandPalette({ open, onClose, onToggleActivity, onToggleSideba
         const rightScore = rightLabel.startsWith(needle) ? 0 : right.kind === "setting" ? 1 : 2;
         return leftScore - rightScore;
       });
-    const resources: PaletteAction[] = remoteResults.map((result) => ({
-      id: `resource:${result.ref.kind}:${result.ref.id}`,
+    const resources: PaletteAction[] = (response?.items ?? []).map((result) => ({
+      id: `resource:${result.ref.projectId}:${result.ref.kind}:${result.ref.id}`,
       label: result.label,
       description: result.description || result.snippet || result.breadcrumb,
       icon: FileSearch,
@@ -147,66 +161,81 @@ export function CommandPalette({ open, onClose, onToggleActivity, onToggleSideba
     }));
     const fileSearch: PaletteAction[] = activeProjectId && needle.length >= 2 ? [{
       id: "workspace-file-search",
-      label: `Search project files for “${query.trim()}”`,
+      label: `Search project files for “${term}”`,
       description: "Run the bounded workspace-content search in Code",
       icon: FileSearch,
-      keywords: query,
+      keywords: term,
       meta: "Current project · Files",
       run: () => {
-        const parameters = new URLSearchParams({ view: "code", workspaceSearch: query.trim() });
+        const parameters = new URLSearchParams({ view: "code", workspaceSearch: term });
         navigate(`/projects/${encodeURIComponent(activeProjectId)}/workbench?${parameters}`);
       },
     }] : [];
     return [...resources, ...fileSearch, ...local];
-  }, [actions, activeProjectId, navigate, query, remoteResults]);
+  }, [actions, activeProjectId, navigate, response, term]);
+
+  const selected = Math.max(0, results.findIndex((action) => action.id === selectedId));
 
   useEffect(() => {
-    if (!open || !api || query.trim().length < 2) {
-      setRemoteResults([]);
-      setSearchState("idle");
-      return;
-    }
-    // Resources belong to the query that produced them: drop the previous
-    // query's results now instead of presenting them under the new query.
-    setRemoteResults([]);
+    if (!open || !api || term.length < 2) return;
     const controller = new AbortController();
+    const settle = (response: SearchResponse | null) => {
+      if (!controller.signal.aborted) setResourceSearch({ api, term, projectId: activeProjectId, scope, response });
+    };
     const timer = window.setTimeout(() => {
-      setSearchState("loading");
-      void api.searchResources({ query: query.trim(), activeProject: activeProjectId, scope }, controller.signal)
-        .then((response) => {
-          setRemoteResults(response.items);
-          setPartialIndex(response.partialIndex);
-          setSearchState("ready");
-        })
+      void api.searchResources({ query: term, activeProject: activeProjectId, scope }, controller.signal)
+        .then(settle)
         .catch((error: unknown) => {
-          if (!controller.signal.aborted) {
-            void logCaughtDiagnostic("interface.omnibox.search_failed", "Federated omnibox search could not reach Core.", error, "omnibox");
-            setRemoteResults([]);
-            setSearchState("offline");
-          }
+          if (controller.signal.aborted) return;
+          void logCaughtDiagnostic("interface.omnibox.search_failed", "Federated omnibox search could not reach Core.", error, "omnibox");
+          settle(null);
         });
     }, 160);
     return () => {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [activeProjectId, api, open, query, scope]);
+  }, [activeProjectId, api, open, scope, term]);
+
+  useLayoutEffect(() => {
+    const backdrop = backdropRef.current;
+    const viewport = window.visualViewport;
+    if (!open || !backdrop || !viewport) return;
+    const fit = () => {
+      backdrop.style.setProperty("--palette-viewport-height", `${viewport.height}px`);
+      backdrop.style.setProperty("--palette-viewport-top", `${viewport.offsetTop}px`);
+    };
+    fit();
+    viewport.addEventListener("resize", fit);
+    viewport.addEventListener("scroll", fit);
+    return () => {
+      viewport.removeEventListener("resize", fit);
+      viewport.removeEventListener("scroll", fit);
+    };
+  }, [open]);
+
+  useLayoutEffect(() => {
+    if (open && keyboardSelection.current) {
+      listRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [open, results, selectedId]);
 
   useEffect(() => {
     if (open) {
       returnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       setQuery("");
-      setSelected(0);
+      setSelectedId(undefined);
+      keyboardSelection.current = false;
+      setResourceSearch(undefined);
       setScope("active");
       setActionResult(undefined);
-      requestAnimationFrame(() => inputRef.current?.focus());
+      const frame = requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
+      return () => {
+        cancelAnimationFrame(frame);
+        returnFocusRef.current?.focus();
+      };
     }
-    return () => {
-      if (open) returnFocusRef.current?.focus();
-    };
   }, [open]);
-
-  useEffect(() => setSelected(0), [query]);
 
   if (!open) return null;
 
@@ -216,12 +245,19 @@ export function CommandPalette({ open, onClose, onToggleActivity, onToggleSideba
     onClose();
   };
 
-  const optionId = (index: number) => `palette-option-${index}`;
-  // Keyboard selection has to stay visible in a long list and be announced
-  // through the search field; hover selection leaves the scroll position alone.
+  const optionId = (action: PaletteAction) => `palette-option-${encodeURIComponent(action.id)}`;
   const moveSelection = (next: number) => {
-    setSelected(next);
-    listRef.current?.querySelectorAll<HTMLElement>("[role='option']")[next]?.scrollIntoView?.({ block: "nearest" });
+    const action = results[next];
+    if (!action) return;
+    keyboardSelection.current = true;
+    setSelectedId(action.id);
+  };
+
+  const changeScope = (next: typeof scope) => {
+    if (next === scope) return;
+    setScope(next);
+    setResourceSearch(undefined);
+    setActionResult(undefined);
   };
 
   const trapFocus = (event: ReactKeyboardEvent<HTMLDivElement>) => {
@@ -245,7 +281,7 @@ export function CommandPalette({ open, onClose, onToggleActivity, onToggleSideba
   };
 
   return (
-    <div className="palette-backdrop" role="presentation" onMouseDown={onClose}>
+    <div ref={backdropRef} className="palette-backdrop" role="presentation" onMouseDown={onClose}>
       <div
         ref={paletteRef}
         className="command-palette"
@@ -256,17 +292,24 @@ export function CommandPalette({ open, onClose, onToggleActivity, onToggleSideba
         onKeyDown={trapFocus}
         onMouseDown={(event) => event.stopPropagation()}
       >
-        <label className="palette-search">
+        <div className="palette-search">
           <Search size={19} aria-hidden="true" />
-          <span className="sr-only">Search pages, actions, and settings</span>
           <input
             ref={inputRef}
             aria-label="Search pages, actions, and settings"
             aria-controls="palette-results"
-            aria-activedescendant={results[selected] ? optionId(selected) : undefined}
+            aria-activedescendant={results[selected] ? optionId(results[selected]) : undefined}
             value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder="Search pages, actions, and settings…"
+            onChange={(event) => {
+              const next = event.target.value;
+              setQuery(next);
+              if (next.trim() !== term) setResourceSearch(undefined);
+              setSelectedId(undefined);
+              keyboardSelection.current = false;
+              setActionResult(undefined);
+              if (listRef.current) listRef.current.scrollTop = 0;
+            }}
+            placeholder="Search Nebula"
             onKeyDown={(event) => {
               if (event.key === "ArrowDown") {
                 event.preventDefault();
@@ -276,18 +319,23 @@ export function CommandPalette({ open, onClose, onToggleActivity, onToggleSideba
                 event.preventDefault();
                 moveSelection(Math.max(selected - 1, 0));
               }
-              if (event.key === "Enter") execute(results[selected]);
+              if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                execute(results[selected]);
+              }
               if (event.key === "ArrowRight" && results[selected]?.resource) {
                 event.preventDefault();
                 setActionResult(results[selected].resource);
               }
             }}
           />
-          <kbd>Esc</kbd>
-        </label>
+          <button type="button" className="icon-button subtle quiet-icon-action" onClick={onClose} aria-label="Close search" title="Close search (Esc)">
+            <X size={17} aria-hidden="true" />
+          </button>
+        </div>
         <div className="palette-scope" aria-label="Search scope">
-          <button type="button" aria-pressed={scope === "active"} onClick={() => setScope("active")}>Current project</button>
-          <button type="button" aria-pressed={scope === "all"} onClick={() => setScope("all")}>All projects</button>
+          <button type="button" aria-pressed={scope === "active"} onClick={() => changeScope("active")}>Current project</button>
+          <button type="button" aria-pressed={scope === "all"} onClick={() => changeScope("all")}>All projects</button>
         </div>
         {actionResult && <div className="palette-action-menu" role="menu" aria-label={`Actions for ${actionResult.label}`}>
           <header><strong>{actionResult.label}</strong><button type="button" onClick={() => setActionResult(undefined)}>Back</button></header>
@@ -306,12 +354,16 @@ export function CommandPalette({ open, onClose, onToggleActivity, onToggleSideba
             return (
               <button
                 key={action.id}
-                id={optionId(index)}
+                id={optionId(action)}
                 type="button"
                 role="option"
                 aria-selected={selected === index}
                 disabled={action.disabled}
-                onMouseEnter={() => setSelected(index)}
+                onPointerMove={(event) => {
+                  if (event.pointerType !== "mouse") return;
+                  keyboardSelection.current = false;
+                  setSelectedId(action.id);
+                }}
                 onClick={() => execute(action)}
               >
                 <span className="palette-icon">
@@ -327,10 +379,10 @@ export function CommandPalette({ open, onClose, onToggleActivity, onToggleSideba
               </button>
             );
           })}
-          {searchState === "loading" && <p className="palette-empty" role="status">Searching Nebula…</p>}
-          {searchState === "offline" && <p className="palette-empty" role="status">Core search is offline. Pages, settings, and local actions are still available.</p>}
-          {partialIndex && <p className="palette-empty" role="status">Search index was refreshed; results are current.</p>}
-          {results.length === 0 && searchState !== "loading" && <p className="palette-empty">No results. The item may have moved or been deleted.</p>}
+          {searching && <p className="palette-empty" role="status">Searching Nebula…</p>}
+          {response === null && <p className="palette-empty" role="status">Core search is offline. Pages, settings, and local actions are still available.</p>}
+          {response?.partialIndex && <p className="palette-empty" role="status">Search index was refreshed; results are current.</p>}
+          {results.length === 0 && !searching && response !== null && <p className="palette-empty">No results. The item may have moved or been deleted.</p>}
         </div>
         <footer>
           <span><kbd>↑</kbd><kbd>↓</kbd> Navigate</span>

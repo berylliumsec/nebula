@@ -3235,6 +3235,85 @@ test("universal search opens a focused setting without leaving the active pane",
   await expect(search).toBeFocused();
 });
 
+test("universal search opens within the viewport and keeps the keyboard selection as results arrive", async ({ page }) => {
+  let releaseSearch!: () => void;
+  const searchReady = new Promise<void>((resolve) => { releaseSearch = resolve; });
+  await page.route("**/api/v1/search?*", async (route) => {
+    await searchReady;
+    await route.fulfill({json: {
+      items: [{
+        ref: { project_id: "scratch-project", kind: "asset", id: "gateway", revision: 1 },
+        project: "Scratch Project", label: "Network gateway", description: "Edge service",
+        snippet: "", breadcrumb: "Assets", updated_at: entity.updated_at, score: 1, actions: [],
+      }],
+      partial_index: false,
+    }});
+  });
+  await openWorkspace(page, "/findings", "Findings");
+  const trigger = page.getByRole("button", {name: "Search pages, actions, and settings"});
+  await activateControl(trigger);
+  const palette = page.getByRole("dialog", {name: "Command palette"});
+  const input = palette.getByRole("textbox");
+  await expect(input).toBeFocused();
+  const list = palette.getByRole("listbox");
+  const fitsViewport = () => palette.evaluate(element => {
+    const bounds = element.getBoundingClientRect();
+    return bounds.top >= 0 && bounds.bottom <= (visualViewport?.height ?? innerHeight) + 1
+      && bounds.left >= 0 && bounds.right <= innerWidth + 1;
+  });
+  expect(await fitsViewport()).toBe(true);
+  expect((await new AxeBuilder({page}).include(".command-palette").analyze()).violations).toEqual([]);
+  if (test.info().project.use.hasTouch) {
+    const close = palette.getByRole("button", {name: "Close search"});
+    const bounds = (await close.boundingBox())!;
+    expectTouchTarget(bounds.width);
+    expectTouchTarget(bounds.height);
+    await close.tap();
+    await expect(trigger).toBeFocused();
+    await trigger.tap();
+    await expect(input).toBeFocused();
+  }
+
+  await input.fill("go to reports");
+  await input.press("ArrowDown");
+  const action = list.getByRole("option", {name: /Go to Reports/});
+  await expect(action).toHaveAttribute("aria-selected", "true");
+  await expect(palette.getByRole("status")).toHaveText("Searching Nebula…");
+  releaseSearch();
+  await expect(list.getByRole("option", {name: /Network gateway/})).toBeVisible();
+  await expect(action).toHaveAttribute("aria-selected", "true");
+  await expect(input).toHaveAttribute("aria-activedescendant", (await action.getAttribute("id"))!);
+  expect(await fitsViewport()).toBe(true);
+  await input.press("Enter");
+  await expect(palette).toBeHidden();
+  await expect(page.getByRole("heading", {name: "Reports", exact: true})).toBeVisible();
+  await expect(page).toHaveURL(/\/reports$/);
+});
+
+test("phone shell Settings descriptions wrap and clearing search returns focus", async ({ page }) => {
+  test.skip((page.viewportSize()?.width ?? 1440) > 760, "Uses the phone Settings directory.");
+  await openWorkspace(page, "/settings", "Settings");
+  const search = page.getByRole("searchbox", {name: "Search settings"});
+  await search.fill("host pressure");
+  const row = page.getByRole("button", {name: /^Host pressure admission/});
+  await expect(row).toBeVisible();
+  const description = await row.locator("small").evaluate(element => {
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    const box = element.getBoundingClientRect();
+    const lines = [...range.getClientRects()];
+    return {
+      wraps: lines.length > 1,
+      fits: lines.every(line => line.right <= box.right + 1 && line.bottom <= box.bottom + 1),
+    };
+  });
+  expect(description).toEqual({wraps: true, fits: true});
+  await activateControl(page.getByRole("button", {name: "Clear settings search"}));
+  await expect(search).toHaveValue("");
+  await expect(search).toBeFocused();
+  await expect(page.getByRole("button", {name: /^Model providers/})).toBeVisible();
+});
+
 test("universal search reaches shared skills and focuses that section", async ({ page }) => {
   // Findings keeps the top bar at every width; the phone Workbench replaces it with tabs.
   await openWorkspace(page, "/findings", "Findings");

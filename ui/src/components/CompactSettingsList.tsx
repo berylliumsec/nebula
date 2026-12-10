@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   Activity,
   BookOpen,
@@ -13,13 +13,17 @@ import {
   Globe,
   KeyRound,
   Globe2,
+  LayoutGrid,
   Link2,
+  ListChecks,
+  MessageSquareText,
   Moon,
   Plug,
   RefreshCw,
   Search,
   Server,
   ShieldCheck,
+  SlidersHorizontal,
   Smartphone,
   Sparkles,
   SquareTerminal,
@@ -42,6 +46,11 @@ export const settingIcons: Record<string, LucideIcon> = {
   "settings.butler-instructions": BookOpen,
   "settings.butler-check-interval": Clock3,
   "settings.butler-goal-models": Workflow,
+  "settings.butler-reviewer-models": ShieldCheck,
+  "settings.butler-checkins": ListChecks,
+  "settings.butler-board-chats": LayoutGrid,
+  "settings.butler-bulk-runtime": SlidersHorizontal,
+  "settings.butler-ask-goals": MessageSquareText,
   "settings.butler-effort": Bot,
   "settings.butler-activity": Activity,
   "settings.butler-voice": Activity,
@@ -87,6 +96,7 @@ export function groupSettings(entries: SettingCatalogEntry[]): Array<{ category:
 export function CompactSettingsList() {
   const chrome = useOptionalChrome();
   const [query, setQuery] = useState("");
+  const searchRef = useRef<HTMLInputElement>(null);
   const groups = useMemo(() => {
     const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
     const matching = terms.length
@@ -96,11 +106,14 @@ export function CompactSettingsList() {
   }, [query]);
   const shell = isNebulaShell();
   return <div className="compact-settings">
-    <label className="compact-settings-search">
+    <div className="compact-settings-search">
       <Search size={16} aria-hidden="true" />
-      <input type="search" aria-label="Search settings" placeholder="Search settings" value={query} onChange={(event) => setQuery(event.target.value)} />
-      {query && <button className="icon-button subtle" type="button" aria-label="Clear settings search" onClick={() => setQuery("")}><X size={15} aria-hidden="true" /></button>}
-    </label>
+      <input ref={searchRef} type="search" aria-label="Search settings" placeholder="Search settings" value={query} onChange={(event) => setQuery(event.target.value)} />
+      {query && <button className="icon-button subtle" type="button" aria-label="Clear settings search" title="Clear settings search" onClick={() => {
+        setQuery("");
+        searchRef.current?.focus({ preventScroll: true });
+      }}><X size={15} aria-hidden="true" /></button>}
+    </div>
     {groups.map(({ category, entries }) => <section className="compact-settings-group" key={category} aria-labelledby={`compact-settings-${category.replace(/\W+/g, "-").toLowerCase()}`}>
       <h2 id={`compact-settings-${category.replace(/\W+/g, "-").toLowerCase()}`}>{category}</h2>
       <div>

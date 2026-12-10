@@ -178,7 +178,9 @@
   /* ---- Settings list. */
   :root[data-theme] .compact-settings { display: grid; gap: 16px; }
   :root[data-theme] .compact-settings-search { display: flex; min-height: 44px; align-items: center; gap: 8px; padding: 0 6px 0 12px; border: 1px solid var(--border-soft); border-radius: 12px; color: var(--muted); background: var(--surface); }
+  :root[data-theme] .compact-settings-search:focus-within { border-color: var(--focus); }
   :root[data-theme] .compact-settings-search input { flex: 1; min-width: 0; height: 42px; padding: 0; border: 0; outline: 0; color: var(--text); background: transparent; }
+  :root[data-theme] .compact-settings-search input::-webkit-search-cancel-button { display: none; }
   :root[data-theme] .compact-settings-group { display: grid; gap: 6px; }
   :root[data-theme] .compact-settings-group > h2 { margin: 0 6px; color: var(--muted); font-size: 12px; font-weight: var(--weight-medium); }
   :root[data-theme] .compact-settings-group > div { display: grid; overflow: hidden; border: 1px solid var(--border-soft); border-radius: 16px; background: var(--surface); }
@@ -190,9 +192,9 @@
   :root[data-theme] .compact-settings-group > div > :is(button, a):active { background: var(--surface-hover); }
   :root[data-theme] .compact-settings-group > div > :is(button, a) > svg { color: var(--muted); }
   :root[data-theme] .compact-settings-icon { display: grid; width: 30px; height: 30px; place-items: center; border-radius: 8px; color: var(--blue-bright); background: var(--surface-raised); }
-  :root[data-theme] .compact-settings-label { display: grid; min-width: 0; gap: 2px; }
+  :root[data-theme] .compact-settings-label { display: grid; min-width: 0; gap: 2px; overflow-wrap: anywhere; }
   :root[data-theme] .compact-settings-label strong { font-size: 15px; font-weight: var(--weight-regular); }
-  :root[data-theme] .compact-settings-label small { overflow: hidden; color: var(--muted); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+  :root[data-theme] .compact-settings-label small { color: var(--muted); font-size: 12px; line-height: 1.4; }
   :root[data-theme] .compact-settings-empty { color: var(--muted); text-align: center; }
 }
 
@@ -397,4 +399,8 @@ body .dialog-backdrop > .modal-surface.modal-surface.assistant-goal-dialog:not(.
 
 @media (max-width: 760px) {
   :root[data-theme] .assistant-only-shell .assistant-only-page:not(.full-screen) { padding-bottom: env(safe-area-inset-bottom, 0px); }
+}
+
+@media (pointer: coarse) {
+  .palette-search input { font-size: 16px; }
 }
