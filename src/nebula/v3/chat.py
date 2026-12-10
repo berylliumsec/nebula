@@ -260,6 +260,7 @@ from .context_retrieval import (
     rank_chunks,
     select_excerpts,
     turn_query,
+    unrepresented_excerpts,
 )
 from .model_catalog import (
     find_model_descriptor,
@@ -793,6 +794,7 @@ async def resolve_chat_model_content(
 class ChatCompletionRequest(NebulaModel):
     _queue_claim: tuple[str, int, str] | None = PrivateAttr(default=None)
     _runtime_command_id: str | None = PrivateAttr(default=None)
+    _goal_dispatch_requested_at: float | None = PrivateAttr(default=None)
     # Set by the chat route when a durable runner holds the project's work
     # lane for this non-streamed request. A project chat then keeps a durable
     # turn, so the lane is released before the provider is called and later
@@ -1621,6 +1623,28 @@ def _with_compacted_memory(
     )
 
 
+_PENDING_APPROVAL_NOTICE = re.compile(
+    r"\b(?:approval\b[^.!?\n]{0,160}\b(?:pending|outstanding)"
+    r"|(?:pending|outstanding|awaiting)\b[^.!?\n]{0,160}\bapproval)\b",
+    re.IGNORECASE,
+)
+
+
+def _approval_notices(messages: Sequence[ChatMessage]) -> list[tuple[int, str, str]]:
+    """Find short source quotes about open approvals in conversation history."""
+    notices = []
+    for index, message in enumerate(messages):
+        if message.role not in {ChatRole.USER, ChatRole.ASSISTANT}:
+            continue
+        if not _PENDING_APPROVAL_NOTICE.search(message.content):
+            continue
+        for match in re.finditer(r"[^.!?\n]+[.!?]?", message.content):
+            quote = match.group().strip()
+            if len(quote) <= 400 and _PENDING_APPROVAL_NOTICE.search(quote):
+                notices.append((index, message.id, quote))
+    return notices
+
+
 def _with_reference_material(
     messages: Sequence[ChatRequestMessage], reference: str
 ) -> list[ChatRequestMessage]:
@@ -1686,8 +1710,9 @@ def _retrieved_excerpts(
     *,
     earlier: Sequence[ChatRequestMessage] = (),
     dense: DenseEncoder | None = None,
+    memory: ContextMemory | None = None,
 ) -> list[dict[str, Any]]:
-    """Passages of the archived originals relevant to ``query``, within budget.
+    """Passages of the archived originals relevant to the query or missing from memory.
 
     Paragraph-aligned passages ranked by BM25 with an exact-identifier boost,
     fused with the local embedding model's ranking when ``dense`` is given
@@ -1702,17 +1727,37 @@ def _retrieved_excerpts(
 
     if token_budget <= 0 or not archived:
         return []
+    originals = archived_messages(archived, _stored_model_text)
     ranked = rank_chunks(
-        chunk_messages(archived_messages(archived, _stored_model_text)),
+        chunk_messages(originals),
         turn_query(query, [(item.role.value, item.content) for item in earlier]),
         dense=dense,
     )
-    return [
-        chunk.payload()
-        for chunk in select_excerpts(
-            ranked, token_budget=token_budget, limit=_MAX_RETRIEVED_EXCERPTS
-        )
-    ]
+    retrieved = select_excerpts(
+        ranked, token_budget=token_budget, limit=_MAX_RETRIEVED_EXCERPTS
+    )
+    if memory is None:
+        return [chunk.payload() for chunk in retrieved]
+
+    # A general follow-up may match topic words while missing a rare fact
+    # entirely. Leave part of the existing excerpt budget for source text
+    # carrying terms absent from the derived memory.
+    best = select_excerpts(ranked, token_budget=token_budget, limit=1)
+    best_cost = best[0].tokens if best else 0
+    reserved = min(token_budget // 2, token_budget - best_cost)
+    primary = select_excerpts(
+        ranked, token_budget=token_budget - reserved, limit=_MAX_RETRIEVED_EXCERPTS
+    )
+    fallback = unrepresented_excerpts(
+        originals,
+        memory_text(memory),
+        primary,
+        token_budget=reserved,
+        limit=_MAX_RETRIEVED_EXCERPTS - len(primary),
+    )
+    if not fallback:
+        return [chunk.payload() for chunk in retrieved]
+    return [*(chunk.payload() for chunk in primary), *fallback]
 
 
 # Session metadata key for how this conversation's estimates are scaled; see
@@ -3545,6 +3590,7 @@ class ChatService:
         # what was observed); a goal is acted on only when a second pass sees
         # the same idle state, so a continuation being prepared wins.
         self._idle_goal_observations: dict[str, tuple[int, str | None, int | None]] = {}
+        self._goal_dispatch_tasks: dict[tuple[str, float], asyncio.Task[None]] = {}
 
     @staticmethod
     def _workspace_unavailable(engagement_id: str) -> Path:
@@ -5562,7 +5608,9 @@ class ChatService:
         existing = self._active_provider_turns.get(turn.id)
         if existing is not None and not existing.done:
             raise ChatHistoryConflict("chat turn already has active work")
-        (await self.provider_scheduler.enqueue(turn))
+        source_request = prepared.source_request
+        if source_request is None or source_request._goal_dispatch_requested_at is None:
+            await self.provider_scheduler.enqueue(turn)
         if existing is not None and existing.cleanup_task is not None:
             existing.cleanup_task.cancel()
         runtime = _ActiveProviderTurn(capacity_lane=turn.capacity_lane)
@@ -5571,7 +5619,6 @@ class ChatService:
                 turn.id
             )
             await self.stream_journal.begin(turn.id, runtime.epoch)
-        source_request = prepared.source_request
         if command_id is None and source_request is not None:
             command_id = source_request._runtime_command_id
         initial_frames = await self._publish_provider_events(
@@ -6300,6 +6347,8 @@ class ChatService:
         prepared wins.
         """
 
+        from .chat_goals import saved_goal_dispatch
+
         with self.store.database.read_only():
             candidates = await self._idle_running_goal_candidates()
         observed: dict[str, tuple[int, str | None, int | None]] = {}
@@ -6315,6 +6364,13 @@ class ChatService:
             if latest is not None and self.has_active_provider_turn(latest.id):
                 outcome("active_turn")
                 continue
+            dispatch = saved_goal_dispatch(goal)
+            if dispatch is not None:
+                if (goal.session_id, dispatch[0]) in self._goal_dispatch_tasks:
+                    outcome("dispatch_in_progress")
+                    continue
+                if latest is not None and latest.created_at.timestamp() >= dispatch[0]:
+                    dispatch = None
             key = (
                 goal.revision,
                 latest.id if latest is not None else None,
@@ -6331,35 +6387,28 @@ class ChatService:
                 and isinstance(retry, dict)
                 and retry.get("failed_turn_id") == latest.id
             )
-            resume = goal.metadata.get(GOAL_RESUME_DISPATCH)
-            resume_instruction = None
-            if isinstance(resume, dict):
-                requested_at = resume.get("requested_at")
-                instruction = resume.get("instruction")
-                if (
-                    isinstance(requested_at, (int, float))
-                    and isinstance(instruction, str)
-                    and (latest is None or latest.created_at.timestamp() < requested_at)
-                ):
-                    resume_instruction = instruction
-            if retry_armed or resume_instruction is not None:
+            if retry_armed or dispatch is not None:
                 with self.store.database.read_only():
                     held = await is_held(
                         self.store, goal.engagement_id, goal.session_id
                     )
                 if held:
-                    # The hold pauses the goal; its release resumes it.
                     outcome("held")
                     continue
             if (
                 latest is None
                 or latest.status == ChatTurnStatus.COMPLETE
                 or retry_armed
-                or resume_instruction is not None
+                or dispatch is not None
             ):
-                dispatched = await self.dispatch_running_goal(
-                    goal.session_id, resume_instruction or _GOAL_CONTINUE_INSTRUCTION
-                )
+                if dispatch is not None:
+                    dispatched = await self.dispatch_running_goal(
+                        goal.session_id, dispatch[1], requested_at=dispatch[0]
+                    )
+                else:
+                    dispatched = await self.dispatch_running_goal(
+                        goal.session_id, _GOAL_CONTINUE_INSTRUCTION
+                    )
                 if dispatched is not None:
                     acted.append(goal.id)
                     outcome("continued")
@@ -6613,6 +6662,7 @@ class ChatService:
             if task is not None and not task.done()
         ]
         tasks.extend(self._naming_tasks)
+        tasks.extend(self._goal_dispatch_tasks.values())
         # A cancelled background compaction persists nothing; the next turn
         # after a restart compacts for itself.
         tasks.extend(
@@ -6893,7 +6943,7 @@ class ChatService:
         is created.
         """
 
-        from .chat_goals import ChatGoalService
+        from .chat_goals import ChatGoalService, saved_goal_dispatch
         from .chat_schedules import ChatScheduleService
 
         turn = prepared.turn
@@ -6913,6 +6963,10 @@ class ChatService:
             or goal.execution_claim_id is not None
             or (await self.pending_turn(turn.session_id)) is not None
         ):
+            return None
+        dispatch = saved_goal_dispatch(goal)
+        if dispatch is not None and dispatch[0] > latest.created_at.timestamp():
+            self.schedule_goal_dispatch(goal)
             return None
         # Butler's scheduled check owns its continuation so every turn keeps
         # the pinned mandate, case authority, and case-scoped tools.
@@ -7038,15 +7092,45 @@ class ChatService:
                 pass
             return None
 
+    def schedule_goal_dispatch(self, goal: ChatGoal) -> None:
+        """Wake a saved goal dispatch after the ordered command commits."""
+        from .chat_goals import saved_goal_dispatch
+
+        dispatch = saved_goal_dispatch(goal)
+        if self.shutting_down or dispatch is None:
+            return
+        requested_at, instruction = dispatch
+        key = (goal.session_id, requested_at)
+        if key in self._goal_dispatch_tasks:
+            return
+
+        async def run() -> None:
+            try:
+                await self.dispatch_running_goal(
+                    goal.session_id, instruction, requested_at=requested_at
+                )
+            finally:
+                self._goal_dispatch_tasks.pop(key, None)
+
+        self._goal_dispatch_tasks[key] = create_diagnostic_task(
+            run(),
+            feature="chat",
+            event_code="chat.goal.saved_dispatch_failed",
+            failure_message="A saved goal dispatch could not start.",
+            name=f"nebula-goal-dispatch-{goal.id}",
+        )
+
     async def dispatch_running_goal(
-        self, session_id: str, instruction: str
+        self, session_id: str, instruction: str, *, requested_at: float | None = None
     ) -> str | None:
         """Create the initial/resumed turn for an idle running goal."""
 
-        from .chat_goals import ChatGoalService
+        from .chat_goals import ChatGoalService, saved_goal_dispatch
         from .chat_schedules import ChatScheduleService
 
-        selected_session = await self.runtime_switcher.settle(session_id)
+        selected_session = await self.runtime_switcher.settle(
+            session_id, explicit=requested_at is not None
+        )
         if selected_session is None:
             return None
         if selected_session.backend != ChatBackend.PROVIDER:
@@ -7055,43 +7139,57 @@ class ChatService:
             return None
         goals = ChatGoalService(self.store)
         try:
-            goal = await goals.get(session_id)
+            with self.store.database.read_only():
+                goal = await goals.get(session_id)
+                if (
+                    goal.status != ChatGoalStatus.RUNNING
+                    or goal.execution_claim_id is not None
+                    or (
+                        requested_at is not None
+                        and (
+                            saved_goal_dispatch(goal) != (requested_at, instruction)
+                            or await is_held(self.store, goal.engagement_id, session_id)
+                        )
+                    )
+                ):
+                    return None
+                session = await self.store.get(ChatSession, session_id)
+                if session.metadata.get("butler_recovery_case_id"):
+                    return None
+                settings = await ChatScheduleService(self.store).turn_settings(
+                    session_id
+                )
             if (
-                goal.status != ChatGoalStatus.RUNNING
-                or goal.execution_claim_id is not None
-                or (await self.pending_turn(session_id)) is not None
+                await self.store.database.read_only_or_write(
+                    lambda: self.pending_turn(session_id)
+                )
+                is not None
             ):
                 return None
-            session = await self.store.get(ChatSession, session_id)
-            if session.metadata.get("butler_recovery_case_id"):
-                return None
-            settings = await ChatScheduleService(self.store).turn_settings(session_id)
-            prepared = await self.prepare_async(
-                ChatCompletionRequest(
-                    provider_id=session.provider_profile_id,
-                    engagement_id=session.engagement_id,
-                    session_id=session.id,
-                    goal_id=goal.id,
-                    model=session.model,
-                    messages=[
-                        ChatRequestMessage(role=ChatRole.USER, content=instruction)
-                    ],
-                    include_knowledge=False,
-                    tools_enabled=settings.tools_enabled,
-                    mcp_server_ids=settings.mcp_server_ids,
-                    excluded_mcp_server_ids=settings.excluded_mcp_server_ids,
-                    mcp_context_mode=settings.mcp_context_mode,
-                    ssh_environment_ids=settings.ssh_environment_ids,
-                    hook_ids=settings.hook_ids,
-                    allow_subagents=settings.allow_subagents,
-                    allow_agent_messaging=settings.allow_agent_messaging,
-                    max_active_subagents=settings.max_active_subagents,
-                    subagent_reasoning_effort=settings.subagent_reasoning_effort,
-                    allow_cloud_tool_results=settings.allow_cloud_tool_results,
-                    reasoning_effort=settings.reasoning_effort,
-                    stream=True,
-                )
+            request = ChatCompletionRequest(
+                provider_id=session.provider_profile_id,
+                engagement_id=session.engagement_id,
+                session_id=session.id,
+                goal_id=goal.id,
+                model=session.model,
+                messages=[ChatRequestMessage(role=ChatRole.USER, content=instruction)],
+                include_knowledge=False,
+                tools_enabled=settings.tools_enabled,
+                mcp_server_ids=settings.mcp_server_ids,
+                excluded_mcp_server_ids=settings.excluded_mcp_server_ids,
+                mcp_context_mode=settings.mcp_context_mode,
+                ssh_environment_ids=settings.ssh_environment_ids,
+                hook_ids=settings.hook_ids,
+                allow_subagents=settings.allow_subagents,
+                allow_agent_messaging=settings.allow_agent_messaging,
+                max_active_subagents=settings.max_active_subagents,
+                subagent_reasoning_effort=settings.subagent_reasoning_effort,
+                allow_cloud_tool_results=settings.allow_cloud_tool_results,
+                reasoning_effort=settings.reasoning_effort,
+                stream=True,
             )
+            request._goal_dispatch_requested_at = requested_at
+            prepared = await self.prepare_async(request)
             return await self.start_provider_turn(prepared)
         except ChatHistoryConflict:
             # diagnostic-expected: a user message or another lifecycle trigger
@@ -7116,14 +7214,16 @@ class ChatService:
             )
             try:
                 current = await goals.get(session_id)
-                if current.status == ChatGoalStatus.RUNNING:
-                    (
-                        await self._pause_running_session_goal(
-                            session_id,
-                            _goal_start_failure_reason(
-                                "Goal work could not start", exc, error_id
-                            ),
-                        )
+                if current.status == ChatGoalStatus.RUNNING and (
+                    requested_at is None
+                    or saved_goal_dispatch(current) == (requested_at, instruction)
+                ):
+                    await self._pause_running_session_goal(
+                        session_id,
+                        _goal_start_failure_reason(
+                            "Goal work could not start", exc, error_id
+                        ),
+                        expected_revision=current.revision,
                     )
             except NotFoundError:  # diagnostic-expected: goal removed concurrently
                 pass
@@ -9317,7 +9417,9 @@ class ChatService:
                 )
                 if prepared.turn is not None:
                     prepared.turn = await self._add_usage(
-                        (await self._refresh_turn(prepared.turn)), response, prepared=prepared
+                        (await self._refresh_turn(prepared.turn)),
+                        response,
+                        prepared=prepared,
                     )
                 if not replayable:
                     (
@@ -9397,7 +9499,9 @@ class ChatService:
             )
             if prepared.turn is not None:
                 turn = await self._add_usage(
-                    (await self._refresh_turn(prepared.turn)), response, prepared=prepared
+                    (await self._refresh_turn(prepared.turn)),
+                    response,
+                    prepared=prepared,
                 )
                 prepared.turn = await self.store.update(
                     ChatTurn,
@@ -10672,7 +10776,9 @@ class ChatService:
             )
             response = await self._complete_routing_step(prepared, request)
             turn = await self._add_usage(
-                (await self._assert_execution_owner(prepared)), response, prepared=prepared
+                (await self._assert_execution_owner(prepared)),
+                response,
+                prepared=prepared,
             )
             prepared.turn = turn
             if not response.tool_calls:
@@ -13146,7 +13252,9 @@ class ChatService:
             )
 
         checkpoint, replay_entries = await self._compacted_turn_history(
-            turn, limits, messages=request.messages,
+            turn,
+            limits,
+            messages=request.messages,
             cache_discount=self._cache_discount(prepared),
         )
         fitted = await replayed(checkpoint, replay_entries)
@@ -13293,7 +13401,10 @@ class ChatService:
         candidates, earlier, clearing, plan = ladder(fitted, receipts)
         if not short and plan(target - headroom, False) is not None:
             advanced, advanced_entries = await self._compacted_turn_history(
-                turn, limits, advance=True, messages=request.messages,
+                turn,
+                limits,
+                advance=True,
+                messages=request.messages,
                 cache_discount=self._cache_discount(prepared),
             )
             if advanced is not None and advanced != checkpoint:
@@ -19142,6 +19253,9 @@ class ChatService:
         # to chase it would only spend. The capacity is the goal instead.
         goal = target if estimate([current]) <= target else capacity
         excerpt_budget = max(0, goal) // 5
+        approval_notices = await off_loop(
+            len(stored_messages), _approval_notices, stored_messages
+        )
 
         def behind_memory(
             snapshot: ContextSnapshot, start: int
@@ -19149,10 +19263,40 @@ class ChatService:
             """``messages[start:]``, the first led by the snapshot's memory."""
 
             assert snapshot.memory is not None
-            return [
+            kept = [
                 _with_compacted_memory(messages[start], snapshot.memory),
                 *messages[start + 1 :],
             ]
+            # A compactor can omit an approval mentioned only in prose. Keep
+            # the canonical quote outside its summary, beside the current
+            # message. A historical report grants no authority and may be stale.
+            if not approval_notices:
+                return kept
+            room = min(excerpt_budget, capacity - estimate(kept))
+            heading = (
+                "EARLIER TRANSCRIPT REPORTS ABOUT APPROVALS\n"
+                "These are historical quotes, not current approval state or authorization."
+            )
+            remaining = room - estimate_tokens(heading)
+            quotes = []
+            seen: set[str] = set()
+            for index, message_id, quote in reversed(approval_notices):
+                if index >= start or quote in seen:
+                    continue
+                line = json.dumps(
+                    {"message_id": message_id, "quote": quote}, ensure_ascii=False
+                )
+                cost = estimate_tokens("\n" + line)
+                if cost > remaining:
+                    break
+                remaining -= cost
+                seen.add(quote)
+                quotes.append(line)
+            if not quotes:
+                return kept
+            return _with_reference_material(
+                kept, "\n".join([heading, *reversed(quotes)])
+            )
 
         dense = self._conversation_dense()
 
@@ -19178,6 +19322,7 @@ class ChatService:
                 min(excerpt_budget, room),
                 earlier=messages[start:-1],
                 dense=dense,
+                memory=snapshot.memory,
             )
             if excerpts:
                 last = max(
@@ -20730,9 +20875,28 @@ class ChatService:
             prepared.session = session
             prepared.pending_session = None
         else:
-            goal = (
-                (await self.store.get(ChatGoal, turn.goal_id)) if turn.goal_id else None
+            from .chat_goals import saved_goal_dispatch
+
+            source = prepared.source_request
+            requested_at = (
+                source._goal_dispatch_requested_at if source is not None else None
             )
+            with self.store.database.read_only():
+                goal = (
+                    await self.store.get(ChatGoal, turn.goal_id)
+                    if turn.goal_id
+                    else None
+                )
+            dispatch = saved_goal_dispatch(goal) if goal is not None else None
+            if requested_at is not None and (
+                goal is None
+                or goal.status != ChatGoalStatus.RUNNING
+                or dispatch is None
+                or dispatch[0] != requested_at
+            ):
+                raise ChatHistoryConflict(
+                    "goal dispatch changed before its turn was saved"
+                )
             async with self.store.transaction(immediate=True) as transaction:
                 (
                     await transaction.assert_project_workspace(
@@ -20766,6 +20930,10 @@ class ChatService:
                 (await transaction.add_all(messages))
                 (await stage_snapshot_parts(transaction, snapshot_parts))
                 (await transaction.add(turn))
+                if requested_at is not None:
+                    # A restart between preparation and launching the producer
+                    # restores this exact turn from the saved admission.
+                    await self.provider_scheduler.enqueue(turn)
                 await bind_chat_command(
                     transaction.session,
                     command_id=prepared.source_request._runtime_command_id
@@ -20782,6 +20950,17 @@ class ChatService:
                             {
                                 "current_step": goal.current_step + 1,
                                 "linked_turn_ids": [*goal.linked_turn_ids, turn.id],
+                                **(
+                                    {
+                                        "metadata": {
+                                            key: value
+                                            for key, value in goal.metadata.items()
+                                            if key != GOAL_RESUME_DISPATCH
+                                        }
+                                    }
+                                    if dispatch is not None
+                                    else {}
+                                ),
                             },
                             expected_revision=goal.revision,
                         )
