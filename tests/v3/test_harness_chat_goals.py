@@ -1233,6 +1233,77 @@ async def test_failed_harness_turn_pauses_goal_until_explicit_resume(tmp_path):
     (await scenario())
 
 
+async def test_stale_goal_dispatch_preserves_operator_resume(tmp_path, monkeypatch):
+    store, _engagement, _profile, _mcp, adapter, runtime = await _runtime(tmp_path)
+    goals = ChatGoalService(store, runtime)
+    created = await goals.create_conversation(
+        GoalConversationCreate(
+            engagement_id="eng-a",
+            backend=ChatBackend.HARNESS,
+            harness_profile_id="harness-a",
+            model="test-model",
+            tools_enabled=False,
+            objective="Summarize a synthetic meeting agenda",
+            completion_criteria=["Save a short summary"],
+            step_budget=1,
+        )
+    )
+    session_id = created.session.id
+    await goals.write(
+        session_id, GoalWrite(expected_revision=created.goal.revision, action="start")
+    )
+
+    original_get = ChatGoalService.get
+    original_prepare = runtime.prepare_chat
+    resumed = None
+
+    async def prepare_during_pause(**kwargs):
+        nonlocal resumed
+        running = await original_get(goals, session_id)
+        paused = await goals.write(
+            session_id, GoalWrite(expected_revision=running.revision, action="pause")
+        )
+
+        async def read_paused_then_resume(service, requested_id):
+            nonlocal resumed
+            observed = await original_get(service, requested_id)
+            if requested_id == session_id and resumed is None:
+                monkeypatch.setattr(ChatGoalService, "get", original_get)
+                assert observed.status == ChatGoalStatus.PAUSED
+                resumed = await goals.write(
+                    session_id,
+                    GoalWrite(expected_revision=paused.revision, action="resume"),
+                )
+            return observed
+
+        monkeypatch.setattr(ChatGoalService, "get", read_paused_then_resume)
+        return await original_prepare(**kwargs)
+
+    monkeypatch.setattr(runtime, "prepare_chat", prepare_during_pause)
+    try:
+        dispatched = await runtime.dispatch_running_goal(session_id, "Summarize the agenda")
+        assert dispatched is None
+        assert resumed is not None
+        saved = await goals.get(session_id)
+        assert saved.status == ChatGoalStatus.RUNNING
+        assert saved.revision == resumed.revision
+        assert saved.execution_claim_id is None
+        assert await store.list_session_entities(ChatTurn, session_id) == []
+        assert adapter.connections == []
+
+        monkeypatch.setattr(runtime, "prepare_chat", original_prepare)
+        assert await runtime.reconcile_idle_running_goals() == []
+        assert await runtime.reconcile_idle_running_goals() == [created.goal.id]
+        await _wait_for_goal(goals, session_id, ChatGoalStatus.PAUSED)
+        turns = await store.list_session_entities(ChatTurn, session_id)
+        assert len(turns) == 1
+        assert turns[0].status == ChatTurnStatus.COMPLETE
+        assert len(adapter.connections) == 1
+        assert len(adapter.connections[0].prompts) == 1
+    finally:
+        await runtime.shutdown()
+
+
 async def test_inflight_harness_resume_survives_idle_reconciliation(
     tmp_path, monkeypatch
 ):
