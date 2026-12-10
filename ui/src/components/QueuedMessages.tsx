@@ -91,6 +91,7 @@ export function QueuedMessages({ queue: controller, label, sentWhen, error, onSe
         const text = item.request?.messages[0]?.content ?? "";
         const canEdit = EDITABLE.has(item.status);
         const position = editable.indexOf(item);
+        const upNext = item.status === "queued" && position === 0 && !queue?.paused && item.id === queue?.send_now_item_id;
         return <li key={item.id} data-status={item.status}>
           <span className={styles.number} aria-hidden="true">{index + 1}</span>
           {editing?.id === item.id
@@ -106,6 +107,7 @@ export function QueuedMessages({ queue: controller, label, sentWhen, error, onSe
             : <>
               <span className={styles.body}>
                 <span className={styles.message} title={text}>{text}</span>
+                {upNext && <small role="status">Up next</small>}
                 {item.status === "needs_review" && <small data-tone="attention">Needs review{item.detail ? ` · ${item.detail}` : ""}</small>}
                 {item.status === "failed" && <small data-tone="attention">Failed{item.detail ? ` · ${item.detail}` : ""}</small>}
                 {(item.status === "claiming" || item.status === "sending") && <small>Sending…</small>}
@@ -114,7 +116,7 @@ export function QueuedMessages({ queue: controller, label, sentWhen, error, onSe
               <span className={styles.actions}>
                 {item.status === "needs_review" && <button className={styles.text} type="button" aria-label="Retry as new message" title="Retry as a new message" disabled={busy} onClick={() => void mutate({ action: "retry", item_id: item.id })}>Retry</button>}
                 {item.turn_id && onInspect && <button className={styles.text} type="button" aria-label="Inspect conversation" onClick={onInspect}>Inspect</button>}
-                {item.status === "queued" && onSendNow && <button className={styles.sendNow} type="button" aria-label={`Send queued message ${index + 1} now`} title={sendNowTitle} disabled={busy} onClick={() => onSendNow(item)}><Send size={13} aria-hidden="true" /><span>Send now</span></button>}
+                {item.status === "queued" && !upNext && onSendNow && <button className={styles.sendNow} type="button" aria-label={`Send queued message ${index + 1} now`} title={sendNowTitle} disabled={busy} onClick={() => onSendNow(item)}><Send size={13} aria-hidden="true" /><span>Send now</span></button>}
                 {canEdit && <>
                   <button className={styles.icon} type="button" aria-label={`Edit queued message ${index + 1}`} title="Edit" disabled={busy} onClick={() => setEditing({ id: item.id, text })}><Pencil size={14} aria-hidden="true" /></button>
                   {editable.length > 1 && <>

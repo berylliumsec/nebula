@@ -11,7 +11,13 @@ export interface QueueItem {
   /** Core drops the request of a settled (complete or cancelled) follow-up. */
   request?: { messages: {role: string; content: string; content_blocks?: {type: string; [key: string]: unknown}[]}[]; context_attachments?: unknown[]; [key: string]: unknown };
 }
-export interface ChatQueue { revision: number; paused: boolean; items: QueueItem[] }
+export interface ChatQueue {
+  revision: number;
+  paused: boolean;
+  /** The follow-up Core prioritized on an explicit Send now. */
+  send_now_item_id?: string | null;
+  items: QueueItem[];
+}
 /** How often a queue with undispatched or sending work is read back. */
 const QUEUE_POLL_MS = 2_000;
 /** An idle, unchanged queue backs off to this. */
@@ -77,8 +83,8 @@ export function useChatQueue(api: ApiClient | undefined, sessionId: string, read
           setReadError(undefined);
           if (!answer) return queueIsMoving(current.current) ? "active" : "idle";
           const saved = validateQueue(answer.value);
-          // A mutation owns the queue while it runs; take its result instead.
-          if (locked.current) return "active";
+          // A poll that began before a mutation can finish after its write.
+          if (locked.current || (current.current && saved.revision < current.current.revision)) return "active";
           etag = answer.etag;
           const changed = !sameJson(current.current, saved);
           if (changed) {current.current = saved; setQueue(saved);}
