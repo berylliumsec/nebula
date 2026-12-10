@@ -122,16 +122,30 @@ def next_stable_version(tag: str) -> str:
 
 def available_stable_version(previous_tag: str) -> str:
     """Never reuse an immutable tag left by a failed release attempt."""
-    version = next_stable_version(previous_tag)
-    for _ in range(20):
+    tags = run(
+        "git", "ls-remote", "--tags", "--refs", "origin", "refs/tags/nebula-v3.*"
+    )
+    reserved = {
+        line.split("\t", 1)[1].removeprefix("refs/tags/") for line in tags.splitlines()
+    }
+    # Draft releases can reserve a version before GitHub creates its tag.
+    release_tags = run(
+        "gh",
+        "api",
+        "--paginate",
+        f"repos/{REPOSITORY}/releases?per_page=100",
+        "--jq",
+        ".[].tag_name",
+    )
+    reserved.update(release_tags.splitlines())
+
+    tag = previous_tag
+    while True:
+        version = next_stable_version(tag)
         tag = f"nebula-v{version}"
-        tagged = run("git", "ls-remote", "--tags", "origin", f"refs/tags/{tag}")
-        released = run("gh", "release", "view", tag, "--repo", REPOSITORY, check=False)
-        if not tagged and not released:
+        if tag not in reserved:
             return version
         print(f"Skipping reserved immutable release version {version}", flush=True)
-        version = next_stable_version(tag)
-    raise RuntimeError("No available stable version in the next 20 versions")
 
 
 def require_current_main() -> None:

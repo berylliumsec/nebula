@@ -1,6 +1,18 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "bundle": {
-    "createUpdaterArtifacts": true
+    "createUpdaterArtifacts": true,
+    "resources": {
+      "resources/nebula-runtime": null,
+      "resources/notebook-runtime": null,
+      "resources/playwright-browsers": null
+    },
+    "linux": {
+      "appimage": {
+        "files": {
+          "/usr/share/Nebula/nebula-runtime": "resources/nebula-runtime"
+        }
+      }
+    }
   }
 }

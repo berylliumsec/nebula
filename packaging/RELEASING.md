@@ -68,24 +68,31 @@ Core and UI must identify the tagged commit. A receipt binds that passing case t
 the tag, commit, and installed DEB SHA-256. Draft creation and daily publication
 both reject a missing, failed, or mismatched receipt.
 
+The AppImage keeps its verified Core runtime and bundled notebook and browser
+resources together under `/usr/share/Nebula/nebula-runtime` inside its image.
+This keeps linuxdeploy's ELF dependency scan and rewriting out of the hashed
+runtime tree. The extracted AppImage still passes the package audit and launches
+Core in its desktop self-test.
+
 Nebula has no CI test workflows. Packaging unit tests, sandbox integration, crash
 cleanup, negative signature checks, and Debian/Kali installs run locally when the
 release manager chooses to run them. The release gate claims only this install and
 core journey; it does not require a passing CI run for the source commit.
 
-Any failed check before publication stops publication. An existing release tag or draft is a
-recovery case for a release manager; the daily job never moves a tag or replaces
-an asset. GitHub may delay or drop scheduled runs under load, so the manual
-dispatch remains available. APT promotion is a separate protected workflow in
+Any failed check before publication stops publication. The daily job skips
+versions reserved by remote tags or GitHub releases, including drafts. A release
+manager can inspect an existing candidate independently. The daily job never
+moves a tag or replaces an asset. GitHub may delay or drop scheduled runs under
+load, so the manual dispatch remains available. APT promotion is a separate protected workflow in
 `BerylliumSec/nebula-apt` and is not performed by this schedule.
 
 The driver deliberately does not retry mutations or resume partially completed
 releases automatically. A tag push or dispatch can succeed remotely even when
 its response is lost. After tag creation, a failure or cancellation leaves that
 immutable tag (and possibly a draft) reserved for release-manager recovery;
-subsequent daily runs stop rather than retagging or replacing assets. Since the
-release commit has `[skip ci]`, a failed preparation dispatch requires an approved
-manual preparation on the same tag on that immutable tag.
+subsequent daily runs select the next available version for the current main.
+Since the release commit has `[skip ci]`, a failed preparation dispatch
+requires an approved manual preparation on that immutable tag.
 Recover finalization using its verified successful preparation run. A publication
 response failure requires reading actual release state before any next action.
 If updater dispatch or execution fails after publication, the release stays
