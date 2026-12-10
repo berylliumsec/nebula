@@ -97,6 +97,15 @@ export const settingCatalog: SettingCatalogEntry[] = [
     keywords: ["butler", "check-ins", "checkins", "check results", "latest checks", "check summaries", "recent checks", "needs you", "uncertain", "resolved", "butler mode", "open check chat", "what did butler find"],
   },
   {
+    id: "settings.butler-edit-message",
+    label: "Edit a Butler message",
+    description: "Open a Butler thread, choose Edit message on one of your messages, then Send edited message to replace it and continue in the same thread",
+    category: "Automation",
+    scope: "Workspace",
+    target: "butler-threads",
+    keywords: ["butler", "butler threads", "edit butler message", "edit sent message", "resend", "replace message"],
+  },
+  {
     id: "settings.butler-board-chats",
     label: "Butler board goal chats",
     description: "Tick goal chats on the Butler board (Active, Idle or Held) to resume, hold, release, archive or delete them together; a chat's brief also has Archive and Delete",

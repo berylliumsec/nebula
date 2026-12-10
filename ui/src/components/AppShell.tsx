@@ -109,6 +109,10 @@ export function AppShell() {
       navigate("/butler");
       return;
     }
+    if (entry.target === "butler-threads") {
+      navigate("/butler?tab=threads");
+      return;
+    }
     if (entry.target === "butler-checkins") {
       navigate("/butler?section=checkins");
       return;
