@@ -330,6 +330,7 @@ jobs:
           NEBULA_RELEASE_COMMIT: ${{ needs.validate.outputs.commit }}
           NEBULA_TEST_CORE_BIN: /usr/bin/nebula-core
           NEBULA_TEST_CORE_EMBEDDED_UI: "1"
+          NEBULA_TEST_CORE_STARTUP_TIMEOUT_MS: "60000"
           NEBULA_RELEASE_CORE_SMOKE: "1"
           PLAYWRIGHT_BROWSERS_PATH: /usr/lib/Nebula/playwright-browsers
         run: |
