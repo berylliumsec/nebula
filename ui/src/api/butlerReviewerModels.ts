@@ -1,10 +1,11 @@
 import type { ApiClient } from "./client";
-import type { GoalModelsStage } from "./butlerGoalModels";
+import type { CyberAccessProgram, GoalModelsStage } from "./butlerGoalModels";
 
 export interface ReviewerRuntime {
   backend: "provider" | "harness";
   profile_id: string;
   model: string;
+  cyber_access_program?: CyberAccessProgram | null;
 }
 
 /** A Work stage label and the reviewers Core tries in order; empty follows Any stage. */

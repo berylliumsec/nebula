@@ -63,11 +63,11 @@ export const settingCatalog: SettingCatalogEntry[] = [
   {
     id: "settings.butler-reviewer-models",
     label: "Butler independent reviewers by Work stage",
-    description: "Choose the harness or provider models that review a goal before Butler closes it, per Work stage and in order; Core skips a reviewer that is out of usage or credits for the next one, and a saved change applies to the next review without a restart",
+    description: "Choose the harness or provider models that review a goal before Butler closes it, per Work stage and in order; Codex reviewers can select Daybreak when their model offers it, and a saved change applies to the next review without a restart",
     category: "Automation",
     scope: "Workspace",
     target: "butler-reviewer-models-settings",
-    keywords: ["butler", "reviewer", "reviewers", "independent review", "independent reviewer", "closure review", "review model", "review goals", "verdict", "accept", "reject", "stage", "work stage", "several reviewers", "fallback reviewer", "quota", "usage limit", "credits", "no restart", "NEBULA_BUTLER_REVIEW"],
+    keywords: ["butler", "reviewer", "reviewers", "independent review", "independent reviewer", "closure review", "review model", "review goals", "verdict", "accept", "reject", "stage", "work stage", "several reviewers", "fallback reviewer", "quota", "usage limit", "credits", "no restart", "NEBULA_BUTLER_REVIEW", "codex", "daybreak", "cyber access"],
   },
   {
     id: "settings.butler-effort",

@@ -310,6 +310,7 @@ async def run_harness_one_shot(
     full_access: bool = False,
     workspace: Path | None = None,
     tool_log: list[str] | None = None,
+    cyber_access_program: str | None = None,
 ) -> str:
     """One turn in a fresh harness session; returns the reply text.
 
@@ -356,6 +357,12 @@ async def run_harness_one_shot(
                 harness_permission_mode="unrestricted",
                 scope_snapshot={"bypass_permissions": True},
             )
+        if cyber_access_program is not None:
+            from .domain import HarnessKind
+
+            if profile.kind != HarnessKind.CODEX_APP_SERVER:
+                raise HarnessConfigurationError("Daybreak selection requires a Codex harness")
+            metadata["runtime_options"] = {"cyber_access_program": cyber_access_program}
         session = HarnessSession(
             id=str(uuid4()),
             engagement_id="independent-review",

@@ -29,6 +29,7 @@ from nebula.v3.butler_supervisor_policy import load_policy
 from nebula.v3.credentials import CredentialStore
 from nebula.v3.domain import (
     GOAL_COMPLETION_PROPOSAL_KEY,
+    HarnessKind,
     HarnessNativeCapabilities,
     HarnessWorkspaceAccess,
 )
@@ -91,6 +92,27 @@ async def test_full_access_one_shot_runs_unrestricted_in_the_workspace(tmp_path)
     assert request.gateway_tools == ()
     ticket = await request.permission_handler(object())
     assert (await ticket.decision).allowed is True
+
+
+async def test_codex_one_shot_sets_daybreak_on_the_fresh_session(tmp_path):
+    connection = _OneShotConnection([_event("completed", message="{}")])
+    requests: list[Any] = []
+
+    async def open_connection(_adapter: Any, request: Any) -> _OneShotConnection:
+        requests.append(request)
+        return connection
+
+    profile = _claude_harness().model_copy(update={"kind": HarnessKind.CODEX_APP_SERVER})
+    await run_harness_one_shot(
+        profile, "gpt-6-sol", "packet",
+        credentials=CredentialStore(),
+        adapter_factory=lambda _kind: object(),
+        open_connection=open_connection,
+        cyber_access_program="daybreakBlue",
+    )
+    assert requests[0].session.metadata["runtime_options"] == {
+        "cyber_access_program": "daybreakBlue"
+    }
 
 
 def _review(tmp_path: Path, runner, **env: str):

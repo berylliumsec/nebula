@@ -785,6 +785,9 @@ verdict is final. With nothing saved, Core uses `NEBULA_BUTLER_REVIEW_*`, and
 the section names that reviewer. Interactive Butler can discover
 `butler-reviewer-models`, read `GET /api/v1/butler/reviewer-models`, and save
 rows with the current revision in the `PUT` body; Core readback confirms them.
+`cyber_access_program` is available for Codex harness reviewers only when
+the selected model advertises it; Core sends the choice on the fresh reviewer
+turn. The model-only picker keeps effort unset.
 `{{nebula.goal_models}}` also lists each stage's reviewers.
 The Nebula-wide check chat contains a Core goal for that check. Its standing
 prompt is the pinned BUTLER.md plus a short tool and roster frame. If Butler
