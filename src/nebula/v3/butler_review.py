@@ -64,6 +64,7 @@ MEANINGFUL_EVENTS = frozenset(
         "goal.read_only_tool_failures_repeated",
     }
 )
+COMPLETION_REVIEW_UNAVAILABLE = "completion_review_unavailable"
 REVIEW_INTERVAL = timedelta(seconds=30)
 REVIEW_TIMEOUT_SECONDS = 20.0
 # A harness review starts a fresh vendor session inside the project's
@@ -666,6 +667,57 @@ async def _record_escalation(
     return incident
 
 
+async def _record_unavailable_completion_review(
+    transaction: Any, decision: ButlerDecision, now: datetime
+) -> None:
+    """Leave an open follow-up linked to this particular completion."""
+    project_id = decision.engagement_id
+    key = f"{COMPLETION_REVIEW_UNAVAILABLE}:{decision.id}"
+    decision_ref = ButlerEvidenceRef(
+        kind="decision", id=decision.id, project_id=project_id
+    )
+    incident = ButlerIncident(
+        id=incident_id(project_id, key),
+        engagement_id=project_id,
+        incident_key=key,
+        source=COMPLETION_REVIEW_UNAVAILABLE,
+        verification_state="core_observed",
+        summary="Completion review unavailable",
+        impact="Butler did not obtain a verdict on the saved goal completion.",
+        next_action="Inspect the saved completion and arrange a review if needed.",
+        evidence_refs=[decision_ref.model_dump(mode="json")],
+        evidence_summary=[f"Review failure: {decision.reason}"[:300]],
+        goal_ids=[decision.goal_id],
+        session_ids=[decision.session_id],
+        observed_at=now,
+    )
+    await transaction.add(incident)
+    await _append_project_event(
+        transaction,
+        engagement_id=project_id,
+        event_type="incident.opened",
+        payload=ButlerEventPayload(
+            project_id=project_id,
+            goal_id=decision.goal_id,
+            session_id=decision.session_id,
+            source="core",
+            actor_role="core",
+            summary=incident.summary,
+            metrics={"incident_status": incident.status},
+            verification_state="core_observed",
+            evidence_refs=[
+                ButlerEvidenceRef(
+                    kind="incident", id=incident.id, project_id=project_id
+                ),
+                decision_ref,
+            ],
+            incident_key=key,
+        ),
+        idempotency_key=f"incident:{incident.id}:opened",
+        now=now,
+    )
+
+
 async def _persist_decision(
     store: NebulaStore,
     project_id: str,
@@ -736,6 +788,11 @@ async def _persist_decision(
                 reviewed_at=now,
             )
             (await transaction.add(decision))
+            if (
+                decision.status == "unavailable"
+                and event.event_type == "goal.completed"
+            ):
+                await _record_unavailable_completion_review(transaction, decision, now)
         (
             await transaction.update(
                 ButlerProjectState,
