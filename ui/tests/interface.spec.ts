@@ -2194,6 +2194,58 @@ test("assistant context pack handoff recovery keeps unsent bytes on the originat
   expect(accessibility.violations).toEqual([]);
 });
 
+test("phone shell terminal fits on startup and resize without observer errors", async ({page}) => {
+  const errors: string[] = [];
+  page.on("pageerror", (error) => { if (error.message.includes("ResizeObserver loop")) errors.push(error.message); });
+  await page.addInitScript(() => localStorage.setItem("nebula.theme", "quiet-lens"));
+  await page.goto("/?view=terminal");
+  await expect(page.locator(".terminal-connection-status")).toHaveAttribute("title", "Connected");
+  const latestWidth = () => page.evaluate(() => (globalThis as typeof globalThis & {
+    __terminalFrames?: Array<{ columns?: number; type?: string }>;
+  }).__terminalFrames?.filter(frame => frame.type === "resize").at(-1)?.columns ?? 0);
+  await expect.poll(latestWidth).toBeGreaterThan(0);
+  const columns = await latestWidth();
+  const viewport = page.viewportSize()!;
+  await page.setViewportSize({width: viewport.width + 44, height: viewport.height});
+  await expect.poll(latestWidth).toBeGreaterThan(columns);
+  await expect(page.locator(".xterm-rows")).toContainText("root@nebula");
+  expect(errors).toEqual([]);
+});
+
+test("phone shell Butler thread keeps its heading and actions legible", async ({page}, info) => {
+  const title = "Review the release handoff";
+  await page.route("**/api/v1/butler/threads", route => route.fulfill({json: {items: [{
+    session_id: "review-thread", title, project: {id: "scratch-project", name: "Scratch Project"},
+    state: "idle", updated_at: entity.updated_at,
+  }]}}));
+  await page.route("**/api/v1/butler/board*", route => route.fulfill({json: {
+    counts: {active: 0, idle: 0, completed: 0}, items: [], truncated: false,
+  }}));
+  await page.goto("/butler?project=scratch-project&tab=threads&thread=review-thread");
+  const thread = page.getByRole("region", {name: `Thread: ${title}`});
+  const heading = thread.getByRole("heading", {name: title});
+  await expect(heading).toBeVisible();
+  expect(await heading.evaluate(node => node.scrollWidth <= node.clientWidth + 1
+    && node.scrollHeight <= node.clientHeight + 1)).toBe(true);
+  for (const name of ["Archive", "Delete"]) {
+    const bounds = (await thread.getByRole("button", {name, exact: true}).boundingBox())!;
+    if (info.project.use.hasTouch) {
+      expectTouchTarget(bounds.width, name);
+      expectTouchTarget(bounds.height, name);
+    }
+  }
+  if (info.project.use.hasTouch) {
+    const back = (await thread.getByRole("button", {name: "Back to threads"}).boundingBox())!;
+    expectTouchTarget(back.width, "Back to threads");
+  }
+  await activateControl(thread.getByRole("button", {name: "Delete", exact: true}));
+  const confirm = thread.getByRole("group", {name: "Confirm delete"});
+  await expect(confirm).toBeVisible();
+  await activateControl(confirm.getByRole("button", {name: "Cancel"}));
+  await expect(confirm).toBeHidden();
+  await expect(heading).toBeVisible();
+});
+
 test("hidden terminal views stop emitting resize frames", async ({ page }, testInfo) => {
   test.skip(testInfo.project.name === "narrow", "The persistent terminal is intentionally unavailable in the mobile companion.");
   await openWorkspace(page, "/", "Workbench");
@@ -16371,6 +16423,13 @@ reloadTest("notebook Workbench tab and chat companion keep the same Python file"
   await openWorkspace(page, "/?view=notebook&notebook=quick.ipynb&session=notebook-chat", "Workbench");
   const panel = page.getByRole("region", {name: "Project notebook"});
   await expect(panel.getByRole("combobox", {name: "Notebook"})).toHaveValue("quick.ipynb");
+  await expect(panel.getByRole("combobox", {name: "Notebook"})).toHaveCSS("appearance", "none");
+  for (const control of [panel.getByRole("combobox", {name: "Notebook"}), panel.getByRole("textbox", {name: "New notebook name"})]) {
+    await expect(control).toHaveCSS("border-top-style", "solid");
+    const height = (await control.boundingBox())!.height;
+    if (test.info().project.use.hasTouch) expectTouchTarget(height);
+    else expect(height).toBeGreaterThanOrEqual(36);
+  }
   await expect(panel.getByText("Host Python")).toBeVisible();
   await expect(panel.getByRole("button", {name: "Run cell"})).toBeVisible();
   await page.reload();
