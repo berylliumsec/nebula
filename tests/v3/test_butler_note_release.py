@@ -24,6 +24,7 @@ from nebula.v3.butler_supervisor_policy import SupervisorDisabled
 from nebula.v3.chat_goal_addenda import (
     GUIDANCE_MARKER,
     NOTE_RELEASES_KEY,
+    PRUNED_NOTES_KEY,
     goal_guidance_text,
     guidance_addendum,
     notes_progress,
@@ -165,8 +166,15 @@ async def test_time_release_retires_note_and_stops_delivery(tmp_path):
     retired = await retire_released_notes(store, goal, now=at + timedelta(seconds=1))
     entry = retired.metadata[NOTE_RELEASES_KEY][posted["note_id"]]
     assert entry["retired_at"] and "reached" in entry["retired_reason"]
-    # Kept on the goal, no longer delivered.
-    assert any(note.id == posted["note_id"] for note in retired.supervisor_notes)
+    # The archive and active list are saved together, below the note limit.
+    saved = await store.get(ChatGoal, goal.id)
+    assert saved.revision == retired.revision
+    assert posted["note_id"] not in {note.id for note in saved.supervisor_notes}
+    [archived] = saved.metadata[PRUNED_NOTES_KEY]
+    assert archived["id"] == posted["note_id"]
+    assert archived["text"] == GATE
+    assert archived["pruned_at"] == entry["retired_at"]
+    assert (await retire_released_notes(store, saved)).revision == saved.revision
     assert [n["text"] for n in notes_progress(retired) or []] == [
         "Keep the scope narrow."
     ]
@@ -179,6 +187,33 @@ async def test_time_release_retires_note_and_stops_delivery(tmp_path):
     assert "released" in addendum.text
     assert "STOP WORK" not in addendum.text.split("released", 1)[0]
     assert addendum.text.count(GATE) == 1  # only quoted in the release notice
+
+
+async def test_release_sweep_archives_legacy_retirements_without_new_delivery(tmp_path):
+    store = NebulaStore(tmp_path / "core.db")
+    project, _profile, session, goal = await _setup(store)
+    result = await ChatGoalService(store).add_note(
+        session.id, GoalNoteCreate(text="Earlier guidance.")
+    )
+    retired_at = utc_now().isoformat()
+    legacy = await store.update(
+        ChatGoal,
+        goal.id,
+        {
+            "metadata": {
+                **result.goal.metadata,
+                NOTE_RELEASES_KEY: {result.note_id: {"retired_at": retired_at}},
+            }
+        },
+        expected_revision=result.goal.revision,
+    )
+
+    assert await sweep_note_releases(store, [project.id]) == []
+    saved = await store.get(ChatGoal, goal.id)
+    assert saved.supervisor_notes == []
+    assert saved.guidance_revision == legacy.guidance_revision
+    assert saved.metadata[NOTE_RELEASES_KEY][result.note_id]["retired_at"] == retired_at
+    assert [note["id"] for note in saved.metadata[PRUNED_NOTES_KEY]] == [result.note_id]
 
 
 async def test_work_goal_superseded_and_path_conditions(tmp_path):

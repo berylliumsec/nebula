@@ -40,7 +40,7 @@ from .chat_goal_addenda import (
     describe_guidance_change,
     describe_note,
     guidance_change_fields,
-    prune_retired_notes,
+    archive_retired_notes,
     GoalAddendum,
 )
 from .domain import (
@@ -1715,10 +1715,8 @@ class ChatGoalService:
 
         Ordinary guidance may fill the list up to the limit less
         ``GOAL_SUPERVISOR_NOTE_RESERVE``; an independent-review verdict may
-        use the whole list. When the list is full, notes Core already retired
-        are pruned first, oldest first, into a bounded archive in the goal's
-        metadata. Active guidance is never dropped: when it alone fills the
-        list, the note is refused.
+        use the whole list. Move any remaining retired notes to the archive
+        before checking capacity.
         """
 
         from .butler_note_release import (
@@ -1746,7 +1744,7 @@ class ChatGoalService:
         def append(
             goal: ChatGoal,
         ) -> tuple[list[GoalSupervisorNote], str, str, dict[str, Any] | None]:
-            kept, metadata = prune_retired_notes(goal, room_for=1, limit=limit)
+            kept, metadata = archive_retired_notes(goal)
             if len(kept) >= limit:
                 raise ConflictError(
                     f"this goal already has {len(kept)} active supervisor "
