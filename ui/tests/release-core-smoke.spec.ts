@@ -69,6 +69,10 @@ test("release core smoke pairs, creates a project, and retains one answer", asyn
     await expect(settings.getByRole("combobox", {name: "Chat model"})).toHaveValue("security-model");
     await settings.getByRole("button", {name: "Close assistant settings"}).click();
 
+    await expect.poll(
+      async () => (await api.get(`engagements/${project!.id}/execution-capabilities`)).status(),
+      {message: "The new project's execution worker is ready", timeout: 45_000},
+    ).toBe(200);
     await page.getByRole("textbox", {name: "Message the analyst assistant"}).fill("Reply with the release marker");
     await page.getByRole("button", {name: "Send message", exact: true}).click();
     await expect(page.locator(".chat-message.assistant .assistant-markdown")).toContainText("RELEASE_CORE_SMOKE_OK", {timeout: 30_000});
