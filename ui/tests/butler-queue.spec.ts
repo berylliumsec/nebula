@@ -366,10 +366,16 @@ test("assistant upgrade Send now interrupts Butler in a Butler mode thread on pr
       const model = await modelResponse.json() as {id: string; revision: number};
       const verified = await coreMutation(api, "post", `providers/${model.id}/capabilities/verify`, {model: "security-model", expected_revision: model.revision});
       expect(verified.ok(), await verified.text()).toBe(true);
+      const servedBuild = await (await page.request.get(`${core.origin}/web-build.json`)).json() as {assets: Record<string, string>};
+      const localBuild = JSON.parse(await readFile(path.resolve(import.meta.dirname, "../dist/web-build.json"), "utf8"));
+      expect(servedBuild).toEqual(localBuild);
+      const entry = Object.keys(servedBuild.assets).find(asset => asset.startsWith("assets/index-") && asset.endsWith(".js"));
+      expect(entry).toBeTruthy();
+      expect(createHash("sha256").update(await (await page.request.get(`${core.origin}/${entry}`)).body()).digest("hex")).toBe(servedBuild.assets[entry!]);
       // The project's Butler, set up as an operator does once from the Butler panel.
       const butler = await coreMutation(api, "post", "chat/control-assistant/session", {engagement_id: projectId, backend: "provider", provider_id: model.id, model: "security-model"});
       expect(butler.ok(), await butler.text()).toBe(true);
-      type Queue = {paused: boolean; items: Array<{id: string; status: string; request?: {messages: Array<{content: string}>}}>};
+      type Queue = {paused: boolean; send_now_item_id?: string; items: Array<{id: string; status: string; request?: {messages: Array<{content: string}>}}>};
       const readQueue = async (sessionId: string) => await (await api.get(`chat/sessions/${sessionId}/queue`)).json() as Queue;
 
       await page.addInitScript(id => localStorage.setItem("nebula.engagement", id), projectId);
@@ -399,16 +405,44 @@ test("assistant upgrade Send now interrupts Butler in a Butler mode thread on pr
       const threadQueue = page.getByRole("region", {name: "Thread queue"});
       await expect(threadQueue.getByText(PROMPTS.threadUrgent)).toBeVisible({timeout: 30_000});
       expect((await readQueue(thread!)).items.map(item => item.request?.messages[0]?.content.includes(PROMPTS.threadUrgent))).toEqual([true]);
-      await threadQueue.getByRole("button", {name: "Send queued message 1 now"}).click();
+      const cancelTurn = "**/api/v1/chat/turns/*/cancel";
+      let releaseStop!: () => void;
+      const stopGate = new Promise<void>(resolve => { releaseStop = resolve; });
+      await page.route(cancelTurn, async route => {
+        await stopGate;
+        await route.abort("failed");
+      }, {times: 1});
+      try {
+        const stopRequested = page.waitForRequest(cancelTurn);
+        await threadQueue.getByRole("button", {name: "Send queued message 1 now"}).click();
+        await stopRequested;
+        // Core has accepted the priority change, but the current answer still
+        // owns the turn. The queued row should acknowledge the click right away.
+        const waiting = await readQueue(thread!);
+        expect(waiting.items[0].status).toBe("queued");
+        await expect(threadQueue.getByRole("button", {name: "Send queued message 1 now"})).toHaveCount(0);
+        await expect(threadQueue.getByText("Up next")).toBeVisible();
+        expect(waiting.send_now_item_id).toBe(waiting.items[0].id);
+      } finally {
+        releaseStop();
+      }
+
+      await expect(page.getByRole("alert").filter({hasText: "Butler may still be working"})).toBeVisible();
+      await page.reload();
+      await expect(page).toHaveURL(new RegExp(`[?&]thread=${thread}`));
+      await expect(threadQueue.getByText("Up next")).toBeVisible({timeout: 30_000});
+      await expect(threadQueue.getByRole("button", {name: "Send queued message 1 now"})).toHaveCount(0);
+      await page.getByRole("button", {name: "Stop response"}).click();
       await expect.poll(stub.prompts, {timeout: 90_000}).toContainEqual(expect.stringContaining(PROMPTS.threadUrgent));
       await expect(page.getByRole("log", {name: "Butler thread messages"}).getByText("Synthetic auth project checked.")).toBeVisible({timeout: 90_000});
       await expect(threadQueue).toHaveCount(0, {timeout: 30_000});
       expect((await readQueue(thread!)).paused).toBe(false);
+      expect(stub.prompts().filter(prompt => prompt.includes(PROMPTS.threadUrgent))).toHaveLength(1);
 
       expect((await new AxeBuilder({page}).include('section[aria-label^="Thread:"]').analyze()).violations).toEqual([]);
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);
-      await testInfo.attach("butler-send-now-lan", {body: JSON.stringify({origin: core.origin, build: "production", project: testInfo.project.name, viewport: page.viewportSize(),
-        result: "In Butler mode a reply to a thread Butler was still answering queued in Core; Send now on the queued reply stopped the answer, and Core sent the reply next without pausing the queue."}), contentType: "application/json"});
+      await testInfo.attach("butler-send-now-lan", {body: JSON.stringify({origin: core.origin, build: "production", project: testInfo.project.name, viewport: page.viewportSize(), asset: entry, assetSha256: servedBuild.assets[entry!],
+        result: "Send now showed Up next during a delayed stop and after reloading following a failed stop. Retrying Stop response sent the queued reply once."}), contentType: "application/json"});
     } finally {
       await api.dispose();
     }

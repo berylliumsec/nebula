@@ -1108,6 +1108,7 @@ async def test_send_now_moves_a_waiting_follow_up_first_and_resumes(tmp_path):
     )
     assert [item["key"] for item in queue.items] == ["second", "first"]
     assert not queue.paused and queue.resume_after_turn_id == running.id
+    assert (await service.get("s")).send_now_item_id == second
     with pytest.raises(ConflictError):
         (
             await service.write(

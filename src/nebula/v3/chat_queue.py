@@ -479,6 +479,7 @@ class ChatQueueService:
                     changes["resume_after_turn_id"] = latest.id
                 if body.interrupt:
                     changes["paused"] = False
+                    changes["send_now_item_id"] = item["id"]
                 elif not present or body.paused or body.imported_uncertain:
                     changes["paused"] = body.paused or body.imported_uncertain
                 if body.imported_uncertain:
@@ -526,6 +527,7 @@ class ChatQueueService:
                 len(items),
             )
             items.insert(first, item)
+            changes["send_now_item_id"] = item["id"]
             latest = await self.latest_turn(session_id)
             changes["paused"] = False
             changes["resume_after_turn_id"] = latest.id if latest else None

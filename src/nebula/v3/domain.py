@@ -3693,6 +3693,7 @@ class ChatQueue(Entity):
     session_id: str
     paused: bool = False
     resume_after_turn_id: str | None = None
+    send_now_item_id: str | None = None
     items: list[dict[str, Any]] = Field(default_factory=list, max_length=1000)
 
 
