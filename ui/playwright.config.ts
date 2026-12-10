@@ -165,6 +165,8 @@ export default selectedFixtures.find(Boolean) ?? defineConfig({
     {
       name: "real-core",
       testMatch: coreSpecPatterns,
+      // The release case is maintained in its dedicated spec.
+      grepInvert: /real-core\.spec\.ts.*release core smoke pairs, creates a project, and retains one answer/,
       dependencies: isolatedMatrixEntry ? [] : ["desktop", "compact", "narrow"],
       use: {
         ...devices["Desktop Chrome"],
