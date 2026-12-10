@@ -30,6 +30,7 @@ Design, in the order a query meets it:
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import re
 import threading
@@ -652,6 +653,60 @@ def select_excerpts(
         seen.add(digest)
         used += size
     return sorted(chosen, key=lambda chunk: (chunk.sequence, chunk.index))
+
+
+def unrepresented_excerpts(
+    archived: Sequence[ArchivedMessage],
+    memory: str,
+    selected: Sequence[TranscriptChunk],
+    *,
+    token_budget: int,
+    limit: int,
+) -> list[dict[str, Any]]:
+    """Fill part of the excerpt budget with original sentences absent from memory."""
+    if token_budget <= 0 or limit <= 0:
+        return []
+    covered = set(terms(memory))
+    for chunk in selected:
+        covered.update(terms(chunk.text))
+    frequency = Counter(
+        term for message in archived for term in set(terms(message.text))
+    )
+    candidates = []
+    for message in archived:
+        for sentence in re.split(r"(?<=[.!?])\s+|\n+", message.text):
+            sentence = sentence.strip()
+            if not sentence or estimate_tokens(sentence) > CHUNK_TOKENS:
+                continue
+            novel = {
+                term
+                for term in set(terms(sentence)) - covered
+                if frequency[term] * 2 <= len(archived)
+            }
+            if novel:
+                score = sum(1 / frequency[term] for term in sorted(novel))
+                candidates.append((score, message.sequence, sentence, message))
+    chosen = []
+    seen: set[str] = set()
+    for _, _, sentence, message in sorted(
+        candidates, key=lambda item: (-item[0], -item[1], item[2])
+    ):
+        if sentence in seen:
+            continue
+        excerpt = {
+            "message_id": message.id,
+            "sequence": message.sequence,
+            "role": message.role,
+            "content": sentence,
+        }
+        size = estimate_tokens(json.dumps(excerpt, ensure_ascii=False))
+        if size <= token_budget:
+            chosen.append(excerpt)
+            seen.add(sentence)
+            token_budget -= size
+            if len(chosen) == limit:
+                break
+    return chosen
 
 
 def archived_messages(

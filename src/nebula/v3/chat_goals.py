@@ -1071,6 +1071,7 @@ class ChatGoalService:
         *,
         allow_pending_recovery: bool = False,
         retain_execution_claim: bool = False,
+        defer_start: bool = False,
         hold_id: str | None = None,
     ) -> ChatGoal:
         """Apply one goal action.
@@ -1125,6 +1126,14 @@ class ChatGoalService:
                 "started_at": now,
                 "active_since": now,
             }
+            if defer_start:
+                changes["metadata"] = {
+                    **goal.metadata,
+                    GOAL_RESUME_DISPATCH: {
+                        "requested_at": now.timestamp(),
+                        "instruction": GOAL_START_INSTRUCTION,
+                    },
+                }
         elif body.action == "pause":
             if goal.status != ChatGoalStatus.RUNNING:
                 raise ConflictError("only a running goal can be paused")
@@ -2052,10 +2061,22 @@ def sent_back_instruction(resume_instruction: str, reason: str | None) -> str:
     )
 
 
+def saved_goal_dispatch(goal: ChatGoal) -> tuple[float, str] | None:
+    """Read the durable start or resume intent written with the goal."""
+    saved = goal.metadata.get(GOAL_RESUME_DISPATCH)
+    if isinstance(saved, dict):
+        requested_at = saved.get("requested_at")
+        instruction = saved.get("instruction")
+        if isinstance(requested_at, (int, float)) and isinstance(instruction, str):
+            return requested_at, instruction
+    return None
+
+
 def goals_router(
     store: NebulaStore,
     *,
     goal_dispatcher: Callable[[str, str], Awaitable[str | None]] | None = None,
+    schedule_provider_goal: Callable[[ChatGoal], None] | None = None,
     harness_runtime: HarnessRuntimeService | None = None,
     skill_snapshot_resolver: (
         MaybeAsync[
@@ -2120,7 +2141,17 @@ def goals_router(
             body.action == "resume"
             and (await service.get(session_id)).awaiting_completion_review
         )
-        updated = await service.write(session_id, body)
+        defer = False
+        if schedule_provider_goal is not None and body.action == "start":
+            with store.database.read_only():
+                session = await store.get(ChatSession, session_id)
+            defer = session.backend == ChatBackend.PROVIDER
+        updated = await service.write(session_id, body, defer_start=defer)
+        if schedule_provider_goal is not None and body.action == "resume":
+            # The resume itself may have settled a pending backend switch.
+            with store.database.read_only():
+                session = await store.get(ChatSession, session_id)
+            defer = session.backend == ChatBackend.PROVIDER
         if body.action in {"resume", "cancel", "complete"}:
             # The operator decided on a refused goal: close its review request
             # (closing it never resumes the goal).
@@ -2128,6 +2159,9 @@ def goals_router(
 
             await close_model_refusal_request(store, session_id, action=body.action)
         if goal_dispatcher is not None and body.action in {"start", "resume"}:
+            if defer and schedule_provider_goal is not None:
+                schedule_provider_goal(updated)
+                return updated
             instruction = (
                 GOAL_START_INSTRUCTION
                 if body.action == "start"

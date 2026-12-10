@@ -12,7 +12,8 @@ async def save_host_wait(
     store: NebulaStore, model: type[Entity], identity: str, reason: str | None
 ) -> None:
     for attempt in range(3):
-        current = await store.get(model, identity)
+        with store.database.read_only():
+            current = await store.get(model, identity)
         if getattr(current, "status", None) != "queued":
             return
         changes: dict[str, Any]
