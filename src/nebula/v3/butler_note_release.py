@@ -22,9 +22,9 @@ note may now carry a machine-checkable ``release_condition``:
 Conditions are validated when the note is written and kept in the goal's
 metadata under ``NOTE_RELEASES_KEY``. Core evaluates them whenever it
 assembles a goal turn's notes (``retire_released_notes``) and on Butler's
-periodic tick; a satisfied note is marked retired with its reason and time,
-never deleted, and stops being delivered (``chat_goal_addenda``). Its
-retirement is recorded as a guidance change, so a running turn hears it.
+periodic tick. When a condition holds, Core records the retirement reason
+and time and moves the note to the bounded archive in the same save. The
+note stops being delivered, and a running turn hears the guidance change.
 
 A Butler note whose text gates work (stop, halt, do not proceed, wait for
 the operator, make no tool calls) must carry a release condition; without
@@ -44,8 +44,11 @@ from typing import Any, Callable, Iterable, Mapping
 from .butler_supervisor_policy import SupervisorPolicy, load_policy, write_audit
 from .chat_goal_addenda import (
     NOTE_RELEASES_KEY,
+    PRUNED_NOTES_KEY,
+    archive_retired_notes,
     describe_note_release,
     guidance_change_fields,
+    retired_note_ids,
 )
 from .chat_goals import GoalNoteCreate
 from .diagnostics import record_caught_exception
@@ -383,6 +386,15 @@ async def evaluate_release(
                 and later.created_at > note.created_at
             ):
                 return f"superseded by a later {note.author} note"
+        archive = goal.metadata.get(PRUNED_NOTES_KEY)
+        if isinstance(archive, list):
+            for later in archive:
+                if (
+                    isinstance(later, dict)
+                    and later.get("author") == note.author
+                    and _parse_time(later.get("created_at")) > note.created_at
+                ):
+                    return f"superseded by a later {note.author} note"
         return None
     return None
 
@@ -428,7 +440,9 @@ async def retire_released_notes(
             if reason:
                 satisfied[note_id] = reason
         if not satisfied:
-            return goal
+            retired = retired_note_ids(goal)
+            if not any(note.id in retired for note in goal.supervisor_notes):
+                return goal
         stamp = now.isoformat()
 
         def plan(current: ChatGoal) -> dict[str, Any] | None:
@@ -443,7 +457,9 @@ async def retire_released_notes(
                 if (
                     not isinstance(entry, dict)
                     or entry.get("retired_at")
+                    or entry.get("condition") != releases[note_id]["condition"]
                     or note_id not in texts
+                    or current.status in _TERMINAL_GOAL
                 ):
                     continue
                 updated[note_id] = {
@@ -452,12 +468,25 @@ async def retire_released_notes(
                     "retired_reason": reason,
                 }
                 summaries.append(describe_note_release(texts[note_id], reason))
-            if not summaries:
+            notes, metadata = archive_retired_notes(
+                current.model_copy(
+                    update={
+                        "metadata": {**current.metadata, NOTE_RELEASES_KEY: updated}
+                    }
+                ),
+                now=now,
+            )
+            if metadata is None:
                 return None
             return {
-                "metadata": {**current.metadata, NOTE_RELEASES_KEY: updated},
-                **guidance_change_fields(
-                    current, "\n\n".join(summaries), author="core"
+                "metadata": metadata,
+                "supervisor_notes": notes,
+                **(
+                    guidance_change_fields(
+                        current, "\n\n".join(summaries), author="core"
+                    )
+                    if summaries
+                    else {}
                 ),
             }
 
@@ -493,24 +522,13 @@ async def sweep_note_releases(
         ):
             if not isinstance(goal.metadata.get(NOTE_RELEASES_KEY), dict):
                 continue
-            before = _retired(goal)
-            after = _retired(await retire_released_notes(store, goal, now=now))
+            before = retired_note_ids(goal)
+            after = retired_note_ids(await retire_released_notes(store, goal, now=now))
             for note_id in sorted(after - before):
                 retired.append(
                     {"project_id": project_id, "goal_id": goal.id, "note_id": note_id}
                 )
     return retired
-
-
-def _retired(goal: ChatGoal) -> set[str]:
-    releases = goal.metadata.get(NOTE_RELEASES_KEY)
-    if not isinstance(releases, dict):
-        return set()
-    return {
-        key
-        for key, entry in releases.items()
-        if isinstance(entry, dict) and entry.get("retired_at")
-    }
 
 
 async def attach_release_condition(

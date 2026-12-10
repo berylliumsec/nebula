@@ -3836,14 +3836,13 @@ and are not the operator's words."""
 
 
 GOAL_SUPERVISOR_NOTE_LIMIT = 50
-"""Notes one goal keeps. Adding one more is refused, never silently dropped."""
+"""Maximum active supervisor notes per goal, including reserved review slots."""
 GOAL_SUPERVISOR_NOTE_RESERVE = 2
 """Slots under the limit that only Core-delivered independent-review verdicts
 may use, so a list filled by ordinary guidance cannot stop a verdict from
 reaching the goal."""
 GOAL_PRUNED_NOTE_ARCHIVE_LIMIT = 50
-"""Retired notes a goal keeps in ``metadata.pruned_supervisor_notes`` after
-they were pruned from the list to make room; the oldest leave first."""
+"""Retired notes a goal keeps in ``metadata.pruned_supervisor_notes``."""
 GOAL_SUPERVISOR_NOTE_CHARACTERS = 4_000
 GOAL_GUIDANCE_CHANGE_LIMIT = 20
 """Recent guidance changes a goal keeps for delivery into its running turn."""

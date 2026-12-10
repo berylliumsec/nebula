@@ -176,7 +176,7 @@ async def test_notes_append_render_and_refuse_past_the_cap(tmp_path):
         await goals.add_note("session", GoalNoteCreate(text="too late"))
 
 
-async def test_a_full_list_prunes_retired_notes_but_never_active_ones(tmp_path):
+async def test_add_note_archives_legacy_retired_notes_but_keeps_active_ones(tmp_path):
     store = await _setup(tmp_path)
     goals = ChatGoalService(store)
     await _running(goals)
@@ -203,35 +203,23 @@ async def test_a_full_list_prunes_retired_notes_but_never_active_ones(tmp_path):
         expected_revision=goal.revision,
     )
 
-    # Retired notes no longer count: the next note prunes the oldest one.
     result = await goals.add_note("session", GoalNoteCreate(text="new guidance"))
-    assert result.pruned_note_ids == [ids[1]]
+    assert result.pruned_note_ids == sorted(retired)
     goal = result.goal
-    assert len(goal.supervisor_notes) == ordinary
+    assert len(goal.supervisor_notes) == ordinary - 2
     assert goal.supervisor_notes[-1].text == "new guidance"
     assert goal.guidance_changes[-1].note_id == result.note_id
-    [archived] = goal.metadata[PRUNED_NOTES_KEY]
-    assert archived["id"] == ids[1] and archived["text"] == "note 1"
-    assert archived["pruned_at"]
+    archive = goal.metadata[PRUNED_NOTES_KEY]
+    assert [entry["id"] for entry in archive] == [ids[1], ids[3], ids[7]]
+    assert archive[0]["text"] == "note 1"
+    assert archive[0]["pruned_at"]
 
-    # A review verdict prunes nothing while a reserved slot is free.
     verdict = await goals.add_note(
         "session",
         GoalNoteCreate(text="REJECT", author="butler", purpose="independent_review"),
     )
     assert verdict.pruned_note_ids == []
-
-    # Two retired notes remain. Guidance cannot use the verdict's reserved
-    # slot, so the next note prunes both; then active notes alone fill the
-    # list and the next note is refused.
-    pruned = await goals.add_note("session", GoalNoteCreate(text="a"))
-    assert pruned.pruned_note_ids == sorted([ids[3], ids[7]])
-    goal = pruned.goal
-    assert [entry["id"] for entry in goal.metadata[PRUNED_NOTES_KEY]] == [
-        ids[1],
-        ids[3],
-        ids[7],
-    ]
+    goal = (await goals.add_note("session", GoalNoteCreate(text="a"))).goal
     assert len(active_supervisor_notes(goal)) == len(goal.supervisor_notes)
     before = [note.id for note in goal.supervisor_notes]
     with pytest.raises(ConflictError, match="active supervisor notes"):

@@ -1972,6 +1972,7 @@ export interface ChatGoal {
   executionWaiting?: { reason: "starting" | "held" | "closing"; detail: string };
   /** Guidance added while the goal runs, oldest first. */
   supervisorNotes?: GoalSupervisorNote[];
+  archivedSupervisorNotes?: GoalSupervisorNote[];
   revision: number;
 }
 
