@@ -9,7 +9,8 @@ import {localNetworkIpv4, startRealCore, stopRealCore} from "./fixtures/real-cor
 const playwrightRequest = keyedCoreRequests(request);
 
 test("release core smoke pairs, creates a project, and retains one answer", async ({ page }) => {
-  test.setTimeout(90_000);
+  // A cold installed Core verifies and retains its runtime before the browser journey.
+  test.setTimeout(120_000);
   const commit = process.env.NEBULA_RELEASE_COMMIT ?? spawnSync("git", ["rev-parse", "HEAD"], {encoding: "utf8"}).stdout.trim();
   expect(commit).toMatch(/^[0-9a-f]{40}$/);
   const core = await startRealCore({
