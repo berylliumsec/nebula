@@ -356,6 +356,15 @@ test("assistant upgrade Send now interrupts Butler in a Butler mode thread on pr
     const api = await playwrightRequest.newContext({baseURL: `${core.origin}/api/v1/`, extraHTTPHeaders: {Authorization: `Bearer ${core.token}`}});
     try {
       await waitForCoreApi(api, 90_000);
+      // The local model stub controls when Butler waits in this disposable Core.
+      // Keep ambient CPU usage from holding the fixture's first turn instead.
+      const pressureResponse = await api.get("host-pressure");
+      expect(pressureResponse.ok(), await pressureResponse.text()).toBe(true);
+      const pressure = await pressureResponse.json() as {host_id: string; revision: number; saved_thresholds: Record<string, number>};
+      const fixturePressure = await coreMutation(api, "put", "host-pressure", {
+        host_id: pressure.host_id, expected_revision: pressure.revision, thresholds: {...pressure.saved_thresholds, cpu: 1},
+      });
+      expect(fixturePressure.ok(), await fixturePressure.text()).toBe(true);
       const projectResponse = await coreMutation(api, "post", "engagements", {name: "Send now fixture", status: "active", metadata: {}});
       expect(projectResponse.ok(), await projectResponse.text()).toBe(true);
       const projectId = (await projectResponse.json() as {id: string}).id;
