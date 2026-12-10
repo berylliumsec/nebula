@@ -2,12 +2,47 @@
 
 import json
 import os
+import sys
+from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from typer.testing import CliRunner
 
 from nebula.v3 import runtime_launcher as launcher
 from nebula.v3.cli import app
+
+
+def test_appimage_finds_the_verified_runtime_outside_linuxdeploy_library_paths(
+    tmp_path, monkeypatch
+):
+    config = json.loads(
+        (
+            Path(__file__).resolve().parents[2] / "ui/src-tauri/tauri.direct.conf.json"
+        ).read_text()
+    )["bundle"]
+    package_path = "usr/share/Nebula/nebula-runtime"
+    assert config["resources"] == dict.fromkeys(
+        f"resources/{name}"
+        for name in ("nebula-runtime", "notebook-runtime", "playwright-browsers")
+    )
+    assert config["linux"]["appimage"]["files"][f"/{package_path}"] == (
+        "resources/nebula-runtime"
+    )
+
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "usr/bin/nebula-core"))
+    monkeypatch.setenv(
+        "NEBULA_RUNTIME_BUNDLE", str(tmp_path / "usr/lib/Nebula/nebula-runtime")
+    )
+    bundle = tmp_path / package_path
+    bundle.mkdir(parents=True)
+    (bundle / launcher.MANIFEST_NAME).touch()
+    digest = "a" * 64
+    (bundle / "nebula-runtime.sha256").write_text(digest)
+
+    with patch.object(launcher.ReleaseStore, "verify") as verify:
+        assert launcher.packaged_bundle() == (bundle, digest)
+    verify.assert_called_once_with(bundle, expected_manifest_sha256=digest)
 
 
 def test_token_is_durable_and_rejects_replacement(tmp_path):

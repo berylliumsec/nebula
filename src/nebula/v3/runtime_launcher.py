@@ -169,6 +169,8 @@ def packaged_bundle() -> tuple[Path, str] | None:
         executable.parent.parent,
         executable.parent / "nebula-runtime",
         executable.parent.parent / "lib/Nebula/nebula-runtime",
+        # AppImage keeps the verified runtime outside linuxdeploy's ELF scan.
+        executable.parent.parent / "share/Nebula/nebula-runtime",
     ]
     if getattr(sys, "frozen", False):
         frozen_root = getattr(sys, "_MEIPASS", None)

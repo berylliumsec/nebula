@@ -205,19 +205,12 @@ def release_driver(tmp_path, monkeypatch):
         calls.append((args, _kwargs))
         if state.get("error_predicate", lambda _args: False)(args):
             raise RuntimeError("simulated uncertain command failure")
-        if (
-            args[:3] == ("git", "ls-remote", "--tags")
-            and args[-1] == "refs/tags/nebula-v3.0.0"
-            and state.get("existing_tag")
+        if args[:4] == ("git", "ls-remote", "--tags", "--refs") and state.get(
+            "existing_tag"
         ):
-            return "c" * 40
-        if (
-            args[:3] == ("gh", "release", "view")
-            and "--json" not in args
-            and args[3] == "nebula-v3.0.0"
-            and state.get("existing_release")
-        ):
-            return "existing release"
+            return f"{'c' * 40}\trefs/tags/nebula-v3.0.0"
+        if args[:3] == ("gh", "api", "--paginate") and state.get("existing_release"):
+            return "nebula-v3.0.0"
         if args[:3] == ("git", "diff", "--name-only") and state.get("workflow_change"):
             return ".github/workflows/nebula3-release.yml"
         if args == ("git", "rev-parse", "HEAD"):
@@ -466,6 +459,24 @@ def test_reserved_version_advances_without_reusing_immutable_tag(
         for command in release_driver.commands
     )
     release_driver.assets.assert_called_once_with(101, "3.0.1")
+
+
+def test_version_selection_skips_more_than_twenty_reserved_tags():
+    tags = {f"nebula-v3.0.{patch}" for patch in range(47, 67)}
+
+    remote_tags = "\n".join(f"{'c' * 40}\trefs/tags/{tag}" for tag in sorted(tags))
+
+    with patch.object(daily, "run", side_effect=[remote_tags, ""]) as command:
+        assert daily.available_stable_version("nebula-v3.0.46") == "3.0.67"
+    assert command.call_count == 2
+    assert command.call_args_list[0].args == (
+        "git",
+        "ls-remote",
+        "--tags",
+        "--refs",
+        "origin",
+        "refs/tags/nebula-v3.*",
+    )
 
 
 def test_main_advancing_during_preparation_prevents_publication(release_driver):
