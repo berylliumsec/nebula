@@ -1187,6 +1187,7 @@ export function ButlerModePage() {
       }
       throw new Error(`${result?.error ?? "Core could not confirm the edited message was sent."} Retry to check and finish sending it.`);
     } catch (caught) {
+      logCaughtDiagnostic("interface.butler_mode.message_edit_failed", "Butler mode could not edit and resend a message.", caught, "butler_mode");
       setMessageEdit({ ...edit, busy: false, error: caught instanceof Error ? caught.message : "Core could not edit this message." });
     }
   };
