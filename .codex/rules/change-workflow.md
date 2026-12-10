@@ -16,6 +16,14 @@ them where you find them. Containment belongs in Mercury. See the
 
 ## Validate an operator-facing change
 
+Exercise the changed workflow with representative synthetic data. Reuse a
+local seeded fake-Core preview for UI checks when it serves the candidate
+bundle and its fixtures cover the scenario. Use a dedicated fixture or an
+allocated test scope for changes that write data. If the preview serves an
+older build, launch an isolated fixture for the candidate. Record the fixture
+type and seeded scenario with the validation results. Use the seeded candidate
+Core below to verify server behavior, durable state, pairing, and LAN behavior.
+
 For each new feature or fix that changes a workflow reachable through Nebula,
 start a disposable Nebula Core instance bound to a non-loopback LAN address on an
 available port. Give it an isolated temporary data directory and seed it only
