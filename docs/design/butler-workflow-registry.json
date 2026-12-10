@@ -190,9 +190,11 @@
     },
     {
       "id": "chat.rewind",
-      "entry_point": "Edit a saved user message in its existing conversation",
+      "entry_point": "Edit a saved user message in Workbench or a parallel Butler thread",
       "ui_calls": [
-        "ui/src/pages/SessionsPage.tsx::rewindChatSession"
+        "ui/src/pages/SessionsPage.tsx::rewindChatSession",
+        "ui/src/pages/ButlerModePage.tsx::getChatSession",
+        "ui/src/pages/ButlerModePage.tsx::rewindChatSession"
       ],
       "core_owner": "ChatService, replaced messages, and harness rewind",
       "butler": {
@@ -5743,8 +5745,12 @@
       "count": 1
     },
     {
+      "key": "ui/src/pages/ButlerModePage.tsx::getChatSession",
+      "count": 1
+    },
+    {
       "key": "ui/src/pages/ButlerModePage.tsx::getControlAssistantSession",
-      "count": 2
+      "count": 3
     },
     {
       "key": "ui/src/pages/ButlerModePage.tsx::getOrCreateControlAssistantSession",
@@ -5756,6 +5762,10 @@
     },
     {
       "key": "ui/src/pages/ButlerModePage.tsx::listChatMessages",
+      "count": 1
+    },
+    {
+      "key": "ui/src/pages/ButlerModePage.tsx::rewindChatSession",
       "count": 1
     },
     {

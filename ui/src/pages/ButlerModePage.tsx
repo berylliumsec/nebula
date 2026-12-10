@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
-import { ArrowDown, ArrowLeft, ArrowUp, Cpu, Check, ChevronDown, ChevronUp, Columns3, Square, ChevronRight, ExternalLink, Archive, Trash2, ListTodo, MoreHorizontal, PanelLeft, PanelRight, Pause, Play, Plus, Search, SlidersHorizontal, Workflow, Send, X } from "lucide-react";
+import { ArrowDown, ArrowLeft, ArrowUp, Cpu, Check, ChevronDown, ChevronUp, Columns3, Square, ChevronRight, ExternalLink, Archive, Trash2, ListTodo, MoreHorizontal, PanelLeft, PanelRight, Pause, Pencil, Play, Plus, Search, SlidersHorizontal, Workflow, Send, X } from "lucide-react";
 import type { ApiClient } from "../api/client";
 import { butlerCaseStage } from "../butlerStage";
 import { chatStageName } from "./workStages";
@@ -47,6 +47,15 @@ const ButlerCheckIns = lazy(() => import("../components/ButlerCheckIns").then((m
 const ButlerChatPopup = lazy(() => import("./ButlerChatPopup").then((module) => ({ default: module.ButlerChatPopup })));
 
 type Approval = Awaited<ReturnType<ApiClient["getApproval"]>>;
+type ThreadMessageEdit = {
+  message: PersistedChatMessage;
+  originalIds: string[];
+  text: string;
+  prefix: string;
+  request?: ReturnType<typeof butlerThreadRequest>;
+  busy: boolean;
+  error?: string;
+};
 type LiveTurn = { prompt: string; text: string; browserAction?: boolean; error?: string; done?: boolean };
 
 const GROUPING_KEY = "nebula.butler-mode.grouping";
@@ -211,6 +220,9 @@ export function ButlerModePage() {
   // Goal chats Butler proposed or started in a thread on this device; the board keeps them durably.
   const [threadProposals, setThreadProposals] = useState<Record<string, GoalChatProposal[]>>({});
   const [draft, setDraft] = useState("");
+  const [messageEdit, setMessageEdit] = useState<ThreadMessageEdit>();
+  const messageReads = useRef(new Map<string, object>());
+  const editTrigger = useRef<HTMLButtonElement>(null);
   const [target, setTarget] = useState<"new" | "reply">("new");
   // The goals attached to the unsent question, in the order they were added; this tab keeps them across a reload.
   const [about, setAbout] = useState<ButlerBoardItem[]>(readAskTray);
@@ -334,13 +346,20 @@ export function ButlerModePage() {
 
   const loadMessages = useCallback(async (sessionId: string) => {
     if (!api) return;
+    const read = {};
+    messageReads.current.set(sessionId, read);
     try {
-      const saved = await api.listChatMessages(sessionId);
-      setMessages((current) => ({ ...current, [sessionId]: saved.filter((item) => item.role === "user" || item.role === "assistant") }));
+      const saved = (await api.listChatMessages(sessionId)).filter((item) => item.role === "user" || item.role === "assistant");
+      if (messageReads.current.get(sessionId) !== read) return;
+      setMessages((current) => ({ ...current, [sessionId]: saved }));
       setThreadError((current) => { const next = { ...current }; delete next[sessionId]; return next; });
+      return saved;
     } catch (caught) {
+      if (messageReads.current.get(sessionId) !== read) return;
       void logCaughtDiagnostic("interface.butler_mode.thread_read_failed", "Butler mode could not read a thread.", caught, "butler_mode");
       setThreadError((current) => ({ ...current, [sessionId]: caught instanceof Error ? caught.message : "Core could not read this thread." }));
+    } finally {
+      if (messageReads.current.get(sessionId) === read) messageReads.current.delete(sessionId);
     }
   }, [api]);
 
@@ -526,7 +545,7 @@ export function ButlerModePage() {
     }
   };
   const runningThreads = threads.filter((item) => item.state === "working").length;
-  const threadRunning = (thread: ButlerThread) => thread.state === "working" || streams.current.has(thread.sessionId) || Boolean(live[thread.sessionId] && !live[thread.sessionId].error);
+  const threadRunning = (thread: ButlerThread) => (messageEdit?.busy && messageEdit.message.sessionId === thread.sessionId) || thread.state === "working" || streams.current.has(thread.sessionId) || Boolean(live[thread.sessionId] && !live[thread.sessionId].error);
   const pickableThreads = threads.filter((thread) => !threadRunning(thread));
   const pickedThreads = pickableThreads.filter((thread) => threadPicks.has(thread.sessionId));
   const allThreadsPicked = pickableThreads.length > 0 && pickedThreads.length === pickableThreads.length;
@@ -1061,14 +1080,18 @@ export function ButlerModePage() {
     });
   }, [board]);
 
-  const runTurn = async (projectId: string, sessionId: string, prompt: string, content: string, runtime: Extract<ReturnType<typeof butlerThreadRuntime>, { ok: true }>) => {
+  const runTurn = async (request: ReturnType<typeof butlerThreadRequest>, prompt: string) => {
     if (!api) return;
+    const { sessionId } = request;
     const controller = new AbortController();
     streams.current.set(sessionId, controller);
     setLive((current) => ({ ...current, [sessionId]: { prompt, text: "" } }));
     threadsPoll.current?.poke();
+    let completed = false;
+    let error: string | undefined;
+    let saved: PersistedChatMessage[] | undefined;
     try {
-      await api.streamChat(butlerThreadRequest(projectId, sessionId, runtime, harnesses, content), (event: ChatStreamEvent) => {
+      await api.streamChat(request, (event: ChatStreamEvent) => {
         setActivity((current) => { const next = activityFromEvent(current[sessionId], event); return next === current[sessionId] || !next ? current : { ...current, [sessionId]: next }; });
         setLiveWork((current) => { const next = butlerLiveWork(current[sessionId], event); return next === current[sessionId] || !next ? current : { ...current, [sessionId]: next }; });
         if (event.type === "delta" || event.type === "message_delta") {
@@ -1084,14 +1107,16 @@ export function ButlerModePage() {
           setLive((current) => current[sessionId] ? { ...current, [sessionId]: { ...current[sessionId], browserAction: true } } : current);
         }
       }, controller.signal);
+      completed = true;
       setLive((current) => current[sessionId] ? { ...current, [sessionId]: { ...current[sessionId], done: true } } : current);
     } catch (caught) {
       if (controller.signal.aborted) return;
       void logCaughtDiagnostic("interface.butler_mode.turn_failed", "A Butler mode thread could not finish its response.", caught, "butler_mode");
-      setLive((current) => ({ ...current, [sessionId]: { ...(current[sessionId] ?? { prompt, text: "" }), error: `${caught instanceof Error ? caught.message : "Butler's response failed."} The thread keeps what Core saved; reopen it to check before retrying.` } }));
+      error = caught instanceof Error ? caught.message : "Butler's response failed.";
+      setLive((current) => ({ ...current, [sessionId]: { ...(current[sessionId] ?? { prompt, text: "" }), error: `${error} The thread keeps what Core saved; reopen it to check before retrying.` } }));
     } finally {
+      saved = await loadMessages(sessionId);
       streams.current.delete(sessionId);
-      await loadMessages(sessionId);
       // The saved answer carries the finished steps.
       setActivity((current) => { if (!current[sessionId]) return current; const next = { ...current }; delete next[sessionId]; return next; });
       setLiveWork((current) => { if (!current[sessionId]) return current; const next = { ...current }; delete next[sessionId]; return next; });
@@ -1099,6 +1124,7 @@ export function ButlerModePage() {
       threadsEtag.current = undefined;
       threadsPoll.current?.poke();
     }
+    return { completed, saved, error };
   };
 
   /**
@@ -1110,6 +1136,59 @@ export function ButlerModePage() {
   const readThreadRuntime = async (sessionId: string | undefined) => {
     const config = sessionId && api ? (await api.getChatAssistantConfig(sessionId)).settings : undefined;
     return butlerThreadRuntime(config, providers, harnesses);
+  };
+
+  const resendMessage = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!api || !messageEdit || messageEdit.busy || starting || !openThreadSummary || openThreadSummary.state !== "idle" || threadRunning(openThreadSummary)) return;
+    const { sessionId, project } = openThreadSummary;
+    if (sessionId !== messageEdit.message.sessionId) return;
+    const prompt = messageEdit.text.trim();
+    if (!prompt) return;
+    const content = messageEdit.prefix + prompt;
+    let edit: ThreadMessageEdit = { ...messageEdit, busy: true, error: undefined };
+    setMessageEdit(edit);
+    const replacementSaved = (items: PersistedChatMessage[]) => items.some((item) =>
+      item.role === "user" && item.sequence > edit.message.sequence && item.content === content);
+    try {
+      let request = edit.request;
+      if (!request) {
+        const unsaved = bridge?.unsavedSettings;
+        if (unsaved?.projectId === project.id) throw new Error(butlerUnsavedSettingsMessage(unsaved.savedModel));
+        const current = await api.getControlAssistantSession(project.id);
+        const runtime = await readThreadRuntime(current?.id);
+        if (!runtime.ok) throw new Error(runtime.error);
+        const session = await api.getChatSession(sessionId);
+        const saved = await loadMessages(sessionId);
+        const ids = saved?.map((item) => item.id);
+        if (!ids) throw new Error("Core could not confirm the saved conversation. Try again when it reconnects.");
+        if (ids.length !== edit.originalIds.length || ids.some((id, index) => id !== edit.originalIds[index])) {
+          throw new Error("This thread changed. Cancel and reopen the message to edit the current conversation.");
+        }
+        const rewound = await api.rewindChatSession(sessionId, edit.message.id, session.revision);
+        messageReads.current.delete(sessionId);
+        setMessages((existing) => ({ ...existing, [sessionId]: rewound.messages.filter((item) => item.role === "user" || item.role === "assistant") }));
+        setThreadProposals((existing) => ({ ...existing, [sessionId]: [] }));
+        request = butlerThreadRequest(project.id, sessionId, runtime, harnesses, content);
+        edit = { ...edit, request };
+        setMessageEdit(edit);
+      } else {
+        const saved = await loadMessages(sessionId);
+        if (!saved) throw new Error("Core could not confirm the saved conversation. Try again when it reconnects.");
+        if (replacementSaved(saved)) { setMessageEdit(undefined); return; }
+        if (saved.some((item) => item.sequence >= edit.message.sequence)) {
+          throw new Error("This thread has new messages. Copy your edit and cancel to review the conversation.");
+        }
+      }
+      const result = await runTurn(request, prompt);
+      if (result?.completed || (result?.saved && replacementSaved(result.saved))) {
+        setMessageEdit(undefined);
+        return;
+      }
+      throw new Error(`${result?.error ?? "Core could not confirm the edited message was sent."} Retry to check and finish sending it.`);
+    } catch (caught) {
+      setMessageEdit({ ...edit, busy: false, error: caught instanceof Error ? caught.message : "Core could not edit this message." });
+    }
   };
 
   const queueReply = async (thread: ButlerThread, prompt: string, interrupt: boolean) => {
@@ -1152,6 +1231,7 @@ export function ButlerModePage() {
     // Goals from several projects always start one thread in each.
     if (askTrayProjects(about).length > 1) { await sendAcrossProjects(prompt); return; }
     const replyThread = target === "reply" ? openThreadSummary : undefined;
+    if (replyThread?.sessionId === messageEdit?.message.sessionId && messageEdit?.busy) return;
     if (target === "reply" && !replyThread) { setComposerError("Choose a thread to reply to, or start a new thread."); return; }
     const unsaved = bridge?.unsavedSettings;
     if (unsaved && unsaved.projectId === (replyThread?.project.id ?? newThreadProject ?? engagement?.id)) { setComposerError(butlerUnsavedSettingsMessage(unsaved.savedModel)); return; }
@@ -1191,7 +1271,7 @@ export function ButlerModePage() {
         setTarget("new");
         setStartedWaitsFor(sessionId);
       }
-      void runTurn(projectId, sessionId, prompt, content, runtime);
+      void runTurn(butlerThreadRequest(projectId, sessionId, runtime, harnesses, content), prompt);
     } catch (caught) {
       void logCaughtDiagnostic("interface.butler_mode.thread_start_failed", "Butler mode could not start a thread.", caught, "butler_mode");
       if (!sent) restore(`${caught instanceof Error ? caught.message : "Core could not start the thread."} Your message is back in the box; retry when Core answers.`);
@@ -1243,7 +1323,8 @@ export function ButlerModePage() {
         setStartedWaitsFor(started[0].sessionId);
         for (const entry of started) {
           const siblings = started.filter((other) => other !== entry).map((other) => ({ projectName: other.project.name, threadId: other.sessionId }));
-          void runTurn(entry.project.id, entry.sessionId, prompt, butlerQuestionAboutGoals(entry.goals, withSelectedContext(prompt, sentDrafts), siblings), entry.runtime);
+          const content = butlerQuestionAboutGoals(entry.goals, withSelectedContext(prompt, sentDrafts), siblings);
+          void runTurn(butlerThreadRequest(entry.project.id, entry.sessionId, entry.runtime, harnesses, content), prompt);
         }
       }
       if (failed.length) {
@@ -1502,6 +1583,29 @@ export function ButlerModePage() {
     }
   };
   const threadMessages = openThreadId ? messages[openThreadId] ?? [] : [];
+  const openEdit = messageEdit?.message.sessionId === openThreadId ? messageEdit : undefined;
+  const canEditMessage = Boolean(api && openThreadSummary?.state === "idle" && !openAnswering && !starting && !threadAction?.busy && !bulkBusy);
+  const cancelMessageEdit = () => {
+    setMessageEdit(undefined);
+    requestAnimationFrame(() => (editTrigger.current?.isConnected ? editTrigger.current : composerRef.current)?.focus());
+  };
+  const messageEditor = openEdit && <form className={styles.messageEditor} onSubmit={resendMessage}>
+    <textarea autoFocus rows={3} aria-label="Edit message" value={openEdit.text} readOnly={openEdit.busy || Boolean(openEdit.request)}
+      onChange={(event) => setMessageEdit({ ...openEdit, text: event.target.value })}
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && !openEdit.busy) { event.preventDefault(); cancelMessageEdit(); }
+        if (isSendNowShortcut(event)) { event.preventDefault(); if (canEditMessage && !openEdit.busy) event.currentTarget.form?.requestSubmit(); }
+      }} />
+    {openEdit.error && <p className={styles.error} role="alert">{openEdit.error}</p>}
+    {!openEdit.request && <p className={styles.muted}>Sending replaces this message and removes the conversation after it.</p>}
+    <div className={styles.messageEditActions}>
+      <button type="button" className={styles.threadAction} disabled={openEdit.busy} onClick={cancelMessageEdit}>Cancel</button>
+      <button type="submit" className={styles.primary} disabled={!canEditMessage || openEdit.busy || !openEdit.text.trim()}>
+        {openEdit.busy ? "Sending…" : openEdit.request ? "Retry send" : "Send edited message"}
+      </button>
+    </div>
+  </form>;
+  const replyEditBusy = target === "reply" && openEdit?.busy;
   // A multi-project question names its other threads in the first message.
   const firstQuestion = threadMessages.find((message) => message.role === "user");
   const openSiblings = firstQuestion ? parseButlerQuestion(firstQuestion.content).siblings : [];
@@ -1519,7 +1623,7 @@ export function ButlerModePage() {
         {openThreadSummary && <span className={styles.muted}>{openThreadSummary.project.name}</span>}
       </div>
       {openThreadSummary && (() => {
-        const running = openThreadSummary.state === "working" || streams.current.has(openThreadSummary.sessionId) || Boolean(live[openThreadSummary.sessionId] && !live[openThreadSummary.sessionId].error);
+        const running = openEdit?.busy || openThreadSummary.state === "working" || streams.current.has(openThreadSummary.sessionId) || Boolean(live[openThreadSummary.sessionId] && !live[openThreadSummary.sessionId].error);
         const busy = threadAction?.sessionId === openThreadSummary.sessionId ? threadAction.busy : undefined;
         const why = running ? "Butler is still answering this thread. Wait for it to finish first." : undefined;
         return <span className={styles.threadActions}>
@@ -1544,11 +1648,23 @@ export function ButlerModePage() {
       {openThreadId && threadError[openThreadId] && <div className={styles.error} role="alert">{threadError[openThreadId]} <button type="button" className={styles.link} onClick={() => void loadMessages(openThreadId)}>Retry</button></div>}
       {threadMessages.map((message, index) => {
         return <div key={message.id ?? index} className={message.role === "user" ? styles.question : styles.answer}>
-          <Timestamp className={styles.messageTime} value={message.createdAt} />
+          <div className={message.role === "user" ? styles.questionHeader : undefined}>
+            <Timestamp className={styles.messageTime} value={message.createdAt} />
+            {message.role === "user" && <button type="button" className={styles.iconButton}
+              aria-label="Edit message" title={openAnswering ? "Wait for Butler to finish before editing" : "Edit message"}
+              disabled={!canEditMessage || Boolean(messageEdit)}
+              onClick={(event) => {
+                editTrigger.current = event.currentTarget;
+                const { prompt } = parseButlerQuestion(message.content);
+                setMessageEdit({ message, originalIds: threadMessages.map((item) => item.id), text: prompt, prefix: message.content.slice(0, message.content.length - prompt.length), busy: false });
+              }}><Pencil size={14} aria-hidden="true" /></button>}
+          </div>
           {message.role === "assistant" && <ButlerSavedWorkBlock title={`Butler's work for message ${index + 1}`} message={message} api={api} sessionId={openThreadId ?? undefined} />}
-          {message.role === "user" ? <ButlerQuestion content={message.content} onOpenGoal={openBrief} /> : <ButlerMarkdown content={butlerAnswerText(message)} />}
+          {message.role === "user" ? <ButlerQuestion content={message.content} onOpenGoal={openBrief} editing={openEdit?.message.id === message.id} /> : <ButlerMarkdown content={butlerAnswerText(message)} />}
+          {openEdit?.message.id === message.id && messageEditor}
         </div>;
       })}
+      {openEdit && !openEdit.busy && !threadMessages.some((message) => message.id === openEdit.message.id) && <div className={styles.editPanel}>{messageEditor}</div>}
       {pendingSend && (pendingSend.threadId ? pendingSend.threadId === openThreadId : !openThreadId) && <>
         <div className={styles.question}>{pendingSend.prompt}</div>
         <p className={styles.working}><i className={styles.dot} data-state="working" aria-hidden="true" /> Starting Butler’s response…</p>
@@ -1564,7 +1680,7 @@ export function ButlerModePage() {
       {openLive && (openLive.text ? <div className={styles.answer}><ButlerMarkdown content={openLive.text} /></div> : !openLive.error && !openActivity && !openLiveWork && <p className={styles.working}><i className={styles.dot} data-state="working" aria-hidden="true" /> Butler is working on this…</p>)}
       {openThreadId && threadProposals[openThreadId]?.map((proposal) => <ProposalCard key={proposal.sessionId} proposal={proposal} note={actionNote[proposal.sessionId]} actions={proposal.kind === "goal_chat_proposal" ? proposalActions(proposal.sessionId, proposal.title) : null} onOpenBrief={() => openBrief(proposal.sessionId)} />)}
       {openLive?.browserAction && <p className={styles.note}>Butler asked this device to finish a step in the browser (for example a picker or setting). Open the Butler panel to complete it there.</p>}
-      {openLive?.error && <div className={styles.error} role="alert">{openLive.error}</div>}
+      {openLive?.error && !openEdit?.request && <div className={styles.error} role="alert">{openLive.error}</div>}
       {openThreadSummary && !openLive && !openActivity && openThreadSummary.state !== "idle" && <p className={styles.working}><i className={styles.dot} data-state={openThreadSummary.state} aria-hidden="true" /> {openThreadSummary.state === "waiting" ? "Butler's answer is waiting for you. Open its conversation to approve or answer." : "Butler is working on this thread…"}</p>}
     </div>
     {awayFromLatest && <button type="button" className={styles.jumpLatest} aria-label="Jump to latest message" title="Jump to latest message" onClick={jumpToLatest}><ArrowDown size={16} aria-hidden="true" /></button>}
@@ -1590,11 +1706,11 @@ export function ButlerModePage() {
       {composerError && <div className={styles.error} role="alert">{composerError}</div>}
       <div className={styles.inputRow}>
         <textarea ref={composerRef} rows={2} value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={onComposerKey} aria-label="Message Butler" placeholder={replyQueues ? `Queue a reply, or ${sendNowShortcutLabel()} to send it now` : about.length > 1 ? "Ask Butler about these goals" : target === "reply" && openThreadSummary ? "Reply in this thread" : "Ask Butler anything — each question runs as its own thread"} />
-        {replyQueues && draft.trim() && <button type="button" className={styles.sendNow} aria-label="Send now" aria-keyshortcuts={sendNowShortcutLabel() === "⌘↵" ? "Meta+Enter" : "Control+Enter"} title={`Stop Butler's answer and send this now (${sendNowShortcutLabel()})`} disabled={starting || stopping || !api} onClick={() => void send(undefined, true)}><Send size={14} aria-hidden="true" /><span>Send now</span></button>}
+        {replyQueues && draft.trim() && <button type="button" className={styles.sendNow} aria-label="Send now" aria-keyshortcuts={sendNowShortcutLabel() === "⌘↵" ? "Meta+Enter" : "Control+Enter"} title={`Stop Butler's answer and send this now (${sendNowShortcutLabel()})`} disabled={starting || stopping || !api || replyEditBusy} onClick={() => void send(undefined, true)}><Send size={14} aria-hidden="true" /><span>Send now</span></button>}
         {showStop
           ? <button type="button" className={`${styles.send} ${styles.stop}`} aria-label="Stop response" title="Stop Butler's response in this thread" disabled={stopping || !api} onClick={() => void stopOpenThread()}><Square size={14} aria-hidden="true" /></button>
-          : replyQueues ? <button type="submit" className={styles.send} aria-label="Queue reply" title="Send after Butler's current answer (↵)" disabled={!draft.trim() || starting || !api}><ListTodo size={16} aria-hidden="true" /></button>
-          : <button type="submit" className={styles.send} aria-label={aboutProjects.length > 1 ? "Start threads" : target === "reply" && openThreadSummary ? "Send reply" : "Start thread"} title={aboutProjects.length > 1 ? "Start one thread in each project" : target === "reply" && openThreadSummary ? "Send reply" : "Start thread"} disabled={!draft.trim() || starting || !api}><ArrowUp size={16} aria-hidden="true" /></button>}
+          : replyQueues ? <button type="submit" className={styles.send} aria-label="Queue reply" title="Send after Butler's current answer (↵)" disabled={!draft.trim() || starting || !api || replyEditBusy}><ListTodo size={16} aria-hidden="true" /></button>
+          : <button type="submit" className={styles.send} aria-label={aboutProjects.length > 1 ? "Start threads" : target === "reply" && openThreadSummary ? "Send reply" : "Start thread"} title={aboutProjects.length > 1 ? "Start one thread in each project" : target === "reply" && openThreadSummary ? "Send reply" : "Start thread"} disabled={!draft.trim() || starting || !api || replyEditBusy}><ArrowUp size={16} aria-hidden="true" /></button>}
       </div>
       {aboutProjects.length > 1 ? <div className={styles.targets}>
         <button type="button" className={styles.target} aria-pressed="true">New threads</button>
@@ -1957,13 +2073,13 @@ function AskButlerButton({ asking, onClick }: { asking: boolean; onClick: () => 
 }
 
 /** A sent question: the goals it was about as chips (each opens its brief), then the operator's words. */
-function ButlerQuestion({ content, onOpenGoal }: { content: string; onOpenGoal: (sessionId: string) => void }) {
+function ButlerQuestion({ content, onOpenGoal, editing }: { content: string; onOpenGoal: (sessionId: string) => void; editing: boolean }) {
   const parsed = parseButlerQuestion(content);
-  if (!parsed.goals.length) return <>{content}</>;
+  if (!parsed.goals.length) return editing ? null : <>{content}</>;
   return <>
     <span className={styles.questionGoals} role="group" aria-label="Asked about">
       {parsed.goals.map((goal) => <button key={goal.sessionId} type="button" className={styles.questionGoal} title="Open this chat's brief" onClick={() => onOpenGoal(goal.sessionId)}>{goal.title}</button>)}
     </span>
-    {parsed.prompt}
+    {!editing && parsed.prompt}
   </>;
 }

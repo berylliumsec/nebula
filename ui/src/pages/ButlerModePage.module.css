@@ -434,6 +434,55 @@
   overflow-wrap: anywhere;
 }
 
+.questionHeader {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.questionHeader > .iconButton { flex: none; }
+.questionHeader > .iconButton:disabled { opacity: .5; cursor: default; }
+
+.editPanel {
+  align-self: flex-end;
+  width: min(100%, 28rem);
+}
+
+.messageEditor {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  width: min(100%, 28rem);
+  white-space: normal;
+}
+
+.question:has(.messageEditor) { width: min(85%, 28rem); }
+
+.messageEditor textarea {
+  width: 100%;
+  min-width: 0;
+  min-height: 5rem;
+  padding: 8px;
+  resize: vertical;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+
+.messageEditor p { margin: 0; }
+
+.messageEditActions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.messageEditActions > button { min-height: var(--touch-target); }
+
 .answer { overflow-wrap: anywhere; }
 
 .working {
