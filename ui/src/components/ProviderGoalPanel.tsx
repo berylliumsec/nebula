@@ -524,6 +524,13 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
         {!terminal && <button className="icon-button chat-goal-note-remove" type="button" aria-label="Remove note" title="Remove note" disabled={busy} onClick={() => void removeNote(note.id)}><X size={14} aria-hidden="true" /></button>}
       </li>)}</ol>
     </details>}
+    {!!goal.archivedSupervisorNotes?.length && <details className="chat-goal-notes">
+      <summary>Archived supervisor notes · {goal.archivedSupervisorNotes.length}</summary>
+      <ol>{goal.archivedSupervisorNotes.map(note => <li key={note.id}>
+        <p>{note.text}</p>
+        <small>{note.author === "butler" ? "Butler" : "You"}{note.createdAt ? ` · ${new Date(note.createdAt).toLocaleString()}` : ""}</small>
+      </li>)}</ol>
+    </details>}
     {noteStatus && <p role="status" className="chat-goal-note-status">{noteStatus}</p>}
     {!terminal && <div className="chat-goal-actions">
       {goal.status === "draft" && <button className="button primary" type="button" disabled={busy || settingsBusy} onClick={() => void act("start")}><CirclePlay size={14} /> Start</button>}

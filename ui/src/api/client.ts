@@ -20,6 +20,7 @@ import type {
   ChatCompletionRequest,
   ChatGoal,
   GoalNoteResult,
+  GoalSupervisorNote,
   ChatCompletionResponse,
   ChatSessionRenameRequest,
   ChatSessionActivity,
@@ -3671,6 +3672,22 @@ function mapGoalNoteResult(value: Record<string, any>): GoalNoteResult {
   };
 }
 
+function mapGoalNotes(value: unknown): GoalSupervisorNote[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item: unknown) => {
+    if (!item || typeof item !== "object") return [];
+    const note = item as Record<string, unknown>;
+    return typeof note.id === "string" && typeof note.text === "string"
+      ? [{
+        id: note.id,
+        text: note.text,
+        author: typeof note.author === "string" ? note.author : "operator",
+        createdAt: typeof note.created_at === "string" ? note.created_at : "",
+      }]
+      : [];
+  });
+}
+
 function mapChatGoal(value: Record<string, any>): ChatGoal {
   return {
     id: String(value.id),
@@ -3719,18 +3736,8 @@ function mapChatGoal(value: Record<string, any>): ChatGoal {
     handoffTargetSessionId: typeof value.metadata?.handoff_target_session_id === "string" ? value.metadata.handoff_target_session_id : undefined,
     handoffReason: typeof value.metadata?.handoff_reason === "string" ? value.metadata.handoff_reason : undefined,
     heldByProject: typeof value.metadata?.project_hold_id === "string",
-    supervisorNotes: Array.isArray(value.supervisor_notes) ? value.supervisor_notes.flatMap((item: unknown) => {
-      if (!item || typeof item !== "object") return [];
-      const note = item as Record<string, unknown>;
-      return typeof note.id === "string" && typeof note.text === "string"
-        ? [{
-          id: note.id,
-          text: note.text,
-          author: typeof note.author === "string" ? note.author : "operator",
-          createdAt: typeof note.created_at === "string" ? note.created_at : "",
-        }]
-        : [];
-    }) : [],
+    supervisorNotes: mapGoalNotes(value.supervisor_notes),
+    archivedSupervisorNotes: mapGoalNotes(value.metadata?.pruned_supervisor_notes),
     executionWaiting: value.execution && typeof value.execution.detail === "string" && ["starting", "held", "closing"].includes(value.execution.reason)
       ? { reason: value.execution.reason, detail: value.execution.detail }
       : undefined,
