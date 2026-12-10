@@ -309,10 +309,20 @@ function LiveContainerTerminal({
         // Hidden tab panels briefly have zero dimensions.
       }
     };
-    const frame = globalThis.requestAnimationFrame?.(fitTerminal);
-    const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(fitTerminal);
+    let frame: number | undefined;
+    const queueFit = () => {
+      if (frame !== undefined) return;
+      // Fitting writes xterm dimensions and can resize the observed host.
+      // Make those writes outside the ResizeObserver delivery.
+      frame = globalThis.requestAnimationFrame(() => {
+        frame = undefined;
+        fitTerminal();
+      });
+    };
+    queueFit();
+    const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(queueFit);
     observer?.observe(host);
-    globalThis.addEventListener("resize", fitTerminal);
+    globalThis.addEventListener("resize", queueFit);
     // Defer the one-use ticket so React StrictMode can discard its probe pass.
     const connectTimer = globalThis.setTimeout(() => socket.connect(), 0);
     return () => {
@@ -321,7 +331,7 @@ function LiveContainerTerminal({
       observer?.disconnect();
       host.removeEventListener("pointerdown", focusTerminal);
       globalThis.removeEventListener("focus", focusTerminal);
-      globalThis.removeEventListener("resize", fitTerminal);
+      globalThis.removeEventListener("resize", queueFit);
       input.dispose();
       resize.dispose();
       selectionBinding?.dispose();

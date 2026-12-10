@@ -40,6 +40,7 @@
   flex-direction: column;
   gap: 2px;
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .stage small,
@@ -247,6 +248,8 @@
     text-transform: uppercase;
   }
 
+  .picker select { min-height: var(--touch-target); }
+
   .picker select:first-child {
     flex-basis: 100%;
   }
@@ -255,6 +258,15 @@
 .reviewerRow {
   grid-template-columns: minmax(140px, 0.8fr) minmax(0, 2.6fr) minmax(0, 1fr);
 }
+
+.modelControls {
+  display: grid;
+  gap: 6px;
+}
+
+.modelControls > .add { justify-self: start; margin: 0; }
+.modelControls > .models,
+.modelControls > .cellLabel { margin: 0; }
 
 .reviewerRow > .cell:last-child {
   display: flex;

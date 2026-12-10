@@ -206,7 +206,12 @@ test("Butler independent reviewers save by Work stage on production LAN Core", a
       const section = page.locator("#butler-reviewer-models-settings");
       await expect(section.getByRole("button", { name: "Add a reviewer to Build" })).toBeVisible({ timeout: 30_000 });
       await expect(section.getByRole("button", { name: "Save reviewers" })).toBeDisabled();
-      await section.getByRole("button", { name: "Add a reviewer to Any stage" }).click();
+      const defaultRow = section.locator('[data-stage="Any stage"]');
+      const addReviewer = defaultRow.getByRole("button", { name: "Add a reviewer to Any stage" });
+      const empty = await defaultRow.getByText("Not set", { exact: true }).boundingBox();
+      const action = await addReviewer.boundingBox();
+      expect(empty && action && action.y >= empty.y + empty.height + 5).toBe(true);
+      await addReviewer.click();
       await section.getByRole("combobox", { name: "Any stage reviewer 1", exact: true }).selectOption(`provider|${first}|review-a`);
       await section.getByRole("button", { name: "Add a reviewer to Build" }).click();
       await section.getByRole("combobox", { name: "Build reviewer 1", exact: true }).selectOption(`provider|${second}|review-b`);

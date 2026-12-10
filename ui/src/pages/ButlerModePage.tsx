@@ -1514,14 +1514,16 @@ export function ButlerModePage() {
     <div className={styles.threadBar}>
       {compact && <button type="button" className={styles.iconButton} aria-label="Back to threads" title="Back to threads" onClick={() => openThread(undefined)}><ArrowLeft size={16} aria-hidden="true" /></button>}
       {railToggle}
-      <h2>{openThreadSummary?.title ?? "New thread"}</h2>
-      {openThreadSummary && <span className={styles.muted}>{openThreadSummary.project.name}</span>}
+      <div className={styles.threadIdentity}>
+        <h2>{openThreadSummary?.title ?? "New thread"}</h2>
+        {openThreadSummary && <span className={styles.muted}>{openThreadSummary.project.name}</span>}
+      </div>
       {openThreadSummary && (() => {
         const running = openThreadSummary.state === "working" || streams.current.has(openThreadSummary.sessionId) || Boolean(live[openThreadSummary.sessionId] && !live[openThreadSummary.sessionId].error);
         const busy = threadAction?.sessionId === openThreadSummary.sessionId ? threadAction.busy : undefined;
         const why = running ? "Butler is still answering this thread. Wait for it to finish first." : undefined;
         return <span className={styles.threadActions}>
-          <button type="button" className={styles.threadAction} disabled={running || Boolean(busy)} title={why ?? "Hide this thread from Butler mode; it stays in the project's archived chats"} onClick={() => void removeThread(openThreadSummary.sessionId, "archive")}>{busy === "archive" ? "Archiving…" : "Archive"}</button>
+          <button type="button" className={styles.iconButton} disabled={running || Boolean(busy)} aria-label="Archive" aria-busy={busy === "archive"} title={why ?? "Archive thread"} onClick={() => void removeThread(openThreadSummary.sessionId, "archive")}><Archive size={16} aria-hidden="true" /></button>
           <button type="button" className={`${styles.threadAction} ${styles.threadDelete}`} disabled={running || Boolean(busy)} title={why ?? "Delete this thread and its messages"} aria-expanded={confirmDelete === openThreadSummary.sessionId} onClick={() => setConfirmDelete(openThreadSummary.sessionId)}>Delete</button>
         </span>;
       })()}

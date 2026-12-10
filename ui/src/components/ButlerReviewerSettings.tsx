@@ -157,7 +157,7 @@ export function ButlerReviewerSettings({ api, previewMode = false }: { api?: Api
         <strong>{name}</strong>
         <small>{label === null ? "Default for every goal" : stage ? `${stage.goals} ${stage.goals === 1 ? "goal" : "goals"} · ${stage.projects} ${stage.projects === 1 ? "project" : "projects"}` : "Not in any project's Work stages"}</small>
       </div>
-      <div role="cell" className={styles.cell}>
+      <div role="cell" className={`${styles.cell} ${styles.modelControls}`}>
         <span className={styles.cellLabel}>Reviewers · tried in order</span>
         {list.length === 0 && <span className={styles.muted}>{label === null ? (data?.environment ? `Not set · uses ${data.environment.label} from the environment` : "Not set") : "Uses Any stage"}</span>}
         {list.length > 0 && <ol className={styles.models}>
