@@ -42,7 +42,10 @@ function rowsFrom(data: ButlerReviewerModels): Rows {
 
 function clean(list: Draft | undefined): ReviewerRuntime[] {
   return (list ?? []).filter((item): item is ReviewerRuntime => Boolean(item))
-    .map(({ backend, profile_id, model }) => ({ backend, profile_id, model }));
+    .map(({ backend, profile_id, model, cyber_access_program }) => ({
+      backend, profile_id, model,
+      ...(cyber_access_program ? { cyber_access_program } : {}),
+    }));
 }
 
 function payload(rows: Rows, order: string[]): { default: ReviewerRow | null; stages: ReviewerRow[] } {
@@ -163,7 +166,7 @@ export function ButlerReviewerSettings({ api, previewMode = false }: { api?: Api
         {list.length > 0 && <ol className={styles.models}>
           {list.map((runtime, index) => <li key={index}>
             <span className={styles.rank} aria-hidden="true">{index + 1}</span>
-            <RuntimePicker id={`${idBase}-reviewer-${index + 1}`} label={`${name} reviewer ${index + 1}`} value={runtime as GoalModelRuntime | null} empty="Choose a reviewer" harnesses={harnesses} providers={providers} disabled={!editable} modelOnly onChange={(next) => setReviewer(label, index, next ? { backend: next.backend, profile_id: next.profile_id, model: next.model } : null)} />
+            <RuntimePicker id={`${idBase}-reviewer-${index + 1}`} label={`${name} reviewer ${index + 1}`} value={runtime as GoalModelRuntime | null} empty="Choose a reviewer" harnesses={harnesses} providers={providers} disabled={!editable} modelOnly allowCyberAccess onChange={(next) => setReviewer(label, index, next ? { backend: next.backend, profile_id: next.profile_id, model: next.model, ...(next.cyber_access_program ? { cyber_access_program: next.cyber_access_program } : {}) } : null)} />
             <button type="button" className="icon-button subtle" disabled={!editable} onClick={() => setReviewer(label, index, undefined)} aria-label={`Remove ${name} reviewer ${index + 1}`} title="Remove reviewer"><X size={14} aria-hidden="true" /></button>
           </li>)}
         </ol>}

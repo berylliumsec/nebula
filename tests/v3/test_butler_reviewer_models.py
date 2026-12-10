@@ -26,7 +26,7 @@ from nebula.v3.butler_reviewer_models import (
     reviewers_for_stage,
     save_reviewer_models,
 )
-from nebula.v3.domain import ReviewerRuntime
+from nebula.v3.domain import HarnessKind, HarnessModelOptions, ReviewerRuntime
 from nebula.v3.harnesses import HarnessTurnFailedError
 from nebula.v3.tools import GuidedToolError
 from tests.v3.test_butler_claude_harness import CLAUDE_MODEL
@@ -100,6 +100,40 @@ async def test_a_reviewer_out_of_usage_is_skipped_for_the_next_one(tmp_path):
     ]
     [stats] = recent["stages"]
     assert stats["reviews"] == 1 and stats["skipped"] == 1
+
+
+async def test_codex_reviewer_passes_advertised_daybreak_to_its_fresh_turn(tmp_path):
+    calls: list[dict[str, Any]] = []
+
+    async def runner(_profile, _model, _prompt, **access) -> str:
+        calls.append(access)
+        return json.dumps({"verdict": "ACCEPT", "summary": "evidence holds"})
+
+    service, work = _listed(tmp_path, runner)
+    service.store.harness = service.store.harness.model_copy(update={
+        "kind": HarnessKind.CODEX_APP_SERVER,
+        "capabilities": service.store.harness.capabilities.model_copy(update={
+            "models": ["gpt-6-sol"],
+            "model_options": [
+                HarnessModelOptions(model="gpt-6-sol", cyber_access_programs=["standard", "daybreakBlue"])
+            ],
+        }),
+    })
+
+    async def saved(_session):
+        return "Validation", [
+            ReviewerRuntime(
+                backend="harness",
+                profile_id="claude-reviewer",
+                model="gpt-6-sol",
+                cyber_access_program="daybreakBlue",
+            )
+        ]
+
+    service._saved_reviewers = saved
+    await service.review("s1", ["result.md"])
+    assert calls == [{"cyber_access_program": "daybreakBlue"}]
+    assert work.goals.goal.metadata[REVIEW_KEY]["verdict"] == "ACCEPT"
 
 
 async def test_a_verdict_is_final_and_the_next_reviewer_is_not_asked(tmp_path):

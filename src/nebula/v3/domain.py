@@ -4090,6 +4090,7 @@ class ReviewerRuntime(NebulaModel):
     backend: Literal["provider", "harness"]
     profile_id: str = Field(min_length=1, max_length=200)
     model: str = Field(min_length=1, max_length=500)
+    cyber_access_program: Literal["standard", "daybreakBlue", "daybreakRed"] | None = None
 
 
 class ReviewerRow(NebulaModel):

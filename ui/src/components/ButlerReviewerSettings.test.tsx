@@ -10,6 +10,9 @@ const { workspace } = vi.hoisted(() => ({
     harnesses: [{
       id: "claude", name: "Claude team", enabled: true, models: ["opus", "sonnet"],
       modelOptions: [{ model: "opus", reasoningEfforts: [{ id: "high" }], defaultReasoningEffort: "high", serviceTiers: [] }],
+    }, {
+      id: "codex", name: "Codex", enabled: true, models: ["gpt-6-sol"],
+      modelOptions: [{ model: "gpt-6-sol", reasoningEfforts: [{ id: "medium" }], defaultReasoningEffort: "medium", serviceTiers: [], cyberAccessPrograms: ["standard", "daybreakBlue"] }],
     }],
     providers: [{ id: "router", name: "Router", enabled: true, models: ["flash"] }],
   },
@@ -91,4 +94,23 @@ it("warns when every reviewer of a stage is unavailable and removes one", async 
   expect(screen.queryByText(/Every reviewer for Discovery is unavailable/)).toBeNull();
   expect(screen.getAllByText("Uses Any stage")).toHaveLength(2);
   expect(screen.getByRole("button", { name: "Save reviewers" })).toBeEnabled();
+});
+
+it("saves Daybreak Blue for a Codex reviewer", async () => {
+  request.mockImplementation(async (_path: string, init?: { method?: string; body?: string }) => (
+    init?.method === "PUT"
+      ? snapshot({ default: JSON.parse(init.body ?? "{}").default, revision: 1, source: "settings" })
+      : snapshot()
+  ));
+  render(<ButlerReviewerSettings api={api} />);
+  await screen.findByText(/Using Codex \/ gpt from Core's environment/);
+  await userEvent.click(screen.getByRole("button", { name: "Add a reviewer to Any stage" }));
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: "Any stage reviewer 1" }), "harness|codex|gpt-6-sol");
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: "Any stage reviewer 1 cyber access" }), "daybreakBlue");
+  expect(screen.queryByRole("combobox", { name: "Any stage reviewer 1 effort" })).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Save reviewers" }));
+  const put = request.mock.calls.find(([, init]) => init?.method === "PUT")!;
+  expect(JSON.parse(put[1].body).default.reviewers).toEqual([{
+    backend: "harness", profile_id: "codex", model: "gpt-6-sol", cyber_access_program: "daybreakBlue",
+  }]);
 });

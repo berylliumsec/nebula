@@ -29,6 +29,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from .butler_goal_models import (
+    CYBER_LABELS,
     GoalModelsError,
     _profile_names,
     _stage_catalog,
@@ -118,7 +119,7 @@ async def validate_rows(
     for name, row in [("Any stage", default), *[(r.stage, r) for r in stages]]:
         if row is None:
             continue
-        listed: set[tuple[str, str, str]] = set()
+        listed: set[tuple[str, str, str, str | None]] = set()
         for index, reviewer in enumerate(row.reviewers, start=1):
             try:
                 await _validate_runtime(
@@ -127,12 +128,13 @@ async def validate_rows(
                         backend=reviewer.backend,
                         profile_id=reviewer.profile_id,
                         model=reviewer.model,
+                        cyber_access_program=reviewer.cyber_access_program,
                     ),
                     f"{name} reviewer {index}",
                 )
             except GoalModelsError as exc:
                 raise ReviewerModelsError(str(exc)) from exc
-            key = (reviewer.backend, reviewer.profile_id, reviewer.model)
+            key = (reviewer.backend, reviewer.profile_id, reviewer.model, reviewer.cyber_access_program)
             if key in listed:
                 raise ReviewerModelsError(f"{name}: {reviewer.model} is listed twice")
             listed.add(key)
@@ -150,7 +152,10 @@ def describe_reviewer(
         (str(item.get("backend")), str(item.get("profile_id"))),
         str(item.get("profile_id") or item.get("backend") or "unknown"),
     )
-    return f"{profile} / {item.get('model')}"
+    program = item.get("cyber_access_program")
+    return f"{profile} / {item.get('model')}" + (
+        f" / {CYBER_LABELS[program]}" if program else ""
+    )
 
 
 def render_reviewer_lines(

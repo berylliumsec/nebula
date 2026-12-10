@@ -1037,7 +1037,30 @@ class ButlerIndependentReview:
         provider_reviewer: tuple[ProviderProfile, Any] | None = None
         if candidate.backend == "harness":
             harness = await self._harness_reviewer(candidate.profile_id, model)
+            if candidate.cyber_access_program is not None:
+                from .domain import HarnessKind
+
+                profile = harness[0]
+                option = next(
+                    (item for item in profile.capabilities.model_options if item.model == model),
+                    None,
+                )
+                if (
+                    profile.kind != HarnessKind.CODEX_APP_SERVER
+                    or option is None
+                    or candidate.cyber_access_program
+                    not in (option.cyber_access_programs or [])
+                ):
+                    raise ReviewUnavailable(
+                        "reviewer_model_not_allowed",
+                        f"{candidate.cyber_access_program} is not available for {model} on this reviewer",
+                    )
         else:
+            if candidate.cyber_access_program is not None:
+                raise ReviewUnavailable(
+                    "reviewer_model_not_allowed",
+                    "Daybreak selection requires a Codex harness reviewer",
+                )
             provider_reviewer = await self._reviewer(candidate.profile_id, model)
         full_access = harness is not None and policy.unrestricted
         instructions = (
@@ -1070,6 +1093,10 @@ class ButlerIndependentReview:
                         workspace=Path(workspace) if workspace else None,
                         tool_log=reviewer_tools,
                         timeout_seconds=FULL_ACCESS_REVIEW_SECONDS,
+                        **(
+                            {"cyber_access_program": candidate.cyber_access_program}
+                            if candidate.cyber_access_program else {}
+                        ),
                     ),
                 )
                 current = await self.work.goals.get(session_id)
@@ -1083,7 +1110,13 @@ class ButlerIndependentReview:
                 # A fresh harness session for this review only: one turn, no
                 # tools, no MCP, no gateway, no prior conversation.
                 text = await self._run_reviewer(
-                    harness_label, runner(harness_profile, model, prompt)
+                    harness_label, runner(
+                        harness_profile, model, prompt,
+                        **(
+                            {"cyber_access_program": candidate.cyber_access_program}
+                            if candidate.cyber_access_program else {}
+                        ),
+                    )
                 )
             reviewer_model = model
             reviewer_ids: dict[str, str] = {"harness_profile_id": harness_profile.id}
