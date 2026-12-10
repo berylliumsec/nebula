@@ -14,6 +14,7 @@ from .recovery_markers import (
     CALLBACK_STALL_CAUSE,
     GOAL_CALLBACK_STALL,
     GOAL_PROVIDER_RETRY,
+    GOAL_RESUME_DISPATCH,
     OPERATOR_RECOVERY_PAUSE,
     OPERATOR_RECOVERY_STOP,
     PROJECT_RUNTIME_STOP_CAUSE,
@@ -576,6 +577,10 @@ class ChatConfigurationError(ChatError):
 
 class GoalBudgetConfigurationError(ChatConfigurationError):
     """A goal reached a step, token or active-time budget; Core paused it with the reason."""
+
+
+class GoalToolExecutionStopped(ChatError):
+    """Core stopped before dispatching a tool because its goal changed status."""
 
 
 class ChatCompactionError(ChatError):
@@ -6326,7 +6331,18 @@ class ChatService:
                 and isinstance(retry, dict)
                 and retry.get("failed_turn_id") == latest.id
             )
-            if retry_armed:
+            resume = goal.metadata.get(GOAL_RESUME_DISPATCH)
+            resume_instruction = None
+            if isinstance(resume, dict):
+                requested_at = resume.get("requested_at")
+                instruction = resume.get("instruction")
+                if (
+                    isinstance(requested_at, (int, float))
+                    and isinstance(instruction, str)
+                    and (latest is None or latest.created_at.timestamp() < requested_at)
+                ):
+                    resume_instruction = instruction
+            if retry_armed or resume_instruction is not None:
                 with self.store.database.read_only():
                     held = await is_held(
                         self.store, goal.engagement_id, goal.session_id
@@ -6339,9 +6355,10 @@ class ChatService:
                 latest is None
                 or latest.status == ChatTurnStatus.COMPLETE
                 or retry_armed
+                or resume_instruction is not None
             ):
                 dispatched = await self.dispatch_running_goal(
-                    goal.session_id, _GOAL_CONTINUE_INSTRUCTION
+                    goal.session_id, resume_instruction or _GOAL_CONTINUE_INSTRUCTION
                 )
                 if dispatched is not None:
                     acted.append(goal.id)
@@ -6349,16 +6366,16 @@ class ChatService:
                 else:
                     outcome("continue_not_started")
                 continue
-            (
-                await self._pause_running_session_goal(
-                    goal.session_id,
-                    f"The goal's latest response ended {latest.status.value} and "
-                    "nothing is running for it. Review that response, then resume "
-                    "the goal.",
-                )
+            paused = await self._pause_running_session_goal(
+                goal.session_id,
+                f"The goal's latest response ended {latest.status.value} and "
+                "nothing is running for it. Review that response, then resume "
+                "the goal.",
+                expected_revision=goal.revision,
             )
-            acted.append(goal.id)
-            outcome("paused")
+            if paused is not None:
+                acted.append(goal.id)
+                outcome("paused")
         self._idle_goal_observations = observed
         return acted
 
@@ -6799,7 +6816,9 @@ class ChatService:
                 (await self.record_turn_outcome(turn.id))
                 # An armed retry leaves the goal running; the idle-goal
                 # reconciler starts its continuation after a short wait.
-                if not goal_retry_armed:
+                if not goal_retry_armed and not isinstance(
+                    runtime.error, GoalToolExecutionStopped
+                ):
                     refusal = None if stopped else refusal_from_error(runtime.error)
                     if stopped:
                         pause_reason = "Response stopped by the operator. Resume the goal when ready."
@@ -11239,14 +11258,13 @@ class ChatService:
                             )
                             continue
                         return
-                    if (
-                        turn.goal_id is not None
-                        and (await self.store.get(ChatGoal, turn.goal_id)).status
-                        != ChatGoalStatus.RUNNING
-                    ):
-                        raise ChatError(
-                            "goal token budget was exhausted before tool execution"
-                        )
+                    if turn.goal_id is not None:
+                        goal = await self.store.get(ChatGoal, turn.goal_id)
+                        if goal.status != ChatGoalStatus.RUNNING:
+                            detail = f"Tool execution stopped because the goal is {goal.status.value}."
+                            if goal.blocked_reason:
+                                detail += f" {goal.blocked_reason}"
+                            raise GoalToolExecutionStopped(detail)
                     if response.tool_calls and prose_delta:
                         yield (
                             "delta",
@@ -17605,7 +17623,7 @@ class ChatService:
             )
 
     async def _pause_running_session_goal(
-        self, session_id: str, reason: str
+        self, session_id: str, reason: str, *, expected_revision: int | None = None
     ) -> ChatGoal | None:
         """Pause the conversation goal whenever its active response settles early.
 
@@ -17621,6 +17639,8 @@ class ChatService:
             try:
                 goal = await goals.get(session_id)
             except NotFoundError:  # diagnostic-expected: goals are optional
+                return None
+            if expected_revision is not None and goal.revision != expected_revision:
                 return None
             if goal.status != ChatGoalStatus.RUNNING:
                 return goal
