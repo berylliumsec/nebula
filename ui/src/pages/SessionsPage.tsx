@@ -2485,11 +2485,13 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       )?.focus({ preventScroll: true }));
     } else {
       delete document.documentElement.dataset.nebulaWorkbenchFocus;
-      if (workbenchFocusWasActive.current) frame = requestAnimationFrame(() => document.querySelector<HTMLButtonElement>(
-        window.matchMedia("(max-width: 760px)").matches
-          ? 'button[aria-label="More workbench views"]'
-          : 'button[aria-label="Full screen"]'
-      )?.focus({ preventScroll: true }));
+      if (workbenchFocusWasActive.current) frame = requestAnimationFrame(() => {
+        const selector = window.matchMedia("(max-width: 760px)").matches
+          ? 'button[aria-label="More workbench views"], .mobile-workbench-focus button[aria-label="Full screen"]'
+          : 'button[aria-label="Full screen"]';
+        [...document.querySelectorAll<HTMLButtonElement>(selector)]
+          .find((button) => button.getClientRects().length > 0)?.focus({ preventScroll: true });
+      });
     }
     workbenchFocusWasActive.current = workbenchFocused;
     return () => { cancelAnimationFrame(frame); delete document.documentElement.dataset.nebulaWorkbenchFocus; };
@@ -7467,7 +7469,8 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
         trailingActions={compact ? undefined : newChatAction}
       />}
       {fullScreen && workbenchToolbar}
-      {compact && !fullScreen && view !== "chat" && <div className="mobile-workbench-focus"><strong>{workbenchTitle}</strong>{focusAction}</div>}</>}
+      {compact && !fullScreen && view !== "chat" && <div className="mobile-workbench-focus"><strong>{workbenchTitle}</strong>{focusAction}</div>}
+      {!compact && !fullScreen && <div className="quiet-workbench-focus-entry">{focusAction}</div>}</>}
 
       <div className={`session-layout ${view}${mobileListOpen ? " mobile-list-open" : ""}${view === "chat" && conversationPanelOpen && !shellOnly ? " conversation-panel-open" : ""}${sidePanelOpen && !shellOnly ? " side-chat-active" : ""}${view === "chat" && sessionInspectorOpen ? " inspector-open" : ""}`} style={sessionLayoutStyle}>
         {view === "chat" && mobileListOpen && <button className="mobile-drawer-scrim" type="button" aria-label="Close conversations" onClick={() => setMobileListOpen(false)} />}

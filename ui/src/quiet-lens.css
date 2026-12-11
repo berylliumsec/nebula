@@ -580,3 +580,12 @@
   :root[data-theme="quiet-lens"] .project-tabs.project-sections::-webkit-scrollbar { display: none; }
   :root[data-theme="quiet-lens"] .project-tabs.project-sections button { flex: 0 0 auto; border-radius: 999px; }
 }
+
+.quiet-workbench-focus-entry { display: none; }
+@media (min-width: 761px) {
+  :root[data-theme="quiet-lens"] .quiet-lens-shell:has(> .top-bar[data-lens-open="false"]) .quiet-workbench-focus-entry {
+    display: flex;
+    justify-content: flex-end;
+    padding: 0 12px 8px;
+  }
+}
