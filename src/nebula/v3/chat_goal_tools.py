@@ -264,6 +264,21 @@ class GoalCompletionBroker:
                 rule="chat.goal_complete_children",
             )
         proposal = GoalCompletionProposal.model_validate(invocation.arguments)
+        case_id = goal.metadata.get("butler_check_case_id")
+        if isinstance(case_id, str):
+            from .butler_recovery import missing_scheduled_roster_cursor
+            from .domain import ButlerRecoveryCase
+
+            case = await self.store.get(ButlerRecoveryCase, case_id)
+            if case.signal == "butler.global_periodic_check":
+                cursor = missing_scheduled_roster_cursor(case.steps)
+                if cursor is not None:
+                    raise ToolNotPermitted(
+                        "Read the complete live goal roster with nebula.global.roster "
+                        f"(cursor={cursor}, limit=100), then follow next_cursor "
+                        "until it is null before completing this check.",
+                        rule="chat.goal_complete_butler_roster",
+                    )
         await _gate_closure_request(goals, goal, turn.id, proposal)
         output: dict[str, Any] = {
             "accepted": True,

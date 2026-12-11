@@ -28,6 +28,8 @@ from nebula.v3.butler_instructions import read_butler_instructions
 from nebula.v3.butler_authority import policy_id
 from nebula.v3.butler_oversight import ButlerEventPayload, _append_project_event
 from nebula.v3.butler_recovery import ButlerRecoveryAgent, _fit_roster
+from nebula.v3.butler_recovery import missing_scheduled_roster_cursor
+from nebula.v3.chat_goal_tools import GoalCompletionBroker
 from nebula.v3.control_assistant_work import dispatch_work_tool
 from nebula.v3.database import Database
 from nebula.v3.database_pool import PoolSettings
@@ -42,9 +44,12 @@ from nebula.v3.domain import (
     ChatGoal,
     ChatGoalStatus,
     ChatSession,
+    ChatTurn,
+    ChatTurnStatus,
     Engagement,
     EngagementStatus,
     ProviderProfile,
+    ToolCallOrigin,
     utc_now,
 )
 from nebula.v3.execution_scope import (
@@ -66,6 +71,7 @@ from nebula.v3.runtime_coordination import CoordinationConflict, RuntimeCoordina
 from nebula.v3.runtime_platform import RuntimePlatform
 from nebula.v3.shared_memory_rpc import MemoryAuthority
 from nebula.v3.storage import NebulaStore, NotFoundError
+from nebula.v3.tools import ToolInvocation, ToolNotPermitted
 from tests.v3.test_runtime_coordination import location as location
 
 pytestmark = pytest.mark.anyio
@@ -377,6 +383,84 @@ async def test_roster_pages_cover_every_open_goal_once(nebula):
         nebula.goals[name].id for name in ("anchor", "steered")
     )
     assert page["roster_page"]["goals_total"] == len(seen) == 2
+
+
+async def test_scheduled_check_completion_requires_recorded_goal_roster(nebula):
+    session = await nebula.store.create(
+        ChatSession(
+            engagement_id="anchor",
+            title="Scheduled check",
+            provider_profile_id=nebula.chats["anchor"].provider_profile_id,
+            model="model-a",
+        )
+    )
+    claimed_at = utc_now()
+    goal = await nebula.store.create(
+        ChatGoal(
+            engagement_id="anchor",
+            session_id=session.id,
+            objective="Review all open goals",
+            completion_criteria=["Read every roster page"],
+            status=ChatGoalStatus.RUNNING,
+            execution_owner_id="worker",
+            execution_claim_id="claim",
+            execution_claimed_at=claimed_at,
+            metadata={"butler_check_case_id": nebula.case.id},
+        )
+    )
+    turn = await nebula.store.create(
+        ChatTurn(
+            engagement_id="anchor",
+            session_id=session.id,
+            goal_id=goal.id,
+            provider_profile_id=session.provider_profile_id,
+            model="model-a",
+            status=ChatTurnStatus.ROUTING,
+            execution_owner_id="worker",
+            execution_claim_id="claim",
+            execution_claimed_at=claimed_at,
+        )
+    )
+    invocation = ToolInvocation(
+        engagement_id="anchor",
+        run_id=turn.id,
+        origin=ToolCallOrigin.CHAT,
+        chat_session_id=session.id,
+        chat_turn_id=turn.id,
+        tool_name="goal.complete",
+        arguments={
+            "completion_summary": "Reviewed the roster.",
+            "completion_evidence": ["Every page was read."],
+        },
+        workspace=nebula.root,
+        requested_by="chat-assistant",
+    )
+    broker = GoalCompletionBroker(nebula.store)
+    scope = ScopePolicy(engagement_id="anchor")
+    with pytest.raises(ToolNotPermitted, match="cursor=0"):
+        await broker.execute(invocation, scope)
+
+    butler = await nebula.capabilities()
+    first = await butler.invoke(
+        {"operation": "nebula.global.roster", "arguments": {"cursor": 0, "limit": 1}},
+        change=False,
+    )
+    assert first["roster_page"]["next_cursor"] == 1
+    assert missing_scheduled_roster_cursor(
+        (await nebula.store.get(ButlerRecoveryCase, nebula.case.id)).steps
+    ) == 1
+    with pytest.raises(ToolNotPermitted, match="cursor=1"):
+        await broker.execute(invocation, scope)
+
+    second = await butler.invoke(
+        {"operation": "nebula.global.roster", "arguments": {"cursor": 1, "limit": 1}},
+        change=False,
+    )
+    assert second["roster_page"]["next_cursor"] is None
+    assert missing_scheduled_roster_cursor(
+        (await nebula.store.get(ButlerRecoveryCase, nebula.case.id)).steps
+    ) is None
+    assert (await broker.execute(invocation, scope)).output["accepted"] is True
 
 
 class _Remote:

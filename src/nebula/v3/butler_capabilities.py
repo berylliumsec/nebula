@@ -1035,6 +1035,22 @@ class ButlerCapabilities:
                     and (request_id := created_request_id(result))
                     else {}
                 ),
+                **(
+                    {
+                        "roster_page": {
+                            **result["roster_page"],
+                            "goals_shown": sum(
+                                len(row.get("goals", []))
+                                for row in result.get("act_projects", [])
+                            ),
+                        }
+                    }
+                    if error is None
+                    and operation == "nebula.global.roster"
+                    and isinstance(result, dict)
+                    and isinstance(result.get("roster_page"), dict)
+                    else {}
+                ),
             }
             updates: dict[str, Any] = {"steps": steps}
             parent_message = operation == "nebula.work.message_chat" or (

@@ -486,6 +486,46 @@ def _fit_roster(packet: dict[str, Any], rendered: str, limit: int) -> str:
     return rendered
 
 
+def missing_scheduled_roster_cursor(steps: list[dict[str, Any]]) -> int | None:
+    """Return the first goal-roster page a scheduled check has not read."""
+
+    pages: dict[int, dict[str, Any]] = {}
+    for step in steps:
+        if step.get("operation") != "nebula.global.roster" or step.get("status") != "applied":
+            continue
+        page = step.get("roster_page")
+        if isinstance(page, dict) and type(page.get("cursor")) is int:
+            pages[page["cursor"]] = page
+    cursor = 0
+    total: int | None = None
+    visited: set[int] = set()
+    while cursor not in visited:
+        visited.add(cursor)
+        page = pages.get(cursor)
+        if (
+            page is None
+            or type(page.get("goals_total")) is not int
+            or type(page.get("goals_shown")) is not int
+        ):
+            return cursor
+        if total is None:
+            total = page["goals_total"]
+        elif page["goals_total"] != total:
+            return 0
+        next_cursor = page.get("next_cursor")
+        if next_cursor is None:
+            return None if cursor + page["goals_shown"] == total else cursor
+        if (
+            type(next_cursor) is not int
+            or next_cursor != cursor + page["goals_shown"]
+            or next_cursor <= cursor
+            or next_cursor > total
+        ):
+            return cursor
+        cursor = next_cursor
+    return 0
+
+
 def _possible_change(steps: list[dict[str, Any]]) -> bool:
     return any(
         step.get("operation") in _BACKGROUND_CHANGES
@@ -3683,6 +3723,19 @@ class ButlerRecoveryService:
                 "Scheduled Butler check goal ended "
                 f"{check_goal.status.value} before completing the mandate. "
                 + (check_goal.blocked_reason or "Review its saved check conversation.")
+            )
+            next_check = None
+        elif (
+            case.signal == "butler.global_periodic_check"
+            and check_goal is not None
+            and check_goal.metadata.get("butler_check_case_id") == case.id
+            and (missing_cursor := missing_scheduled_roster_cursor(current.steps))
+            is not None
+        ):
+            status = "uncertain"
+            outcome = (
+                "Butler did not verify every open main goal: the scheduled "
+                f"roster read stopped before cursor {missing_cursor}."
             )
             next_check = None
         elif (
