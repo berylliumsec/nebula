@@ -36,6 +36,7 @@ function GoalInstructions({ objective }: { objective: string }) {
       await copySelectionText(objective);
       setCopyResult({ source: objective, message: "Original text copied." });
     } catch {
+      // diagnostic-expected: clipboard failures open the original text for manual copy.
       if (original.current) original.current.open = true;
       setCopyResult({ source: objective, message: "Select and copy the text under Original text, or try again." });
     }
