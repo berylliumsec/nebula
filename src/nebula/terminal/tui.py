@@ -192,6 +192,29 @@ class _TranscriptLexer(Lexer):
         return lex_line
 
 
+class _SnapshotLexer(Lexer):
+    def lex_document(self, document: Document) -> Callable[[int], StyleAndTextTuples]:
+        def lex_line(lineno: int) -> StyleAndTextTuples:
+            line = document.lines[lineno]
+            if lineno == 0:
+                style = "title"
+            elif line in {"  Current progress", "  Project totals", "  Latest mission"}:
+                style = "section"
+            elif line.startswith(
+                ("  Attention ·", "  Blocked:", "Could not read ", "Refresh failed:")
+            ):
+                style = "attention"
+            elif line.startswith(("  ━", "  ─", "  Next:")):
+                style = "progress"
+            elif lineno == 1 or line.startswith("  Model cost ·"):
+                style = "detail"
+            else:
+                style = ""
+            return [(f"class:snapshot-{style}" if style else "", line)]
+
+        return lex_line
+
+
 class TuiUI(TerminalUI):
     """Persistent chat, navigation, activity and composer for an interactive TTY."""
 
@@ -513,6 +536,11 @@ class TuiUI(TerminalUI):
                     "transcript-user-gutter": "#6485a3",
                     "transcript-assistant-gutter": "#568e86",
                     "transcript-notice-gutter": "#677d8b",
+                    "snapshot-title": "#e7eef3 bold",
+                    "snapshot-section": "#9fc1e7 bold",
+                    "snapshot-attention": "#f0c47b bold",
+                    "snapshot-progress": "#83d9c6",
+                    "snapshot-detail": "#b5c4ce",
                     "activity": "bg:#1d373b #e7eef3",
                     "composer": "bg:#1c2a36 #e7eef3",
                     "footer": "bg:#192631 #b5c4ce",
@@ -969,7 +997,7 @@ class TuiUI(TerminalUI):
                 width - 1,
             )
         if self._mode == "snapshot":
-            return _edge(" Project Snapshot    R Refresh    Esc Close", width - 1)
+            return _edge(" R Refresh    Esc Close    ↑↓/PgUp/PgDn Scroll", width - 1)
         if self._mode == "board":
             return _edge(
                 " Board  N New  U Update  T Track  L Link  A Tools  R Refresh  / Search  Esc Chat",
@@ -1557,6 +1585,7 @@ class TuiUI(TerminalUI):
             wrap_lines=True,
             scrollbar=True,
             style="class:transcript",
+            lexer=_SnapshotLexer(),
         )
         snapshot_keys = KeyBindings()
 
@@ -1593,20 +1622,7 @@ class TuiUI(TerminalUI):
             self._snapshot_refresh_task = asyncio.create_task(read())
 
         snapshot.control.key_bindings = snapshot_keys
-        self._modal_container = Frame(
-            HSplit(
-                [
-                    snapshot,
-                    Window(
-                        FormattedTextControl(
-                            " ↑↓/PgUp/PgDn Scroll · R Refresh · Esc Close"
-                        ),
-                        height=1,
-                    ),
-                ]
-            ),
-            title="Project Snapshot",
-        )
+        self._modal_container = Frame(snapshot, title="Project Snapshot")
         self._modal_visible = True
         self.app.layout.focus(snapshot)
         self._invalidate()

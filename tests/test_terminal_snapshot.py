@@ -80,7 +80,7 @@ def test_snapshot_reads_project_totals_and_linked_work_only_on_demand(tmp_path):
                 200,
                 json=[
                     {
-                        "summary": "Reviewed source",
+                        "summary": "Reviewed source\nVerified results",
                         "next_step": "Check trace",
                         "blocker": "Waiting for build",
                     }
@@ -115,19 +115,23 @@ def test_snapshot_reads_project_totals_and_linked_work_only_on_demand(tmp_path):
     asyncio.run(shell.command("/snapshot"))
     assert ui.loading == ""
     assert shell.current().session_id == "chat-a"
-    assert "PROJECT SNAPSHOT  ·  Project A" in ui.content
+    assert ui.content.startswith(
+        "  Project A\n  Attention · 1 approval waiting for review"
+    )
     assert "Review parser" in ui.content
-    assert "Blocked: Waiting for build" in ui.content
-    assert "Assets       1" in ui.content
+    assert (
+        "Blocked: Waiting for build\n  Reviewed source\n  Verified results"
+        in ui.content
+    )
+    assert "Assets · 1" in ui.content
     assert "Running · Review memory" in ui.content
-    assert "Progress     2 of 4 tasks" in ui.content
-    assert "Model cost   $0.0050" in ui.content
-    assert "Findings     1 validated · 2 total · 1 priority" in ui.content
-    assert "Approvals    1 waiting for review" in ui.content
+    assert "━━━━━━──────  2 of 4 tasks" in ui.content
+    assert "Model cost · $0.0050" in ui.content
+    assert "Findings · 2 total · 1 validated · 1 priority" in ui.content
     assert len(paths) == 7
 
     assets.append({"id": "asset-b"})
-    assert "Assets       2" in asyncio.run(ui.refresh())
+    assert "Assets · 2" in asyncio.run(ui.refresh())
     assert len(paths) == 14
 
 
@@ -149,14 +153,12 @@ def test_snapshot_shows_unavailable_metrics_then_recovers_on_refresh(tmp_path):
     assert "snapshot" in shell.available_commands()
     asyncio.run(shell.command("/snapshot"))
     assert "No Work check-in" in ui.content
-    assert "Findings     Unavailable" in ui.content
+    assert "Findings · Unavailable" in ui.content
     assert "Could not read findings. Other totals are current." in ui.content
     assert "Synthetic outage" in ui.content
     assert "work/updates" not in paths
     failed = False
-    assert "Findings     0 validated · 0 total · 0 priority" in asyncio.run(
-        ui.refresh()
-    )
+    assert "Findings · 0 total · 0 validated · 0 priority" in asyncio.run(ui.refresh())
 
 
 def test_snapshot_panel_preserves_chat_and_composer():
