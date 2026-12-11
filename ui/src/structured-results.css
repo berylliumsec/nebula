@@ -212,7 +212,6 @@
 .project-snapshot-stage-list li { min-width: 0; }
 .project-snapshot-stage-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; overflow-wrap: anywhere; }
 .project-snapshot-stage-heading strong { font-size: 12px; }
-.project-snapshot-stage-heading small { color: var(--muted); font-size: 11px; }
 .project-snapshot-stages button { min-height: 44px; }
 .project-snapshot-work-state { color: var(--muted); font-size: 12px; }
 .project-snapshot-scroll .metric-grid { grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr)); margin: 0; }

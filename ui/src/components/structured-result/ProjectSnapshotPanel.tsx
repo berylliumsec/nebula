@@ -75,7 +75,7 @@ type Gesture = { kind: "move" | "resize"; pointerX: number; pointerY: number; st
 type SnapshotWorkItem = ProjectWorkItem;
 type SnapshotWorkUpdate = ProjectWorkUpdate;
 type CurrentWork = { item: SnapshotWorkItem; update: SnapshotWorkUpdate };
-type StageNote = { key: string; label: string; item_title: string | null; item_status: string | null; note: string | null };
+type StageNote = { key: string; label: string; note: string | null };
 
 function workStatusLabel(status: string): string {
   const words = status.replaceAll("_", " ");
@@ -342,8 +342,8 @@ function FloatingProjectSnapshot({
         {!stageNotes && !stageNotesError && <p className="project-snapshot-work-state" role="status">Loading stage notes…</p>}
         {!!stageNotes?.length && <ol className="project-snapshot-stage-list">
           {stageNotes.map((stage) => <li key={stage.key}>
-            <div className="project-snapshot-stage-heading"><strong>{stage.label}</strong>{stage.item_status && <small>{workStatusLabel(stage.item_status)}</small>}</div>
-            {stage.item_title ? <p><b>{stage.item_title}</b>{stage.note && <> · {stage.note}</>}</p> : <p className="project-snapshot-work-state">No work in this stage.</p>}
+            <div className="project-snapshot-stage-heading"><strong>{stage.label}</strong></div>
+            {stage.note ? <p>{stage.note}</p> : <p className="project-snapshot-work-state">Butler hasn’t summarized this stage yet.</p>}
           </li>)}
         </ol>}
       </section>}

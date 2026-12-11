@@ -99,7 +99,7 @@ export const settingCatalog: SettingCatalogEntry[] = [
   {
     id: "settings.butler-stage-notes",
     label: "Butler stage notes",
-    description: "Open Project snapshots in Butler mode and choose a project to see the work item and a brief saved Work check-in for each stage",
+    description: "Open Project snapshots in Butler mode and choose a project to read Butler’s own short summary for each stage, kept current during scheduled checks for Act projects",
     category: "Automation",
     scope: "Workspace",
     target: "butler-project-snapshots",
