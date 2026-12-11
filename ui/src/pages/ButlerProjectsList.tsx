@@ -16,7 +16,7 @@ interface ProjectRow {
 }
 
 /**
- * All projects in the iPhone app: one card per project with what needs the
+ * Project snapshots in Butler mode: one card per project with what needs the
  * operator, what is working, and the stages its goal chats are in. It reads
  * the Butler board Butler mode already polls; a card opens the Project Snapshot.
  */

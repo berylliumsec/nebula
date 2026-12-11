@@ -479,6 +479,14 @@ or `nebula.work.update_work_item` (null clears it). The settings assistant's
 its stage editor (`/projects/{project_id}/work?stages=edit`); All projects
 shows each project's stages, flags a stage marked flag-when-empty that nothing
 has reached, and filters to Missing a stage or Blocked.
+In Butler mode, open **Project snapshots** (on iPhone, **More → All projects**)
+and choose a project, or open **Project Snapshot** from a chat brief. **Stage
+notes** lists the project's configured or inherited stages in order. Each
+shows a representative Work item, its status and a short preview of the saved
+check-in or item description. Started work takes priority. Stages without a
+Work item say so. To keep the note current, use `nebula.work.check_in_work_item`
+with a concise summary that says what the item does or what is changing.
+The settings assistant opens this view from **Butler stage notes**.
 For older check-ins, Butler pages `nebula.work.work_updates` by item and reads
 `nebula.work.work_update` for exact summary, next step, or blocker text in
 bounded chunks. The item and update must belong to the selected project.

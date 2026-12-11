@@ -84,7 +84,7 @@ async def test_items_take_a_stage_on_create_patch_and_check_in(tmp_path):
         actor_kind="operator",
         actor_id="op",
     )
-    assert kept.stage is None
+    assert kept.stage is None and kept.effective_stage == "review"
     assert (await service.get(project.id, item.id)).stage == "review"
     cleared = await service.patch(
         project.id, item.id, WorkPatch.model_validate({"stage": None})

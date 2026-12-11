@@ -1012,6 +1012,7 @@ class WorkUpdate(Entity):
     blocker: str | None = Field(default=None, max_length=2_000)
     status: Literal["backlog", "ready", "in_progress", "blocked", "review", "done"]
     stage: str | None = Field(default=None, pattern=WORK_STAGE_KEY_PATTERN)
+    effective_stage: str | None = Field(default=None, pattern=WORK_STAGE_KEY_PATTERN)
     actor_kind: Literal["operator", "agent", "import"]
     actor_id: str = Field(min_length=1, max_length=200)
     source_session_id: str | None = Field(default=None, max_length=200)

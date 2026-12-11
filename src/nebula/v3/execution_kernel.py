@@ -25,6 +25,7 @@ from .host_cpu_budget import (
     HostCpuUpdate,
 )
 from .project_reads import active_control_assistant_session, defer_message_reasoning
+from .chat_work_stage import WorkStageNote, project_work_stage_notes
 from .report_cpu_executor import ReportCpuExecutor
 from .diagnostic_requests import DiagnosticsSettingsRequest, BrowserDiagnosticBatch
 from .diagnostic_requests import BrowserDiagnosticEvent as BrowserDiagnosticEvent
@@ -8584,6 +8585,15 @@ def create_execution_kernel(
         limit: int = Query(default=500, ge=1, le=500),
     ) -> list[WorkItem]:
         return await work_service.list(engagement_id, offset=offset, limit=limit)
+
+    @app.get(
+        f"{API_PREFIX}/engagements/{{engagement_id}}/work-stage-notes",
+        response_model=list[WorkStageNote],
+        tags=["work"],
+        dependencies=[Depends(require_auth)],
+    )
+    async def read_work_stage_notes(engagement_id: str) -> list[WorkStageNote]:
+        return await project_work_stage_notes(store, engagement_id)
 
     @app.patch(
         f"{API_PREFIX}/engagements/{{engagement_id}}/work/setting",

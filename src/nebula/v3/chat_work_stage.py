@@ -16,16 +16,119 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from typing import Any
 
-from sqlalchemy import select
+from pydantic import BaseModel
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .database import EntityRow
-from .domain import ChatSession, Engagement, WorkItem
+from .domain import ChatSession, Engagement, WorkItem, WorkUpdate
 from .stored_entities import decode_stored
 from .storage import NebulaStore
 
 WORK_STAGE_KEY = "work_stage"
 """Read-time session metadata: the chat's project Work stage."""
+
+
+class WorkStageNote(BaseModel):
+    key: str
+    label: str
+    item_title: str | None = None
+    item_status: str | None = None
+    note: str | None = None
+
+
+def _note_preview(text: str) -> str | None:
+    text = " ".join(text.split())
+    if len(text) > 220:
+        text = text[:219].rstrip() + "…"
+    return text or None
+
+
+async def project_work_stage_notes(
+    store: NebulaStore, engagement_id: str
+) -> list[WorkStageNote]:
+    """Show one representative Work item per configured stage in the project."""
+
+    await store.get(Engagement, engagement_id)
+    async with store.database.session(bulk=True) as database:
+        labels = (await _effective_stage_labels(database, [engagement_id])).get(
+            engagement_id, {}
+        )
+        if not labels:
+            return []
+        stage = EntityRow.payload["stage"].as_string()
+        status = EntityRow.payload["status"].as_string()
+        # Working, blocked, or in review takes precedence over queued and done.
+        activity = case(
+            (status.in_(("in_progress", "blocked", "review")), 0),
+            (status == "done", 2),
+            else_=1,
+        )
+        ranked = (
+            select(
+                EntityRow.payload,
+                func.row_number()
+                .over(
+                    partition_by=stage,
+                    order_by=(
+                        activity,
+                        EntityRow.updated_at.desc(),
+                        EntityRow.id.desc(),
+                    ),
+                )
+                .label("stage_rank"),
+            )
+            .where(
+                EntityRow.kind == WorkItem.entity_kind,
+                EntityRow.engagement_id == engagement_id,
+                stage.in_(list(labels)),
+            )
+            .subquery()
+        )
+        rows = await database.scalars(
+            select(ranked.c.payload).where(ranked.c.stage_rank == 1)
+        )
+        items = {
+            item.stage: item for item in (decode_stored(WorkItem, row) for row in rows)
+        }
+        notes: list[WorkStageNote] = []
+        for key, label in labels.items():
+            item = items.get(key)
+            if item is None:
+                notes.append(WorkStageNote(key=key, label=label))
+                continue
+            summary = item.description
+            if item.last_update_at is not None:
+                payload = await database.scalar(
+                    select(EntityRow.payload)
+                    .where(
+                        EntityRow.kind == WorkUpdate.entity_kind,
+                        EntityRow.engagement_id == engagement_id,
+                        EntityRow.payload["item_id"].as_string() == item.id,
+                        EntityRow.created_at <= item.last_update_at,
+                    )
+                    .order_by(EntityRow.created_at.desc(), EntityRow.id.desc())
+                    .limit(1)
+                )
+                if payload is not None:
+                    update = decode_stored(WorkUpdate, payload)
+                    # Old check-ins saved only an explicitly requested stage.
+                    if "effective_stage" in update.model_fields_set:
+                        matches_stage = update.effective_stage == key
+                    else:
+                        matches_stage = update.stage is None or update.stage == key
+                    if matches_stage:
+                        summary = update.summary
+            notes.append(
+                WorkStageNote(
+                    key=key,
+                    label=label,
+                    item_title=item.title,
+                    item_status=item.status,
+                    note=_note_preview(summary),
+                )
+            )
+        return notes
 
 
 async def work_stages_for_chats(

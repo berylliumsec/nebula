@@ -88,7 +88,6 @@ const SECTIONS: Array<{ id: Section; label: string }> = [
   { id: "oversight", label: "Oversight" },
   { id: "memory", label: "Memory" },
   { id: "settings", label: "Settings" },
-  // The iPhone app's All projects; desktop and the browser link to the All projects page instead.
   { id: "projects", label: "All projects" },
 ];
 
@@ -160,9 +159,8 @@ export function ButlerModePage() {
   const openThreadId = params.get("thread") ?? undefined;
   const phoneTab = params.get("tab") === "threads" ? "threads" : "board";
   const sectionParam = params.get("section");
-  // The iPhone app reads files and lists projects inside Butler mode; elsewhere All projects is its own page.
-  const availableSections = nativeShell ? SECTIONS : SECTIONS.filter((item) => item.id !== "projects");
-  const section: Section = isSection(sectionParam) && availableSections.some((item) => item.id === sectionParam) ? sectionParam : "board";
+  const section: Section = isSection(sectionParam) ? sectionParam : "board";
+  const sectionLabel = (item: typeof SECTIONS[number]) => item.id === "projects" && !nativeShell ? "Project snapshots" : item.label;
   // The chat whose brief is open, a project's ongoing Butler thread, and a file to open in Code & files.
   const briefId = params.get("chat") ?? undefined;
   const projectThreadId = params.get("pthread") ?? undefined;
@@ -2047,8 +2045,8 @@ export function ButlerModePage() {
     : <Suspense fallback={loading}><ButlerCodeSection api={api} projectId={scopeProject} openPath={openFilePath} /></Suspense>;
 
   const sectionTabs = <nav className={styles.sections} aria-label="Butler sections">
-    {availableSections.map((item) => <button key={item.id} type="button" className={styles.sectionTab} aria-current={section === item.id ? "page" : undefined} onClick={() => setSection(item.id)}>
-      {item.label}
+    {SECTIONS.map((item) => <button key={item.id} type="button" className={styles.sectionTab} aria-current={section === item.id ? "page" : undefined} onClick={() => setSection(item.id)}>
+      {sectionLabel(item)}
       {item.id === "board" && states?.waiting ? <span className={styles.badge} data-state="waiting">{states.waiting}</span> : null}
       {item.id === "checkins" && checkInsNeedingYou ? <span className={styles.badge} data-state="waiting" title="Check-ins from the last 24 hours that need you">{checkInsNeedingYou}</span> : null}
       {item.id === "oversight" && bridge?.attentionCount ? <span className={styles.badge} data-state="failed">{bridge.attentionCount}</span> : null}
@@ -2100,7 +2098,7 @@ export function ButlerModePage() {
       {moreOpen && <div className={styles.sheetLayer}>
         <button type="button" className={styles.sheetScrim} aria-label="Close" tabIndex={-1} onClick={() => setMoreOpen(false)} />
         <div className={styles.sheet} role="dialog" aria-label="More in Butler">
-          {(nativeShell ? ["projects", "code", "memory", "settings"] as const : ["code", "memory", "settings"] as const).map((value) => <button key={value} type="button" className={styles.sheetRow} aria-current={section === value ? "page" : undefined} onClick={() => setSection(value)}>{SECTIONS.find((item) => item.id === value)?.label}<ChevronRight size={16} aria-hidden="true" /></button>)}
+          {SECTIONS.filter(({ id }) => id !== "board" && id !== "checkins" && id !== "oversight").map((item) => <button key={item.id} type="button" className={styles.sheetRow} aria-current={section === item.id ? "page" : undefined} onClick={() => setSection(item.id)}>{sectionLabel(item)}<ChevronRight size={16} aria-hidden="true" /></button>)}
           {!nativeShell && <Link className={styles.sheetRow} to="/projects">All projects<ChevronRight size={16} aria-hidden="true" /></Link>}
           {!nativeShell && <button type="button" className={styles.sheetRow} onClick={exit}>Open full Nebula<ChevronRight size={16} aria-hidden="true" /></button>}
         </div>
@@ -2111,6 +2109,7 @@ export function ButlerModePage() {
       {!boardHidden && <>{columns.middleHandle}{workspace}</>}
     </div>}
     {snapshot && <Suspense fallback={null}><ProjectSnapshotPanel key={`${snapshot.projectId}:${snapshot.sessionId}`} projectId={snapshot.projectId} projectName={snapshot.projectName} sessionId={snapshot.sessionId}
+      showStageNotes
       layerClassName={styles.snapshotLayer}
       minimized={snapshot.minimized}
       onMinimize={() => setSnapshot((current) => current && { ...current, minimized: true })}

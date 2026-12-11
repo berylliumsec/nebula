@@ -97,6 +97,15 @@ export const settingCatalog: SettingCatalogEntry[] = [
     keywords: ["butler", "check-ins", "checkins", "check results", "latest checks", "check summaries", "recent checks", "goal coverage", "project roster", "idle projects", "no eligible goals", "goal ID", "held excluded", "missing assessment", "needs you", "uncertain", "resolved", "butler mode", "open check chat", "what did butler find"],
   },
   {
+    id: "settings.butler-stage-notes",
+    label: "Butler stage notes",
+    description: "Open Project snapshots in Butler mode and choose a project to see the work item and a brief saved Work check-in for each stage",
+    category: "Automation",
+    scope: "Workspace",
+    target: "butler-project-snapshots",
+    keywords: ["stage notes", "project snapshots", "Butler project snapshot", "work by stage", "project stage progress", "what is happening at each stage"],
+  },
+  {
     id: "settings.butler-edit-message",
     label: "Edit a Butler message",
     description: "Open a Butler thread, choose Edit message on one of your messages, then Send edited message to replace it and continue in the same thread",
