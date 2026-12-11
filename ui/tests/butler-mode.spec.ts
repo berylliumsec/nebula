@@ -858,6 +858,95 @@ test("assistant upgrade Butler mode runs parallel threads beside every project's
   ]);
 });
 
+test("Butler reply typography keeps long updates readable on production LAN Core", async ({page}, testInfo) => {
+  test.setTimeout(150_000);
+  const longHeading = "Review the examples across the help center, including follow-up changes from each project";
+  const identifier = "release_notes_".repeat(18) + "fixture";
+  const code = "example=" + "x".repeat(180);
+  const answer = [
+    "## Review summary",
+    "The first pass is ready. Read the [review notes](/projects) before publishing.",
+    `### ${longHeading}`,
+    `**Pending.** Recheck the identifier \`${identifier}\` and record the outcome.`,
+    `\`\`\`text\n${code}\n\`\`\``,
+    RESULTS_TABLE,
+  ].join("\n\n");
+  const prompt = "Summarize the readability fixture.";
+  const stub = await startModelStub(Promise.resolve(), Promise.resolve(), () => Promise.resolve(answer));
+  let core: TestCore | undefined;
+  await withOwnedCleanup(async () => {
+    core = await startCore();
+    const api = await playwrightRequest.newContext({baseURL: `${core.origin}/api/v1/`, extraHTTPHeaders: {Authorization: `Bearer ${core.token}`}});
+    try {
+      await waitForCoreApi(api, 60_000);
+      const create = async <T,>(route: string, data: object): Promise<T> => {
+        const response = await coreMutation(api, "post", route, data);
+        expect(response.ok(), await response.text()).toBe(true);
+        return await response.json() as T;
+      };
+      const project = await create<{id: string}>("engagements", {name: "Reply typography fixture", status: "active", metadata: {}});
+      const provider = await create<{id: string; revision: number}>("providers", {name: "Reply typography model", provider_type: "vllm",
+        endpoint: `${stub.origin}/v1`, enabled: true, is_local: true, model_allowlist: ["security-model"],
+        privacy: {local_only: true, residency: [], permits_sensitive_data: false},
+        metadata: {default_model: "security-model", options: {context_window: 32768}}});
+      await create(`providers/${provider.id}/capabilities/verify`, {model: "security-model", expected_revision: provider.revision});
+      const runtime = {backend: "provider", provider_id: provider.id, model: "security-model", engagement_id: project.id};
+      await create("chat/control-assistant/session", runtime);
+      const title = "Release review";
+      const thread = await create<{id: string}>("chat/control-assistant/session", {...runtime, title, thread: true});
+      await create("chat/completions", {...runtime, control_assistant: true, session_id: thread.id, stream: false,
+        tools_enabled: false, include_knowledge: false, messages: [{role: "user", content: prompt}]});
+
+      const build = await (await page.request.get(`${core.origin}/web-build.json`)).json() as {assets: Record<string, string>};
+      const entry = Object.keys(build.assets).find(asset => /^assets\/index-.+\.js$/.test(asset))!;
+      expect(entry).toBeTruthy();
+      expect(createHash("sha256").update(await (await page.request.get(`${core.origin}/${entry}`)).body()).digest("hex")).toBe(build.assets[entry]);
+
+      await page.addInitScript(id => localStorage.setItem("nebula.engagement", id), project.id);
+      await pairBrowser(page, core, "Butler reply typography LAN browser");
+      await page.goto(`${core.origin}/butler?tab=threads&project=${project.id}`);
+      await page.getByRole("navigation", {name: "Butler threads"}).getByRole("button", {name: new RegExp(title)}).click();
+      const log = page.getByRole("log", {name: "Butler thread messages"});
+      const mainHeading = log.getByRole("heading", {name: "Review summary", level: 2});
+      const sectionHeading = log.getByRole("heading", {name: longHeading, level: 3});
+      await expect(sectionHeading).toBeVisible();
+      const fontSize = (element: HTMLElement) => parseFloat(getComputedStyle(element).fontSize);
+      expect(await mainHeading.evaluate(fontSize)).toBeGreaterThan(await sectionHeading.evaluate(fontSize));
+      const link = log.getByRole("link", {name: "review notes"});
+      await expect(link).toHaveAttribute("href", "/projects");
+      await expect(link).toHaveCSS("text-decoration-line", "underline");
+
+      const inlineCode = log.locator("p code").filter({hasText: identifier});
+      expect(await inlineCode.textContent()).toBe(identifier);
+      const inlineLines = await inlineCode.evaluate(node => node.getClientRects().length);
+      expect(inlineLines).toBeGreaterThan(1);
+      const block = log.locator("pre");
+      await expect(block).toHaveText(code);
+      await block.focus();
+      await expect(block).toBeFocused();
+      expect(await block.evaluate(node => node.scrollWidth > node.clientWidth)).toBe(true);
+      const table = log.getByRole("region", {name: "Butler response table"});
+      await expect(table.getByRole("table")).toBeVisible();
+      await expect(table).toHaveAttribute("tabindex", "0");
+      if (page.viewportSize()!.width <= 430) {
+        expect(await table.evaluate(node => node.scrollWidth > node.clientWidth)).toBe(true);
+      }
+      expect(await log.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+      expect((await new AxeBuilder({page}).include('[role="log"][aria-label="Butler thread messages"]').withTags(["wcag2a", "wcag2aa"]).analyze()).violations).toEqual([]);
+
+      await page.reload();
+      await expect(sectionHeading).toBeVisible();
+      await expect(inlineCode).toHaveText(identifier);
+      await testInfo.attach("butler-reply-lan", {body: JSON.stringify({origin: core.origin, bundle: entry, viewport: page.viewportSize()}), contentType: "application/json"});
+    } finally {
+      await api.dispose();
+    }
+  }, [
+    {name: "Butler reply fixture Core", dispose: () => core ? stopCore(core) : Promise.resolve()},
+    {name: "Butler reply fixture model", dispose: () => stopModelStub(stub)},
+  ]);
+});
+
 test("Butler goal brief preserves the original objective on production LAN Core", async ({page, isMobile}, testInfo) => {
   test.setTimeout(150_000);
   const stub = await startModelStub(Promise.resolve(), Promise.resolve());

@@ -1,9 +1,49 @@
-.markdown { min-width: 0; }
-.markdown > :first-child { margin-top: 0; }
-.markdown > :last-child { margin-bottom: 0; }
-.markdown :is(p, ul, ol, blockquote) { margin: 10px 0; }
-.markdown :is(h1, h2, h3, h4) { margin: 18px 0 8px; font-size: var(--type-title-sm); line-height: 1.4; }
-.markdown :not(pre) > code { padding: 1px 4px; border: 1px solid var(--border-soft); border-radius: var(--radius-control); background: var(--surface-muted); font-family: var(--font-mono); font-size: var(--type-secondary); overflow-wrap: anywhere; }
+.markdown {
+  min-width: 0;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.markdown > :is(p, ul, ol, blockquote, h1, h2, h3, h4, h5, h6, hr) {
+  max-inline-size: min(var(--reading-track), 72ch);
+}
+
+.markdown :is(p, ul, ol, blockquote) { margin: .7em 0; }
+.markdown :is(ul, ol) { padding-inline-start: 1.6em; }
+.markdown li + li { margin-block-start: .3em; }
+
+.markdown :is(h1, h2, h3, h4, h5, h6) {
+  margin: 1.35em 0 .45em;
+  color: var(--text-strong);
+  font-size: 1em;
+  font-weight: var(--weight-semibold);
+  line-height: 1.35;
+}
+.markdown h1 { font-size: 1.25em; }
+.markdown h2 { font-size: 1.12em; }
+.markdown :is(h4, h5, h6) { color: var(--muted-strong); }
+.markdown :is(h1, h2, h3, h4, h5, h6) + :is(p, ul, ol) { margin-block-start: 0; }
+
+.markdown blockquote {
+  padding-inline-start: .85em;
+  border-inline-start: 2px solid var(--border);
+  color: var(--muted-strong);
+}
+.markdown hr { margin: 1.4em 0; border: 0; border-block-start: 1px solid var(--border-soft); }
+
+.markdown a[href] {
+  color: var(--blue);
+  text-decoration: underline;
+  text-underline-offset: .18em;
+}
+
+.markdown :not(pre) > code {
+  color: var(--blue-bright);
+  font-family: var(--font-mono);
+  font-size: .9em;
+  overflow-wrap: anywhere;
+}
+
 .markdown pre { max-width: 100%; margin: 10px 0; padding: 10px 12px; overflow-x: auto; border: 1px solid var(--border-soft); border-radius: 8px; background: var(--surface-muted); font-family: var(--font-mono); font-size: var(--type-secondary); line-height: 1.55; white-space: pre; }
 .markdown pre code { padding: 0; border: 0; background: none; }
 
@@ -15,6 +55,7 @@
   border: 1px solid var(--border-soft);
   border-radius: 8px;
 }
+.markdown pre:focus-visible,
 .tableScroll:focus-visible { outline: 2px solid var(--focus-ring, var(--blue)); outline-offset: 2px; }
 .tableScroll table {
   width: 100%;
@@ -41,3 +82,6 @@
    Short columns (status, dates) keep a two-word value on one line; a narrow screen scrolls the table instead. */
 .tableScroll td:first-child { min-width: 12rem; }
 .tableScroll :is(th, td):not(:first-child) { min-width: 8em; }
+
+.markdown > :first-child { margin-block-start: 0; }
+.markdown > :last-child { margin-block-end: 0; }
