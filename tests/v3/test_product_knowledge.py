@@ -1514,14 +1514,30 @@ def test_product_help_explains_harness_failover_at_usage_limits(monkeypatch):
     assert "nebula.work.set_assistant_defaults" in text
 
 
-def test_product_search_finds_butler_check_ins_list(monkeypatch):
+def test_product_search_finds_butler_check_ins_list(tmp_path, monkeypatch):
+    from nebula.v3.knowledge_index import ChromaKnowledgeIndex
+    from nebula.v3.settings_assistant_tools import catalog, open_destination
+    from scripts.build_product_knowledge import ensure, source_digest, source_paths
+
+    ensure()
     monkeypatch.setattr("nebula.v3.product_knowledge._dense_query", lambda _: None)
     matches = search_product_knowledge(
-        "Where can I see the latest Butler check-in results for all projects?"
+        "Where can I see the Butler check-ins project roster and idle projects with no eligible goals?"
     )
     text = "\n".join(str(item["text"]) for item in matches)
-    assert "Butler check-ins" in text
-    assert "Butler mode" in text
+    assert "butler-checkins" in text
+    assert "Project roster" in text
+    assert "No eligible goals" in text
+    destination = next(item for item in catalog()["destinations"] if item["id"] == "butler-checkins")
+    assert "butler project roster" in destination["aliases"]
+    assert open_destination({"destination_id": destination["id"]})["client_action"] == {
+        "kind": "navigate", "destination_id": "butler-checkins",
+    }
+
+    digest = source_digest(source_paths())
+    index = ChromaKnowledgeIndex(tmp_path / "chroma")
+    assert index.sync_product_knowledge()["source_digest"] == digest
+    assert index._product_collection.metadata["source_digest"] == digest
 
 
 def test_product_search_explains_recoverable_refusals(monkeypatch):

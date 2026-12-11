@@ -29,10 +29,17 @@
 .summary :first-child { margin-top: 0; }
 .summary :last-child { margin-bottom: 0; }
 .coverage { min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.coverageTitle { margin: 0; font-size: 14px; color: var(--text); }
 .coverageCount { margin: 0; color: var(--text); font-size: 13px; font-weight: 600; }
 .coverageProject { border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
-.coverageProject summary { min-height: 44px; display: flex; align-items: center; padding: 8px 12px; color: var(--text); font-size: 13px; cursor: pointer; }
+.coverageProject summary { min-height: 44px; display: flex; align-items: center; gap: 8px; padding: 8px 12px; color: var(--text); font-size: 13px; cursor: pointer; }
 .coverageProject summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.coverageChevron { flex: none; color: var(--muted); }
+.coverageProject[open] > summary .coverageChevron { transform: rotate(90deg); }
+.coverageName { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.coverageMeta { flex: none; color: var(--muted); font-size: 12px; }
+.coverageIdle { margin: 0; padding: 0; list-style: none; }
+.coverageIdle li { padding: 8px 12px 8px 34px; border-top: 1px solid var(--border-soft); overflow-wrap: anywhere; }
 .coverageGoals { margin: 0; padding: 0; list-style: none; }
 .coverageGoals li { padding: 10px 12px; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
 .coverageGoals li p { margin: 5px 0; font-size: 13px; }

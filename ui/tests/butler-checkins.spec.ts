@@ -1,3 +1,4 @@
+import AxeBuilder from "@axe-core/playwright";
 import { createHash } from "node:crypto";
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -117,6 +118,10 @@ async def seed():
         alpha, beta = sys.argv[2], sys.argv[3]
         await store.create(ChatSession(id="checkins-goal-chat", engagement_id=beta, title="Sample parser fixture", model="test-model", provider_profile_id="provider-1"))
         await store.create(ChatSession(id="checkins-check-chat", engagement_id=beta, title="Butler check fixture", model="test-model", provider_profile_id="provider-1", metadata={"control_assistant": True}))
+        roster = [
+            {"project_id": alpha, "name": "Alpha idle at check time", "status": "active"},
+            {"project_id": beta, "name": "Beta fixture", "status": "active"},
+        ]
         rows = [
             ("needs", beta, "needs_attention", 5, 'goal "Sample parser fixture" blocked', "Waiting for an operator decision to run the next step.\\n\\nApprove or deny it in the chat.", "checkins-goal-chat", "checkins-check-chat"),
             ("wide", alpha, "resolved", 25, "scheduled goal coverage", "Assessed the eligible goal.", None, None),
@@ -133,6 +138,7 @@ async def seed():
                 summary_post={"state": "queued", "reason": "summary_or_decision"},
                 goal_checklist_started_at=now if scheduled else None,
                 held_goal_count=1 if scheduled else 0,
+                goal_checklist_projects=roster if scheduled else [],
                 goal_checklist=[{"goal_id": "fixture-goal", "project_id": beta, "project_name": "Beta fixture", "session_id": "checkins-goal-chat", "title": "Sample parser fixture", "objective": "Continue parser research", "status": "running", "revision": 2, "review": {"verdict": "action_taken", "evidence": "Core reports parser step 4 running.", "next_step": "Verify the next turn."}}] if scheduled else [],
             ))
     finally:
@@ -224,16 +230,33 @@ test("Butler check-ins list finished checks across projects on production LAN Co
       await popup.getByRole("button", { name: "Close chat" }).click();
       await expect(popup).toBeHidden();
 
+      await expect(pane.getByRole("region", { name: "Project roster" })).toHaveCount(0);
       await rows.nth(1).click();
-      await expect(pane.getByText(/Goal coverage: 1 of 1 assessed/)).toContainText("1 held excluded");
-      await pane.getByText("Beta fixture · 1 goal").click();
-      await expect(pane.getByText("Goal ID: fixture-goal · running at snapshot")).toBeVisible();
-      await expect(pane.getByText("Core reports parser step 4 running.")).toBeVisible();
-      await expect(pane.getByRole("button", { name: "Open goal chat" })).toBeVisible();
+      const coverage = pane.getByRole("region", { name: "Project roster" });
+      await expect(coverage.getByText(/2 projects on roster/)).toHaveText(/1 of 1 goals assessed.*1 held excluded/);
+      const idle = coverage.locator("summary").filter({ hasText: "No eligible goals" });
+      await expect(idle).toContainText("1 project");
+      expect((await idle.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      await expect(coverage.getByText("Alpha idle at check time")).toBeHidden();
+      await idle.focus();
+      await idle.press("Enter");
+      await expect(coverage.getByText("Alpha idle at check time")).toBeVisible();
+      await coverage.locator("summary").filter({ hasText: "Beta fixture" }).click();
+      await expect(coverage.getByText("Goal ID: fixture-goal · running at snapshot")).toBeVisible();
+      await expect(coverage.getByText("Core reports parser step 4 running.")).toBeVisible();
+      await expect(coverage.getByRole("button", { name: "Open goal chat" })).toBeVisible();
+      expect(await coverage.evaluate(element => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
+      const accessibility = await new AxeBuilder({ page }).include('[aria-label="Project roster"]').analyze();
+      expect(accessibility.violations).toEqual([]);
+      await coverage.screenshot({ path: testInfo.outputPath("check-in-project-roster.png") });
+      await testInfo.attach("check-in-project-roster", { path: testInfo.outputPath("check-in-project-roster.png"), contentType: "image/png" });
 
-      // The section is in the URL, so a reload returns to it.
+      // The URL reopens the section, and the saved roster can be read again.
       await page.reload();
-      await expect(page.getByRole("region", { name: "Check-ins" }).getByRole("button", { name: /host command stalled/ })).toBeVisible({ timeout: 30_000 });
+      await expect(pane.getByRole("button", { name: /host command stalled/ })).toBeVisible({ timeout: 30_000 });
+      await rows.nth(1).click();
+      await idle.click();
+      await expect(coverage.getByText("Alpha idle at check time")).toBeVisible();
     } finally {
       await api.dispose();
     }

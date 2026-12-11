@@ -95,7 +95,7 @@ describe("ButlerCheckIns", () => {
     await user.click(await screen.findByRole("button", { name: /Nebula-wide check/ }));
     expect(screen.getByText(/Goal coverage: 1 of 2 assessed/)).toHaveTextContent("1 held excluded");
     expect(screen.getByText(/Goal coverage: 1 of 2 assessed/)).toHaveTextContent("1 missing");
-    await user.click(screen.getByText("Alpha · 2 goals"));
+    await user.click(within(screen.getByRole("region", { name: "Goal coverage" })).getByText("Alpha"));
     expect(screen.getByText("Goal ID: goal-1 · running at snapshot")).toBeVisible();
     expect(screen.getByText("Core reports the goal at step 4.")).toBeVisible();
     expect(screen.getByText("Missing assessment")).toBeVisible();

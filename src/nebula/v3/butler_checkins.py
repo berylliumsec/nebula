@@ -208,6 +208,10 @@ def butler_checkins_router(store: NebulaStore) -> APIRouter:
                     "outcome": _clip(item.outcome.strip(), 500),
                     "goal_coverage": (
                         {
+                            "projects": [
+                                {"id": row["project_id"], "name": row["name"]}
+                                for row in item.goal_checklist_projects
+                            ],
                             "total": len(checklist),
                             "reviewed": sum(row.get("review") is not None for row in checklist),
                             "held_excluded": item.held_goal_count + len(exempted),

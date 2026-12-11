@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import type { ApiClient } from "../api/client";
-import { CHECK_IN_STATUSES, CHECK_IN_WINDOWS, listButlerCheckInsIfChanged, type ButlerCheckIn, type ButlerCheckInPage, type ButlerCheckInStatus, type ButlerCheckInWindow } from "../api/butlerCheckIns";
+import { CHECK_IN_STATUSES, CHECK_IN_WINDOWS, listButlerCheckInsIfChanged, type ButlerCheckIn, type ButlerCheckInPage, type ButlerCheckInStatus, type ButlerGoalCoverage, type ButlerCheckInWindow } from "../api/butlerCheckIns";
 import { butlerCaseStage } from "../butlerStage";
 import { logCaughtDiagnostic } from "../diagnostics";
 import { resolvedTimeZone, useTimeZonePreference } from "../state/timeZonePreference";
@@ -160,31 +160,8 @@ function CheckInRow({ item, timeZone, open, onToggle, onOpenChat, onAsk }: { ite
       <p className={styles.meta}>{item.trigger === "periodic" ? "Periodic check" : "Event check"} · {item.signal}{item.scope === "nebula" ? ` · run from ${item.project.name}` : ""}</p>
       {item.outcome && !item.summary.startsWith(item.outcome.slice(0, 200)) && <p className={styles.meta}>Core: {item.outcome}</p>}
       {item.summary ? <div className={styles.summary}><ButlerMarkdown content={item.summary} /></div> : <p className={styles.meta}>Butler saved no reply for this check.</p>}
-      {item.goalCoverage ? <div className={styles.coverage}>
-        <p className={styles.coverageCount}>
-          Goal coverage: {item.goalCoverage.reviewed} of {item.goalCoverage.total} assessed
-          {item.goalCoverage.heldExcluded ? ` · ${item.goalCoverage.heldExcluded} held excluded` : ""}
-          {item.goalCoverage.missingGoalIds.length ? ` · ${item.goalCoverage.missingGoalIds.length} missing` : ""}
-        </p>
-        {Array.from(new Set(item.goalCoverage.goals.map((goal) => goal.projectId))).map((projectId) => {
-          const goals = item.goalCoverage!.goals.filter((goal) => goal.projectId === projectId);
-          return <details key={projectId} className={styles.coverageProject}>
-            <summary>{goals[0]?.projectName || projectId} · {goals.length} {goals.length === 1 ? "goal" : "goals"}</summary>
-            <ul className={styles.coverageGoals}>{goals.map((goal) => <li key={goal.goalId}>
-              <div className={styles.coverageGoalTitle}>
-                <strong>{goal.title || goal.objective}</strong>
-                <span>{goal.exempted ? "Held during check" : goal.review?.verdict.replaceAll("_", " ") || "Missing assessment"}</span>
-              </div>
-              <p className={styles.meta}>Goal ID: {goal.goalId} · {goal.status} at snapshot</p>
-              {goal.review && <>
-                <p>{goal.review.evidence}</p>
-                <p className={styles.meta}>Next: {goal.review.nextStep}</p>
-              </>}
-              <button type="button" className="button secondary" onClick={() => onOpenChat(goal.sessionId, goal.title || goal.objective, goal.projectId)}>Open goal chat</button>
-            </li>)}</ul>
-          </details>;
-        })}
-      </div> : item.scope === "nebula" ? <p className={styles.meta}>This older check has no goal-by-goal record.</p> : null}
+      {item.goalCoverage ? <CheckInCoverage coverage={item.goalCoverage} onOpenChat={onOpenChat} />
+        : item.scope === "nebula" ? <p className={styles.meta}>No project roster or goal assessments were saved for this check.</p> : null}
       <div className={styles.actions}>
         {item.checkSessionId && <button type="button" className="button primary" onClick={() => onOpenChat(item.checkSessionId!, `Butler check · ${item.title}`, item.project.id)}>Open check chat</button>}
         {item.sourceSession && <button type="button" className="button secondary" onClick={() => onOpenChat(item.sourceSession!.id, item.sourceSession!.title, item.project.id)}>Open {item.sourceSession.title || "chat"}</button>}
@@ -192,4 +169,66 @@ function CheckInRow({ item, timeZone, open, onToggle, onOpenChat, onAsk }: { ite
       </div>
     </div>}
   </li>;
+}
+
+function CheckInCoverage({ coverage, onOpenChat }: { coverage: ButlerGoalCoverage } & Pick<ButlerCheckInsProps, "onOpenChat">) {
+  const roster = coverage.projects;
+  const projects = new Map((roster ?? []).map(project => [project.id, { ...project, goals: [] as ButlerGoalCoverage["goals"] }]));
+  for (const goal of coverage.goals) {
+    let project = projects.get(goal.projectId);
+    if (!project) {
+      project = { id: goal.projectId, name: goal.projectName || goal.projectId, goals: [] };
+      projects.set(project.id, project);
+    }
+    project.goals.push(goal);
+  }
+  const grouped = Array.from(projects.values());
+  const withGoals = grouped.filter(project => project.goals.length > 0);
+  const withoutGoals = grouped.filter(project => project.goals.length === 0);
+  // If a previous version supplied goals without a roster, show that evidence
+  // without treating the goal-derived project count as the complete roster.
+  const hasRoster = roster !== undefined && projects.size === roster.length;
+
+  return <section className={styles.coverage} aria-label={hasRoster ? "Project roster" : "Goal coverage"}>
+    {hasRoster && <h4 className={styles.coverageTitle}>Project roster</h4>}
+    <p className={styles.coverageCount}>
+      {hasRoster ? `${roster.length} ${roster.length === 1 ? "project" : "projects"} on roster · ` : "Goal coverage: "}
+      {coverage.reviewed} of {coverage.total} {hasRoster ? "goals assessed" : "assessed"}
+      {coverage.heldExcluded ? ` · ${coverage.heldExcluded} held excluded` : ""}
+      {coverage.missingGoalIds.length ? ` · ${coverage.missingGoalIds.length} missing` : ""}
+    </p>
+    {withGoals.map(({ id, name, goals }) => (
+      <details key={id} className={styles.coverageProject}>
+        <summary>
+          <ChevronRight size={14} aria-hidden="true" className={styles.coverageChevron} />
+          <span className={styles.coverageName}>{name}</span>
+          <span className={styles.coverageMeta}>{hasRoster
+            ? `${goals.filter(goal => goal.review).length} of ${goals.length} assessed`
+            : `${goals.length} ${goals.length === 1 ? "goal" : "goals"}`}</span>
+        </summary>
+        <ul className={styles.coverageGoals}>{goals.map((goal) => <li key={goal.goalId}>
+          <div className={styles.coverageGoalTitle}>
+            <strong>{goal.title || goal.objective}</strong>
+            <span>{goal.exempted ? "Held during check" : goal.review?.verdict.replaceAll("_", " ") || "Missing assessment"}</span>
+          </div>
+          <p className={styles.meta}>Goal ID: {goal.goalId} · {goal.status} at snapshot</p>
+          {goal.review && <>
+            <p>{goal.review.evidence}</p>
+            <p className={styles.meta}>Next: {goal.review.nextStep}</p>
+          </>}
+          <button type="button" className="button secondary" onClick={() => onOpenChat(goal.sessionId, goal.title || goal.objective, goal.projectId)}>Open goal chat</button>
+        </li>)}</ul>
+      </details>
+    ))}
+    {withoutGoals.length > 0 && <details className={styles.coverageProject}>
+      <summary>
+        <ChevronRight size={14} aria-hidden="true" className={styles.coverageChevron} />
+        <span className={styles.coverageName}>No eligible goals</span>
+        <span className={styles.coverageMeta}>{withoutGoals.length} {withoutGoals.length === 1 ? "project" : "projects"}</span>
+      </summary>
+      <ul className={styles.coverageIdle}>
+        {withoutGoals.map(project => <li key={project.id}>{project.name}</li>)}
+      </ul>
+    </details>}
+  </section>;
 }
