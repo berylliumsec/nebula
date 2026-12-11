@@ -150,7 +150,7 @@
   background: var(--surface);
 }
 
-.card p,
+.card > p,
 .now p {
   margin: 0;
   /* Goals carry long paths, hashes and IDs with no break opportunity. */
@@ -358,8 +358,8 @@
   text-transform: capitalize;
 }
 
-.card p, .goalSection { max-width: 72ch; }
-.card p { white-space: pre-wrap; }
+.card > p, .goalSection { max-width: 72ch; }
+.card > p { white-space: pre-wrap; }
 .goalSection { min-width: 0; }
 .goalSection h4 { margin: 0 0 6px; font-size: var(--type-secondary); font-weight: var(--weight-semibold); }
 .card .steps { border: 0; }
@@ -407,6 +407,53 @@
   font-weight: var(--weight-semibold);
   cursor: pointer;
 }
-.instructions[open] summary svg { transform: rotate(90deg); }
+.instructions[open] > summary svg,
+.original[open] > summary svg { transform: rotate(90deg); }
+.instructions summary:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
 .instructions summary::-webkit-details-marker,
 .moreActions summary::-webkit-details-marker { display: none; }
+
+.instructionBody {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  max-inline-size: 66ch;
+  padding-block: 8px 0;
+  color: var(--text-strong);
+  font-size: var(--type-body);
+}
+
+.originalTools {
+  display: grid;
+  position: relative;
+  border-block-start: 1px solid var(--border-soft);
+  color: var(--muted-strong);
+}
+.originalTools > button {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-end: 0;
+  min-inline-size: var(--touch-target);
+  min-block-size: var(--touch-target);
+  display: grid;
+  place-items: center;
+}
+.original > summary {
+  justify-content: start;
+  margin-inline-end: calc(var(--touch-target) + 8px);
+  font-weight: var(--weight-medium);
+  font-size: var(--type-secondary);
+}
+.original pre {
+  margin: 4px 0 0;
+  padding: 12px;
+  border-radius: var(--radius-control);
+  background: var(--surface-muted);
+  font: var(--type-secondary) / 1.55 var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.copyStatus { font-size: var(--type-secondary); }

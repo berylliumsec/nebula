@@ -1770,8 +1770,10 @@ them. Background Butler checks never hold or release work.
 
 Open **Butler board goal chats** and select a chat's card. The goal overview
 shows its status and objective. Long objectives show a labeled preview.
-Expand **Full goal instructions** to read the original objective, including
-its line breaks. **Work in order** appears when Core has a saved plan and
+Expand **Full goal instructions** to read the objective with its headings,
+paragraphs, and lists. Open **Original text** to see the exact wording and
+line breaks, or use **Copy original goal instructions** to copy them.
+**Work in order** appears when Core has a saved plan and
 marks the current step when Core reports one. **Done when** lists the saved
 completion criteria. **Ask Butler about this** adds the goal to a Butler
 question. **More chat actions** contains Archive and Delete.

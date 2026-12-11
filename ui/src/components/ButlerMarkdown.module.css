@@ -19,9 +19,9 @@
   font-weight: var(--weight-semibold);
   line-height: 1.35;
 }
-.markdown h1 { font-size: 1.25em; }
-.markdown h2 { font-size: 1.12em; }
 .markdown :is(h4, h5, h6) { color: var(--muted-strong); }
+.markdown :is(h1, [data-objective-heading="4"]) { font-size: 1.25em; color: var(--text-strong); }
+.markdown :is(h2, [data-objective-heading="5"]) { font-size: 1.12em; color: var(--text-strong); }
 .markdown :is(h1, h2, h3, h4, h5, h6) + :is(p, ul, ol) { margin-block-start: 0; }
 
 .markdown blockquote {
