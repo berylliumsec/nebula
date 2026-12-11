@@ -75,6 +75,10 @@ test("notebook real Core fills its workbench and scrolls to the last cell", asyn
     await expect(lastCell).not.toBeInViewport();
     await panel.focus();
     await page.keyboard.press("End");
+    expect(await panel.evaluate(element => {
+      const {outlineStyle, outlineOffset, outlineWidth} = getComputedStyle(element);
+      return outlineStyle !== "none" && parseFloat(outlineWidth) > 0 && parseFloat(outlineOffset) <= 0;
+    })).toBe(true);
     await expect(lastCell).toBeInViewport();
     await expect(panel.getByRole("button", {name: "Refresh notebook"})).toBeInViewport();
   };
