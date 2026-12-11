@@ -46,7 +46,8 @@
 .focused-workbench-heading { display: grid; min-width: 0; gap: 2px; }
 .focused-workbench-heading > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .focused-workbench-heading small { color: var(--muted); font-size: var(--type-meta); }
-.sessions-page .workbench-full-screen-toggle { display: inline-flex; gap: 7px; width: auto; min-height: 44px; flex: 0 0 auto; white-space: nowrap; }
+.sessions-page .workbench-full-screen-toggle,
+.sessions-page .session-toolbar-actions > .workbench-full-screen-toggle { display: inline-flex; padding-inline: 12px; gap: 7px; width: auto; min-height: 44px; flex: 0 0 auto; white-space: nowrap; }
 .workbench-full-screen-toggle kbd { padding: 1px 4px; color: var(--muted); border: 1px solid var(--border-soft); border-radius: 4px; }
 @media (max-width: 760px) {
   .sessions-page.full-screen > .focused-workbench-toolbar .session-toolbar-actions,

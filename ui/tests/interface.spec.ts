@@ -994,7 +994,7 @@ test("stabilization Workbench keeps Automate task clear at a crowded desktop wid
   expect(actionBox!.y).toBeGreaterThanOrEqual(navBox!.y + navBox!.height - 1);
   expect(actionBox!.x + actionBox!.width).toBeLessThanOrEqual(headerBox!.x + headerBox!.width);
   const nav = header.getByRole("tablist", { name: "Workbench views" });
-  const tools = header.getByRole("button", { name: "Tool assistance" });
+  const tools = header.getByRole("button", { name: "Full screen", exact: true });
   const [navRight, toolsLeft] = await Promise.all([nav.boundingBox(), tools.boundingBox()]);
   expect(navRight && toolsLeft).toBeTruthy();
   expect(navRight!.x + navRight!.width).toBeLessThanOrEqual(toolsLeft!.x + 1);
@@ -2859,7 +2859,7 @@ reloadTest("stabilization Butler launcher stays in shared chrome without coverin
     await expect(assistant).toBeVisible();
     await assistant.getByRole("button", { name: "Close Butler" }).click();
     await mobileNav.getByRole("button", { name: "More workbench views" }).click();
-    await page.getByRole("dialog", { name: "More" }).getByRole("button", { name: "Focus mode" }).click();
+    await page.getByRole("dialog", { name: "More" }).getByRole("button", { name: "Full screen" }).click();
     await expect(page.locator(".sessions-page.full-screen .session-toolbar").getByRole("button", { name: "Open Butler" })).toBeVisible();
   }
 });
@@ -3067,7 +3067,7 @@ reloadTest("theme picker Quiet Lens reveals real navigation and keeps multiline 
     await expect(composer).toHaveValue(Array.from({ length: 16 }, (_, index) => `Line ${index + 1}`).join("\n"));
 
     await topHandle.hover();
-    await page.getByRole("button", { name: "Enter focus mode" }).click();
+    await page.getByRole("button", { name: "Full screen" }).click();
     const focusToolbar = page.locator(".sessions-page.full-screen > .session-toolbar");
     const focusTabs = focusToolbar.locator(".session-tabs");
     await page.mouse.move(400, 400);
@@ -3212,8 +3212,8 @@ test("theme picker Studio Dark keeps the project and Workbench readable across v
   if (testInfo.project.name === "desktop") await page.setViewportSize({ width: 2880, height: 1554 });
   if ((page.viewportSize()?.width ?? 1440) <= 760) {
     await page.getByRole("button", { name: "More workbench views" }).click();
-    await page.getByRole("dialog", { name: "More" }).getByRole("button", { name: "Focus mode" }).click();
-  } else await page.getByRole("button", { name: "Enter focus mode" }).click();
+    await page.getByRole("dialog", { name: "More" }).getByRole("button", { name: "Full screen" }).click();
+  } else await page.getByRole("button", { name: "Full screen" }).click();
   await expect(page.locator(".sessions-page.chat-focus")).toBeVisible();
   const focusGeometry = await page.locator(".sessions-page.chat-focus").evaluate(element => {
     const root = element.getBoundingClientRect();
@@ -5103,7 +5103,7 @@ test("the 320px mobile companion keeps controls visible and the composer above n
   expect(geometry.navigationIcons.every(({ width, height }) => width >= 18 && height >= 18)).toBe(true);
 
   await page.getByRole("button", { name: "More workbench views" }).click();
-  const focusAction = page.getByRole("dialog", { name: "More" }).getByRole("button", { name: "Focus mode" });
+  const focusAction = page.getByRole("dialog", { name: "More" }).getByRole("button", { name: "Full screen" });
   await expect(focusAction).toBeVisible();
   await focusAction.click();
   const fullScreenGeometry = await page.locator(".sessions-page.full-screen").evaluate((element) => {
@@ -5127,7 +5127,7 @@ test("the 320px mobile companion keeps controls visible and the composer above n
     viewportWidth: 320,
     viewportHeight: 700,
   });
-  await page.getByRole("button", { name: "Exit focus mode" }).click();
+  await page.getByRole("button", { name: "Exit full screen" }).click();
 
   await page.getByRole("button", { name: "More workbench views" }).click();
   const more = page.getByRole("dialog", { name: "More" });
@@ -7356,7 +7356,7 @@ reloadTest("assistant upgrade Chat tools menu creates a tab for every companion"
     {menu: "Terminal", tab: "Terminal 1"}, {menu: "Terminal", tab: "Terminal 2"},
     {menu: "Code editor", tab: "Code 1"}, {menu: "Browser", tab: "Browser 1"},
     {menu: "Notes", tab: "Notes 1"}, {menu: "Notebook", tab: "Notebook 1"},
-    {menu: "Chat details", tab: "Chat details 1"}, {menu: "Tool assistance", tab: "Tool assistance 1"},
+    {menu: "Chat details", tab: "Chat details 1"},
   ];
   for (const [index, entry] of entries.entries()) {
     if (mobile) {
@@ -7374,7 +7374,7 @@ reloadTest("assistant upgrade Chat tools menu creates a tab for every companion"
     await expect(active.getByRole("tab", {name: "Side 1"})).toBeVisible();
   }
   await page.reload();
-  const last = page.getByRole("region", {name: "Tool assistance 1 beside chat"});
+  const last = page.getByRole("region", {name: "Chat details 1 beside chat"});
   await expect(last).toBeVisible();
   await expect(last.getByRole("tab", {name: "Terminal 2"})).toBeVisible();
   await expect(last.getByRole("tab", {name: "Code 1"})).toBeVisible();
@@ -10057,27 +10057,27 @@ test("stabilization studio conversation keeps context and thinking readable", as
     await page.screenshot({ path: testInfo.outputPath(`studio-${theme}.png`) });
   }
   await setTheme(page, "zero-dark");
-  if (testInfo.project.name === "desktop") await page.getByRole("button", { name: "Enter focus mode" }).click();
+  if (testInfo.project.name === "desktop") await page.getByRole("button", { name: "Full screen" }).click();
   else {
     await page.getByRole("button", { name: "More workbench views" }).click();
-    await page.getByRole("dialog", { name: "More" }).getByRole("button", { name: "Focus mode" }).click();
+    await page.getByRole("dialog", { name: "More" }).getByRole("button", { name: "Full screen" }).click();
   }
   await expect(page.locator(".sessions-page.chat-focus")).toBeVisible();
   await expect(page.locator(".chat-studio-rail")).toBeHidden();
   await expect(page.locator(".app-shell > .side-nav, .app-shell > .mobile-companion-nav")).toBeHidden();
   await expect(page.locator(".sessions-page.chat-focus > .session-toolbar")).toBeVisible();
   await expect(page.getByRole("textbox", { name: "Message the analyst assistant" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Exit focus mode" })).toBeFocused();
+  await expect(page.getByRole("button", { name: "Exit full screen" })).toBeFocused();
   const focusBounds = await page.locator(".sessions-page.chat-focus").evaluate(element => {
     const rect = element.getBoundingClientRect();
     return { left: rect.left, right: innerWidth - rect.right, top: rect.top, bottom: innerHeight - rect.bottom };
   });
   expect(Object.values(focusBounds).every(value => Math.abs(value) <= 1)).toBe(true);
   await page.screenshot({ path: testInfo.outputPath("studio-focus.png") });
-  await page.getByRole("button", { name: "Exit focus mode" }).click();
+  await page.getByRole("button", { name: "Exit full screen" }).click();
   await expect(page.locator(".sessions-page.chat-focus")).toHaveCount(0);
   if (testInfo.project.name === "desktop") await expect(page.locator(".chat-studio-rail")).toBeVisible();
-  await expect(page.getByRole("button", { name: testInfo.project.name === "desktop" ? "Enter focus mode" : "More workbench views" })).toBeFocused();
+  await expect(page.getByRole("button", { name: testInfo.project.name === "desktop" ? "Full screen" : "More workbench views" })).toBeFocused();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
   expect((await new AxeBuilder({ page }).include(".chat-studio").analyze()).violations).toEqual([]);
 });
@@ -10929,9 +10929,9 @@ test("the workbench expands to the full viewport with compact chrome and complet
   const mobile = (page.viewportSize()?.width ?? 1440) <= 760;
   if (mobile) {
     await page.getByRole("button", { name: "More workbench views" }).click();
-    await page.getByRole("dialog", { name: "More" }).getByRole("button", { name: "Focus mode" }).click();
+    await page.getByRole("dialog", { name: "More" }).getByRole("button", { name: "Full screen" }).click();
   } else {
-    await page.getByRole("button", { name: "Enter focus mode" }).click();
+    await page.getByRole("button", { name: "Full screen" }).click();
   }
   const workbench = page.locator(".sessions-page.full-screen");
   await expect(workbench).toBeVisible();
@@ -10961,7 +10961,7 @@ test("the workbench expands to the full viewport with compact chrome and complet
   if (mobile) return;
 
   await page.getByRole("tab", { name: "Terminal", exact: true }).click();
-  await page.getByRole("button", { name: "Enter focus mode" }).click();
+  await page.getByRole("button", { name: "Full screen" }).click();
   const focusToolbarHeight = await focusToolbar.evaluate((element) => element.getBoundingClientRect().height);
   // Other workbench views retain their compact tab toolbar in full screen.
   expect(focusToolbarHeight).toBeLessThanOrEqual(57);
@@ -10994,7 +10994,7 @@ test("the workbench expands to the full viewport with compact chrome and complet
   }
 
   await page.keyboard.press("Escape");
-  await expect(page.getByRole("button", { name: "Enter focus mode" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Full screen" })).toBeVisible();
   await expect(page.locator(".sessions-page")).not.toHaveClass(/full-screen/);
 });
 
@@ -11020,10 +11020,10 @@ test("phone shell Code Browser and Files focus leaves only the work surface and 
       await page.getByRole("button", { name: "More workbench views" }).click();
       await page.getByRole("dialog", { name: "More" }).getByRole("button", { name: label, exact: true }).click();
       await page.getByRole("button", { name: "More workbench views" }).click();
-      await page.getByRole("dialog", { name: "More" }).getByRole("button", { name: "Focus mode" }).click();
+      await page.getByRole("dialog", { name: "More" }).getByRole("button", { name: "Full screen" }).click();
     } else {
       await page.getByRole("tab", { name: tab, exact: true }).click();
-      await page.getByRole("button", { name: "Enter focus mode" }).click();
+      await page.getByRole("button", { name: "Full screen" }).click();
     }
     const focused = page.locator(".sessions-page.workbench-focus.full-screen");
     await expect(focused).toBeVisible();
@@ -11034,7 +11034,7 @@ test("phone shell Code Browser and Files focus leaves only the work surface and 
     await expect(focused.locator(".focused-workbench-title")).toHaveText(label);
     await expect(focused.locator(control)).toBeVisible();
     await expect(focused.locator(content)).toBeVisible();
-    const exit = focused.getByRole("button", { name: "Exit focus mode" });
+    const exit = focused.getByRole("button", { name: "Exit full screen" });
     await expect(exit).toBeFocused();
     const bounds = await focused.evaluate(element => {
       const rect = element.getBoundingClientRect();
@@ -11059,7 +11059,7 @@ test("phone shell Code Browser and Files focus leaves only the work surface and 
     else await exit.click();
     await expect(focused).toHaveCount(0);
     await expect(page.locator("html")).not.toHaveAttribute("data-nebula-workbench-focus", "true");
-    await expect(page.getByRole("button", { name: mobile ? "More workbench views" : "Enter focus mode" })).toBeFocused();
+    await expect(page.getByRole("button", { name: mobile ? "More workbench views" : "Full screen" })).toBeFocused();
     await expect(page.locator(content)).toBeVisible();
   }
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
@@ -12180,28 +12180,22 @@ test("tool follow-up runtime lives in Settings and its Workbench toggles persist
   });
 
   await openWorkspace(page, "/", "Workbench");
-  await expect(page.getByRole("combobox", { name: "Post-tool analysis backend" })).toHaveCount(0);
-  await page.getByRole("button", { name: "Tool assistance" }).click();
-  const suggestions = page.getByRole("checkbox", { name: "Suggest next steps" });
-  await suggestions.click();
-  await expect(suggestions).toBeChecked();
-  await expect.poll(() => postToolConfig.suggest_next_steps).toBe(true);
-  const enabledFeedback = page.getByRole("status").filter({ hasText: "Next-step suggestions" });
-  await expect(enabledFeedback).toContainText("Next-step suggestions enabled");
-  await expect(enabledFeedback.getByRole("link", { name: "Open Settings" })).toHaveCount(0);
-  if (testInfo.project.name === "desktop") await expect(page.locator(".session-toolbar")).toHaveScreenshot("tool-follow-up-workbench-toolbar.png");
-
+  await expect(page.getByRole("button", { name: "Tool assistance" })).toHaveCount(0);
   await openWorkspace(page, "/settings#post-tool-assistant-settings", "Settings");
   const panel = page.locator("#post-tool-assistant-settings");
   await expect(panel).toBeVisible();
+  const suggestions = panel.getByRole("switch", { name: "Suggest next steps" });
+  await suggestions.click();
+  await expect(suggestions).toBeChecked();
+  expect(postToolConfig.suggest_next_steps).toBe(false);
+  await panel.getByRole("button", { name: "Save changes" }).click();
+  await expect.poll(() => postToolConfig.suggest_next_steps).toBe(true);
   await expect(panel.getByRole("combobox", { name: "Tool follow-up runtime" })).toHaveValue("harness:harness-1");
   await expect(panel.getByLabel("Tool follow-up model")).toHaveValue("gpt-5-codex");
   expect(await findPathologicalText(page)).toEqual([]);
-  if (testInfo.project.name === "desktop") await expect(panel).toHaveScreenshot("tool-follow-up-settings.png");
 });
 
-test("tool follow-up toggles explain missing runtime setup", async ({ page }, testInfo) => {
-  test.skip(testInfo.project.name === "narrow", "Compact Workbench toolbar toggles are intentionally desktop-only.");
+test("tool follow-up toggles explain missing runtime setup", async ({ page }) => {
   let postToolConfig = {
     suggest_next_steps: false,
     take_notes: false,
@@ -12226,18 +12220,14 @@ test("tool follow-up toggles explain missing runtime setup", async ({ page }, te
     await route.fallback();
   });
 
-  await openWorkspace(page, "/", "Workbench");
-  await page.getByRole("button", { name: "Tool assistance" }).click();
-  const notes = page.getByRole("checkbox", { name: "Take notes" });
+  await openWorkspace(page, "/settings#post-tool-assistant-settings", "Settings");
+  const panel = page.locator("#post-tool-assistant-settings");
+  const notes = panel.getByRole("switch", { name: "Take notes" });
   await notes.click();
-
-  await expect(notes).not.toBeChecked();
+  await expect(notes).toBeChecked();
   expect(postToolConfig.take_notes).toBe(false);
-  const feedback = page.getByRole("alert");
-  await expect(feedback).toContainText("Analysis runtime required");
-  await expect(feedback).toContainText("Choose an enabled model provider or agent harness in Settings");
-  await expect(feedback.getByRole("link", { name: "Open Settings" })).toBeVisible();
-  await expect(feedback).toHaveScreenshot("tool-follow-up-runtime-required.png");
+  await expect(panel.getByRole("button", { name: "Save changes" })).toBeDisabled();
+  await expect(panel.getByText("Choose an allowed runtime and model to turn on automatic follow-up.")).toBeVisible();
 });
 
 test("Light preserves each critical workspace hierarchy", async ({ page }) => {
@@ -12458,7 +12448,7 @@ test("mobile Workbench navigation has one authority and no duplicate tab strip",
   await expect(navigation.getByRole("button", { name: "Activity" })).not.toHaveAttribute("aria-current", "page");
   await expect(page.locator(".session-toolbar")).toBeHidden();
   const more = page.getByRole("dialog", { name: "More" });
-  await expect(more.getByRole("button", { name: "Focus mode" })).toBeVisible();
+  await expect(more.getByRole("button", { name: "Full screen" })).toBeVisible();
 
   await navigation.getByRole("button", { name: "Terminal", exact: true }).click();
   await expect(page).toHaveURL(/view=terminal/);
@@ -13926,24 +13916,16 @@ test("shared actions keep Chat tools and focus controls reachable", async ({ pag
   await expect(page.getByRole("button", { name: "More Workbench actions" })).toHaveCount(0);
   if (mobile) await page.getByRole("button", { name: "Conversation actions" }).click();
   else await page.getByRole("button", { name: "Chat tools" }).click();
-  const assistanceLauncher = mobile
-    ? page.getByRole("menu", { name: "Conversation actions" }).getByRole("menuitem", { name: /Tool assistance/ })
-    : page.getByRole("group", { name: "Chat tools" }).getByRole("button", { name: /Tool assistance/ });
-  await expect(assistanceLauncher).toHaveAttribute("data-guide", "tool-assistance");
-  await assistanceLauncher.click();
-  const assistance = page.getByRole("region", { name: "Tool assistance 1 beside chat" });
-  const assistanceControls = assistance.getByRole("group", { name: "Post-tool assistance" });
-  await expect(assistanceControls).toHaveAttribute("data-guide", "tool-assistance");
-  await expect(assistanceControls.getByRole("checkbox", { name: "Suggest next steps" })).toBeVisible();
-  await assistance.getByRole("button", { name: "Close Tool assistance 1 tab" }).click();
-  await expect(assistance).toHaveCount(0);
+  const chatTools = mobile ? page.getByRole("menu", { name: "Conversation actions" }) : page.getByRole("group", { name: "Chat tools" });
+  await expect(chatTools.getByText("Tool assistance", { exact: true })).toHaveCount(0);
   await page.mouse.move(0, 0);
   if (mobile) {
+    await page.getByRole("button", { name: "Conversation actions" }).click();
     await page.getByRole("button", { name: "More workbench views" }).click();
-    await page.getByRole("dialog", { name: "More" }).getByRole("button", { name: "Focus mode" }).click();
+    await page.getByRole("dialog", { name: "More" }).getByRole("button", { name: "Full screen" }).click();
   } else {
     const bar = page.locator(".conversation-toolbar");
-    for (const [name, scope] of [["Chat tools", bar], ["Enter focus mode", page.getByRole("toolbar", { name: "Workbench controls" })]] as const) {
+    for (const [name, scope] of [["Chat tools", bar], ["Full screen", page.getByRole("toolbar", { name: "Workbench controls" })]] as const) {
       const button = scope.getByRole("button", { name, exact: true });
       await expect(button).toBeVisible();
       await expect(button).toHaveAttribute("title", name);
@@ -13951,21 +13933,20 @@ test("shared actions keep Chat tools and focus controls reachable", async ({ pag
       expectTouchTarget(rect!.width);
       expectTouchTarget(rect!.height);
     }
-    await bar.getByRole("button", { name: "Chat tools" }).click();
     const tools = bar.getByRole("group", { name: "Chat tools" });
-    await expect(tools.getByRole("button", { name: /Tool assistance/ })).toBeVisible();
+    await expect(tools.getByRole("button", { name: /Tool assistance/ })).toHaveCount(0);
     await tools.getByRole("button", { name: /Chat details/ }).click();
     const details = page.getByRole("region", { name: "Chat details 1 beside chat" });
     await expect(details).toBeVisible();
     await details.getByRole("button", { name: "Close Chat details 1 tab" }).click();
     await expect(details).toHaveCount(0);
-    const enterFocus = page.getByRole("toolbar", { name: "Workbench controls" }).getByRole("button", { name: "Enter focus mode" });
+    const enterFocus = page.getByRole("toolbar", { name: "Workbench controls" }).getByRole("button", { name: "Full screen" });
     await enterFocus.focus();
     await expect(enterFocus).toBeFocused();
     await page.keyboard.press("Enter");
   }
   await expect(page.locator(".sessions-page")).toHaveClass(/full-screen/);
-  await page.getByRole("button", { name: "Exit focus mode" }).click();
+  await page.getByRole("button", { name: "Exit full screen" }).click();
   await expect(page.locator(".sessions-page")).not.toHaveClass(/full-screen/);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
@@ -14033,7 +14014,7 @@ reloadTest("stabilization compact Workbench header icons", async ({ page }, test
 
   if (!mobile) {
     const plusBox = await newChat.boundingBox();
-    const focusBox = await header.getByRole('button', {name: 'Enter focus mode'}).boundingBox();
+    const focusBox = await header.getByRole('button', {name: 'Full screen'}).boundingBox();
     expect(Math.abs(focusBox!.y - plusBox!.y)).toBeLessThanOrEqual(2);
     const tabs = header.getByRole('tablist', {name: 'Workbench views'});
     await expect(tabs.getByRole('tab')).toHaveCount(9);
@@ -14058,11 +14039,11 @@ reloadTest("stabilization compact Workbench header icons", async ({ page }, test
     await page.keyboard.press('ArrowRight');
     await expect(tabs.getByRole('tab', {name: 'Workspace files'})).toBeFocused();
     await tabs.getByRole('tab', {name: 'Analyst chat'}).click();
-    await header.getByRole('button', {name: 'Enter focus mode'}).click();
+    await header.getByRole('button', {name: 'Full screen'}).click();
     const focusedToolbar = page.locator('.sessions-page > .session-toolbar');
     await expect(focusedToolbar).toBeVisible();
-    await expect(focusedToolbar.getByRole("button", {name: "Exit focus mode"})).toBeVisible();
-    await page.getByRole('button', {name: 'Exit focus mode'}).click();
+    await expect(focusedToolbar.getByRole("button", {name: "Exit full screen"})).toBeVisible();
+    await page.getByRole('button', {name: 'Exit full screen'}).click();
   }
   await expect(header.getByRole('button', {name: 'Search messages and bookmarks'})).toHaveCount(0);
   if (!mobile) await expect(header.locator('.command-trigger:not(.guides-trigger)')).toHaveAttribute('aria-label', 'Search pages, actions, and settings');
@@ -14375,9 +14356,9 @@ reloadTest("stabilization editor files scroll within the sidebar", async ({page}
   else await page.locator(".code-change-navigation").getByRole("button", {name: "Files", exact: true}).click();
   await checkScroll();
   if ((page.viewportSize()?.width ?? 0) > 760) {
-    await page.getByRole("button", {name: "Enter focus mode"}).click();
+    await page.getByRole("button", {name: "Full screen"}).click();
     await checkScroll();
-    await page.getByRole("button", {name: "Exit focus mode"}).click();
+    await page.getByRole("button", {name: "Exit full screen"}).click();
   }
   await page.reload();
   await checkScroll();
@@ -16221,13 +16202,13 @@ reloadTest("stabilization focus mode keeps an empty chat beside its code editor"
     await expect.poll(() => new URL(page.url()).searchParams.get("session")).toBeNull();
   }
 
-  const enterFocus = page.getByRole("button", { name: "Enter focus mode" });
+  const enterFocus = page.getByRole("button", { name: "Full screen" });
   if (mobile) {
     await page.getByRole("button", { name: "More workbench views" }).click();
-    await page.getByRole("dialog", { name: "More" }).getByRole("button", { name: "Focus mode" }).click();
+    await page.getByRole("dialog", { name: "More" }).getByRole("button", { name: "Full screen" }).click();
   } else await enterFocus.click();
   await expect(page.locator(".sessions-page.chat-focus")).toBeVisible();
-  await expect(page.getByRole("button", { name: "Exit focus mode" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Exit full screen" })).toBeVisible();
   await expect(page.locator(".app-shell > .side-nav, .app-shell > .mobile-companion-nav")).toBeHidden();
 
   if (!mobile) {
@@ -16262,7 +16243,7 @@ reloadTest("stabilization focus mode keeps an empty chat beside its code editor"
     expect(emptyBounds!.y + emptyBounds!.height).toBeLessThanOrEqual(page.viewportSize()!.height + 1);
   }
 
-  await page.getByRole("button", { name: "Exit focus mode" }).click();
+  await page.getByRole("button", { name: "Exit full screen" }).click();
   await expect(page.locator(".sessions-page.chat-focus")).toHaveCount(0);
   await expect(emptyChat.getByRole("button", { name: "Start new chat" })).toBeVisible();
   if (!mobile) {
@@ -16296,10 +16277,10 @@ test("chat companions reveal Code, Browser, and Notes from the conversation", as
   });
   await openWorkspace(page, "/?view=chat&session=companion-chat", "Workbench");
   const mobile = (page.viewportSize()?.width ?? 1440) <= 760;
-  const enterFocus = page.getByRole("button", { name: "Enter focus mode" });
+  const enterFocus = page.getByRole("button", { name: "Full screen" });
   await expect(enterFocus).toBeVisible();
   await enterFocus.click();
-  const exitFocus = page.getByRole("button", { name: "Exit focus mode" });
+  const exitFocus = page.getByRole("button", { name: "Exit full screen" });
   await expect(exitFocus).toBeVisible();
   await expect(exitFocus.locator("svg")).toBeVisible();
   await exitFocus.click();
