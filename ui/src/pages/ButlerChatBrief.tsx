@@ -16,16 +16,17 @@ import styles from "./ButlerChatBrief.module.css";
 const STATE_LABEL = { waiting: "Needs you", working: "Working", failed: "Failed", idle: "Idle" } as const;
 const OBJECTIVE_PREVIEW_LENGTH = 240;
 
-function objectivePreview(objective: string): string {
+function objectivePreview(objective: string): string | undefined {
   const text = objective.trim().replace(/\s+/gu, " ");
   const characters = Array.from(text);
-  if (characters.length <= OBJECTIVE_PREVIEW_LENGTH) return objective;
+  if (characters.length <= OBJECTIVE_PREVIEW_LENGTH) return undefined;
   const prefix = characters.slice(0, OBJECTIVE_PREVIEW_LENGTH).join("");
   const lastSpace = prefix.lastIndexOf(" ");
   return `${lastSpace > prefix.length * 0.75 ? prefix.slice(0, lastSpace) : prefix}…`;
 }
 
 function GoalInstructions({ objective }: { objective: string }) {
+  const preview = objectivePreview(objective);
   const original = useRef<HTMLDetailsElement>(null);
   const [copyResult, setCopyResult] = useState<{ source: string; message: string }>();
 
@@ -40,22 +41,25 @@ function GoalInstructions({ objective }: { objective: string }) {
     }
   }
 
-  return <details className={styles.instructions}>
-    <summary>Full goal instructions <ChevronRight size={16} aria-hidden="true" /></summary>
-    <div className={styles.instructionBody}>
-      <ButlerMarkdown content={objective} objective />
-      <div className={styles.originalTools}>
-        <details ref={original} className={styles.original}>
-          <summary><ChevronRight size={14} aria-hidden="true" /> Original text</summary>
-          <pre>{objective}</pre>
-        </details>
-        <button type="button" className={styles.secondary} aria-label="Copy original goal instructions" title="Copy original goal instructions" onClick={() => void copyOriginal()}>
-          <Copy size={16} aria-hidden="true" />
-        </button>
-        <div className={styles.copyStatus} role="status">{copyResult?.source === objective ? copyResult.message : ""}</div>
+  return <div className={styles.objective}>
+    <details className={styles.instructions} open={preview === undefined}>
+      <summary>Full goal instructions <ChevronRight size={16} aria-hidden="true" /></summary>
+      <div className={styles.instructionBody}>
+        <ButlerMarkdown content={objective} objective />
+        <div className={styles.originalTools}>
+          <details ref={original} className={styles.original}>
+            <summary><ChevronRight size={14} aria-hidden="true" /> Original text</summary>
+            <pre>{objective}</pre>
+          </details>
+          <button type="button" className={styles.secondary} aria-label="Copy original goal instructions" title="Copy original goal instructions" onClick={() => void copyOriginal()}>
+            <Copy size={16} aria-hidden="true" />
+          </button>
+          <div className={styles.copyStatus} role="status">{copyResult?.source === objective ? copyResult.message : ""}</div>
+        </div>
       </div>
-    </div>
-  </details>;
+    </details>
+    {preview && <p className={styles.objectivePreview}><span className={styles.previewLabel}>Objective preview</span>{preview}</p>}
+  </div>;
 }
 
 const GOAL_LIVE = new Set(["active", "running", "queued"]);
@@ -258,8 +262,6 @@ export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, asking 
       </li>;
     })}</ol>
   );
-  const preview = goal ? objectivePreview(goal.objective) : "";
-
   return <section className={styles.brief} aria-label={`Chat brief: ${brief.title}`}>
     {back}
     <header className={styles.header}>
@@ -289,9 +291,7 @@ export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, asking 
 
     {goal && <section className={styles.card} aria-label="Goal overview">
       <h3 className={styles.sectionTitle}>Goal <span className={styles.goalStatus}>{goal.status.replaceAll("_", " ")}</span></h3>
-      {preview === goal.objective
-        ? <p>{goal.objective}</p>
-        : <p><span className={styles.previewLabel}>Objective preview</span>{preview}</p>}
+      <GoalInstructions key={sessionId} objective={goal.objective} />
       {plan && <div className={styles.goalSection}>
         <h4>Work in order</h4>
         {plan}
@@ -301,7 +301,6 @@ export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, asking 
         <ul className={styles.completion}>{goal.completionCriteria.map((criterion, index) => <li key={index}>{criterion}</li>)}</ul>
       </div>}
       <div className={styles.actions}>{chatActions}</div>
-      {preview !== goal.objective && <GoalInstructions key={sessionId} objective={goal.objective} />}
     </section>}
 
     {brief.files.length > 0 && <div className={styles.files}>

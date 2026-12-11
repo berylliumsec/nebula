@@ -117,7 +117,7 @@ export const settingCatalog: SettingCatalogEntry[] = [
   {
     id: "settings.butler-board-chats",
     label: "Butler board goal chats",
-    description: "Open a goal chat on the Butler board to see its objective, plan and completion criteria. Expand Full goal instructions to read a long objective, then use Original text or Copy original goal instructions for the exact source. Open More chat actions to archive or delete, or tick goals to act on them together",
+    description: "Open a goal chat on the Butler board to see its objective, plan and completion criteria. Short objectives open formatted. Expand Full goal instructions to replace a long objective’s preview, then use Original text or Copy original goal instructions for the exact source. Open More chat actions to archive or delete, or tick goals to act on them together",
     category: "Automation",
     scope: "Workspace",
     target: "butler-board",
