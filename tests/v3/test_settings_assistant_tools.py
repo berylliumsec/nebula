@@ -72,7 +72,7 @@ def test_catalog_covers_settings_destinations_without_secrets():
         ]
         == "/projects"
     )
-    assert len(result["settings"]) == len(SETTING_DESTINATIONS) == 37
+    assert len(result["settings"]) == len(SETTING_DESTINATIONS) == 38
     assert any(item["id"] == "butler-check-interval" for item in result["settings"])
     assert any(item["id"] == "butler-goal-models" for item in result["settings"])
     assert any(item["id"] == "typesafe" for item in result["settings"])

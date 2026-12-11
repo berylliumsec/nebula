@@ -395,6 +395,8 @@ test("assistant upgrade saves tool follow-up and opens its note in Butler on pro
     await detail.getByRole("link", { name: "Open saved project note" }).click();
     const noteTitle = page.getByRole("textbox", { name: "Note title" });
     await expect(noteTitle).toHaveValue("Reviewed synthetic explanation");
+    const noteId = new URL(page.url()).searchParams.get("note");
+    expect(noteId).toBeTruthy();
 
     await page.goto(`${core.origin}/butler?project=${project.id}`);
     const compact = (page.viewportSize()?.width ?? 1440) <= 760;
@@ -403,7 +405,12 @@ test("assistant upgrade saves tool follow-up and opens its note in Butler on pro
     const butler = page.getByRole("region", { name: "Project notes in Butler" });
     await butler.getByRole("button", { name: /Reviewed synthetic explanation/ }).click();
     await expect(butler.getByRole("textbox", { name: "Note title" })).toHaveValue("Reviewed synthetic explanation");
-    await butler.getByRole("textbox", { name: "Note title" }).fill("Reviewed in Butler");
+    const butlerTitle = butler.getByRole("textbox", { name: "Note title" });
+    await butlerTitle.focus();
+    await page.keyboard.press("ControlOrMeta+A");
+    await page.keyboard.type("Reviewed in Butler");
+    await expect(butlerTitle).toHaveValue("Reviewed in Butler");
+    await expect.poll(async () => (await (await api.get(`observations/${noteId}`)).json()).title).toBe("Reviewed in Butler");
     await expect(butler.getByRole("status").filter({ hasText: /^Saved$/ })).toBeVisible();
     await page.reload();
     if (compact) await butler.getByRole("button", { name: /Reviewed in Butler/ }).click();
