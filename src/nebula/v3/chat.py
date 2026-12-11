@@ -7659,8 +7659,10 @@ class ChatService:
                 request.subagent_reasoning_effort,
                 request.subagent_harness_profile_id,
             )
+        from .goal_coordination import coordination_enabled
+
         agent_messaging_enabled = bool(
-            request.allow_agent_messaging
+            (request.allow_agent_messaging or await coordination_enabled(self.store, session))
             and not subagent_child
             and engagement_id
             and profile.tools_verified_for(selected_model)
