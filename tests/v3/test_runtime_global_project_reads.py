@@ -1033,7 +1033,9 @@ async def test_chat_work_stage_uses_the_nearest_ancestors_stages(project_reads):
     assert "work_stage" not in rows[shadowed.id]["session"]["metadata"]
 
 
-async def test_butler_board_filters_and_counts_goal_chats_by_work_stage(project_reads):
+async def test_butler_board_filters_and_counts_goal_chats_by_work_stage(
+    project_reads, monkeypatch
+):
     """The board narrows to chosen stage labels across projects, or to no stage."""
     from nebula.v3.domain import ChatGoal, ChatGoalStatus, WorkItem, WorkStage
 
@@ -1160,6 +1162,20 @@ async def test_butler_board_filters_and_counts_goal_chats_by_work_stage(project_
     unknown = await board(stage="Shipping")
     assert unknown["items"] == []
     assert unknown["counts"] == {"active": 0, "idle": 0, "completed": 0}
+
+    # Explicit Active pages include goals beyond the capped poll. Their stable
+    # order keeps the same stage-selected goal from moving due to turn activity.
+    monkeypatch.setattr("nebula.v3.butler_board.MAX_SECTION_ITEMS", 1)
+    assert (await board())["truncated"] is True
+    expected = sorted([recon.id, child_recon.id, other_recon.id])
+    for offset, session_id in enumerate(expected):
+        page = await board(
+            stage="Recon", section="active", offset=offset, limit=1, order="chat_id"
+        )
+        assert ids(page) == {session_id}
+        assert page["counts"]["active"] == 3
+        assert page["truncated"] is False
+        assert page["next_offset"] == (offset + 1 if offset < 2 else None)
 
 
 async def test_butler_check_ins_list_posted_checks_across_projects(project_reads):

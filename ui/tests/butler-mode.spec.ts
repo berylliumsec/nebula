@@ -142,7 +142,8 @@ const RESULTS_TABLE = `| Item | Status | Last update |
  * OpenAI-compatible local model. The held thread and the ordinary chat wait
  * for their release; every other prompt answers at once.
  */
-async function startModelStub(holdThread: Promise<void>, holdWork: Promise<void>): Promise<ModelStub & {prompts: () => string[]}> {
+async function startModelStub(holdThread: Promise<void>, holdWork: Promise<void>,
+  answerQuestion?: (prompt: string) => Promise<string | undefined>): Promise<ModelStub & {prompts: () => string[]}> {
   const prompts: string[] = [];
   const completion = (message: Record<string, unknown>, finish: string) => JSON.stringify({
     id: "chatcmpl-butler-mode", object: "chat.completion", created: 1, model: "security-model",
@@ -190,9 +191,10 @@ async function startModelStub(holdThread: Promise<void>, holdWork: Promise<void>
       response.end(call(finish, {}));
       return;
     }
-    response.end(completion({content: prompt.includes(PROMPTS.held) ? ANSWERS.held
+    const customAnswer = await answerQuestion?.(prompt);
+    response.end(completion({content: customAnswer ?? (prompt.includes(PROMPTS.held) ? ANSWERS.held
       : prompt.includes(PROMPTS.quick) ? `${ANSWERS.quick}\n\n${RESULTS_TABLE}`
-      : prompt.includes(PROMPTS.about) ? ANSWERS.about : "Done."}, "stop"));
+      : prompt.includes(PROMPTS.about) ? ANSWERS.about : "Done.")}, "stop"));
   });
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
@@ -845,6 +847,165 @@ test("assistant upgrade Butler mode runs parallel threads beside every project's
     {name: "release held chat", dispose: async () => { releaseWork(); await running; }},
     {name: "model stub", dispose: () => stopModelStub(stub)},
     {name: "Butler mode fixture Core", dispose: async () => { if (core) await stopCore(core); }},
+  ]);
+});
+
+test("Butler asks about all active goals across projects from the Board on production LAN Core", async ({page, isMobile}, testInfo) => {
+  test.setTimeout(240_000);
+  let releaseWork!: () => void;
+  const holdWork = new Promise<void>(resolve => { releaseWork = resolve; });
+  let releaseSecondAnswer!: () => void;
+  const holdSecondAnswer = new Promise<void>(resolve => { releaseSecondAnswer = resolve; });
+  const question = "What's the current status of these reviews?";
+  const firstAnswer = "The release notes are ready to publish.";
+  const secondAnswer = "Two documentation examples still need review.";
+  const stub = await startModelStub(holdWork, Promise.resolve(), async (prompt) => {
+    if (!prompt.endsWith(question)) return;
+    if (prompt.includes('"Review release notes"')) return firstAnswer;
+    await holdSecondAnswer;
+    return secondAnswer;
+  });
+  const runs: Promise<unknown>[] = [];
+  let core: TestCore | undefined;
+  await withOwnedCleanup(async () => {
+    core = await startCore();
+    const api = await playwrightRequest.newContext({baseURL: `${core.origin}/api/v1/`, extraHTTPHeaders: {Authorization: `Bearer ${core.token}`}});
+    try {
+      await waitForCoreApi(api, 90_000);
+      const create = async <T,>(route: string, data: object): Promise<T> => {
+        const response = await coreMutation(api, "post", route, data);
+        expect(response.ok(), await response.text()).toBe(true);
+        return await response.json() as T;
+      };
+      const project = await create<{id: string}>("engagements", {name: "Goal selection fixture", status: "active", metadata: {}});
+      const other = await create<{id: string}>("engagements", {name: "Second selection fixture", status: "active", metadata: {}});
+      const provider = await create<{id: string; revision: number}>("providers", {name: "Goal selection model", provider_type: "vllm",
+        endpoint: `${stub.origin}/v1`, enabled: true, is_local: true, model_allowlist: ["security-model"],
+        privacy: {local_only: true, residency: [], permits_sensitive_data: false},
+        metadata: {default_model: "security-model", options: {context_window: 32768}}});
+      await create(`providers/${provider.id}/capabilities/verify`, {model: "security-model", expected_revision: provider.revision});
+      const runtime = {backend: "provider", provider_id: provider.id, model: "security-model"};
+      await create("chat/control-assistant/session", {...runtime, engagement_id: project.id});
+      await create("chat/control-assistant/session", {...runtime, engagement_id: other.id});
+      await create("chat/goal-conversations", {...runtime, engagement_id: other.id, title: "Proposed review",
+        objective: "Review another draft", completion_criteria: ["Record review feedback"], proposed_by_butler: true});
+      const titles = ["Review release notes", "Check the examples in the documentation for consistency with the draft"];
+      const goals = await Promise.all(titles.map(async (title, index) => {
+        const engagement_id = [project.id, other.id][index];
+        const {session} = await create<{session: {id: string}}>("chat/goal-conversations", {...runtime, engagement_id,
+          title, objective: title, completion_criteria: ["Record review feedback"]});
+        runs.push(api.post("chat/completions", {headers: {"Idempotency-Key": `goal-selection-${session.id}`}, timeout: 230_000, data: {
+          ...runtime, engagement_id, session_id: session.id, messages: [{role: "user", content: PROMPTS.held}],
+          tools_enabled: false, include_knowledge: false, stream: false}}).catch(error => error));
+        await expect.poll(async () => {
+          const response = await api.get(`chat/session-activity?engagement_id=${engagement_id}`);
+          const activity = await response.json() as {session_id: string; state: string}[];
+          return activity.find(item => item.session_id === session.id)?.state;
+        }, {timeout: 90_000}).toBe("working");
+        const goal = await (await api.get(`chat/sessions/${session.id}/goal`)).json() as {revision: number};
+        await create(`chat/sessions/${session.id}/goal/actions`, {action: "start", expected_revision: goal.revision});
+        return session.id;
+      }));
+
+      const build = await (await page.request.get(`${core.origin}/web-build.json`)).json() as {assets: Record<string, string>};
+      const entry = Object.keys(build.assets).find(asset => /^assets\/index-.+\.js$/.test(asset))!;
+      expect(entry).toBeTruthy();
+      expect(createHash("sha256").update(await (await page.request.get(`${core.origin}/${entry}`)).body()).digest("hex")).toBe(build.assets[entry]);
+
+      await page.addInitScript(id => localStorage.setItem("nebula.engagement", id), project.id);
+      await pairBrowser(page, core, "Goal selection LAN browser");
+      await page.goto(`${core.origin}/butler?project=${project.id}`);
+      const composer = page.getByRole("textbox", {name: "Message Butler"});
+      if (isMobile) await page.getByRole("tab", {name: /^Threads/}).click({timeout: 30_000});
+      await composer.fill(question, {timeout: 30_000});
+      await showBoard(page);
+      const board = page.getByRole("region", {name: "Status board"});
+      const selectAll = board.getByRole("button", {name: "Select all active", exact: true});
+      const search = board.getByRole("searchbox", {name: "Search projects and chats"});
+      await search.fill(titles[0]);
+      await board.getByRole("button", {name: "Select all matching active"}).click();
+      const selection = board.getByRole("region", {name: "Selected goal chats"});
+      await expect(selection).toContainText("1 selected");
+      await search.fill("");
+      await board.getByRole("button", {name: /^Second selection fixture/}).click();
+      await expect(board.getByRole("checkbox", {name: `Select ${titles[1]}`, exact: true})).toBeHidden();
+
+      const activePages = "**/api/v1/butler/board?section=active&limit=200&order=chat_id";
+      await page.route(activePages, route => route.fulfill({status: 503, json: {detail: "Synthetic retryable interruption"}}), {times: 1});
+      await selectAll.click();
+      await expect(board.getByRole("alert")).toContainText("Retry Select all active");
+      await expect(selection).toContainText("1 selected");
+      if (isMobile) {
+        expect((await selectAll.boundingBox())?.height).toBeGreaterThanOrEqual(44);
+        await selectAll.tap();
+      } else {
+        await selectAll.focus();
+        await selectAll.press("Enter");
+      }
+      await expect(selection).toContainText("2 selected");
+      const ask = selection.getByRole("button", {name: "Ask Butler", exact: true});
+      expect(await selection.evaluate(element => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
+      expect((await new AxeBuilder({page}).include('[aria-label="Selected goal chats"]').analyze()).violations).toEqual([]);
+      if (isMobile) {
+        expect((await ask.boundingBox())?.height).toBeGreaterThanOrEqual(44);
+        await ask.tap();
+      } else {
+        await ask.focus();
+        await ask.press("Enter");
+      }
+
+      const attachments = page.getByRole("group", {name: "Goals in your question"});
+      await expect(composer).toBeFocused();
+      await expect(composer).toHaveValue(question);
+      await expect(page).not.toHaveURL(/[?&]chat=/);
+      await expect(selection).toBeHidden();
+      await expect(attachments.getByText("About 2 goals")).toBeVisible();
+      for (const title of titles) await expect(attachments.getByRole("button", {name: `Remove ${title} from the question`})).toBeVisible();
+
+      await expect(attachments.getByText("in 2 projects")).toBeVisible();
+      await page.getByRole("button", {name: "Start threads", exact: true}).click();
+
+      const log = page.getByRole("log", {name: "Butler thread messages"});
+      const combined = log.getByRole("region", {name: "Combined answer", exact: true});
+      const first = combined.getByRole("region", {name: "Goal selection fixture", exact: true});
+      const second = combined.getByRole("region", {name: "Second selection fixture", exact: true});
+      await expect(first.getByText(firstAnswer, {exact: true})).toBeVisible({timeout: 60_000});
+      await expect(second.getByText("Waiting for Butler’s reply…", {exact: true})).toBeVisible();
+      const threadUrl = page.url();
+      await page.reload();
+      await expect(first.getByText(firstAnswer, {exact: true})).toBeVisible();
+      await expect(second.getByText("Waiting for Butler’s reply…", {exact: true})).toBeVisible();
+      releaseSecondAnswer();
+      await expect(second.getByText(secondAnswer, {exact: true})).toBeVisible({timeout: 60_000});
+      await expect(page).toHaveURL(threadUrl);
+      await expect(log).toContainText(question);
+      await expect(first.getByRole("button", {name: titles[0], exact: true})).toBeVisible();
+      await expect(second.getByRole("button", {name: titles[1], exact: true})).toBeVisible();
+      expect(await combined.evaluate(element => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
+      expect((await new AxeBuilder({page}).include('[aria-label="Combined answer"]').analyze()).violations).toEqual([]);
+
+      await second.getByRole("button", {name: "Open Second selection fixture thread"}).click();
+      await expect(combined).toBeHidden();
+      await expect(log.getByText(secondAnswer, {exact: true})).toBeVisible();
+      await page.getByRole("button", {name: "Combined answer", exact: true}).click();
+      await expect(combined.getByText(firstAnswer, {exact: true})).toBeVisible();
+      await expect(combined.getByText(secondAnswer, {exact: true})).toBeVisible();
+      const prompts = stub.prompts().filter(prompt => prompt.endsWith(question));
+      expect(prompts).toHaveLength(2);
+      for (const id of goals) expect(prompts.filter(prompt => prompt.includes(`conversation ${id}`))).toHaveLength(1);
+      await testInfo.attach("goal-selection-lan", {body: JSON.stringify({
+        origin: core.origin, build: entry, viewport: page.viewportSize(), project: testInfo.project.name,
+        result: "Combined project replies, reload during a pending reply, project drill-down and return",
+      }), contentType: "application/json"});
+    } finally {
+      releaseSecondAnswer();
+      releaseWork();
+      await api.dispose();
+    }
+  }, [
+    {name: "Butler goal selection fixture Core", dispose: async () => { if (core) await stopCore(core); }},
+    {name: "Butler goal selection model", dispose: () => stopModelStub(stub)},
+    {name: "Butler goal selection work requests", dispose: async () => { await Promise.allSettled(runs); }},
   ]);
 });
 

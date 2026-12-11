@@ -126,11 +126,11 @@ export const settingCatalog: SettingCatalogEntry[] = [
   {
     id: "settings.butler-ask-goals",
     label: "Ask Butler about several goals",
-    description: "In Butler mode, Ask Butler about this adds each goal to one question instead of replacing the last; goals from several projects start one thread in each project",
+    description: "On the Butler Board, select goal chats or use Select all active across projects. Choose Ask Butler to attach the selection to one question. Ask Butler about this in a brief attaches that goal. Goals from several projects start one thread in each project and show their replies in one Combined answer.",
     category: "Automation",
     scope: "Workspace",
     target: "butler-board",
-    keywords: ["butler", "butler mode", "ask butler about this", "several goals", "multiple goals", "many goals", "goal tray", "attached goals", "ask about goals", "compare goals", "question about goals", "clear all goals", "asked together"],
+    keywords: ["butler", "butler mode", "ask butler about this", "several goals", "multiple goals", "many goals", "goal tray", "attached goals", "ask about goals", "compare goals", "question about goals", "clear all goals", "asked together", "selected goal chats", "active goals", "bulk ask butler", "multi-select goals", "select all active", "select all matching active", "all active goals across projects", "combined answer", "combined project replies"],
   },
   {
     id: "settings.butler-voice",
