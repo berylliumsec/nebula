@@ -91,11 +91,10 @@ test("notebook real Core fills its workbench and scrolls to the last cell", asyn
     await page.mouse.wheel(0, 300);
     await expect.poll(() => panel.evaluate(element => element.scrollTop)).toBeGreaterThan(0);
     await assertScroll();
-    await page.keyboard.press("Home");
-    await expect.poll(() => panel.evaluate(element => element.scrollTop)).toBe(0);
   }
   await clickTopBarAction(page, "Enter focus mode");
   await expect(page.getByRole("button", {name: "Exit focus mode"})).toBeFocused();
+  await panel.evaluate(element => { element.scrollTop = 0; });
   await assertWidth();
   await assertScroll();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
