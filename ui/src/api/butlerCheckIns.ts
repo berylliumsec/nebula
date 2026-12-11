@@ -29,6 +29,7 @@ export interface ButlerCheckIn {
 }
 
 export interface ButlerGoalCoverage {
+  projects?: Array<{ id: string; name: string }>;
   total: number;
   reviewed: number;
   heldExcluded: number;
@@ -85,6 +86,7 @@ interface WireCheckIn {
   check_session_id?: string | null;
   source_session?: { id: string; title: string } | null;
   goal_coverage?: {
+    projects?: ButlerGoalCoverage["projects"];
     total: number;
     reviewed: number;
     held_excluded: number;
@@ -136,6 +138,7 @@ function mapCheckIn(item: WireCheckIn): ButlerCheckIn {
     checkSessionId: item.check_session_id ?? undefined,
     sourceSession: item.source_session ?? undefined,
     goalCoverage: item.goal_coverage ? {
+      projects: item.goal_coverage.projects,
       total: item.goal_coverage.total,
       reviewed: item.goal_coverage.reviewed,
       heldExcluded: item.goal_coverage.held_excluded,

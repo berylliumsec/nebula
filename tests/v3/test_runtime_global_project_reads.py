@@ -1234,6 +1234,10 @@ async def test_butler_check_ins_list_posted_checks_across_projects(project_reads
         research, "resolved", 60, signal=GLOBAL_SIGNAL, check_summary="All quiet.",
         goal_checklist_started_at=now,
         held_goal_count=1,
+        goal_checklist_projects=[
+            {"project_id": research.id, "name": "Research", "status": "active"},
+            {"project_id": beta.id, "name": "Beta at check time", "status": "active"},
+        ],
         goal_checklist=[
             {
                 "goal_id": "goal-one", "project_id": research.id,
@@ -1307,6 +1311,11 @@ async def test_butler_check_ins_list_posted_checks_across_projects(project_reads
     assert first["check_url"].endswith("session=check-chat")
     assert body["items"][1]["result"] == "Restarted the build."
     assert body["items"][2]["scope"] == "nebula"
+    assert first["goal_coverage"] is None
+    assert body["items"][2]["goal_coverage"]["projects"] == [
+        {"id": research.id, "name": "Research"},
+        {"id": beta.id, "name": "Beta at check time"},
+    ]
     assert body["items"][2]["goal_coverage"]["missing_goal_ids"] == ["goal-two"]
     assert body["items"][2]["goal_coverage"]["held_excluded"] == 1
     assert body["items"][2]["goal_coverage"]["goals"][0]["goal_id"] == "goal-one"
