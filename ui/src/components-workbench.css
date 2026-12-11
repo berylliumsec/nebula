@@ -588,7 +588,8 @@ kbd { font-size: 11px; }
 .session-layout.chat .session-workspace { display: flex; flex-direction: column; overflow: hidden; }
 .session-layout.chat .session-workspace > :where(.chat-panel, .chat-empty-state) { min-height: 0; flex: 1 1 0; }
 .session-layout.terminal, .session-layout.browser { grid-template-columns: minmax(0, 1fr); }
-.session-layout.code, .session-layout.executions, .session-layout.missions, .session-layout.activity, .session-layout.workspace, .session-layout.notes { grid-template-columns: minmax(0, 1fr); }
+.session-layout.code, .session-layout.executions, .session-layout.missions, .session-layout.activity, .session-layout.workspace, .session-layout.notes, .session-layout.notebook { grid-template-columns: minmax(0, 1fr); }
+.session-layout.notebook > .session-workspace { display: flex; flex-direction: column; min-height: 0; }
 .session-layout.missions .agents-page { width: 100%; max-width: none; }
 .session-layout.missions .mission-result-body > .assistant-markdown { max-width: var(--reading-track); }
 .session-list { min-width: 0; border-right: 1px solid var(--border-soft); background: var(--surface); }
@@ -3060,9 +3061,6 @@ button.harness-status-summary:focus-visible { outline: 2px solid var(--focus); o
 }
 /* On phones the stacked pane keeps only tab controls; "Open Terminal tab" has the rest. */
 .session-workspace.stacked .chat-side-terminal .terminal-header-actions { display: none; }
-/* Page actions placed in the Workbench toolbar are icon-only, like their neighbours; the name stays in aria-label and title. */
-.session-toolbar-actions .toolbar-icon-action.page-header-action { width: 44px; height: 44px; min-height: 44px; flex: 0 0 44px; gap: 0; padding: 0; justify-content: center; }
-.session-toolbar-actions .toolbar-icon-action .page-header-action-label { display: none; }
 
 .code-editor-mobile-search-toggle { display: none; }
 @media (max-width: 760px) { .code-editor-mobile-search-toggle { display: inline-flex; width: 44px; height: 44px; flex: 0 0 44px; } }
