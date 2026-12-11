@@ -940,6 +940,11 @@ class WorkStage(NebulaModel):
         return value
 
 
+class GoalCoordinationGroup(BaseModel):
+    id: str
+    session_ids: list[str] = Field(min_length=2, max_length=50)
+
+
 class Engagement(Entity):
     entity_kind: ClassVar[str] = "engagements"
     name: str = Field(min_length=1, max_length=300)
@@ -956,6 +961,7 @@ class Engagement(Entity):
     parent_engagement_id: str | None = None
     workspace_path: str | None = Field(default=None, max_length=4096)
     assistant_defaults: AssistantDefaults = Field(default_factory=AssistantDefaults)
+    goal_coordination: list[GoalCoordinationGroup] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("workspace_path")

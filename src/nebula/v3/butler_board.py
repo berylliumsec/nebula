@@ -34,6 +34,11 @@ from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.orm import aliased
 
 from .work_priority import marked_high
+from .goal_coordination import (
+    CoordinationSelection,
+    clear_coordination,
+    set_coordination,
+)
 from .butler_case_stage import cases_for_goal_chats
 from .chat_work_stage import work_stage_labels_in_projects, work_stages_for_chats
 from .stored_entities import decode_stored
@@ -316,6 +321,15 @@ class _GoalChats:
 def butler_board_router(store: NebulaStore) -> APIRouter:
     router = APIRouter(tags=["butler"])
 
+    @router.post("/butler/coordination/{project_id}")
+    async def start_coordination(project_id: str, selection: CoordinationSelection):
+        return await set_coordination(store, project_id, selection)
+
+    @router.delete("/butler/coordination/{project_id}/{group_id}", status_code=204)
+    async def stop_coordination(project_id: str, group_id: str) -> Response:
+        await clear_coordination(store, project_id, group_id)
+        return Response(status_code=204)
+
     @router.get("/butler/board", response_model=None)
     async def read_butler_board(
         request: Request,
@@ -409,14 +423,57 @@ def butler_board_router(store: NebulaStore) -> APIRouter:
                 )
                 counts[listed_section] += 1
             names: dict[str, str] = {}
+            coordination_groups: list[dict[str, Any]] = []
             if project_counts:
-                for engagement_id, name in await database.execute(
-                    select(EntityRow.id, EntityRow.payload["name"].as_string()).where(
+                for engagement_id, name, coordination in await database.execute(
+                    select(
+                        EntityRow.id,
+                        EntityRow.payload["name"].as_string(),
+                        EntityRow.payload["goal_coordination"],
+                    ).where(
                         EntityRow.kind == Engagement.entity_kind,
                         EntityRow.id.in_(list(project_counts)),
                     )
                 ):
                     names[str(engagement_id)] = str(name or "")
+                    if section is None:
+                        coordination_groups.extend(
+                            {**group, "project_id": engagement_id}
+                            for group in (coordination or [])
+                            if matching.intersection(group["session_ids"])
+                        )
+            if coordination_groups:
+                member_ids = {
+                    session_id
+                    for group in coordination_groups
+                    for session_id in group["session_ids"]
+                    if session_id in matching
+                }
+                member_titles = dict(
+                    (
+                        await database.execute(
+                            select(
+                                EntityRow.id, EntityRow.payload["title"].as_string()
+                            ).where(
+                                EntityRow.kind == ChatSession.entity_kind,
+                                EntityRow.id.in_(member_ids),
+                            )
+                        )
+                    ).all()
+                )
+                member_status = {
+                    sid: status for _, status, sid in goal_rows if sid in member_ids
+                }
+                for group in coordination_groups:
+                    group["members"] = [
+                        {
+                            "session_id": sid,
+                            "title": member_titles[sid],
+                            "status": member_status[sid],
+                        }
+                        for sid in group["session_ids"]
+                        if sid in member_titles and sid in member_status
+                    ]
             listed: dict[BoardSection, list[tuple[ChatSession, BoardGoal, str]]] = {}
             wanted: tuple[BoardSection, ...] = (section,) if section else POLLED
             for name in wanted:
@@ -630,6 +687,7 @@ def butler_board_router(store: NebulaStore) -> APIRouter:
                 await _operator_actions(store) if section is None else None
             ),
             "items": items,
+            "coordination_groups": coordination_groups,
             "next_offset": next_offset,
             "truncated": truncated,
         }

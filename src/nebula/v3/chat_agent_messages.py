@@ -30,6 +30,7 @@ from .domain import (
     ChatAgentMessage,
     ChatAgentMessageStatus,
     ChatBackend,
+    ChatGoal,
     ChatMessage,
     ChatRole,
     ChatSession,
@@ -40,6 +41,7 @@ from .domain import (
     ScopePolicy,
     utc_now,
 )
+from .goal_coordination import group_for_session
 from .runtime_platform import RuntimeToolComponents, require_project_scope
 from .storage import ChatSessionAgentRow, ConflictError, NotFoundError
 from .tools import (
@@ -58,6 +60,7 @@ if TYPE_CHECKING:
 AGENT_MESSAGE_TOOL_NAMES = frozenset(
     {"list_agents", "send_agent_message", "read_agent_messages"}
 )
+
 AGENT_MESSAGE_ROUTING_INSTRUCTIONS = """
 
 Peer agents: list_agents discovers other independent main conversations in this
@@ -65,7 +68,10 @@ project. send_agent_message shares a concise finding, request, or coordination
 decision with one of them. read_agent_messages returns messages they sent you;
 Core also delivers unread messages before your next tool step. Agents cannot
 message subagents, archived conversations, temporary assistants, themselves, or
-conversations in another project. Do not send progress chatter. Sending a
+conversations in another project. If you have a coordination group, check its
+goal objectives and statuses before overlapping work. Message peers about
+decisions, blockers, or handoffs that affect them. Do not send routine progress.
+Sending a
 message does not start an idle agent; it receives the message on its next turn."""
 
 # The contract a paused turn resumes against; see SUBAGENT_TOOLS_CONTRACT.
@@ -130,6 +136,24 @@ class AgentMessageService:
             and session.metadata.get("allow_agent_messaging") is True
         )
 
+    @classmethod
+    def _can_message(
+        cls,
+        sender: ChatSession,
+        recipient: ChatSession | ChatSessionAgentRow,
+        project: Engagement,
+    ) -> bool:
+        if (
+            sender.id == recipient.id
+            or not cls._eligible(sender)
+            or not cls._eligible(recipient)
+        ):
+            return False
+        if cls._addressable(sender) and cls._addressable(recipient):
+            return True
+        group = group_for_session(project, sender.id)
+        return group is not None and recipient.id in group.session_ids
+
     async def _invoking_session(self, invocation: ToolInvocation) -> ChatSession:
         if not invocation.chat_session_id:
             raise ToolNotPermitted(
@@ -137,7 +161,12 @@ class AgentMessageService:
                 rule="agent_messages.chat_session",
             )
         session = await self.store.get(ChatSession, invocation.chat_session_id)
-        if not self._addressable(session):
+        if not self._eligible(session) or not (
+            self._addressable(session)
+            or group_for_session(
+                await self.store.get(Engagement, session.engagement_id), session.id
+            )
+        ):
             raise ToolNotPermitted(
                 "agent messaging is turned off for this conversation",
                 rule="agent_messages.turned_off",
@@ -150,6 +179,7 @@ class AgentMessageService:
         return session
 
     async def peers(self, session: ChatSession) -> list[dict[str, Any]]:
+        project = await self.store.get(Engagement, session.engagement_id)
         turns = await self.store.chat_turn_status_rows(
             list(_UNFINISHED),
             engagement_id=session.engagement_id,
@@ -159,7 +189,7 @@ class AgentMessageService:
         for candidate in await self.store.chat_session_agent_rows(
             engagement_id=session.engagement_id,
         ):
-            if candidate.id == session.id or not self._addressable(candidate):
+            if not self._can_message(session, candidate, project):
                 continue
             peers.append(
                 {
@@ -379,11 +409,33 @@ class AgentMessageService:
 
     async def list_output(self, invocation: ToolInvocation) -> dict[str, Any]:
         session = await self._invoking_session(invocation)
-        return {
-            "agents": (await self.peers(session)),
+        peers = await self.peers(session)
+        project = await self.store.get(Engagement, session.engagement_id)
+        group = group_for_session(project, session.id)
+        result = {
+            "agents": peers,
             "unread": (await self._views((await self.pending(session.id)))),
             "note": "Use a session_id from this list with send_agent_message.",
         }
+        if group is not None:
+            members = {peer["session_id"]: peer["title"] for peer in peers}
+            members[session.id] = session.title
+            goals = await self.store.find_entities(
+                ChatGoal,
+                {"session_id": group.session_ids},
+                engagement_id=session.engagement_id,
+            )
+            result["coordination_group"] = [
+                {
+                    "session_id": goal.session_id,
+                    "title": members[goal.session_id],
+                    "objective": goal.objective[:1000],
+                    "status": goal.status.value,
+                }
+                for goal in goals
+                if goal.session_id in members
+            ]
+        return result
 
     async def read_output(self, invocation: ToolInvocation) -> dict[str, Any]:
         return await self.inbox(
@@ -431,7 +483,11 @@ class AgentMessageService:
         if (
             recipient.engagement_id != sender.engagement_id
             or recipient.id == sender.id
-            or not self._addressable(recipient)
+            or not self._can_message(
+                sender,
+                recipient,
+                await self.store.get(Engagement, sender.engagement_id),
+            )
         ):
             raise refused_before_execution(
                 InvalidToolArguments("unknown peer agent session_id")
@@ -470,7 +526,7 @@ class AgentMessageService:
             if (
                 current.engagement_id != sender.engagement_id
                 or current.id == sender.id
-                or not self._addressable(current)
+                or not self._eligible(current)
             ):
                 # Recheck after the initial lookup so an archive/disable racing
                 # this send wins through the session revision below.
@@ -501,7 +557,13 @@ class AgentMessageService:
                 },
             )
             try:
-                async with self.store.transaction() as transaction:
+                async with self.store.transaction(immediate=True) as transaction:
+                    project = await transaction.lock_project(sender.engagement_id)
+                    latest_sender = await self.store.get(ChatSession, sender.id)
+                    if not self._can_message(latest_sender, current, project):
+                        raise refused_before_execution(
+                            InvalidToolArguments("unknown peer agent session_id")
+                        )
                     (
                         await transaction.update(
                             ChatSession,
