@@ -8048,11 +8048,6 @@ class ChatService:
                 if self.tool_platform is not None and request.allow_mcp_catalog
                 else ()
             )
-            # Core-owned families start from the stored scope when no runtime
-            # component supplied it first.
-            project_scope = (
-                await self._project_scope(engagement_id) if engagement_id else None
-            )
             turn_id = str(uuid4())
             try:
                 extra_components = (
@@ -8138,6 +8133,12 @@ class ChatService:
                         tool_components,
                         (await standalone_components(self.store, engagement_id)),
                     )
+                # Core-owned families use the runtime's scope when it supplied one.
+                project_scope = (
+                    await self._project_scope(engagement_id)
+                    if tool_components is None
+                    else None
+                )
                 if skill_resources_selected:
                     skill_components = skill_resource_components(
                         skill_snapshots,
@@ -13694,45 +13695,46 @@ class ChatService:
         owner: ChatSession,
         specs: Mapping[str, ToolSpec],
     ) -> ToolManifest:
-        async with self.store.database.session() as database_session:
-            manifest = await read_manifest(
-                database_session, project_id=owner.engagement_id, session_id=owner.id
-            )
-        if manifest.revision:
-            return manifest
-        # This one-time expansion path uses durable selection/load facts. It
-        # never treats a directory, suggestion or transcript mention as a schema.
-        messages = await self._session_messages(owner)
-        visible_turns = {
-            value
-            for message in messages
-            if isinstance(value := message.metadata.get("chat_turn_id"), str)
-        }
-        visible_messages = {message.id for message in messages}
-        known: set[str] = set()
-        for old in await self.store.list_session_entities(ChatTurn, owner.id):
-            if old.backend != ChatBackend.PROVIDER or not old.tools_enabled:
-                continue
-            if old.final_message_id and old.final_message_id not in visible_messages:
-                continue
-            if old.final_message_id is None and old.id not in visible_turns:
-                continue
-            known.update(
-                legacy_present_names(
-                    old.request_snapshot, await self._turn_history(old)
+        with self.store.database.read_only():
+            async with self.store.database.session() as database_session:
+                manifest = await read_manifest(
+                    database_session, project_id=owner.engagement_id, session_id=owner.id
                 )
-            )
-        if known:
-            seed = reconcile_tool_manifest(
-                manifest,
-                specs,
-                native=[],
-                deferred=specs,
-                introduce=known,
-                reason="legacy_selection_or_successful_load",
-            )
-            return seed.model_copy(update={"revision": 0})
-        return manifest
+            if manifest.revision:
+                return manifest
+            # This one-time expansion path uses durable selection/load facts. It
+            # never treats a directory, suggestion or transcript mention as a schema.
+            messages = await self._session_messages(owner)
+            visible_turns = {
+                value
+                for message in messages
+                if isinstance(value := message.metadata.get("chat_turn_id"), str)
+            }
+            visible_messages = {message.id for message in messages}
+            known: set[str] = set()
+            for old in await self.store.list_session_entities(ChatTurn, owner.id):
+                if old.backend != ChatBackend.PROVIDER or not old.tools_enabled:
+                    continue
+                if old.final_message_id and old.final_message_id not in visible_messages:
+                    continue
+                if old.final_message_id is None and old.id not in visible_turns:
+                    continue
+                known.update(
+                    legacy_present_names(
+                        old.request_snapshot, await self._turn_history(old)
+                    )
+                )
+            if known:
+                seed = reconcile_tool_manifest(
+                    manifest,
+                    specs,
+                    native=[],
+                    deferred=specs,
+                    introduce=known,
+                    reason="legacy_selection_or_successful_load",
+                )
+                return seed.model_copy(update={"revision": 0})
+            return manifest
 
     async def _eligible_provider_specs(
         self,
@@ -13744,15 +13746,19 @@ class ChatService:
     ) -> dict[str, ToolSpec]:
         """Current revocation checks remain independent of remembered knowledge."""
 
-        engagement = await self.store.get(Engagement, engagement_id)
-        if engagement.scope_policy_id:
-            current_scope = await self.store.get(
-                ScopePolicy, engagement.scope_policy_id
-            )
-            if current_scope.id != scope.id or current_scope.revision != scope.revision:
-                raise ChatHistoryConflict(
-                    "project scope changed during this response; start a new response with the current scope"
+        with self.store.database.read_only():
+            engagement = await self.store.get(Engagement, engagement_id)
+            if engagement.scope_policy_id:
+                current_scope = await self.store.get(
+                    ScopePolicy, engagement.scope_policy_id
                 )
+                if (
+                    current_scope.id != scope.id
+                    or current_scope.revision != scope.revision
+                ):
+                    raise ChatHistoryConflict(
+                        "project scope changed during this response; start a new response with the current scope"
+                    )
         profiles: dict[str, McpServerProfile | None] = {}
         eligible: dict[str, ToolSpec] = {}
         for name, spec in specs.items():
@@ -13764,9 +13770,10 @@ class ChatService:
             identifier = spec.source_id.removeprefix("mcp:")
             if identifier not in profiles:
                 try:
-                    profiles[identifier] = await self.store.get(
-                        McpServerProfile, identifier
-                    )
+                    with self.store.database.read_only():
+                        profiles[identifier] = await self.store.get(
+                            McpServerProfile, identifier
+                        )
                 except NotFoundError:
                     # diagnostic-expected: removed MCP profiles are ineligible; missing authority never exposes a tool.
                     profiles[identifier] = None
@@ -14706,17 +14713,18 @@ class ChatService:
         and a scope first saved as ``scope:<project>`` mid-response still reads
         as a change rather than colliding with a default.
         """
-        engagement = await self.store.get(Engagement, engagement_id)
-        if engagement.scope_policy_id:
-            scope = await self.store.get(ScopePolicy, engagement.scope_policy_id)
-        else:
-            scope = ScopePolicy(
-                id=str(uuid5(NAMESPACE_URL, f"nebula:skill-scope:{engagement.id}")),
-                engagement_id=engagement.id,
-            )
-        from .execution_policy import effective_scope
+        with self.store.database.read_only():
+            engagement = await self.store.get(Engagement, engagement_id)
+            if engagement.scope_policy_id:
+                scope = await self.store.get(ScopePolicy, engagement.scope_policy_id)
+            else:
+                scope = ScopePolicy(
+                    id=str(uuid5(NAMESPACE_URL, f"nebula:skill-scope:{engagement.id}")),
+                    engagement_id=engagement.id,
+                )
+            from .execution_policy import effective_scope
 
-        return await effective_scope(self.store, engagement_id, scope)
+            return await effective_scope(self.store, engagement_id, scope)
 
     async def _mcp_catalog(
         self,
@@ -14734,23 +14742,18 @@ class ChatService:
         none recorded.
         """
 
-        engagement = await self.store.get(Engagement, engagement_id)
-        scope = (
-            (await self.store.get(ScopePolicy, engagement.scope_policy_id))
-            if engagement.scope_policy_id
-            else ScopePolicy(id=f"scope:{engagement.id}", engagement_id=engagement.id)
-        )
         from .execution_policy import effective_scope
 
-        scope = await effective_scope(self.store, engagement_id, scope)
-        if not force_on_demand and not on_demand_enabled(scope):
-            return ()
-        return await catalog_mcp_profiles(
-            self.store,
-            exclude={item.id for item in selected} | (excluded or set()),
-            bypass_permissions=scope.bypass_permissions,
-            engagement_id=engagement_id,
-        )
+        with self.store.database.read_only():
+            scope = await effective_scope(self.store, engagement_id)
+            if not force_on_demand and not on_demand_enabled(scope):
+                return ()
+            return await catalog_mcp_profiles(
+                self.store,
+                exclude={item.id for item in selected} | (excluded or set()),
+                bypass_permissions=scope.bypass_permissions,
+                engagement_id=engagement_id,
+            )
 
     async def _web_search_selected(self, engagement_id: str | None) -> bool:
         """Whether this project opted into the local search runtime.
@@ -14763,10 +14766,11 @@ class ChatService:
         if engagement_id is None or self.tool_platform is None:
             return False
         try:
-            engagement = await self.store.get(Engagement, engagement_id)
-            if not engagement.scope_policy_id:
-                return False
-            scope = await self.store.get(ScopePolicy, engagement.scope_policy_id)
+            with self.store.database.read_only():
+                engagement = await self.store.get(Engagement, engagement_id)
+                if not engagement.scope_policy_id:
+                    return False
+                scope = await self.store.get(ScopePolicy, engagement.scope_policy_id)
         except NotFoundError as exc:  # diagnostic-expected: absent project scope
             record_caught_exception(
                 "chat",
@@ -20065,31 +20069,32 @@ class ChatService:
         ][:4]
 
     async def _has_ready_knowledge(self, engagement_id: str) -> bool:
-        offset = 0
-        while True:
-            sources = await self.store.list_entities(
-                KnowledgeSource,
-                engagement_id=engagement_id,
-                offset=offset,
-                limit=1_000,
-            )
-            if any(source.status.casefold() == "ready" for source in sources):
-                return True
-            if len(sources) < 1_000:
-                break
-            offset += len(sources)
-        offset = 0
-        while True:
-            items = await self.store.list_entities(
-                LibraryItem,
-                offset=offset,
-                limit=1_000,
-            )
-            if any(item.status.casefold() == "ready" for item in items):
-                return True
-            if len(items) < 1_000:
-                return False
-            offset += len(items)
+        with self.store.database.read_only():
+            offset = 0
+            while True:
+                sources = await self.store.list_entities(
+                    KnowledgeSource,
+                    engagement_id=engagement_id,
+                    offset=offset,
+                    limit=1_000,
+                )
+                if any(source.status.casefold() == "ready" for source in sources):
+                    return True
+                if len(sources) < 1_000:
+                    break
+                offset += len(sources)
+            offset = 0
+            while True:
+                items = await self.store.list_entities(
+                    LibraryItem,
+                    offset=offset,
+                    limit=1_000,
+                )
+                if any(item.status.casefold() == "ready" for item in items):
+                    return True
+                if len(items) < 1_000:
+                    return False
+                offset += len(items)
 
     async def _retrieve(
         self,
@@ -20758,10 +20763,6 @@ class ChatService:
 
         last_error: ConflictError | None = None
         for _ in range(3):
-            if prepared.session is not None:
-                prepared.session = await self.store.get(
-                    ChatSession, prepared.session.id
-                )
             try:
                 (await self._write_turn_inputs(prepared))
                 return
@@ -20784,24 +20785,31 @@ class ChatService:
             ChatTurnStatus.FINALIZING,
             ChatTurnStatus.INTERRUPTED,
         }
-        active = [
-            item
-            for item in (
-                await self.store.list_session_entities(
-                    ChatTurn,
-                    turn.session_id,
-                    statuses=[status.value for status in active_statuses],
-                )
-            )
-            if item.status != ChatTurnStatus.INTERRUPTED
-            or bool(item.request_snapshot.get("recovery", {}).get("required"))
-        ]
-        if active:
-            raise ChatHistoryConflict("chat session already has an active response")
-        session = prepared.session or prepared.pending_session
-        if session is None:
-            raise ChatError("provider chat is missing its durable session")
-        start = await self._next_sequence(session)
+        # Share a snapshot for these reads. The write checks the revision again.
+        with self.store.database.read_only():
+            async with self.store.database.session():
+                if prepared.session is not None:
+                    prepared.session = await self.store.get(
+                        ChatSession, prepared.session.id
+                    )
+                active = [
+                    item
+                    for item in (
+                        await self.store.list_session_entities(
+                            ChatTurn,
+                            turn.session_id,
+                            statuses=[status.value for status in active_statuses],
+                        )
+                    )
+                    if item.status != ChatTurnStatus.INTERRUPTED
+                    or bool(item.request_snapshot.get("recovery", {}).get("required"))
+                ]
+                if active:
+                    raise ChatHistoryConflict("chat session already has an active response")
+                session = prepared.session or prepared.pending_session
+                if session is None:
+                    raise ChatError("provider chat is missing its durable session")
+                start = await self._next_sequence(session)
         messages = [
             ChatMessage(
                 engagement_id=prepared.engagement_id,

@@ -8,22 +8,33 @@ existing outcome: it is never answered as something to send again.
 """
 
 import asyncio
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import httpx
 from keyring.backends.null import Keyring
 import pytest
+from sqlalchemy import text
 
 from nebula.v3 import execution_kernel
 from nebula.v3.api import create_app
 from nebula.v3.artifacts import ArtifactStore
+from nebula.v3.chat import ChatCompletionRequest, ChatService
 from nebula.v3.credentials import CredentialStore
 from nebula.v3.database import Database
 from nebula.v3.database_pool import PoolSettings
 from nebula.v3.deployments import DeploymentCoordinator
-from nebula.v3.domain import ChatSession, Engagement
+from nebula.v3.domain import (
+    ChatSession,
+    ChatTurn,
+    ChatTurnStatus,
+    Engagement,
+    KnowledgeSource,
+)
 from nebula.v3.execution_scope import execution_context
+from nebula.v3.runtime_platform import RuntimePlatform
 from nebula.v3.storage import NebulaStore
+from tests.v3.test_chat import FakeProvider, _profile
 from tests.v3.test_runtime_coordination import location as location
 
 pytestmark = pytest.mark.anyio
@@ -216,6 +227,138 @@ async def test_kernel_pure_reads_do_not_wait_for_the_projects_open_write(worker)
             finally:
                 release.set()
                 await asyncio.wait_for(writing, 20)
+
+
+async def test_butler_tool_setup_reads_while_a_writer_holds_the_project(worker):
+    platform = RuntimePlatform(
+        store=worker.runtime,
+        artifact_store=ArtifactStore(worker.tmp_path / "butler-artifacts"),
+        data_root=worker.tmp_path / "butler-runtime",
+    )
+    chat = ChatService(worker.runtime, tool_platform=platform)
+    session = await worker.control.create(
+        ChatSession(
+            engagement_id="project",
+            title="Synthetic Butler thread",
+            provider_profile_id="inert-fixture",
+            model="fixture",
+        )
+    )
+    await worker.control.create(
+        KnowledgeSource(
+            engagement_id="project", name="Fixture notes", source_type="text/plain"
+        )
+    )
+    await worker.runtime.database.initialize()
+    async with worker.control.database.session() as writer:
+        if writer.bind.dialect.name == "sqlite":
+            await writer.execute(text("BEGIN IMMEDIATE"))
+        else:
+            await writer.execute(
+                text(
+                    "SELECT pg_advisory_xact_lock(hashtext(current_schema()), "
+                    "hashtext('nebula:execution-runtime:v1:worker'))"
+                )
+            )
+        with execution_context(worker.lease):
+            async with asyncio.timeout(3):
+                assert (await chat._project_scope("project")).engagement_id == "project"
+                assert await chat._mcp_catalog("project", (), force_on_demand=True) == ()
+                assert not await chat._web_search_selected("project")
+                assert await chat._has_ready_knowledge("project")
+                components = await platform.chat_components(
+                    engagement_id="project",
+                    turn_id="synthetic-butler-turn",
+                    provider=None,
+                    model="fixture",
+                    allow_empty=True,
+                    settings_assistant=True,
+                )
+                eligible = await chat._eligible_provider_specs(
+                    components.specs, components.scope, session.engagement_id
+                )
+                assert "nebula.capabilities.search" in eligible
+                seed = await chat._provider_manifest_seed(session, components.specs)
+                assert seed.revision == 0 and seed.session_id == session.id
+        assert components.scope.engagement_id == "project"
+        assert "nebula.capabilities.search" in components.specs
+
+
+async def test_turn_persistence_reads_finish_while_writer_is_busy(
+    worker, monkeypatch
+):
+    profile = await worker.control.create(_profile(local=True))
+    provider = FakeProvider(profile.id, local=True)
+    chat = ChatService(worker.runtime, provider_factory=lambda _: provider)
+    session = await worker.control.create(
+        ChatSession(
+            engagement_id="project",
+            title="Synthetic",
+            provider_profile_id=profile.id,
+            model="model-a",
+        )
+    )
+    persist = chat._persist_turn_inputs
+
+    async def defer_persistence(prepared):
+        pass
+
+    with execution_context(worker.lease), monkeypatch.context() as setup:
+        setup.setattr(chat, "_persist_turn_inputs", defer_persistence)
+        prepared = await chat.prepare_async(
+            ChatCompletionRequest(
+                provider_id=profile.id,
+                engagement_id=session.engagement_id,
+                session_id=session.id,
+                messages=[{"role": "user", "content": "Save this once"}],
+                include_knowledge=False,
+                stream=True,
+            )
+        )
+    assert prepared.turn is not None
+
+    reached_commit, allow_commit = asyncio.Event(), asyncio.Event()
+    transaction = worker.runtime.transaction
+
+    @asynccontextmanager
+    async def observe_transaction(**kwargs):
+        reached_commit.set()
+        await allow_commit.wait()
+        async with transaction(**kwargs) as writer:
+            yield writer
+
+    monkeypatch.setattr(worker.runtime, "transaction", observe_transaction)
+    with execution_context(worker.lease):
+        task = None
+        try:
+            async with worker.control.database.session() as writer:
+                if writer.bind.dialect.name == "sqlite":
+                    await writer.execute(text("BEGIN IMMEDIATE"))
+                else:
+                    await writer.execute(
+                        text(
+                            "SELECT pg_advisory_xact_lock(hashtext(current_schema()), "
+                            "hashtext('nebula:execution-runtime:v1:worker'))"
+                        )
+                    )
+                task = asyncio.create_task(persist(prepared))
+                await asyncio.wait_for(reached_commit.wait(), 3)
+                assert not await worker.control.list_session_entities(
+                    ChatTurn, session.id
+                )
+        finally:
+            allow_commit.set()
+            if task is not None:
+                await asyncio.wait_for(task, 10)
+
+    saved = await worker.control.get(ChatTurn, prepared.turn.id)
+    assert saved.status == ChatTurnStatus.QUEUED
+    assert prepared.inputs_persisted
+    messages = await ChatService(worker.control).session_messages(session.id)
+    assert [(message.sequence, message.content) for message in messages] == [
+        (1, "Save this once")
+    ]
+    await chat.shutdown()
 
 
 async def test_kernel_reads_skip_the_writer_key_and_writing_reads_retry_with_it(worker):
