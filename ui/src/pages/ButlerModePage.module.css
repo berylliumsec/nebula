@@ -1540,3 +1540,14 @@ a.sheetRow { text-decoration: none; }
   padding-inline-start: 18px;
   overflow-wrap: anywhere;
 }
+
+
+.projectNotes { flex: 1; min-width: 0; min-height: 0; overflow: auto; padding: clamp(12px, 3vw, 32px); }
+.projectNotes :global(.notes-panel) { min-height: 0; }
+.projectNotes :global(.notes-list) { max-height: none; }
+.projectNotes :global(.note-editor) { min-width: 0; }
+@media (max-width: 760px) {
+  .projectNotes :global(.notes-panel) { display: block; }
+  .projectNotes :global(.note-editor > header) { align-items: stretch; flex-wrap: wrap; }
+  .projectNotes :global(.note-editor > header > div) { flex-wrap: wrap; }
+}

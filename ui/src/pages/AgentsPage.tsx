@@ -1,3 +1,5 @@
+import { ToolResultFollowUp, type PostToolFollowUp } from "../components/PostToolAssistant";
+import type { FencedRunCandidate } from "../components/AssistantMarkdown";
 import {
   Bot,
   CheckCircle2,
@@ -62,7 +64,11 @@ function MissionLedgerEntryDetails({ entry }: { entry: ActivityLedgerEntry }) {
   </div>;
 }
 
-export function AgentsPage({ embedded = false }: { embedded?: boolean }) {
+export function AgentsPage({ embedded = false, followUp, onReview }: {
+  embedded?: boolean;
+  followUp?: PostToolFollowUp;
+  onReview?: (candidate: FencedRunCandidate) => void;
+}) {
   const { setActivityOpen } = useChrome();
   const { api, approvals, previewMode } = useWorkspace();
   const { run, runs, selectMission, streamState } = useWorkspaceMissions();
@@ -193,6 +199,7 @@ export function AgentsPage({ embedded = false }: { embedded?: boolean }) {
           {activeResultActionError && <div className="mission-result-action-error" role="alert">{activeResultActionError}</div>}
           <span className="sr-only" role="status" aria-live="polite">{copiedResultId === resultEvent.id ? "Mission result copied to clipboard." : ""}</span>
         </section>}
+        {run && terminal && api && followUp && onReview && <ToolResultFollowUp key={run.id} api={api} resultId={run.id} followUp={followUp} onReview={onReview} />}
         {missionLedger && <ActivityLedger model={missionLedger} renderEntryDetails={(entry) => <MissionLedgerEntryDetails entry={entry} />} />}
       </div>
     );

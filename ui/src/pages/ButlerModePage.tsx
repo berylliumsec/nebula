@@ -46,6 +46,7 @@ const ButlerCodeSection = lazy(() => import("./ButlerCodeSection").then((module)
 const ButlerPhoneFiles = lazy(() => import("./ButlerPhoneFiles").then((module) => ({ default: module.ButlerPhoneFiles })));
 const ButlerProjectsList = lazy(() => import("./ButlerProjectsList").then((module) => ({ default: module.ButlerProjectsList })));
 const ButlerCheckIns = lazy(() => import("../components/ButlerCheckIns").then((module) => ({ default: module.ButlerCheckIns })));
+const NotesPanel = lazy(() => import("../components/NotesPanel").then((module) => ({ default: module.NotesPanel })));
 const ButlerChatPopup = lazy(() => import("./ButlerChatPopup").then((module) => ({ default: module.ButlerChatPopup })));
 
 type Approval = Awaited<ReturnType<ApiClient["getApproval"]>>;
@@ -80,13 +81,14 @@ function parseHiddenPanels(value: string | null): HiddenPanels {
 const LATEST_SLACK_PX = 80;
 const THREAD_STATE_LABEL = { waiting: "Needs you", working: "Working", idle: "Answered" } as const;
 
-type Section = "board" | "checkins" | "code" | "oversight" | "memory" | "settings" | "projects";
+type Section = "board" | "checkins" | "code" | "oversight" | "memory" | "settings" | "projects" | "notes";
 const SECTIONS: Array<{ id: Section; label: string }> = [
   { id: "board", label: "Board" },
   { id: "checkins", label: "Check-ins" },
   { id: "code", label: "Code & files" },
   { id: "oversight", label: "Oversight" },
   { id: "memory", label: "Memory" },
+  { id: "notes", label: "Notes" },
   { id: "settings", label: "Settings" },
   { id: "projects", label: "All projects" },
 ];
@@ -118,6 +120,20 @@ function approvalDetail(approval: Approval | undefined): string | undefined {
   const args = request.arguments && typeof request.arguments === "object" ? JSON.stringify(request.arguments, null, 2) : "";
   const text = `${tool}${approval.target ? ` · ${approval.target}` : ""}${args ? `\n${args}` : ""}`;
   return text.length > 1200 ? `${text.slice(0, 1199)}…` : text;
+}
+
+function ButlerNotes({ projectId, compact }: { projectId: string; compact: boolean }) {
+  const { api, providers, harnesses, observations, assets, evidence, resourceStatus, createObservation, updateObservation, deleteObservation } = useWorkspace();
+  const evidenceOptions = useMemo(() => evidence.map((item) => ({ id: item.id, label: item.title })), [evidence]);
+  const assetOptions = useMemo(() => assets.map((item) => ({ id: item.id, label: item.displayName })), [assets]);
+  if (!api) return null;
+  return <NotesPanel key={projectId} panelSessionKey={`butler:${projectId}`}
+    api={api} engagementId={projectId} compactEditor={compact} providers={providers} harnesses={harnesses}
+    initialNotes={observations} initialNotesReady={resourceStatus.notes.state === "ready" || resourceStatus.notes.state === "empty"}
+    initialNotesLoading={resourceStatus.notes.state === "loading"} evidenceOptions={evidenceOptions} assetOptions={assetOptions}
+    linksLoading={resourceStatus.assets.state === "loading" || resourceStatus.evidence.state === "loading"}
+    createObservation={createObservation} updateObservation={updateObservation} deleteObservation={deleteObservation}
+  />;
 }
 
 /**
@@ -2019,6 +2035,10 @@ export function ButlerModePage() {
       <div className={styles.paneHead}><h2>Memory</h2>{projectPicker}</div>
       {scopeProject ? <ButlerMemory api={api} projectId={scopeProject} coreState={coreState} /> : noProject}
     </section>
+    : section === "notes" ? <section className={`${styles.pane} ${styles.projectNotes}`} aria-label="Project notes in Butler">
+      <div className={styles.paneHead}><h2>Project notes</h2>{projectPicker}</div>
+      {api && scopeProject ? <Suspense fallback={loading}><ButlerNotes projectId={scopeProject} compact={compact} /></Suspense> : noProject}
+    </section>
     : section === "settings" ? <section className={styles.pane} aria-label="Butler settings for this project">
       <div className={styles.paneHead}><h2>Settings</h2>{projectPicker}</div>
       {nativeShell && api && <ShellPushSettings api={api} />}
@@ -2088,8 +2108,8 @@ export function ButlerModePage() {
         <button type="button" role="tab" aria-selected={phoneTab === "board" && section === "board"} onClick={() => setSection("board")}>Board{states?.waiting ? <span className={styles.tabCount} data-state="waiting">{states.waiting}</span> : null}</button>
         <button type="button" role="tab" aria-selected={phoneTab === "board" && section === "checkins"} onClick={() => setSection("checkins")}>Check-ins{checkInsNeedingYou ? <span className={styles.tabCount} data-state="waiting">{checkInsNeedingYou}</span> : null}</button>
         <button type="button" role="tab" aria-selected={phoneTab === "threads"} onClick={() => setPhoneTab("threads")}>Threads{runningThreads ? <span className={styles.tabCount} data-state="working">{runningThreads}</span> : null}</button>
-        <button type="button" role="tab" aria-selected={phoneTab === "board" && section === "oversight"} onClick={() => setSection("oversight")}>Oversight{bridge?.attentionCount ? <span className={styles.tabCount} data-state="failed">{bridge.attentionCount}</span> : null}</button>
-        <button type="button" role="tab" aria-selected={phoneTab === "board" && (section === "code" || section === "memory" || section === "settings" || section === "projects")} aria-haspopup="dialog" aria-expanded={moreOpen} onClick={() => setMoreOpen(true)} aria-label="More" title="More"><MoreHorizontal size={18} aria-hidden="true" /></button>
+        <button type="button" role="tab" aria-selected={phoneTab === "board" && section === "notes"} onClick={() => setSection("notes")}>Notes</button>
+        <button type="button" role="tab" aria-selected={phoneTab === "board" && (section === "code" || section === "oversight" || section === "memory" || section === "settings" || section === "projects")} aria-haspopup="dialog" aria-expanded={moreOpen} onClick={() => setMoreOpen(true)} aria-label="More" title="More"><MoreHorizontal size={18} aria-hidden="true" />{bridge?.attentionCount ? <span className={styles.tabCount} data-state="failed">{bridge.attentionCount}</span> : null}</button>
       </div>
       <div className={styles.phoneBody}>{phoneTab === "threads" ? phoneThreads : section === "code" ? codeSection : workspace}</div>
       {phoneTab === "board" && about.length > 0 && <div className={styles.askBar} role="region" aria-label="Your question to Butler">
@@ -2101,12 +2121,12 @@ export function ButlerModePage() {
       {moreOpen && <div className={styles.sheetLayer}>
         <button type="button" className={styles.sheetScrim} aria-label="Close" tabIndex={-1} onClick={() => setMoreOpen(false)} />
         <div className={styles.sheet} role="dialog" aria-label="More in Butler">
-          {SECTIONS.filter(({ id }) => id !== "board" && id !== "checkins" && id !== "oversight").map((item) => <button key={item.id} type="button" className={styles.sheetRow} aria-current={section === item.id ? "page" : undefined} onClick={() => setSection(item.id)}>{sectionLabel(item)}<ChevronRight size={16} aria-hidden="true" /></button>)}
+          {SECTIONS.filter(({ id }) => id !== "board" && id !== "checkins" && id !== "notes").map((item) => <button key={item.id} type="button" className={styles.sheetRow} aria-current={section === item.id ? "page" : undefined} onClick={() => setSection(item.id)}>{sectionLabel(item)}{item.id === "oversight" && bridge?.attentionCount ? <span className={styles.badge} data-state="failed">{bridge.attentionCount}</span> : null}<ChevronRight size={16} aria-hidden="true" /></button>)}
           {!nativeShell && <Link className={styles.sheetRow} to="/projects">All projects<ChevronRight size={16} aria-hidden="true" /></Link>}
           {!nativeShell && <button type="button" className={styles.sheetRow} onClick={exit}>Open full Nebula<ChevronRight size={16} aria-hidden="true" /></button>}
         </div>
       </div>}
-    </> : section === "code" ? <div className={styles.codeBody}>{codeSection}</div> : <div className={styles.body} style={columns.style} data-resizing={columns.dragging ? "true" : undefined} data-rail={railHidden ? "hidden" : undefined} data-board={boardHidden ? "hidden" : undefined}>
+    </> : section === "code" ? <div className={styles.codeBody}>{codeSection}</div> : section === "notes" ? workspace : <div className={styles.body} style={columns.style} data-resizing={columns.dragging ? "true" : undefined} data-rail={railHidden ? "hidden" : undefined} data-board={boardHidden ? "hidden" : undefined}>
       {!railHidden && <>{threadsRail}{columns.railHandle}</>}
       {leftColumn}
       {!boardHidden && <>{columns.middleHandle}{workspace}</>}

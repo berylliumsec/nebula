@@ -11,6 +11,8 @@ import { expect, request as playwrightRequest, test, type Page } from "@playwrig
 import { coreMutation, removeCoreData, waitForCoreApi } from "./fixtures/core-api";
 import { removeCoreSockets, stopCoreWorkers } from "./fixtures/core-harness";
 import { withOwnedCleanup } from "./fixtures/owned-cleanup";
+import { startRealCore, stopRealCore } from "./fixtures/real-core";
+import { pairRealCoreBrowser } from "./fixtures/operator-ui";
 
 /*
  * Butler Notes on a production-built LAN Core. Core itself saves Butler note
@@ -335,4 +337,85 @@ test("assistant upgrade Butler saves project Notes in Core and deletes only afte
     {name: "model stub", dispose: () => stopModelStub(stub)},
     {name: "Butler Notes fixture Core", dispose: async () => { if (core) await stopCore(core); }},
   ]);
+});
+
+test("assistant upgrade saves tool follow-up and opens its note in Butler on production LAN", async ({ page }, testInfo) => {
+  test.setTimeout(150_000);
+  const host = localNetworkIpv4();
+  const core = await startRealCore({ bindHost: "0.0.0.0", browserHost: host, startupTimeoutMs: 90_000,
+    fixtureScript: path.resolve(import.meta.dirname, "fixtures/manual_note_review_core.py") });
+  const api = await playwrightRequest.newContext({ baseURL: `${core.origin}/api/v1/`, extraHTTPHeaders: { Authorization: `Bearer ${core.token}` } });
+  await withOwnedCleanup(async () => {
+    const projects = await (await api.get("engagements")).json() as { id: string; name: string }[];
+    const project = projects.find((item) => item.name === "Manual note review fixture")!;
+    expect(project).toBeTruthy();
+    const harnesses = await (await api.get("harnesses")).json() as { id: string; name: string }[];
+    const harness = harnesses.find((item) => item.name === "Inert local note harness")!;
+    const health = await api.post(`harnesses/${harness.id}/health`);
+    expect(health.ok(), await health.text()).toBe(true);
+    const build = await (await page.request.get(`${core.origin}/web-build.json`)).json() as { assets: Record<string, string> };
+    const entry = Object.keys(build.assets).find((asset) => asset.startsWith("assets/index-") && asset.endsWith(".js"))!;
+    expect(entry).toBeTruthy();
+    expect(createHash("sha256").update(await (await page.request.get(`${core.origin}/${entry}`)).body()).digest("hex")).toBe(build.assets[entry]);
+    await page.addInitScript((id) => localStorage.setItem("nebula.engagement", id), project.id);
+    await pairRealCoreBrowser(page, core, "Follow-up LAN browser", { requireReady: false });
+    await page.goto(`${core.origin}/settings#post-tool-assistant-settings`);
+    const settings = page.locator("#post-tool-assistant-settings");
+    await expect(settings.getByRole("switch", { name: "Take notes" })).toBeEnabled();
+    await settings.getByRole("combobox", { name: "Tool follow-up runtime" }).selectOption(`harness:${harness.id}`);
+    await settings.getByRole("switch", { name: "Take notes" }).click();
+    await settings.getByRole("switch", { name: "Suggest next steps" }).click();
+    const save = settings.getByRole("button", { name: "Save changes" });
+    await save.click();
+    await expect.poll(async () => (await (await api.get(`engagements/${project.id}/post-tool-assistant`)).json()).suggest_next_steps).toBe(true);
+    await page.reload();
+    await expect(settings.getByRole("switch", { name: "Take notes" })).toBeChecked();
+    await expect(settings.getByRole("switch", { name: "Suggest next steps" })).toBeChecked();
+
+    await page.goto(`${core.origin}/projects/${project.id}/workbench?view=activity`);
+    await page.getByRole("complementary", { name: "Execution records" }).getByRole("button", { name: /python · completed/ }).click();
+    await expect(page.getByRole("button", { name: "Tool assistance", exact: true })).toHaveCount(0);
+    await page.getByRole("button", { name: "Full screen", exact: true }).click();
+    const exit = page.getByRole("button", { name: "Exit full screen", exact: true });
+    await expect(exit).toBeFocused();
+    expect((await exit.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await expect(page.getByRole("toolbar", { name: "Full screen controls" })).toContainText("Activity");
+    const detail = page.locator(".execution-detail");
+    await expect(detail.getByText("Synthetic explanation result.", { exact: true })).toBeVisible();
+    const suggestion = detail.getByRole("region", { name: "Suggested next step" });
+    await expect(suggestion.getByText("Print a local confirmation")).toBeVisible({ timeout: 40_000 });
+    await suggestion.getByRole("button", { name: "Review command" }).click();
+    const review = page.getByRole("dialog");
+    await expect(review.getByText("print('synthetic follow-up')", { exact: true })).toBeVisible();
+    await review.getByRole("button", { name: "Close execution review", exact: true }).click();
+    await exit.click();
+    await expect(suggestion).toBeVisible();
+    await suggestion.getByRole("button", { name: "Dismiss suggestion" }).click();
+    await expect(suggestion).toHaveCount(0);
+    await detail.getByRole("link", { name: "Open saved project note" }).click();
+    const noteTitle = page.getByRole("textbox", { name: "Note title" });
+    await expect(noteTitle).toHaveValue("Reviewed synthetic explanation");
+    const noteId = new URL(page.url()).searchParams.get("note");
+    expect(noteId).toBeTruthy();
+
+    await page.goto(`${core.origin}/butler?project=${project.id}`);
+    const compact = (page.viewportSize()?.width ?? 1440) <= 760;
+    const notes = page.getByRole(compact ? "tab" : "button", { name: "Notes", exact: true });
+    await notes.click();
+    const butler = page.getByRole("region", { name: "Project notes in Butler" });
+    await butler.getByRole("button", { name: /Reviewed synthetic explanation/ }).click();
+    await expect(butler.getByRole("textbox", { name: "Note title" })).toHaveValue("Reviewed synthetic explanation");
+    const butlerTitle = butler.getByRole("textbox", { name: "Note title" });
+    await butlerTitle.focus();
+    await page.keyboard.press("ControlOrMeta+A");
+    await page.keyboard.type("Reviewed in Butler");
+    await expect(butlerTitle).toHaveValue("Reviewed in Butler");
+    await expect.poll(async () => (await (await api.get(`observations/${noteId}`)).json()).title).toBe("Reviewed in Butler");
+    await expect(butler.getByRole("status").filter({ hasText: /^Saved$/ })).toBeVisible();
+    await page.reload();
+    if (compact) await butler.getByRole("button", { name: /Reviewed in Butler/ }).click();
+    await expect(butler.getByRole("textbox", { name: "Note title" })).toHaveValue("Reviewed in Butler");
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
+    await testInfo.attach("tool-follow-up-lan", { body: JSON.stringify({ origin: core.origin, asset: entry, sha256: build.assets[entry], viewport: page.viewportSize() }), contentType: "application/json" });
+  }, [{ name: "API context", dispose: () => api.dispose() }, { name: "Core fixture", dispose: () => stopRealCore(core) }]);
 });

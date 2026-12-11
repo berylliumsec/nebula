@@ -62,7 +62,7 @@ def test_workspace_redesign_is_discoverable_as_browser_actions():
 
 def test_catalog_covers_settings_destinations_without_secrets():
     result = catalog()
-    assert len(result["destinations"]) == len(APP_DESTINATIONS) == 27
+    assert len(result["destinations"]) == len(APP_DESTINATIONS) == 29
     assert {item["id"] for item in result["destinations"]} == {
         item["id"] for item in APP_DESTINATIONS
     }
@@ -72,7 +72,7 @@ def test_catalog_covers_settings_destinations_without_secrets():
         ]
         == "/projects"
     )
-    assert len(result["settings"]) == len(SETTING_DESTINATIONS) == 37
+    assert len(result["settings"]) == len(SETTING_DESTINATIONS) == 38
     assert any(item["id"] == "butler-check-interval" for item in result["settings"])
     assert any(item["id"] == "butler-goal-models" for item in result["settings"])
     assert any(item["id"] == "typesafe" for item in result["settings"])

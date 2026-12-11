@@ -93,7 +93,6 @@ import {
   FileClock,
   Files,
   Flag,
-  Target,
   FolderOpen,
   Globe2,
   Gauge,
@@ -198,7 +197,7 @@ import { ExecutionHistory } from "../components/ExecutionHistory";
 import { ExecutionReviewDialog } from "../components/ExecutionReviewDialog";
 import { NotesPanel } from "../components/NotesPanel";
 import { PageHeader, PageHeaderAction } from "../components/PageHeader";
-import { PostToolAssistant } from "../components/PostToolAssistant";
+import { usePostToolFollowUp } from "../components/PostToolAssistant";
 import { TerminalCommandHistoryPanel } from "../components/TerminalCommandHistoryPanel";
 import { ModalSurface, useConfirmation } from "../components/DialogSystem";
 import { copySelectionText, createHashedSelectionAttachment } from "../components/selection";
@@ -303,7 +302,7 @@ function rememberChatSide(id: string, side?: ChatSide) {
 type SessionView = "chat" | "code" | "terminal" | "browser" | "missions" | "activity" | "workspace" | "notes" | "notebook";
 const sessionViews = new Set<string>(["chat", "code", "terminal", "browser", "missions", "activity", "workspace", "notes", "notebook"] satisfies SessionView[]);
 const screenFitViews = new Set<SessionView>(["terminal", "code", "workspace", "browser", "notes", "notebook"]);
-const focusedWorkbenchViews = new Set<SessionView>(["chat", "code", "browser", "workspace", "notebook"]);
+const focusedWorkbenchViews = new Set<SessionView>(["chat", "code", "browser", "workspace", "notebook", "terminal", "notes", "missions", "activity"]);
 
 type AssistantSettingsPatch = {
   [Key in keyof ChatAssistantConfig]?: ChatAssistantConfig[Key] | null;
@@ -2466,7 +2465,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
   useEffect(() => {
     if (!fullScreen && !mobileMoreOpen) return;
     const exitFullScreen = (event: globalThis.KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+      if (event.key !== "Escape" || event.defaultPrevented || (event.target instanceof Element && event.target.closest('[role="dialog"]'))) return;
       event.preventDefault();
       if (mobileMoreOpen) setMobileMoreOpen(false);
       else setFullScreen(false);
@@ -2486,11 +2485,13 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       )?.focus({ preventScroll: true }));
     } else {
       delete document.documentElement.dataset.nebulaWorkbenchFocus;
-      if (workbenchFocusWasActive.current) frame = requestAnimationFrame(() => document.querySelector<HTMLButtonElement>(
-        window.matchMedia("(max-width: 760px)").matches
-          ? 'button[aria-label="More workbench views"]'
-          : 'button[aria-label="Enter focus mode"]'
-      )?.focus({ preventScroll: true }));
+      if (workbenchFocusWasActive.current) frame = requestAnimationFrame(() => {
+        const selector = window.matchMedia("(max-width: 760px)").matches
+          ? 'button[aria-label="More workbench views"], .mobile-workbench-focus button[aria-label="Full screen"]'
+          : 'button[aria-label="Full screen"]';
+        [...document.querySelectorAll<HTMLButtonElement>(selector)]
+          .find((button) => button.getClientRects().length > 0)?.focus({ preventScroll: true });
+      });
     }
     workbenchFocusWasActive.current = workbenchFocused;
     return () => { cancelAnimationFrame(frame); delete document.documentElement.dataset.nebulaWorkbenchFocus; };
@@ -6912,7 +6913,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
   };
   const transcriptSearchAction = <button ref={transcriptSearchButtonRef} type="button" className="icon-button subtle transcript-search-toggle" data-guide="transcript-search" aria-label="Search messages and bookmarks" title="Search messages and bookmarks" aria-expanded={transcriptSearchOpen} aria-controls={transcriptSearchOpen ? "assistant-transcript-search" : undefined} onClick={() => setTranscriptSearchOpen(open => !open)}><Search size={18} aria-hidden="true" /></button>;
 
-  const toolAssistanceAction = !shellOnly && api && engagement && <PostToolAssistant api={api} engagementId={engagement.id} providers={providers} harnesses={harnesses} onRun={setRunCandidate} />;
+  const followUp = usePostToolFollowUp(!shellOnly && !embeddedSideChat ? api : undefined, engagement?.id, providers, harnesses);
   const [chatToolsOpen, setChatToolsOpen] = useState(false);
   useGuideAction("open-chat-tools", () => {
     if (compact) setMobileConversationMenuOpen(true);
@@ -6936,11 +6937,13 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     chatToolsRestorationRef.current = undefined;
     if (!restoring) setChatToolsOpen(false);
   }, [requestedSessionId]);
-  const focusAction = <button className="icon-button subtle workbench-full-screen-toggle" type="button"
-            aria-label={fullScreen ? "Exit focus mode" : "Enter focus mode"}
-            title={fullScreen ? "Exit focus mode" : "Enter focus mode"}
+  const FullScreenIcon = fullScreen ? Minimize2 : Maximize2;
+  const focusLabel = fullScreen ? "Exit full screen" : "Full screen";
+  const focusAction = <button className="button secondary workbench-full-screen-toggle" type="button"
+            aria-label={focusLabel} title={fullScreen ? "Exit full screen (Esc)" : focusLabel}
             aria-pressed={fullScreen} onClick={() => setFullScreen((value) => !value)}>
-            <Target size={18} aria-hidden="true" />
+            <FullScreenIcon size={16} aria-hidden="true" /><span>{focusLabel}</span>
+            {fullScreen && !compact && <kbd aria-hidden="true">Esc</kbd>}
           </button>;
   const openConversation = sessions.find(session => session.id === sessionId);
   const openConversationStage = openConversation ? butlerConversationStage(openConversation, sidebarActivity([openConversation], sessionActivity)[openConversation.id]) : undefined;
@@ -6967,7 +6970,6 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
           {view === "chat" ? <div className="chat-tools-menu" ref={chatToolsRef}>
             <button ref={chatToolsButtonRef} className="icon-button subtle" type="button" aria-label="Chat tools" title="Chat tools" aria-expanded={chatToolsOpen} aria-controls="chat-tools-panel" onClick={() => setChatToolsOpen(open => !open)}><LayoutGrid size={18} aria-hidden="true" /></button>
             {chatToolsOpen && <div className="chat-tools-panel" id="chat-tools-panel" role="group" aria-label="Chat tools" onKeyDown={(event) => { if (event.key === "Escape") { event.stopPropagation(); setChatToolsOpen(false); chatToolsButtonRef.current?.focus(); } }}>
-              {api && engagement && <button className="workbench-menu-item" type="button" data-guide="tool-assistance" onClick={() => { addToolTab("assistance"); setChatToolsOpen(false); }}><Sparkles size={17} aria-hidden="true" /><span><strong>Tool assistance</strong><small>Open a new side tab</small></span></button>}
               <button className="workbench-menu-item" type="button" aria-pressed={Boolean(sideChatId)} disabled={sideChatBusy || (!sideChatId && (!api || !sessionId))} onClick={() => { void openSideChat(); setChatToolsOpen(false); }}><GitFork size={17} aria-hidden="true" /><span><strong>Side chats</strong><small>{sideChatId ? `Switch between ${sideChats.length} chats` : "Open beside chat"}</small></span></button>
               <button className="workbench-menu-item" type="button" disabled={sideChatBusy || !api || !sessionId} onClick={() => { void openSideChat(true); setChatToolsOpen(false); }}><MessageSquarePlus size={17} aria-hidden="true" /><span><strong>New side chat</strong><small>Keep existing side chats</small></span></button>
               {api && engagement && <button className="workbench-menu-item" type="button" data-guide="terminal-toggle" onClick={() => { addToolTab("terminal"); setChatToolsOpen(false); }}><SquareTerminal size={17} aria-hidden="true" /><span><strong>Terminal</strong><small>Open a new side tab</small></span></button>}
@@ -6979,7 +6981,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
               ] as const).map(({ id, label, icon: Icon }) => <button className="workbench-menu-item" type="button" key={id} onClick={() => { addToolTab(id); setChatToolsOpen(false); }}><Icon size={17} aria-hidden="true" /><span><strong>{label}</strong><small>Open a new side tab</small></span></button>)}
               {api && engagement && <button className="workbench-menu-item" type="button" onClick={() => { addToolTab("details"); setChatToolsOpen(false); }}><PanelRight size={17} aria-hidden="true" /><span><strong>Chat details</strong><small>Open a new side tab</small></span></button>}
             </div>}
-          </div> : toolAssistanceAction}
+          </div> : null}
 
         </div>
   );
@@ -7382,14 +7384,17 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
   );
 
   const newChatAction = view === "chat" ? <PageHeaderAction className="button primary compact-new-chat" label="New chat" icon={<Plus size={18} />} disabled={!engagement} title={!engagement ? "Create or select a project before starting chat" : "New chat"} onClick={newConversation} /> : undefined;
-  const focusedWorkbenchToolbar = fullScreen && view !== "chat" && focusedWorkbenchViews.has(view);
-  const workbenchToolbar = focusedWorkbenchToolbar ? (
-      <Toolbar className="session-toolbar focused-workbench-toolbar" label="Focus mode controls">
-        <strong className="focused-workbench-title">{view === "workspace" ? "Files" : view === "code" ? "Code" : view === "notebook" ? "Notebook" : "Browser"}</strong>
-        <div className="session-toolbar-actions">{compact && <NebulaAssistantLauncherButton />}{focusAction}</div>
+  const workbenchTitle = ({ chat: "Assistant", terminal: "Terminal", code: "Code editor", notebook: "Notebook", browser: "Browser", workspace: "Files", notes: "Notes", missions: "Missions", activity: "Activity" } as const)[view];
+  const workbenchToolbar = fullScreen ? (
+      <Toolbar className="session-toolbar focused-workbench-toolbar" label="Full screen controls">
+        <div className="focused-workbench-heading">
+          <strong title={view === "chat" ? conversationTitle : workbenchTitle}>{view === "chat" ? conversationTitle : workbenchTitle}</strong>
+          <small>{[engagement?.name, view === "chat" ? "Assistant" : undefined].filter(Boolean).join(" / ")}</small>
+        </div>
+        <div className="session-toolbar-actions">{focusAction}</div>
       </Toolbar>
   ) : (
-      <Toolbar className={`session-toolbar compact-workbench-toolbar${fullScreen ? "" : " in-shell-header"}`} label="Workbench controls" primaryAction={fullScreen && !compact ? newChatAction : undefined}>
+      <Toolbar className="session-toolbar compact-workbench-toolbar in-shell-header" label="Workbench controls">
         <TabBar className="session-tabs workbench-view-tabs" label="Workbench views" value={view} onChange={setView} items={[
           { id: "chat", label: "Assistant", ariaLabel: "Analyst chat", className: "workbench-primary-tab", icon: <MessageSquare size={18} /> },
           { id: "terminal", label: "Terminal", className: "workbench-primary-tab", icon: <SquareTerminal size={18} /> },
@@ -7402,8 +7407,6 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
           { id: "activity", label: "Activity", ariaLabel: "Activity history", iconOnly: true, icon: <History size={18} /> },
         ] as const} />
         <div className="session-toolbar-actions">
-          {view !== "chat" && toolAssistanceAction}
-          {fullScreen && compact && <NebulaAssistantLauncherButton />}
           {focusAction}
         </div>
       </Toolbar>
@@ -7440,9 +7443,9 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     if (tab.kind === "terminal") return <Suspense fallback={<LoadingSurface label="Loading terminal" />}><ContainerTerminalPanel active={active} api={api} capturedBy={activeOperator?.id} engagementId={engagement.id} engagementName={engagement.name} onUploadEvidence={uploadEvidence} setupTerminalStatus={setupStatus?.terminal.status} setupTerminalDetail={setupStatus?.terminal.detail} /></Suspense>;
     if (tab.kind === "code") return renderCodeEditor(false, false, tab);
     if (tab.kind === "notebook") return <Suspense fallback={<LoadingSurface label="Loading notebook" />}><NotebookPanel api={api} projectId={engagement.id} active={active} path={notebookPath} onPathChange={chooseNotebookPath} pinnedPath={activeChatSession?.notebookPath} onPin={sessionId ? pinNotebook : undefined} onProjectSettings={() => openSetting?.(settingCatalogEntry("settings.network-scope"))} /></Suspense>;
+    if (tab.kind === "assistance") return <div className="empty-state"><Link className="button secondary" to="/settings#post-tool-assistant-settings">Open Tool follow-up settings</Link></div>;
     if (tab.kind === "notes") return <NotesPanel key={`${engagement.id}:${sessionId}:${tab.id}`} panelSessionKey={`${engagement.id}:${sessionId}:${tab.id}`} api={api} engagementId={engagement.id} initialNotes={observations} initialNotesReady={resourceStatus.notes.state === "ready" || resourceStatus.notes.state === "empty"} initialNotesLoading={resourceStatus.notes.state === "loading"} evidenceOptions={evidenceLinkOptions} assetOptions={assetLinkOptions} linksLoading={resourceStatus.evidence.state === "loading" || resourceStatus.assets.state === "loading"} providers={providers} harnesses={harnesses} initialDraft={active ? noteDraft : undefined} onInitialDraftConsumed={clearNoteDraft} createObservation={createObservation} updateObservation={updateObservation} deleteObservation={deleteObservation} onAskNebula={requestNebulaDraft} />;
     if (tab.kind === "details") return <div className="side-tool-details"><WorkingContextPanel hasSession={Boolean(sessionId)} loading={contextStatusLoading} error={contextStatusError || undefined} status={activeContextStatus} onRetry={() => setContextRefreshKey(value => value + 1)} />{sessionId && <ChatResults key={sessionId} api={api} sessionId={sessionId} onMessage={openDrawerMessage} onAttach={request => requestChatContext(request, "chat")} />}</div>;
-    if (tab.kind === "assistance") return <div className="side-tool-assistance"><PostToolAssistant api={api} engagementId={engagement.id} providers={providers} harnesses={harnesses} onRun={setRunCandidate} triggerVariant="panel" /></div>;
     const initialOpenUrl = searchParams.get(`panelUrl.${tab.id}`) ?? undefined;
     const initialOpenRequest = tab.id;
     const requestedEngine = searchParams.get(`panelBrowserEngine.${tab.id}`);
@@ -7458,15 +7461,16 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     <WorkbenchLayout view={view} chatTerminalOpen={shellOnly ? false : chatTerminalOpen} sideChatId={sideChatId} sidePanelOpen={shellOnly ? false : sidePanelOpen} sideView={sideView} companionExpanded={companionExpanded} compact={compact} hasWorkspace={Boolean(api && engagement)} conversationPanelOpen={shellOnly ? false : conversationPanelOpen} sessionInspectorOpen={sessionInspectorOpen}>
       {({chatTerminalVisible, chatTerminalStacked, sideChatSplit, sideSize, chatSideVisible, sideCodeVisible, sideBrowserVisible, chatTerminalSize, conversationPanelSize, conversationPanelWidth, setSessionInspectorWidth, sessionLayoutStyle}) => <div className={`page sessions-page${shellOnly ? " assistant-only-page" : ""}${view === "chat" ? " chat-active" : ""}${screenFitViews.has(view) ? " screen-fit" : ""}${fullScreen ? " full-screen" : ""}${fullScreen && focusedWorkbenchViews.has(view) ? " workbench-focus" : ""}${fullScreen && view === "chat" ? " chat-focus" : ""}`}>
       {!shellOnly && <><WorkbenchGuideAction onOpen={() => setAssistantSettingsOpen(true)} assistantSettingsOpen={assistantSettingsOpen} view={view} refreshCatalog={refreshProjectCatalog} />
-      <PageHeader
+      {!fullScreen && <PageHeader
         title="Workbench"
         description="Start in Terminal, edit shared code, browse a target, ask the assistant, or open your project files."
         showIntroduction={false}
-        actions={fullScreen ? undefined : workbenchToolbar}
-        trailingActions={fullScreen || compact ? undefined : newChatAction}
-      />
+        actions={workbenchToolbar}
+        trailingActions={compact ? undefined : newChatAction}
+      />}
       {fullScreen && workbenchToolbar}
-      {compact && !fullScreen && view !== "chat" && <div className="mobile-workbench-focus"><strong>{({ terminal: "Terminal", code: "Code editor", notebook: "Notebook", browser: "Browser", workspace: "Files", notes: "Notes", missions: "Missions", activity: "Activity" } as const)[view]}</strong>{focusAction}</div>}</>}
+      {compact && !fullScreen && view !== "chat" && <div className="mobile-workbench-focus"><strong>{workbenchTitle}</strong>{focusAction}</div>}
+      {!compact && !fullScreen && <div className="quiet-workbench-focus-entry">{focusAction}</div>}</>}
 
       <div className={`session-layout ${view}${mobileListOpen ? " mobile-list-open" : ""}${view === "chat" && conversationPanelOpen && !shellOnly ? " conversation-panel-open" : ""}${sidePanelOpen && !shellOnly ? " side-chat-active" : ""}${view === "chat" && sessionInspectorOpen ? " inspector-open" : ""}`} style={sessionLayoutStyle}>
         {view === "chat" && mobileListOpen && <button className="mobile-drawer-scrim" type="button" aria-label="Close conversations" onClick={() => setMobileListOpen(false)} />}
@@ -7565,7 +7569,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
         <section ref={(element) => { sideChatSplit.containerRef.current = element; }} className={`session-workspace${chatTerminalVisible ? ` chat-terminal-open${chatTerminalStacked ? " stacked" : ""}${companionExpanded ? " expanded" : ""}` : ""}${sidePanelOpen ? " side-chat-open" : ""}${activeToolTab ? " side-tool-active" : ""}${sideCodeVisible ? " side-chat-code-overlay" : ""}${chatSideVisible ? ` chat-companion-open${chatTerminalStacked ? " stacked" : ""}${companionExpanded ? " expanded" : ""}` : ""}`} style={sideChatSplit.style}>
 
           {compact && (view === "activity" || view === "workspace" || view === "notes" || view === "missions") && <header className="mobile-view-header"><h2>{({ activity: "Activity", workspace: "Files", notes: "Notes", missions: "Missions" } as const)[view]}</h2></header>}
-          {view === "chat" && compact && <header className="conversation-toolbar mobile-conversation-header">
+          {view === "chat" && compact && !fullScreen && <header className="conversation-toolbar mobile-conversation-header">
             {/* The iPhone app opens a goal chat from Butler mode; back returns to where Butler mode was (the brief), or to Butler from a link or another chat. */}
             {shellOnly && <button className="icon-button subtle mobile-back-to-butler" type="button" aria-label="Back to Butler" title="Back to Butler" onClick={() => { if ((routerLocation.state as { fromButler?: boolean } | null)?.fromButler) navigate(-1); else navigate(shellButlerPath(engagement?.id ?? routeProjectId ?? "")); }}><ArrowLeft size={20} aria-hidden="true" /></button>}
             <button className="icon-button subtle mobile-drawer-toggle" type="button" aria-label="Open conversations" title="Open conversations" aria-expanded={mobileListOpen} aria-controls="workbench-conversations" onClick={() => { setMobileMoreOpen(false); setMobileListOpen(true); }}><PanelLeft size={20} aria-hidden="true" /></button>
@@ -7587,8 +7591,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
                     {kind: "notes", label: "Notes", icon: NotebookPen},
                     {kind: "notebook", label: "Notebook", icon: NotebookPen},
                     {kind: "details", label: "Chat details", icon: PanelRight},
-                    {kind: "assistance", label: "Tool assistance", icon: Sparkles},
-                  ] as const).map(({kind, label, icon: Icon}) => <button key={kind} className="workbench-menu-item" type="button" role="menuitem" data-guide={kind === "assistance" ? "tool-assistance" : undefined} onClick={() => { setMobileConversationMenuOpen(false); addToolTab(kind); }}><Icon size={17} aria-hidden="true" /><span><strong>{label}</strong><small>Open a new side tab</small></span></button>)}
+                  ] as const).map(({kind, label, icon: Icon}) => <button key={kind} className="workbench-menu-item" type="button" role="menuitem" onClick={() => { setMobileConversationMenuOpen(false); addToolTab(kind); }}><Icon size={17} aria-hidden="true" /><span><strong>{label}</strong><small>Open a new side tab</small></span></button>)}
                 </>}
               </div>}
             </div>
@@ -7605,7 +7608,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
             {!shellOnly && focusAction}
             <button className="icon-button subtle mobile-new-chat" type="button" aria-label="New chat" title="New chat" disabled={!engagement} onClick={newConversation}><SquarePen size={20} aria-hidden="true" /></button>
           </header>}
-          {view === "chat" && !compact && <header className="conversation-toolbar">
+          {view === "chat" && !compact && !fullScreen && <header className="conversation-toolbar">
           {!conversationPanelOpen && !mobileListOpen && <button
             className="icon-button subtle session-conversations-toggle"
             type="button"
@@ -7694,6 +7697,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
 
               api={api}
               engagementId={engagement.id}
+              requestedNoteId={view === "notes" ? searchParams.get("note") ?? undefined : undefined}
               initialNotes={observations}
               initialNotesReady={resourceStatus.notes.state === "ready" || resourceStatus.notes.state === "empty"}
               initialNotesLoading={resourceStatus.notes.state === "loading"}
@@ -7713,11 +7717,11 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
           {(view === "terminal" || view === "code" || view === "notebook") && (!api || !engagement) ? (
             <div className="empty-state"><FolderOpen size={24} /><strong>Preparing your project</strong><p>Terminal and Code become available as soon as Nebula finishes creating or loading a project.</p></div>
           ) : view === "terminal" || view === "code" || view === "notebook" || (view === "browser" && engagement) ? null : view === "missions" && api && engagement ? (
-            <AgentsPage embedded />
+            <AgentsPage embedded followUp={followUp} onReview={setRunCandidate} />
           ) : view === "activity" && api && engagement ? (
             <div className="workbench-activity-stack">
               {compact && <MobileApprovals />}
-              <ExecutionHistory api={api} engagementId={engagement.id} refreshKey={executionRefresh} onRerun={setRunCandidate} providers={providers} harnesses={harnesses} onChatAttached={openAttachedChat} />
+              <ExecutionHistory api={api} engagementId={engagement.id} refreshKey={executionRefresh} followUp={followUp} onRerun={setRunCandidate} providers={providers} harnesses={harnesses} onChatAttached={openAttachedChat} />
               <TerminalCommandHistoryPanel api={api} engagementId={engagement.id} />
             </div>
           ) : view === "workspace" && api && engagement ? (

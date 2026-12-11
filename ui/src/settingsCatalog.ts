@@ -251,8 +251,8 @@ export const settingCatalog: SettingCatalogEntry[] = [
   },
   {
     id: "settings.follow-up",
-    label: "Post-tool assistant",
-    description: "Choose automatic follow-up analysis and project cloud consent; manual note drafts require operator acceptance",
+    label: "Tool follow-up",
+    description: "Save Take notes and Suggest next steps with the project analysis runtime and cloud consent. Review suggestions on their Activity or Mission result.",
     category: "Automation",
     scope: "Project",
     target: "post-tool-assistant-settings",

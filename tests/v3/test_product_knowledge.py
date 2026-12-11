@@ -1581,3 +1581,31 @@ def test_product_search_explains_recoverable_refusals(monkeypatch):
         and "repeat_limit" in str(item["text"])
         for item in matches
     )
+
+def test_product_help_finds_tool_follow_up_and_butler_notes(tmp_path, monkeypatch):
+    from nebula.v3.settings_assistant_tools import catalog
+    from scripts.build_product_knowledge import ensure, source_digest, source_paths
+
+    ensure()
+    monkeypatch.setattr("nebula.v3.product_knowledge._dense_query", lambda _: None)
+    from nebula.v3.knowledge_index import ChromaKnowledgeIndex
+    from nebula.v3.product_knowledge import packaged_product_passages
+
+    destinations = catalog()
+    note_destination = next(item for item in destinations["destinations"] if item["id"] == "butler-notes")
+    assert note_destination["path"] == "/butler?section=notes"
+    setting = next(item for item in destinations["settings"] if item["id"] == "follow-up")
+    assert setting["label"] == "Tool follow-up"
+    assert setting["url"] == "/settings#post-tool-assistant-settings"
+    assert set(setting["direct_changes"]) == {"take_notes", "suggest_next_steps"}
+    for question, expected in (
+        ("Where are Tool follow-up Take notes and Suggest next steps?", "Review command"),
+        ("How do I open project Notes in Butler mode on my phone?", "same saved project notes"),
+    ):
+        matches = search_product_knowledge(question)
+        assert any(expected in str(item) for item in matches), question
+    digest, _ = packaged_product_passages()
+    assert digest == source_digest(source_paths())
+    index = ChromaKnowledgeIndex(tmp_path / "chroma")
+    assert index.sync_product_knowledge()["source_digest"] == digest
+    assert index._product_collection.metadata["source_digest"] == digest

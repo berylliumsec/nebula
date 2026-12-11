@@ -1490,7 +1490,8 @@
         "ui/src/components/butlerNoteAction.ts::getObservation",
         "ui/src/components/butlerNoteAction.ts::deleteObservation",
         "ui/src/components/butlerNoteAction.ts::observationDependencies",
-        "ui/src/components/AIWritingDialog.tsx::transformWriting"
+        "ui/src/components/AIWritingDialog.tsx::transformWriting",
+        "ui/src/components/NotesPanel.tsx::getObservation"
       ],
       "core_owner": "Core note record and relation projection, same-project references, revision and report-dependency deletion guards",
       "butler": {
@@ -2919,8 +2920,7 @@
       "id": "settings.follow_up_cloud_consent",
       "entry_point": "First project cloud data consent, or consent for a different follow-up backend identity, requires personal browser approval. Butler preserves existing consent for the same backend or revokes it at the observed project revision.",
       "ui_calls": [
-        "ui/src/components/PostToolAssistantSettings.tsx::setPostToolAssistant",
-        "ui/src/components/PostToolAssistant.tsx::setPostToolAssistant"
+        "ui/src/components/PostToolAssistantSettings.tsx::setPostToolAssistant"
       ],
       "core_owner": "Requesting browser operator consent control",
       "butler": {
@@ -2947,8 +2947,7 @@
       "ui_calls": [
         "ui/src/components/PostToolAssistantSettings.tsx::getPostToolAssistant",
         "ui/src/components/PostToolAssistantSettings.tsx::setPostToolAssistant",
-        "ui/src/components/PostToolAssistant.tsx::getPostToolAssistant",
-        "ui/src/components/PostToolAssistant.tsx::setPostToolAssistant"
+        "ui/src/components/PostToolAssistant.tsx::getPostToolAssistant"
       ],
       "core_owner": "Core project metadata and atomic project revision guard; browser owns first and backend-bound cloud consent",
       "butler": {
@@ -3481,7 +3480,6 @@
         "ui/src/components/PostToolAssistant.tsx::dismissPostToolSuggestion",
         "ui/src/components/PostToolAssistant.tsx::generateExecutionDraft",
         "ui/src/components/PostToolAssistant.tsx::generateMissionDraft",
-        "ui/src/components/PostToolAssistant.tsx::getGeneratedDraft",
         "ui/src/components/PostToolAssistant.tsx::listPostToolResults"
       ],
       "core_owner": "ExecutionAIService post-tool results and the requesting chat's reviewed follow-up controls",
@@ -4980,6 +4978,10 @@
       "count": 1
     },
     {
+      "key": "ui/src/components/NotesPanel.tsx::getObservation",
+      "count": 1
+    },
+    {
       "key": "ui/src/components/NotesPanel.tsx::listObservations",
       "count": 2
     },
@@ -5008,10 +5010,6 @@
       "count": 1
     },
     {
-      "key": "ui/src/components/PostToolAssistant.tsx::getGeneratedDraft",
-      "count": 2
-    },
-    {
       "key": "ui/src/components/PostToolAssistant.tsx::getPostToolAssistant",
       "count": 1
     },
@@ -5021,14 +5019,10 @@
     },
     {
       "key": "ui/src/components/PostToolAssistant.tsx::listPostToolResults",
-      "count": 2
-    },
-    {
-      "key": "ui/src/components/PostToolAssistant.tsx::listRuns",
       "count": 1
     },
     {
-      "key": "ui/src/components/PostToolAssistant.tsx::setPostToolAssistant",
+      "key": "ui/src/components/PostToolAssistant.tsx::listRuns",
       "count": 1
     },
     {
