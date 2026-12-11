@@ -554,6 +554,11 @@
   white-space: nowrap;
   cursor: pointer;
 }
+.combinedAnswer { display: grid; gap: 12px; min-width: 0; overflow-wrap: anywhere; }
+.combinedAnswer h3, .combinedProject h4 { margin: 0; font-size: var(--type-control); }
+.combinedProject { min-width: 0; padding-top: 6px; border-top: 1px solid var(--border-soft); }
+.combinedProjectHead { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0 12px; }
+.combinedProjectHead button { min-height: var(--touch-target); }
 .siblings {
   display: flex;
   flex-wrap: wrap;

@@ -1570,6 +1570,15 @@ after the next board read from Core shows the change.
 
 ### Asking about several goals
 
+On the Butler **Board**, tick the checkboxes next to the goal chats you want
+to ask about, then choose **Ask Butler** in the selection bar. **Select all
+active** selects active goals across all projects, including cards outside the
+visible board. With a search or stage filter on, **Select all matching active**
+selects only the matching goals. This replaces the board selection. The composer
+opens with all selected goals attached, keeping any text and goals already in
+your question. On a phone this takes you to the **Threads** tab. Type your
+question and send it when ready.
+
 **Ask Butler about this** (a brief's header) adds the chat to the question in
 the Butler composer instead of replacing the previous one; pressed again, the
 button (now **Added to question**) takes it out. Board cards in the question
@@ -1597,9 +1606,13 @@ message back in the composer with the error; the others still start. Goals in
 one project reply into the open idle thread of that project, or start a new
 thread there (if that thread is still answering, the composer switches to
 **Reply in this thread** when Butler finishes, unless you chose). The sent
-message shows its goals as chips that open each chat's brief, and a thread
-asked together with others links them under **Asked together with**. No Core
-route changed: the threads and messages are ordinary Butler threads.
+message shows its goals as chips that open each chat's brief. For a question
+sent to several projects, **Combined answer** opens automatically and shows
+each project's reply as it arrives. It also shows projects still answering
+or waiting for input. Reloading restores the original question and its saved
+project replies. **Open thread** shows the full conversation and work for that
+project. **Combined answer** returns to the group. Follow-up replies in a
+project's thread go to that project.
 
 Click a board card in Butler mode to open its **brief**, which Core serves as
 `GET /api/v1/butler/sessions/{session_id}/brief` (Butler's own conversations,

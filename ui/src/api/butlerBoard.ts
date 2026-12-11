@@ -328,6 +328,7 @@ export interface ButlerBoardQuery {
   projectId?: string;
   offset?: number;
   limit?: number;
+  order?: "chat_id";
   /** Only goal chats in these Work stages (labels) or, with ``noStage``, without one. */
   stages?: BoardStageFilter;
 }
@@ -339,6 +340,7 @@ function boardQuery(options: ButlerBoardQuery): string {
   if (options.projectId) query.set("project_id", options.projectId);
   if (options.offset) query.set("offset", String(options.offset));
   if (options.limit) query.set("limit", String(options.limit));
+  if (options.order) query.set("order", options.order);
   for (const label of options.stages?.labels ?? []) query.append("stage", label);
   if (options.stages?.noStage) query.set("no_stage", "true");
   return query.size ? `?${query}` : "";
@@ -678,6 +680,26 @@ export function releaseSummary(count: number, outcomes: ReadonlyArray<{ outcome:
   if (resumed) parts.push(`${resumed} ${resumed === 1 ? "goal resumed" : "goals resumed"}`);
   if (stayed.length) parts.push(`${stayed.length} ${stayed.length === 1 ? "goal stayed" : "goals stayed"} paused: ${stayed[0].outcome.replace(/^left paused:\s*/, "")}`);
   return { text: `${parts.join("; ")}.`, failed: stayed.length > 0 };
+}
+
+/** Read all Active pages before changing selection. The board poll can omit cards. */
+export async function listActiveGoals(api: ApiClient, options: Pick<ButlerBoardQuery, "q" | "stages">, signal?: AbortSignal): Promise<ButlerBoardItem[]> {
+  const items = new Map<string, ButlerBoardItem>();
+  let expectedCount: number | undefined;
+  let offset = 0;
+  while (true) {
+    const answer = await getButlerBoardIfChanged(api, { ...options, section: "active", offset, limit: 200, order: "chat_id" }, undefined, signal);
+    const page = answer?.board;
+    if (!page || page.truncated) throw new Error("Core did not return the full active goal list.");
+    expectedCount ??= page.counts.active;
+    if (page.counts.active !== expectedCount) throw new Error("The active goal list changed while loading.");
+    for (const item of page.items) items.set(item.sessionId, item);
+    if (page.nextOffset === undefined) break;
+    if (page.nextOffset <= offset || page.nextOffset >= expectedCount) throw new Error("Core returned an invalid active goal page.");
+    offset = page.nextOffset;
+  }
+  if (items.size !== expectedCount) throw new Error("The active goal list changed while loading.");
+  return [...items.values()].filter((item) => !item.hold);
 }
 
 /**

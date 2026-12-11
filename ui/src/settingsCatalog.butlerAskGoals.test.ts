@@ -8,13 +8,17 @@ describe("asking Butler about several goals", () => {
   it("names the multi-goal question in Butler mode and opens the board", () => {
     const entry = settingCatalogEntry("settings.butler-ask-goals");
     const text = settingCatalogText(entry).toLowerCase();
-    for (const term of ["ask butler about this", "several goals", "one thread in each project", "clear all goals"]) expect(text).toContain(term);
+    for (const term of ["select all active across projects", "ask butler about this", "several goals", "one thread in each project", "combined answer", "clear all goals"]) expect(text).toContain(term);
     expect(entry.target).toBe("butler-board");
     expect(settingToOpen("Open Ask Butler about several goals")?.id).toBe("settings.butler-ask-goals");
   });
 
   it("explains the tray in Butler mode's destination guide", () => {
-    expect(destinationToOpen("show me ask butler about several goals")?.id).toBe("butler-mode");
-    expect(destinationData.find((entry) => entry.id === "butler-mode")?.guide).toContain("one thread per project");
+    expect(destinationToOpen("show me ask butler about selected goals")?.id).toBe("butler-mode");
+    const guide = destinationData.find((entry) => entry.id === "butler-mode")?.guide;
+    expect(guide).toContain("Select all active across projects");
+    expect(guide).toContain("Choose Ask Butler in Selected goal chats");
+    expect(guide).toContain("one thread per project");
+    expect(guide).toContain("Combined answer with sections for every project");
   });
 });

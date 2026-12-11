@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { ALL_PROJECTS, NO_STAGE_FILTER, parseStageFilter, stageFilterActive, stageFilterOptions, stageFilterSummary, toggleStageFilter, boardElapsed, holdBoardChats, isHoldable, isResumableIdle, listResumableIdle, resumeIdleGoals, boardSectionOpen, boardStatusLabel, getButlerBoardIfChanged, groupButlerBoard, listButlerThreadsIfChanged, operatorActionCheckLabel, resolveOperatorAction, OPERATOR_ACTION_CANCEL_SUMMARY, OPERATOR_ACTION_DONE_SUMMARY, parseBoardSectionState, toggleBoardSection, type ButlerBoardItem } from "./butlerBoard";
+import { ALL_PROJECTS, NO_STAGE_FILTER, parseStageFilter, stageFilterActive, stageFilterOptions, stageFilterSummary, toggleStageFilter, boardElapsed, holdBoardChats, isHoldable, isResumableIdle, listActiveGoals, listResumableIdle, resumeIdleGoals, boardSectionOpen, boardStatusLabel, getButlerBoardIfChanged, groupButlerBoard, listButlerThreadsIfChanged, operatorActionCheckLabel, resolveOperatorAction, OPERATOR_ACTION_CANCEL_SUMMARY, OPERATOR_ACTION_DONE_SUMMARY, parseBoardSectionState, toggleBoardSection, type ButlerBoardItem } from "./butlerBoard";
 import type { ApiClient } from "./client";
 
 function item(overrides: Partial<ButlerBoardItem>): ButlerBoardItem {
@@ -155,6 +155,33 @@ describe("Butler board reads", () => {
     expect(await listButlerThreadsIfChanged(api, '"t"')).toBeUndefined();
     expect(requestIfChanged).toHaveBeenLastCalledWith("butler/threads", '"t"', { signal: undefined });
   });
+});
+
+it("reads the full filtered active selection and rejects an incomplete list", async () => {
+  const wire = (id: string, project: { id: string; name: string }) => ({
+    session_id: id, title: id, project, section: "active", state: "working", backend: "provider",
+    is_subagent: false, updated_at: "2026-11-20T10:00:00Z",
+  });
+  const one = wire("one", { id: "p1", name: "Reports" });
+  const two = wire("two", { id: "p2", name: "Docs" });
+  const held = { ...wire("held", two.project), hold: { id: "hold", reason: "Review", created_at: one.updated_at } };
+  const page = (items: object[], next_offset?: number) => ({
+    value: { counts: { active: 3, idle: 0, completed: 0 }, items, next_offset, truncated: false },
+  });
+  const requestIfChanged = vi.fn()
+    .mockResolvedValueOnce(page([one], 1))
+    .mockResolvedValueOnce(page([two, held]))
+    .mockResolvedValueOnce(page([one], 1))
+    .mockResolvedValueOnce(page([one, held]));
+  const api = { requestIfChanged } as unknown as ApiClient;
+  const filter = { q: "draft", stages: { labels: ["Review"], noStage: false } };
+
+  expect((await listActiveGoals(api, filter)).map((goal) => goal.sessionId)).toEqual(["one", "two"]);
+  expect(requestIfChanged.mock.calls.map(([path]) => path)).toEqual([
+    "butler/board?q=draft&section=active&limit=200&order=chat_id&stage=Review",
+    "butler/board?q=draft&section=active&offset=1&limit=200&order=chat_id&stage=Review",
+  ]);
+  await expect(listActiveGoals(api, filter)).rejects.toThrow("The active goal list changed while loading.");
 });
 
 describe("resuming idle goals", () => {

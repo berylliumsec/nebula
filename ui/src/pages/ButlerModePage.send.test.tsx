@@ -118,7 +118,19 @@ it("asks about goals in two projects with one thread in each, after a reload kee
   getOrCreateControlAssistantSession.mockImplementation(async (body: { engagementId: string }) => ({ id: `thread-${body.engagementId}` }));
   const sent: Record<string, string> = {};
   streamChat.mockImplementation(async (body: { sessionId: string; messages: Array<{ content: string }> }) => { sent[body.sessionId] = body.messages[0].content; });
-  listChatMessages.mockImplementation(async (sessionId: string) => sent[sessionId] ? [{ id: `m-${sessionId}`, role: "user", content: sent[sessionId], createdAt: "2026-12-05T10:00:00Z" }] : []);
+  let canReadBounty = false;
+  listChatMessages.mockImplementation(async (sessionId: string) => {
+    if (!sent[sessionId]) return [];
+    const homeProject = sessionId === "thread-p1";
+    if (!homeProject && !canReadBounty) throw new Error("Synthetic reply read interruption");
+    const saved = { engagementId: homeProject ? project.id : bounty.id, createdAt: "2026-12-05T10:00:00Z" };
+    return [
+      { ...saved, id: `m-${sessionId}`, role: "user", content: sent[sessionId] },
+      { ...saved, id: `a-${sessionId}`, role: "assistant", content: homeProject ? "Release notes are ready." : "The driver review is pending." },
+      { ...saved, id: `follow-${sessionId}`, role: "user", content: "Separate follow-up" },
+      { ...saved, id: `reply-${sessionId}`, role: "assistant", content: "Follow-up answer" },
+    ];
+  });
   mount();
 
   const tray = screen.getByRole("group", { name: "Goals in your question" });
@@ -135,10 +147,19 @@ it("asks about goals in two projects with one thread in each, after a reload kee
   expect(screen.queryByRole("group", { name: "Goals in your question" })).toBeNull();
   expect(sessionStorage.getItem("nebula.butler.askAbout.v1")).toBeNull();
 
-  // The first project's thread opens; its message shows the goals and links the other thread.
-  const asked = await within(log()).findByRole("group", { name: "Asked about" });
+  const combined = await within(log()).findByRole("region", { name: "Combined answer" });
+  const research = within(combined).getByRole("region", { name: "Research" });
+  const asked = await within(research).findByRole("group", { name: "Asked about" });
   expect(within(asked).getAllByRole("button").map((item) => item.textContent)).toEqual(["Fuzz parser", "Release notes"]);
-  await userEvent.click(screen.getByRole("button", { name: "Bounty →" }));
+  const other = within(combined).getByRole("region", { name: "Bounty" });
+  expect(await within(other).findByRole("alert")).toHaveTextContent("Could not load this reply");
+  expect(within(research).getByText("Release notes are ready.")).toBeVisible();
+  canReadBounty = true;
+  await userEvent.click(within(other).getByRole("button", { name: "Retry" }));
+  expect(await within(other).findByRole("button", { name: "Install driver" })).toBeVisible();
+  expect(await within(other).findByText("The driver review is pending.")).toBeVisible();
+  expect(within(combined).queryByText("Follow-up answer")).toBeNull();
+  await userEvent.click(within(other).getByRole("button", { name: "Open Bounty thread" }));
   await waitFor(() => expect(within(within(log()).getByRole("group", { name: "Asked about" })).getByRole("button", { name: "Install driver" })).toBeVisible());
 });
 

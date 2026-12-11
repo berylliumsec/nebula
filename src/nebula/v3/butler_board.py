@@ -326,6 +326,7 @@ def butler_board_router(store: NebulaStore) -> APIRouter:
         state: Literal["active", "idle"] | None = None,
         offset: int = Query(default=0, ge=0),
         limit: int = Query(default=50, ge=1, le=200),
+        order: Literal["chat_id"] | None = None,
         stage: list[str] = Query(default_factory=list, max_length=MAX_STAGE_FILTERS),
         no_stage: bool = False,
     ) -> Any:
@@ -333,10 +334,13 @@ def butler_board_router(store: NebulaStore) -> APIRouter:
 
         Without ``section`` (the poll) the body lists the Active and Idle
         sections, each up to ``MAX_SECTION_ITEMS``, Active chats needing the
-        operator first. ``section`` pages through one section by recent
-        activity (``offset``, ``limit``), optionally in one project
-        (``project_id``). Every answer carries exact section counts in total
-        and per project, and the poll also counts Active chats by turn state.
+        operator first. Use ``section`` to page through one section
+        (``offset``, ``limit``), optionally in one project (``project_id``).
+        Use ``section=active&order=chat_id`` to page through every active
+        chat in stable ID order for bulk selection. The default Active order
+        puts waiting chats first. Every answer carries exact section counts
+        in total and per project, and the poll also counts Active chats by
+        turn state.
         ``state=idle`` is the older spelling of ``section=idle``.
 
         ``stage`` (repeatable, a Work stage label, any case) and ``no_stage``
@@ -351,6 +355,7 @@ def butler_board_router(store: NebulaStore) -> APIRouter:
         chats = _GoalChats(q.strip())
         if section is None and state == "idle":
             section = "idle"
+        active_by_id = section == "active" and order == "chat_id"
         wanted_stages = {
             label for value in stage if (label := " ".join(value.split()).casefold())
         }
@@ -418,13 +423,14 @@ def butler_board_router(store: NebulaStore) -> APIRouter:
                 statement = chats.rows(name)
                 if project_id:
                     statement = statement.where(chats.goal.engagement_id == project_id)
-                if filtering and name != "active":
-                    # Active is filtered after its turn states are counted.
+                if filtering and (name != "active" or active_by_id):
+                    # The poll counts Active turn states before stage filtering.
                     statement = statement.where(EntityRow.id.in_(matching))
-                if section is None or section == "active":
-                    # Active is ordered by turn state, which SQL cannot see.
+                if section is None or (section == "active" and not active_by_id):
                     statement = statement.limit(MAX_SECTION_ITEMS + 1)
                 else:
+                    if active_by_id:
+                        statement = statement.order_by(None).order_by(EntityRow.id)
                     statement = statement.offset(offset).limit(limit + 1)
                 listed[name] = [
                     (
@@ -512,11 +518,11 @@ def butler_board_router(store: NebulaStore) -> APIRouter:
                     states[entry[3]] += 1
         # Core listed at most MAX_SECTION_ITEMS + 1 Active chats before the filter.
         active_cut = len(entries.get("active", [])) > MAX_SECTION_ITEMS
-        if "active" in entries and filtering:
+        if "active" in entries and filtering and not active_by_id:
             entries["active"] = [
                 entry for entry in entries["active"] if entry[0].id in matching
             ]
-        if "active" in entries:
+        if "active" in entries and not active_by_id:
             entries["active"].sort(
                 key=lambda item: (item[0].updated_at, item[0].id), reverse=True
             )
@@ -531,7 +537,7 @@ def butler_board_router(store: NebulaStore) -> APIRouter:
                 truncated = truncated or len(entries[name]) > MAX_SECTION_ITEMS
                 shown += [(name, entry) for entry in entries[name][:MAX_SECTION_ITEMS]]
             truncated = truncated or active_cut
-        elif section == "active":
+        elif section == "active" and not active_by_id:
             page = entries["active"][offset : offset + limit + 1]
             truncated = active_cut
             next_offset = offset + limit if len(page) > limit else None

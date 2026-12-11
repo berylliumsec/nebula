@@ -7,7 +7,7 @@ import { chatStageName } from "./workStages";
 import { Timestamp } from "../components/Timestamp";
 import { ButlerStageLabel } from "../components/ButlerStageLabel";
 import { WorkStageLabel } from "../components/WorkStageLabel";
-import { ALL_PROJECTS, NO_STAGE_FILTER, parseStageFilter, stageFilterActive, stageFilterOptions, stageFilterSummary, toggleStageFilter, type BoardStageFilter, SECTION_LABEL, VIEW_SECTION_LABEL, holdAllActive, holdBoardChats, isHoldable, releaseBoardHolds, releaseSummary, type BoardViewSection, type PlacedHold, boardElapsed, boardSectionOpen, boardStatusLabel, cancelProposedGoalChat, removeBoardChats, type BoardChatRemoval, isResumableIdle, listResumableIdle, resumeIdleGoals, goalChatProposalFromReceipt, parseBoardSectionState, sectionOfGoalStatus, startProposedGoalChat, toggleBoardSection, type BoardSectionOpenState, type GoalChatProposal, getButlerBoardIfChanged, groupButlerBoard, operatorActionCheckLabel, resolveOperatorAction, type OperatorActionOutcome, type OperatorActionRequest, listButlerThreadsIfChanged, type ButlerBoard, type ButlerBoardGroup, type ButlerBoardGrouping, type ButlerBoardItem, type ButlerBoardSectionGroup, type ButlerThread } from "../api/butlerBoard";
+import { ALL_PROJECTS, NO_STAGE_FILTER, parseStageFilter, stageFilterActive, stageFilterOptions, stageFilterSummary, toggleStageFilter, type BoardStageFilter, SECTION_LABEL, VIEW_SECTION_LABEL, holdAllActive, holdBoardChats, isHoldable, releaseBoardHolds, releaseSummary, type BoardViewSection, type PlacedHold, boardElapsed, boardSectionOpen, boardStatusLabel, cancelProposedGoalChat, removeBoardChats, type BoardChatRemoval, isResumableIdle, listActiveGoals, listResumableIdle, resumeIdleGoals, goalChatProposalFromReceipt, parseBoardSectionState, sectionOfGoalStatus, startProposedGoalChat, toggleBoardSection, type BoardSectionOpenState, type GoalChatProposal, getButlerBoardIfChanged, groupButlerBoard, operatorActionCheckLabel, resolveOperatorAction, type OperatorActionOutcome, type OperatorActionRequest, listButlerThreadsIfChanged, type ButlerBoard, type ButlerBoardGroup, type ButlerBoardGrouping, type ButlerBoardItem, type ButlerBoardSectionGroup, type ButlerThread } from "../api/butlerBoard";
 import type { ChatStreamEvent, PersistedChatMessage } from "../api/types";
 import { ButlerLiveWorkBlock, ButlerSavedWorkBlock, butlerAnswerText, butlerLiveWork, type ButlerLiveWork } from "../components/ButlerWork";
 import { activityFromEvent, activityFromPendingTurn, type ThreadActivity } from "./butlerThreadActivity";
@@ -20,6 +20,7 @@ import { isNebulaShell, useCompactLayout } from "../hooks/useCompactLayout";
 import { readStorage, writeStorage } from "../state/browserStorage";
 import { useWorkspace } from "../state/WorkspaceContext";
 import { askAboutTarget, askTrayProjects, askTraySummary, butlerQuestionAboutGoals, butlerThreadRequest, parseButlerQuestion, readAskTray, writeAskTray, butlerThreadReservation, butlerThreadRuntime, butlerThreadTitle, filterBoardItems, projectPickerGroups } from "./butlerThreads";
+import { ButlerCombinedAnswer, ButlerQuestionGoals } from "./ButlerCombinedAnswer";
 import { ButlerProjectPicker } from "./ButlerProjectPicker";
 import { ButlerRuntimePanel } from "./ButlerRuntimePanel";
 import { applyBulkRuntime, bulkRuntimeTally, runtimeLabel, undoPlans, type BulkRuntimeOutcome, type BulkRuntimePlan } from "./butlerBulkRuntime";
@@ -56,7 +57,7 @@ type ThreadMessageEdit = {
   busy: boolean;
   error?: string;
 };
-type LiveTurn = { prompt: string; text: string; browserAction?: boolean; error?: string; done?: boolean };
+type LiveTurn = { prompt: string; text: string; batchQuestion?: string; browserAction?: boolean; error?: string; done?: boolean };
 
 const GROUPING_KEY = "nebula.butler-mode.grouping";
 // Which board sections are open on this device ("<project or all>:<section>").
@@ -191,10 +192,14 @@ export function ButlerModePage() {
   const [approval] = useState<{ id: string; value?: Approval; error?: string }>();
   const [deciding, setDeciding] = useState<string>();
   const [actionNote, setActionNote] = useState<Record<string, string>>({});
-  // Idle goals ticked for resuming, on this device only; Select all remembers what it ticked per group.
+  // Board selections live in this view. Idle Select all remembers what it ticked per group.
   const [selected, setSelected] = useState<Map<string, ButlerBoardItem>>(new Map());
   const [selectedAll, setSelectedAll] = useState<Record<string, string[]>>({});
   const [selecting, setSelecting] = useState<string>();
+  const [selectingActive, setSelectingActive] = useState(false);
+  const [activeSelectionNote, setActiveSelectionNote] = useState<{ text: string; failed: boolean }>();
+  const activeSelectionRequest = useRef<AbortController | undefined>(undefined);
+  useLayoutEffect(() => () => activeSelectionRequest.current?.abort(), [search, stageKey, section, phoneTab, briefId]);
   const [resumeRun, setResumeRun] = useState<{ done: number; total: number }>();
   const [resumeSummary, setResumeSummary] = useState<{ text: string; failed: boolean }>();
   // Bulk runtime change: the panel, the running batch and its last result.
@@ -255,6 +260,13 @@ export function ButlerModePage() {
   const streams = useRef(new Map<string, AbortController>());
   const previousThreadState = useRef(new Map<string, string>());
   const composerRef = useRef<HTMLTextAreaElement>(null);
+  const focusSelectedQuestion = useRef(false);
+  useLayoutEffect(() => {
+    const composer = composerRef.current;
+    if (!focusSelectedQuestion.current || !composer) return;
+    focusSelectedQuestion.current = false;
+    composer.focus();
+  }, [about, compact, phoneTab, projectThreadId]);
   // The open thread's follow-ups: replies typed while Butler answers it. Core
   // sends them in order, even after this page closes.
   const threadQueue = useChatQueue(api, openThreadId && typeof api?.requestIfChanged === "function" ? openThreadId : "");
@@ -344,18 +356,18 @@ export function ButlerModePage() {
     return () => controller.abort();
   }, [api, coreState]);
 
-  const loadMessages = useCallback(async (sessionId: string) => {
+  const loadMessages = useCallback(async (sessionId: string, signal?: AbortSignal) => {
     if (!api) return;
     const read = {};
     messageReads.current.set(sessionId, read);
     try {
-      const saved = (await api.listChatMessages(sessionId)).filter((item) => item.role === "user" || item.role === "assistant");
-      if (messageReads.current.get(sessionId) !== read) return;
+      const saved = (await api.listChatMessages(sessionId, signal)).filter((item) => item.role === "user" || item.role === "assistant");
+      if (signal?.aborted || messageReads.current.get(sessionId) !== read) return;
       setMessages((current) => ({ ...current, [sessionId]: saved }));
       setThreadError((current) => { const next = { ...current }; delete next[sessionId]; return next; });
       return saved;
     } catch (caught) {
-      if (messageReads.current.get(sessionId) !== read) return;
+      if (signal?.aborted || messageReads.current.get(sessionId) !== read) return;
       void logCaughtDiagnostic("interface.butler_mode.thread_read_failed", "Butler mode could not read a thread.", caught, "butler_mode");
       setThreadError((current) => ({ ...current, [sessionId]: caught instanceof Error ? caught.message : "Core could not read this thread." }));
     } finally {
@@ -424,10 +436,11 @@ export function ButlerModePage() {
     }
   }, [threads, openThreadId, loadMessages]);
 
-  const openThread = useCallback((sessionId: string | undefined) => {
+  const openThread = useCallback((sessionId: string | undefined, projectOnly = false) => {
     setParams((current) => {
       const next = new URLSearchParams(current);
       if (sessionId) { next.set("thread", sessionId); next.set("tab", "threads"); } else next.delete("thread");
+      if (projectOnly && sessionId) next.set("reply", "project"); else next.delete("reply");
       next.delete("pthread");
       return next;
     }, { replace: false });
@@ -445,7 +458,7 @@ export function ButlerModePage() {
     setStartedWaitsFor(undefined);
   }, [openThreadId]);
 
-  const setPhoneTab = (tab: "board" | "threads") => setParams((current) => { const next = new URLSearchParams(current); next.set("tab", tab); if (tab === "board") next.delete("thread"); return next; });
+  const setPhoneTab = (tab: "board" | "threads") => setParams((current) => { const next = new URLSearchParams(current); next.set("tab", tab); if (tab === "board") { next.delete("thread"); next.delete("reply"); } return next; });
 
   const updateParams = useCallback((change: (next: URLSearchParams) => void) => setParams((current) => { const next = new URLSearchParams(current); change(next); return next; }), [setParams]);
   const setSection = (value: Section) => { setMoreOpen(false); if (value !== "code") setHidden((prior) => prior.board ? { ...prior, board: false } : prior); updateParams((next) => {
@@ -721,6 +734,32 @@ export function ButlerModePage() {
     return next;
   });
   const clearSelected = () => { setSelected(new Map()); setSelectedAll({}); };
+  const selectAllActive = async () => {
+    if (!api || activeSelectionRequest.current) return;
+    const request = new AbortController();
+    activeSelectionRequest.current = request;
+    setSelectingActive(true);
+    setActiveSelectionNote(undefined);
+    try {
+      const items = await listActiveGoals(api, { q: search.trim(), stages }, request.signal);
+      if (request.signal.aborted) return;
+      if (!items.length) {
+        setActiveSelectionNote({ text: "No active goals match the board.", failed: false });
+        return;
+      }
+      setSelected(new Map(items.map((item) => [item.sessionId, item])));
+      setSelectedAll({});
+      setRuntimeOpen(false);
+    } catch (caught) {
+      if (request.signal.aborted) return;
+      void logCaughtDiagnostic("interface.butler_mode.active_list_failed", "Butler mode could not list active goal chats to select.", caught, "butler_mode");
+      const message = caught instanceof Error ? caught.message : "Core could not list active goals.";
+      setActiveSelectionNote({ text: `${message} Retry Select all active.`, failed: true });
+    } finally {
+      activeSelectionRequest.current = undefined;
+      setSelectingActive(false);
+    }
+  };
   const allSelectedIn = (groupKey: string) => (selectedAll[groupKey]?.length ?? 0) > 0 && selectedAll[groupKey].every((id) => selected.has(id));
   // Select all reads Core's full idle list for the group, not only the cards the poll returned.
   const toggleSelectAll = async (groupKey: string) => {
@@ -947,11 +986,15 @@ export function ButlerModePage() {
     refreshBoard();
   };
   useEffect(() => {
-    if (!selected.size) return;
-    const onKey = (event: globalThis.KeyboardEvent) => { if (event.key === "Escape" && !event.defaultPrevented && !resumeRun) clearSelected(); };
+    if (!selected.size && !selectingActive) return;
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || resumeRun) return;
+      activeSelectionRequest.current?.abort();
+      clearSelected();
+    };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [selected.size, resumeRun]);
+  }, [selected.size, resumeRun, selectingActive]);
 
   const [proposalBusy, setProposalBusy] = useState<string>();
   const startProposal = async (sessionId: string) => {
@@ -1056,6 +1099,21 @@ export function ButlerModePage() {
     if (!present && !about.length && !compact) window.setTimeout(() => composerRef.current?.focus(), 0);
   };
 
+  const askAboutSelected = () => {
+    focusSelectedQuestion.current = true;
+    const goals = new Map(about.map((item) => [item.sessionId, item]));
+    const currentItems = new Map(board?.items.map((item) => [item.sessionId, item]));
+    for (const [id, item] of selected) goals.set(id, currentItems.get(id) ?? item);
+    setTrayUndo(undefined);
+    applyTray([...goals.values()]);
+    clearSelected();
+    setRuntimeOpen(false);
+    if (compact || projectThreadId) updateParams((next) => {
+      if (compact) next.set("tab", "threads");
+      next.delete("pthread");
+    });
+  };
+
   const removeFromTray = (sessionId: string) => { setTrayUndo(undefined); applyTray(about.filter((entry) => entry.sessionId !== sessionId)); };
   const clearTray = (message = `Removed ${about.length} ${about.length === 1 ? "goal" : "goals"} from the question.`) => {
     if (!about.length) return;
@@ -1080,12 +1138,12 @@ export function ButlerModePage() {
     });
   }, [board]);
 
-  const runTurn = async (request: ReturnType<typeof butlerThreadRequest>, prompt: string) => {
+  const runTurn = async (request: ReturnType<typeof butlerThreadRequest>, prompt: string, batchQuestion?: string) => {
     if (!api) return;
     const { sessionId } = request;
     const controller = new AbortController();
     streams.current.set(sessionId, controller);
-    setLive((current) => ({ ...current, [sessionId]: { prompt, text: "" } }));
+    setLive((current) => ({ ...current, [sessionId]: { prompt, text: "", batchQuestion } }));
     threadsPoll.current?.poke();
     let completed = false;
     let error: string | undefined;
@@ -1113,7 +1171,7 @@ export function ButlerModePage() {
       if (controller.signal.aborted) return;
       void logCaughtDiagnostic("interface.butler_mode.turn_failed", "A Butler mode thread could not finish its response.", caught, "butler_mode");
       error = caught instanceof Error ? caught.message : "Butler's response failed.";
-      setLive((current) => ({ ...current, [sessionId]: { ...(current[sessionId] ?? { prompt, text: "" }), error: `${error} The thread keeps what Core saved; reopen it to check before retrying.` } }));
+      setLive((current) => ({ ...current, [sessionId]: { ...(current[sessionId] ?? { prompt, text: "", batchQuestion }), error: `${error} The thread keeps what Core saved; reopen it to check before retrying.` } }));
     } finally {
       saved = await loadMessages(sessionId);
       streams.current.delete(sessionId);
@@ -1325,7 +1383,7 @@ export function ButlerModePage() {
         for (const entry of started) {
           const siblings = started.filter((other) => other !== entry).map((other) => ({ projectName: other.project.name, threadId: other.sessionId }));
           const content = butlerQuestionAboutGoals(entry.goals, withSelectedContext(prompt, sentDrafts), siblings);
-          void runTurn(butlerThreadRequest(entry.project.id, entry.sessionId, entry.runtime, harnesses, content), prompt);
+          void runTurn(butlerThreadRequest(entry.project.id, entry.sessionId, entry.runtime, harnesses, content), prompt, siblings.length ? content : undefined);
         }
       }
       if (failed.length) {
@@ -1355,7 +1413,7 @@ export function ButlerModePage() {
   const selectedResumable = selectedItems.filter(isResumableIdle);
   const selectedHoldable = selectedItems.filter(isHoldable);
   const selectedHeld = selectedItems.filter((item) => Boolean(item.hold));
-  const selectionBusy = Boolean(resumeRun) || holdBusy || Boolean(removeRun) || Boolean(runtimeRun);
+  const selectionBusy = selectingActive || Boolean(resumeRun) || holdBusy || Boolean(removeRun) || Boolean(runtimeRun);
   const profileName = useCallback((kind: "provider" | "harness", id?: string) => id ? (kind === "harness" ? harnesses : providers).find((profile) => profile.id === id)?.name : undefined, [harnesses, providers]);
   const card = (item: ButlerBoardItem) => <BoardCard key={item.sessionId} item={item} clock={clock} expanded={expanded === item.sessionId} approval={approval} deciding={deciding === item.sessionId} note={actionNote[item.sessionId]} onToggle={() => openBrief(item.sessionId)} onDecide={(decision) => void decide(item, decision)} onStop={() => void stopChat(item)} onAsk={() => askAbout(item)} asking={about.some((entry) => entry.sessionId === item.sessionId)} onOpen={() => openPopup(item.sessionId, item.title, item.project.id)} showProject={grouping !== "project"} selectable selected={selected.has(item.sessionId)} selectDisabled={selectionBusy} onSelect={() => toggleSelected(item)} onRelease={() => releaseItems([item])} onPriority={(high) => void setPriority(item, high)} releaseDisabled={holdBusy} profileName={profileName} />;
   // One section of a project (or of every project, grouped by status): Completed starts collapsed.
@@ -1378,7 +1436,7 @@ export function ButlerModePage() {
           <Play size={13} aria-hidden="true" /> Release all
         </button>}
         {entry.section === "idle" && open && entry.count > 0 && <label className={styles.selectAll}>
-          <input type="checkbox" checked={allSelectedIn(group.key)} disabled={selecting !== undefined || Boolean(resumeRun)} onChange={() => void toggleSelectAll(group.key)} aria-label={group.label ? `Select all paused or blocked goals in ${group.label}` : "Select all paused or blocked goals"} />
+          <input type="checkbox" checked={allSelectedIn(group.key)} disabled={selecting !== undefined || selectingActive || Boolean(resumeRun)} onChange={() => void toggleSelectAll(group.key)} aria-label={group.label ? `Select all paused or blocked goals in ${group.label}` : "Select all paused or blocked goals"} />
           {selecting === group.key ? "Selecting…" : "Select all"}
         </label>}
         {entry.section !== "idle" && entry.section !== "completed" && open && entry.items.length > 1 && (() => {
@@ -1431,14 +1489,20 @@ export function ButlerModePage() {
         <input type="search" value={search} onChange={(event) => setSearch(event.target.value)} onKeyDown={(event) => { if (event.key === "Escape" && search) { event.preventDefault(); setSearch(""); } }} placeholder="Search projects and chats" aria-label="Search projects and chats" />
         {searching && <button type="button" className={styles.clearSearch} aria-label="Clear search" title="Clear search" onClick={() => setSearch("")}><X size={14} aria-hidden="true" /></button>}
       </label>
-      {(board?.counts.active ?? 0) > 0 && <button type="button" className={styles.secondary} disabled={holdBusy || Boolean(resumeRun)} onClick={() => void holdEveryActive()}>
+      {((board?.counts.active ?? 0) > 0 || selectingActive) && <button type="button" className={styles.secondary}
+        disabled={selectionBusy || selecting !== undefined} aria-busy={selectingActive}
+        onClick={() => void selectAllActive()}>
+        {selectingActive ? "Selecting active goals…" : searching || filteringStages ? "Select all matching active" : "Select all active"}
+      </button>}
+      {(board?.counts.active ?? 0) > 0 && <button type="button" className={styles.secondary} disabled={holdBusy || selectingActive || Boolean(resumeRun)} onClick={() => void holdEveryActive()}>
         <Pause size={13} aria-hidden="true" /> {holdBusy ? "Holding…" : filteringStages ? `Hold active in ${stageFilterSummary(stageFilter)}` : "Hold all active"}
       </button>}
-      {(board?.counts.idle ?? 0) > 0 && <button type="button" className={styles.secondary} disabled={selecting !== undefined || Boolean(resumeRun)} onClick={() => void resumeAllIdle()}>
+      {(board?.counts.idle ?? 0) > 0 && <button type="button" className={styles.secondary} disabled={selecting !== undefined || selectingActive || Boolean(resumeRun)} onClick={() => void resumeAllIdle()}>
         <Play size={13} aria-hidden="true" /> {selecting === ALL_PROJECTS ? "Reading idle goals…" : filteringStages ? `Resume idle in ${stageFilterSummary(stageFilter)}` : "Resume all idle"}
       </button>}
       {board?.truncated && <span className={styles.muted}>Showing the first {board.items.length} goal chats; search to narrow.</span>}
     </div>
+    {activeSelectionNote && <p className={styles.resumeStatus} data-failed={activeSelectionNote.failed || undefined} role={activeSelectionNote.failed ? "alert" : "status"}>{activeSelectionNote.text}</p>}
     {board && board.operatorActions.length > 0 && <OperatorActionsPanel requests={board.operatorActions} busy={resolvingRequest} error={requestError} onResolve={(request, outcome) => void resolveRequest(request, outcome)} />}
     {resumeRun && <p className={styles.resumeStatus} role="status">Resuming {resumeRun.done.toLocaleString()} of {resumeRun.total.toLocaleString()}…</p>}
     {runtimeRun && <p className={styles.resumeStatus} role="status">{runtimeRun.undo ? "Undoing" : "Switching"} {runtimeRun.done.toLocaleString()} of {runtimeRun.total.toLocaleString()}… <button type="button" className={styles.link} onClick={() => { runtimeStop.current = true; }}>Stop the rest</button></p>}
@@ -1477,6 +1541,9 @@ export function ButlerModePage() {
     {selected.size > 0 && <div className={styles.selectionBar} role="region" aria-label="Selected goal chats">
       <span className={styles.selectionCount}>{selected.size.toLocaleString()} selected</span>
       <button type="button" className={styles.link} disabled={selectionBusy} onClick={clearSelected}>Clear</button>
+      <button type="button" className={styles.secondary} disabled={selectionBusy} onClick={askAboutSelected}>
+        Ask Butler
+      </button>
       {selectedResumable.length > 0 && <button type="button" className={selectedHoldable.length > selectedResumable.length ? styles.secondary : styles.primary} disabled={selectionBusy} onClick={() => void runResume(selectedResumable)}>
         <Play size={13} aria-hidden="true" /> {resumeRun ? `Resuming ${resumeRun.done} of ${resumeRun.total}…` : `Resume ${selectedResumable.length.toLocaleString()}`}
       </button>}
@@ -1607,9 +1674,27 @@ export function ButlerModePage() {
     </div>
   </form>;
   const replyEditBusy = target === "reply" && openEdit?.busy;
-  // A multi-project question names its other threads in the first message.
-  const firstQuestion = threadMessages.find((message) => message.role === "user");
-  const openSiblings = firstQuestion ? parseButlerQuestion(firstQuestion.content).siblings : [];
+  // The original question records which project replies belong together.
+  const firstQuestionIndex = threadMessages.findIndex((message) => message.role === "user");
+  const firstQuestion = threadMessages[firstQuestionIndex];
+  const firstContent = firstQuestion?.content ?? openLive?.batchQuestion;
+  const originalQuestion = firstContent ? parseButlerQuestion(firstContent) : undefined;
+  const openSiblings = originalQuestion?.siblings ?? [];
+  const showCombined = Boolean(openThreadId && openSiblings.length && params.get("reply") !== "project");
+  const nextQuestionIndex = threadMessages.findIndex((message, index) => index > firstQuestionIndex && message.role === "user");
+  const showingBatchStream = showCombined && Boolean(openLive?.batchQuestion || nextQuestionIndex < 0 && !openLive);
+  const combinedAnswer = showCombined && openThreadId && originalQuestion && <ButlerCombinedAnswer
+    anchorId={openThreadId} prompt={originalQuestion.prompt}
+    projects={[{ threadId: openThreadId, projectName: openThreadSummary?.project.name
+      ?? engagements.find((project) => project.id === firstQuestion?.engagementId)?.name ?? "Project" }, ...openSiblings]
+      .map((project) => {
+        const summary = threads.find((thread) => thread.sessionId === project.threadId);
+        return { ...project, state: summary?.state, updatedAt: summary?.updatedAt,
+          messages: messages[project.threadId], live: live[project.threadId]?.batchQuestion ? live[project.threadId] : undefined,
+          readError: threadError[project.threadId] };
+      })}
+    readMessages={coreState === "online" && api ? loadMessages : undefined}
+    onOpenThread={(threadId) => openThread(threadId, true)} onOpenGoal={openBrief} />;
   const aboutProjects = askTrayProjects(about);
   // Content grows while Butler answers, so recheck after each render whether the newest message is in view.
   useLayoutEffect(measureLatest);
@@ -1621,7 +1706,7 @@ export function ButlerModePage() {
       {railToggle}
       <div className={styles.threadIdentity}>
         <h2>{openThreadSummary?.title ?? "New thread"}</h2>
-        {openThreadSummary && <span className={styles.muted}>{openThreadSummary.project.name}</span>}
+        {openThreadSummary && <span className={styles.muted}>{showCombined ? `${openSiblings.length + 1} projects` : openThreadSummary.project.name}</span>}
       </div>
       {openThreadSummary && (() => {
         const running = openEdit?.busy || openThreadSummary.state === "working" || streams.current.has(openThreadSummary.sessionId) || Boolean(live[openThreadSummary.sessionId] && !live[openThreadSummary.sessionId].error);
@@ -1642,12 +1727,18 @@ export function ButlerModePage() {
       </span>
     </div>}
     {openThreadSummary && threadAction?.sessionId === openThreadSummary.sessionId && threadAction.error && <div className={styles.error} role="alert">{threadAction.error}</div>}
-    {openSiblings.length > 0 && <p className={styles.siblings}><span className={styles.muted}>Asked together with</span>{openSiblings.map((item) => <button key={item.threadId} type="button" className={styles.link} onClick={() => openThread(item.threadId)}>{item.projectName} →</button>)}</p>}
+    {openSiblings.length > 0 && !showCombined && <p className={styles.siblings}><button type="button" className={styles.link} onClick={() => openThread(openThreadId)}>Combined answer</button><span className={styles.muted}>Asked together with</span>{openSiblings.map((item) => <button key={item.threadId} type="button" className={styles.link} onClick={() => openThread(item.threadId, true)}>{item.projectName} →</button>)}</p>}
     <div className={styles.messagesWrap}>
     <div ref={messagesRef} className={styles.messages} role="log" aria-label="Butler thread messages" aria-live="polite" onScroll={measureLatest}>
       {!openThreadId && <p className={styles.empty}>Ask Butler about anything across your projects — what needs you, what's stuck, what to pause. Butler keeps working on each thread while you start the next.</p>}
-      {openThreadId && threadError[openThreadId] && <div className={styles.error} role="alert">{threadError[openThreadId]} <button type="button" className={styles.link} onClick={() => void loadMessages(openThreadId)}>Retry</button></div>}
+      {openThreadId && !showCombined && threadError[openThreadId] && <div className={styles.error} role="alert">{threadError[openThreadId]} <button type="button" className={styles.link} onClick={() => void loadMessages(openThreadId)}>Retry</button></div>}
+      {showCombined && !firstQuestion && <><div className={styles.question}>{openLive?.prompt}</div>{combinedAnswer}</>}
       {threadMessages.map((message, index) => {
+        if (showCombined && index === firstQuestionIndex) return <div key={message.id}>
+          <div className={styles.question}>{originalQuestion?.prompt}</div>
+          {combinedAnswer}
+        </div>;
+        if (showCombined && index > firstQuestionIndex && (nextQuestionIndex < 0 || index < nextQuestionIndex)) return null;
         return <div key={message.id ?? index} className={message.role === "user" ? styles.question : styles.answer}>
           <div className={message.role === "user" ? styles.questionHeader : undefined}>
             <Timestamp className={styles.messageTime} value={message.createdAt} />
@@ -1670,19 +1761,19 @@ export function ButlerModePage() {
         <div className={styles.question}>{pendingSend.prompt}</div>
         <p className={styles.working}><i className={styles.dot} data-state="working" aria-hidden="true" /> Starting Butler’s response…</p>
       </>}
-      {openLive && !threadMessages.some((message) => message.role === "user" && message.content.endsWith(openLive.prompt)) && <div className={styles.question}>{openLive.prompt}</div>}
-      {openThreadId && (openActivity || openLiveWork) && <ButlerLiveWorkBlock
+      {!showingBatchStream && openLive && !threadMessages.some((message) => message.role === "user" && message.content.endsWith(openLive.prompt)) && <div className={styles.question}>{openLive.prompt}</div>}
+      {!showingBatchStream && openThreadId && (openActivity || openLiveWork) && <ButlerLiveWorkBlock
         title="Butler's work"
         work={openLiveWork}
         cards={openActivity?.cards ?? []}
         phase={openActivity?.state === "waiting" ? "needs_you" : openActivity?.state === "failed" ? "failed" : openLive?.text && !openActivity?.cards.some((card) => card.status === "running") ? "writing" : "working"}
         nowLabel={openActivity?.detail ?? "Butler is working"}
       />}
-      {openLive && (openLive.text ? <div className={styles.answer}><ButlerMarkdown content={openLive.text} /></div> : !openLive.error && !openActivity && !openLiveWork && <p className={styles.working}><i className={styles.dot} data-state="working" aria-hidden="true" /> Butler is working on this…</p>)}
+      {!showingBatchStream && openLive && (openLive.text ? <div className={styles.answer}><ButlerMarkdown content={openLive.text} /></div> : !openLive.error && !openActivity && !openLiveWork && <p className={styles.working}><i className={styles.dot} data-state="working" aria-hidden="true" /> Butler is working on this…</p>)}
       {openThreadId && threadProposals[openThreadId]?.map((proposal) => <ProposalCard key={proposal.sessionId} proposal={proposal} note={actionNote[proposal.sessionId]} actions={proposal.kind === "goal_chat_proposal" ? proposalActions(proposal.sessionId, proposal.title) : null} onOpenBrief={() => openBrief(proposal.sessionId)} />)}
-      {openLive?.browserAction && <p className={styles.note}>Butler asked this device to finish a step in the browser (for example a picker or setting). Open the Butler panel to complete it there.</p>}
-      {openLive?.error && !openEdit?.request && <div className={styles.error} role="alert">{openLive.error}</div>}
-      {openThreadSummary && !openLive && !openActivity && openThreadSummary.state !== "idle" && <p className={styles.working}><i className={styles.dot} data-state={openThreadSummary.state} aria-hidden="true" /> {openThreadSummary.state === "waiting" ? "Butler's answer is waiting for you. Open its conversation to approve or answer." : "Butler is working on this thread…"}</p>}
+      {!showingBatchStream && openLive?.browserAction && <p className={styles.note}>Butler asked this device to finish a step in the browser (for example a picker or setting). Open the Butler panel to complete it there.</p>}
+      {!showingBatchStream && openLive?.error && !openEdit?.request && <div className={styles.error} role="alert">{openLive.error}</div>}
+      {!showingBatchStream && openThreadSummary && !openLive && !openActivity && openThreadSummary.state !== "idle" && <p className={styles.working}><i className={styles.dot} data-state={openThreadSummary.state} aria-hidden="true" /> {openThreadSummary.state === "waiting" ? "Butler's answer is waiting for you. Open its conversation to approve or answer." : "Butler is working on this thread…"}</p>}
     </div>
     {awayFromLatest && <button type="button" className={styles.jumpLatest} aria-label="Jump to latest message" title="Jump to latest message" onClick={jumpToLatest}><ArrowDown size={16} aria-hidden="true" /></button>}
     </div>
@@ -1718,7 +1809,7 @@ export function ButlerModePage() {
         <span className={styles.muted}>Starts {aboutProjects.length} threads — {askTraySummary(about)}. A thread acts only in its own project.</span>
       </div> : <div className={styles.targets}>
         <button type="button" className={styles.target} aria-pressed={target === "new"} onClick={() => { setTarget("new"); setAboutWaitsFor(undefined); setStartedWaitsFor(undefined); }}>New thread</button>
-        {openThreadSummary && <button type="button" className={styles.target} aria-pressed={target === "reply"} onClick={() => { setTarget("reply"); setAboutWaitsFor(undefined); setStartedWaitsFor(undefined); }}>Reply in this thread</button>}
+        {openThreadSummary && <button type="button" className={styles.target} aria-pressed={target === "reply"} onClick={() => { setTarget("reply"); setAboutWaitsFor(undefined); setStartedWaitsFor(undefined); }}>{showCombined ? `Reply in ${openThreadSummary.project.name}` : "Reply in this thread"}</button>}
         {target === "new" && <label className={styles.projectPick}><span className={styles.muted}>in</span>
           <select value={newThreadProject ?? ""} onChange={(event) => { setNewThreadProject(event.target.value); setAboutWaitsFor(undefined); const value = event.target.value; const kept = about.filter((item) => item.project.id === value); if (kept.length !== about.length) { const dropped = about.length - kept.length; setTrayUndo({ items: about, message: `Removed ${dropped} ${dropped === 1 ? "goal" : "goals"} in other projects from the question.` }); setAbout(kept); } }} aria-label="Project for the new thread">
             {visibleProjects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
@@ -2078,9 +2169,7 @@ function ButlerQuestion({ content, onOpenGoal, editing }: { content: string; onO
   const parsed = parseButlerQuestion(content);
   if (!parsed.goals.length) return editing ? null : <>{content}</>;
   return <>
-    <span className={styles.questionGoals} role="group" aria-label="Asked about">
-      {parsed.goals.map((goal) => <button key={goal.sessionId} type="button" className={styles.questionGoal} title="Open this chat's brief" onClick={() => onOpenGoal(goal.sessionId)}>{goal.title}</button>)}
-    </span>
+    <ButlerQuestionGoals goals={parsed.goals} onOpenGoal={onOpenGoal} />
     {!editing && parsed.prompt}
   </>;
 }
