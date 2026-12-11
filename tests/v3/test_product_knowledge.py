@@ -1377,6 +1377,35 @@ def test_product_help_finds_butler_mode_board_and_parallel_threads(monkeypatch):
     )
 
 
+def test_product_help_finds_full_goal_instructions(tmp_path, monkeypatch):
+    from nebula.v3.knowledge_index import ChromaKnowledgeIndex
+    from nebula.v3.settings_assistant_tools import catalog, open_destination
+    from scripts.build_product_knowledge import ensure, source_digest, source_paths
+
+    ensure()
+    monkeypatch.setattr("nebula.v3.product_knowledge._dense_query", lambda _: None)
+    matches = search_product_knowledge(
+        "Where can I read the full goal instructions and completion criteria on the Butler board?"
+    )
+    assert any(
+        item["heading"] == "Reading a goal on the Butler board"
+        and "Full goal instructions" in str(item["text"])
+        and "Done when" in str(item["text"])
+        for item in matches
+    )
+    destination = next(item for item in catalog()["destinations"] if item["id"] == "butler-mode")
+    assert "full goal instructions" in destination["aliases"]
+    assert open_destination({"destination_id": "butler-mode"})["client_action"] == {
+        "kind": "navigate",
+        "destination_id": "butler-mode",
+    }
+
+    index = ChromaKnowledgeIndex(tmp_path / "chroma")
+    digest = source_digest(source_paths())
+    assert index.sync_product_knowledge()["source_digest"] == digest
+    assert index._product_collection.metadata["source_digest"] == digest
+
+
 def test_product_help_explains_butler_board_goal_sections(monkeypatch):
     monkeypatch.setattr("nebula.v3.product_knowledge._dense_query", lambda _: None)
     matches = search_product_knowledge(
