@@ -523,6 +523,7 @@ class ButlerGlobalActions:
             "act_projects": rows,
             "act_project_count": len(projects),
             "held_goals_excluded": case.held_goal_count,
+            "goal_coverage": await coverage(self.store, case),
             "roster_page": {
                 "cursor": cursor,
                 "limit": limit,
@@ -1307,7 +1308,7 @@ class ButlerGlobalActions:
             ),
             (
                 "nebula.global.record_goal_checks",
-                "Record evidence and a next step for each eligible goal ID in this scheduled check. Submit batches after reading the roster; held goals are excluded. Core refuses check completion until every eligible ID has a row.",
+                "Record evidence and a next step for each eligible goal ID in this scheduled check. Save batches of at most five as you inspect goals; do not wait until the end of the check. Held goals are excluded. Core refuses check completion until every eligible ID has a row.",
                 {
                     "type": "object",
                     "additionalProperties": False,

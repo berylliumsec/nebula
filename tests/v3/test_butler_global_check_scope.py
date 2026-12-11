@@ -412,6 +412,7 @@ async def test_scheduled_checklist_excludes_held_goals_and_freezes_membership(ne
     ids = [goal["goal_id"] for row in page["act_projects"] for goal in row["goals"]]
     assert ids == [nebula.goals["anchor"].id]
     assert page["held_goals_excluded"] == 1
+    assert page["goal_coverage"]["missing_goal_ids"] == ids
     case = await nebula.store.get(ButlerRecoveryCase, nebula.case.id)
     assert await missing_goal_ids(nebula.store, case) == ids
     await nebula.store.create(
@@ -423,7 +424,14 @@ async def test_scheduled_checklist_excludes_held_goals_and_freezes_membership(ne
         )
     )
     assert await missing_goal_ids(nebula.store, case) == []
-    assert (await actions.roster_page({"cursor": 0, "limit": 100}))["roster_page"]["goals_total"] == 1
+    resumed_page = await actions.roster_page({"cursor": 0, "limit": 100})
+    assert resumed_page["roster_page"]["goals_total"] == 1
+    assert resumed_page["goal_coverage"] == {
+        "total": 1,
+        "reviewed": 0,
+        "held_excluded": 2,
+        "missing_goal_ids": [],
+    }
 
 
 async def test_scheduled_checklist_rejects_unknown_and_duplicate_goal_ids(nebula):
