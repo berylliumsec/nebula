@@ -99,6 +99,7 @@ from .database import EntityRow
 from .storage import NebulaStore, NotFoundError, readable_entities
 from .work import (
     WORK_DEDUPE_KEY_DESCRIPTION,
+    ButlerStageSummariesWrite,
     WorkCheckIn,
     WorkCreate,
     WorkPatch,
@@ -630,6 +631,7 @@ WORK_STAGE_KEY_SCHEMA: dict[str, Any] = {
     "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
     "description": "A stage key from nebula.work.work_stages.",
 }
+BUTLER_STAGE_SUMMARIES_SCHEMA = ButlerStageSummariesWrite.model_json_schema()
 GOAL_DEDUPE_KEY_DESCRIPTION = (
     "A project-wide name for this goal's work, such as the defect's error "
     "signature. While a goal with this key is open in the project, Core returns "
@@ -1981,6 +1983,10 @@ class ControlAssistantWork:
             "stages": [stage.model_dump(mode="json") for stage in project.work_stages],
             # What its board uses: its own, else its nearest parent's.
             "effective_stages": [stage.model_dump(mode="json") for stage in effective],
+            "stage_summaries": {
+                stage.key: project.butler_stage_summaries.get(stage.key)
+                for stage in effective
+            },
             "inherited_from": (
                 {"project_id": source.id, "name": source.name} if source else None
             ),
@@ -2009,6 +2015,17 @@ class ControlAssistantWork:
             "saved": observed["stages"]
             == [stage.model_dump(mode="json") for stage in request.stages]
             and observed["revision"] == saved["revision"],
+        }
+
+    async def set_stage_summaries(
+        self, project_id: str, arguments: dict[str, Any]
+    ) -> dict[str, Any]:
+        data = ButlerStageSummariesWrite.model_validate(arguments)
+        project = await self.work_service.save_butler_stage_summaries(project_id, data)
+        return {
+            "project_id": project_id,
+            "revision": project.revision,
+            "stage_summaries": project.butler_stage_summaries,
         }
 
     async def work_updates(
@@ -4969,7 +4986,7 @@ _ALL_WORK_TOOLS: tuple[tuple[str, str, dict[str, Any], bool], ...] = (
     ),
     (
         "nebula.work.work_stages",
-        "Read this project's ordered Work stages (key, label, flag when empty) and the current project revision. A subproject without its own stages uses its nearest parent's: effective_stages and inherited_from report them. Items use a stage key; the Work board can group by stage.",
+        "Read this project's ordered Work stages (key, label, flag when empty) and the current project revision. A subproject without its own stages uses its nearest parent's: effective_stages and inherited_from report them. stage_summaries contains Butler’s saved notes. Items use a stage key; the Work board can group by stage.",
         EMPTY_SCHEMA,
         True,
     ),
@@ -4977,6 +4994,12 @@ _ALL_WORK_TOOLS: tuple[tuple[str, str, dict[str, Any], bool], ...] = (
         "nebula.work.set_work_stages",
         "Replace this project's ordered Work stages after explicit operator instruction. Read them first, pass the full list and the current project revision. Items keep their stage keys; an item whose key is no longer listed shows under Other stage.",
         WORK_STAGES_SCHEMA,
+        False,
+    ),
+    (
+        "nebula.work.set_stage_summaries",
+        "Write Butler’s short Project Snapshot summaries. Read work_stages for effective stage keys and the current revision. Synthesize what each stage is doing from observed work, name the concrete tool or deliverable and its purpose, and cover missing or changed stages. Submit one sentence per stage key (up to 240 characters). Omitted summaries stay saved. Use check-ins as evidence.",
+        BUTLER_STAGE_SUMMARIES_SCHEMA,
         False,
     ),
     (
@@ -5464,6 +5487,8 @@ async def dispatch_work_tool(
         return await work.set_work_stages(project_id, arguments)
     if name == "nebula.work.set_work_setting":
         return await work.set_work_setting(project_id, arguments)
+    if name == "nebula.work.set_stage_summaries":
+        return await work.set_stage_summaries(project_id, arguments)
     if name == "nebula.work.work_updates":
         return await work.work_updates(project_id, arguments)
     if name == "nebula.work.work_update":

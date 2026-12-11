@@ -30,6 +30,7 @@ from nebula.v3.butler_oversight import ButlerEventPayload, _append_project_event
 from nebula.v3.butler_recovery import ButlerRecoveryAgent, _fit_roster
 from nebula.v3.butler_recovery import missing_scheduled_roster_cursor
 from nebula.v3.chat_goal_tools import GoalCompletionBroker
+from nebula.v3.chat_work_stage import project_work_stage_notes
 from nebula.v3.control_assistant_work import dispatch_work_tool
 from nebula.v3.database import Database
 from nebula.v3.database_pool import PoolSettings
@@ -51,6 +52,7 @@ from nebula.v3.domain import (
     ProviderProfile,
     ProjectHold,
     ToolCallOrigin,
+    WorkStage,
     utc_now,
 )
 from nebula.v3.execution_scope import (
@@ -71,7 +73,7 @@ from nebula.v3.runtime_butler_actions import (
 from nebula.v3.runtime_coordination import CoordinationConflict, RuntimeCoordination
 from nebula.v3.runtime_platform import RuntimePlatform
 from nebula.v3.shared_memory_rpc import MemoryAuthority
-from nebula.v3.storage import NebulaStore, NotFoundError
+from nebula.v3.storage import ConflictError, NebulaStore, NotFoundError
 from nebula.v3.tools import ToolInvocation, ToolNotPermitted
 from tests.v3.test_runtime_coordination import location as location
 
@@ -212,6 +214,64 @@ async def nebula(tmp_path):
         capabilities=capabilities,
     )
     await store.event_history.close()
+
+
+async def test_scheduled_butler_saves_independent_summaries_for_inherited_stages(
+    nebula,
+):
+    from nebula.v3.butler_recovery import _SCHEDULED_FRAME
+
+    assert "nebula.work.set_stage_summaries" in _SCHEDULED_FRAME
+    stages = [
+        WorkStage(key="build", label="Development"),
+        WorkStage(key="review", label="Review"),
+    ]
+    await nebula.work.work_service.set_stages("anchor", stages)
+    await nebula.store.update(Engagement, "steered", {"parent_engagement_id": "anchor"})
+    actions = ButlerGlobalActions(
+        nebula.store, nebula.work, nebula.root, nebula.case.id
+    )
+
+    project = {"project_id": "steered"}
+    read = {**project, "operation": "nebula.work.work_stages", "arguments": {}}
+    first = await actions.work_read(read)
+    assert first["stage_summaries"] == {"build": None, "review": None}
+    assert first["inherited_from"]["project_id"] == "anchor"
+
+    text = "The archive indexer catalogs files for search."
+    save = {
+        **project,
+        "operation": "nebula.work.set_stage_summaries",
+        "expected_authority_revision": nebula.policies["steered"].revision,
+        "arguments": {
+            "expected_revision": first["revision"],
+            "summaries": {"build": text},
+        },
+    }
+    written = await actions.work_change(save)
+    assert written["stage_summaries"] == {"build": text}
+    assert (await actions.work_read(read))["stage_summaries"] == {
+        "build": text,
+        "review": None,
+    }
+    assert [
+        note.note for note in await project_work_stage_notes(nebula.store, "steered")
+    ] == [text, None]
+    assert [
+        note.note for note in await project_work_stage_notes(nebula.store, "anchor")
+    ] == [None, None]
+    with pytest.raises(ConflictError, match="Project changed"):
+        await actions.work_change(save)
+    with pytest.raises(ValueError, match="Unknown Work stage keys"):
+        await actions.work_change(
+            {
+                **save,
+                "arguments": {
+                    "expected_revision": written["revision"],
+                    "summaries": {"other": "Unlisted stage."},
+                },
+            }
+        )
 
 
 async def test_global_check_steers_a_goal_in_another_act_project(nebula):

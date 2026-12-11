@@ -8,11 +8,11 @@ from datetime import datetime
 from hashlib import sha256
 import json
 from threading import Lock
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import NAMESPACE_URL, uuid5
 from weakref import WeakKeyDictionary
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from .domain import (
     AgentRun,
@@ -20,6 +20,7 @@ from .domain import (
     ChatTurnStatus,
     Engagement,
     EngagementStatus,
+    MAX_STAGE_SUMMARY_LENGTH,
     MAX_WORK_STAGES,
     NebulaModel,
     RiskClass,
@@ -31,6 +32,7 @@ from .domain import (
 )
 from .checkin_fabrication_guard import FabricationRejected, GuardResult, check_text
 from .diagnostics import record_caught_exception, record_diagnostic
+from .execution_scope import read_work_stage_parent
 from .runtime_platform import RuntimeToolComponents, require_project_scope
 from .setup import create_engagement_with_default_scope
 from .storage import ConflictError, NebulaStore, NotFoundError
@@ -136,6 +138,22 @@ class WorkStagesPatch(NebulaModel):
         if len(keys) != len(set(keys)):
             raise ValueError("Work stage keys must be unique in a project")
         return self
+
+
+class ButlerStageSummariesWrite(NebulaModel):
+    expected_revision: int = Field(ge=1)
+    summaries: dict[
+        Annotated[str, Field(pattern=WORK_STAGE_KEY_PATTERN)],
+        Annotated[str, Field(min_length=1, max_length=MAX_STAGE_SUMMARY_LENGTH)],
+    ] = Field(min_length=1, max_length=MAX_WORK_STAGES)
+
+    @field_validator("summaries")
+    @classmethod
+    def concise_summaries(cls, values: dict[str, str]) -> dict[str, str]:
+        summaries = {key: " ".join(value.split()) for key, value in values.items()}
+        if not all(summaries.values()):
+            raise ValueError("Stage summaries cannot be blank")
+        return summaries
 
 
 class WorkListRequest(NebulaModel):
@@ -1144,7 +1162,13 @@ class WorkService:
             if current.parent_engagement_id is None:
                 break
             try:
-                current = await self.store.get(Engagement, current.parent_engagement_id)
+                with (
+                    self.store.database.read_only(),
+                    read_work_stage_parent(current.parent_engagement_id),
+                ):
+                    current = await self.store.get(
+                        Engagement, current.parent_engagement_id
+                    )
             except NotFoundError:
                 # diagnostic-expected: a removed parent leaves the project without stages.
                 break
@@ -1186,6 +1210,38 @@ class WorkService:
                 # diagnostic-expected: concurrent settings edits are retried.
                 continue
         raise ConflictError("project Work stages changed concurrently; retry")
+
+    async def save_butler_stage_summaries(
+        self, engagement_id: str, data: ButlerStageSummariesWrite
+    ) -> Engagement:
+        project = await self.store.get(Engagement, engagement_id)
+        if data.expected_revision != project.revision:
+            raise ConflictError(
+                "Project changed; read Work stages before updating summaries"
+            )
+        stages, _ = await self.effective_stages(project)
+        keys = {stage.key for stage in stages}
+        invalid = data.summaries.keys() - keys
+        if invalid:
+            raise ValueError(f"Unknown Work stage keys: {', '.join(sorted(invalid))}")
+        saved = {
+            **{
+                key: note
+                for key, note in project.butler_stage_summaries.items()
+                if key in keys
+            },
+            **data.summaries,
+        }
+        if saved == project.butler_stage_summaries:
+            return project
+        updated = await self.store.update(
+            Engagement,
+            engagement_id,
+            {"butler_stage_summaries": saved},
+            expected_revision=project.revision,
+        )
+        self.changes.publish("projects")
+        return updated
 
     async def import_item(
         self,
