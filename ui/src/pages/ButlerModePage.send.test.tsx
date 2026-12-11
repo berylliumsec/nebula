@@ -115,7 +115,10 @@ it("asks about goals in two projects with one thread in each, after a reload kee
   // Collected before the reload; the tab keeps them.
   sessionStorage.setItem("nebula.butler.askAbout.v1", JSON.stringify([goal("g1", "Fuzz parser", project), goal("g2", "Install driver", bounty), goal("g3", "Release notes", project)]));
   getControlAssistantSession.mockImplementation(async (projectId: string) => ({ id: `butler-${projectId}` }));
-  getOrCreateControlAssistantSession.mockImplementation(async (body: { engagementId: string }) => ({ id: `thread-${body.engagementId}` }));
+  const firstReservation = deferred<{ id: string }>();
+  getOrCreateControlAssistantSession.mockImplementation(async (body: { engagementId: string }) => (
+    body.engagementId === project.id ? firstReservation.promise : { id: "thread-p2" }
+  ));
   const sent: Record<string, string> = {};
   streamChat.mockImplementation(async (body: { sessionId: string; messages: Array<{ content: string }> }) => { sent[body.sessionId] = body.messages[0].content; });
   let canReadBounty = false;
@@ -139,8 +142,13 @@ it("asks about goals in two projects with one thread in each, after a reload kee
   await userEvent.type(screen.getByRole("textbox", { name: "Message Butler" }), "Which is closer to done?");
   await userEvent.click(screen.getByRole("button", { name: "Start threads" }));
 
+  // The second reservation can finish while the first is pending. Both IDs
+  // must be available before the messages can link to one another.
+  await waitFor(() => expect(getOrCreateControlAssistantSession.mock.calls.map(([body]) => body.engagementId)).toEqual(["p1", "p2"]));
+  expect(streamChat).not.toHaveBeenCalled();
+  firstReservation.resolve({ id: "thread-p1" });
   await waitFor(() => expect(streamChat).toHaveBeenCalledTimes(2));
-  expect(getOrCreateControlAssistantSession.mock.calls.map(([body]) => body.engagementId)).toEqual(["p1", "p2"]);
+  expect(streamChat.mock.calls.map(([body]) => body.sessionId)).toEqual(["thread-p1", "thread-p2"]);
   expect(sent["thread-p1"]).toBe('About these chats in this project:\n- "Fuzz parser" (conversation g1). Current status: Working.\n- "Release notes" (conversation g3). Current status: Working.\nAnswer with one section per chat, headed by its title.\nAsked together with Butler threads in other projects: Bounty (thread thread-p2).\n\nWhich is closer to done?');
   expect(sent["thread-p2"]).toContain('- "Install driver" (conversation g2).');
   expect(sent["thread-p2"]).toContain("Asked together with Butler threads in other projects: Research (thread thread-p1).");
@@ -176,6 +184,39 @@ it("puts the message back in the composer when Core cannot start the thread", as
   expect(screen.getByRole("alert")).toHaveTextContent("Core is restarting.");
   expect(within(log()).queryByText("Pause the fuzzers")).not.toBeInTheDocument();
   expect(streamChat).not.toHaveBeenCalled();
+});
+
+it("retries only the failed project's goals after a parallel Butler reservation fails", async () => {
+  const bounty = { id: "p2", name: "Bounty" };
+  sessionStorage.setItem("nebula.butler.askAbout.v1", JSON.stringify([
+    { sessionId: "g1", title: "Release notes", project },
+    { sessionId: "g2", title: "Driver review", project: bounty },
+  ]));
+  getControlAssistantSession.mockImplementation(async (id: string) => ({ id: `butler-${id}` }));
+  getOrCreateControlAssistantSession
+    .mockResolvedValueOnce({ id: "thread-p1" })
+    .mockRejectedValueOnce(new Error("Synthetic reservation failure"))
+    .mockResolvedValueOnce({ id: "thread-p2" });
+  streamChat.mockResolvedValue(undefined);
+  mount();
+  const composer = screen.getByRole("textbox", { name: "Message Butler" });
+  await userEvent.type(composer, "What is blocked?");
+  await userEvent.click(screen.getByRole("button", { name: "Start threads" }));
+
+  expect(await screen.findByRole("alert")).toHaveTextContent("Butler started threads in Research but not in Bounty");
+  expect(composer).toHaveValue("What is blocked?");
+  expect(streamChat).toHaveBeenCalledTimes(1);
+  const tray = screen.getByRole("group", { name: "Goals in your question" });
+  expect(within(tray).getByRole("button", { name: "Remove Driver review from the question" })).toBeVisible();
+  expect(tray).not.toHaveTextContent("Release notes");
+
+  await userEvent.click(screen.getByRole("button", { name: /^Start thread$/ }));
+  await waitFor(() => expect(streamChat).toHaveBeenCalledTimes(2));
+  expect(getOrCreateControlAssistantSession.mock.calls.map(([body]) => body.engagementId)).toEqual(["p1", "p2", "p2"]);
+  expect(streamChat.mock.calls[1][0]).toMatchObject({
+    sessionId: "thread-p2",
+    messages: [{ role: "user", content: expect.stringContaining('"Driver review" (conversation g2 in this project)') }],
+  });
 });
 
 it("keeps what the operator typed meanwhile when the send fails", async () => {
