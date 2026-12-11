@@ -22,6 +22,7 @@ describe("Butler mode chat brief", () => {
     const brief = mapButlerBrief(wire);
     expect(brief.sessionId).toBe("chat-1");
     expect(brief.goal?.activePlanIndex).toBe(2);
+    expect(brief.goal?.completionCriteria).toEqual(["Findings written"]);
     expect(brief.goal?.blockedReason).toBeUndefined();
     expect(brief.attention).toEqual({ kind: "approval", actionId: "approval-1", summary: "Wants to install", command: "sudo make install" });
     expect(brief.parentSessionId).toBeUndefined();

@@ -29,7 +29,7 @@ export interface ButlerBrief {
   parentSessionId?: string;
   goal?: {
     objective: string;
-    completionCriteria?: string;
+    completionCriteria: string[];
     status: string;
     plan: string[];
     activePlanIndex?: number;
@@ -68,6 +68,7 @@ function mapTurn(turn: Wire): ButlerBriefTurn {
 export function mapButlerBrief(value: Wire): ButlerBrief {
   const goal = value.goal as Wire | null | undefined;
   const attention = value.attention as Wire | null | undefined;
+  const criteria = goal && pick(goal, "completion_criteria", "completionCriteria");
   return {
     sessionId: pick(value, "session_id", "sessionId"),
     title: value.title,
@@ -83,7 +84,7 @@ export function mapButlerBrief(value: Wire): ButlerBrief {
     parentSessionId: optional(pick(value, "parent_session_id", "parentSessionId")),
     goal: goal ? {
       objective: goal.objective,
-      completionCriteria: optional(pick(goal, "completion_criteria", "completionCriteria")),
+      completionCriteria: Array.isArray(criteria) ? criteria : typeof criteria === "string" && criteria ? [criteria] : [],
       status: goal.status,
       plan: goal.plan ?? [],
       activePlanIndex: optional(pick(goal, "active_plan_index", "activePlanIndex")),

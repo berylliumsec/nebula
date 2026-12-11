@@ -858,6 +858,93 @@ test("assistant upgrade Butler mode runs parallel threads beside every project's
   ]);
 });
 
+test("Butler goal brief preserves the original objective on production LAN Core", async ({page, isMobile}, testInfo) => {
+  test.setTimeout(150_000);
+  const stub = await startModelStub(Promise.resolve(), Promise.resolve());
+  let core: TestCore | undefined;
+  await withOwnedCleanup(async () => {
+    core = await startCore();
+    const api = await playwrightRequest.newContext({baseURL: `${core.origin}/api/v1/`, extraHTTPHeaders: {Authorization: `Bearer ${core.token}`}});
+    try {
+      await waitForCoreApi(api, 60_000);
+      const create = async <T,>(route: string, data: object): Promise<T> => {
+        const response = await coreMutation(api, "post", route, data);
+        expect(response.ok(), await response.text()).toBe(true);
+        return await response.json() as T;
+      };
+      const project = await create<{id: string}>("engagements", {name: "Goal brief fixture", status: "active", metadata: {}});
+      const provider = await create<{id: string; revision: number}>("providers", {name: "Goal brief fixture model", provider_type: "vllm",
+        endpoint: `${stub.origin}/v1`, enabled: true, is_local: true, model_allowlist: ["security-model"],
+        privacy: {local_only: true, residency: [], permits_sensitive_data: false},
+        metadata: {default_model: "security-model", options: {context_window: 32768}}});
+      await create(`providers/${provider.id}/capabilities/verify`, {model: "security-model", expected_revision: provider.revision});
+      const runtime = {backend: "provider", provider_id: provider.id, model: "security-model"};
+      const title = "Review the help center draft";
+      const objective = [
+        "Review the help center draft for clarity and completeness.",
+        "(1) Check headings. (2) Verify examples. (3) Record feedback.",
+        `Source: docs/${"long-draft-name-".repeat(35)}.md`,
+        "Keep all reviewer feedback in the shared notes.",
+      ].join("\n\n");
+      const completion_criteria = ["Every heading has been checked", "Review feedback is recorded"];
+      const {session} = await create<{session: {id: string}}>("chat/goal-conversations", {...runtime,
+        engagement_id: project.id, title, objective, completion_criteria, proposed_by_butler: true});
+      const route = `chat/sessions/${session.id}/goal`;
+
+      const build = await (await page.request.get(`${core.origin}/web-build.json`)).json() as {assets: Record<string, string>};
+      const entry = Object.keys(build.assets).find(asset => /^assets\/index-.+\.js$/.test(asset))!;
+      expect(entry).toBeTruthy();
+      expect(createHash("sha256").update(await (await page.request.get(`${core.origin}/${entry}`)).body()).digest("hex")).toBe(build.assets[entry]);
+
+      await page.addInitScript(id => localStorage.setItem("nebula.engagement", id), project.id);
+      await pairBrowser(page, core, "Goal brief LAN browser");
+      await page.goto(`${core.origin}/butler?project=${project.id}`);
+      await showBoard(page);
+      const board = page.getByRole("region", {name: "Status board"});
+      await board.getByRole("button", {name: new RegExp(title)}).click();
+      const overview = page.getByRole("region", {name: "Goal overview"});
+      const instructions = overview.locator("details").filter({hasText: "Full goal instructions"});
+      const summary = instructions.locator("summary");
+      await expect(overview.getByText("Objective preview")).toBeVisible();
+      await expect(instructions.locator("p")).toBeHidden();
+      await expect(overview.getByRole("list", {name: "Work in order"})).toHaveCount(0);
+      await expect(overview.getByText(completion_criteria[0], {exact: true})).toBeVisible();
+      await expect(overview.getByText(completion_criteria[1], {exact: true})).toBeVisible();
+      if (isMobile) await summary.tap();
+      else await summary.press("Enter");
+      await expect(instructions.locator("p")).toBeVisible();
+      expect(await instructions.locator("p").textContent()).toBe(objective);
+      expect((await summary.boundingBox())?.height).toBeGreaterThanOrEqual(44);
+      expect(await overview.evaluate(node => node.scrollWidth <= node.clientWidth + 1)).toBe(true);
+      const accessibility = await new AxeBuilder({page}).include('[aria-label="Goal overview"]').withTags(["wcag2a", "wcag2aa"]).analyze();
+      expect(accessibility.violations).toEqual([]);
+
+      const goal = await (await api.get(route)).json() as {revision: number; objective: string};
+      expect(goal.objective).toBe(objective);
+      const plan = ["Check the headings", "Record feedback"];
+      const changed = await coreMutation(api, "patch", route, {expected_revision: goal.revision,
+        objective: `Updated draft. ${objective}`, completion_criteria, plan, active_plan_index: 1});
+      expect(changed.ok(), await changed.text()).toBe(true);
+      const work = overview.getByRole("list", {name: "Work in order"});
+      await expect(work.locator('[aria-current="step"]')).toContainText(plan[1], {timeout: 25_000});
+      expect(await instructions.locator("p").textContent()).toBe(`Updated draft. ${objective}`);
+      await page.reload();
+      await expect(work.getByRole("listitem")).toHaveCount(2);
+      await expect(overview.locator("p").filter({hasText: "Objective preview"})).toContainText("Updated draft.");
+      await expect(instructions.locator("p")).toBeHidden();
+      await testInfo.attach("goal-brief-lan", {body: JSON.stringify({origin: core.origin, bundle: entry, viewport: page.viewportSize()}), contentType: "application/json"});
+    } finally {
+      await api.dispose();
+    }
+  }, [
+    {name: "goal brief fixture Core", dispose: () => core ? stopCore(core) : Promise.resolve()},
+    {name: "goal brief fixture model", dispose: () => new Promise<void>((resolve, reject) => {
+      stub.server.close(error => error ? reject(error) : resolve());
+      stub.server.closeAllConnections();
+    })},
+  ]);
+});
+
 test("Butler asks about all active goals across projects from the Board on production LAN Core", async ({page, isMobile}, testInfo) => {
   test.setTimeout(240_000);
   let releaseWork!: () => void;

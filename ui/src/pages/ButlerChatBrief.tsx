@@ -3,7 +3,7 @@ import type { ButlerStage } from "../butlerStage";
 import { ButlerStageLabel } from "../components/ButlerStageLabel";
 import { WorkStageLabel } from "../components/WorkStageLabel";
 import type { ChatWorkStage } from "../api/types";
-import { Archive, ArrowLeft, Check, ChevronDown, ChevronRight, ExternalLink, LayoutDashboard, Trash2 } from "lucide-react";
+import { Archive, ArrowLeft, Check, ChevronDown, ChevronRight, ExternalLink, LayoutDashboard, MoreHorizontal, Trash2 } from "lucide-react";
 import type { ApiClient } from "../api/client";
 import { boardElapsed } from "../api/butlerBoard";
 import { getButlerBriefIfChanged, getButlerBriefTurnsBefore, groupTurnsByStep, turnChips, type ButlerBrief, type ButlerBriefTurn } from "../api/butlerBrief";
@@ -12,6 +12,17 @@ import { logCaughtDiagnostic } from "../diagnostics";
 import styles from "./ButlerChatBrief.module.css";
 
 const STATE_LABEL = { waiting: "Needs you", working: "Working", failed: "Failed", idle: "Idle" } as const;
+const OBJECTIVE_PREVIEW_LENGTH = 240;
+
+function objectivePreview(objective: string): string {
+  const text = objective.trim().replace(/\s+/gu, " ");
+  const characters = Array.from(text);
+  if (characters.length <= OBJECTIVE_PREVIEW_LENGTH) return objective;
+  const prefix = characters.slice(0, OBJECTIVE_PREVIEW_LENGTH).join("");
+  const lastSpace = prefix.lastIndexOf(" ");
+  return `${lastSpace > prefix.length * 0.75 ? prefix.slice(0, lastSpace) : prefix}…`;
+}
+
 const GOAL_LIVE = new Set(["active", "running", "queued"]);
 
 export function chatTurnPath(projectId: string, sessionId: string, turnId?: string): string {
@@ -164,7 +175,6 @@ export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, asking 
   const attention = brief.attention;
   const goalLive = goal && GOAL_LIVE.has(goal.status);
   const unstepped = byStep.get(undefined) ?? [];
-  const stepTurns = (index: number) => byStep.get(index) ?? [];
 
   const turnList = (list: ButlerBriefTurn[]) => <ol className={styles.turns}>{list.map((turn) => <li key={turn.turnId} className={styles.turn}>
     <div className={styles.turnHead}><span className={styles.turnLabel}>Turn {turn.index}</span><span className={styles.turnLine} data-status={turn.status}>{turn.line || "No answer yet."}</span></div>
@@ -176,6 +186,45 @@ export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, asking 
     <button type="button" className={styles.link} onClick={() => onOpenTurn(brief.project.id, turn.turnId)}>Show raw turn <ExternalLink size={12} aria-hidden="true" /></button>
   </li>)}</ol>;
 
+  const canStop = brief.state === "working" && turnId && onStop;
+  const canRemove = onRemove && !proposalActions;
+  const chatActions = <>
+    <button type="button" className={styles.secondary} data-asking={asking ? "true" : undefined} title={asking ? "Remove from your question to Butler" : "Add to your question to Butler"} onClick={() => onAsk(brief)}>{asking ? <><Check size={13} aria-hidden="true" /> Added to question</> : "Ask Butler about this"}</button>
+    {goalLive && <button type="button" className={styles.secondary} disabled={goalBusy} onClick={() => void changeGoal("pause")}>Pause goal</button>}
+    {goal?.status === "paused" && <button type="button" className={styles.secondary} disabled={goalBusy} onClick={() => void changeGoal("resume")}>Resume goal</button>}
+    {canStop && <button type="button" className={styles.secondary} onClick={onStop}>Stop</button>}
+    {canRemove && <details key={sessionId} className={styles.moreActions} onKeyDown={(event) => {
+      if (event.key !== "Escape" || !event.currentTarget.open) return;
+      event.stopPropagation();
+      event.currentTarget.open = false;
+      event.currentTarget.querySelector("summary")?.focus();
+    }}>
+      <summary className={styles.secondary} aria-label="More chat actions" title="More chat actions"><MoreHorizontal size={18} aria-hidden="true" /></summary>
+      <div className={styles.moreActionList}>
+        <button type="button" className={styles.secondary} disabled={removing || brief.state === "working"} title={brief.state === "working" ? "Stop the response first" : "Archive this chat"} onClick={(event) => { event.currentTarget.closest("details")?.removeAttribute("open"); onRemove("archive"); }}><Archive size={13} aria-hidden="true" /> Archive</button>
+        <button type="button" className={styles.secondary} disabled={removing || brief.state === "working"} title={brief.state === "working" ? "Stop the response first" : "Delete this chat, its goal and transcript"} onClick={(event) => { event.currentTarget.closest("details")?.removeAttribute("open"); onRemove("delete"); }}><Trash2 size={13} aria-hidden="true" /> Delete</button>
+      </div>
+    </details>}
+  </>;
+  const plan = goal && goal.plan.length > 0 && (
+    <ol className={styles.steps} aria-label="Work in order">{goal.plan.map((step, index) => {
+      const status = goal.activePlanIndex === undefined ? "planned" : index < goal.activePlanIndex ? "done" : index === goal.activePlanIndex ? "active" : "todo";
+      const list = byStep.get(index) ?? [];
+      const open = openSteps.has(index);
+      const stepStatus = status === "active" ? "Current step" : status === "todo" ? "Not started" : status === "done" ? "Done" : "";
+      const turnCount = list.length ? `${list.length} ${list.length === 1 ? "turn" : "turns"}` : "";
+      return <li key={index} className={styles.step} data-status={status} aria-current={status === "active" ? "step" : undefined}>
+        <button type="button" className={styles.stepHead} aria-expanded={list.length ? open : undefined} disabled={!list.length} onClick={() => toggleStep(index)}>
+          <span className={styles.stepMark} data-status={status} aria-hidden="true">{status === "done" ? "✓" : index + 1}</span>
+          <span className={styles.stepText}><span>{step}</span>{(stepStatus || turnCount) && <small>{[stepStatus, turnCount].filter(Boolean).join(" · ")}</small>}</span>
+          {list.length > 0 && (open ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />)}
+        </button>
+        {open && list.length > 0 && turnList(list)}
+      </li>;
+    })}</ol>
+  );
+  const preview = goal ? objectivePreview(goal.objective) : "";
+
   return <section className={styles.brief} aria-label={`Chat brief: ${brief.title}`}>
     {back}
     <header className={styles.header}>
@@ -185,36 +234,43 @@ export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, asking 
         <span className={styles.statePill} data-state={proposalActions ? "waiting" : brief.state}>{attention?.kind === "approval" ? "Needs approval" : proposalActions || attention?.kind === "proposal" ? "Proposed by Butler" : STATE_LABEL[brief.state]}</span>
       </div>
       <p className={styles.muted}>{meta}</p>
-      <div className={styles.actions}>
+      {(!goal || proposalActions || (attention?.kind === "approval" && attention.actionId)) && <div className={styles.actions}>
         {attention?.kind === "approval" && attention.actionId && <>
           <button type="button" className={styles.primary} disabled={deciding} onClick={() => onDecide(attention.actionId!, "approve")}>Approve</button>
           <button type="button" className={styles.danger} disabled={deciding} onClick={() => onDecide(attention.actionId!, "reject")}>Deny</button>
         </>}
         {proposalActions}
-        {goalLive && <button type="button" className={styles.secondary} disabled={goalBusy} onClick={() => void changeGoal("pause")}>Pause goal</button>}
-        {goal?.status === "paused" && <button type="button" className={styles.secondary} disabled={goalBusy} onClick={() => void changeGoal("resume")}>Resume goal</button>}
-        {brief.state === "working" && turnId && onStop && <button type="button" className={styles.secondary} onClick={onStop}>Stop</button>}
-        <button type="button" className={styles.secondary} data-asking={asking ? "true" : undefined} title={asking ? "Remove from your question to Butler" : "Add to your question to Butler"} onClick={() => onAsk(brief)}>{asking ? <><Check size={13} aria-hidden="true" /> Added to question</> : "Ask Butler about this"}</button>
-        {onRemove && !proposalActions && <>
-          <button type="button" className={styles.secondary} disabled={removing || brief.state === "working"} title={brief.state === "working" ? "Stop the response first" : "Archive this chat"} onClick={() => onRemove("archive")}><Archive size={13} aria-hidden="true" /> Archive</button>
-          <button type="button" className={styles.secondary} disabled={removing || brief.state === "working"} title={brief.state === "working" ? "Stop the response first" : "Delete this chat, its goal and transcript"} onClick={() => onRemove("delete")}><Trash2 size={13} aria-hidden="true" /> Delete</button>
-        </>}
-      </div>
+        {!goal && chatActions}
+      </div>}
       {(note || goalNote) && <p className={styles.note} role="status">{note || goalNote}</p>}
     </header>
     {error && <div className={styles.error} role="alert">{error} Showing what Core last returned.</div>}
-
-    {goal && <div className={styles.card}>
-      <span className={styles.label}>Goal{goal.plan.length ? ` · ${goal.activePlanIndex !== undefined ? `step ${goal.activePlanIndex + 1} of ${goal.plan.length}` : `${goal.plan.length} planned steps`}` : ""} · {goal.status}</span>
-      <p>{goal.objective}</p>
-      {goal.completionCriteria && <p className={`${styles.muted} ${styles.criteria}`}>Done when: {goal.completionCriteria}</p>}
-    </div>}
 
     {(attention || goal?.blockedReason) && <div className={styles.now} data-kind={attention?.kind ?? "blocked"}>
       <span className={styles.label}>Right now</span>
       <p>{attention?.summary ?? goal?.blockedReason}</p>
       {attention?.command && <pre className={styles.command}>{attention.command}</pre>}
     </div>}
+
+    {goal && <section className={styles.card} aria-label="Goal overview">
+      <h3 className={styles.sectionTitle}>Goal <span className={styles.goalStatus}>{goal.status.replaceAll("_", " ")}</span></h3>
+      {preview === goal.objective
+        ? <p>{goal.objective}</p>
+        : <p><span className={styles.previewLabel}>Objective preview</span>{preview}</p>}
+      {plan && <div className={styles.goalSection}>
+        <h4>Work in order</h4>
+        {plan}
+      </div>}
+      {goal.completionCriteria.length > 0 && <div className={styles.goalSection}>
+        <h4>Done when</h4>
+        <ul className={styles.completion}>{goal.completionCriteria.map((criterion, index) => <li key={index}>{criterion}</li>)}</ul>
+      </div>}
+      <div className={styles.actions}>{chatActions}</div>
+      {preview !== goal.objective && <details key={sessionId} className={styles.instructions}>
+        <summary>Full goal instructions <ChevronRight size={16} aria-hidden="true" /></summary>
+        <p>{goal.objective}</p>
+      </details>}
+    </section>}
 
     {brief.files.length > 0 && <div className={styles.files}>
       <span className={styles.label}>Files</span>
@@ -225,19 +281,6 @@ export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, asking 
     <h3 className={styles.sectionTitle}>Progress</h3>
     {olderBefore !== undefined && <button type="button" className={styles.link} disabled={older.loading} onClick={() => void loadOlder()}>{older.loading ? "Loading earlier turns…" : "Show earlier turns"}</button>}
     {older.error && <div className={styles.error} role="alert">{older.error}</div>}
-    {goal && goal.plan.length > 0 && <ol className={styles.steps}>{goal.plan.map((step, index) => {
-      const status = goal.activePlanIndex === undefined ? "planned" : index < goal.activePlanIndex ? "done" : index === goal.activePlanIndex ? "active" : "todo";
-      const list = stepTurns(index);
-      const open = openSteps.has(index);
-      return <li key={index} className={styles.step} data-status={status}>
-        <button type="button" className={styles.stepHead} aria-expanded={open} disabled={!list.length} onClick={() => toggleStep(index)}>
-          <span className={styles.stepMark} data-status={status} aria-hidden="true">{status === "done" ? "✓" : ""}</span>
-          <span className={styles.stepText}><span>{index + 1} · {step}</span><small>{list.length ? `${list.length} ${list.length === 1 ? "turn" : "turns"}` : status === "todo" ? "Not started" : status === "done" ? "Done" : ""}</small></span>
-          {list.length > 0 && (open ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />)}
-        </button>
-        {open && list.length > 0 && turnList(list)}
-      </li>;
-    })}</ol>}
     {unstepped.length > 0 && <div className={styles.recent}>
       {goal && goal.plan.length > 0 ? <button type="button" className={styles.stepHead} aria-expanded={openSteps.has("recent") || goal.activePlanIndex === undefined} onClick={() => toggleStep("recent")}>
         <span className={styles.stepText}><span>Turns not tied to a step</span><small>{unstepped.length}</small></span>

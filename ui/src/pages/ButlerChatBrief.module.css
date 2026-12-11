@@ -94,6 +94,7 @@
 .statePill[data-state="failed"] { border-color: var(--red); color: var(--red); }
 
 .actions {
+  position: relative;
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
@@ -333,7 +334,79 @@
   outline-offset: 2px;
 }
 
-/* Completion criteria are often a numbered list written with line breaks. */
-.criteria { white-space: pre-line; }
 
 .secondary[data-asking="true"] { border-color: var(--blue); color: var(--blue); }
+
+.card {
+  gap: 16px;
+  padding: 16px clamp(12px, 3vw, 24px);
+}
+
+.card > .sectionTitle {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+}
+
+.goalStatus {
+  border-radius: 999px;
+  padding: 2px 8px;
+  background: var(--surface-raised);
+  color: var(--muted-strong);
+  font-size: var(--type-meta);
+  text-transform: capitalize;
+}
+
+.card p, .goalSection { max-width: 72ch; }
+.card p { white-space: pre-wrap; }
+.goalSection { min-width: 0; }
+.goalSection h4 { margin: 0 0 6px; font-size: var(--type-secondary); font-weight: var(--weight-semibold); }
+.card .steps { border: 0; }
+.card .stepHead { padding-inline: 0; }
+.card .stepMark {
+  align-self: flex-start;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  background: var(--surface-raised);
+  color: var(--blue);
+  font-family: var(--font-mono);
+}
+.card .stepMark[data-status="done"] { color: var(--green); }
+.card .stepMark[data-status="active"] { color: var(--yellow); }
+.card .stepText { overflow-wrap: anywhere; }
+.completion { margin: 0; padding-inline-start: 1.2em; overflow-wrap: anywhere; white-space: pre-wrap; }
+.completion li + li { margin-top: 4px; }
+.previewLabel { display: block; margin-bottom: 4px; color: var(--muted); font-size: var(--type-meta); }
+
+.card .actions > button, .moreActions summary, .moreActionList button {
+  min-height: var(--touch-target);
+}
+.moreActions summary, .moreActionList button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.moreActions summary { min-width: var(--touch-target); padding-inline: 8px; }
+.moreActionList {
+  position: absolute;
+  z-index: 1;
+  inset-inline-end: 0;
+  display: grid;
+  width: max-content;
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface-overlay);
+}
+.instructions { border-top: 1px solid var(--border-soft); min-width: 0; }
+.instructions summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: var(--touch-target);
+  font-weight: var(--weight-semibold);
+  cursor: pointer;
+}
+.instructions[open] summary svg { transform: rotate(90deg); }
+.instructions summary::-webkit-details-marker,
+.moreActions summary::-webkit-details-marker { display: none; }

@@ -117,11 +117,11 @@ export const settingCatalog: SettingCatalogEntry[] = [
   {
     id: "settings.butler-board-chats",
     label: "Butler board goal chats",
-    description: "Tick goal chats on the Butler board (Active, Idle or Held) to resume, hold, release, archive or delete them together; a chat's brief also has Archive and Delete",
+    description: "Open a goal chat on the Butler board to see its objective, plan and completion criteria. Expand Full goal instructions for a long objective, or open More chat actions to archive or delete it. Tick goals to act on them together",
     category: "Automation",
     scope: "Workspace",
     target: "butler-board",
-    keywords: ["butler", "butler board", "status board", "goal chats", "delete goal", "delete goal chat", "archive goal", "archive goal chat", "remove goal", "bulk delete", "bulk archive", "select held chats", "release held chats", "multi-select"],
+    keywords: ["butler", "butler board", "status board", "goal chats", "full goal instructions", "goal objective", "work in order", "completion criteria", "more chat actions", "delete goal", "delete goal chat", "archive goal", "archive goal chat", "remove goal", "bulk delete", "bulk archive", "select held chats", "release held chats", "multi-select"],
   },
   {
     id: "settings.butler-bulk-runtime",

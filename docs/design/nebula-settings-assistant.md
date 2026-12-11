@@ -1766,14 +1766,24 @@ Butler holds and releases chats when asked, without a confirmation step:
 `nebula.work.release_chats` (by batch or chat) and `nebula.work.holds` to read
 them. Background Butler checks never hold or release work.
 
+### Reading a goal on the Butler board
+
+Open **Butler board goal chats** and select a chat's card. The goal overview
+shows its status and objective. Long objectives show a labeled preview.
+Expand **Full goal instructions** to read the original objective, including
+its line breaks. **Work in order** appears when Core has a saved plan and
+marks the current step when Core reports one. **Done when** lists the saved
+completion criteria. **Ask Butler about this** adds the goal to a Butler
+question. **More chat actions** contains Archive and Delete.
+
 ### Archiving and deleting goal chats from the Butler board
 
 A goal on the Butler board is its whole goal chat. Every card (Active, Idle,
 Held and Completed) has a checkbox; the selection bar then offers the actions
 that fit what is ticked: **Resume N** for paused or blocked goals, **Hold N**
 for chats not yet held, **Release N** for held chats, and always **Archive N**
-and **Delete N**. A chat's brief (open it from its card) also has **Archive**
-and **Delete**. Both ask to confirm first. Archive takes the chat off the board
+and **Delete N**. Open a chat from its card and use **More chat actions**
+for **Archive** and **Delete**. Both ask to confirm first. Archive takes the chat off the board
 and out of the chat list's main view; restore it from the Archived view. Delete
 removes the chat, its goal and its transcript for good. Core refuses both while
 a response or subagent runs, so the brief disables them on a working chat; in
