@@ -337,7 +337,14 @@ _GLOBAL_ROUTES = (
     "Follow up on recent_unavailable_completion_reviews in the roster by reading "
     "the saved goal completion and reporting any review it still needs. "
     "For every eligible goal in the roster, record a verdict, observed Core "
-    "evidence and next step with nebula.global.record_goal_checks in batches. "
+    "evidence and next step with nebula.global.record_goal_checks. The frozen "
+    "roster is Core evidence for a routine goal's status, step and revision; "
+    "read nebula.global.goal when a blocker, stale progress or action needs "
+    "closer inspection. Save reviews in batches of at most five goals as you "
+    "go, before reading more goals. A harness turn can end before this whole "
+    "roster is done; saved reviews survive and the next turn must use the "
+    "goal_coverage.missing_goal_ids from nebula.global.roster to finish the "
+    "same snapshot. "
     "Held goals are excluded and must be left alone. Keep the narrative summary "
     "focused on decisions, changes and exceptions; the goal rows are saved separately. "
 )
@@ -1420,8 +1427,11 @@ class ButlerRecoveryAgent:
                     ],
                     resume_instruction=(
                         "Continue this scheduled Butler check under the same "
-                        "pinned BUTLER.md. Finish its remaining work and call "
-                        "goal.complete with concrete evidence when done."
+                        "pinned BUTLER.md. Read the frozen roster and its "
+                        "goal_coverage.missing_goal_ids. Save evidence-backed reviews in "
+                        "batches of at most five as you go, then finish the "
+                        "remaining work and call goal.complete with concrete "
+                        "evidence when done."
                     ),
                 ),
             )
@@ -1436,6 +1446,13 @@ class ButlerRecoveryAgent:
         if goal.status == ChatGoalStatus.DRAFT:
             goal = await goals.write(
                 session.id, GoalWrite(expected_revision=goal.revision, action="start")
+            )
+        elif goal.status == ChatGoalStatus.PAUSED:
+            # An interrupted scheduled harness turn pauses its linked goal.
+            # The case is replayed, so resume that same goal before starting
+            # another turn. GoalWrite enforces project/chat holds and budgets.
+            goal = await goals.write(
+                session.id, GoalWrite(expected_revision=goal.revision, action="resume")
             )
         return goal
 

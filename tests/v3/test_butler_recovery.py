@@ -70,6 +70,7 @@ from nebula.v3.tools import (
 )
 from nebula.v3.providers import ModelResponse, ToolCall as ModelToolCall
 from nebula.v3.policy import PolicyDecision, PolicyEffect
+from nebula.v3.project_hold_gate import HOLD_MARKER, ProjectHoldConflict
 
 
 async def _setup(tmp_path):
@@ -761,6 +762,79 @@ async def test_completed_scheduled_check_without_goal_rows_is_uncertain(tmp_path
     settled = await store.get(ButlerRecoveryCase, case.id)
     assert settled.status == "uncertain"
     assert target.id in settled.outcome
+
+
+async def test_replayed_scheduled_check_resumes_its_paused_goal_without_clearing_roster(tmp_path):
+    store, project, parent, _, policy, _ = await _setup(tmp_path)
+    case = await store.create(
+        ButlerRecoveryCase(
+            engagement_id=project.id,
+            trigger="periodic",
+            signal="butler.global_periodic_check",
+            source_event_id="scheduled-event",
+            source_event_sequence=1,
+            authority_revision=policy.revision,
+            summary="Review open goals",
+            goal_checklist=[{"goal_id": "open-goal", "review": None}],
+            goal_checklist_started_at=utc_now(),
+        )
+    )
+    check = await store.create(
+        ChatSession(
+            engagement_id=project.id,
+            parent_session_id=parent.id,
+            title="Butler check",
+            provider_profile_id=parent.provider_profile_id,
+            model=parent.model,
+            metadata={"control_assistant": True, "butler_recovery_case_id": case.id},
+        )
+    )
+    paused = await store.create(
+        ChatGoal(
+            engagement_id=project.id,
+            session_id=check.id,
+            objective="Finish scheduled check",
+            completion_criteria=["Review every eligible goal"],
+            status=ChatGoalStatus.PAUSED,
+            metadata={"butler_check_case_id": case.id},
+        )
+    )
+    await store.create(
+        ChatTurn(
+            engagement_id=project.id,
+            session_id=check.id,
+            provider_profile_id=parent.provider_profile_id,
+            model=parent.model,
+            status=ChatTurnStatus.INTERRUPTED,
+            error="Turn cancelled",
+            goal_id=paused.id,
+        )
+    )
+    agent = ButlerRecoveryAgent(
+        store,
+        provider_factory=lambda _: None,
+        harness_runtime=None,
+        artifact_store=None,
+        work=None,
+        memory=None,
+    )
+
+    resumed = await agent._scheduled_goal(case, check)
+    assert resumed.id == paused.id
+    assert resumed.status == ChatGoalStatus.RUNNING
+    assert (await store.get(ButlerRecoveryCase, case.id)).goal_checklist == [
+        {"goal_id": "open-goal", "review": None}
+    ]
+
+    held = await store.update(
+        ChatGoal,
+        resumed.id,
+        {"status": ChatGoalStatus.PAUSED, "metadata": {**resumed.metadata, HOLD_MARKER: "hold-1"}},
+        expected_revision=resumed.revision,
+    )
+    with pytest.raises(ProjectHoldConflict):
+        await agent._scheduled_goal(case, check)
+    assert (await store.get(ChatGoal, held.id)).status == ChatGoalStatus.PAUSED
 
 
 async def test_blocked_goal_checkin_continues_same_case_through_agent_conversation(
