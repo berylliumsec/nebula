@@ -27,8 +27,16 @@ def test_paired_tui_snapshot_refresh_and_return_to_chat(lan_core):
     )
     terminal.expect("New conversation")
     terminal.send("New conversation", expect="/help for commands")
-    terminal.send("/snapshot", expect="PROJECT SNAPSHOT")
-    terminal.expect_screen("Assets       1", "No Work check-in")
+    terminal.send("/snapshot", expect="Project Snapshot")
+    terminal.expect_screen(
+        "Terminal Project",
+        "No pending approvals",
+        "Current progress",
+        "Assets · 1",
+        "No Work check-in",
+        "Latest mission",
+        "R Refresh",
+    )
 
     second = admin.post(
         "assets",
@@ -41,24 +49,28 @@ def test_paired_tui_snapshot_refresh_and_return_to_chat(lan_core):
     )
     assert second.status_code == 201, second.text
     os.write(terminal.input_fd, b"r")
-    terminal.expect_screen("Assets       2")
+    terminal.expect_screen("Assets · 2")
     os.write(terminal.input_fd, b"\x1b")
-    terminal.expect_screen("Message or /command", absent=("PROJECT SNAPSHOT",))
+    terminal.expect_screen("Message or /command", absent=("Current progress",))
     os.write(terminal.input_fd, b"\x1b[23~")  # F11 on xterm-compatible terminals.
-    terminal.expect_screen("Assets       2")
+    terminal.expect_screen("Assets · 2")
     os.write(terminal.input_fd, b"\x1b")
-    terminal.expect_screen("Message or /command", absent=("PROJECT SNAPSHOT",))
+    terminal.expect_screen("Message or /command", absent=("Current progress",))
     terminal.send("/quit")
     terminal.close(send_quit=False)
 
     narrow = lan_core["start"](
-        "shell", "--project", "Terminal Project", tty=True, columns=54, rows=20
+        "shell", "--project", "Terminal Project", tty=True, columns=54, rows=14
     )
     narrow.expect("New conversation")
     narrow.send("New conversation", expect="/help for commands")
-    narrow.send("/snapshot", expect="PROJECT SNAPSHOT")
-    narrow.expect_screen("Project Snapshot", "Assets")
+    narrow.send("/snapshot", expect="Project Snapshot")
+    narrow.expect_screen(
+        "Project Snapshot", "Current progress", "Esc Close", absent=("Latest mission",)
+    )
+    os.write(narrow.input_fd, b"\x1b[6~")  # Page Down.
+    narrow.expect_screen("Latest mission", "No mission runs", "Esc Close")
     os.write(narrow.input_fd, b"\x1b")
-    narrow.expect_screen("Message or /command", absent=("PROJECT SNAPSHOT",))
+    narrow.expect_screen("Message or /command", absent=("Current progress",))
     narrow.send("/quit")
     narrow.close(send_quit=False)
