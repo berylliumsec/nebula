@@ -231,7 +231,7 @@ export function NotebookPanel({api, projectId, active, path, onPathChange, pinne
   };
   const latestRun = (id: string) => runs.find(run => run.cell_id === id);
 
-  return <section className="notebook-panel" aria-label="Project notebook">
+  return <section className="notebook-panel" aria-label="Project notebook" tabIndex={0}>
     <header className="notebook-header"><div><NotebookPen size={18} /><strong>Notebook</strong>{status && <small>{status.executionMode === "host" ? "Host" : "Docker"} Python</small>}</div><button className="icon-button subtle" type="button" aria-label="Refresh notebook" title="Refresh notebook" onClick={() => void refresh().catch(err => setError(logDiagnostic("interface.notebook.refresh_failed", "Notebook could not be refreshed.", err)))}><RefreshCw size={16} /></button></header>
     {error && <p className="notebook-error" role="alert">{error} <button className="button quiet" type="button" onClick={() => {setError(""); void refresh().catch(err => setError(logDiagnostic("interface.notebook.refresh_failed", "Notebook could not be refreshed.", err)));}}>Retry</button></p>}
     {notice && <p className="notebook-notice" role="status">{notice}<button className="icon-button subtle" type="button" aria-label="Dismiss notice" onClick={() => setNotice("")}><X size={14} /></button></p>}

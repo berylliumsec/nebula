@@ -1,6 +1,7 @@
 .persistent-notebook { display: flex; min-width: 0; min-height: 0; flex: 1; overflow: hidden; }
 .persistent-notebook[hidden] { display: none; }
 .notebook-panel { display: flex; flex-direction: column; min-width: 0; min-height: 0; width: 100%; overflow: auto; background: var(--surface, #151923); }
+.notebook-panel:focus-visible { outline-offset: -2px; }
 .notebook-header, .notebook-filebar, .notebook-create, .notebook-cell-toolbar, .notebook-actions, .notebook-packages, .notebook-consent, .notebook-notice { display: flex; align-items: center; gap: .6rem; }
 .notebook-header { position: sticky; top: 0; z-index: 2; justify-content: space-between; padding: .8rem 1rem; background: inherit; border-bottom: 1px solid var(--border, #343945); }
 .notebook-header > div { display: flex; align-items: center; gap: .5rem; }

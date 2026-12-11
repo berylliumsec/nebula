@@ -9,6 +9,7 @@ export const parallelCoreSpecs = [
   "tests/goal-note-archive.spec.ts",
   "tests/release-core-smoke.spec.ts",
   "tests/runtime-settings-real-core.spec.ts",
+  "tests/workbench-layout-real-core.spec.ts",
 ];
 
 /** Collection and execution must use identical project, grep and shard arguments. */

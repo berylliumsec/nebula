@@ -196,7 +196,6 @@ import {
 import { parseExactFences, sha256 } from "../components/assistantCode";
 import { ExecutionHistory } from "../components/ExecutionHistory";
 import { ExecutionReviewDialog } from "../components/ExecutionReviewDialog";
-import { NewMissionButton } from "../components/MissionControls";
 import { NotesPanel } from "../components/NotesPanel";
 import { PageHeader, PageHeaderAction } from "../components/PageHeader";
 import { PostToolAssistant } from "../components/PostToolAssistant";
@@ -7403,7 +7402,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
           { id: "activity", label: "Activity", ariaLabel: "Activity history", iconOnly: true, icon: <History size={18} /> },
         ] as const} />
         <div className="session-toolbar-actions">
-          {view !== "chat" && <>{view === "missions" && <NewMissionButton className="icon-button subtle toolbar-icon-action" showSetupGuidance={false} />}{toolAssistanceAction}</>}
+          {view !== "chat" && toolAssistanceAction}
           {fullScreen && compact && <NebulaAssistantLauncherButton />}
           {focusAction}
         </div>
