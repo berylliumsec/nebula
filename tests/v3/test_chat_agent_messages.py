@@ -24,6 +24,8 @@ from nebula.v3.credentials import CredentialStore
 from nebula.v3.domain import (
     ChatAgentMessage,
     ChatAgentMessageStatus,
+    ChatGoal,
+    ChatGoalStatus,
     ChatMessage,
     ChatRole,
     ChatSession,
@@ -43,7 +45,12 @@ from nebula.v3.domain import (
 )
 from nebula.v3.harnesses import HarnessRuntimeService
 from nebula.v3.harnesses import HarnessConfigurationError
-from nebula.v3.storage import NebulaStore
+from nebula.v3.goal_coordination import (
+    CoordinationSelection,
+    clear_coordination,
+    set_coordination,
+)
+from nebula.v3.storage import ConflictError, NebulaStore
 from nebula.v3.work import work_components, work_roster_components
 from nebula.v3.tools import InvalidToolArguments, ToolInvocation, ToolNotPermitted
 from tests.v3.test_chat import FakeProvider
@@ -521,7 +528,10 @@ async def test_sender_must_still_be_an_opted_in_main_agent(tmp_path):
         (await AgentMessageService(store).list_output(_invocation(sender, tmp_path)))
 
 
-async def test_harness_catalog_send_and_next_turn_delivery(tmp_path):
+@pytest.mark.parametrize(
+    "coordinated", [False, True], ids=["existing-messaging", "group-grant"]
+)
+async def test_harness_catalog_send_and_next_turn_delivery(tmp_path, coordinated):
     async def scenario() -> None:
         store = NebulaStore(tmp_path / "harness.db")
         project = await store.create(Engagement(name="Project"))
@@ -543,16 +553,53 @@ async def test_harness_catalog_send_and_next_turn_delivery(tmp_path):
         service = AgentMessageService(store)
         runtime.bind_agent_messages(service)
         peer = await _session(store, project.id, "Peer reviewer")
+        member = None
+        if coordinated:
+            member, setup_turn, setup_harness_turn = await runtime.prepare_chat(
+                engagement_id=project.id,
+                profile_id=profile.id,
+                model=None,
+                prompt="Set up the review",
+                chat_session_id=None,
+                harness_session_id=None,
+                mcp_server_ids=[],
+                allow_agent_messaging=False,
+            )
+            await store.update(
+                ChatTurn, setup_turn.id, {"status": ChatTurnStatus.COMPLETE}
+            )
+            await store.update(
+                HarnessTurn,
+                setup_harness_turn.id,
+                {"status": HarnessTurnStatus.COMPLETE},
+            )
+            for candidate in (member, peer):
+                await store.create(
+                    ChatGoal(
+                        engagement_id=project.id,
+                        session_id=candidate.id,
+                        objective=f"Finish {candidate.title}",
+                        completion_criteria=["Done"],
+                        status=ChatGoalStatus.RUNNING,
+                    )
+                )
+            await set_coordination(
+                store,
+                project.id,
+                CoordinationSelection(
+                    session_ids=[member.id, peer.id],
+                ),
+            )
         chat, chat_turn, harness_turn = await runtime.prepare_chat(
             engagement_id=project.id,
             profile_id=profile.id,
             model=None,
             prompt="Coordinate the review",
-            chat_session_id=None,
+            chat_session_id=member.id if member is not None else None,
             harness_session_id=None,
             mcp_server_ids=[],
         )
-        assert chat.metadata["allow_agent_messaging"] is True
+        assert chat.metadata["allow_agent_messaging"] is not coordinated
         session = await store.get(HarnessSession, harness_turn.harness_session_id)
         names = {
             item["name"] for item in (await runtime._gateway_catalog(session))["tools"]
@@ -585,6 +632,17 @@ async def test_harness_catalog_send_and_next_turn_delivery(tmp_path):
                 HarnessTurn, harness_turn.id, {"status": HarnessTurnStatus.COMPLETE}
             )
         )
+        if coordinated:
+            goals = await store.list_session_entities(ChatGoal, chat.id)
+            await store.update(
+                ChatGoal,
+                goals[0].id,
+                {
+                    "execution_owner_id": None,
+                    "execution_claim_id": None,
+                    "execution_claimed_at": None,
+                },
+            )
         _updated, _owner, next_turn = await runtime.prepare_chat(
             engagement_id=project.id,
             profile_id=profile.id,
@@ -735,3 +793,89 @@ async def test_projects_without_a_stored_scope_keep_their_placeholder_scope(tmp_
 def test_core_owned_tool_families_refuse_a_missing_scope(build):
     with pytest.raises(ValueError, match="require the project's scope policy"):
         build()
+
+
+async def test_coordination_grants_only_group_peers_and_revokes_independently(tmp_path):
+    store = NebulaStore(tmp_path / "coordination.db")
+    project = await store.create(Engagement(name="Release"))
+    sender = await _session(store, project.id, "Copy", allow_agent_messaging=False)
+    peer = await _session(store, project.id, "Keyboard")
+    outsider = await _session(store, project.id, "Support")
+    for session in (sender, peer, outsider):
+        await store.create(
+            ChatGoal(
+                engagement_id=project.id,
+                session_id=session.id,
+                objective=f"Finish {session.title}",
+                completion_criteria=["Done"],
+                status=ChatGoalStatus.RUNNING,
+            )
+        )
+    selection = CoordinationSelection(session_ids=[sender.id, peer.id])
+    group = await set_coordination(store, project.id, selection)
+    assert await set_coordination(store, project.id, selection) == group
+    with pytest.raises(ConflictError):
+        await set_coordination(
+            store,
+            project.id,
+            CoordinationSelection(
+                session_ids=[sender.id, outsider.id],
+            ),
+        )
+
+    profile = await store.get(ProviderProfile, sender.provider_profile_id)
+    await store.update(
+        ProviderProfile,
+        profile.id,
+        {
+            "capability_verifications": {
+                "model-a": ProviderCapabilityVerification(
+                    model="model-a", status=ProviderVerificationStatus.VERIFIED
+                )
+            }
+        },
+        expected_revision=profile.revision,
+    )
+    chat = ChatService(
+        store, provider_factory=lambda _: FakeProvider(profile.id, local=True)
+    )
+    request = ChatCompletionRequest(
+        engagement_id=project.id,
+        provider_id=profile.id,
+        model="model-a",
+        session_id=sender.id,
+        messages=[{"role": "user", "content": "Review the welcome flow"}],
+        include_knowledge=False,
+        allow_agent_messaging=False,
+    )
+    prepared = await chat.prepare_async(request)
+    assert prepared.tool_components is not None
+    assert "list_agents" in prepared.tool_components.specs
+    assert prepared.source_request.allow_agent_messaging is False
+    await chat.complete(prepared)
+    await chat.shutdown()
+
+    service = AgentMessageService(store)
+    invocation = _invocation(sender, tmp_path)
+    output = await service.list_output(invocation)
+    assert [agent["session_id"] for agent in output["agents"]] == [peer.id]
+    assert {goal["objective"] for goal in output["coordination_group"]} == {
+        "Finish Copy",
+        "Finish Keyboard",
+    }
+    with pytest.raises(InvalidToolArguments):
+        await service.send(invocation, outsider.id, "Out of group")
+    await service.send(invocation, peer.id, "The labels are ready for review.")
+
+    await clear_coordination(store, project.id, group.id)
+    with pytest.raises(ToolNotPermitted):
+        await service.send(
+            _invocation(sender, tmp_path, key="after"), peer.id, "Revoked"
+        )
+    assert [agent["session_id"] for agent in await service.peers(peer)] == [outsider.id]
+    assert (await store.get(ChatSession, sender.id)).metadata[
+        "allow_agent_messaging"
+    ] is False
+    assert (await store.get(ChatSession, peer.id)).metadata[
+        "allow_agent_messaging"
+    ] is True

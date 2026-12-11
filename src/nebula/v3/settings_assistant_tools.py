@@ -49,6 +49,7 @@ SETTING_DESTINATIONS: tuple[tuple[str, str, str], ...] = (
     ("butler-checkins", "Butler check-ins", "butler-checkins"),
     ("butler-edit-message", "Edit a Butler message", "butler-threads"),
     ("butler-board-chats", "Butler board goal chats", "butler-board"),
+    ("butler-goal-coordination", "Coordinate goal chats", "butler-board"),
     (
         "butler-bulk-runtime",
         "Change runtime of several goal chats",

@@ -1955,3 +1955,18 @@ policy at the next turn; command sessions refresh before the next command.
 Changing away from `never` removes its derived bypass, while a separately saved
 Allow all authorization remains effective. Discover and change this setting through
 the existing project execution-policy destination, not individual tool exceptions.
+
+
+## Coordinate goal chats in Butler
+
+In Butler → Board, select two or more running, paused, or blocked goals in
+one project. Choose **Coordinate**, review the selected goals, and choose
+**Turn on coordination**. The goal cards appear together. Member agents can
+message each other and read the group member goals, objectives, and statuses
+through their existing agent-list tool. Send a message when a decision,
+blocker, or handoff affects another goal. Goal progress comes from Core.
+
+Choose **Manage** on the group to turn coordination off and return the goal
+cards to their usual sections. This removes the group messaging grant.
+Separately enabled Agent messaging permissions still apply. A conversation
+that needs a newly available tool catalog receives it on its next turn.

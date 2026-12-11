@@ -719,6 +719,12 @@ class StoreTransaction:
             )
         self._locked_operation_streams.add(operation_id)
 
+    async def lock_project(self, engagement_id: str) -> Engagement:
+        row = await self.session.get(EntityRow, engagement_id, with_for_update=True)
+        if row is None or row.kind != Engagement.entity_kind:
+            raise NotFoundError(f"engagements entity not found: {engagement_id}")
+        return _row_to_entity(row, Engagement)
+
     async def assert_project_workspace(
         self, engagement_id: str, expected_path: str | None
     ) -> None:
@@ -729,10 +735,7 @@ class StoreTransaction:
         if the relink committed before this transaction began.
         """
 
-        row = await self.session.get(EntityRow, engagement_id, with_for_update=True)
-        if row is None or row.kind != Engagement.entity_kind:
-            raise NotFoundError(f"engagements entity not found: {engagement_id}")
-        project = _row_to_entity(row, Engagement)
+        project = await self.lock_project(engagement_id)
         if project.workspace_path != expected_path:
             raise ConflictError(
                 "Project workspace changed while preparing work; read the project and retry"
