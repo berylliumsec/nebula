@@ -1375,7 +1375,7 @@
     },
     {
       "id": "work.board_projection",
-      "entry_point": "Project Work board, conversation snapshot and Butler Project Snapshot: read items, assignments, check-in history and stage notes from the same durable Work records",
+      "entry_point": "Project Work board, conversation snapshot and Butler Project Snapshot: read durable Work items, assignments and check-ins, plus summaries Butler writes for the project",
       "ui_calls": [
         "ui/src/components/ProjectWorkOverview.tsx::request::GET `engagements/${encodeURIComponent(projectId)}/work/${encodeURIComponent(current.id)}/updates`",
         "ui/src/components/ProjectWorkOverview.tsx::request::GET `engagements/${encodeURIComponent(projectId)}/work`",
@@ -1397,11 +1397,11 @@
       "butler": {
         "discover": "nebula.work.work_items and nebula.work.work_stages",
         "read": "nebula.work.work_item, nebula.work.work_updates and nebula.work.work_update",
-        "change": "nebula.work.create_work_item, nebula.work.update_work_item and nebula.work.check_in_work_item"
+        "change": "nebula.work.create_work_item, nebula.work.update_work_item, nebula.work.check_in_work_item and nebula.work.set_stage_summaries"
       },
       "authority": "Butler remains selected-project scoped; the browser owns its chosen board/linked snapshot and live subscription; only same-project items and assignees can be mutated",
       "observed_result_test": "tests/v3/test_control_assistant_work.py::test_butler_manages_project_work_items_with_saved_revisions",
-      "result": "Core item and check-in revisions agree with the board; idempotent requests are reused and cross-project item/assignee writes fail",
+      "result": "Core item and check-in revisions agree with the board; the snapshot reads Butler’s short per-stage summaries from the project",
       "status": "supported"
     },
     {

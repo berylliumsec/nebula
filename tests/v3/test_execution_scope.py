@@ -199,6 +199,25 @@ async def test_existing_read_helpers_only_see_owned_projects(execution):
     assert (await runtime.get(ProviderProfile, "provider")).name == "Inert provider"
 
 
+async def test_work_stage_parent_read_keeps_project_scope(execution):
+    from nebula.v3.execution_scope import ReadOnlyExecutionWrite, read_work_stage_parent
+
+    control, runtime, _, lease = execution
+    await control.create(Engagement(id="unrelated", name="Unrelated project"))
+    with execution_context(lease):
+        with runtime.database.read_only(), read_work_stage_parent("other"):
+            assert (await runtime.get(Engagement, "other")).id == "other"
+            with pytest.raises(NotFoundError):
+                await runtime.get(Engagement, "unrelated")
+            with pytest.raises(NotFoundError):
+                await runtime.get(ChatTurn, "turn-other")
+            with pytest.raises(ReadOnlyExecutionWrite):
+                await runtime.update(Engagement, "mine", {"name": "Unexpected write"})
+
+        with pytest.raises(NotFoundError):
+            await runtime.get(Engagement, "other")
+
+
 async def test_execution_worker_can_start_chat_under_lease_and_retirement_hold(
     execution,
 ):

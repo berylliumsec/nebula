@@ -143,7 +143,9 @@ const RESULTS_TABLE = `| Item | Status | Last update |
  * for their release; every other prompt answers at once.
  */
 async function startModelStub(holdThread: Promise<void>, holdWork: Promise<void>,
-  answerQuestion?: (prompt: string) => Promise<string | undefined>): Promise<ModelStub & {prompts: () => string[]}> {
+  answerQuestion?: (prompt: string) => Promise<string | undefined>,
+  toolForQuestion?: (prompt: string, toolReplies: unknown[]) => { name: string; arguments: Record<string, unknown> } | undefined,
+): Promise<ModelStub & {prompts: () => string[]}> {
   const prompts: string[] = [];
   const completion = (message: Record<string, unknown>, finish: string) => JSON.stringify({
     id: "chatcmpl-butler-mode", object: "chat.completion", created: 1, model: "security-model",
@@ -186,6 +188,12 @@ async function startModelStub(holdThread: Promise<void>, holdWork: Promise<void>
     if (!synthesis && toolReplies === 0) prompts.push(prompt);
     if (prompt.includes(PROMPTS.held)) await holdThread;
     if (prompt.includes(PROMPTS.work)) await holdWork;
+    const requested = synthesis ? undefined : toolForQuestion?.(prompt,
+      messages.slice(lastUser + 1).filter(message => message.role === "tool").map(message => message.content));
+    if (requested && tools.some(tool => tool.function?.name === requested.name)) {
+      response.end(call(requested.name, requested.arguments));
+      return;
+    }
     const finish = tools.map(tool => tool.function?.name ?? "").find(name => name.startsWith("finish_response"));
     if (!synthesis && finish) {
       response.end(call(finish, {}));
@@ -1369,9 +1377,20 @@ test("Butler coordinates selected goals and turns coordination off on production
   ]);
 });
 
-test("Butler stage notes show saved work and refresh in a project snapshot", async ({page}, testInfo) => {
-  test.setTimeout(120_000);
+test("Butler stage notes show Butler-written summaries and refresh in a project snapshot", async ({page}, testInfo) => {
+  test.setTimeout(150_000);
   const core = await startCore();
+  const prompt = "Refresh the stage notes for this project.";
+  let writeArguments: Record<string, unknown> = {};
+  let toolResults: unknown[] = [];
+  const stub = await startModelStub(Promise.resolve(), Promise.resolve(), undefined, (question, replies) => {
+    if (!question.includes(prompt)) return undefined;
+    toolResults = replies;
+    const operation = "nebula.work.set_stage_summaries";
+    if (replies.length === 0) return {name: "nebula_capabilities_describe", arguments: {operation}};
+    if (replies.length === 1) return {name: "nebula_capabilities_change", arguments: {operation, arguments: writeArguments}};
+    return undefined;
+  });
   const api = await playwrightRequest.newContext({
     baseURL: `${core.origin}/api/v1/`,
     extraHTTPHeaders: {Authorization: `Bearer ${core.token}`},
@@ -1387,7 +1406,7 @@ test("Butler stage notes show saved work and refresh in a project snapshot", asy
     const setup = async (method: "post" | "patch", url: string, data: unknown) => {
       const response = await coreMutation(api, method, url, data);
       expect(response.ok(), await response.text()).toBe(true);
-      return await response.json() as {id: string};
+      return await response.json() as {id: string; revision: number};
     };
     const parent = await setup("post", "engagements", {name: "Sample tools", status: "active"});
     const child = await setup("post", "engagements", {name: "Sample archive project", status: "active"});
@@ -1398,7 +1417,26 @@ test("Butler stage notes show saved work and refresh in a project snapshot", asy
     const workUrl = `engagements/${child.id}/work`;
     const tool = await setup("post", workUrl, {title: "Archive indexer", description: "Builds a searchable catalog of archived files.", stage: "build", status: "in_progress"});
     await setup("post", `${workUrl}/${tool.id}/updates`, {summary: "Indexes archive filenames for search."});
-    await setup("post", workUrl, {title: "Later prototype", stage: "build", status: "ready"});
+    await setup("post", workUrl, {title: "Archive filter", stage: "build", status: "ready"});
+    const provider = await setup("post", "providers", {name: "Stage notes model", provider_type: "vllm",
+      endpoint: `${stub.origin}/v1`, enabled: true, is_local: true, model_allowlist: ["security-model"],
+      privacy: {local_only: true, residency: [], permits_sensitive_data: false},
+      metadata: {default_model: "security-model", options: {context_window: 131072}}});
+    await setup("post", `providers/${provider.id}/capabilities/verify`, {model: "security-model", expected_revision: provider.revision});
+    const runtime = {engagement_id: child.id, backend: "provider", provider_id: provider.id, model: "security-model"};
+    await setup("post", "chat/control-assistant/session", runtime);
+    const thread = await setup("post", "chat/control-assistant/session", {...runtime, title: "Stage notes", thread: true});
+    const refreshNotes = async (summaries: Record<string, string>) => {
+      const project = await (await api.get(`engagements/${child.id}`)).json() as {revision: number};
+      writeArguments = {expected_revision: project.revision, summaries};
+      await setup("post", "chat/completions", {...runtime, control_assistant: true, session_id: thread.id,
+        stream: false, tools_enabled: true, include_knowledge: false, messages: [{role: "user", content: prompt}]});
+      const saved = await api.get(`engagements/${child.id}/work-stage-notes`);
+      expect(saved.ok(), await saved.text()).toBe(true);
+      expect(await saved.json(), JSON.stringify(toolResults)).toEqual(expect.arrayContaining(
+        Object.entries(summaries).map(([key, note]) => expect.objectContaining({key, note})),
+      ));
+    };
 
     await pairBrowser(page, core, "Stage notes browser");
     await page.goto(`${core.origin}/butler`);
@@ -1422,23 +1460,30 @@ test("Butler stage notes show saved work and refresh in a project snapshot", asy
     await retry.focus();
     await retry.press("Enter");
     await expect(notes.getByRole("listitem")).toHaveCount(2);
-    await expect(notes.getByRole("listitem").nth(0)).toHaveText(/Development.*In progress.*Archive indexer.*Indexes archive filenames for search\./);
-    await expect(notes.getByRole("listitem").nth(1)).toHaveText(/Review.*No work in this stage\./);
+    await expect(notes.getByRole("listitem").nth(0)).toHaveText(/Development.*Butler hasn’t summarized this stage yet/);
+    const development = "The archive indexer catalogs file names while the archive filter narrows search results.";
+    const review = "Review is waiting for the archive tools to be ready.";
+    await refreshNotes({build: development, review});
+    await expect(notes.getByRole("listitem").nth(0)).toHaveText(`Development${development}`);
+    await expect(notes.getByRole("listitem").nth(1)).toHaveText(`Review${review}`);
 
-    const update = "Now records file sizes for search results.";
-    await setup("post", `${workUrl}/${tool.id}/updates`, {summary: update});
-    await expect(notes.getByText(update, {exact: false})).toBeVisible();
+    const checkIn = "Now records file sizes for search results.";
+    await setup("post", `${workUrl}/${tool.id}/updates`, {summary: checkIn});
+    await expect(dialog.getByRole("region", {name: "Current progress"}).getByText(checkIn)).toBeVisible();
+    await expect(notes.getByText(checkIn)).toHaveCount(0);
+    const updated = "The archive indexer now captures file sizes, and the archive filter is queued.";
+    await refreshNotes({build: updated});
+    await expect(notes.getByText(updated)).toBeVisible();
+    await expect(notes.getByText(review)).toBeVisible();
     expect(await notes.evaluate((node) => node.scrollWidth)).toBeLessThanOrEqual(await notes.evaluate((node) => node.clientWidth));
     expect((await new AxeBuilder({page}).include('[aria-label="Stage notes"]').analyze()).violations).toEqual([]);
     await page.reload();
     await snapshot.click();
-    await expect(notes.getByText(update, {exact: false})).toBeVisible();
-    await setup("patch", `${workUrl}/${tool.id}`, {stage: "review"});
-    await expect(notes.getByRole("listitem").nth(1)).toHaveText(/Review.*Archive indexer.*Builds a searchable catalog of archived files\./);
-    await expect(notes.getByText(update, {exact: false})).toHaveCount(0);
-
+    await expect(notes.getByText(updated)).toBeVisible();
+    await expect(notes.getByText(review)).toBeVisible();
   }, [
     {name: "stage notes request context", dispose: () => api.dispose()},
     {name: "stage notes Core", dispose: () => stopCore(core)},
+    {name: "stage notes model", dispose: () => stopModelStub(stub)},
   ]);
 });

@@ -922,6 +922,7 @@ class AssistantDefaults(NebulaModel):
 
 WORK_STAGE_KEY_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,63}$"
 MAX_WORK_STAGES = 12
+MAX_STAGE_SUMMARY_LENGTH = 240
 
 
 class WorkStage(NebulaModel):
@@ -957,6 +958,9 @@ class Engagement(Entity):
     work_enabled: bool = True
     work_stages: list[WorkStage] = Field(
         default_factory=list, max_length=MAX_WORK_STAGES
+    )
+    butler_stage_summaries: dict[str, str] = Field(
+        default_factory=dict, max_length=MAX_WORK_STAGES
     )
     parent_engagement_id: str | None = None
     workspace_path: str | None = Field(default=None, max_length=4096)

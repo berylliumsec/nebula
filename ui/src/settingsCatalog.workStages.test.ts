@@ -22,7 +22,9 @@ describe("Work stages discovery", () => {
   });
 
   it("opens Butler project snapshots when asked for stage notes", () => {
-    expect(settingToOpen("open Butler stage notes")?.target).toBe("butler-project-snapshots");
+    const entry = settingToOpen("open Butler stage notes");
+    expect(entry?.target).toBe("butler-project-snapshots");
+    expect(entry?.description).toContain("Butler’s own short summary");
     const destination = destinationToOpen("open stage notes");
     expect(destination?.id).toBe("butler-project-snapshots");
     expect(assistantDestinationPath(destination!)).toBe("/butler?section=projects");

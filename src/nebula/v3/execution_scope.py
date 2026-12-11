@@ -93,6 +93,22 @@ _observer_reads: ContextVar[bool] = ContextVar(
 )
 
 
+_work_stage_parent: ContextVar[str | None] = ContextVar(
+    "execution_work_stage_parent", default=None
+)
+
+
+@contextmanager
+def read_work_stage_parent(parent_id: str) -> Iterator[None]:
+    """Permit one parent Engagement read while resolving inherited Work stages."""
+
+    token = _work_stage_parent.set(parent_id)
+    try:
+        yield
+    finally:
+        _work_stage_parent.reset(token)
+
+
 @contextmanager
 def observer_reads() -> Iterator[None]:
     """Let the Butler home worker's reads see every project's committed rows.
@@ -525,20 +541,32 @@ class ExecutionSQLScope:
         return None
 
     def _read_criteria(
-        self, projects: tuple[str, ...]
+        self, projects: tuple[str, ...], work_stage_parent: str | None = None
     ) -> tuple[LoaderCriteriaOption, ...]:
         cached = self._last_read_scope
-        if cached is not None and cached[0] == projects:
+        if work_stage_parent is None and cached is not None and cached[0] == projects:
             return cached[1]
-        criteria = tuple(
-            with_loader_criteria(mapper.class_, predicate, include_aliases=True)
-            for mapper in Base.registry.mappers
-            if (predicate := self._predicate(mapper.local_table, projects)) is not None
-        )
-        # The transaction still proves its authority before it gets here. Reuse
-        # only the SQL expressions for the exact project tuple it just proved.
-        self._last_read_scope = (projects, criteria)
-        return criteria
+        criteria = []
+        for mapper in Base.registry.mappers:
+            predicate = self._predicate(mapper.local_table, projects)
+            if predicate is None:
+                continue
+            if mapper.class_ is EntityRow and work_stage_parent is not None:
+                predicate = or_(
+                    predicate,
+                    and_(
+                        EntityRow.kind == "engagements",
+                        EntityRow.id == work_stage_parent,
+                    ),
+                )
+            criteria.append(
+                with_loader_criteria(mapper.class_, predicate, include_aliases=True)
+            )
+        compiled = tuple(criteria)
+        # Cache only the ordinary scope. The extra parent is local to one read.
+        if work_stage_parent is None:
+            self._last_read_scope = (projects, compiled)
+        return compiled
 
     def _execute(self, connection, statement, multiparams, params, options):
         if connection.info.get("execution_checking"):
@@ -653,7 +681,14 @@ class ExecutionSQLScope:
             # project criteria: they see projects created mid-turn and avoid an
             # IN list of every project on every mapper.
             if not observing:
-                statement = statement.options(*self._read_criteria(projects))
+                work_stage_parent = (
+                    _work_stage_parent.get()
+                    if connection.info.get("execution_read_only")
+                    else None
+                )
+                statement = statement.options(
+                    *self._read_criteria(projects, work_stage_parent)
+                )
         elif isinstance(statement, (Insert, Update, Delete)):
             table = statement.table
             if table.name == "runtime_chat_bindings" and not isinstance(
