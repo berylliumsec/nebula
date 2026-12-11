@@ -1385,16 +1385,18 @@ def test_product_help_finds_full_goal_instructions(tmp_path, monkeypatch):
     ensure()
     monkeypatch.setattr("nebula.v3.product_knowledge._dense_query", lambda _: None)
     matches = search_product_knowledge(
-        "Where can I read the full goal instructions and completion criteria on the Butler board?"
+        "Where can I copy the original goal instructions on the Butler board?"
     )
     assert any(
         item["heading"] == "Reading a goal on the Butler board"
         and "Full goal instructions" in str(item["text"])
+        and "Copy original goal instructions" in str(item["text"])
         and "Done when" in str(item["text"])
         for item in matches
     )
     destination = next(item for item in catalog()["destinations"] if item["id"] == "butler-mode")
     assert "full goal instructions" in destination["aliases"]
+    assert "copy original goal instructions" in destination["aliases"]
     assert open_destination({"destination_id": "butler-mode"})["client_action"] == {
         "kind": "navigate",
         "destination_id": "butler-mode",

@@ -3,7 +3,9 @@ import type { ButlerStage } from "../butlerStage";
 import { ButlerStageLabel } from "../components/ButlerStageLabel";
 import { WorkStageLabel } from "../components/WorkStageLabel";
 import type { ChatWorkStage } from "../api/types";
-import { Archive, ArrowLeft, Check, ChevronDown, ChevronRight, ExternalLink, LayoutDashboard, MoreHorizontal, Trash2 } from "lucide-react";
+import { Archive, ArrowLeft, Check, ChevronDown, ChevronRight, Copy, ExternalLink, LayoutDashboard, MoreHorizontal, Trash2 } from "lucide-react";
+import { ButlerMarkdown } from "../components/ButlerMarkdown";
+import { copySelectionText } from "../components/selection/selectionActions";
 import type { ApiClient } from "../api/client";
 import { boardElapsed } from "../api/butlerBoard";
 import { getButlerBriefIfChanged, getButlerBriefTurnsBefore, groupTurnsByStep, turnChips, type ButlerBrief, type ButlerBriefTurn } from "../api/butlerBrief";
@@ -21,6 +23,39 @@ function objectivePreview(objective: string): string {
   const prefix = characters.slice(0, OBJECTIVE_PREVIEW_LENGTH).join("");
   const lastSpace = prefix.lastIndexOf(" ");
   return `${lastSpace > prefix.length * 0.75 ? prefix.slice(0, lastSpace) : prefix}…`;
+}
+
+function GoalInstructions({ objective }: { objective: string }) {
+  const original = useRef<HTMLDetailsElement>(null);
+  const [copyResult, setCopyResult] = useState<{ source: string; message: string }>();
+
+  async function copyOriginal() {
+    setCopyResult(undefined);
+    try {
+      await copySelectionText(objective);
+      setCopyResult({ source: objective, message: "Original text copied." });
+    } catch {
+      if (original.current) original.current.open = true;
+      setCopyResult({ source: objective, message: "Select and copy the text under Original text, or try again." });
+    }
+  }
+
+  return <details className={styles.instructions}>
+    <summary>Full goal instructions <ChevronRight size={16} aria-hidden="true" /></summary>
+    <div className={styles.instructionBody}>
+      <ButlerMarkdown content={objective} objective />
+      <div className={styles.originalTools}>
+        <details ref={original} className={styles.original}>
+          <summary><ChevronRight size={14} aria-hidden="true" /> Original text</summary>
+          <pre>{objective}</pre>
+        </details>
+        <button type="button" className={styles.secondary} aria-label="Copy original goal instructions" title="Copy original goal instructions" onClick={() => void copyOriginal()}>
+          <Copy size={16} aria-hidden="true" />
+        </button>
+        <div className={styles.copyStatus} role="status">{copyResult?.source === objective ? copyResult.message : ""}</div>
+      </div>
+    </div>
+  </details>;
 }
 
 const GOAL_LIVE = new Set(["active", "running", "queued"]);
@@ -266,10 +301,7 @@ export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, asking 
         <ul className={styles.completion}>{goal.completionCriteria.map((criterion, index) => <li key={index}>{criterion}</li>)}</ul>
       </div>}
       <div className={styles.actions}>{chatActions}</div>
-      {preview !== goal.objective && <details key={sessionId} className={styles.instructions}>
-        <summary>Full goal instructions <ChevronRight size={16} aria-hidden="true" /></summary>
-        <p>{goal.objective}</p>
-      </details>}
+      {preview !== goal.objective && <GoalInstructions key={sessionId} objective={goal.objective} />}
     </section>}
 
     {brief.files.length > 0 && <div className={styles.files}>

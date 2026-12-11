@@ -970,11 +970,23 @@ test("Butler goal brief preserves the original objective on production LAN Core"
       await create(`providers/${provider.id}/capabilities/verify`, {model: "security-model", expected_revision: provider.revision});
       const runtime = {backend: "provider", provider_id: provider.id, model: "security-model"};
       const title = "Review the help center draft";
+      const sourcePath = "docs/help-center/drafts/account-setup/2026-12/accessibility-and-recovery/revision-notes-for-reviewers.md";
       const objective = [
         "Review the help center draft for clarity and completeness.",
-        "(1) Check headings. (2) Verify examples. (3) Record feedback.",
-        `Source: docs/${"long-draft-name-".repeat(35)}.md`,
-        "Keep all reviewer feedback in the shared notes.",
+        "Start with the account setup guide and check that the steps match the current screen.",
+        "Pay particular attention to first-time sign-in, account recovery, and the settings that require confirmation.",
+        "Preserve the original examples where they still work and flag each example that needs new screenshots.",
+        `Use ${sourcePath} as the reference for the review.`,
+        "Record open questions in the shared notes so the next reviewer can follow up.",
+        "Send a concise summary once all the sections have been checked.",
+      ].join(" ");
+      const structured = [
+        "# Review scope",
+        "Review the help center draft for clarity and completeness. Begin with account setup, then check recovery and notification settings.",
+        "## Review steps",
+        `1. Check the headings in \`${sourcePath}\`.\n2. Verify the examples on desktop and mobile.\n3. Record feedback in the shared notes.`,
+        "## Handoff",
+        "- Flag examples that need new screenshots.\n- Include the review ID `FR-2026-12-11-ACCOUNTS` in the summary.",
       ].join("\n\n");
       const completion_criteria = ["Every heading has been checked", "Review feedback is recorded"];
       const {session} = await create<{session: {id: string}}>("chat/goal-conversations", {...runtime,
@@ -993,36 +1005,90 @@ test("Butler goal brief preserves the original objective on production LAN Core"
       const board = page.getByRole("region", {name: "Status board"});
       await board.getByRole("button", {name: new RegExp(title)}).click();
       const overview = page.getByRole("region", {name: "Goal overview"});
-      const instructions = overview.locator("details").filter({hasText: "Full goal instructions"});
-      const summary = instructions.locator("summary");
+      const summary = overview.getByText("Full goal instructions", {exact: true});
+      const instructions = summary.locator("..");
+      const paragraphs = instructions.locator("p");
+      const original = instructions.getByText("Original text", {exact: true});
+      const raw = original.locator("..").locator("pre");
+      const copy = instructions.getByRole("button", {name: "Copy original goal instructions"});
+      const capture = async (name: string) => {
+        await summary.evaluate(element => element.scrollIntoView({block: "start"}));
+        const screenshot = testInfo.outputPath(`${name}.png`);
+        await page.screenshot({path: screenshot});
+        await testInfo.attach(name, {path: screenshot, contentType: "image/png"});
+      };
       await expect(overview.getByText("Objective preview")).toBeVisible();
-      await expect(instructions.locator("p")).toBeHidden();
+      await expect(paragraphs.first()).toBeHidden();
       await expect(overview.getByRole("list", {name: "Work in order"})).toHaveCount(0);
       await expect(overview.getByText(completion_criteria[0], {exact: true})).toBeVisible();
       await expect(overview.getByText(completion_criteria[1], {exact: true})).toBeVisible();
       if (isMobile) await summary.tap();
       else await summary.press("Enter");
-      await expect(instructions.locator("p")).toBeVisible();
-      expect(await instructions.locator("p").textContent()).toBe(objective);
+      await expect(paragraphs).toHaveCount(3);
+      await expect(paragraphs.first()).toBeVisible();
+      expect((await paragraphs.allTextContents()).join("")).toBe(objective);
+      const first = (await paragraphs.nth(0).boundingBox())!;
+      const second = (await paragraphs.nth(1).boundingBox())!;
+      expect(second.y - (first.y + first.height)).toBeGreaterThanOrEqual(8);
+      await expect(raw).toBeHidden();
       expect((await summary.boundingBox())?.height).toBeGreaterThanOrEqual(44);
+      expect((await copy.boundingBox())?.width).toBeGreaterThanOrEqual(44);
+      expect((await copy.boundingBox())?.height).toBeGreaterThanOrEqual(44);
       expect(await overview.evaluate(node => node.scrollWidth <= node.clientWidth + 1)).toBe(true);
-      const accessibility = await new AxeBuilder({page}).include('[aria-label="Goal overview"]').withTags(["wcag2a", "wcag2aa"]).analyze();
-      expect(accessibility.violations).toEqual([]);
+      await capture("legacy-instructions");
+
+      // LAN HTTP uses the copy event fallback. Record its actual clipboard payload.
+      await page.evaluate(() => window.addEventListener("copy", event => {
+        document.body.dataset.copiedGoal = event.clipboardData?.getData("text/plain");
+      }));
+      await copy.click();
+      await expect(instructions.getByRole("status")).toHaveText("Original text copied.");
+      await expect(page.locator("body")).toHaveAttribute("data-copied-goal", objective);
+      await original.click();
+      await expect(raw).toBeVisible();
+      expect(await raw.textContent()).toBe(objective);
+      await original.click();
 
       const goal = await (await api.get(route)).json() as {revision: number; objective: string};
       expect(goal.objective).toBe(objective);
       const plan = ["Check the headings", "Record feedback"];
       const changed = await coreMutation(api, "patch", route, {expected_revision: goal.revision,
-        objective: `Updated draft. ${objective}`, completion_criteria, plan, active_plan_index: 1});
+        objective: structured, completion_criteria, plan, active_plan_index: 1});
       expect(changed.ok(), await changed.text()).toBe(true);
       const work = overview.getByRole("list", {name: "Work in order"});
       await expect(work.locator('[aria-current="step"]')).toContainText(plan[1], {timeout: 25_000});
-      expect(await instructions.locator("p").textContent()).toBe(`Updated draft. ${objective}`);
+      await expect(instructions.getByRole("heading", {name: "Review scope", level: 4})).toBeVisible();
+      await expect(instructions.getByRole("heading", {name: "Review steps", level: 5})).toBeVisible();
+      await expect(instructions.locator("ol > li")).toHaveCount(3);
+      await expect(instructions.locator("ul > li")).toHaveCount(2);
+      await expect(instructions.locator("code").first()).toHaveText(sourcePath);
+      expect(await overview.evaluate(node => node.scrollWidth <= node.clientWidth + 1)).toBe(true);
+      const accessibility = await new AxeBuilder({page}).include('[aria-label="Goal overview"]').withTags(["wcag2a", "wcag2aa"]).analyze();
+      expect(accessibility.violations).toEqual([]);
+      await capture("structured-instructions");
+
+      // If the browser denies copying, the original is readable and copying is retryable.
+      await page.evaluate(() => {
+        const copyCommand = document.execCommand.bind(document);
+        document.execCommand = () => {
+          document.execCommand = copyCommand;
+          return false;
+        };
+      });
+      await copy.click();
+      await expect(instructions.getByRole("status")).toHaveText("Select and copy the text under Original text, or try again.");
+      await expect(raw).toBeVisible();
+      expect(await raw.textContent()).toBe(structured);
+      await copy.click();
+      await expect(instructions.getByRole("status")).toHaveText("Original text copied.");
+      await expect(page.locator("body")).toHaveAttribute("data-copied-goal", structured);
       await page.reload();
       await expect(work.getByRole("listitem")).toHaveCount(2);
-      await expect(overview.locator("p").filter({hasText: "Objective preview"})).toContainText("Updated draft.");
-      await expect(instructions.locator("p")).toBeHidden();
-      await testInfo.attach("goal-brief-lan", {body: JSON.stringify({origin: core.origin, bundle: entry, viewport: page.viewportSize()}), contentType: "application/json"});
+      await expect(overview.locator("p").filter({hasText: "Objective preview"})).toContainText("Review scope");
+      await expect(paragraphs.first()).toBeHidden();
+      const receipt = testInfo.outputPath("goal-brief-lan.json");
+      await writeFile(receipt, JSON.stringify({origin: core.origin, bundle: entry, viewport: page.viewportSize()}));
+      await testInfo.attach("goal-brief-lan", {path: receipt, contentType: "application/json"});
     } finally {
       await api.dispose();
     }
