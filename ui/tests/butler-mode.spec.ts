@@ -1266,6 +1266,8 @@ test("Butler coordinates selected goals and turns coordination off on production
   test.setTimeout(180_000);
   const stub = await startModelStub(Promise.resolve(), Promise.resolve());
   let core: TestCore | undefined;
+  let releaseBoardRead!: () => void;
+  const deferredBoardRead = new Promise<void>((resolve) => { releaseBoardRead = resolve; });
   await withOwnedCleanup(async () => {
     core = await startCore();
     const api = await playwrightRequest.newContext({baseURL: `${core.origin}/api/v1/`, extraHTTPHeaders: {Authorization: `Bearer ${core.token}`}});
@@ -1320,15 +1322,23 @@ test("Butler coordinates selected goals and turns coordination off on production
       let dialog = page.getByRole("dialog", {name: "Turn on coordination"});
       await expect(dialog).toContainText(titles[0]);
       await expect(dialog).toContainText(titles[1]);
+      let readWaiting = false;
+      await page.route("**/api/v1/butler/board", async route => {
+        readWaiting = true;
+        await deferredBoardRead;
+        await route.continue();
+      }, {times: 1});
       await page.route("**/api/v1/butler/coordination/*", route => route.fulfill({
         status: 503, json: {detail: "Synthetic coordination interruption"},
       }), {times: 1});
       await dialog.getByRole("button", {name: "Turn on coordination"}).click();
       await expect(board.getByRole("alert")).toContainText("Synthetic coordination interruption");
+      await expect.poll(() => readWaiting).toBe(true);
       await coordinate.click();
       await dialog.getByRole("button", {name: "Turn on coordination"}).click();
       const group = board.getByRole("region", {name: "Coordinated goals"});
       for (const title of titles) await expect(group.getByText(title, {exact: true})).toBeVisible({timeout: 30_000});
+      releaseBoardRead();
       await page.reload();
       await showBoard(page);
       await expect(group).toContainText("2 goals", {timeout: 30_000});
@@ -1350,6 +1360,7 @@ test("Butler coordinates selected goals and turns coordination off on production
       await expect(board.getByRole("button", {name: /^Idle/})).toBeVisible({timeout: 30_000});
       await expect(group).toHaveCount(0);
     } finally {
+      releaseBoardRead();
       await api.dispose();
     }
   }, [
