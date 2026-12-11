@@ -67,6 +67,28 @@ export interface BoardModelRefusal {
 
 export type ButlerBoardCounts = Record<ButlerBoardSection, number>;
 
+export interface BoardCoordinationGroup {
+  id: string;
+  project_id: string;
+  session_ids: string[];
+  members: Array<{ session_id: string; title: string; status: string }>;
+}
+
+function coordinationPath(projectId: string) {
+  return `butler/coordination/${encodeURIComponent(projectId)}`;
+}
+
+export async function startBoardCoordination(api: ApiClient, projectId: string, sessionIds: string[]) {
+  return api.request<Pick<BoardCoordinationGroup, "id" | "session_ids">>(coordinationPath(projectId), {
+    method: "POST",
+    body: JSON.stringify({ session_ids: sessionIds }),
+  });
+}
+
+export async function stopBoardCoordination(api: ApiClient, group: BoardCoordinationGroup) {
+  await api.request(`${coordinationPath(group.project_id)}/${encodeURIComponent(group.id)}`, { method: "DELETE" });
+}
+
 export interface ButlerBoard {
   /** Exact goal chats per section, across every project. */
   counts: ButlerBoardCounts;
@@ -75,6 +97,7 @@ export interface ButlerBoard {
   /** Every project with a goal chat, with exact section counts. */
   projects: Array<{ id: string; name: string; counts: ButlerBoardCounts }>;
   items: ButlerBoardItem[];
+  coordinationGroups?: BoardCoordinationGroup[];
   nextOffset?: number;
   /** A section had more chats than Core returned; the counts stay exact. */
   truncated: boolean;
@@ -174,6 +197,7 @@ interface WireBoard {
   states?: Record<Exclude<ButlerBoardState, "idle">, number> | null;
   projects?: Array<{ id: string; name: string; counts: ButlerBoardCounts }> | null;
   items: WireItem[];
+  coordination_groups?: BoardCoordinationGroup[];
   next_offset?: number | null;
   truncated: boolean;
   stages?: Array<{ label: string; counts: ButlerBoardCounts }> | null;
@@ -361,6 +385,7 @@ export async function getButlerBoardIfChanged(
       states: answer.value.states ?? undefined,
       projects: answer.value.projects ?? [],
       items: answer.value.items.map(mapItem),
+      coordinationGroups: answer.value.coordination_groups,
       nextOffset: answer.value.next_offset ?? undefined,
       truncated: answer.value.truncated,
       stages: answer.value.stages ?? [],

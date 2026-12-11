@@ -1282,6 +1282,32 @@
       "status": "supported"
     },
     {
+      "id": "butler.goal_coordination",
+      "entry_point": "Butler Board: select goals from one project, choose Coordinate, and confirm. Manage lets the operator turn coordination off.",
+      "ui_calls": [
+        "ui/src/api/butlerBoard.ts::request::\"POST\" coordinationPath(projectId)",
+        "ui/src/api/butlerBoard.ts::request::\"DELETE\" `${coordinationPath(group.project_id)}/${encodeURIComponent(group.id)}`"
+      ],
+      "core_owner": "Core project goal coordination membership and peer messaging authorization",
+      "butler": {
+        "discover": "nebula.settings.catalog",
+        "read": "nebula.help.search",
+        "change": "nebula.settings.open setting_id=butler-goal-coordination"
+      },
+      "authority": "Operator confirmation for the chosen same-project goals; model access is limited to reading the roster and sending authorized peer messages",
+      "observed_result_test": "ui/tests/butler-mode.spec.ts::Butler coordinates selected goals and turns coordination off on production LAN Core",
+      "result": "Core reports the coordination group and its members after refresh, and removes the group when coordination is turned off.",
+      "status": "device_handoff",
+      "handoff": {
+        "owner": "requesting_browser",
+        "observed_result": "opened",
+        "boundary": "operator_authority",
+        "operation": "nebula.settings.open",
+        "target_id": "butler-goal-coordination",
+        "reason": "The operator confirms the specific goals that receive group messaging access."
+      }
+    },
+    {
       "id": "mission.lifecycle",
       "entry_point": "Missions: create, read, guide, stop or retry selected-project work using an advertised runtime",
       "ui_calls": [
@@ -3873,11 +3899,19 @@
       "count": 2
     },
     {
+      "key": "ui/src/api/butlerBoard.ts::request::\"DELETE\" `${coordinationPath(group.project_id)}/${encodeURIComponent(group.id)}`",
+      "count": 1
+    },
+    {
       "key": "ui/src/api/butlerBoard.ts::request::\"DELETE\" `chat-sessions/${encodeURIComponent(sessionId)}`",
       "count": 1
     },
     {
       "key": "ui/src/api/butlerBoard.ts::request::\"POST\" `engagements/${encodeURIComponent(request.project.id)}/work/${encodeURIComponent(request.id)}/updates`",
+      "count": 1
+    },
+    {
+      "key": "ui/src/api/butlerBoard.ts::request::\"POST\" coordinationPath(projectId)",
       "count": 1
     },
     {

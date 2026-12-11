@@ -8,6 +8,7 @@ import { Timestamp } from "../components/Timestamp";
 import { ButlerStageLabel } from "../components/ButlerStageLabel";
 import { WorkStageLabel } from "../components/WorkStageLabel";
 import { ALL_PROJECTS, NO_STAGE_FILTER, parseStageFilter, stageFilterActive, stageFilterOptions, stageFilterSummary, toggleStageFilter, type BoardStageFilter, SECTION_LABEL, VIEW_SECTION_LABEL, holdAllActive, holdBoardChats, isHoldable, releaseBoardHolds, releaseSummary, type BoardViewSection, type PlacedHold, boardElapsed, boardSectionOpen, boardStatusLabel, cancelProposedGoalChat, removeBoardChats, type BoardChatRemoval, isResumableIdle, listActiveGoals, listResumableIdle, resumeIdleGoals, goalChatProposalFromReceipt, parseBoardSectionState, sectionOfGoalStatus, startProposedGoalChat, toggleBoardSection, type BoardSectionOpenState, type GoalChatProposal, getButlerBoardIfChanged, groupButlerBoard, operatorActionCheckLabel, resolveOperatorAction, type OperatorActionOutcome, type OperatorActionRequest, listButlerThreadsIfChanged, type ButlerBoard, type ButlerBoardGroup, type ButlerBoardGrouping, type ButlerBoardItem, type ButlerBoardSectionGroup, type ButlerThread } from "../api/butlerBoard";
+import { startBoardCoordination, stopBoardCoordination, type BoardCoordinationGroup } from "../api/butlerBoard";
 import type { ChatStreamEvent, PersistedChatMessage } from "../api/types";
 import { ButlerLiveWorkBlock, ButlerSavedWorkBlock, butlerAnswerText, butlerLiveWork, type ButlerLiveWork } from "../components/ButlerWork";
 import { activityFromEvent, activityFromPendingTurn, type ThreadActivity } from "./butlerThreadActivity";
@@ -203,6 +204,10 @@ export function ButlerModePage() {
   const [resumeRun, setResumeRun] = useState<{ done: number; total: number }>();
   const [resumeSummary, setResumeSummary] = useState<{ text: string; failed: boolean }>();
   // Bulk runtime change: the panel, the running batch and its last result.
+  const coordinationWrite = useRef(0);
+  const [coordinationBusy, setCoordinationBusy] = useState(false);
+  const [coordinationError, setCoordinationError] = useState("");
+  const [collapsedCoordination, setCollapsedCoordination] = useState<Set<string>>(new Set());
   const [runtimeOpen, setRuntimeOpen] = useState(false);
   const [runtimeRun, setRuntimeRun] = useState<{ done: number; total: number; undo: boolean }>();
   const runtimeStop = useRef(false);
@@ -305,7 +310,9 @@ export function ButlerModePage() {
       signal: controller.signal,
       read: async (signal) => {
         try {
+          const write = coordinationWrite.current;
           const answer = await getButlerBoardIfChanged(api, { q: query, stages }, boardEtag.current, signal);
+          if (signal.aborted || write !== coordinationWrite.current) return "idle";
           setBoardError("");
           if (!answer) return "idle";
           boardEtag.current = answer.etag;
@@ -1413,12 +1420,122 @@ export function ButlerModePage() {
   const selectedResumable = selectedItems.filter(isResumableIdle);
   const selectedHoldable = selectedItems.filter(isHoldable);
   const selectedHeld = selectedItems.filter((item) => Boolean(item.hold));
-  const selectionBusy = selectingActive || Boolean(resumeRun) || holdBusy || Boolean(removeRun) || Boolean(runtimeRun);
+  const selectionBusy = coordinationBusy || selectingActive || Boolean(resumeRun) || holdBusy || Boolean(removeRun) || Boolean(runtimeRun);
   const profileName = useCallback((kind: "provider" | "harness", id?: string) => id ? (kind === "harness" ? harnesses : providers).find((profile) => profile.id === id)?.name : undefined, [harnesses, providers]);
   const card = (item: ButlerBoardItem) => <BoardCard key={item.sessionId} item={item} clock={clock} expanded={expanded === item.sessionId} approval={approval} deciding={deciding === item.sessionId} note={actionNote[item.sessionId]} onToggle={() => openBrief(item.sessionId)} onDecide={(decision) => void decide(item, decision)} onStop={() => void stopChat(item)} onAsk={() => askAbout(item)} asking={about.some((entry) => entry.sessionId === item.sessionId)} onOpen={() => openPopup(item.sessionId, item.title, item.project.id)} showProject={grouping !== "project"} selectable selected={selected.has(item.sessionId)} selectDisabled={selectionBusy} onSelect={() => toggleSelected(item)} onRelease={() => releaseItems([item])} onPriority={(high) => void setPriority(item, high)} releaseDisabled={holdBusy} profileName={profileName} />;
+  const coordinationGroups = board?.coordinationGroups ?? [];
+  const coordinated = new Set(coordinationGroups.flatMap((group) => group.members.map((member) => member.session_id)));
+  const coordinatedSections = new Map(searchedItems.filter((item) => coordinated.has(item.sessionId))
+    .map((item) => [item.sessionId, item.hold ? "held" : item.section]));
+  const ordinarySectionCount = (groupKey: string, entry: ButlerBoardSectionGroup) => {
+    const grouped = coordinationGroups
+      .filter((group) => groupKey === ALL_PROJECTS || group.project_id === groupKey)
+      .flatMap((group) => group.members)
+      .filter((member) => (coordinatedSections.get(member.session_id) ?? sectionOfGoalStatus(member.status)) === entry.section);
+    return Math.max(0, entry.count - grouped.length);
+  };
+  const coordinationProject = selectedItems[0]?.project;
+  const canCoordinate = selectedItems.length >= 2 && selectedItems.length <= 50
+    && selectedItems.every((item) => item.project.id === coordinationProject?.id
+      && !coordinated.has(item.sessionId)
+      && ["running", "paused", "blocked"].includes(item.goal?.status ?? ""));
+
+  const changeCoordination = async (group?: BoardCoordinationGroup) => {
+    if (!api || coordinationBusy || (!group && (!canCoordinate || !coordinationProject))) return;
+    if (group && !await confirm({
+      title: "Manage coordination",
+      message: <>Coordination is on for these goals.<ul className={styles.coordinationReview}>
+        {group.members.map((member) => <li key={member.session_id}>{member.title}</li>)}
+      </ul></>,
+      confirmLabel: "Turn off coordination",
+      cancelLabel: "Done",
+    })) return;
+    const approved = await confirm(group ? {
+      title: "Turn off coordination?",
+      message: "These goals will return to their usual sections on the board. Their work can continue.",
+      confirmLabel: "Turn off coordination",
+    } : {
+      title: "Turn on coordination",
+      message: <>These goals from {coordinationProject?.name} can message each other while coordination is on.
+        <ul className={styles.coordinationReview}>
+          {selectedItems.map((item) => <li key={item.sessionId}>{item.title}</li>)}
+        </ul>
+      </>,
+      confirmLabel: "Turn on coordination",
+    });
+    if (!approved) return;
+    setCoordinationBusy(true);
+    setCoordinationError("");
+    try {
+      if (group) {
+        await stopBoardCoordination(api, group);
+        coordinationWrite.current++;
+        setBoard((current) => current && {
+          ...current, coordinationGroups: current.coordinationGroups?.filter((entry) => entry.id !== group.id),
+        });
+      } else if (coordinationProject) {
+        const saved = await startBoardCoordination(api, coordinationProject.id, selectedItems.map((item) => item.sessionId));
+        coordinationWrite.current++;
+        setBoard((current) => {
+          if (!current) return current;
+          const matchingItems = current.items.filter((item) => saved.session_ids.includes(item.sessionId));
+          if (!matchingItems.length) return current;
+          const created = {
+            ...saved,
+            project_id: coordinationProject.id,
+            members: matchingItems.map((item) => ({
+              session_id: item.sessionId, title: item.title, status: item.goal?.status ?? item.section,
+            })),
+          };
+          return {
+            ...current,
+            coordinationGroups: [...(current.coordinationGroups ?? []).filter((entry) => entry.id !== saved.id), created],
+          };
+        });
+        clearSelected();
+      }
+      refreshBoard();
+    } catch (caught) {
+      setCoordinationError(caught instanceof Error ? caught.message : "Core could not update coordination.");
+      refreshBoard();
+    } finally {
+      setCoordinationBusy(false);
+    }
+  };
+
+  const coordinationView = (projectKey: string) => coordinationGroups
+    .filter((group) => projectKey === ALL_PROJECTS || group.project_id === projectKey)
+    .map((group) => {
+      const hasAttention = searchedItems.some((item) => group.session_ids.includes(item.sessionId) && item.state === "waiting");
+      const open = hasAttention || !collapsedCoordination.has(group.id);
+      return <section className={styles.coordinationGroup} key={group.id} aria-label="Coordinated goals">
+        <div className={styles.coordinationHead}>
+          <button type="button" className={styles.groupHead} aria-expanded={open} disabled={hasAttention} onClick={() => setCollapsedCoordination((current) => {
+            const next = new Set(current);
+            if (next.has(group.id)) next.delete(group.id);
+            else next.add(group.id);
+            return next;
+          })}>
+            {open ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
+            <span className={styles.groupLabel}>Coordinated goals</span>
+            <span className={styles.muted}>{group.members.length} goals</span>
+            <span className={styles.coordinationOn}>On</span>
+          </button>
+          <button type="button" className={styles.secondary} aria-label="Manage coordination" disabled={coordinationBusy} onClick={() => void changeCoordination(group)}>Manage</button>
+        </div>
+        {open && <div className={styles.cards}>{group.members.map((member) => {
+          const item = searchedItems.find((candidate) => candidate.sessionId === member.session_id);
+          return item ? card(item) : <button key={member.session_id} type="button" className={styles.coordinationMember} onClick={() => openBrief(member.session_id)}>
+            <strong>{member.title}</strong><span className={styles.muted}>{member.status}</span>
+          </button>;
+        })}</div>}
+      </section>;
+    });
   // One section of a project (or of every project, grouped by status): Completed starts collapsed.
   const sectionView = (group: ButlerBoardGroup, entry: ButlerBoardSectionGroup) => {
     const open = boardSectionOpen(sectionOpen, group.key, entry.section);
+    const ordinaryItems = entry.items.filter((item) => !coordinated.has(item.sessionId));
+    const count = ordinarySectionCount(group.key, entry);
     const page = entry.section === "completed" ? completed[group.key] : undefined;
     const groupSelected = [...selected.values()].filter((item) => (entry.section === "held" ? Boolean(item.hold) : item.section === entry.section && !item.hold) && (group.key === ALL_PROJECTS || item.project.id === group.key)).length;
     const hold = entry.section === "held" ? entry.items.find((item) => item.hold)?.hold : undefined;
@@ -1428,7 +1545,7 @@ export function ButlerModePage() {
           {open ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
           <i className={styles.sectionDot} data-section={entry.section} aria-hidden="true" />
           <span className={styles.sectionLabel}>{VIEW_SECTION_LABEL[entry.section]}</span>
-          <span className={styles.muted}>{entry.count.toLocaleString()}</span>
+          <span className={styles.muted}>{count.toLocaleString()}</span>
           {groupSelected > 0 && <span className={styles.muted}>· {groupSelected.toLocaleString()} selected</span>}
           {hold && <span className={styles.muted}>· {hold.reason} · {boardElapsed(hold.createdAt, clock) ?? "just now"}</span>}
         </button>
@@ -1448,7 +1565,7 @@ export function ButlerModePage() {
         })()}
       </div>
       {open && <>
-        {entry.items.length > 0 && <div className={styles.cards}>{entry.items.map(card)}</div>}
+        {ordinaryItems.length > 0 && <div className={styles.cards}>{ordinaryItems.map(card)}</div>}
         {page?.error && <div className={styles.error} role="alert">{page.error} <button type="button" className={styles.link} onClick={() => void loadCompleted(group.key, page.items.length, coreCompleted(group.key))}>Retry</button></div>}
         {page?.loading && <p className={styles.muted}>Loading completed goal chats…</p>}
         {page?.nextOffset !== undefined && !page.loading && <button type="button" className={styles.link} onClick={() => void loadCompleted(group.key, page.nextOffset!, coreCompleted(group.key))}>Show more completed</button>}
@@ -1518,13 +1635,16 @@ export function ButlerModePage() {
     })()}
     {!resumeRun && resumeSummary && <p className={styles.resumeStatus} role="status" data-failed={resumeSummary.failed ? "true" : undefined}>{resumeSummary.text} <button type="button" className={styles.link} onClick={() => setResumeSummary(undefined)}>Dismiss</button></p>}
     {board && searching && groups.length > 0 && <p className={styles.searchCount} role="status">{matchedChats} {matchedChats === 1 ? "goal chat" : "goal chats"} in {matchedProjects} {matchedProjects === 1 ? "project" : "projects"} match{search !== query ? " · searching Core…" : ""}</p>}
+    {coordinationError && <p className={styles.error} role="alert">{coordinationError} Select Coordinate or Manage again to retry.</p>}
     {boardError && <div className={styles.error} role="alert">{boardError} The board retries on its own.</div>}
     {!board && !boardError && <p className={styles.muted}>Reading every project's goal chats…</p>}
     {board && filteringStages && <p className={styles.searchCount} role="status">Showing stage {stageFilterSummary(stageFilter)} · {stageTotal.toLocaleString()} {stageTotal === 1 ? "goal chat" : "goal chats"}. Hold and Resume act only on these. <button type="button" className={styles.link} onClick={() => setStageFilter(NO_STAGE_FILTER)}>Show all stages</button></p>}
     {board && groups.length === 0 && <p className={styles.empty}>{searching ? `No goal chats match “${search.trim()}”${filteringStages ? ` in stage ${stageFilterSummary(stageFilter)}` : ""}.` : filteringStages ? `No goal chats in stage ${stageFilterSummary(stageFilter)}.` : "No goal chats yet."}</p>}
     {groups.map((group) => {
       const sections = group.sections.filter((entry) => entry.count > 0 || entry.items.length > 0);
-      if (group.label === undefined) return <div key={group.key} className={styles.group}>{sections.map((entry) => sectionView(group, entry))}</div>;
+      const ordinarySections = sections.filter((entry) => ordinarySectionCount(group.key, entry) > 0
+        || entry.items.some((item) => !coordinated.has(item.sessionId)));
+      if (group.label === undefined) return <div key={group.key} className={styles.group}>{coordinationView(group.key)}{ordinarySections.map((entry) => sectionView(group, entry))}</div>;
       const open = !collapsed.has(group.key);
       return <div key={group.key} className={styles.group} data-project={group.key}>
         <button type="button" className={styles.groupHead} aria-expanded={open} onClick={() => toggleGroup(group.key)}>
@@ -1535,11 +1655,15 @@ export function ButlerModePage() {
             {sections.map((entry) => <span key={entry.section} data-section={entry.section}><i className={styles.sectionDot} data-section={entry.section} aria-hidden="true" />{entry.count.toLocaleString()} {VIEW_SECTION_LABEL[entry.section].toLowerCase()}</span>)}
           </span>
         </button>
-        {open && sections.map((entry) => sectionView(group, entry))}
+        {open && coordinationView(group.key)}
+        {open && ordinarySections.map((entry) => sectionView(group, entry))}
       </div>;
     })}
     {selected.size > 0 && <div className={styles.selectionBar} role="region" aria-label="Selected goal chats">
       <span className={styles.selectionCount}>{selected.size.toLocaleString()} selected</span>
+      {canCoordinate && <button type="button" className={styles.primary} disabled={selectionBusy} onClick={() => void changeCoordination()}>
+        {coordinationBusy ? "Saving…" : "Coordinate"}
+      </button>}
       <button type="button" className={styles.link} disabled={selectionBusy} onClick={clearSelected}>Clear</button>
       <button type="button" className={styles.secondary} disabled={selectionBusy} onClick={askAboutSelected}>
         Ask Butler

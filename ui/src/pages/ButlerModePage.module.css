@@ -1489,3 +1489,54 @@ a.sheetRow { text-decoration: none; }
 .selectionBar { flex-wrap: wrap; justify-content: center; row-gap: 6px; border-radius: 26px; }
 .selectionBar > button { white-space: nowrap; }
 .mode[data-compact="true"] .selectionBar { gap: 8px; border-radius: var(--radius-panel); }
+
+.coordinationGroup {
+  display: grid;
+  gap: 8px;
+  padding: 8px;
+  border: 1px solid var(--blue);
+  border-radius: var(--radius-panel);
+  background: var(--surface);
+}
+
+.coordinationHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+}
+
+.coordinationHead > button {
+  min-height: var(--touch-target);
+}
+
+.coordinationHead .groupHead {
+  width: auto;
+  flex: 1 1 auto;
+}
+
+.coordinationOn {
+  color: var(--green);
+  font-size: var(--type-secondary);
+}
+
+.coordinationMember {
+  display: grid;
+  gap: 4px;
+  min-height: var(--touch-target);
+  padding: 8px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-control);
+  background: var(--canvas);
+  color: var(--text);
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.coordinationReview {
+  max-height: 36vh;
+  overflow: auto;
+  padding-inline-start: 18px;
+  overflow-wrap: anywhere;
+}

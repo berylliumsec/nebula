@@ -124,6 +124,15 @@ export const settingCatalog: SettingCatalogEntry[] = [
     keywords: ["butler", "butler board", "bulk runtime", "change runtime", "switch runtime", "switch model", "change model", "bulk model change", "harness to provider", "provider to harness", "switch agent", "change agent", "reasoning effort", "effort", "several chats", "many chats", "multi-select", "undo runtime"],
   },
   {
+    id: "settings.butler-goal-coordination",
+    label: "Coordinate goal chats",
+    description: "On the Butler Board, select two or more goal chats from the same project and choose Coordinate. Their agents can message each other and see a read-only goal roster. Open Manage to turn coordination off.",
+    category: "Automation",
+    scope: "Workspace",
+    target: "butler-board",
+    keywords: ["butler board", "goal coordination", "coordinate goals", "coordination group", "agent messaging", "goal roster", "peer handoff"],
+  },
+  {
     id: "settings.butler-ask-goals",
     label: "Ask Butler about several goals",
     description: "On the Butler Board, select goal chats or use Select all active across projects. Choose Ask Butler to attach the selection to one question. Ask Butler about this in a brief attaches that goal. Goals from several projects start one thread in each project and show their replies in one Combined answer.",

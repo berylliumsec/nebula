@@ -22,3 +22,10 @@ describe("asking Butler about several goals", () => {
     expect(guide).toContain("Combined answer with sections for every project");
   });
 });
+
+it("opens the Butler Board for goal coordination", () => {
+  const entry = settingToOpen("Open Coordinate goal chats");
+  expect(entry?.id).toBe("settings.butler-goal-coordination");
+  expect(entry?.target).toBe("butler-board");
+  expect(destinationToOpen("show me goal coordination")?.id).toBe("butler-mode");
+});

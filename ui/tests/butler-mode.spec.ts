@@ -1261,3 +1261,99 @@ test("Butler edits a previous message and resends it on production LAN Core", as
     {name: "Butler message edit Core", dispose: async () => { if (core) await stopCore(core); }},
   ]);
 });
+
+test("Butler coordinates selected goals and turns coordination off on production LAN Core", async ({page, isMobile}, testInfo) => {
+  test.setTimeout(180_000);
+  const stub = await startModelStub(Promise.resolve(), Promise.resolve());
+  let core: TestCore | undefined;
+  await withOwnedCleanup(async () => {
+    core = await startCore();
+    const api = await playwrightRequest.newContext({baseURL: `${core.origin}/api/v1/`, extraHTTPHeaders: {Authorization: `Bearer ${core.token}`}});
+    try {
+      await waitForCoreApi(api, 90_000);
+      const create = async <T,>(route: string, data: object): Promise<T> => {
+        const response = await coreMutation(api, "post", route, data);
+        expect(response.ok(), await response.text()).toBe(true);
+        return await response.json() as T;
+      };
+      const project = await create<{id: string}>("engagements", {name: "Welcome flow", status: "active"});
+      const provider = await create<{id: string; revision: number}>("providers", {
+        name: "Coordination fixture", provider_type: "vllm", endpoint: `${stub.origin}/v1`, enabled: true,
+        is_local: true, model_allowlist: ["security-model"], metadata: {default_model: "security-model"},
+      });
+      await create(`providers/${provider.id}/capabilities/verify`, {model: "security-model", expected_revision: provider.revision});
+      const titles = ["Review welcome copy", "Check keyboard focus"];
+      for (const title of titles) {
+        const {session} = await create<{session: {id: string}}>("chat/goal-conversations", {
+          backend: "provider", provider_id: provider.id, model: "security-model", engagement_id: project.id,
+          title, objective: title, completion_criteria: ["Record findings"], step_budget: 2,
+        });
+        const route = `chat/sessions/${session.id}/goal`;
+        const goal = await (await api.get(route)).json() as {revision: number};
+        await create(`${route}/actions`, {action: "start", expected_revision: goal.revision});
+        await expect.poll(async () => {
+          const latest = await (await api.get(route)).json() as {revision: number; status: string};
+          if (latest.status === "running") {
+            await coreMutation(api, "post", `${route}/actions`, {action: "pause", expected_revision: latest.revision});
+          }
+          return latest.status;
+        }, {timeout: 45_000}).toBe("paused");
+      }
+
+      const build = await (await page.request.get(`${core.origin}/web-build.json`)).json() as {assets: Record<string, string>};
+      const entry = Object.keys(build.assets).find(asset => /^assets\/index-.+\.js$/.test(asset));
+      expect(entry).toBeTruthy();
+      expect(createHash("sha256").update(await (await page.request.get(`${core.origin}/${entry}`)).body()).digest("hex")).toBe(build.assets[entry!]);
+      await testInfo.attach("LAN build", {body: JSON.stringify({origin: core.origin, digest: build.assets[entry!]}), contentType: "application/json"});
+
+      await page.addInitScript(id => localStorage.setItem("nebula.engagement", id), project.id);
+      await pairBrowser(page, core, "Coordination browser");
+      await page.goto(`${core.origin}/butler?project=${project.id}`);
+      await showBoard(page);
+      const board = page.getByRole("region", {name: "Status board"});
+      const idle = board.getByRole("button", {name: /^Idle/});
+      if (await idle.getAttribute("aria-expanded") === "false") await idle.click();
+      for (const title of titles) await board.getByRole("checkbox", {name: `Select ${title}`, exact: true}).check({timeout: 30_000});
+      const coordinate = board.getByRole("button", {name: "Coordinate", exact: true});
+      if (isMobile) await coordinate.tap();
+      else await coordinate.press("Enter");
+      let dialog = page.getByRole("dialog", {name: "Turn on coordination"});
+      await expect(dialog).toContainText(titles[0]);
+      await expect(dialog).toContainText(titles[1]);
+      await page.route("**/api/v1/butler/coordination/*", route => route.fulfill({
+        status: 503, json: {detail: "Synthetic coordination interruption"},
+      }), {times: 1});
+      await dialog.getByRole("button", {name: "Turn on coordination"}).click();
+      await expect(board.getByRole("alert")).toContainText("Synthetic coordination interruption");
+      await coordinate.click();
+      await dialog.getByRole("button", {name: "Turn on coordination"}).click();
+      const group = board.getByRole("region", {name: "Coordinated goals"});
+      for (const title of titles) await expect(group.getByText(title, {exact: true})).toBeVisible({timeout: 30_000});
+      await page.reload();
+      await showBoard(page);
+      await expect(group).toContainText("2 goals", {timeout: 30_000});
+      const toggle = group.getByRole("button", {name: /^Coordinated goals/});
+      expect((await toggle.boundingBox())?.height).toBeGreaterThanOrEqual(44);
+      await toggle.click();
+      await expect(toggle).toHaveAttribute("aria-expanded", "false");
+      await toggle.click();
+      expect(await board.evaluate(element => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
+      const violations = await new AxeBuilder({page}).include('[aria-label="Coordinated goals"]').analyze();
+      expect(violations.violations).toEqual([]);
+      await group.getByRole("button", {name: "Manage coordination"}).click();
+      await page.getByRole("dialog", {name: "Manage coordination"}).getByRole("button", {name: "Turn off coordination"}).click();
+      dialog = page.getByRole("dialog", {name: "Turn off coordination?"});
+      await dialog.getByRole("button", {name: "Turn off coordination"}).click();
+      await expect(group).toHaveCount(0, {timeout: 30_000});
+      await page.reload();
+      await showBoard(page);
+      await expect(board.getByRole("button", {name: /^Idle/})).toBeVisible({timeout: 30_000});
+      await expect(group).toHaveCount(0);
+    } finally {
+      await api.dispose();
+    }
+  }, [
+    {name: "coordination LAN Core", dispose: async () => { if (core) await stopCore(core); }},
+    {name: "coordination mock model", dispose: () => new Promise<void>((resolve, reject) => stub.server.close(error => error ? reject(error) : resolve()))},
+  ]);
+});
