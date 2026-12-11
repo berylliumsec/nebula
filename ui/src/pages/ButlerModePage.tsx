@@ -1362,21 +1362,22 @@ export function ButlerModePage() {
     setTrayUndo(undefined);
     if (openThreadId) openThread(undefined);
     setPendingSend({ prompt });
-    const started: { project: { id: string; name: string }; sessionId: string; goals: ButlerBoardItem[]; runtime: Extract<ReturnType<typeof butlerThreadRuntime>, { ok: true }> }[] = [];
-    const failed: { project: { id: string; name: string }; goals: ButlerBoardItem[]; error: string }[] = [];
     try {
-      for (const group of askTrayProjects(sentAbout)) {
+      // Reserve independently, then link the successful threads in selection order.
+      const reservations = await Promise.all(askTrayProjects(sentAbout).map(async ({ project, items: goals }) => {
         try {
-          const current = await api.getControlAssistantSession(group.project.id);
+          const current = await api.getControlAssistantSession(project.id);
           const runtime = await readThreadRuntime(current?.id);
-          if (!runtime.ok) { failed.push({ project: group.project, goals: group.items, error: runtime.error }); continue; }
-          const sessionId = (await api.getOrCreateControlAssistantSession(butlerThreadReservation(group.project.id, runtime, title))).id;
-          started.push({ project: group.project, sessionId, goals: group.items, runtime });
+          if (!runtime.ok) return { ok: false as const, project, goals, error: runtime.error };
+          const sessionId = (await api.getOrCreateControlAssistantSession(butlerThreadReservation(project.id, runtime, title))).id;
+          return { ok: true as const, project, goals, sessionId, runtime };
         } catch (caught) {
           void logCaughtDiagnostic("interface.butler_mode.thread_start_failed", "Butler mode could not start one project's thread for a multi-project question.", caught, "butler_mode");
-          failed.push({ project: group.project, goals: group.items, error: caught instanceof Error ? caught.message : "Core could not start the thread." });
+          return { ok: false as const, project, goals, error: caught instanceof Error ? caught.message : "Core could not start the thread." };
         }
-      }
+      }));
+      const started = reservations.filter((entry) => entry.ok);
+      const failed = reservations.filter((entry) => !entry.ok);
       if (started.length) {
         if (sentDrafts.length) drafts?.consumeButlerDrafts(sentDrafts);
         const now = new Date().toISOString();
@@ -1393,6 +1394,7 @@ export function ButlerModePage() {
       }
       if (failed.length) {
         // Only the projects that could not start go back in the box, so a retry asks just those.
+        if (failed.length === 1) setNewThreadProject(failed[0].project.id);
         setAbout((current) => [...failed.flatMap((entry) => entry.goals), ...current.filter((item) => !failed.some((entry) => entry.goals.some((goal) => goal.sessionId === item.sessionId)))]);
         setDraft((typed) => typed.trim() ? `${prompt}\n\n${typed}` : prompt);
         const names = failed.map((entry) => entry.project.name).join(", ");

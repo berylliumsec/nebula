@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import asdict
-import time
 
 from fastapi import HTTPException
 from pydantic import ValidationError
@@ -30,11 +29,10 @@ def register_host_pressure(rpc, runtime_id, coordination, gate):
                 raise LeaseLost(
                     "Host pressure requires this worker's exact project grant"
                 )
-            async with coordination.fenced(lease):
-                pass
+            await coordination.confirm_observation_lease(lease)
             sample = await gate.snapshot()
-            async with coordination.fenced(lease):
-                return {"lease": asdict(lease), "sample": asdict(sample)}
+            await coordination.confirm_observation_lease(lease)
+            return {"lease": asdict(lease), "sample": asdict(sample)}
         except (ValueError, ValidationError, CoordinationConflict):
             raise HTTPException(
                 403, "Host pressure is unavailable for this project grant"
@@ -49,7 +47,6 @@ class RemoteHostLoadGate(HostLoadGate):
         self.client = client
         self._cached_sample = None
         self._cached_lease = None
-        self._cached_at = 0.0
         self._observation: asyncio.Future | None = None
         self._observation_lease = None
 
@@ -59,7 +56,13 @@ class RemoteHostLoadGate(HostLoadGate):
             raise LeaseLost(
                 "Host pressure requires the current project execution context"
             )
-        if self._cached_lease == lease and time.monotonic() - self._cached_at < 1:
+        # The local IPC peer samples on this host's monotonic clock. Receiving
+        # a cached sample does not restart its freshness window.
+        if (
+            self._cached_lease == lease
+            and self._cached_sample is not None
+            and self.monitor.seconds_until_refresh(self._cached_sample)
+        ):
             return self._cached_sample
         # One host observation is in flight at a time, and every caller waiting
         # for it shares its outcome. While the host is being replaced, callers
@@ -88,5 +91,4 @@ class RemoteHostLoadGate(HostLoadGate):
         except (KeyError, TypeError):
             raise RuntimeIpcError("Invalid host pressure observation") from None
         self._cached_sample, self._cached_lease = sample, lease
-        self._cached_at = time.monotonic()
         return sample

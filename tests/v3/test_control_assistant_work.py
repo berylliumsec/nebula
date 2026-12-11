@@ -17,7 +17,7 @@ from nebula.v3.chat import (
     ChatHistoryConflict,
     ChatRequestMessage,
 )
-from nebula.v3.butler_capabilities import BUTLER_TOOL_NAMES
+from nebula.v3.butler_capabilities import BUTLER_TOOL_NAMES, ButlerCapabilities
 from nebula.v3.control_assistant_work import (
     START_MISSION_SCHEMA,
     WORK_TOOLS,
@@ -69,6 +69,7 @@ from nebula.v3.providers import (
 )
 from nebula.v3.storage import NebulaStore, NotFoundError
 from nebula.v3.tool_results import MAX_EXCERPT_BYTES, model_result_bytes
+from nebula.v3.tools import ToolInvocation
 from nebula.v3.work import WorkCreate, WorkService
 from tests.v3.test_harnesses import FakeAdapter
 
@@ -95,10 +96,18 @@ def _app(tmp_path):
 
 
 async def test_work_tools_are_bound_to_control_assistant_and_not_ordinary_chat(
-    tmp_path,
+    tmp_path, monkeypatch,
 ):
     store, app, runtime = _app(tmp_path)
     project = await store.create(Engagement(name="Selected"))
+    create = ButlerCapabilities.create
+    built = []
+
+    async def create_for_turn(*args, **kwargs):
+        built.append(args[2])
+        return await create(*args, **kwargs)
+
+    monkeypatch.setattr(ButlerCapabilities, "create", create_for_turn)
     common = dict(
         engagement_id=project.id,
         turn_id="turn",
@@ -112,6 +121,34 @@ async def test_work_tools_are_bound_to_control_assistant_and_not_ordinary_chat(
     assert not expected.intersection(ordinary.specs)
     assert expected.issubset(control.specs)
     assert "nebula.work.manage" not in control.specs
+    assert built == []
+
+    async def call(action, arguments):
+        name = f"nebula.capabilities.{action}"
+        broker = control.broker.broker
+        return (
+            await broker.registry.get(name).execute(
+                ToolInvocation(
+                    engagement_id=project.id,
+                    run_id="turn",
+                    workspace=control.workspace,
+                    tool_name=name,
+                    arguments=arguments,
+                ),
+                broker.runner,
+            )
+        ).output
+
+    search, described = await asyncio.gather(
+        call("search", {}),
+        call("describe", {"operation": "nebula.help.project_context"}),
+    )
+    assert search["categories"]
+    assert described["invoke_with"] == "nebula.capabilities.read"
+    read = await call("read", {"operation": described["operation"], "arguments": {}})
+    assert read["project_id"] == project.id
+    assert read["project_name"] == "Selected"
+    assert built == [project.id]
     assert (await app.state.control_assistant_work.catalog(project.id))[
         "scope"
     ].startswith("selected project")

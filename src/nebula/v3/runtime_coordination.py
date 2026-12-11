@@ -944,6 +944,37 @@ class RuntimeCoordination:
             await session.flush()
             await self._check(session, lease, lock=False)
 
+    async def confirm_observation_lease(self, lease: ProjectLease) -> None:
+        """Check a live exact grant in one read, for observations without effects."""
+        now = self._clock_ms_expression()
+        statement = (
+            select(ProjectOwnershipRow.project_id)
+            .join(
+                RuntimeInstanceRow,
+                RuntimeInstanceRow.id == ProjectOwnershipRow.runtime_id,
+            )
+            .outerjoin(
+                RuntimeProcessRow,
+                RuntimeProcessRow.runtime_id == RuntimeInstanceRow.id,
+            )
+            .where(
+                ProjectOwnershipRow.project_id == lease.project_id,
+                ProjectOwnershipRow.runtime_id == lease.runtime_id,
+                ProjectOwnershipRow.fencing_token == lease.fencing_token,
+                ProjectOwnershipRow.lease_expires_at_ms > now,
+                RuntimeInstanceRow.role == "execution",
+                RuntimeInstanceRow.lease_expires_at_ms > now,
+                or_(
+                    RuntimeProcessRow.runtime_id.is_(None),
+                    RuntimeProcessRow.state == "ready",
+                ),
+            )
+        )
+        with self.database.read_only():
+            async with self.database.session() as session:
+                if await session.scalar(statement) is None:
+                    raise LeaseLost("project ownership changed or expired")
+
     async def submit(
         self,
         *,
