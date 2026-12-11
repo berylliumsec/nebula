@@ -320,13 +320,12 @@ export const guideCatalog: GuideDefinition[] = [
     keywords: "tool assistance suggestion next step notes follow-up sparkles results",
     steps: [
       {
-        title: "Turn on tool assistance",
+        title: "Turn on Tool follow-up",
         body: [
-          "Open Chat tools on a desktop or Conversation actions on a phone, then choose Tool assistance. After a command finishes, Suggest next steps proposes a follow-up action you review before it runs, and Take notes drafts a project note from the result. Both are off until you tick them.",
+          "In Settings → Automation → Tool follow-up, choose an analysis runtime, then switch on Take notes or Suggest next steps and save. Suggestions are reviewed below the selected result in Activity or Missions. Saved notes appear in Project Notes.",
         ],
-        route: context => workbench(context, { view: "chat" }),
-        target: "tool-assistance",
-        action: "open-chat-tools",
+        route: () => "/settings#post-tool-assistant-settings",
+        target: "post-tool-assistant-settings",
         requiresProject: true,
       },
       {

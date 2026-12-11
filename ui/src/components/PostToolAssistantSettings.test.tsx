@@ -93,7 +93,7 @@ describe("PostToolAssistantSettings", () => {
     const runtime = await screen.findByRole("combobox", { name: "Tool follow-up runtime" });
     await user.selectOptions(runtime, "harness:harness-1");
     await user.type(screen.getByLabelText("Tool follow-up model"), "gpt-5-codex");
-    await user.click(screen.getByRole("button", { name: "Save runtime" }));
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
 
     await waitFor(() => expect(setPostToolAssistant).toHaveBeenCalledWith("project-1", {
       suggestNextSteps: false,

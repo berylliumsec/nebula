@@ -1,3 +1,4 @@
+import { ToolResultFollowUp, type PostToolFollowUp } from "./PostToolAssistant";
 import { IconAction } from "./IconAction";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Ban, Clipboard, FileClock, MessageSquare, NotebookPen, Play, RefreshCw } from "lucide-react";
@@ -14,6 +15,7 @@ interface ExecutionHistoryProps {
   api: ApiClient;
   engagementId: string;
   refreshKey?: number;
+  followUp?: PostToolFollowUp;
   onRerun: (candidate: FencedRunCandidate) => void;
   providers: ProviderHealth[];
   harnesses?: HarnessProfile[];
@@ -29,7 +31,7 @@ function duration(execution: OperatorExecution): string {
   return milliseconds < 1000 ? `${milliseconds} ms` : `${(milliseconds / 1000).toFixed(1)} s`;
 }
 
-export function ExecutionHistory({ api, engagementId, refreshKey = 0, onRerun, providers, harnesses = [], onChatAttached }: ExecutionHistoryProps) {
+export function ExecutionHistory({ api, engagementId, refreshKey = 0, followUp, onRerun, providers, harnesses = [], onChatAttached }: ExecutionHistoryProps) {
   const [items, setItems] = useState<OperatorExecution[]>([]);
   const [selectedId, setSelectedId] = useState("");
   const [status, setStatus] = useState("");
@@ -241,6 +243,7 @@ export function ExecutionHistory({ api, engagementId, refreshKey = 0, onRerun, p
               <section><h4>stdout {selected.outputTruncated && <em>capture truncated</em>}</h4><pre>{stdout || "No captured stdout."}</pre>{stdoutNext < stdoutTotal && <button className="button quiet" type="button" onClick={() => void moreOutput("stdout")}>Load next 256 KiB</button>}</section>
               <section><h4>stderr</h4><pre>{stderr || "No captured stderr."}</pre>{stderrNext < stderrTotal && <button className="button quiet" type="button" onClick={() => void moreOutput("stderr")}>Load next 256 KiB</button>}</section>
             </div>
+            {followUp && <ToolResultFollowUp key={selected.id} api={api} resultId={selected.id} followUp={followUp} onReview={onRerun} />}
           </> : <div className="empty-state"><FileClock size={24} /><strong>Select an execution</strong><p>Output is loaded lazily and shown only in its redacted form here.</p></div>}
         </section>
       </div>

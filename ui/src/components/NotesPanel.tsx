@@ -1,6 +1,6 @@
 import { IconAction } from "./IconAction";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, MessageSquareQuote, NotebookPen, Plus, RefreshCw, Save, Sparkles, Trash2 } from "lucide-react";
+import { AlertTriangle, ArrowLeft, MessageSquareQuote, NotebookPen, Plus, RefreshCw, Save, Sparkles, Trash2 } from "lucide-react";
 import type { ApiClient } from "../api/client";
 import { isProjectNoteType } from "../api/noteTypes";
 import type {
@@ -31,6 +31,8 @@ interface NotesPanelProps {
   initialNotesReady?: boolean;
   initialNotesLoading?: boolean;
   panelSessionKey?: string;
+  requestedNoteId?: string;
+  compactEditor?: boolean;
 
   evidenceOptions?: LinkOption[];
   assetOptions?: LinkOption[];
@@ -125,6 +127,8 @@ export function NotesPanel({
   initialNotesReady = false,
   initialNotesLoading = false,
   panelSessionKey,
+  requestedNoteId,
+  compactEditor = false,
 
   evidenceOptions = [],
   assetOptions = [],
@@ -139,12 +143,14 @@ export function NotesPanel({
   onAskNebula,
 }: NotesPanelProps) {
   const confirm = useConfirmation();
-  const cachedNotesReady = initialNotesReady;
+  const cachedNotesReady = initialNotesReady && !requestedNoteId;
+  const [editingOnPhone, setEditingOnPhone] = useState(false);
+  const [noteQuery, setNoteQuery] = useState("");
   const [notes, setNotes] = useState<ObservationSummary[]>(() => cachedNotesReady
     ? initialNotes.filter((note) => note.engagementId === engagementId && isProjectNoteType(note.observationType))
     : []);
   const restoredPanel = panelSessionKey ? notePanelStates.get(panelSessionKey) : undefined;
-  const [selectedId, setSelectedId] = useState<string | undefined>(restoredPanel?.selectedId ?? notes[0]?.id);
+  const [selectedId, setSelectedId] = useState<string | undefined>(requestedNoteId ?? restoredPanel?.selectedId ?? notes[0]?.id);
   const [creating, setCreating] = useState(restoredPanel?.creating ?? false);
   const [draft, setDraft] = useState(restoredPanel?.draft ?? (notes[0] ? {
     title: notes[0].title, body: notes[0].body, evidenceIds: notes[0].evidenceIds,
@@ -242,13 +248,25 @@ export function NotesPanel({
     try {
       const response = await api.listObservations(engagementId, signal);
       const next = response.items.filter((item) => item.engagementId === engagementId && isProjectNoteType(item.observationType));
+      if (requestedNoteId && !next.some((item) => item.id === requestedNoteId)) {
+        try {
+          const linked = await api.getObservation(requestedNoteId, signal);
+          if (!signal?.aborted && linked.engagementId === engagementId && isProjectNoteType(linked.observationType)) next.unshift(linked);
+          else if (!signal?.aborted) setError("This note is not available in the selected project.");
+        } catch (linkError) {
+          if (signal?.aborted) return;
+          void logCaughtDiagnostic("interface.notes_panel.link_failed", "The linked project note could not be loaded.", linkError, "notes_panel");
+          setError("Could not open the linked note. Refresh notes to try again.");
+        }
+      }
+      if (signal?.aborted) return;
       const captured = capturedNoteRef.current;
       const merged = captured && !next.some((item) => item.id === captured.id) ? [captured, ...next] : next;
       setNotes(merged);
       // A reload must not steal the selection from a note that is being created.
       setSelectedId((current) => creatingRef.current || (current && merged.some((item) => item.id === current))
         ? current
-        : merged[0]?.id);
+        : merged.find((note) => note.id === requestedNoteId)?.id ?? merged[0]?.id);
     } catch (loadError) {
       void logCaughtDiagnostic("interface.notes_panel.caught_failure_01", "A handled interface operation failed.", loadError, "notes_panel");
       if (!signal?.aborted) {
@@ -257,14 +275,14 @@ export function NotesPanel({
     } finally {
       if (!signal?.aborted) setLoading(false);
     }
-  }, [api, engagementId]);
+  }, [api, engagementId, requestedNoteId]);
 
   useEffect(() => {
-    if (initialNotesReady || initialNotesLoading) return;
+    if (!requestedNoteId && (initialNotesReady || initialNotesLoading)) return;
     const controller = new AbortController();
     void load(controller.signal);
     return () => controller.abort();
-  }, [initialNotesReady, initialNotesLoading, load]);
+  }, [initialNotesReady, initialNotesLoading, load, requestedNoteId]);
 
   useEffect(() => {
     if (!cachedNotesReady) return;
@@ -394,6 +412,7 @@ export function NotesPanel({
     setSaveStatus("saved");
     setHasBody(false);
     setError(undefined);
+    setEditingOnPhone(true);
   };
 
   const save = async (): Promise<boolean> => {
@@ -460,6 +479,7 @@ export function NotesPanel({
     creatingRef.current = false;
     setCreating(false);
     setSelectedId(id);
+    setEditingOnPhone(true);
   };
 
   const remove = async () => {
@@ -510,7 +530,7 @@ export function NotesPanel({
 
   return (
     <div className="notes-panel">
-      <aside className="notes-list" aria-label="Project notes">
+      <aside hidden={compactEditor && editingOnPhone} className="notes-list" aria-label="Project notes">
         <header>
           <strong>Notes</strong>
           <div>
@@ -518,11 +538,16 @@ export function NotesPanel({
             <button className="button quiet square" type="button" aria-label="Create note" disabled={saving} onClick={() => void startNote()}><Plus size={15} /></button>
           </div>
         </header>
-        {notes.map((note) => <button type="button" className={note.id === selectedId ? "active" : undefined} key={note.id} disabled={saving} onClick={() => void selectNote(note.id)}><strong>{note.title}</strong><small>{note.observationType === "ai_execution_note" ? "AI-generated · Operator accepted · " : note.observationType === "ai_tool_note" ? "AI-generated · " : ""}{new Date(note.updatedAt).toLocaleString()}</small></button>)}
+        <input className="note-list-search" type="search" aria-label="Search notes" placeholder="Search notes" value={noteQuery} onChange={(event) => setNoteQuery(event.target.value)} />
+        {notes.filter((note) => note.title.toLocaleLowerCase().includes(noteQuery.trim().toLocaleLowerCase())).map((note) => <button type="button" className={note.id === selectedId ? "active" : undefined} key={note.id} disabled={saving} onClick={() => void selectNote(note.id)}><strong>{note.title}</strong><small>{note.observationType === "ai_execution_note" ? "AI-generated · Operator accepted · " : note.observationType === "ai_tool_note" ? "AI-generated · " : ""}{new Date(note.updatedAt).toLocaleString()}</small></button>)}
         {loading && notes.length > 0 && <p className="notes-load-status" role="status">Refreshing notes…</p>}
         {!notes.length && !loading && <p>No notes yet.</p>}
       </aside>
-      <section className={`note-editor${creating || selected ? "" : " is-empty"}`} aria-label={creating ? "New note" : selected ? `Edit ${selected.title}` : "Note editor"}>
+      <section hidden={compactEditor && !editingOnPhone && !error} className={`note-editor${creating || selected ? "" : " is-empty"}`} aria-label={creating ? "New note" : selected ? `Edit ${selected.title}` : "Note editor"}>
+        {compactEditor && editingOnPhone && <button className="button quiet notes-back" type="button" onClick={async () => {
+          if (savingRef.current || ((saveStatus === "unsaved" || saveStatus === "failed") && !(await save()))) return;
+          setEditingOnPhone(false);
+        }}><ArrowLeft size={16} aria-hidden="true" /> Project notes</button>}
         {error && <DiagnosticErrorNotice error={error} fallback="The operation could not be completed." compact />}
         {deleteBlocker && <div className="callout note-dependency-blocker" role="alert"><AlertTriangle size={18} /><div><strong>This note is retained by {deleteBlocker.reports.length === 1 ? "a report" : "reports"}</strong><p>{deleteBlocker.reports.some((report) => report.status === "final") ? `Final report ${deleteBlocker.reports.filter((report) => report.status === "final").map((report) => `“${report.title}”`).join(", ")} is immutable, so Nebula retains this source note to protect its lineage.` : `Remove this note from ${deleteBlocker.reports.map((report) => `“${report.title}”`).join(", ")} before deleting it.`}</p></div><a className="button secondary" href="/reports">Open Reports</a></div>}
         {(creating || selected) ? <>

@@ -31,6 +31,13 @@ class InertNoteHarness:
                     "observations": ["No process or external service was used."],
                     "potential_findings": [],
                     "evidence_ids": [],
+                    "next_step": {
+                        "title": "Print a local confirmation",
+                        "rationale": "Review a harmless follow-up based on the saved output.",
+                        "command": "print('synthetic follow-up')",
+                        "language": "python",
+                        "network_ports": [],
+                    },
                 }
             ),
             usage={"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
