@@ -75,6 +75,7 @@ type Gesture = { kind: "move" | "resize"; pointerX: number; pointerY: number; st
 type SnapshotWorkItem = ProjectWorkItem;
 type SnapshotWorkUpdate = ProjectWorkUpdate;
 type CurrentWork = { item: SnapshotWorkItem; update: SnapshotWorkUpdate };
+type StageNote = { key: string; label: string; item_title: string | null; item_status: string | null; note: string | null };
 
 function workStatusLabel(status: string): string {
   const words = status.replaceAll("_", " ");
@@ -91,6 +92,7 @@ export interface ProjectSnapshotPanelProps {
   /** The project's name, where the opener knows it and Workspace has another project selected (Butler mode). */
   projectName?: string;
   sessionId?: string;
+  showStageNotes?: boolean;
   /** Stacking class for openers whose own surface sits above the page layer (Butler mode). */
   layerClassName?: string;
   minimized: boolean;
@@ -149,7 +151,7 @@ export function ProjectSnapshotPanel(props: ProjectSnapshotPanelProps) {
 }
 
 function FloatingProjectSnapshot({
-  projectId, projectName, sessionId, layerClassName, onMinimize, onClose, onAsk, rect, onRect, sheet,
+  projectId, projectName, sessionId, showStageNotes, layerClassName, onMinimize, onClose, onAsk, rect, onRect, sheet,
 }: ProjectSnapshotPanelProps & {
   rect: ProjectSnapshotRect;
   onRect: (rect: ProjectSnapshotRect) => void;
@@ -197,15 +199,38 @@ function FloatingProjectSnapshot({
       if (!signal?.aborted && sequence === workReadSequence.current) setWorkLoading(false);
     }
   }, [api, projectId, sessionId]);
+  const [stageNotes, setStageNotes] = useState<StageNote[]>();
+  const [stageNotesError, setStageNotesError] = useState(false);
+  const stageNotesRequest = useRef<AbortController | undefined>(undefined);
+  const loadStageNotes = useCallback(async () => {
+    if (!showStageNotes) return;
+    if (!api) { setStageNotesError(true); return; }
+    stageNotesRequest.current?.abort();
+    const request = new AbortController();
+    stageNotesRequest.current = request;
+    try {
+      const notes = await api.request<StageNote[]>(`engagements/${encodeURIComponent(projectId)}/work-stage-notes`, { signal: request.signal });
+      if (request.signal.aborted) return;
+      setStageNotes(notes);
+      setStageNotesError(false);
+    } catch {
+      // diagnostic-expected: keep saved notes visible and give the operator a retry action.
+      if (!request.signal.aborted) setStageNotesError(true);
+    }
+  }, [api, projectId, showStageNotes]);
   useEffect(() => {
     const controller = new AbortController();
     setWorkLoading(true);
-    void loadWork(controller.signal);
+    const reload = () => {
+      void loadWork(controller.signal);
+      void loadStageNotes();
+    };
+    reload();
     if (!api) return () => controller.abort();
     const follow = async () => {
       while (!controller.signal.aborted) {
         try {
-          await api.watchWorkChanges(() => void loadWork(controller.signal), () => void loadWork(controller.signal), controller.signal);
+          await api.watchWorkChanges(reload, reload, controller.signal);
         } catch { /* diagnostic-expected: keep the saved summary readable while the event stream reconnects. */ }
         if (controller.signal.aborted) break;
         await new Promise<void>((resolve) => {
@@ -215,8 +240,12 @@ function FloatingProjectSnapshot({
       }
     };
     void follow();
-    return () => { workReadSequence.current += 1; controller.abort(); };
-  }, [api, loadWork]);
+    return () => {
+      workReadSequence.current += 1;
+      controller.abort();
+      stageNotesRequest.current?.abort();
+    };
+  }, [api, loadWork, loadStageNotes]);
 
   const place = (next: ProjectSnapshotRect, persist: boolean) => {
     const fitted = clampRect(next, currentViewport());
@@ -307,6 +336,17 @@ function FloatingProjectSnapshot({
         </> : workError ? <div role="alert" className="project-snapshot-work-state">Could not load Work progress. <button type="button" className="button quiet" onClick={() => { setWorkLoading(true); void loadWork(); }}>Retry</button></div>
           : <p className="project-snapshot-work-state">{workLoading ? "Loading Work progress…" : "No Work check-in has been saved for this project."}</p>}
       </section>
+      {showStageNotes && (stageNotesError || stageNotes === undefined || stageNotes.length > 0) && <section className="project-snapshot-work project-snapshot-stages" aria-label="Stage notes">
+        <h3>Stage notes</h3>
+        {stageNotesError && <div role="alert" className="project-snapshot-work-state">Could not refresh stage notes. <button type="button" className="button quiet" onClick={() => void loadStageNotes()}>Retry stage notes</button></div>}
+        {!stageNotes && !stageNotesError && <p className="project-snapshot-work-state" role="status">Loading stage notes…</p>}
+        {!!stageNotes?.length && <ol className="project-snapshot-stage-list">
+          {stageNotes.map((stage) => <li key={stage.key}>
+            <div className="project-snapshot-stage-heading"><strong>{stage.label}</strong>{stage.item_status && <small>{workStatusLabel(stage.item_status)}</small>}</div>
+            {stage.item_title ? <p><b>{stage.item_title}</b>{stage.note && <> · {stage.note}</>}</p> : <p className="project-snapshot-work-state">No work in this stage.</p>}
+          </li>)}
+        </ol>}
+      </section>}
       <ProjectSummaryCards assets={assets} findings={findings} run={run} />
       {run?.totalTasks ? <div className="project-snapshot-progress"><span>Mission progress</span><strong>{run.completedTasks} of {run.totalTasks} tasks</strong><progress value={run.completedTasks} max={run.totalTasks} /></div> : null}
       {approvals.length > 0 && <p className="project-snapshot-attention">{approvals.length} approval{approvals.length === 1 ? "" : "s"} waiting for review</p>}

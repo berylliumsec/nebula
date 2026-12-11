@@ -1375,11 +1375,12 @@
     },
     {
       "id": "work.board_projection",
-      "entry_point": "Project Work board and conversation snapshot: read items, assignments and check-in history from the same durable Work service",
+      "entry_point": "Project Work board, conversation snapshot and Butler Project Snapshot: read items, assignments, check-in history and stage notes from the same durable Work records",
       "ui_calls": [
         "ui/src/components/ProjectWorkOverview.tsx::request::GET `engagements/${encodeURIComponent(projectId)}/work/${encodeURIComponent(current.id)}/updates`",
         "ui/src/components/ProjectWorkOverview.tsx::request::GET `engagements/${encodeURIComponent(projectId)}/work`",
         "ui/src/components/ProjectWorkOverview.tsx::watchWorkChanges",
+        "ui/src/components/structured-result/ProjectSnapshotPanel.tsx::request::GET `engagements/${encodeURIComponent(projectId)}/work-stage-notes`",
         "ui/src/components/structured-result/ProjectSnapshotPanel.tsx::request::GET `engagements/${encodeURIComponent(projectId)}/work`",
         "ui/src/components/structured-result/ProjectSnapshotPanel.tsx::request::GET `engagements/${encodeURIComponent(workProjectId)}/work/${encodeURIComponent(item.id)}/updates`",
         "ui/src/components/structured-result/ProjectSnapshotPanel.tsx::request::GET `engagements/${encodeURIComponent(workProjectId)}/work/${encodeURIComponent(linked[0].item_id)}`",
@@ -1394,7 +1395,7 @@
       ],
       "core_owner": "Core ControlAssistantWork and the owning chat, goal, queue, mission or Work service",
       "butler": {
-        "discover": "nebula.work.work_items",
+        "discover": "nebula.work.work_items and nebula.work.work_stages",
         "read": "nebula.work.work_item, nebula.work.work_updates and nebula.work.work_update",
         "change": "nebula.work.create_work_item, nebula.work.update_work_item and nebula.work.check_in_work_item"
       },
@@ -5620,6 +5621,10 @@
     },
     {
       "key": "ui/src/components/structured-result/ProjectSnapshotPanel.tsx::listRuns",
+      "count": 1
+    },
+    {
+      "key": "ui/src/components/structured-result/ProjectSnapshotPanel.tsx::request::GET `engagements/${encodeURIComponent(projectId)}/work-stage-notes`",
       "count": 1
     },
     {

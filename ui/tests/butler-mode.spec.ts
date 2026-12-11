@@ -1368,3 +1368,77 @@ test("Butler coordinates selected goals and turns coordination off on production
     {name: "coordination mock model", dispose: () => new Promise<void>((resolve, reject) => stub.server.close(error => error ? reject(error) : resolve()))},
   ]);
 });
+
+test("Butler stage notes show saved work and refresh in a project snapshot", async ({page}, testInfo) => {
+  test.setTimeout(120_000);
+  const core = await startCore();
+  const api = await playwrightRequest.newContext({
+    baseURL: `${core.origin}/api/v1/`,
+    extraHTTPHeaders: {Authorization: `Bearer ${core.token}`},
+  });
+  await withOwnedCleanup(async () => {
+    await waitForCoreApi(api);
+    const fixtureBuild = await readFile(path.resolve(import.meta.dirname, "../dist/web-build.json"), "utf8");
+    const servedBuild = await page.request.get(`${core.origin}/web-build.json`);
+    expect(servedBuild.ok()).toBe(true);
+    expect(await servedBuild.json()).toEqual(JSON.parse(fixtureBuild));
+    await testInfo.attach("LAN build", {body: JSON.stringify({origin: core.origin, viewport: page.viewportSize(), build: JSON.parse(fixtureBuild).builtAt}), contentType: "application/json"});
+
+    const setup = async (method: "post" | "patch", url: string, data: unknown) => {
+      const response = await coreMutation(api, method, url, data);
+      expect(response.ok(), await response.text()).toBe(true);
+      return await response.json() as {id: string};
+    };
+    const parent = await setup("post", "engagements", {name: "Sample tools", status: "active"});
+    const child = await setup("post", "engagements", {name: "Sample archive project", status: "active"});
+    await setup("patch", "work/projects", {project_ids: [child.id], parent_engagement_id: parent.id});
+    await setup("patch", `engagements/${parent.id}/work/stages`, {stages: [
+      {key: "build", label: "Development"}, {key: "review", label: "Review"},
+    ]});
+    const workUrl = `engagements/${child.id}/work`;
+    const tool = await setup("post", workUrl, {title: "Archive indexer", description: "Builds a searchable catalog of archived files.", stage: "build", status: "in_progress"});
+    await setup("post", `${workUrl}/${tool.id}/updates`, {summary: "Indexes archive filenames for search."});
+    await setup("post", workUrl, {title: "Later prototype", stage: "build", status: "ready"});
+
+    await pairBrowser(page, core, "Stage notes browser");
+    await page.goto(`${core.origin}/butler`);
+    const more = page.getByRole("tab", {name: "More"});
+    await expect(page.getByRole("heading", {name: "Butler", exact: true})).toBeVisible();
+    if (await more.isVisible()) await more.click();
+    await page.getByRole("button", {name: "Project snapshots", exact: true}).click();
+    const snapshot = page.getByRole("button", {name: "Sample archive project: open Project Snapshot"});
+    const dialog = page.getByRole("dialog", {name: "Project Snapshot"});
+    const notes = dialog.getByRole("region", {name: "Stage notes"});
+
+    let failRead = true;
+    await page.route(`**/engagements/${child.id}/work-stage-notes`, async (route) => {
+      if (failRead) await route.fulfill({status: 500, json: {detail: "Stage notes test failure"}});
+      else await route.continue();
+    });
+    await snapshot.click();
+    const retry = notes.getByRole("button", {name: "Retry stage notes"});
+    await expect(retry).toBeVisible();
+    failRead = false;
+    await retry.focus();
+    await retry.press("Enter");
+    await expect(notes.getByRole("listitem")).toHaveCount(2);
+    await expect(notes.getByRole("listitem").nth(0)).toHaveText(/Development.*In progress.*Archive indexer.*Indexes archive filenames for search\./);
+    await expect(notes.getByRole("listitem").nth(1)).toHaveText(/Review.*No work in this stage\./);
+
+    const update = "Now records file sizes for search results.";
+    await setup("post", `${workUrl}/${tool.id}/updates`, {summary: update});
+    await expect(notes.getByText(update, {exact: false})).toBeVisible();
+    expect(await notes.evaluate((node) => node.scrollWidth)).toBeLessThanOrEqual(await notes.evaluate((node) => node.clientWidth));
+    expect((await new AxeBuilder({page}).include('[aria-label="Stage notes"]').analyze()).violations).toEqual([]);
+    await page.reload();
+    await snapshot.click();
+    await expect(notes.getByText(update, {exact: false})).toBeVisible();
+    await setup("patch", `${workUrl}/${tool.id}`, {stage: "review"});
+    await expect(notes.getByRole("listitem").nth(1)).toHaveText(/Review.*Archive indexer.*Builds a searchable catalog of archived files\./);
+    await expect(notes.getByText(update, {exact: false})).toHaveCount(0);
+
+  }, [
+    {name: "stage notes request context", dispose: () => api.dispose()},
+    {name: "stage notes Core", dispose: () => stopCore(core)},
+  ]);
+});

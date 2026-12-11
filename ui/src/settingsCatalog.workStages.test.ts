@@ -20,4 +20,12 @@ describe("Work stages discovery", () => {
     expect(destination?.id).toBe("work-stages");
     expect(assistantDestinationPath(assistantDestination("work-stages")!, "p 1")).toBe("/projects/p%201/work?stages=edit");
   });
+
+  it("opens Butler project snapshots when asked for stage notes", () => {
+    expect(settingToOpen("open Butler stage notes")?.target).toBe("butler-project-snapshots");
+    const destination = destinationToOpen("open stage notes");
+    expect(destination?.id).toBe("butler-project-snapshots");
+    expect(assistantDestinationPath(destination!)).toBe("/butler?section=projects");
+  });
+
 });
