@@ -141,6 +141,7 @@ from .chat_subagents import (
     subagent_specs,
 )
 from .chat_agent_messages import AgentMessageService
+from .goal_coordination import coordination_enabled
 from .harness_instructions import (
     grok_channel_barrier,
     grok_channel_is_confirmed,
@@ -1385,7 +1386,9 @@ def _harness_developer_instructions(
             "Peer agents: agent.list discovers other independent main conversations "
             "in this project. agent.send shares a concise finding, request, or "
             "coordination decision; agent.read returns messages they sent you. "
-            "Do not send progress chatter. Agents cannot message subagents, archived "
+            "If you have a coordination group, check its goal objectives and statuses "
+            "before overlapping work. Message peers about decisions, blockers, or handoffs "
+            "that affect them. Do not send routine progress. Agents cannot message subagents, archived "
             "or temporary conversations, themselves, or another project. Sending a "
             "message does not start an idle agent; it receives it on its next turn. "
             if session.metadata.get("allow_agent_messaging") is True
@@ -12715,7 +12718,10 @@ class HarnessRuntimeService:
             allow_agent_messaging,
             control_assistant=control_assistant,
         )
-        allow_agent_messaging = bool(messaging_choice and profile.capabilities.mcp)
+        allow_agent_messaging = bool(
+            profile.capabilities.mcp
+            and (messaging_choice or await coordination_enabled(self.store, saved_chat))
+        )
         subagent_setting: dict[str, Any] | None = None
         if provider_subagent is not None:
             if self.provider_subagents is None:
