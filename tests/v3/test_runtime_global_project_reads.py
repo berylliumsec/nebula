@@ -1231,7 +1231,24 @@ async def test_butler_check_ins_list_posted_checks_across_projects(project_reads
     )
     resolved = await case(research, "resolved", 30, outcome="Restarted the build.")
     nebula = await case(
-        research, "resolved", 60, signal=GLOBAL_SIGNAL, check_summary="All quiet."
+        research, "resolved", 60, signal=GLOBAL_SIGNAL, check_summary="All quiet.",
+        goal_checklist_started_at=now,
+        held_goal_count=1,
+        goal_checklist=[
+            {
+                "goal_id": "goal-one", "project_id": research.id,
+                "project_name": "Research", "session_id": "chat-one",
+                "title": "Research one", "objective": "Research one",
+                "status": "running", "revision": 2,
+                "review": {"verdict": "no_action_needed", "evidence": "Core shows progress.", "next_step": "Continue."},
+            },
+            {
+                "goal_id": "goal-two", "project_id": research.id,
+                "project_name": "Research", "session_id": "chat-two",
+                "title": "Research two", "objective": "Research two",
+                "status": "paused", "revision": 3, "review": None,
+            },
+        ],
     )
     full_queue = await case(
         beta,
@@ -1290,6 +1307,9 @@ async def test_butler_check_ins_list_posted_checks_across_projects(project_reads
     assert first["check_url"].endswith("session=check-chat")
     assert body["items"][1]["result"] == "Restarted the build."
     assert body["items"][2]["scope"] == "nebula"
+    assert body["items"][2]["goal_coverage"]["missing_goal_ids"] == ["goal-two"]
+    assert body["items"][2]["goal_coverage"]["held_excluded"] == 1
+    assert body["items"][2]["goal_coverage"]["goals"][0]["goal_id"] == "goal-one"
 
     narrowed = await project_reads.client.get(
         "/api/v1/butler/check-ins",

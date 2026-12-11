@@ -279,6 +279,17 @@ class GoalCompletionBroker:
                         "until it is null before completing this check.",
                         rule="chat.goal_complete_butler_roster",
                     )
+                from .butler_goal_checklist import missing_goal_ids
+
+                missing = await missing_goal_ids(self.store, case)
+                if case.goal_checklist_started_at is None or missing:
+                    raise ToolNotPermitted(
+                        "Record a verdict, Core evidence, and next step for every "
+                        "eligible goal with nebula.global.record_goal_checks. "
+                        f"Missing goal IDs: {', '.join(missing[:20]) or 'checklist not initialized'}"
+                        + (f" (+{len(missing) - 20} more)" if len(missing) > 20 else ""),
+                        rule="chat.goal_complete_butler_goal_checks",
+                    )
         await _gate_closure_request(goals, goal, turn.id, proposal)
         output: dict[str, Any] = {
             "accepted": True,

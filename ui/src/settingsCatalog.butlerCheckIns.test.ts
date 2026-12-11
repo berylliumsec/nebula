@@ -7,7 +7,7 @@ describe("Butler check-ins discovery", () => {
   it("names the cross-project check-ins list in Butler mode", () => {
     const entry = settingCatalogEntry("settings.butler-checkins");
     const text = settingCatalogText(entry).toLowerCase();
-    for (const term of ["check-ins", "check results", "needs you", "open check chat"]) expect(text).toContain(term);
+    for (const term of ["check-ins", "check results", "goal coverage", "held excluded", "missing assessment", "needs you", "open check chat"]) expect(text).toContain(term);
     expect(entry.target).toBe("butler-checkins");
     expect(settingCatalog.filter((item) => item.keywords.includes("check-ins")).map((item) => item.id)).toEqual(["settings.butler-checkins"]);
   });

@@ -119,16 +119,21 @@ async def seed():
         await store.create(ChatSession(id="checkins-check-chat", engagement_id=beta, title="Butler check fixture", model="test-model", provider_profile_id="provider-1", metadata={"control_assistant": True}))
         rows = [
             ("needs", beta, "needs_attention", 5, 'goal "Sample parser fixture" blocked', "Waiting for an operator decision to run the next step.\\n\\nApprove or deny it in the chat.", "checkins-goal-chat", "checkins-check-chat"),
+            ("wide", alpha, "resolved", 25, "scheduled goal coverage", "Assessed the eligible goal.", None, None),
             ("fixed", alpha, "resolved", 40, "host command stalled", "Restarted the stalled build; Core confirmed progress.", None, None),
             ("unsure", beta, "uncertain", 90, "subagent failed twice", "Retried with a smaller batch; Core could not confirm the repair.", None, None),
         ]
         for number, (key, project, status, minutes, summary, reply, source, check) in enumerate(rows, start=1):
+            scheduled = key == "wide"
             await store.create(ButlerRecoveryCase(
-                id=f"checkins-{key}", engagement_id=project, trigger="immediate", signal="goal.blocked",
+                id=f"checkins-{key}", engagement_id=project, trigger="periodic" if scheduled else "immediate", signal="butler.global_periodic_check" if scheduled else "goal.blocked",
                 source_event_id=f"checkins-event-{number}", source_event_sequence=number, authority_revision=1,
                 summary=summary, status=status, check_summary=reply, source_session_id=source,
                 investigation_session_id=check, finished_at=now - timedelta(minutes=minutes),
                 summary_post={"state": "queued", "reason": "summary_or_decision"},
+                goal_checklist_started_at=now if scheduled else None,
+                held_goal_count=1 if scheduled else 0,
+                goal_checklist=[{"goal_id": "fixture-goal", "project_id": beta, "project_name": "Beta fixture", "session_id": "checkins-goal-chat", "title": "Sample parser fixture", "objective": "Continue parser research", "status": "running", "revision": 2, "review": {"verdict": "action_taken", "evidence": "Core reports parser step 4 running.", "next_step": "Verify the next turn."}}] if scheduled else [],
             ))
     finally:
         await close_store_resources([store])
@@ -156,7 +161,7 @@ test("Butler check-ins list finished checks across projects on production LAN Co
       seedChecks(core, alpha, beta);
       type Read = { items: Array<{ id: string }>; counts: Record<string, number> };
       await expect.poll(async () => ((await (await api.get("butler/check-ins")).json()) as Read).items.map(item => item.id), { timeout: 30_000 })
-        .toEqual(["checkins-needs", "checkins-fixed", "checkins-unsure"]);
+        .toEqual(["checkins-needs", "checkins-wide", "checkins-fixed", "checkins-unsure"]);
 
       // The page is the production bundle Core serves.
       const build = await (await page.request.get(`${core.origin}/web-build.json`)).json() as { assets: Record<string, string> };
@@ -183,15 +188,16 @@ test("Butler check-ins list finished checks across projects on production LAN Co
       await expect(page).toHaveURL(/section=checkins/);
 
       const pane = page.getByRole("region", { name: "Check-ins" });
-      const rows = pane.getByRole("button", { name: /fixture · |host command stalled|subagent failed twice/ });
-      await expect(rows).toHaveCount(3, { timeout: 30_000 });
+      const rows = pane.getByRole("button", { name: /Nebula-wide · |fixture · |host command stalled|subagent failed twice/ });
+      await expect(rows).toHaveCount(4, { timeout: 30_000 });
       await expect(rows.nth(0)).toContainText('Beta fixture · goal "Sample parser fixture" blocked');
       await expect(rows.nth(0)).toContainText("Needs you");
-      await expect(rows.nth(1)).toContainText("Alpha fixture · host command stalled");
+      await expect(rows.nth(1)).toContainText("Nebula-wide · scheduled goal coverage");
+      await expect(rows.nth(2)).toContainText("Alpha fixture · host command stalled");
       await expect(pane.getByRole("heading", { name: /^Today/ })).toBeVisible();
       // No row is wider than the viewport.
       const width = page.viewportSize()!.width;
-      for (const index of [0, 1, 2]) {
+      for (const index of [0, 1, 2, 3]) {
         const box = await rows.nth(index).boundingBox();
         expect(box && box.x >= 0 && box.x + box.width <= width + 1, `row ${index} fits ${width}px`).toBe(true);
       }
@@ -202,8 +208,8 @@ test("Butler check-ins list finished checks across projects on production LAN Co
       await pane.getByRole("button", { name: /^Uncertain\s*1$/ }).click();
       await expect(rows).toHaveCount(1);
       await expect(rows.first()).toContainText("subagent failed twice");
-      await pane.getByRole("button", { name: /^All\s*3$/ }).click();
-      await expect(rows).toHaveCount(3);
+      await pane.getByRole("button", { name: /^All\s*4$/ }).click();
+      await expect(rows).toHaveCount(4);
 
       // A row expands to Butler's reply and opens the check chat.
       await rows.nth(0).click();
@@ -217,6 +223,13 @@ test("Butler check-ins list finished checks across projects on production LAN Co
       await expect(popup).toBeVisible({ timeout: 30_000 });
       await popup.getByRole("button", { name: "Close chat" }).click();
       await expect(popup).toBeHidden();
+
+      await rows.nth(1).click();
+      await expect(pane.getByText(/Goal coverage: 1 of 1 assessed/)).toContainText("1 held excluded");
+      await pane.getByText("Beta fixture · 1 goal").click();
+      await expect(pane.getByText("Goal ID: fixture-goal · running at snapshot")).toBeVisible();
+      await expect(pane.getByText("Core reports parser step 4 running.")).toBeVisible();
+      await expect(pane.getByRole("button", { name: "Open goal chat" })).toBeVisible();
 
       // The section is in the URL, so a reload returns to it.
       await page.reload();

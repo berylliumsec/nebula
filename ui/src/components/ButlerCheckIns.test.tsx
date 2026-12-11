@@ -75,6 +75,34 @@ describe("ButlerCheckIns", () => {
     await waitFor(() => expect(requestIfChanged).toHaveBeenLastCalledWith(checkInPath({ projectId: "beta", statuses: ["needs_attention"], days: 30, limit: 50 }), undefined, expect.anything()));
   });
 
+  it("shows goal-ID-linked scheduled coverage and missing assessments", async () => {
+    const user = userEvent.setup();
+    const openChat = vi.fn();
+    const scheduled = {
+      ...quiet,
+      status: "uncertain",
+      goal_coverage: {
+        total: 2, reviewed: 1, held_excluded: 1, missing_goal_ids: ["goal-2"],
+        goals: [
+          { goal_id: "goal-1", project_id: "lab", project_name: "Alpha", session_id: "chat-1", title: "Parser research", objective: "Research parser", status: "running", revision: 3, exempted: false,
+            review: { verdict: "action_taken", evidence: "Core reports the goal at step 4.", next_step: "Verify the next turn.", observed_status: "running", observed_revision: 4 } },
+          { goal_id: "goal-2", project_id: "lab", project_name: "Alpha", session_id: "chat-2", title: "Idle research", objective: "Resume research", status: "paused", revision: 2, exempted: false, review: null },
+        ],
+      },
+    };
+    const { api } = client([scheduled]);
+    render(<ButlerCheckIns api={api} projects={[{ id: "lab", name: "Alpha" }]} onOpenChat={openChat} onAsk={vi.fn()} />);
+    await user.click(await screen.findByRole("button", { name: /Nebula-wide check/ }));
+    expect(screen.getByText(/Goal coverage: 1 of 2 assessed/)).toHaveTextContent("1 held excluded");
+    expect(screen.getByText(/Goal coverage: 1 of 2 assessed/)).toHaveTextContent("1 missing");
+    await user.click(screen.getByText("Alpha · 2 goals"));
+    expect(screen.getByText("Goal ID: goal-1 · running at snapshot")).toBeVisible();
+    expect(screen.getByText("Core reports the goal at step 4.")).toBeVisible();
+    expect(screen.getByText("Missing assessment")).toBeVisible();
+    await user.click(screen.getAllByRole("button", { name: "Open goal chat" })[0]);
+    expect(openChat).toHaveBeenCalledWith("chat-1", "Parser research", "lab");
+  });
+
   it("says when nothing finished and offers a retry when the read fails", async () => {
     const user = userEvent.setup();
     const requestIfChanged = vi.fn()

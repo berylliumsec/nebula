@@ -28,6 +28,17 @@
 .summary { min-width: 0; color: var(--text); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
 .summary :first-child { margin-top: 0; }
 .summary :last-child { margin-bottom: 0; }
+.coverage { min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.coverageCount { margin: 0; color: var(--text); font-size: 13px; font-weight: 600; }
+.coverageProject { border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
+.coverageProject summary { min-height: 44px; display: flex; align-items: center; padding: 8px 12px; color: var(--text); font-size: 13px; cursor: pointer; }
+.coverageProject summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.coverageGoals { margin: 0; padding: 0; list-style: none; }
+.coverageGoals li { padding: 10px 12px; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+.coverageGoals li p { margin: 5px 0; font-size: 13px; }
+.coverageGoals li :global(.button) { min-height: 44px; margin-top: 4px; }
+.coverageGoalTitle { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; font-size: 13px; }
+.coverageGoalTitle span { color: var(--muted); text-transform: capitalize; }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 2px; }
 .more { align-self: flex-start; min-height: 32px; padding: 0; border: 0; background: transparent; color: var(--blue); font: inherit; font-size: var(--type-secondary); font-weight: 500; cursor: pointer; }
 .more:disabled { color: var(--muted); cursor: default; }

@@ -90,11 +90,11 @@ export const settingCatalog: SettingCatalogEntry[] = [
   {
     id: "settings.butler-checkins",
     label: "Butler check-ins",
-    description: "Read every finished Butler check's result across projects in one list in Butler mode, filter by project, time and result, and expand one to Butler's full reply",
+    description: "Read finished Butler checks across projects; scheduled checks show a goal-by-goal assessment for every running, paused or blocked main goal without an explicit hold",
     category: "Automation",
     scope: "Workspace",
     target: "butler-checkins",
-    keywords: ["butler", "check-ins", "checkins", "check results", "latest checks", "check summaries", "recent checks", "needs you", "uncertain", "resolved", "butler mode", "open check chat", "what did butler find"],
+    keywords: ["butler", "check-ins", "checkins", "check results", "latest checks", "check summaries", "recent checks", "goal coverage", "goal ID", "held excluded", "missing assessment", "needs you", "uncertain", "resolved", "butler mode", "open check chat", "what did butler find"],
   },
   {
     id: "settings.butler-edit-message",

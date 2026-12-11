@@ -4461,6 +4461,13 @@ class ButlerRecoveryCase(Entity):
     summary: str = Field(min_length=1, max_length=500)
     outcome: str = Field(default="", max_length=1000)
     steps: list[dict[str, Any]] = Field(default_factory=list)
+    # Frozen eligible main goals for a scheduled check. Each entry is keyed by
+    # Core's ChatGoal.id and gains a review only through the checklist tool.
+    goal_checklist: list[dict[str, Any]] = Field(default_factory=list)
+    goal_checklist_projects: list[dict[str, Any]] = Field(default_factory=list)
+    goal_checklist_started_at: datetime | None = None
+    held_goal_count: int = Field(default=0, ge=0)
+    goal_checklist_exempted_ids: list[str] = Field(default_factory=list)
     model_backend: ChatBackend | None = None
     model_profile_id: str | None = Field(default=None, max_length=200)
     model: str | None = Field(default=None, max_length=500)
