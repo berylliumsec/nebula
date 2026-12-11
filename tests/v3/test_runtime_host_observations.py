@@ -1,12 +1,12 @@
 """Real host Settings routes with inert host observations and durable saves."""
 
 import asyncio
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from types import SimpleNamespace
 
 import pytest
 
-from nebula.v3.database import ButlerMemoryItemRow, RuntimeCommandRow
+from nebula.v3.database import ButlerMemoryItemRow, ProjectOwnershipRow, RuntimeCommandRow
 from nebula.v3.diagnostics import DiagnosticManager
 from nebula.v3.domain import (
     Engagement,
@@ -23,7 +23,7 @@ from nebula.v3.runtime_host_pressure import HOST_PRESSURE, RemoteHostLoadGate
 from nebula.v3.runtime_ipc import RuntimeIpcError
 from nebula.v3.runtime_prepared_catalog import automation_runtime_metadata
 from nebula.v3.sandbox import PreparedContainerImage
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from tests.v3.test_host_load import ManualMonitor
 from tests.v3.test_runtime_host_services import peer
@@ -100,7 +100,19 @@ async def test_saved_pressure_reaches_exact_worker_grants_and_cache_expires(sett
         assert saved.status_code == 200 and saved.json()["waiting"], saved.text
         assert saved.json()["saved_thresholds"] == saved.json()["effective_thresholds"]
         with execution_context(lease):
-            assert (await remote.snapshot()).busy
+            # A host observation cannot queue behind an open SQLite writer
+            # or a PostgreSQL lock on the observed project's ownership row.
+            database = settings.root.coordinator.coordination.database
+            async with database.session() as writer:
+                if database.engine.dialect.name == "sqlite":
+                    await writer.execute(text("BEGIN IMMEDIATE"))
+                else:
+                    await writer.execute(
+                        select(ProjectOwnershipRow)
+                        .where(ProjectOwnershipRow.project_id == lease.project_id)
+                        .with_for_update()
+                    )
+                assert (await asyncio.wait_for(remote.snapshot(), 3)).busy
             updated = await settings.mutate(
                 "host-pressure",
                 method="PUT",
@@ -112,8 +124,7 @@ async def test_saved_pressure_reaches_exact_worker_grants_and_cache_expires(sett
                 },
             )
             assert updated.status_code == 200 and not updated.json()["waiting"]
-            assert (await remote.snapshot()).busy
-            remote._cached_at = 0
+            remote._cached_sample = None
             assert not (await remote.snapshot()).busy
         stale = ProjectLease(
             lease.project_id, lease.runtime_id, lease.fencing_token + 1
@@ -127,6 +138,49 @@ async def test_saved_pressure_reaches_exact_worker_grants_and_cache_expires(sett
         assert (await restored.status())["revision"] == 3
     finally:
         await client.close()
+
+
+async def test_remote_pressure_wait_refreshes_at_the_original_sample_expiry(monkeypatch):
+    lease = ProjectLease("synthetic-project", "synthetic-runtime", 1)
+    now = 10.75
+    sample = replace(ManualMonitor(busy=True).value, sampled_at=10.0).evaluate(
+        HostLoadGate().thresholds
+    )
+    observed = []
+    reasons = []
+    waits = []
+
+    async def call(operation, payload):
+        assert operation == HOST_PRESSURE and payload == asdict(lease)
+        observed.append(now)
+        if now < 11:
+            return {"lease": payload, "sample": asdict(sample)}
+        clear = replace(sample, sampled_at=now, cpu_ratio=0.1).evaluate(
+            HostLoadGate().thresholds
+        )
+        return {"lease": payload, "sample": asdict(clear)}
+
+    async def save_reason(reason):
+        nonlocal now
+        reasons.append(reason)
+        if reason is not None:
+            now += 0.1
+
+    async def advance_timer(awaitable, *, timeout):
+        nonlocal now
+        awaitable.close()
+        waits.append(timeout)
+        assert waits == [pytest.approx(0.15)]
+        now = round(now + timeout, 9)
+        raise TimeoutError
+
+    remote = RemoteHostLoadGate(SimpleNamespace(call=call))
+    remote.monitor.clock = lambda: now
+    with monkeypatch.context() as patch, execution_context(lease):
+        patch.setattr(asyncio, "wait_for", advance_timer)
+        await remote.wait(save_reason)
+    assert observed == [10.75, 11]
+    assert reasons == [sample.reason, None]
 
 
 async def test_butler_file_and_interval_roundtrip_revision_and_replay(settings):

@@ -144,12 +144,15 @@ class HostLoadMonitor:
             # diagnostic-expected: malformed optional cgroup I/O PSI sample.
             return None
 
+    def seconds_until_refresh(self, sample: HostLoadSnapshot) -> float:
+        return max(
+            0.0, min(self.interval, sample.sampled_at + self.interval - self.clock())
+        )
+
     def cached(self) -> HostLoadSnapshot | None:
         value = self._cached
         return (
-            value
-            if value is not None and self.clock() - value.sampled_at < self.interval
-            else None
+            value if value is not None and self.seconds_until_refresh(value) else None
         )
 
     @staticmethod
@@ -366,12 +369,20 @@ class HostLoadGate:
                 if reason is not None and on_deferred is not None:
                     await on_deferred(None)
                 return
+            remaining = self.monitor.seconds_until_refresh(snapshot)
             next_reason = snapshot.reason or "Waiting for host start capacity"
             if next_reason != reason and on_deferred is not None:
                 await on_deferred(next_reason)
             reason = next_reason
             try:
-                await asyncio.wait_for(changed.wait(), timeout=self.monitor.interval)
+                # A cached sample may already be near expiry. A slow reason
+                # write can also use up the rest of its lifetime.
+                delay = (
+                    self.monitor.seconds_until_refresh(snapshot)
+                    if remaining
+                    else self.monitor.interval
+                )
+                await asyncio.wait_for(changed.wait(), timeout=delay)
             except TimeoutError:
                 # diagnostic-expected: refresh OS readings on the next sampling tick.
                 pass
