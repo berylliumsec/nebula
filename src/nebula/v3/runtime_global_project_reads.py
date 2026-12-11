@@ -15,7 +15,7 @@ from sqlalchemy.orm import aliased
 from .stored_entities import decode_stored
 from .butler_board import butler_board_router
 from .butler_case_stage import with_case_status
-from .chat_work_stage import with_work_stage
+from .chat_work_stage import WorkStageNote, project_work_stage_notes, with_work_stage
 from .file_attribution import file_attribution_router
 from .chat_turn_headers import pending_engagement_turn_headers
 from .conditional_reads import conditional, content_etag
@@ -83,6 +83,17 @@ def mount_global_project_reads(
         return (await with_work_stage(store, await with_case_status(store, [session])))[
             0
         ]
+
+    @app.get(
+        "/api/v1/engagements/{engagement_id}/work-stage-notes",
+        response_model=list[WorkStageNote],
+        dependencies=dependencies,
+    )
+    async def read_work_stage_notes(
+        engagement_id: str, response: Response
+    ) -> list[WorkStageNote]:
+        response.headers["Cache-Control"] = "no-store"
+        return await project_work_stage_notes(store, engagement_id)
 
     @app.get(
         "/api/v1/engagements/{engagement_id}/work",
