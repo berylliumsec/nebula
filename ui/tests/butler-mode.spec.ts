@@ -928,7 +928,8 @@ test("Butler reply typography keeps long updates readable on production LAN Core
       const table = log.getByRole("region", {name: "Butler response table"});
       await expect(table.getByRole("table")).toBeVisible();
       await expect(table).toHaveAttribute("tabindex", "0");
-      if (page.viewportSize()!.width <= 430) {
+      // This fixture's three columns need horizontal scrolling at 320 px.
+      if (page.viewportSize()!.width === 320) {
         expect(await table.evaluate(node => node.scrollWidth > node.clientWidth)).toBe(true);
       }
       expect(await log.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
