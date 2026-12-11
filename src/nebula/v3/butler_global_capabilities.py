@@ -12,6 +12,7 @@ worker (one Core process) every change runs here, under the same checks.
 from __future__ import annotations
 
 from .project_hold_gate import active_hold, held_detail
+from .butler_goal_checklist import VERDICTS, coverage, goal_is_held
 from .async_utils import async_first
 
 import hashlib
@@ -43,6 +44,7 @@ from .domain import (
     HarnessProfile,
     RiskClass,
     ScopePolicy,
+    utc_now,
 )
 from .tools import AnalysisTool, IdempotencyBehavior, ToolSpec
 
@@ -359,6 +361,73 @@ class ButlerGlobalActions:
         )
         return projects, policies
 
+    async def _checklist(self) -> ButlerRecoveryCase:
+        """Freeze eligible goal IDs once, before the first scheduled roster page."""
+
+        case = await self._case()
+        if case.goal_checklist_started_at is not None:
+            return case
+        entries: list[dict[str, Any]] = []
+        project_rows: list[dict[str, Any]] = []
+        held = 0
+        with global_check_reads():
+            projects, policies = await self._act_projects()
+            for project in projects:
+                project_rows.append({
+                    "project_id": project.id,
+                    "name": project.name,
+                    "status": project.status.value,
+                    "authority_revision": policies[project.id].revision,
+                })
+                goals = await self.store.find_entities(
+                    ChatGoal,
+                    {
+                        "status": list(ROSTER_GOAL_STATUSES),
+                        "parent_goal_id": None,
+                        "metadata.butler_check_case_id": None,
+                    },
+                    engagement_id=project.id,
+                    newest_first=True,
+                )
+                titles = {
+                    session.id: session.title
+                    for session in await self.store.find_entities(
+                        ChatSession,
+                        {"id": [goal.session_id for goal in goals]},
+                        engagement_id=project.id,
+                    )
+                } if goals else {}
+                for goal in goals:
+                    if await goal_is_held(self.store, goal):
+                        held += 1
+                        continue
+                    entries.append(
+                        {
+                            "goal_id": goal.id,
+                            "project_id": project.id,
+                            "project_name": project.name,
+                            "session_id": goal.session_id,
+                            "title": titles.get(goal.session_id, "")[:120],
+                            "objective": " ".join(goal.objective.split())[:160],
+                            "status": goal.status.value,
+                            "revision": goal.revision,
+                            "step": goal.current_step,
+                            "plan_steps": len(goal.plan),
+                            "review": None,
+                        }
+                    )
+        return await self.store.update(
+            ButlerRecoveryCase,
+            case.id,
+            {
+                "goal_checklist": entries,
+                "goal_checklist_projects": project_rows,
+                "goal_checklist_started_at": utc_now(),
+                "held_goal_count": held,
+            },
+            expected_revision=case.revision,
+        )
+
     async def roster(
         self, cursor: int = 0, limit: int = ROSTER_PAGE_GOALS
     ) -> dict[str, Any]:
@@ -373,87 +442,57 @@ class ButlerGlobalActions:
 
         from .chat_work_stage import work_stages_for_chats
 
+        case = await self._checklist()
         cursor = max(0, int(cursor))
         limit = max(1, min(int(limit), ROSTER_MAX_PAGE_GOALS))
         end = cursor + limit
         with global_check_reads():
-            projects, policies = await self._act_projects()
+            projects = case.goal_checklist_projects
             rows: list[dict[str, Any]] = []
             position = 0
             for project in projects:
-                policy = policies[project.id]
-                total = await self.store.count_entities(
-                    ChatGoal,
-                    {
-                        "status": list(ROSTER_GOAL_STATUSES),
-                        "parent_goal_id": None,
-                        "metadata.butler_check_case_id": None,
-                    },
-                    engagement_id=project.id,
-                )
+                project_entries = [
+                    item for item in case.goal_checklist
+                    if item["project_id"] == project["project_id"]
+                ]
+                total = len(project_entries)
                 first = max(0, cursor - position)
                 stop = max(0, min(total, end - position))
-                shown = (
-                    await self.store.find_entities(
-                        ChatGoal,
-                        {
-                            "status": list(ROSTER_GOAL_STATUSES),
-                            "parent_goal_id": None,
-                            "metadata.butler_check_case_id": None,
-                        },
-                        engagement_id=project.id,
-                        newest_first=True,
-                        offset=first,
-                        limit=stop - first,
-                    )
-                    if stop > first
-                    else []
-                )
+                shown = project_entries[first:stop]
                 position += total
-                titles = (
-                    {
-                        session.id: session.title
-                        for session in await self.store.find_entities(
-                            ChatSession,
-                            {"id": [goal.session_id for goal in shown]},
-                            engagement_id=project.id,
-                        )
-                    }
-                    if shown
-                    else {}
-                )
                 stages: dict[str, Any] = {}
                 if shown:
                     async with self.store.database.session() as database:
                         stages = await work_stages_for_chats(
-                            database, [goal.session_id for goal in shown], [project.id]
+                            database, [goal["session_id"] for goal in shown], [project["project_id"]]
                         )
                 completion_reviews = await self.store.find_entities(
                     ButlerIncident,
                     {"status": "open", "source": COMPLETION_REVIEW_UNAVAILABLE},
-                    engagement_id=project.id,
+                    engagement_id=project["project_id"],
                     newest_first=True,
                     limit=3,
                 )
                 rows.append(
                     {
-                        "project_id": project.id,
-                        "name": project.name,
-                        "status": project.status.value,
-                        "authority_revision": policy.revision,
+                        "project_id": project["project_id"],
+                        "name": project["name"],
+                        "status": project["status"],
+                        "authority_revision": project["authority_revision"],
                         "open_main_goals": total,
                         "goals": [
                             {
-                                "goal_id": goal.id,
-                                "session_id": goal.session_id,
-                                "title": titles.get(goal.session_id, "")[:120],
-                                "objective": " ".join(goal.objective.split())[:160],
-                                "status": goal.status.value,
-                                "stage": (stages.get(goal.session_id) or {}).get(
+                                "goal_id": goal["goal_id"],
+                                "session_id": goal["session_id"],
+                                "title": goal["title"],
+                                "objective": goal["objective"],
+                                "status": goal["status"],
+                                "revision": goal["revision"],
+                                "stage": (stages.get(goal["session_id"]) or {}).get(
                                     "label"
                                 ),
-                                "step": goal.current_step,
-                                "plan_steps": len(goal.plan),
+                                "step": goal["step"],
+                                "plan_steps": goal["plan_steps"],
                             }
                             for goal in shown
                         ],
@@ -467,6 +506,11 @@ class ButlerGlobalActions:
                                         "incident_id": item.id,
                                     }
                                     for item in completion_reviews
+                                    if item.goal_ids
+                                    and item.session_ids
+                                    and item.goal_ids[0] in {
+                                        goal["goal_id"] for goal in project_entries
+                                    }
                                 ]
                             }
                             if completion_reviews
@@ -478,6 +522,7 @@ class ButlerGlobalActions:
         return {
             "act_projects": rows,
             "act_project_count": len(projects),
+            "held_goals_excluded": case.held_goal_count,
             "roster_page": {
                 "cursor": cursor,
                 "limit": limit,
@@ -493,6 +538,51 @@ class ButlerGlobalActions:
         return await self.roster(
             arguments.get("cursor", 0), arguments.get("limit", ROSTER_PAGE_GOALS)
         )
+
+    async def record_goal_checks(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Fill frozen checklist rows with goal-ID-bound assessments."""
+
+        case = await self._checklist()
+        entries = [dict(item) for item in case.goal_checklist]
+        by_id = {item["goal_id"]: item for item in entries}
+        reviews = arguments["reviews"]
+        if len({item["goal_id"] for item in reviews}) != len(reviews):
+            raise ValueError("A goal ID may occur only once in a review batch")
+        with global_check_reads():
+            for review in reviews:
+                item = by_id.get(review["goal_id"])
+                if item is None:
+                    raise ValueError("Goal ID is not in this check's eligible snapshot")
+                if item["revision"] != review["source_revision"]:
+                    raise ValueError("Goal revision does not match the checklist snapshot")
+                if review["verdict"] not in VERDICTS:
+                    raise ValueError("Unknown goal review verdict")
+                if (
+                    len(review["evidence"].strip()) < 10
+                    or len(review["next_step"].strip()) < 2
+                ):
+                    raise ValueError("Each goal needs observed evidence and a next step")
+                goal = await self.store.find_entity(ChatGoal, "id", item["goal_id"])
+                if goal is None:
+                    raise ValueError("Goal no longer exists; leave this check incomplete")
+                if await goal_is_held(self.store, goal):
+                    raise ValueError("Held goals are excluded from scheduled reviews")
+                item["review"] = {
+                    "verdict": review["verdict"],
+                    "evidence": review["evidence"].strip(),
+                    "next_step": review["next_step"].strip(),
+                    "source_revision": review["source_revision"],
+                    "observed_status": goal.status.value,
+                    "observed_revision": goal.revision,
+                    "reviewed_at": utc_now().isoformat(),
+                }
+        updated = await self.store.update(
+            ButlerRecoveryCase,
+            case.id,
+            {"goal_checklist": entries},
+            expected_revision=case.revision,
+        )
+        return await coverage(self.store, updated)
 
     async def project(self, arguments: dict[str, Any]) -> dict[str, Any]:
         return await self._project_read(arguments)
@@ -513,6 +603,11 @@ class ButlerGlobalActions:
     async def _goal_read(self, arguments: dict[str, Any]) -> dict[str, Any]:
         (await self._project(arguments["project_id"]))
         with global_check_reads():
+            goal = await self.store.find_entity(
+                ChatGoal, "session_id", arguments["session_id"]
+            )
+            if goal is not None and await goal_is_held(self.store, goal):
+                raise ValueError("Held goals are outside this scheduled check")
             return await self.work.goal_detail(
                 arguments["project_id"], arguments["session_id"]
             )
@@ -578,6 +673,22 @@ class ButlerGlobalActions:
     async def work_change(self, arguments: dict[str, Any]) -> dict[str, Any]:
         return await self._dispatch_work(arguments, change=True)
 
+    async def _refuse_held_target(
+        self, project_id: str, payload: dict[str, Any]
+    ) -> None:
+        """Scheduled work must not mutate a goal under an explicit hold."""
+
+        with global_check_reads():
+            goal = None
+            if isinstance(payload.get("goal_id"), str):
+                goal = await self.store.find_entity(ChatGoal, "id", payload["goal_id"])
+            elif isinstance(payload.get("session_id"), str):
+                goal = await self.store.find_entity(
+                    ChatGoal, "session_id", payload["session_id"]
+                )
+            if goal is not None and goal.engagement_id == project_id and await goal_is_held(self.store, goal):
+                raise ValueError("Held goals are outside this scheduled check")
+
     async def _dispatch_work(
         self, arguments: dict[str, Any], *, change: bool
     ) -> dict[str, Any]:
@@ -596,6 +707,8 @@ class ButlerGlobalActions:
             route = "work_read" if entry[3] else "work_change"
             raise ValueError(f"Use nebula.global.{route} for {operation}")
         payload = arguments["arguments"]
+        if change:
+            await self._refuse_held_target(project_id, payload)
         try:
             Draft202012Validator(entry[2]).validate(payload)
         except ValidationError as exc:
@@ -618,6 +731,7 @@ class ButlerGlobalActions:
         project_id = arguments["project_id"]
         expected = arguments["expected_authority_revision"]
         (await self._act(project_id, expected))
+        await self._refuse_held_target(project_id, arguments)
         change = {
             key: value
             for key, value in arguments.items()
@@ -798,6 +912,8 @@ class ButlerGlobalActions:
         if project.status != EngagementStatus.ACTIVE:
             raise ValueError("Activate the project before creating a recovery goal")
         source = await self.store.get(ChatGoal, arguments["source_goal_id"])
+        if await goal_is_held(self.store, source):
+            raise ValueError("Held goals are outside this scheduled check")
         if (
             source.engagement_id != project_id
             or source.parent_goal_id is not None
@@ -939,6 +1055,11 @@ class ButlerGlobalActions:
 
     async def _main_goal(self, project_id: str, arguments: dict[str, Any]) -> None:
         with global_check_reads():
+            goal_entity = await self.store.find_entity(
+                ChatGoal, "session_id", arguments["session_id"]
+            )
+            if goal_entity is not None and await goal_is_held(self.store, goal_entity):
+                raise ValueError("Held goals are outside this scheduled check")
             current = await self.work.goal_detail(project_id, arguments["session_id"])
         goal = current.get("goal")
         if current.get("kind") != "main":
@@ -1183,6 +1304,36 @@ class ButlerGlobalActions:
                 },
                 RiskClass.LOCAL_READ,
                 self.roster_page,
+            ),
+            (
+                "nebula.global.record_goal_checks",
+                "Record evidence and a next step for each eligible goal ID in this scheduled check. Submit batches after reading the roster; held goals are excluded. Core refuses check completion until every eligible ID has a row.",
+                {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "reviews": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 100,
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": False,
+                                "properties": {
+                                    "goal_id": _ID,
+                                    "source_revision": _REV,
+                                    "verdict": {"type": "string", "enum": sorted(VERDICTS)},
+                                    "evidence": {"type": "string", "minLength": 10, "maxLength": 1000},
+                                    "next_step": {"type": "string", "minLength": 2, "maxLength": 500},
+                                },
+                                "required": ["goal_id", "source_revision", "verdict", "evidence", "next_step"],
+                            },
+                        }
+                    },
+                    "required": ["reviews"],
+                },
+                RiskClass.WORKSPACE_WRITE,
+                self.record_goal_checks,
             ),
             (
                 "nebula.global.project",

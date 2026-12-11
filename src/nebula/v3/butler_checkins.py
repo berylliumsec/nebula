@@ -192,6 +192,8 @@ def butler_checkins_router(store: NebulaStore) -> APIRouter:
         items = []
         for item, name in cases:
             source = item.source_session_id
+            checklist = item.goal_checklist
+            exempted = set(item.goal_checklist_exempted_ids)
             items.append(
                 {
                     "id": item.id,
@@ -204,6 +206,27 @@ def butler_checkins_router(store: NebulaStore) -> APIRouter:
                     "result": result_line(item),
                     "summary": _clip(item.check_summary.strip(), SUMMARY_CHARACTERS),
                     "outcome": _clip(item.outcome.strip(), 500),
+                    "goal_coverage": (
+                        {
+                            "total": len(checklist),
+                            "reviewed": sum(row.get("review") is not None for row in checklist),
+                            "held_excluded": item.held_goal_count + len(exempted),
+                            "missing_goal_ids": [
+                                row["goal_id"] for row in checklist
+                                if row.get("review") is None and row["goal_id"] not in exempted
+                            ],
+                            "goals": [
+                                {
+                                    **row,
+                                    "exempted": row["goal_id"] in exempted,
+                                }
+                                for row in checklist
+                            ],
+                        }
+                        if item.signal == GLOBAL_SIGNAL
+                        and item.goal_checklist_started_at is not None
+                        else None
+                    ),
                     "finished_at": item.finished_at,
                     "check_session_id": item.investigation_session_id,
                     "check_url": chat_url(

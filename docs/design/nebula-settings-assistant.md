@@ -1515,6 +1515,14 @@ does not post, such as "No change" or a check that never ran, are left out.
 Each row shows the finish time in the chosen time zone, the project or
 **Nebula-wide**, what the check was about, the first line of Butler's reply and
 a result label: **Needs you**, **Uncertain**, **Resolved** or **Closed**.
+For a new Nebula-wide scheduled check, Core freezes the running, paused and
+blocked main-goal IDs at the start. Goals under an explicit project or chat
+hold are excluded. The expanded check-in groups each eligible goal's verdict,
+observed Core evidence and next step by project, with a link to its goal chat.
+It shows the excluded hold count and missing assessments. Core cannot accept
+scheduled completion while an eligible goal lacks a saved assessment; an
+interrupted check remains visible as incomplete or uncertain. Older checks
+without this record say so instead of implying full coverage.
 Filters choose the project, **Last 24 hours**, **Last 7 days** (default) or
 **Last 30 days**, and results, each chip with its count. Clicking a row expands
 Butler's full reply with **Open check chat**, **Open** the chat the check was

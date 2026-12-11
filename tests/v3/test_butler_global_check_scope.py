@@ -49,6 +49,7 @@ from nebula.v3.domain import (
     Engagement,
     EngagementStatus,
     ProviderProfile,
+    ProjectHold,
     ToolCallOrigin,
     utc_now,
 )
@@ -385,6 +386,67 @@ async def test_roster_pages_cover_every_open_goal_once(nebula):
     assert page["roster_page"]["goals_total"] == len(seen) == 2
 
 
+async def test_scheduled_checklist_excludes_held_goals_and_freezes_membership(nebula):
+    from nebula.v3.butler_goal_checklist import missing_goal_ids
+
+    await nebula.store.create(
+        ProjectHold(
+            engagement_id="steered",
+            session_id=nebula.chats["steered"].id,
+            status="held",
+            reason="Operator priority hold",
+        )
+    )
+    actions = ButlerGlobalActions(
+        nebula.store, nebula.work, nebula.root, nebula.case.id, runtime_local=True
+    )
+    with pytest.raises(ValueError, match="Held goals are outside"):
+        await actions.goal_action({
+            "project_id": "steered",
+            "session_id": nebula.chats["steered"].id,
+            "expected_authority_revision": nebula.policies["steered"].revision,
+            "expected_revision": nebula.goals["steered"].revision,
+            "action": "pause",
+        })
+    page = await actions.roster_page({"cursor": 0, "limit": 100})
+    ids = [goal["goal_id"] for row in page["act_projects"] for goal in row["goals"]]
+    assert ids == [nebula.goals["anchor"].id]
+    assert page["held_goals_excluded"] == 1
+    case = await nebula.store.get(ButlerRecoveryCase, nebula.case.id)
+    assert await missing_goal_ids(nebula.store, case) == ids
+    await nebula.store.create(
+        ProjectHold(
+            engagement_id="anchor",
+            session_id=nebula.chats["anchor"].id,
+            status="held",
+            reason="New operator hold",
+        )
+    )
+    assert await missing_goal_ids(nebula.store, case) == []
+    assert (await actions.roster_page({"cursor": 0, "limit": 100}))["roster_page"]["goals_total"] == 1
+
+
+async def test_scheduled_checklist_rejects_unknown_and_duplicate_goal_ids(nebula):
+    actions = ButlerGlobalActions(
+        nebula.store, nebula.work, nebula.root, nebula.case.id, runtime_local=True
+    )
+    await actions.roster_page({"cursor": 0, "limit": 100})
+    case = await nebula.store.get(ButlerRecoveryCase, nebula.case.id)
+    item = case.goal_checklist[0]
+    review = {
+        "goal_id": item["goal_id"],
+        "source_revision": item["revision"],
+        "verdict": "no_action_needed",
+        "evidence": "Core reports this goal running.",
+        "next_step": "Continue work.",
+    }
+    with pytest.raises(ValueError, match="only once"):
+        await actions.record_goal_checks({"reviews": [review, review]})
+    with pytest.raises(ValueError, match="eligible snapshot"):
+        await actions.record_goal_checks({"reviews": [{**review, "goal_id": "other"}]})
+    assert all(row["review"] is None for row in (await nebula.store.get(ButlerRecoveryCase, case.id)).goal_checklist)
+
+
 async def test_scheduled_check_completion_requires_recorded_goal_roster(nebula):
     session = await nebula.store.create(
         ChatSession(
@@ -460,6 +522,32 @@ async def test_scheduled_check_completion_requires_recorded_goal_roster(nebula):
     assert missing_scheduled_roster_cursor(
         (await nebula.store.get(ButlerRecoveryCase, nebula.case.id)).steps
     ) is None
+    with pytest.raises(ToolNotPermitted, match="Missing goal IDs"):
+        await broker.execute(invocation, scope)
+    snapshot = await nebula.store.get(ButlerRecoveryCase, nebula.case.id)
+    assert {item["goal_id"] for item in snapshot.goal_checklist} == {
+        nebula.goals[name].id for name in ("anchor", "steered")
+    }
+    recorded = await butler.invoke(
+        {
+            "operation": "nebula.global.record_goal_checks",
+            "arguments": {
+                "reviews": [
+                    {
+                        "goal_id": item["goal_id"],
+                        "source_revision": item["revision"],
+                        "verdict": "no_action_needed",
+                        "evidence": "Core roster shows this goal remains open.",
+                        "next_step": "Continue current work.",
+                    }
+                    for item in snapshot.goal_checklist
+                ]
+            },
+        },
+        change=True,
+    )
+    assert recorded["reviewed"] == recorded["total"] == 2
+    assert recorded["missing_goal_ids"] == []
     assert (await broker.execute(invocation, scope)).output["accepted"] is True
 
 

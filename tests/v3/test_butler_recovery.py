@@ -687,6 +687,82 @@ async def test_completed_scheduled_check_without_roster_read_is_uncertain(tmp_pa
     assert "roster read stopped before cursor 0" in settled.outcome
 
 
+async def test_completed_scheduled_check_without_goal_rows_is_uncertain(tmp_path):
+    store, project, parent, _, policy, worker_id = await _setup(tmp_path)
+    target = await store.create(
+        ChatGoal(
+            engagement_id=project.id,
+            session_id=parent.id,
+            objective="Continue research",
+            completion_criteria=["Evidence saved"],
+            status=ChatGoalStatus.RUNNING,
+        )
+    )
+    case = await store.create(
+        ButlerRecoveryCase(
+            engagement_id=project.id,
+            trigger="periodic",
+            signal="butler.global_periodic_check",
+            source_event_id="periodic-event",
+            source_event_sequence=1,
+            authority_revision=policy.revision,
+            status="observed",
+            summary="Scheduled mandate",
+            goal_checklist_started_at=utc_now(),
+            goal_checklist=[{
+                "goal_id": target.id,
+                "project_id": project.id,
+                "session_id": parent.id,
+                "revision": target.revision,
+                "review": None,
+            }],
+            steps=[{
+                "operation": "nebula.global.roster",
+                "status": "applied",
+                "roster_page": {"cursor": 0, "goals_total": 1, "goals_shown": 1, "next_cursor": None},
+            }],
+        )
+    )
+    check = await store.create(
+        ChatSession(
+            engagement_id=project.id,
+            parent_session_id=parent.id,
+            title="Butler check",
+            provider_profile_id=parent.provider_profile_id,
+            model=parent.model,
+            metadata={"control_assistant": True, "butler_recovery_case_id": case.id},
+        )
+    )
+    await store.update(
+        ButlerRecoveryCase,
+        case.id,
+        {"investigation_session_id": check.id},
+        expected_revision=case.revision,
+    )
+    await store.create(
+        ChatGoal(
+            engagement_id=project.id,
+            session_id=check.id,
+            objective="Perform the mandate",
+            completion_criteria=["Assess every goal"],
+            status=ChatGoalStatus.COMPLETED,
+            completed_at=utc_now(),
+            completion_summary="All goals reviewed",
+            completion_evidence=[{"text": "Synthetic check result"}],
+            metadata={"butler_check_case_id": case.id},
+        )
+    )
+
+    class Agent:
+        async def run(self, claimed):
+            return "All goals reviewed", ChatBackend.PROVIDER, parent.provider_profile_id, parent.model, None
+
+    await _process(ButlerRecoveryService(store, Agent()), project.id, worker_id)
+    settled = await store.get(ButlerRecoveryCase, case.id)
+    assert settled.status == "uncertain"
+    assert target.id in settled.outcome
+
+
 async def test_blocked_goal_checkin_continues_same_case_through_agent_conversation(
     tmp_path,
 ):

@@ -336,8 +336,10 @@ _GLOBAL_ROUTES = (
     "for now; do not defer work you can do to a later check. "
     "Follow up on recent_unavailable_completion_reviews in the roster by reading "
     "the saved goal completion and reporting any review it still needs. "
-    "Judge every open goal, but report decisions, changes and exceptions in "
-    "the mandate's summary format rather than listing every goal by status. "
+    "For every eligible goal in the roster, record a verdict, observed Core "
+    "evidence and next step with nebula.global.record_goal_checks in batches. "
+    "Held goals are excluded and must be left alone. Keep the narrative summary "
+    "focused on decisions, changes and exceptions; the goal rows are saved separately. "
 )
 _GLOBAL_INSTRUCTIONS = (
     "You are Butler performing one Nebula-wide scheduled check under the "
@@ -346,7 +348,7 @@ _GLOBAL_INSTRUCTIONS = (
     "each project, not only the project hosting this check. The "
     "roster is paged: when roster_page.next_cursor is set, read every "
     "remaining page with nebula.global.roster (cursor=next_cursor) until it "
-    "is null, and judge every open goal. "
+    "is null, and record a check for every eligible goal ID. "
     + _GLOBAL_ROUTES
     + "Read the live project roster, choose "
     "which projects need work, and follow the mandate within Core's controls. "
@@ -422,7 +424,7 @@ _SCHEDULED_FRAME = (
     "paused, blocked); cover each project. The roster is paged: when "
     "roster_page.next_cursor is set, read every remaining page with "
     "nebula.global.roster (cursor=next_cursor) until it is null, and judge "
-    "every open goal. " + _GLOBAL_ROUTES + "A change to another project runs "
+    "every eligible goal ID. " + _GLOBAL_ROUTES + "A change to another project runs "
     "on that project's worker: state=accepted means it is queued, so read the "
     "project again before reporting it. Use nebula.capabilities.search and "
     "describe before invoking tools, and read live state and revisions before "
@@ -529,6 +531,7 @@ def missing_scheduled_roster_cursor(steps: list[dict[str, Any]]) -> int | None:
 def _possible_change(steps: list[dict[str, Any]]) -> bool:
     return any(
         step.get("operation") in _BACKGROUND_CHANGES
+        and step.get("operation") != "nebula.global.record_goal_checks"
         and step.get("status") in {"uncertain", "running"}
         for step in steps
     )
@@ -536,7 +539,9 @@ def _possible_change(steps: list[dict[str, Any]]) -> bool:
 
 def _applied_change(steps: list[dict[str, Any]]) -> bool:
     return any(
-        step.get("operation") in _BACKGROUND_CHANGES and step.get("status") == "applied"
+        step.get("operation") in _BACKGROUND_CHANGES
+        and step.get("operation") != "nebula.global.record_goal_checks"
+        and step.get("status") == "applied"
         for step in steps
     )
 
@@ -1405,7 +1410,9 @@ class ButlerRecoveryAgent:
                         "verify Core results, and report remaining blockers."
                     ),
                     completion_criteria=[
-                        "Read every page of the Act project and open-goal roster.",
+                        "Read every page of the Act project and eligible-goal roster.",
+                        "Record a verdict, observed Core evidence, and next step "
+                        "for each eligible goal ID; leave held goals alone.",
                         "Perform the due checks and actions in the pinned BUTLER.md; "
                         "verify each claimed change against saved state.",
                         "Report completed work, unresolved blockers, and evidence. "
@@ -1915,6 +1922,8 @@ class ButlerRecoveryService:
     async def _global_idle_goal_count(self) -> int:
         """Count unresolved main goals when no Act project has a running one."""
 
+        from .butler_goal_checklist import goal_is_held
+
         project_ids = {
             project.id
             async for project in self.store.iter_readable_entities(Engagement)
@@ -1938,6 +1947,8 @@ class ButlerRecoveryService:
                 or goal.parent_goal_id
                 or goal.metadata.get("butler_check_case_id")
             ):
+                continue
+            if await goal_is_held(self.store, goal):
                 continue
             if goal.status == ChatGoalStatus.RUNNING:
                 running += 1
@@ -3840,6 +3851,25 @@ class ButlerRecoveryService:
                 )
             )
             next_check = None
+        exempted_check_goals: list[str] = []
+        if (
+            case.signal == "butler.global_periodic_check"
+            and status not in {"observed", "verifying", "cancelled"}
+        ):
+            from .butler_goal_checklist import checklist_state
+
+            missing_checks, exempted_check_goals = await checklist_state(
+                self.store, current
+            )
+            if current.goal_checklist_started_at is None or missing_checks:
+                status = "uncertain"
+                detail = (
+                    ", ".join(missing_checks[:15])
+                    + (f" (+{len(missing_checks) - 15} more)" if len(missing_checks) > 15 else "")
+                    if missing_checks
+                    else "checklist not initialized"
+                )
+                outcome = f"Scheduled goal checklist incomplete: {detail}. {outcome}"[:1000]
         (
             await self._update_case(
                 current,
@@ -3852,6 +3882,7 @@ class ButlerRecoveryService:
                 model_turn_id=turn_id,
                 next_check_at=next_check,
                 check_summary=(summary or "")[:20_000],
+                goal_checklist_exempted_ids=exempted_check_goals,
                 finished_at=utc_now()
                 if status not in {"verifying", "observed"}
                 else None,

@@ -167,6 +167,7 @@ _BACKGROUND_CHANGES = frozenset(
         "nebula.global.set_chat_settings",
         "nebula.global.set_assistant_defaults",
         "nebula.global.work_change",
+        "nebula.global.record_goal_checks",
         "nebula.global.create_child_project",
     }
 )
@@ -1554,6 +1555,28 @@ class ButlerCapabilities:
             case = await self._background_case()
             if change and name not in _BACKGROUND_CHANGES:
                 raise ValueError("this operation is unavailable to background Butler")
+            if change and case.signal == "butler.global_periodic_check":
+                from .butler_goal_checklist import goal_is_held
+                from .execution_scope import global_check_reads
+
+                target = payload.get("arguments", payload)
+                if isinstance(target, dict):
+                    with global_check_reads():
+                        goal_id = target.get("goal_id") or target.get("source_goal_id")
+                        session_id = target.get("session_id")
+                        held_goal = (
+                            await self._store.find_entity(ChatGoal, "id", goal_id)
+                            if isinstance(goal_id, str)
+                            else await self._store.find_entity(
+                                ChatGoal, "session_id", session_id
+                            )
+                            if isinstance(session_id, str)
+                            else None
+                        )
+                        if held_goal is not None and await goal_is_held(
+                            self._store, held_goal
+                        ):
+                            raise ValueError("Held goals are outside scheduled checks")
             if change:
                 (await self._check_background_change_reason(case, name, payload))
             from .control_assistant_work import HOLD_OPERATIONS

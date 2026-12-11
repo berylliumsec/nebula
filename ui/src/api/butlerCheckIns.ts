@@ -25,6 +25,32 @@ export interface ButlerCheckIn {
   checkSessionId?: string;
   /** The chat the check was about, when it still exists. */
   sourceSession?: { id: string; title: string };
+  goalCoverage?: ButlerGoalCoverage;
+}
+
+export interface ButlerGoalCoverage {
+  total: number;
+  reviewed: number;
+  heldExcluded: number;
+  missingGoalIds: string[];
+  goals: Array<{
+    goalId: string;
+    projectId: string;
+    projectName: string;
+    sessionId: string;
+    title: string;
+    objective: string;
+    status: string;
+    revision: number;
+    exempted: boolean;
+    review?: {
+      verdict: string;
+      evidence: string;
+      nextStep: string;
+      observedStatus: string;
+      observedRevision: number;
+    };
+  }>;
 }
 
 export type ButlerCheckInCounts = Record<"all" | ButlerCheckInStatus, number>;
@@ -58,6 +84,30 @@ interface WireCheckIn {
   finished_at?: string | null;
   check_session_id?: string | null;
   source_session?: { id: string; title: string } | null;
+  goal_coverage?: {
+    total: number;
+    reviewed: number;
+    held_excluded: number;
+    missing_goal_ids: string[];
+    goals: Array<{
+      goal_id: string;
+      project_id: string;
+      project_name: string;
+      session_id: string;
+      title: string;
+      objective: string;
+      status: string;
+      revision: number;
+      exempted: boolean;
+      review?: {
+        verdict: string;
+        evidence: string;
+        next_step: string;
+        observed_status: string;
+        observed_revision: number;
+      } | null;
+    }>;
+  } | null;
 }
 
 export function checkInPath(query: ButlerCheckInQuery = {}): string {
@@ -85,6 +135,30 @@ function mapCheckIn(item: WireCheckIn): ButlerCheckIn {
     finishedAt: item.finished_at ?? undefined,
     checkSessionId: item.check_session_id ?? undefined,
     sourceSession: item.source_session ?? undefined,
+    goalCoverage: item.goal_coverage ? {
+      total: item.goal_coverage.total,
+      reviewed: item.goal_coverage.reviewed,
+      heldExcluded: item.goal_coverage.held_excluded,
+      missingGoalIds: item.goal_coverage.missing_goal_ids,
+      goals: item.goal_coverage.goals.map((goal) => ({
+        goalId: goal.goal_id,
+        projectId: goal.project_id,
+        projectName: goal.project_name,
+        sessionId: goal.session_id,
+        title: goal.title,
+        objective: goal.objective,
+        status: goal.status,
+        revision: goal.revision,
+        exempted: goal.exempted,
+        review: goal.review ? {
+          verdict: goal.review.verdict,
+          evidence: goal.review.evidence,
+          nextStep: goal.review.next_step,
+          observedStatus: goal.review.observed_status,
+          observedRevision: goal.review.observed_revision,
+        } : undefined,
+      })),
+    } : undefined,
   };
 }
 

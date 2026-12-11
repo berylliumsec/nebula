@@ -160,6 +160,31 @@ function CheckInRow({ item, timeZone, open, onToggle, onOpenChat, onAsk }: { ite
       <p className={styles.meta}>{item.trigger === "periodic" ? "Periodic check" : "Event check"} · {item.signal}{item.scope === "nebula" ? ` · run from ${item.project.name}` : ""}</p>
       {item.outcome && !item.summary.startsWith(item.outcome.slice(0, 200)) && <p className={styles.meta}>Core: {item.outcome}</p>}
       {item.summary ? <div className={styles.summary}><ButlerMarkdown content={item.summary} /></div> : <p className={styles.meta}>Butler saved no reply for this check.</p>}
+      {item.goalCoverage ? <div className={styles.coverage}>
+        <p className={styles.coverageCount}>
+          Goal coverage: {item.goalCoverage.reviewed} of {item.goalCoverage.total} assessed
+          {item.goalCoverage.heldExcluded ? ` · ${item.goalCoverage.heldExcluded} held excluded` : ""}
+          {item.goalCoverage.missingGoalIds.length ? ` · ${item.goalCoverage.missingGoalIds.length} missing` : ""}
+        </p>
+        {Array.from(new Set(item.goalCoverage.goals.map((goal) => goal.projectId))).map((projectId) => {
+          const goals = item.goalCoverage!.goals.filter((goal) => goal.projectId === projectId);
+          return <details key={projectId} className={styles.coverageProject}>
+            <summary>{goals[0]?.projectName || projectId} · {goals.length} {goals.length === 1 ? "goal" : "goals"}</summary>
+            <ul className={styles.coverageGoals}>{goals.map((goal) => <li key={goal.goalId}>
+              <div className={styles.coverageGoalTitle}>
+                <strong>{goal.title || goal.objective}</strong>
+                <span>{goal.exempted ? "Held during check" : goal.review?.verdict.replaceAll("_", " ") || "Missing assessment"}</span>
+              </div>
+              <p className={styles.meta}>Goal ID: {goal.goalId} · {goal.status} at snapshot</p>
+              {goal.review && <>
+                <p>{goal.review.evidence}</p>
+                <p className={styles.meta}>Next: {goal.review.nextStep}</p>
+              </>}
+              <button type="button" className="button secondary" onClick={() => onOpenChat(goal.sessionId, goal.title || goal.objective, goal.projectId)}>Open goal chat</button>
+            </li>)}</ul>
+          </details>;
+        })}
+      </div> : item.scope === "nebula" ? <p className={styles.meta}>This older check has no goal-by-goal record.</p> : null}
       <div className={styles.actions}>
         {item.checkSessionId && <button type="button" className="button primary" onClick={() => onOpenChat(item.checkSessionId!, `Butler check · ${item.title}`, item.project.id)}>Open check chat</button>}
         {item.sourceSession && <button type="button" className="button secondary" onClick={() => onOpenChat(item.sourceSession!.id, item.sourceSession!.title, item.project.id)}>Open {item.sourceSession.title || "chat"}</button>}
