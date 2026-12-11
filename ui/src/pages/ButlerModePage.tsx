@@ -1496,6 +1496,7 @@ export function ButlerModePage() {
       }
       refreshBoard();
     } catch (caught) {
+      // diagnostic-expected: the retry alert shows the failure and the board reloads the current state from Core.
       setCoordinationError(caught instanceof Error ? caught.message : "Core could not update coordination.");
       refreshBoard();
     } finally {
