@@ -545,15 +545,17 @@ class RuntimePlatform:
             raise RuntimePlatformError(
                 "OCI capabilities are available only through run_command"
             )
-        engagement = await self.store.get(Engagement, engagement_id)
-        scope = (
-            (await self.store.get(ScopePolicy, engagement.scope_policy_id))
-            if engagement.scope_policy_id
-            else ScopePolicy(id=f"scope:{engagement.id}", engagement_id=engagement.id)
-        )
         from .execution_policy import effective_scope
 
-        scope = await effective_scope(self.store, engagement_id, scope)
+        # Tool construction reads current policy; no tool runs during setup.
+        with self.store.database.read_only():
+            engagement = await self.store.get(Engagement, engagement_id)
+            scope = (
+                (await self.store.get(ScopePolicy, engagement.scope_policy_id))
+                if engagement.scope_policy_id
+                else ScopePolicy(id=f"scope:{engagement.id}", engagement_id=engagement.id)
+            )
+            scope = await effective_scope(self.store, engagement_id, scope)
         search_enabled = web_search_enabled(scope)
         if (
             not mcp_profiles
@@ -565,37 +567,47 @@ class RuntimePlatform:
         registry = ToolRegistry()
         privileged_names: set[str] = set()
         if settings_assistant:
-            from .butler_capabilities import ButlerCapabilities
+            from .butler_capabilities import CLIENT_SURFACES, ButlerCapabilities
 
+            if client_surface not in CLIENT_SURFACES:
+                raise ValueError("unknown Butler client surface")
             observer = bool(
                 engagement_id == BUTLER_HOME_PROJECT and butler_focus_project
             )
-            if observer:
-                await self._check_focus_privacy(butler_focus_project, provider)
-            for plugin in (
-                await ButlerCapabilities.create(
-                    self.store,
-                    self.artifact_store,
-                    butler_focus_project if observer else engagement_id,
-                    observer=observer,
-                    butler_actions=self.butler_actions,
-                    settings_api=self.settings_assistant_api,
-                    work=self.control_assistant_work,
-                    memory=self.butler_memory,
-                    operator_message=operator_message,
-                    operator_turn_id=operator_turn_id,
-                    background_case_id=background_case_id,
-                    instructions_root=getattr(self, "butler_instructions_root", None),
-                    background_runtime_local=bool(provider and provider.config.local),
-                    notebooks=self.mcp_service.notebook_tools.notebooks
-                    if self.mcp_service is not None
-                    and self.mcp_service.notebook_tools is not None
-                    else None,
-                    workspace=self.workspace_service,
-                    container_terminals=self.container_terminal_service,
-                    client_surface=client_surface,
-                )
-            ).plugins():
+
+            async def create_capabilities() -> ButlerCapabilities:
+                with self.store.database.read_only():
+                    if observer:
+                        await self._check_focus_privacy(butler_focus_project, provider)
+                    return await ButlerCapabilities.create(
+                        self.store,
+                        self.artifact_store,
+                        butler_focus_project if observer else engagement_id,
+                        observer=observer,
+                        butler_actions=self.butler_actions,
+                        settings_api=self.settings_assistant_api,
+                        work=self.control_assistant_work,
+                        memory=self.butler_memory,
+                        operator_message=operator_message,
+                        operator_turn_id=operator_turn_id,
+                        background_case_id=background_case_id,
+                        instructions_root=getattr(self, "butler_instructions_root", None),
+                        background_runtime_local=bool(provider and provider.config.local),
+                        notebooks=self.mcp_service.notebook_tools.notebooks
+                        if self.mcp_service is not None
+                        and self.mcp_service.notebook_tools is not None
+                        else None,
+                        workspace=self.workspace_service,
+                        container_terminals=self.container_terminal_service,
+                        client_surface=client_surface,
+                    )
+
+            plugins = (
+                (await create_capabilities()).plugins()
+                if observer or background_case_id is not None
+                else ButlerCapabilities.deferred_interactive_plugins(create_capabilities)
+            )
+            for plugin in plugins:
                 registry.register(plugin)
                 privileged_names.add(plugin.spec.name)
         if search_enabled and background_case_id is None:
@@ -604,12 +616,14 @@ class RuntimePlatform:
             if self.mcp_service is None:
                 raise RuntimePlatformError("Core MCP execution service is unavailable")
             try:
-                for plugin in await build_mcp_tool_plugins(
-                    self.mcp_service,
-                    mcp_profiles,
-                    engagement_id=engagement_id,
-                    bypass_permissions=scope.bypass_permissions,
-                ):
+                with self.store.database.read_only():
+                    plugins = await build_mcp_tool_plugins(
+                        self.mcp_service,
+                        mcp_profiles,
+                        engagement_id=engagement_id,
+                        bypass_permissions=scope.bypass_permissions,
+                    )
+                for plugin in plugins:
                     registry.register(plugin)
             except Exception as exc:
                 raise RuntimePlatformError(str(exc)) from exc
@@ -621,6 +635,9 @@ class RuntimePlatform:
             registry,
             output_service=ToolOutputService(self.store, self.artifact_store),
         )
+        with self.store.database.read_only():
+            auto_approve = await project_auto_approves_tools(self.store, engagement_id)
+            workspace = await self.workspace_for(engagement_id)
         broker = ToolBroker(
             registry=registry,
             policy_engine=PolicyEngine(),
@@ -632,7 +649,7 @@ class RuntimePlatform:
             evidence_recorder=StoreToolEvidenceRecorder(
                 self.store, self.artifact_store
             ),
-            auto_approve=(await project_auto_approves_tools(self.store, engagement_id)),
+            auto_approve=auto_approve,
         )
         return RuntimeToolComponents(
             broker=_ControlAssistantScopeBroker(broker, privileged_names)
@@ -641,7 +658,7 @@ class RuntimePlatform:
             # Only product-control tools bypass project policy. General tools
             # retain the saved scope and their ordinary approval requirements.
             scope=scope,
-            workspace=(await self.workspace_for(engagement_id)),
+            workspace=workspace,
             specs={spec.name: spec for spec in registry.specs()},
         )
 

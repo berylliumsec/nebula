@@ -6,6 +6,7 @@ are advertised to a model; the exact action schema is returned on demand.
 
 from __future__ import annotations
 
+import asyncio
 import re
 import hashlib
 import json
@@ -1792,36 +1793,74 @@ class ButlerCapabilities:
         return applied if isinstance(applied, dict) else {"result": applied}
 
     def plugins(self) -> list[AnalysisTool]:
+        return self._gateway_plugins(
+            self.search,
+            self.describe,
+            self.invoke,
+            background=self._background_case_id is not None,
+        )
+
+    @classmethod
+    def deferred_interactive_plugins(
+        cls, create: Callable[[], Awaitable[ButlerCapabilities]]
+    ) -> list[AnalysisTool]:
+        """Build the turn's private action catalog only if it uses the gateway."""
+        gateway: ButlerCapabilities | None = None
+        lock = asyncio.Lock()
+
+        async def resolve() -> ButlerCapabilities:
+            nonlocal gateway
+            if gateway is None:
+                async with lock:
+                    if gateway is None:
+                        gateway = await create()
+            return gateway
+
+        async def search(arguments):
+            return await (await resolve()).search(arguments)
+
+        async def describe(arguments):
+            return await (await resolve()).describe(arguments)
+
+        async def invoke(arguments, *, change):
+            return await (await resolve()).invoke(arguments, change=change)
+
+        return cls._gateway_plugins(search, describe, invoke, background=False)
+
+    @staticmethod
+    def _gateway_plugins(
+        search, describe, invoke, *, background: bool
+    ) -> list[AnalysisTool]:
         descriptions = (
             (
                 "nebula.capabilities.search",
                 "Find Butler actions by intent: projects, selected-project chats and agents, goals, approvals, settings, help, or navigation. Empty query lists categories. Describe a match before invoking it.",
                 _SEARCH_SCHEMA,
                 RiskClass.LOCAL_READ,
-                self.search,
+                search,
             ),
             (
                 "nebula.capabilities.describe",
                 "Get one listed action's exact arguments, effects, and whether to call read or change.",
                 _DESCRIBE_SCHEMA,
                 RiskClass.LOCAL_READ,
-                self.describe,
+                describe,
             ),
             (
                 "nebula.capabilities.read",
                 "Run one described read-only action against authoritative Core state for this selected project. Pass its exact operation and arguments.",
                 _INVOKE_SCHEMA,
                 RiskClass.LOCAL_READ,
-                lambda args: self.invoke(args, change=False),
+                lambda args: invoke(args, change=False),
             ),
             (
                 "nebula.capabilities.change",
                 "Run one described project-scoped change under this project's standing Act authority. Core checks target, revision and permissions; report saved state accurately."
-                if self._background_case_id is not None
+                if background
                 else "Run one described project-scoped change only when the operator requested it. Core checks target, revision and permissions; report saved state or pending browser action accurately.",
                 _INVOKE_SCHEMA,
                 RiskClass.WORKSPACE_WRITE,
-                lambda args: self.invoke(args, change=True),
+                lambda args: invoke(args, change=True),
             ),
         )
         return [
