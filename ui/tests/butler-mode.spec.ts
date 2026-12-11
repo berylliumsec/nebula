@@ -1026,6 +1026,8 @@ test("Butler goal brief preserves the original objective on production LAN Core"
       else await summary.press("Enter");
       await expect(paragraphs).toHaveCount(3);
       await expect(paragraphs.first()).toBeVisible();
+      await expect(overview.getByText("Objective preview")).toBeHidden();
+      if (!isMobile) await expect(summary).toBeFocused();
       expect((await paragraphs.allTextContents()).join("")).toBe(objective);
       const first = (await paragraphs.nth(0).boundingBox())!;
       const second = (await paragraphs.nth(1).boundingBox())!;
@@ -1086,6 +1088,24 @@ test("Butler goal brief preserves the original objective on production LAN Core"
       await expect(work.getByRole("listitem")).toHaveCount(2);
       await expect(overview.locator("p").filter({hasText: "Objective preview"})).toContainText("Review scope");
       await expect(paragraphs.first()).toBeHidden();
+
+      const currentGoal = await (await api.get(route)).json() as {revision: number};
+      const shortObjective = "# Review brief\n\n- Check **headings**.\n- Read `docs/help.md`.";
+      const shortened = await coreMutation(api, "patch", route, {expected_revision: currentGoal.revision,
+        objective: shortObjective, completion_criteria, plan, active_plan_index: 1});
+      expect(shortened.ok(), await shortened.text()).toBe(true);
+      await page.reload();
+      await expect(instructions.getByRole("heading", {name: "Review brief", level: 4})).toBeVisible();
+      await expect(instructions.locator("li > strong")).toHaveText("headings");
+      await expect(instructions.locator("li > code")).toHaveText("docs/help.md");
+      await expect(overview.getByText("Objective preview")).toHaveCount(0);
+      await expect(copy).toBeVisible();
+      if (isMobile) await summary.tap();
+      else await summary.press("Enter");
+      await expect(instructions.getByRole("heading", {name: "Review brief"})).toBeHidden();
+      if (isMobile) await summary.tap();
+      else await summary.press("Enter");
+      await expect(instructions.getByRole("heading", {name: "Review brief", level: 4})).toBeVisible();
       const receipt = testInfo.outputPath("goal-brief-lan.json");
       await writeFile(receipt, JSON.stringify({origin: core.origin, bundle: entry, viewport: page.viewportSize()}));
       await testInfo.attach("goal-brief-lan", {path: receipt, contentType: "application/json"});

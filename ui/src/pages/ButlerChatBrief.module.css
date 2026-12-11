@@ -150,7 +150,6 @@
   background: var(--surface);
 }
 
-.card > p,
 .now p {
   margin: 0;
   /* Goals carry long paths, hashes and IDs with no break opportunity. */
@@ -358,9 +357,7 @@
   text-transform: capitalize;
 }
 
-.card > p, .goalSection { max-width: 72ch; }
-.card > p { white-space: pre-wrap; }
-.goalSection { min-width: 0; }
+.goalSection { min-width: 0; max-width: 72ch; }
 .goalSection h4 { margin: 0 0 6px; font-size: var(--type-secondary); font-weight: var(--weight-semibold); }
 .card .steps { border: 0; }
 .card .stepHead { padding-inline: 0; }
@@ -397,7 +394,19 @@
   border-radius: var(--radius-control);
   background: var(--surface-overlay);
 }
-.instructions { border-top: 1px solid var(--border-soft); min-width: 0; }
+.objective {
+  min-inline-size: 0;
+  border-block: 1px solid var(--border-soft);
+  padding-block-end: 12px;
+}
+.objectivePreview {
+  max-inline-size: 64ch;
+  margin: 0;
+  font-size: var(--type-body);
+  line-height: var(--leading-body);
+  overflow-wrap: anywhere;
+}
+.instructions[open] + .objectivePreview { display: none; }
 .instructions summary {
   display: flex;
   align-items: center;
@@ -407,6 +416,11 @@
   font-weight: var(--weight-semibold);
   cursor: pointer;
 }
+.instructions > summary {
+  color: var(--text-strong);
+  font-size: var(--type-control);
+}
+.instructions summary svg { flex: none; color: var(--muted); }
 .instructions[open] > summary svg,
 .original[open] > summary svg { transform: rotate(90deg); }
 .instructions summary:focus-visible {
@@ -419,11 +433,11 @@
 .instructionBody {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 16px;
-  max-inline-size: 66ch;
-  padding-block: 8px 0;
-  color: var(--text-strong);
-  font-size: var(--type-body);
+  gap: 20px;
+  max-inline-size: 64ch;
+  padding-block-start: 12px;
+  color: var(--text);
+  font-size: var(--type-reading);
 }
 
 .originalTools {
@@ -440,7 +454,10 @@
   min-block-size: var(--touch-target);
   display: grid;
   place-items: center;
+  border-color: transparent;
+  background: transparent;
 }
+.originalTools > button:hover { background: var(--surface-hover); }
 .original > summary {
   justify-content: start;
   margin-inline-end: calc(var(--touch-target) + 8px);
