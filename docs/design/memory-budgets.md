@@ -14,6 +14,14 @@ This is an explicit, reversible exception for selected projects while a protecte
 runner is built. It provides no memory limit or descendant-cleanup guarantee;
 leave the variable unset everywhere else and remove it when the runner ships.
 
+To revoke the exception, remove the variable from the installed service
+configuration and replace every Core execution worker that inherited it. A
+systemd reload or supervisor-only restart leaves retained workers with their
+old environment. Verify the effective environment of the new supervisor, API,
+and execution workers before declaring revocation complete. Use Core's project
+holds and managed deployment handoff when active work prevents a coordinated
+whole-Core restart; do not bypass a shutdown refusal by killing workers.
+
 | Boundary | Previous control | Current memory boundary |
 | --- | --- | --- |
 | `sandbox.py`, `runtime_platform.py` command and parser containers | Per-request OCI memory flag and runtime certification | Shared SQL reservation, frozen policy, explicit swap, protected guard/readback, full container tree |
