@@ -2291,7 +2291,7 @@ function BoardCard({ item, clock, expanded, approval, deciding, note, onToggle, 
       {note && !expanded && <span className={styles.cardNote} role="status" data-failed={note.startsWith("Not resumed") || note.startsWith("Not switched") ? "true" : undefined}>{note}</span>}
     </button>
     {held && <button type="button" className={styles.iconButton} disabled={releaseDisabled} aria-label={`Release ${item.title}`} title="Release" onClick={onRelease}><Play size={14} aria-hidden="true" /></button>}
-    <button type="button" className={styles.iconButton} data-priority={high ? "high" : undefined} aria-pressed={high} aria-label={`High priority: ${item.title}`} title={high ? "Clear high priority" : "High priority: taken first, and Butler's check-ins cover only high-priority goals"} onClick={() => onPriority(!high)}><ChevronUp size={14} aria-hidden="true" /></button>
+    <button type="button" className={styles.iconButton} data-priority={high ? "high" : undefined} aria-pressed={high} aria-label={`High priority: ${item.title}`} title={high ? "Clear high priority" : "High priority: taken first, and Butler's check-ins cover only high-priority goals"} onClick={() => onPriority(!high)}>{high ? <ChevronUp size={14} aria-hidden="true" data-icon="high" /> : <ArrowUp size={14} aria-hidden="true" data-icon="raise" />}</button>
     </div>
     {expanded && <div className={styles.cardDetail}>
       <p className={styles.cardMeta}><Timestamp value={item.updatedAt} prefix="Updated " /></p>

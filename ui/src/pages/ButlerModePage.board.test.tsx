@@ -576,6 +576,12 @@ it("lists high-priority chats first with a chevron and toggles priority from the
   // The toggle is on the collapsed card; no need to expand it first.
   expect(within(urgent).getByRole("button", { name: "High priority: New direction" })).toHaveAttribute("aria-pressed", "true");
   const fuzz = within(board).getByRole("article", { name: /^Fuzz parser/ });
+  // Only High uses the chevron; a normal card's toggle shows a different glyph.
+  expect(within(urgent).getByRole("button", { name: "High priority: New direction" }).querySelector('[data-icon="high"]')).not.toBeNull();
+  const raise = within(fuzz).getByRole("button", { name: "High priority: Fuzz parser" });
+  expect(raise).toHaveAttribute("aria-pressed", "false");
+  expect(raise.querySelector('[data-icon="raise"]')).not.toBeNull();
+  expect(raise.querySelector('[data-icon="high"]')).toBeNull();
   await userEvent.click(within(fuzz).getByRole("button", { name: "High priority: Fuzz parser" }));
   await waitFor(() => expect(setChatSessionPriority).toHaveBeenCalledWith("Fuzz parser", { priority: "high" }, undefined));
   // Selected cards: only the normal ones are raised.
