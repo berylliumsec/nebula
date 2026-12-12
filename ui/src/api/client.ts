@@ -7,7 +7,7 @@ import { FINAL_REQUEST_STATES, PendingRequestError, PendingRequestStore, encoded
   receiptId, receiptPending, requestIntent, waitForReceipt, type ContinuityScope, type PendingRequest, type RuntimeIdentity,
   type RuntimeRequestStatus } from "./durableRequests";
 import { mapTerminalSessionList, type TerminalSessionList, type WireTerminalSessionList } from "./terminalTypes";
-import type { StorageAction, StorageDashboard, StorageSource } from "./types";
+import type { StorageAction, StorageDashboard, StorageSource, WorkOutcomeTone } from "./types";
 import type {
   AgentRunSummary,
   ActionDescriptor,
@@ -486,7 +486,9 @@ interface WireEngagement extends WireEntity {
   status: EngagementSummary["status"];
   tags?: string[];
   work_enabled?: boolean;
-  work_stages?: Array<{ key: string; label: string; flag_when_empty?: boolean }>;
+  work_stages?: Array<{ key: string; label: string; flag_when_empty?: boolean; criteria?: string }>;
+  work_kinds?: Array<{ key: string; label: string; description?: string; parent_kind?: string | null; first_stage?: string | null; last_stage?: string | null }>;
+  work_outcomes?: Array<{ key: string; label: string; final?: boolean; tone?: string }>;
   parent_engagement_id?: string | null;
   workspace_path?: string | null;
   metadata?: JsonObject;
@@ -2178,7 +2180,9 @@ function mapEngagement(value: WireEngagement): EngagementSummary {
     status: value.status,
     tags: value.tags ?? [],
     workEnabled: value.work_enabled === true,
-    workStages: (value.work_stages ?? []).map((stage) => ({ key: stage.key, label: stage.label, flagWhenEmpty: stage.flag_when_empty === true })),
+    workStages: (value.work_stages ?? []).map((stage) => ({ key: stage.key, label: stage.label, flagWhenEmpty: stage.flag_when_empty === true, ...(stage.criteria ? { criteria: stage.criteria } : {}) })),
+    workKinds: (value.work_kinds ?? []).map((kind) => ({ key: kind.key, label: kind.label, description: kind.description ?? "", parentKind: kind.parent_kind ?? null, firstStage: kind.first_stage ?? null, lastStage: kind.last_stage ?? null })),
+    workOutcomes: (value.work_outcomes ?? []).map((outcome) => ({ key: outcome.key, label: outcome.label, final: outcome.final !== false, tone: (["green", "red", "orange", "blue", "muted"].includes(outcome.tone ?? "") ? outcome.tone : "muted") as WorkOutcomeTone })),
     revision: typeof value.revision === "number" ? value.revision : undefined,
     parentEngagementId: value.parent_engagement_id ?? undefined,
     workspacePath: value.workspace_path ?? undefined,

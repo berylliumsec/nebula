@@ -615,6 +615,12 @@ def test_product_search_finds_work_stages_and_their_butler_tools(monkeypatch):
         "How many subprojects reached each stage on a parent project?"
     )
     assert any("Subprojects by stage" in str(item["text"]) for item in rollup)
+    outcome = search_product_knowledge(
+        "How do I close a Work item with an outcome and reason, and why can't a parent close?"
+    )
+    assert any("final outcome" in str(item["text"]) for item in outcome)
+    derived = search_product_knowledge("How is a project's stage derived?")
+    assert any("most advanced" in str(item["text"]) for item in derived)
 
 
 def test_product_search_finds_butler_chat_rewind_guidance(monkeypatch):
