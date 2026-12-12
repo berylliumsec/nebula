@@ -124,6 +124,22 @@ describe("providerWithDiscoveredModels", () => {
     expect(folded.lastCheckedAt).toBeUndefined();
   });
 
+  it("keeps OpenRouter discovery when only the preferred upstream order changes", () => {
+    const previous = checked({
+      providerType: "openrouter",
+      options: { openrouter_providers: ["wafer"] },
+    });
+    const next = profile({
+      providerType: "openrouter",
+      options: { openrouter_providers: ["wafer"], openrouter_provider_order: ["wafer"] },
+    });
+
+    const folded = providerWithDiscoveredModels(previous, next);
+
+    expect(folded.availableModels).toEqual(previous.availableModels);
+    expect(folded.lastCheckedAt).toBe(previous.lastCheckedAt);
+  });
+
   it("uses the profile read when nothing was discovered yet", () => {
     expect(providerWithDiscoveredModels(undefined, profile({ modelAllowlist: ["saved"], models: ["saved"] })).models).toEqual(["saved"]);
     expect(providerWithDiscoveredModels(profile(), profile()).lastCheckedAt).toBeUndefined();

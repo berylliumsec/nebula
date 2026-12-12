@@ -1248,6 +1248,52 @@ def test_openrouter_prefers_the_upstream_that_last_answered_the_session():
     )
 
 
+def test_openrouter_operator_upstream_order_wins_over_the_session_upstream():
+    from nebula.v3.providers import _adapter_response
+
+    provider = OpenAICompatibleProvider(
+        config_from_catalog(
+            provider_id="openrouter-upstream-order",
+            flavor=ProviderFlavor.OPENROUTER,
+            api_key_value="test-key",
+            default_model="test/model",
+            options={
+                "openrouter_providers": ["upstream-a", "upstream-b", "upstream-c"],
+                "openrouter_provider_order": [" Upstream-B ", "upstream-x", "upstream-a"],
+            },
+        ).model_copy(
+            update={
+                "openrouter_provider_slugs": {
+                    "upstream a": "upstream-a",
+                    "upstream b": "upstream-b",
+                    "upstream c": "upstream-c",
+                }
+            }
+        )
+    )
+    request = ModelRequest(
+        messages=[ModelMessage(role="user", content="Continue the turn")],
+        metadata={"chat_session_id": "chat-session-upstream-order"},
+    )
+    first = provider._payload(request, provider.require(request))
+    # The preference, filtered to the allowlist, with fallbacks left on.
+    assert first["provider"]["order"] == ["upstream-b", "upstream-a"]
+    assert first["provider"]["only"] == ["upstream-a", "upstream-b", "upstream-c"]
+    assert "allow_fallbacks" not in first["provider"]
+
+    for served_by in ("Upstream A", "Upstream C"):
+        # A preferred upstream later in the list, or an allowed fallback
+        # outside it, served the last request: the preference still leads.
+        _adapter_response(
+            request,
+            provider_id="openrouter-upstream-order",
+            model="test/model",
+            upstream_provider=served_by,
+        )
+        again = provider._payload(request, provider.require(request))
+        assert again["provider"]["order"] == ["upstream-b", "upstream-a"]
+
+
 def test_context_compression_is_disabled_only_for_openrouter():
     def payload(flavor: ProviderFlavor) -> dict:
         provider = OpenAICompatibleProvider(

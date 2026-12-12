@@ -198,11 +198,11 @@ export const settingCatalog: SettingCatalogEntry[] = [
   {
     id: "settings.providers",
     label: "Model providers",
-    description: "Add model providers, including OpenAI API keys and optional Daybreak Blue access, then discover models and verify capabilities. Hold a provider to stop routing new work to it without removing it",
+    description: "Add model providers, including OpenAI API keys and optional Daybreak Blue access, then discover models and verify capabilities. Restrict an OpenRouter profile to allowed upstream providers, require zero data retention, or save a preferred upstream order (openrouter_provider_order) so chats stay on the upstream the operator chose. Hold a provider to stop routing new work to it without removing it",
     category: "Models",
     scope: "Workspace",
     target: "provider-settings",
-    keywords: ["provider", "model", "models", "openai", "openai api", "daybreak", "daybreak blue", "cyber access", "anthropic", "gemini", "ollama", "vllm", "credential", "api key", "api keys", "hold provider", "pause provider", "provider hold", "stop routing", "no routing", "release hold"],
+    keywords: ["provider", "model", "models", "openai", "openai api", "daybreak", "daybreak blue", "cyber access", "anthropic", "gemini", "ollama", "vllm", "credential", "api key", "api keys", "hold provider", "pause provider", "provider hold", "stop routing", "no routing", "release hold", "openrouter", "upstream", "upstream provider", "allowed upstreams", "zdr", "zero data retention", "preferred upstream", "upstream order", "provider order", "openrouter_provider_order", "route preference", "cheapest route", "precision", "prompt cache"],
   },
   {
     id: "settings.skills",

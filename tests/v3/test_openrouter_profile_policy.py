@@ -224,6 +224,45 @@ def test_policy_change_discards_old_catalog_and_verification():
     assert "route_catalog_revision" not in updated.metadata
 
 
+def test_upstream_order_change_keeps_the_catalog():
+    current = ProviderProfile(
+        name="OpenRouter",
+        provider_type="openrouter",
+        metadata={
+            "options": {"openrouter_providers": ["upstream-a", "upstream-b"]},
+            "model_descriptors": [
+                {
+                    "id": "author/model",
+                    "route_limits": [{"provider_slug": "upstream-a"}],
+                }
+            ],
+            "model_catalog_revision": "old",
+            "route_catalog_revision": "old",
+        },
+    )
+    candidate = current.model_copy(
+        update={
+            "metadata": {
+                **current.metadata,
+                "options": {
+                    "openrouter_providers": ["upstream-a", "upstream-b"],
+                    "openrouter_provider_order": ["upstream-b"],
+                },
+            }
+        }
+    )
+
+    updated = _invalidate_provider_verification(current, candidate)
+
+    assert updated.metadata["options"]["openrouter_provider_order"] == ["upstream-b"]
+    assert (
+        updated.metadata["model_descriptors"] == current.metadata["model_descriptors"]
+    )
+    assert updated.metadata["model_catalog_revision"] == "old"
+    assert updated.metadata["route_catalog_revision"] == "old"
+    assert updated.capability_verifications == current.capability_verifications
+
+
 def test_zdr_option_requires_a_boolean():
     with pytest.raises(ValueError, match="openrouter_zdr must be a boolean"):
         ProviderProfile(
@@ -233,6 +272,36 @@ def test_zdr_option_requires_a_boolean():
                 "options": {"openrouter_zdr": "true"},
             },
         )
+
+
+def test_upstream_order_option_is_normalized_and_must_be_a_list():
+    profile = ProviderProfile(
+        name="OpenRouter",
+        provider_type="openrouter",
+        metadata={
+            "options": {
+                "openrouter_provider_order": [
+                    " Upstream-B",
+                    "upstream-a",
+                    "upstream-b",
+                    "",
+                ]
+            }
+        },
+    )
+    assert profile.metadata["options"]["openrouter_provider_order"] == [
+        "upstream-b",
+        "upstream-a",
+    ]
+    for invalid in ("upstream-a", ["upstream-a", 3]):
+        with pytest.raises(
+            ValueError, match="openrouter_provider_order must be a list"
+        ):
+            ProviderProfile(
+                name="OpenRouter",
+                provider_type="openrouter",
+                metadata={"options": {"openrouter_provider_order": invalid}},
+            )
 
 
 pytestmark = pytest.mark.anyio
