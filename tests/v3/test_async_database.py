@@ -140,6 +140,21 @@ async def test_cancellation_rolls_back_and_releases_connection(tmp_path):
     (await exercise())
 
 
+async def test_psycopg_socket_wait_raises_a_cancel_that_meets_readiness():
+    # Importing nebula.v3.database installs the cancel-safe wait.
+    import psycopg.waiting
+
+    readable = asyncio.Event()
+    waiter = asyncio.create_task(psycopg.waiting.wait_for(readable.wait(), 0.1))
+    for _ in range(3):
+        await asyncio.sleep(0)
+    # The socket turns readable in the same loop pass as the cancel.
+    readable.set()
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+
+
 async def test_full_pool_waits_asynchronously_and_timeout_does_not_leak(tmp_path):
     async def exercise():
         db = Database(
