@@ -27,6 +27,42 @@ OpenRouter upstreams never run it. Four grammars arrive this way:
 
   and V3.1's ``<｜tool▁call▁begin｜>name<｜tool▁sep｜>{...}<｜tool▁call▁end｜>``.
 
+Some models also write calls in XML shapes no template defines. Core reads
+three of them, and only against the tools the request offered (Nebula names
+and the wire names a vendor saw), with each value parsed by the tool's input
+schema:
+
+- a named call in the ``<tool_call>`` tag::
+
+      <tool_call>
+      <tool_name>name</tool_name>
+      <parameter name="key">value</parameter>
+      </tool_call>
+
+- bare parameters, one of which names the tool, sometimes followed by a
+  stray ``</parameter>``::
+
+      <parameter name="tool_name">name</parameter>
+      <parameter name="key">value</parameter>
+
+- an element named after the tool, with one child element per argument::
+
+      <name>
+      <key>value</key>
+      </name>
+
+A string value is kept exactly as written; an integer, number, boolean,
+array or object only where the schema declares that type. A parameter the
+schema does not declare makes the call unreadable unless the schema allows
+additional properties. Prose may mention these tags, so a frame counts only
+outside a fenced code block, when it names an offered tool and, for bare
+parameters and elements, carries at least one argument the tool's schema
+declares. Such a frame whose arguments do not fit the schema becomes a call
+with ``invalid_reason`` and no arguments: it never runs, and the model is told
+why and re-issues it. Without the request's tools, :func:`frame_start` still
+finds the first two shapes, so a frame Core could not read is quarantined;
+an element named after a tool cannot be told from prose without them.
+
 Each is a control frame, never an answer. A frame Core can read completely
 becomes an ordinary tool call, which goes to the same broker, policy and
 approval path as any other: nothing here executes or allows anything.
@@ -46,11 +82,15 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Literal, Mapping
 
 from . import dsml
 
-Markup = Literal["dsml", "glm", "deepseek", "hermes"]
+Markup = Literal["dsml", "glm", "deepseek", "hermes", "named", "parameters", "element"]
+
+# The input schema of each tool a request offered, under every name the model
+# may write for it (Nebula's and the wire name a vendor saw).
+ToolSchemas = Mapping[str, Mapping[str, Any]]
 
 _TOOL_NAME = re.compile(r"^[a-z][a-z0-9_.-]{1,127}$")
 
@@ -65,7 +105,7 @@ _GLM_START = re.compile(
 )
 # A tail that is still on its way to such a start.
 _GLM_PENDING = re.compile(r"<tool_call>\s*(?:[A-Za-z_][\w.-]*\s*)?(?P<rest><[^>]*)?")
-_GLM_PENDING_ELEMENTS = ("<arg_key>", _GLM_CLOSE)
+_GLM_PENDING_ELEMENTS = ("<arg_key>", "<tool_name>", _GLM_CLOSE)
 _GLM_NAME = re.compile(r"\s*(?P<name>[^\s<]+)\s*")
 _GLM_ARGUMENT = re.compile(
     r"<arg_key>(?P<key>.*?)</arg_key>\s*<arg_value>(?P<value>.*?)</arg_value>\s*",
@@ -83,6 +123,31 @@ _HERMES_START = re.compile(r'<tool_call>\s*\{\s*"(?:name|arguments)"\s*:')
 _HERMES_PENDING = re.compile(
     r'<tool_call>\s*(?:\{\s*(?:"(?P<key>[a-z]*)(?P<closed>")?\s*)?)?'
 )
+
+# A ``<tool_call>`` tag that names its tool in a ``<tool_name>`` element.
+_NAMED_START = re.compile(r"<tool_call>\s*<tool_name>")
+_NAMED_HEAD = re.compile(r"\s*<tool_name>\s*(?P<name>[^<]*?)\s*</tool_name>\s*")
+_XML_PARAMETER = re.compile(
+    r'<parameter\s+name\s*=\s*"(?P<key>[^"<>]*)"\s*>(?P<value>.*?)</parameter>\s*',
+    re.DOTALL,
+)
+# The opening tag of a parameter, wherever it is.
+_PARAMETER_TAG = re.compile(r'<parameter\s+name\s*=\s*"(?P<key>[A-Za-z_][\w.-]*)"\s*>')
+# A run of complete parameters, and the stray close some replies end with.
+_PARAMETER_RUN = re.compile(
+    r'(?:<parameter\s+name\s*=\s*"[^"<>]*"\s*>.*?</parameter>\s*)+(?:</parameter>)?',
+    re.DOTALL,
+)
+_PARAMETER_TOOL_NAME = "tool_name"
+_PARAMETER_OPENING = '<parameter name="'
+_PARAMETER_NAMING = f'<parameter name="{_PARAMETER_TOOL_NAME}">'
+_PARAMETER_PENDING = re.compile(r'<parameter\s+name\s*=\s*"[A-Za-z0-9_.-]{0,128}"?\s*')
+_ELEMENT_CHILD = re.compile(
+    r"<(?P<key>[A-Za-z_][\w.-]*)>(?P<value>.*?)</(?P=key)>\s*", re.DOTALL
+)
+_CODE_FENCE = "```"
+_INTEGER = re.compile(r"^-?\d+$")
+_NUMBER = re.compile(r"^-?(0|[1-9]\d*)(\.\d+)?([eE][-+]?\d+)?$")
 
 # DeepSeek writes U+FF5C pipes and U+2581 word separators; routes that
 # normalize text turn the pipes into ASCII, which is read the same way.
@@ -121,6 +186,9 @@ class MarkupCall:
     name: str
     arguments: dict[str, Any]
     markup: Markup
+    # Why a call that named an offered tool could not be read: its arguments
+    # are then empty, it never runs, and the model is told the reason.
+    invalid_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -157,6 +225,35 @@ def _glm_start(text: str) -> int | None:
     return first
 
 
+def _in_code_fence(text: str, index: int) -> bool:
+    return text.count(_CODE_FENCE, 0, index) % 2 == 1
+
+
+def _line_start(text: str, index: int) -> bool:
+    return not text[text.rfind("\n", 0, index) + 1 : index].strip()
+
+
+def _named_start(text: str) -> int | None:
+    if _GLM_OPEN not in text:
+        return None
+    match = _NAMED_START.search(text)
+    return match.start() if match is not None else None
+
+
+def _parameter_start(text: str) -> int | None:
+    """Where bare parameters start: one naming the tool, or one opening a line."""
+
+    if "<parameter" not in text:
+        return None
+    for match in _PARAMETER_TAG.finditer(text):
+        start = match.start()
+        if _in_code_fence(text, start):
+            continue
+        if match.group("key") == _PARAMETER_TOOL_NAME or _line_start(text, start):
+            return start
+    return None
+
+
 def _hermes_start(text: str) -> int | None:
     if _GLM_OPEN not in text:
         return None
@@ -184,8 +281,10 @@ def frame_start(text: str) -> int | None:
         for start in (
             dsml.frame_start(text),
             _glm_start(text),
+            _named_start(text),
             _hermes_start(text),
             _deepseek_start(text),
+            _parameter_start(text),
         )
         if start is not None
     ]
@@ -233,6 +332,26 @@ def _tool_call_partial_start(text: str) -> int:
     return len(text)
 
 
+def _parameter_pending(text: str, start: int) -> bool:
+    tail = text[start:]
+    if _PARAMETER_NAMING.startswith(tail):
+        return True
+    return _line_start(text, start) and (
+        _PARAMETER_OPENING.startswith(tail)
+        or _PARAMETER_PENDING.fullmatch(tail) is not None
+    )
+
+
+def _parameter_partial_start(text: str) -> int:
+    window = max(0, len(text) - _GLM_PENDING_WINDOW)
+    start = text.find("<", window)
+    while start >= 0:
+        if _parameter_pending(text, start):
+            return start
+        start = text.find("<", start + 1)
+    return len(text)
+
+
 def _deepseek_partial_start(text: str) -> int:
     for start in range(max(0, len(text) - len(_DS_OPENING) + 1), len(text)):
         if _DS_OPENING.startswith(text[start:].replace("\uff5c", "|")):
@@ -251,6 +370,7 @@ def partial_tag_start(text: str) -> int:
         dsml.partial_tag_start(text),
         _tool_call_partial_start(text),
         _deepseek_partial_start(text),
+        _parameter_partial_start(text),
     )
 
 
@@ -318,12 +438,205 @@ def _parse_hermes(body: str) -> list[MarkupCall] | None:
     return [MarkupCall(name=name, arguments=arguments, markup="hermes")]
 
 
-def _parse_tool_call(body: str) -> list[MarkupCall] | None:
+_UNREADABLE_VALUE = object()
+
+
+def _schema_types(schema: Mapping[str, Any]) -> list[str]:
+    declared = schema.get("type")
+    if isinstance(declared, str):
+        return [declared]
+    if isinstance(declared, list):
+        return [item for item in declared if isinstance(item, str)]
+    return []
+
+
+def _schema_value(raw: str, schema: Any) -> Any:
+    """``raw`` as the schema declares it, or ``_UNREADABLE_VALUE``.
+
+    Text is a string unless the schema declares another type and not string,
+    so a value is never guessed into a number or a structure.
+    """
+
+    types = _schema_types(schema) if isinstance(schema, Mapping) else []
+    if not types or "string" in types:
+        return raw
+    value = raw.strip()
+    for kind in types:
+        if kind == "null" and value == "null":
+            return None
+        if kind == "boolean" and value in {"true", "false"}:
+            return value == "true"
+        if kind == "integer" and _INTEGER.match(value):
+            return int(value)
+        if kind == "number" and _NUMBER.match(value):
+            return json.loads(value)
+        if kind in {"array", "object"}:
+            try:
+                decoded = json.loads(value)
+            except (
+                ValueError
+            ):  # diagnostic-expected: the call is refused with the reason
+                continue
+            if isinstance(decoded, list if kind == "array" else dict):
+                return decoded
+    return _UNREADABLE_VALUE
+
+
+def _schema_properties(schema: Mapping[str, Any]) -> Mapping[str, Any]:
+    properties = schema.get("properties")
+    return properties if isinstance(properties, Mapping) else {}
+
+
+def _declares_any(schema: Mapping[str, Any], pairs: list[tuple[str, str]]) -> bool:
+    properties = _schema_properties(schema)
+    return any(key in properties for key, _value in pairs)
+
+
+def _schema_call(
+    name: str,
+    pairs: list[tuple[str, str]],
+    schema: Mapping[str, Any],
+    markup: Markup,
+) -> MarkupCall:
+    """A call to ``name`` with ``pairs`` read by the tool's input schema.
+
+    Arguments that do not fit make a call that never runs: the model named a
+    tool it was offered, so it is told why rather than left without an answer.
+    """
+
+    properties = _schema_properties(schema)
+    additional = schema.get("additionalProperties", False)
+    arguments: dict[str, Any] = {}
+    reasons: list[str] = []
+    for key, raw in pairs:
+        if not key:
+            reasons.append("a parameter had no name")
+            continue
+        if key in arguments:
+            reasons.append(f"parameter {key[:64]!r} was given twice")
+            continue
+        if key in properties:
+            declared = properties[key]
+        elif additional is True or isinstance(additional, Mapping):
+            declared = additional if isinstance(additional, Mapping) else {}
+        else:
+            reasons.append(f"{key[:64]!r} is not a parameter of this tool")
+            continue
+        value = _schema_value(raw, declared)
+        if value is _UNREADABLE_VALUE:
+            kinds = "/".join(_schema_types(declared))
+            reasons.append(f"parameter {key[:64]!r} is not a valid {kinds}")
+            continue
+        arguments[key] = value
+    required = schema.get("required")
+    if isinstance(required, list):
+        missing = [
+            key for key in required if isinstance(key, str) and key not in arguments
+        ]
+        if missing and not reasons:
+            reasons.append(
+                "missing required parameter"
+                + ("s " if len(missing) > 1 else " ")
+                + ", ".join(repr(key[:64]) for key in missing[:8])
+            )
+    if reasons:
+        return MarkupCall(
+            name=name,
+            arguments={},
+            markup=markup,
+            invalid_reason=(
+                "the call was written as text markup and could not be read: "
+                + "; ".join(reasons[:8])
+            ),
+        )
+    return MarkupCall(name=name, arguments=arguments, markup=markup)
+
+
+def _parse_named(body: str, tools: ToolSchemas) -> list[MarkupCall] | None:
+    """``<tool_name>`` and then ``<parameter>`` elements, for an offered tool."""
+
+    head = _NAMED_HEAD.match(body)
+    if head is None or head.group("name") not in tools:
+        return None
+    name = head.group("name")
+    pairs: list[tuple[str, str]] = []
+    cursor = head.end()
+    while cursor < len(body):
+        parameter = _XML_PARAMETER.match(body, cursor)
+        if parameter is None:
+            # The tag names an offered tool, so this is a call; what follows
+            # the name is just not one Core can read.
+            return [
+                MarkupCall(
+                    name=name,
+                    arguments={},
+                    markup="named",
+                    invalid_reason=(
+                        "the call was written as text markup and held something "
+                        "other than <parameter> elements"
+                    ),
+                )
+            ]
+        pairs.append((parameter.group("key").strip(), parameter.group("value")))
+        cursor = parameter.end()
+    return [_schema_call(name, pairs, tools[name], "named")]
+
+
+def _parse_tool_call(body: str, tools: ToolSchemas | None) -> list[MarkupCall] | None:
     """GLM names the tool first; Qwen and Hermes write one JSON object."""
 
     if body.lstrip().startswith("{"):
         return _parse_hermes(body)
+    if tools and body.lstrip().startswith("<tool_name>"):
+        return _parse_named(body, tools)
     return _parse_glm(body)
+
+
+def _parse_parameters(frame: re.Match[str], tools: ToolSchemas) -> list[MarkupCall]:
+    """Bare parameters, one of which names an offered tool; ``[]`` when not."""
+
+    if _in_code_fence(frame.string, frame.start()):
+        return []
+    pairs = [
+        (parameter.group("key").strip(), parameter.group("value"))
+        for parameter in _XML_PARAMETER.finditer(frame.group(0))
+    ]
+    names = [value for key, value in pairs if key == _PARAMETER_TOOL_NAME]
+    if len(names) != 1:
+        return []
+    name = names[0].strip()
+    schema = tools.get(name)
+    arguments = [(key, value) for key, value in pairs if key != _PARAMETER_TOOL_NAME]
+    if schema is None or not _declares_any(schema, arguments):
+        return []
+    return [_schema_call(name, arguments, schema, "parameters")]
+
+
+def _parse_element(frame: re.Match[str], tools: ToolSchemas) -> list[MarkupCall]:
+    """An offered tool's element holding argument elements; ``[]`` when not."""
+
+    if _in_code_fence(frame.string, frame.start()):
+        return []
+    name = frame.group("name")
+    body = frame.group("body")
+    pairs: list[tuple[str, str]] = []
+    cursor = len(body) - len(body.lstrip())
+    while cursor < len(body):
+        child = _ELEMENT_CHILD.match(body, cursor)
+        if child is None:
+            return []
+        pairs.append((child.group("key"), child.group("value")))
+        cursor = child.end()
+    if not _declares_any(tools[name], pairs):
+        return []
+    return [_schema_call(name, pairs, tools[name], "element")]
+
+
+def _element_frames(tools: ToolSchemas) -> re.Pattern[str]:
+    names = "|".join(
+        re.escape(name) for name in sorted(tools, key=len, reverse=True) if name
+    )
+    return re.compile(rf"<(?P<name>{names})>(?P<body>.*?)</(?P=name)>", re.DOTALL)
 
 
 def _fenced_call(rest: str) -> tuple[str, str] | None:
@@ -377,7 +690,7 @@ def _parse_deepseek(body: str) -> list[MarkupCall] | None:
 def _recover_frames(
     text: str,
     frames: re.Pattern[str],
-    parse: Callable[[str], list[MarkupCall] | None],
+    parse: Callable[[re.Match[str]], list[MarkupCall] | None],
     budget: int,
 ) -> tuple[list[MarkupCall], str, int]:
     calls: list[MarkupCall] = []
@@ -386,10 +699,12 @@ def _recover_frames(
     cursor = 0
     for frame in frames.finditer(text):
         parsed = (
-            parse(frame.group("body"))
-            if len(frame.group(0)) <= dsml.MAX_FRAME_CHARACTERS
-            else None
+            parse(frame) if len(frame.group(0)) <= dsml.MAX_FRAME_CHARACTERS else None
         )
+        if parsed == []:
+            # Markup that only resembles a frame (prose about a tag): not a
+            # call, and not a frame Core failed to read.
+            continue
         if parsed is None or len(calls) + len(parsed) > budget:
             unparsed += 1
             continue
@@ -400,7 +715,9 @@ def _recover_frames(
     return calls, "".join(pieces), unparsed
 
 
-def _recover(text: str, *, tagged: bool) -> MarkupRecovery:
+def _recover(
+    text: str, *, tagged: bool, tools: ToolSchemas | None = None
+) -> MarkupRecovery:
     found = dsml.recover(text)
     calls = [
         MarkupCall(name=call.name, arguments=call.arguments, markup="dsml")
@@ -409,10 +726,38 @@ def _recover(text: str, *, tagged: bool) -> MarkupRecovery:
     remaining = found.text
     unparsed = found.unparsed_frames
     grammars: list[
-        tuple[str, re.Pattern[str], Callable[[str], list[MarkupCall] | None]]
-    ] = [("tool\u2581calls\u2581begin", _DS_FRAME, _parse_deepseek)]
+        tuple[str, re.Pattern[str], Callable[[re.Match[str]], list[MarkupCall] | None]]
+    ] = [
+        (
+            "tool\u2581calls\u2581begin",
+            _DS_FRAME,
+            lambda frame: _parse_deepseek(frame.group("body")),
+        )
+    ]
     if tagged:
-        grammars.insert(0, (_GLM_OPEN, _GLM_FRAME, _parse_tool_call))
+        grammars.insert(
+            0,
+            (
+                _GLM_OPEN,
+                _GLM_FRAME,
+                lambda frame: _parse_tool_call(frame.group("body"), tools),
+            ),
+        )
+        if tools:
+            grammars.append(
+                (
+                    "<parameter",
+                    _PARAMETER_RUN,
+                    lambda frame: _parse_parameters(frame, tools),
+                )
+            )
+            grammars.append(
+                (
+                    "<",
+                    _element_frames(tools),
+                    lambda frame: _parse_element(frame, tools),
+                )
+            )
     for marker, frames, parse in grammars:
         if marker not in remaining:
             continue
@@ -431,10 +776,14 @@ def _recover(text: str, *, tagged: bool) -> MarkupRecovery:
     )
 
 
-def recover(text: str) -> MarkupRecovery:
-    """Read every complete native tool frame in ``text`` back into tool calls."""
+def recover(text: str, tools: ToolSchemas | None = None) -> MarkupRecovery:
+    """Read every complete native tool frame in ``text`` back into tool calls.
 
-    return _recover(text, tagged=True)
+    ``tools`` are the input schemas of the tools the request offered. The
+    XML shapes no template defines are read only against them.
+    """
+
+    return _recover(text, tagged=True, tools=tools)
 
 
 def recover_reasoning(text: str) -> MarkupRecovery:
