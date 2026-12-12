@@ -10,7 +10,7 @@ behavioral contract before editing, test it through the real entry point, and do
 claim completion without evidence from the focused tests that cover it.
 
 Apply the repository's `docs/design/interface-principles.md` alongside these gates:
-icon-first secondary controls, minimal copy, subtle styling and accessible actions.
+icon-first secondary controls, minimal copy, subtle styling, instant feedback and accessible actions.
 
 ## 1. Establish the contract
 
