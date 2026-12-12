@@ -5519,7 +5519,15 @@ class ChatService:
         turn = prepared.turn
         if turn is None:
             return
-        latest = await self.store.get(ChatTurn, turn.id)
+        # Read off the runtime writer key: the claim below is revision-guarded,
+        # so a claim another task commits first fails it and it reads again.
+        with self.store.database.read_only():
+            latest = await self.store.get(ChatTurn, turn.id)
+            goal = (
+                (await self.store.get(ChatGoal, latest.goal_id))
+                if latest.goal_id
+                else None
+            )
         if latest.execution_claim_id is not None:
             raise ChatHistoryConflict(
                 "chat response is already owned by another Core worker"
@@ -5535,9 +5543,6 @@ class ChatService:
             )
         claim_id = str(uuid4())
         claimed_at = utc_now()
-        goal = (
-            (await self.store.get(ChatGoal, latest.goal_id)) if latest.goal_id else None
-        )
         if goal is not None and goal.execution_claim_id is not None:
             raise ChatHistoryConflict(
                 "chat goal is already owned by another Core worker"
@@ -5584,7 +5589,15 @@ class ChatService:
         claim_id = prepared.execution_claim_id
         if turn is None or claim_id is None:
             raise ChatHistoryConflict("chat response has no active execution owner")
-        latest = await self.store.get(ChatTurn, turn.id)
+        # A plain read: it checks ownership as of the newest commit, and every
+        # write that follows is revision-guarded on its own.
+        with self.store.database.read_only():
+            latest = await self.store.get(ChatTurn, turn.id)
+            goal = (
+                (await self.store.get(ChatGoal, latest.goal_id))
+                if latest.goal_id
+                else None
+            )
         if (
             latest.execution_owner_id != self.worker_id
             or latest.execution_claim_id != claim_id
@@ -5592,8 +5605,7 @@ class ChatService:
             raise ChatHistoryConflict(
                 "chat response ownership changed; stale worker output was discarded"
             )
-        if latest.goal_id:
-            goal = await self.store.get(ChatGoal, latest.goal_id)
+        if goal is not None:
             if (
                 goal.execution_owner_id != self.worker_id
                 or goal.execution_claim_id != claim_id
@@ -5617,17 +5629,19 @@ class ChatService:
         # turn and goal again and releases on their newest revisions, so the
         # claim never outlives the turn and wedges the goal's next turn.
         for attempt in range(1, REVISE_ATTEMPTS + 1):
-            latest = await self.store.get(ChatTurn, turn.id)
+            # Read off the runtime writer key; the release is revision-guarded.
+            with self.store.database.read_only():
+                latest = await self.store.get(ChatTurn, turn.id)
+                goal = (
+                    (await self.store.get(ChatGoal, latest.goal_id))
+                    if latest.goal_id
+                    else None
+                )
             if (
                 latest.execution_owner_id != self.worker_id
                 or latest.execution_claim_id != claim_id
             ):
                 return
-            goal = (
-                (await self.store.get(ChatGoal, latest.goal_id))
-                if latest.goal_id
-                else None
-            )
             # A parked or settled turn stops the goal's active time unless one
             # of its subagents still works.
             idle_changes = (
@@ -21286,12 +21300,20 @@ class ChatService:
         session = prepared.session or prepared.pending_session
         if session is None:
             raise ChatError("engagement chat is missing its durable session")
-        if prepared.turn is not None and not prepared.new_messages:
-            saved = await self._saved_turn_answer(prepared.turn)
-            if saved is not None:
-                (await self._adopt_saved_answer(prepared, completion, saved))
-                return
-        start = await self._next_sequence(session)
+        # Plain reads off the runtime writer key. An earlier attempt's answer
+        # is already committed, and the commit that inserts the exchange moves
+        # it past any message saved after this read.
+        with self.store.database.read_only():
+            saved = (
+                await self._saved_turn_answer(prepared.turn)
+                if prepared.turn is not None and not prepared.new_messages
+                else None
+            )
+            if saved is None:
+                start = await self._next_sequence(session)
+        if saved is not None:
+            (await self._adopt_saved_answer(prepared, completion, saved))
+            return
         messages: list[ChatMessage] = [
             ChatMessage(
                 engagement_id=prepared.engagement_id,
@@ -21436,6 +21458,22 @@ class ChatService:
                         latest_session = await self.store.get(
                             ChatSession, prepared.session.id
                         )
+                        # The sequence was read before this commit. A message
+                        # another writer saved since moved the session's
+                        # cursor; place this exchange after it.
+                        recorded = latest_session.metadata.get("last_sequence")
+                        if (
+                            type(recorded) is int
+                            and messages
+                            and recorded >= messages[0].sequence
+                        ):
+                            shift = recorded + 1 - messages[0].sequence
+                            messages = [
+                                message.model_copy(
+                                    update={"sequence": message.sequence + shift}
+                                )
+                                for message in messages
+                            ]
                         # A turn recorded its runtime and assistant settings on
                         # the conversation when it started. Anything different
                         # now is what the operator chose for the next turn while
