@@ -286,13 +286,13 @@ export function ButlerGoalModelsSettings({ api, previewMode = false }: { api?: A
     const inherits = label !== null && !row?.main;
     const alternatives = row?.alternatives ?? [];
     const spread = stage?.on_models ?? [];
-    return <div className={styles.row} role="row" key={idBase} data-stage={name}>
+    return <div className={`${styles.row} ${styles.goalRow}`} role="row" key={idBase} data-stage={name}>
       <div className={styles.stage} role="rowheader">
         <strong>{name}</strong>
         <small>{label === null ? "Default, and every new goal" : stage ? `${stage.goals} ${stage.goals === 1 ? "goal" : "goals"} · ${stage.projects} ${stage.projects === 1 ? "project" : "projects"}` : "Not in any project's Work stages"}</small>
       </div>
       <div role="cell" className={`${styles.cell} ${styles.modelControls}`}>
-        <span className={styles.cellLabel}>Models · first is preferred</span>
+        <span className={styles.cellLabel}>Models<small>First is preferred</small></span>
         <ol className={styles.models}>
           <li>
             {alternatives.length > 0 && <span className={styles.rank} aria-hidden="true">1</span>}
@@ -344,7 +344,7 @@ export function ButlerGoalModelsSettings({ api, previewMode = false }: { api?: A
         {" · "}{data.counts.off_model} {data.counts.off_model === 1 ? "goal" : "goals"} off their model · {data.counts.pinned} pinned
       </p>
       <div className={styles.table} role="table" aria-label="Goal models by Work stage">
-        <div className={`${styles.row} ${styles.header}`} role="row">
+        <div className={`${styles.row} ${styles.goalRow} ${styles.header}`} role="row">
           <span role="columnheader">Stage</span><span role="columnheader">Models · first is preferred</span><span role="columnheader">Subagents</span><span role="columnheader">If rate-limited</span>
         </div>
         {renderRow(null)}
