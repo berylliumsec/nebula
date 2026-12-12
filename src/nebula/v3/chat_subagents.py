@@ -1170,14 +1170,11 @@ class SubagentService:
     # -- queries -----------------------------------------------------------
 
     async def for_session(self, parent_session_id: str) -> list[ChatSubagent]:
-        return sorted(
-            (
-                await self.store.find_entities(
-                    ChatSubagent, {"parent_session_id": parent_session_id}
-                )
-            ),
-            key=lambda item: (item.started_at, item.id),
-        )
+        with self.store.database.read_only():
+            records = await self.store.find_entities(
+                ChatSubagent, {"parent_session_id": parent_session_id}
+            )
+        return sorted(records, key=lambda item: (item.started_at, item.id))
 
     async def descendants_for_session(self, session_id: str) -> list[ChatSubagent]:
         """Find all descendants, including those below a completed supervisor."""
@@ -4210,11 +4207,13 @@ class SubagentService:
         """React after any provider turn stops producing: child or parent side."""
 
         try:
-            turn = await self.store.get(ChatTurn, turn_id)
-            session = await self.store.get(ChatSession, turn.session_id)
+            # Plain reads after every provider turn: off the runtime writer key.
+            with self.store.database.read_only():
+                turn = await self.store.get(ChatTurn, turn_id)
+                session = await self.store.get(ChatSession, turn.session_id)
+                record = await self._for_child_session(session)
         except NotFoundError:  # diagnostic-expected: turn or session deleted before settling; nothing to update
             return
-        record = await self._for_child_session(session)
         if record is not None and record.child_turn_id == turn.id:
             try:
                 await self._child_settled(record, turn)
@@ -5127,6 +5126,8 @@ class SubagentService:
         post what it has not received, and let a running goal pick it up."""
 
         try:
+            # pending_turn reads off the writer key itself and may then write
+            # reconciled tool bookkeeping, so it is not wrapped read-only here.
             if (await self.chat.pending_turn(parent_session_id)) is not None:
                 return
         except (
@@ -5158,20 +5159,16 @@ class SubagentService:
                     exc,
                     stage="subagent-deliver",
                 )
-        messages = [
-            item
-            for item in (
-                await self.store.find_entities(
-                    ChatSubagentMessage,
-                    {
-                        "parent_session_id": parent_session_id,
-                        "direction": ChatSubagentMessageDirection.TO_PARENT.value,
-                        "status": ChatSubagentMessageStatus.PENDING.value,
-                    },
-                )
+        with self.store.database.read_only():
+            pending = await self.store.find_entities(
+                ChatSubagentMessage,
+                {
+                    "parent_session_id": parent_session_id,
+                    "direction": ChatSubagentMessageDirection.TO_PARENT.value,
+                    "status": ChatSubagentMessageStatus.PENDING.value,
+                },
             )
-            if item.posted_message_id is None
-        ]
+        messages = [item for item in pending if item.posted_message_id is None]
         posted_messages: list[ChatSubagentMessage] = []
         retracted = {item.id for item in records if _retracted(item)}
         for message in messages:
@@ -5213,13 +5210,14 @@ class SubagentService:
 
         from .chat_goals import ChatGoalService
 
-        session = await self.store.get(ChatSession, parent_session_id)
-        seen: set[str] = set()
-        while is_subagent_session(session):
-            if session.id in seen or not session.parent_session_id:
-                raise ConflictError("subagent supervisor chain is invalid")
-            seen.add(session.id)
-            session = await self.store.get(ChatSession, session.parent_session_id)
+        with self.store.database.read_only():
+            session = await self.store.get(ChatSession, parent_session_id)
+            seen: set[str] = set()
+            while is_subagent_session(session):
+                if session.id in seen or not session.parent_session_id:
+                    raise ConflictError("subagent supervisor chain is invalid")
+                seen.add(session.id)
+                session = await self.store.get(ChatSession, session.parent_session_id)
         (await ChatGoalService(self.store).settle_active_time(session.id))
 
     async def _release_blocked_children(self, parent_session_id: str) -> None:
@@ -5254,13 +5252,15 @@ class SubagentService:
     async def _close_questions(self, parent_session_id: str) -> None:
         """Release subagents waiting on a parent that can no longer answer."""
 
-        for message in await self.store.find_entities(
-            ChatSubagentMessage,
-            {
-                "parent_session_id": parent_session_id,
-                "direction": ChatSubagentMessageDirection.TO_PARENT.value,
-            },
-        ):
+        with self.store.database.read_only():
+            messages = await self.store.find_entities(
+                ChatSubagentMessage,
+                {
+                    "parent_session_id": parent_session_id,
+                    "direction": ChatSubagentMessageDirection.TO_PARENT.value,
+                },
+            )
+        for message in messages:
             if not message.awaiting_reply:
                 continue
             (await self._close_question(message, PARENT_IDLE_NOTE))

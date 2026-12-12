@@ -5864,7 +5864,9 @@ class ChatService:
                 )
             admission = await admission_task
             runtime.admission = admission
-            prepared.turn = await self.store.get(ChatTurn, prepared.turn.id)
+            # The claim below is revision-checked; this read needs no writer key.
+            with self.store.database.read_only():
+                prepared.turn = await self.store.get(ChatTurn, prepared.turn.id)
             await finish_cleanup(self._claim_execution(prepared))
             await self._publish_provider_events(
                 prepared.turn.id,
@@ -10651,7 +10653,8 @@ class ChatService:
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
         (await self._claim_execution(prepared))
         if prepared.turn is not None:
-            session = await self.store.get(ChatSession, prepared.turn.session_id)
+            with self.store.database.read_only():
+                session = await self.store.get(ChatSession, prepared.turn.session_id)
             if prepared.turn.request_snapshot.get("plan_behavior") == "advisory" and (
                 await self.plans.requested(prepared.turn, session)
             ):
@@ -10686,8 +10689,7 @@ class ChatService:
             and prepared.turn is not None
             and (
                 await self.plans.required(
-                    prepared.turn,
-                    (await self.store.get(ChatSession, prepared.turn.session_id)),
+                    prepared.turn, await self._read_session(prepared.turn.session_id)
                 )
             )
         ):
@@ -17811,7 +17813,8 @@ class ChatService:
         """End a goal's failure streak once one of its turns completes."""
 
         try:
-            turn = await self.store.get(ChatTurn, turn_id)
+            with self.store.database.read_only():
+                turn = await self.store.get(ChatTurn, turn_id)
             if turn.goal_id is None or turn.status != ChatTurnStatus.COMPLETE:
                 return
 
@@ -19161,6 +19164,11 @@ class ChatService:
         )
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
+    async def _read_session(self, session_id: str) -> ChatSession:
+        """The saved conversation, read off the runtime writer key."""
+        with self.store.database.read_only():
+            return await self.store.get(ChatSession, session_id)
+
     async def _session_messages(
         self, session: ChatSession, *, include_replaced: bool = False
     ) -> list[ChatMessage]:
@@ -19781,8 +19789,12 @@ class ChatService:
     ) -> None:
         async with self._precompaction_slots:
             try:
-                plan, reason = await self._precompaction_plan(
-                    session_id, profile_id, model, goal_id
+                # A plan only reads: off the runtime writer key, and on it again
+                # should anything inside it write.
+                plan, reason = await self.store.database.read_only_or_write(
+                    lambda: self._precompaction_plan(
+                        session_id, profile_id, model, goal_id
+                    )
                 )
             except (NotFoundError, ChatError) as exc:
                 record_caught_exception(

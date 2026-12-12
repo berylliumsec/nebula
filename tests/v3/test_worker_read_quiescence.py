@@ -527,3 +527,60 @@ async def test_chat_start_preparation_reads_while_a_writer_holds_the_project(
                 )
     assert prepared.turn is not None
     await chat.shutdown()
+
+
+async def test_running_turn_reads_do_not_queue_for_the_writer_key(worker):
+    from keyring.backends.null import Keyring as NullKeyring
+
+    from nebula.v3.butler_resources import OpenRouterCreditObserver
+
+    profile = await worker.control.create(_profile(local=True))
+    chat = ChatService(worker.runtime)
+    session = await worker.control.create(
+        ChatSession(
+            engagement_id="project",
+            title="Synthetic",
+            provider_profile_id=profile.id,
+            model="model-a",
+        )
+    )
+    turn = await worker.control.create(
+        ChatTurn(
+            session_id=session.id,
+            engagement_id="project",
+            provider_profile_id=profile.id,
+            model="model-a",
+            status=ChatTurnStatus.COMPLETE,
+        )
+    )
+    store = worker.runtime
+    credits = OpenRouterCreditObserver(store, CredentialStore(NullKeyring()))
+    await store.database.initialize()
+    retries = [0]
+    record = store.database.performance.record
+
+    def count(operation, *args, **kwargs):
+        retries[0] += operation == "db.read_only.writer_retry"
+        return record(operation, *args, **kwargs)
+
+    store.database.performance.record = count
+    async with holding_the_writer_key(worker):
+        with execution_context(worker.lease):
+            async with asyncio.timeout(3):
+                assert (await chat._read_session(session.id)).id == session.id
+                assert await chat.subagents.for_session(session.id) == []
+                await chat.subagents._close_questions(session.id)
+                assert await chat.plans.for_turn(turn.id) is None
+                assert await chat.plans.pending_directive(turn, session) is None
+                assert await credits._scheduled_refresh(profile.id) is None
+                # No goal: the turn read decides there is nothing to clear.
+                await chat._clear_goal_provider_retry(turn.id)
+                plan, reason = await store.database.read_only_or_write(
+                    lambda: chat._precompaction_plan(
+                        session.id, profile.id, "model-a", None
+                    )
+                )
+                assert plan is None and reason == "no_messages"
+    # The precompaction plan read only: it never fell back to the writer key.
+    assert retries[0] == 0
+    await chat.shutdown()

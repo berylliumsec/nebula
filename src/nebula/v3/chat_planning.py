@@ -94,7 +94,8 @@ class ChatPlanService:
 
     async def for_turn(self, turn_id: str) -> ChatTaskPlan | None:
         try:
-            return await self.store.get(ChatTaskPlan, plan_id(turn_id))
+            with self.store.database.read_only():
+                return await self.store.get(ChatTaskPlan, plan_id(turn_id))
         except NotFoundError:
             # diagnostic-expected: no saved plan means this turn still needs discovery.
             return None
@@ -103,9 +104,11 @@ class ChatPlanService:
         self, turn: ChatTurn, session: ChatSession
     ) -> ChatPlanDirective | None:
         child_id = session.metadata.get("subagent_id")
-        for item in await self.store.list_session_entities(
-            ChatPlanDirective, session.id
-        ):
+        with self.store.database.read_only():
+            directives = await self.store.list_session_entities(
+                ChatPlanDirective, session.id
+            )
+        for item in directives:
             if item.status != "pending":
                 continue
             if item.deferred_after_turn_id == turn.id:
