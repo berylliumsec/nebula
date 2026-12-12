@@ -27,6 +27,9 @@ from nebula.v3.chat_turn_ledger import (
     CHECKPOINT_TOKEN_TRIGGER_CEILING,
     RECENT_RESPONSE_GROUPS,
     ChatTurnLedger,
+    TurnCheckpoint,
+    _advanced_checkpoint_tokens,
+    _token_estimate,
     checkpoint_token_trigger,
 )
 from nebula.v3.database import (
@@ -592,6 +595,56 @@ async def test_cheap_cache_reads_advance_the_checkpoint_less_often(tmp_path):
     default, discounted = await advances(None), await advances(30.0)
     assert default == await advances(1.0)
     assert 0 < discounted < default
+
+
+def test_an_advance_is_costed_with_the_checkpoint_it_will_send():
+    folding = [_entry(step) for step in range(10)]
+    # Before the first advance there is no checkpoint, yet one is sent.
+    first = _advanced_checkpoint_tokens(None, folding, 16 * 1024)
+    assert first > 10 * 10
+    current = TurnCheckpoint(9, {"tools": ["workspace.read"]}, "d", 2_000)
+    assert _advanced_checkpoint_tokens(current, folding, 16 * 1024) > 2_000
+    # The receipts stay within their bound, the notes beside it.
+    notes = {"content": "n" * 900}
+    bound = -(-16 * 1024 // 3) + _token_estimate(notes)
+    nearly = TurnCheckpoint(9, {"working_notes": notes}, "d", bound - 10)
+    assert _advanced_checkpoint_tokens(nearly, folding, 16 * 1024) == bound
+    full = TurnCheckpoint(9, {"working_notes": notes}, "d", bound + 10)
+    assert _advanced_checkpoint_tokens(full, folding, 16 * 1024) == bound + 10
+
+
+async def test_a_discounted_route_counts_unfolded_steps_as_they_are_sent(tmp_path):
+    """Each call of a batch stores its response's reasoning again, which the
+    route is sent once: counted as stored, the steps reached the trigger
+    long before the balance between rewrites and cached steps."""
+
+    async def folded(cache_discount: float | None) -> bool:
+        root = tmp_path / str(cache_discount)
+        root.mkdir()
+        _, turn, ledger = await _ledger_turn(root)
+        thought = {
+            "reasoning": "r" * 6_000,
+            "reasoning_details": [{"text": "r" * 6_000}],
+        }
+        step = 0
+        for group in range(RECENT_RESPONSE_GROUPS + 2):
+            for _ in range(4):
+                await ledger.append(
+                    turn.id,
+                    _entry(
+                        step,
+                        response_group=f"group-{group}",
+                        reasoning_state=thought,
+                    ),
+                )
+                step += 1
+        checkpoint, _ = await ledger.compacted_history(
+            turn, cache_discount=cache_discount
+        )
+        return checkpoint is not None
+
+    assert await folded(None)
+    assert not await folded(2.0)
 
 
 async def test_a_waiting_step_stays_whole_until_it_is_settled_and_folded(tmp_path):
