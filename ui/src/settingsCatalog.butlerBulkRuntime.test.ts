@@ -9,5 +9,6 @@ describe("Butler bulk runtime discovery", () => {
     for (const term of ["harness", "provider", "model", "effort", "runtime"]) expect(text).toContain(term);
     expect(entry.target).toBe("butler-board");
     expect(settingToOpen("Open Change runtime of several goal chats")?.id).toBe("settings.butler-bulk-runtime");
+    for (const term of ["subagent runtime", "subagent effort"]) expect(text).toContain(term);
   });
 });

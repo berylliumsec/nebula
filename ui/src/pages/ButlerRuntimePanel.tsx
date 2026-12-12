@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, Info, RefreshCw, X } from "lucide-react";
 import type { ButlerBoardItem } from "../api/butlerBoard";
-import type { ProviderHealth } from "../api/types";
+import { REASONING_EFFORTS, type ProviderHealth, type ReasoningEffort } from "../api/types";
+import { providerDefaultModel } from "../api/runtimeDefaults";
+import { subagentHarnesses, subagentProviderModels, subagentProviders } from "../components/chat-subagents/HarnessSubagentSettings";
 import {
   effortOptions,
   enabledHarnesses,
@@ -9,6 +11,7 @@ import {
   planBulkRuntime,
   runtimeCatalogNotice,
   runtimeLabel,
+  subagentLabel,
   type BulkRuntimePlan,
   type BulkRuntimeTarget,
   type RuntimeCatalog,
@@ -74,7 +77,7 @@ export function ButlerRuntimePanel({ catalog, catalogStatus, onRetryCatalog, ite
   const plans = useMemo(() => planBulkRuntime(items, target, catalog), [catalog, items, target]);
   const switching = plans.filter((plan) => !plan.skip);
   // Before anything is chosen there is nothing to skip.
-  const chosen = Boolean(target.backend || target.effort);
+  const chosen = Boolean(target.backend || target.effort || target.subagents || target.subagentEffort !== undefined);
   const skipped = chosen ? plans.filter((plan) => plan.skip) : [];
   const nowCount = switching.filter((plan) => plan.when === "now").length;
   const laterCount = switching.length - nowCount;
@@ -82,20 +85,49 @@ export function ButlerRuntimePanel({ catalog, catalogStatus, onRetryCatalog, ite
   const closing = switching.filter((plan) => plan.to && plan.from.backend === "harness" && (plan.to.backend !== "harness" || plan.to.profileId !== plan.from.profileId));
 
   const chooseBackend = (backend: RuntimeKind | undefined) => {
-    if (!backend) { setTarget((current) => ({ effort: current.effort })); return; }
+    // Subagent choices are independent of the chat's own runtime, except that a harness cannot share its model.
+    const keepSubagents = (current: BulkRuntimeTarget) => ({
+      subagents: backend === "harness" && current.subagents?.mode === "same" ? undefined : current.subagents,
+      subagentEffort: current.subagentEffort,
+    });
+    if (!backend) { setTarget((current) => ({ effort: current.effort, ...keepSubagents(current) })); return; }
     const list = backend === "harness" ? enabledHarnesses(catalog) : enabledProviders(catalog);
     const first = list[0];
     const model = first ? (backend === "harness" ? first.defaultModel : (first as ProviderHealth).effectiveDefaultModel ?? first.defaultModel) ?? first.models[0] : undefined;
-    setTarget({ backend, profileId: first?.id, model: model && first?.models.includes(model) ? model : first?.models[0] });
+    setTarget((current) => ({ backend, profileId: first?.id, model: model && first?.models.includes(model) ? model : first?.models[0], ...keepSubagents(current) }));
   };
   const chooseProfile = (profileId: string) => {
     const next = profiles.find((item) => item.id === profileId);
     const model = next?.defaultModel && next.models.includes(next.defaultModel) ? next.defaultModel : next?.models[0];
-    setTarget((current) => ({ backend: current.backend, profileId, model, effort: undefined }));
+    setTarget((current) => ({ ...current, profileId, model, effort: undefined }));
   };
   const chooseModel = (model: string) => setTarget((current) => ({ ...current, model, effort: undefined }));
+  const childProviders = useMemo(() => subagentProviders(catalog.providers), [catalog.providers]);
+  const childHarnesses = useMemo(() => subagentHarnesses(catalog.harnesses), [catalog.harnesses]);
+  const subagents = target.subagents;
+  const subagentValue = !subagents ? KEEP : subagents.mode === "off" || subagents.mode === "same" ? subagents.mode : `${subagents.mode}:${subagents.profileId}`;
+  const subagentModels = subagents?.mode === "provider"
+    ? (() => { const provider = childProviders.find((item) => item.id === subagents.profileId); return provider ? subagentProviderModels(provider) : []; })()
+    : subagents?.mode === "harness" ? childHarnesses.find((item) => item.id === subagents.profileId)?.models ?? [] : [];
+  const chooseSubagents = (value: string) => {
+    if (value === KEEP) { setTarget((current) => ({ ...current, subagents: undefined })); return; }
+    if (value === "off" || value === "same") {
+      setTarget((current) => ({ ...current, subagents: { mode: value }, ...(value === "off" ? { subagentEffort: undefined } : {}) }));
+      return;
+    }
+    const [mode, id] = value.split(":", 2) as ["provider" | "harness", string];
+    const provider = mode === "provider" ? childProviders.find((item) => item.id === id) : undefined;
+    const harness = mode === "harness" ? childHarnesses.find((item) => item.id === id) : undefined;
+    const model = provider ? providerDefaultModel(provider) || subagentProviderModels(provider)[0] : harness?.defaultModel ?? harness?.models[0];
+    // A harness subagent runs at its own harness's effort.
+    setTarget((current) => ({ ...current, subagents: { mode, profileId: id, model: model ?? "" }, ...(mode === "harness" ? { subagentEffort: undefined } : {}) }));
+  };
+  const subagentEffortDisabled = subagents?.mode === "off" || subagents?.mode === "harness";
   const effortValues = target.effort && !efforts.includes(target.effort) ? [...efforts, target.effort] : efforts;
-  const describe = (plan: BulkRuntimePlan) => `${runtimeLabel(catalog, plan.from)}  →  ${runtimeLabel(catalog, plan.to ?? plan.from, plan.effort?.value)}`;
+  const describe = (plan: BulkRuntimePlan) => {
+    const runtime = plan.to || plan.effort ? `${runtimeLabel(catalog, plan.from)}  →  ${runtimeLabel(catalog, plan.to ?? plan.from, plan.effort?.value)}` : "";
+    return [runtime, plan.subagents ? subagentLabel(catalog, plan.subagents) : ""].filter(Boolean).join(" · ");
+  };
 
   const total = items.length;
   const applyLabel = switching.length === total ? `Switch ${total} ${total === 1 ? "chat" : "chats"}` : switching.length ? `Switch ${switching.length} of ${total}` : "Switch";
@@ -148,6 +180,40 @@ export function ButlerRuntimePanel({ catalog, catalogStatus, onRetryCatalog, ite
             {effortValues.map((value) => <button key={value} type="button" role="radio" aria-checked={target.effort === value} onClick={() => setTarget((current) => ({ ...current, effort: value }))}>{effortLabel(value)}</button>)}
           </div>
         </div>
+        <label className={styles.field}>
+          <span className={styles.label}>Subagents</span>
+          <select className={styles.select} aria-label="Subagents" value={subagentValue} onChange={(event) => chooseSubagents(event.target.value)}>
+            <option value={KEEP}>Keep each</option>
+            <option value="off">Off</option>
+            <option value="same" disabled={target.backend === "harness"}>On · chat's own model</option>
+            {childProviders.length > 0 && <optgroup label="On · provider">
+              {childProviders.map((item) => <option key={item.id} value={`provider:${item.id}`}>{item.name}</option>)}
+            </optgroup>}
+            {childHarnesses.length > 0 && <optgroup label="On · harness">
+              {childHarnesses.map((item) => <option key={item.id} value={`harness:${item.id}`}>{item.name}</option>)}
+            </optgroup>}
+          </select>
+        </label>
+        {subagents && (subagents.mode === "provider" || subagents.mode === "harness") && <label className={styles.field}>
+          <span className={styles.label}>Subagent model</span>
+          <select className={`${styles.select} ${styles.mono}`} aria-label="Subagent model" value={subagents.model} onChange={(event) => setTarget((current) => ({ ...current, subagents: { ...subagents, model: event.target.value } }))}>
+            {!subagents.model && <option value="">Choose a model</option>}
+            {subagentModels.map((model) => <option key={model} value={model}>{model}</option>)}
+          </select>
+        </label>}
+        <label className={styles.field}>
+          <span className={styles.label}>Subagent effort</span>
+          <select className={styles.select} aria-label="Subagent effort" disabled={subagentEffortDisabled}
+            value={target.subagentEffort === undefined ? KEEP : target.subagentEffort ?? "model"}
+            onChange={(event) => {
+              const value = event.target.value;
+              setTarget((current) => ({ ...current, subagentEffort: value === KEEP ? undefined : value === "model" ? null : value as ReasoningEffort }));
+            }}>
+            <option value={KEEP}>{subagents?.mode === "harness" ? "Set by the harness" : "Keep each"}</option>
+            <option value="model">Model chooses</option>
+            {REASONING_EFFORTS.map((value) => <option key={value} value={value}>{effortLabel(value)}</option>)}
+          </select>
+        </label>
         <hr className={styles.divider} />
         <button type="button" className={styles.previewHead} aria-expanded={previewOpen} onClick={() => setPreviewOpen((open) => !open)}>
           {previewOpen ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
@@ -156,7 +222,7 @@ export function ButlerRuntimePanel({ catalog, catalogStatus, onRetryCatalog, ite
             ? "Nothing changes yet"
             : [nowCount ? `${nowCount} now` : "", laterCount ? `${laterCount} after ${laterCount === 1 ? "its" : "their"} turn` : "", skipped.length ? `${skipped.length} not switched` : ""].filter(Boolean).join(" · ")}</span>
         </button>
-        {previewOpen && switching.length === 0 && <p className={styles.hint}>Pick what to change. Untouched fields keep each chat’s own value. Choosing Runs on asks for an agent and a model; Effort alone applies where each model offers it.</p>}
+        {previewOpen && switching.length === 0 && <p className={styles.hint}>Pick what to change. Untouched fields keep each chat’s own value. Choosing Runs on asks for an agent and a model; Effort alone applies where each model offers it. Subagents and Subagent effort change who each chat delegates to.</p>}
         {previewOpen && switching.length > 0 && <ul className={styles.rows} aria-label="Chats that switch">
           {switching.map((plan) => <li key={plan.item.sessionId} className={styles.row}>
             <span className={styles.rowTitle}>{plan.item.title}</span>
@@ -182,7 +248,7 @@ export function ButlerRuntimePanel({ catalog, catalogStatus, onRetryCatalog, ite
       </>}
       <div className={styles.footer}>
         <button type="button" className={pageStyles.secondary} onClick={onClose}>Cancel</button>
-        <button type="button" className={pageStyles.primary} disabled={switching.length === 0} onClick={() => onApply(plans)}>{applyLabel}</button>
+        <button type="button" className={pageStyles.primary} disabled={switching.length === 0 || (subagents?.mode === "provider" || subagents?.mode === "harness") && !subagents.model} onClick={() => onApply(plans)}>{applyLabel}</button>
       </div>
     </div>
   </>;

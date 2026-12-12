@@ -1,6 +1,6 @@
 import type { ApiClient } from "../api/client";
 import type { ButlerBoardItem } from "../api/butlerBoard";
-import { REASONING_EFFORTS, type ChatSessionSummary, type HarnessProfile, type ProviderHealth } from "../api/types";
+import { REASONING_EFFORTS, type ChatSessionSummary, type HarnessProfile, type ProviderHealth, type ReasoningEffort } from "../api/types";
 
 /**
  * Bulk runtime switching on the Butler board: plan what each selected goal
@@ -16,12 +16,30 @@ export interface RuntimeCatalog {
   harnesses: HarnessProfile[];
 }
 
+/** Where the chats' subagents run: off, on the chat's own provider model, or on a chosen runtime. */
+export type SubagentTarget =
+  | { mode: "off" }
+  | { mode: "same" }
+  | { mode: RuntimeKind; profileId: string; model: string };
+
 /** What the operator chose. A field left undefined keeps each chat's own value. */
 export interface BulkRuntimeTarget {
   backend?: RuntimeKind;
   profileId?: string;
   model?: string;
   effort?: string;
+  subagents?: SubagentTarget;
+  /** Every new subagent's effort; null lets the delegating model choose. */
+  subagentEffort?: ReasoningEffort | null;
+}
+
+/** The subagent fields of one Assistant settings write. */
+export interface SubagentPatch {
+  allowSubagents?: boolean;
+  subagentProviderId?: string | null;
+  subagentHarnessProfileId?: string | null;
+  subagentModel?: string | null;
+  subagentReasoningEffort?: ReasoningEffort | null;
 }
 
 export interface ChatRuntime {
@@ -38,6 +56,7 @@ export interface BulkRuntimePlan {
   /** Set when the runtime itself changes. */
   to?: ChatRuntime;
   effort?: { field: EffortField; value: string | null };
+  subagents?: SubagentPatch;
   /** When the switch takes effect: now, or after the chat's current turn. */
   when: "now" | "after_turn";
   /** Why this chat is not switched. */
@@ -47,7 +66,7 @@ export interface BulkRuntimePlan {
 export interface BulkRuntimeOutcome {
   sessionId: string;
   /** The chat's runtime and effort before the switch, for Undo. */
-  previous?: { runtime: ChatRuntime; effort?: { field: EffortField; value: string | null } };
+  previous?: { runtime: ChatRuntime; effort?: { field: EffortField; value: string | null }; subagents?: SubagentPatch };
   /** Core saved the switch and applies it after the current turn. */
   queued?: boolean;
   error?: string;
@@ -119,6 +138,64 @@ function sameRuntime(a: ChatRuntime, b: ChatRuntime): boolean {
   return a.backend === b.backend && a.profileId === b.profileId && a.model === b.model;
 }
 
+/** The subagent fields to write for a chat on this runtime, or why they cannot apply. */
+function subagentPatch(target: BulkRuntimeTarget, runtime: ChatRuntime): SubagentPatch | string | undefined {
+  const patch: SubagentPatch = {};
+  const choice = target.subagents;
+  if (choice?.mode === "off") patch.allowSubagents = false;
+  else if (choice?.mode === "same") {
+    // A harness cannot hand work to "its own model"; Core needs a named runtime.
+    if (runtime.backend === "harness") return "A harness chat's subagents need their own runtime";
+    Object.assign(patch, { allowSubagents: true, subagentProviderId: null, subagentHarnessProfileId: null, subagentModel: null });
+  } else if (choice) {
+    Object.assign(patch, {
+      allowSubagents: true,
+      ...(choice.mode === "harness" ? { subagentHarnessProfileId: choice.profileId } : { subagentProviderId: choice.profileId }),
+      subagentModel: choice.model,
+    });
+  }
+  // A harness subagent runs at its own harness's effort.
+  if (target.subagentEffort !== undefined && choice?.mode !== "off" && choice?.mode !== "harness") patch.subagentReasoningEffort = target.subagentEffort;
+  return Object.keys(patch).length ? patch : undefined;
+}
+
+/** The chat's saved subagent settings, for Undo. */
+function previousSubagents(session: ChatSessionSummary): SubagentPatch {
+  const config = session.assistantConfig;
+  if (config) {
+    return {
+      allowSubagents: config.allowSubagents,
+      subagentProviderId: config.subagentProviderId ?? null,
+      subagentHarnessProfileId: config.subagentHarnessProfileId ?? null,
+      subagentModel: config.subagentModel ?? null,
+      subagentReasoningEffort: config.subagentReasoningEffort ?? null,
+    };
+  }
+  return {
+    allowSubagents: session.allowSubagents === true,
+    subagentProviderId: session.subagentProviderId ?? null,
+    subagentHarnessProfileId: session.subagentHarnessId ?? null,
+    subagentModel: session.subagentModel ?? null,
+    subagentReasoningEffort: session.subagentReasoningEffort ?? null,
+  };
+}
+
+/** "Subagents off", "Subagents · OpenRouter · flash · high effort". */
+export function subagentLabel(catalog: RuntimeCatalog, patch: SubagentPatch): string {
+  if (patch.allowSubagents === false) return "Subagents off";
+  const effort = patch.subagentReasoningEffort === undefined ? undefined
+    : patch.subagentReasoningEffort === null ? "model picks effort" : `${patch.subagentReasoningEffort} effort`;
+  let runtime: string | undefined;
+  if (patch.allowSubagents) {
+    runtime = patch.subagentHarnessProfileId
+      ? `${profileName(catalog, "harness", patch.subagentHarnessProfileId)} · ${patch.subagentModel ?? ""}`
+      : patch.subagentProviderId
+        ? `${profileName(catalog, "provider", patch.subagentProviderId)} · ${patch.subagentModel ?? ""}`
+        : "chat's model";
+  }
+  return [runtime ? `Subagents on ${runtime}` : "Subagents", effort].filter(Boolean).join(" · ");
+}
+
 /** Plan one row per selected chat: old → new, when it applies, or why it is skipped. */
 export function planBulkRuntime(items: ReadonlyArray<ButlerBoardItem>, target: BulkRuntimeTarget, catalog: RuntimeCatalog): BulkRuntimePlan[] {
   const wanted: ChatRuntime | undefined = target.backend && target.profileId && target.model
@@ -133,14 +210,18 @@ export function planBulkRuntime(items: ReadonlyArray<ButlerBoardItem>, target: B
     // The board also names a failed last turn, which is no longer running.
     const when = item.turnId && item.state !== "failed" && to && !sameProvider ? "after_turn" : "now";
     let effort: BulkRuntimePlan["effort"];
+    let unavailable: string | undefined;
     if (target.effort) {
       effort = effortFor(catalog, runtime, target.effort);
-      if (!effort && !to) {
-        return { item, from, when, skip: `${runtime.model ?? "This model"} has no ${target.effort} effort` };
-      }
+      if (!effort) unavailable = `${runtime.model ?? "This model"} has no ${target.effort} effort`;
     }
-    if (!to && !effort) return { item, from, when, skip: wanted ? "Already on this runtime" : "Nothing to change" };
-    return { item, from, to, effort, when };
+    const subagents = subagentPatch(target, runtime);
+    const subagentChange = typeof subagents === "string" ? undefined : subagents;
+    if (typeof subagents === "string") unavailable ??= subagents;
+    if (!to && !effort && !subagentChange) {
+      return { item, from, when, skip: unavailable ?? (wanted ? "Already on this runtime" : "Nothing to change") };
+    }
+    return { item, from, to, effort, subagents: subagentChange, when };
   });
 }
 
@@ -170,7 +251,11 @@ async function applyOne(api: ApiClient, plan: BulkRuntimePlan): Promise<BulkRunt
       };
       // Undo restores the effort of the runtime the chat had.
       const field: EffortField = from.backend === "harness" ? "harnessReasoningEffort" : "reasoningEffort";
-      const previous: BulkRuntimeOutcome["previous"] = { runtime: from, effort: { field, value: previousEffort(session, field) } };
+      const previous: BulkRuntimeOutcome["previous"] = {
+        runtime: from,
+        effort: { field, value: previousEffort(session, field) },
+        ...(plan.subagents ? { subagents: previousSubagents(session) } : {}),
+      };
       // Naming the current runtime again also cancels a switch still pending on it (Undo).
       const to = plan.to && (!sameRuntime(from, plan.to) || session.pendingRuntimeSwitch) ? plan.to : undefined;
       // Core clears provider effort when a harness chat moves to a provider,
@@ -179,6 +264,7 @@ async function applyOne(api: ApiClient, plan: BulkRuntimePlan): Promise<BulkRunt
       const patch: Record<string, unknown> = {};
       if (to) Object.assign(patch, { backend: to.backend, profileId: to.profileId, model: to.model });
       if (plan.effort && !effortAfter) patch[plan.effort.field] = plan.effort.value;
+      if (plan.subagents) Object.assign(patch, plan.subagents);
       if (!Object.keys(patch).length && !effortAfter) return { sessionId, previous };
       const result = await api.updateChatAssistantConfig(sessionId, session.revision, patch);
       const queued = Boolean(result.session?.pendingRuntimeSwitch);
@@ -224,7 +310,7 @@ export function undoPlans(items: ReadonlyArray<ButlerBoardItem>, outcomes: Reado
   return outcomes.flatMap((outcome) => {
     const item = byId.get(outcome.sessionId);
     if (!item || outcome.error || !outcome.previous) return [];
-    return [{ item, from: outcome.previous.runtime, to: outcome.previous.runtime, effort: outcome.previous.effort, when: "now" as const }];
+    return [{ item, from: outcome.previous.runtime, to: outcome.previous.runtime, effort: outcome.previous.effort, subagents: outcome.previous.subagents, when: "now" as const }];
   });
 }
 
