@@ -75,6 +75,7 @@ from .model_catalog import (
 )
 from .model_pricing import provider_token_rates
 from .redaction import redact_text
+from .tls_context import shared_client_ssl_context
 from .tool_markup import control_fragment as _tool_markup_fragment
 from .tool_markup import recover as _recover_tool_markup
 from .tool_markup import recover_reasoning as _recover_reasoning_tool_markup
@@ -1144,6 +1145,7 @@ class ModelProvider(ABC):
             headers={**self.config.extra_headers, **headers},
             timeout=self.config.timeout_seconds if timeout is None else timeout,
             transport=self._transport,
+            verify=shared_client_ssl_context(),
         )
 
     def _path(self, path: str) -> str:
