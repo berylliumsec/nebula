@@ -26,6 +26,16 @@ rules to new interfaces and to the controls touched by a fix; avoid unrelated re
 6. **Preserve usability.** Compact glyphs still need 44 px touch targets, sufficient
    contrast, visible keyboard focus and stable placement. Honor reduced motion.
    Minimalism must not remove recovery, feedback, status or accessible names.
+7. **Give instant feedback.** A control the operator clicks, toggles, ticks or
+   types into shows its new state in the same frame, not after Core answers or
+   the next poll. Apply the expected result locally while the request runs, then
+   let Core's answer settle it: on refusal, revert and say why with a retry; once
+   Core accepts, its next report is authoritative so changes from other devices,
+   Butler or agents are never masked. For work that cannot be shown before it
+   completes, show a pending state on the control immediately (pressed, busy or
+   "Saving…"). Never leave a click with no visible response. Cover the instant
+   state, the refused-revert and the settled state in a component test (example:
+   Butler mode's card priority toggle, #1622).
 
 Before handing off an interface change, inspect whether each visible word, border,
 container and emphasized control helps the operator decide or act. Verify the
