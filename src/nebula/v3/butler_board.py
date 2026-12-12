@@ -30,7 +30,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import JSONResponse
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import Numeric, and_, case, func, literal, or_, select
 from sqlalchemy.orm import aliased
 
 from .work_priority import marked_high
@@ -61,6 +61,8 @@ from .domain import (
     ApprovalStatus,
     ChatGoal,
     ChatGoalStatus,
+    ChatMessage,
+    ChatRole,
     ChatSession,
     ChatTurnStatus,
     Engagement,
@@ -755,6 +757,9 @@ def butler_board_router(store: NebulaStore) -> APIRouter:
                     )
                 ):
                     pending.setdefault(header.session_id, header)
+            answered = await _answered_threads(
+                database, [session.id for session, _ in sessions]
+            )
         items = []
         for session, name in sessions:
             thread_turn = pending.get(session.id)
@@ -764,6 +769,7 @@ def butler_board_router(store: NebulaStore) -> APIRouter:
                     "title": session.title,
                     "project": {"id": session.engagement_id, "name": name},
                     "state": await session_state(store, session, thread_turn),
+                    "answered": session.id in answered,
                     "turn_id": thread_turn.id if thread_turn else None,
                     "updated_at": session.updated_at,
                 }
@@ -781,6 +787,45 @@ def butler_board_router(store: NebulaStore) -> APIRouter:
     router.include_router(chat_brief_router(store))
     router.include_router(butler_checkins_router(store))
     return router
+
+
+async def _answered_threads(database: Any, session_ids: list[str]) -> set[str]:
+    """Threads whose newest question or answer is Butler's answer.
+
+    A thread Core created whose first turn was refused before its question was
+    saved has no messages, and one whose turn failed ends on the question; an
+    idle state alone would call either answered.
+    """
+
+    if not session_ids:
+        return set()
+    if database.get_bind().dialect.name == "postgresql":
+        sequence = func.nebula_chat_message_sequence(EntityRow.payload, type_=Numeric())
+    else:
+        sequence = EntityRow.payload["sequence"].as_integer()
+    role = EntityRow.payload["role"].as_string()
+    newest = (
+        select(
+            EntityRow.chat_session_id.label("session_id"),
+            role.label("role"),
+            func.row_number()
+            .over(partition_by=EntityRow.chat_session_id, order_by=sequence.desc())
+            .label("rank"),
+        )
+        .where(
+            EntityRow.kind == literal(ChatMessage.entity_kind, literal_execute=True),
+            EntityRow.chat_session_id.in_(session_ids),
+            role.in_([ChatRole.USER.value, ChatRole.ASSISTANT.value]),
+            EntityRow.payload["metadata"]["retracted_at"].as_string().is_(None),
+        )
+        .subquery()
+    )
+    rows = await database.execute(
+        select(newest.c.session_id).where(
+            newest.c.rank == 1, newest.c.role == ChatRole.ASSISTANT.value
+        )
+    )
+    return {str(session_id) for (session_id,) in rows}
 
 
 async def _operator_actions(store: NebulaStore) -> list[dict[str, Any]]:

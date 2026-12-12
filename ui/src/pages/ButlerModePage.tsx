@@ -79,7 +79,9 @@ function parseHiddenPanels(value: string | null): HiddenPanels {
 }
 // How far above the newest message the thread may sit before Jump to latest appears.
 const LATEST_SLACK_PX = 80;
-const THREAD_STATE_LABEL = { waiting: "Needs you", working: "Working", idle: "Answered" } as const;
+const THREAD_STATE_LABEL = { waiting: "Needs you", working: "Working", idle: "Answered", unanswered: "Not answered" } as const;
+/** An idle thread is answered only when Core says Butler's answer is its newest message. */
+const threadRailState = (state: ButlerThread["state"], answered: boolean | undefined) => state === "idle" && answered === false ? "unanswered" : state;
 
 type Section = "board" | "checkins" | "code" | "oversight" | "memory" | "settings" | "projects" | "notes";
 const SECTIONS: Array<{ id: Section; label: string }> = [
@@ -1759,14 +1761,14 @@ export function ButlerModePage() {
     </div>}
     {bulkNote && <p className={bulkNote.failed ? styles.error : styles.muted} role={bulkNote.failed ? "alert" : "status"}>{bulkNote.text}</p>}
     <ul className={styles.threadList}>{threads.map((thread) => {
-      const state = live[thread.sessionId] && !live[thread.sessionId].error ? "working" : thread.state;
+      const state = live[thread.sessionId] && !live[thread.sessionId].error ? "working" : threadRailState(thread.state, thread.answered);
       const running = threadRunning(thread);
       return <li key={thread.sessionId} className={styles.threadRow} data-picked={threadPicks.has(thread.sessionId) && !running ? "true" : undefined}>
         <label className={styles.threadPick} title={running ? "Butler is still answering this thread" : threadPicks.has(thread.sessionId) ? "Deselect" : "Select to archive or delete"}>
           <input type="checkbox" checked={threadPicks.has(thread.sessionId) && !running} disabled={running || Boolean(bulkBusy)} onChange={() => toggleThreadPick(thread.sessionId)} aria-label={`Select ${thread.title}`} />
         </label>
         <button type="button" className={styles.thread} aria-current={thread.sessionId === openThreadId ? "true" : undefined} onClick={() => openThread(thread.sessionId)}>
-          <span className={styles.threadHead}><i className={styles.dot} data-state={state === "idle" ? "done" : state} aria-hidden="true" /><span className={styles.threadTitle}>{thread.title}</span><span className={styles.threadState} data-state={state}>{THREAD_STATE_LABEL[state]}</span></span>
+          <span className={styles.threadHead}><i className={styles.dot} data-state={state === "idle" ? "done" : state === "unanswered" ? "idle" : state} aria-hidden="true" /><span className={styles.threadTitle}>{thread.title}</span><span className={styles.threadState} data-state={state}>{THREAD_STATE_LABEL[state]}</span></span>
           <span className={styles.muted}>{thread.project.name}</span>
         </button>
       </li>;
@@ -1923,6 +1925,7 @@ export function ButlerModePage() {
       {openThreadId && threadProposals[openThreadId]?.map((proposal) => <ProposalCard key={proposal.sessionId} proposal={proposal} note={actionNote[proposal.sessionId]} actions={proposal.kind === "goal_chat_proposal" ? proposalActions(proposal.sessionId, proposal.title) : null} onOpenBrief={() => openBrief(proposal.sessionId)} />)}
       {!showingBatchStream && openLive?.browserAction && <p className={styles.note}>Butler asked this device to finish a step in the browser (for example a picker or setting). Open the Butler panel to complete it there.</p>}
       {!showingBatchStream && openLive?.error && !openEdit?.request && <div className={styles.error} role="alert">{openLive.error}</div>}
+      {openThreadSummary && openThreadSummary.state === "idle" && openThreadSummary.answered === false && openThreadId && messages[openThreadId] && !openLive && !openActivity && !pendingSend && !streams.current.has(openThreadSummary.sessionId) && <p className={styles.note} role="status">{threadMessages.length ? "Butler didn't answer this. Reply to try again." : "Butler never received this question. Ask it again below."}</p>}
       {!showingBatchStream && openThreadSummary && !openLive && !openActivity && openThreadSummary.state !== "idle" && <p className={styles.working}><i className={styles.dot} data-state={openThreadSummary.state} aria-hidden="true" /> {openThreadSummary.state === "waiting" ? "Butler's answer is waiting for you. Open its conversation to approve or answer." : "Butler is working on this thread…"}</p>}
     </div>
     {awayFromLatest && <button type="button" className={styles.jumpLatest} aria-label="Jump to latest message" title="Jump to latest message" onClick={jumpToLatest}><ArrowDown size={16} aria-hidden="true" /></button>}

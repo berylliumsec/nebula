@@ -532,13 +532,15 @@ export interface ButlerThread {
   title: string;
   project: { id: string; name: string };
   state: "working" | "waiting" | "idle";
+  /** Butler's answer is the thread's newest message; false when its question was refused or went unanswered. */
+  answered?: boolean;
   turnId?: string;
   updatedAt: string;
 }
 
 /** Butler mode threads in every project, for a poll: undefined on 304. */
 export async function listButlerThreadsIfChanged(api: ApiClient, etag: string | undefined, signal?: AbortSignal): Promise<{ threads: ButlerThread[]; etag?: string } | undefined> {
-  const answer = await api.requestIfChanged<{ items: Array<{ session_id: string; title: string; project: { id: string; name: string }; state: ButlerThread["state"]; turn_id?: string | null; updated_at: string }> }>("butler/threads", etag, { signal });
+  const answer = await api.requestIfChanged<{ items: Array<{ session_id: string; title: string; project: { id: string; name: string }; state: ButlerThread["state"]; answered?: boolean; turn_id?: string | null; updated_at: string }> }>("butler/threads", etag, { signal });
   if (!answer) return undefined;
   return {
     threads: answer.value.items.map((item) => ({
@@ -546,6 +548,7 @@ export async function listButlerThreadsIfChanged(api: ApiClient, etag: string | 
       title: item.title,
       project: item.project,
       state: item.state,
+      answered: item.answered,
       turnId: item.turn_id ?? undefined,
       updatedAt: item.updated_at,
     })),
