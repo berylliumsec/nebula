@@ -102,6 +102,16 @@ describe("workspace resource recovery", () => {
     expect(fixture.methods.listRuns.mock.calls[0][0]).toBe("project-b");
   });
 
+  it("publishes providers and harnesses while a slower catalog read is still pending", async () => {
+    fixture.methods.setupStatus.mockReturnValue(new Promise(() => {}));
+    fixture.methods.listHarnesses.mockResolvedValue([{ id: "codex", name: "codex" }]);
+    render(<WorkspaceProvider><Probe /></WorkspaceProvider>);
+    await waitFor(() => expect(state().harnesses).toEqual([{ id: "codex", name: "codex" }]));
+    expect(state().status.harnesses.state).toBe("ready");
+    expect(state().status.providers.state).toBe("empty");
+    expect(state().workspace).not.toBe("ready");
+  });
+
   it("gives a canonical project URL authority over scoped memory without duplicate loads", async () => {
     window.history.replaceState({}, "", "/projects/project-b/findings");
     fixture.methods.listEngagements.mockResolvedValue({items: [
