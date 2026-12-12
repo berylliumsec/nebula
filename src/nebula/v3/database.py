@@ -7,6 +7,7 @@ import asyncio
 import fcntl
 import os
 import sqlite3
+import sys
 import time
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
@@ -73,6 +74,32 @@ from .performance import (
 )
 
 _T = TypeVar("_T")
+
+
+async def _cancel_safe_wait_for(awaitable: Awaitable[_T], timeout: float | None) -> _T:
+    async with asyncio.timeout(timeout):
+        return await awaitable
+
+
+def _keep_psycopg_cancellation() -> None:
+    """Make psycopg's socket waits deliver every task cancellation.
+
+    psycopg waits for its socket with ``asyncio.wait_for(event.wait(), 0.1)``.
+    On Python 3.11, when the socket turns readable in the same loop pass as a
+    ``task.cancel()``, ``wait_for`` returns normally and the cancellation is
+    lost: the statement completes and the task runs on with ``cancelling()``
+    raised. A cancelled caller can then loop until a lease expires (a parked
+    admission never stopping during a project handoff). Python 3.12 rebuilt
+    ``wait_for`` on ``asyncio.timeout``; this gives psycopg that form on 3.11.
+    """
+    if sys.version_info >= (3, 12):
+        return
+    import psycopg.waiting
+
+    psycopg.waiting.wait_for = _cancel_safe_wait_for  # type: ignore[assignment]
+
+
+_keep_psycopg_cancellation()
 
 CURRENT_SCHEMA_VERSION = 5
 SCRATCH_PROJECT_BOOTSTRAP_KEY = "scratch_project_v1"
