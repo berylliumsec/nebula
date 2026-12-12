@@ -174,15 +174,41 @@ def summary(spec: ToolSpec) -> str:
     return text[:MAX_DESCRIPTION_CHARS]
 
 
+_MCP_RESULT_NOTE_WORDS = " ".join(MCP_RESULT_NOTE.split())
+# A description cut at its length cap can end inside the note; a tail this
+# long can only be the note's own opening.
+_MIN_NOTE_FRAGMENT_CHARS = 40
+
+
+def directory_purpose(description: str, limit: int) -> str:
+    """A tool's short purpose for a tool directory, at most ``limit`` chars.
+
+    Whitespace is collapsed and Nebula's own MCP result note is dropped before
+    the cut, so the budget goes to the tool-specific text. Long text ends at a
+    word boundary with an ellipsis. Deterministic for the same input.
+    """
+
+    text = " ".join(description.split())
+    if _MCP_RESULT_NOTE_WORDS in text:
+        text = " ".join(text.replace(_MCP_RESULT_NOTE_WORDS, " ").split())
+    else:
+        for size in range(
+            len(_MCP_RESULT_NOTE_WORDS) - 1, _MIN_NOTE_FRAGMENT_CHARS - 1, -1
+        ):
+            if text.endswith(_MCP_RESULT_NOTE_WORDS[:size]):
+                text = text[:-size].rstrip()
+                break
+    if len(text) <= limit:
+        return text
+    cut = text[: limit - 1]
+    head = cut.rsplit(" ", 1)[0] if " " in cut else cut
+    return head.rstrip() + "…"
+
+
 def _directory_description(spec: ToolSpec) -> str:
     """A short purpose from source metadata, without Nebula's MCP receipt note."""
 
-    text = " ".join(spec.description.split())
-    if spec.source_id and spec.source_id.startswith("mcp:"):
-        text = text.removesuffix(MCP_RESULT_NOTE).strip()
-    if len(text) <= MAX_DIRECTORY_DESCRIPTION_CHARS:
-        return text
-    return text[: MAX_DIRECTORY_DESCRIPTION_CHARS - 1].rsplit(" ", 1)[0] + "…"
+    return directory_purpose(spec.description, MAX_DIRECTORY_DESCRIPTION_CHARS)
 
 
 def _tool_directory(
@@ -714,6 +740,7 @@ __all__ = [
     "ToolIndex",
     "catalog_components",
     "catalog_instructions",
+    "directory_purpose",
     "catalog_snapshot",
     "deferrable_specs",
     "discovery_calls",

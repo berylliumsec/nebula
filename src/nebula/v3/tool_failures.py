@@ -533,9 +533,13 @@ def tool_failure(
             "ID from the artifact receipt; sha256 is a digest, not this ID."
         )
     reference, captured = _diagnostic(spec, error, call_id=call_id)
-    # The model was offered this schema for the call. Repeat it with the error
-    # so a provider that does not retain function declarations can correct the
-    # next request. Keep the whole envelope inside the 8 KiB result limit.
+    # The model was offered this schema for the call. Repeat it with an input
+    # error so a provider that does not retain function declarations can
+    # correct the next request. A failure unrelated to the input (a command
+    # that exited non-zero, a denial, a timeout) leaves nothing in the schema
+    # to correct, so it carries only the schema_reference. Keep the whole
+    # envelope inside the 8 KiB result limit.
+    input_failure = category == "invalid_arguments" or field is not None
     inline_schema = len(schema_bytes) <= 4_000
     result: dict[str, Any] = {
         "schema": FAILURE_SCHEMA,
@@ -559,7 +563,9 @@ def tool_failure(
             ],
             "source": "offered_tool_declaration",
         },
-        "effective_input_schema": spec.input_schema
+        "effective_input_schema": None
+        if not input_failure
+        else spec.input_schema
         if inline_schema
         else (
             {
@@ -575,7 +581,7 @@ def tool_failure(
                 "properties": [str(name)[:80] for name in sorted(properties)[:32]],
             }
         ),
-        "schema_truncated": not inline_schema,
+        "schema_truncated": input_failure and not inline_schema,
         "schema_reference": schema_reference,
         "next_action": action,
         "retry_safe": no_effects
