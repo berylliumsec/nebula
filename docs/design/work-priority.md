@@ -12,6 +12,7 @@ aside, so normal work runs at full speed when nothing high is waiting.
 | Chat | `PATCH /api/v1/chat-sessions/{id}` with `priority: "high" \| "normal"` (allowed while a response runs) | `ChatSession.metadata.priority = "high"` |
 | Project | `PUT /api/v1/engagements/{id}/priority` with `priority` | `Engagement.metadata.priority = "high"` |
 | Butler | `nebula.work.set_priority` with `priority` and an optional `session_id`; no confirmation | the same routes |
+| Butler mode | The chevron button on every board card, or **High priority N** / **Clear priority N** for selected cards | the chat route |
 
 A chat is high when it, the chat it reports to (through subagent and
 goal-child links), or its project is marked. Forks start at normal priority.
@@ -27,6 +28,7 @@ process; a change through Core's routes clears the cache.
 | Host command queue | High commands (label `priority: high`) come first, then the existing fewest-running-project, oldest-first order. |
 | Project worker admission | Projects that are high, or hold a high chat, get a worker first and are never the idle worker retired to make room. |
 | Butler | Work reads show `priority` and list high chats first; the Butler board puts high chats (or chats in high projects) first in each section. |
+| Butler scheduled check-ins | When any open main goal is high, the Nebula-wide check's frozen checklist keeps only high goals (`unprioritized_goal_count` on the case, `unprioritized_goals_excluded` in the roster, `unprioritized_excluded` in goal coverage), and the per-project scheduled check skips projects without a high running goal. With no high goal, every open goal is checked. Event-fired checks are unchanged. |
 
 Not changed, because chats do not compete there: per-chat follow-up queues,
 per-project command lanes, goal dispatch, the per-parent subagent limit, and the

@@ -90,11 +90,11 @@ export const settingCatalog: SettingCatalogEntry[] = [
   {
     id: "settings.butler-checkins",
     label: "Butler check-ins",
-    description: "See the running scheduled check and its elapsed time. Open a finished Nebula-wide check to see its saved project roster, including projects with no eligible goals, and expand project rows for goal assessments. Open a check to see whether the main agent replied after it closed",
+    description: "See the running scheduled check and its elapsed time. Open a finished Nebula-wide check to see its saved project roster, including projects with no eligible goals, and expand project rows for goal assessments. Once any goal is marked high priority, check-ins cover only high-priority goals and count the rest as skipped. Open a check to see whether the main agent replied after it closed",
     category: "Automation",
     scope: "Workspace",
     target: "butler-checkins",
-    keywords: ["butler", "check-ins", "checkins", "check results", "latest checks", "check summaries", "recent checks", "running check", "check elapsed time", "goal coverage", "project roster", "idle projects", "no eligible goals", "goal ID", "held excluded", "missing assessment", "needs you", "uncertain", "resolved", "butler mode", "open check chat", "late reply", "reply after check closed", "what did butler find"],
+    keywords: ["butler", "check-ins", "checkins", "check results", "latest checks", "check summaries", "recent checks", "running check", "check elapsed time", "goal coverage", "project roster", "idle projects", "no eligible goals", "goal ID", "held excluded", "high priority", "prioritized goals", "prioritize goal", "not high priority, skipped", "missing assessment", "needs you", "uncertain", "resolved", "butler mode", "open check chat", "late reply", "reply after check closed", "what did butler find"],
   },
   {
     id: "settings.butler-stage-notes",

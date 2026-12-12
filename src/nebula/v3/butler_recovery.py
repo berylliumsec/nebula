@@ -7,6 +7,7 @@ project-scoped tools; it cannot turn an untrusted report into authority.
 from __future__ import annotations
 
 from .runtime_holds import routable
+from . import work_priority
 from .async_utils import async_any
 
 import asyncio
@@ -356,7 +357,10 @@ _GLOBAL_ROUTES = (
     "with nebula.work.set_stage_summaries, the project revision and current "
     "Act authority revision. Confirm the saved stage_summaries with work_read "
     "before reporting a queued cross-project update as saved. "
-    "Held goals are excluded and must be left alone. Keep the narrative summary "
+    "Held goals are excluded and must be left alone. When the operator has "
+    "marked any goal's chat or project high priority, the roster lists only "
+    "high-priority goals (unprioritized_goals_excluded counts the rest); "
+    "leave the excluded goals alone in this check. Keep the narrative summary "
     "focused on decisions, changes and exceptions; the goal rows are saved separately. "
 )
 _GLOBAL_INSTRUCTIONS = (
@@ -2670,6 +2674,10 @@ class ButlerRecoveryService:
             limit=1,
         )
         if not running:
+            return False
+        # Scheduled checks cover only prioritized goals once any exist.
+        focus = await work_priority.projects_with_high_running_goal(self.store)
+        if focus and project_id not in focus:
             return False
         if await self._open_scheduled_check(
             "butler.periodic_check", engagement_id=project_id

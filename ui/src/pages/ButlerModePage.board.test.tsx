@@ -573,6 +573,19 @@ it("lists high-priority chats first with a chevron and toggles priority from the
   const cards = within(board.querySelector('[data-project="p1"]') as HTMLElement).getAllByRole("article");
   expect(cards[0]).toBe(urgent);
   expect(urgent).toHaveAttribute("data-priority", "high");
+  // The toggle is on the collapsed card; no need to expand it first.
+  expect(within(urgent).getByRole("button", { name: "High priority: New direction" })).toHaveAttribute("aria-pressed", "true");
+  const fuzz = within(board).getByRole("article", { name: /^Fuzz parser/ });
+  await userEvent.click(within(fuzz).getByRole("button", { name: "High priority: Fuzz parser" }));
+  await waitFor(() => expect(setChatSessionPriority).toHaveBeenCalledWith("Fuzz parser", { priority: "high" }, undefined));
+  // Selected cards: only the normal ones are raised.
+  await userEvent.click(within(fuzz).getByRole("checkbox", { name: "Select Fuzz parser" }));
+  await userEvent.click(within(urgent).getByRole("checkbox", { name: "Select New direction" }));
+  const bar = await screen.findByRole("region", { name: "Selected goal chats" });
+  setChatSessionPriority.mockClear();
+  await userEvent.click(within(bar).getByRole("button", { name: "High priority 1" }));
+  await waitFor(() => expect(setChatSessionPriority).toHaveBeenCalledTimes(1));
+  expect(setChatSessionPriority).toHaveBeenCalledWith("Fuzz parser", { priority: "high" }, undefined);
 });
 
 it("shows Butler's case stage on a goal card and offers its Butler check", async () => {
