@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, ChevronRight } from "lucide-react";
+import { ArrowUpRight, ChevronDown, ChevronRight } from "lucide-react";
 import type { ApiClient } from "../api/client";
-import { CHECK_IN_STATUSES, CHECK_IN_WINDOWS, listButlerCheckInsIfChanged, type ButlerCheckIn, type ButlerCheckInPage, type ButlerCheckInStatus, type ButlerGoalCoverage, type ButlerCheckInWindow } from "../api/butlerCheckIns";
+import { CHECK_IN_STATUSES, CHECK_IN_WINDOWS, listButlerCheckInsIfChanged, type ButlerCheckIn, type ButlerCheckInPage, type ButlerCheckInStatus, type ButlerGoalCoverage, type ButlerCheckInWindow, type ButlerRunningCheck } from "../api/butlerCheckIns";
 import { butlerCaseStage } from "../butlerStage";
 import { logCaughtDiagnostic } from "../diagnostics";
+import { elapsedSince, formatLiveElapsed } from "../pages/turnElapsed";
 import { resolvedTimeZone, useTimeZonePreference } from "../state/timeZonePreference";
 import { ButlerMarkdown } from "./ButlerMarkdown";
 import styles from "./ButlerCheckIns.module.css";
@@ -105,6 +106,9 @@ export function ButlerCheckIns({ api, projects, onOpenChat, onAsk }: ButlerCheck
   const counts = page?.counts;
 
   return <div className={styles.root}>
+    {!error && page?.runningCheck && (
+      <RunningCheck key={page.runningCheck.id} check={page.runningCheck} onOpenChat={onOpenChat} />
+    )}
     <div className={styles.filters}>
       <label className={styles.select}><span className="sr-only">Project</span>
         <select aria-label="Check-ins project" value={projectId} onChange={(event) => { const value = event.target.value; choose(() => setProjectId(value)); }}>
@@ -137,6 +141,27 @@ export function ButlerCheckIns({ api, projects, onOpenChat, onAsk }: ButlerCheck
     </section>)}
     {remaining > 0 && <button type="button" className={styles.more} disabled={loadingOlder} onClick={() => void showOlder()}>{loadingOlder ? "Loading…" : `Show older check-ins (${remaining})`}</button>}
   </div>;
+}
+
+function RunningCheck({ check, onOpenChat }: { check: ButlerRunningCheck } & Pick<ButlerCheckInsProps, "onOpenChat">) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const elapsed = elapsedSince(check.startedAt, now);
+  const sessionId = check.checkSessionId;
+  return <section className={styles.running} aria-label="Live scheduled check">
+    <div className={styles.runningText}>
+      <strong>{check.status === "verifying" ? "Scheduled check verifying" : "Scheduled check running"}</strong>
+      {elapsed !== undefined && <span role="timer" aria-label="Elapsed time">{formatLiveElapsed(elapsed)} elapsed</span>}
+    </div>
+    {sessionId && <button type="button" className={styles.runningAction}
+      aria-label="Open running check chat" title="Open running check chat"
+      onClick={() => onOpenChat(sessionId, "Scheduled Butler check", check.projectId)}>
+      <ArrowUpRight size={16} aria-hidden="true" />
+    </button>}
+  </section>;
 }
 
 function CheckInRow({ item, timeZone, open, onToggle, onOpenChat, onAsk }: { item: ButlerCheckIn; timeZone: string | undefined; open: boolean; onToggle(): void } & Pick<ButlerCheckInsProps, "onOpenChat" | "onAsk">) {

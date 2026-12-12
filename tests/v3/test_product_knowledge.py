@@ -78,6 +78,13 @@ def test_product_help_explains_butler_check_stage_labels(monkeypatch):
     assert "open butler check" in text
 
 
+def test_product_help_finds_running_butler_check_timer(monkeypatch):
+    monkeypatch.setattr("nebula.v3.product_knowledge._dense_query", lambda _: None)
+    matches = search_product_knowledge("Butler check-ins running scheduled check elapsed timer")
+    text = "\n".join(str(item["text"]) for item in matches).lower()
+    assert "running scheduled check and its elapsed time" in text
+
+
 def test_product_help_finds_late_butler_check_replies(monkeypatch):
     monkeypatch.setattr("nebula.v3.product_knowledge._dense_query", lambda _: None)
     matches = search_product_knowledge("Butler check-ins late reply after check closed")

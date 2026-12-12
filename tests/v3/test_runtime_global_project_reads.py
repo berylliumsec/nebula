@@ -1284,6 +1284,20 @@ async def test_butler_check_ins_list_posted_checks_across_projects(project_reads
             status="investigating",
         )
     )
+    live = await store.create(
+        ButlerRecoveryCase(
+            engagement_id=research.id,
+            trigger="periodic",
+            signal=GLOBAL_SIGNAL,
+            source_event_id="scheduled-live",
+            source_event_sequence=100,
+            authority_revision=1,
+            summary="Live scheduled check",
+            status="investigating",
+            started_at=now - timedelta(minutes=4),
+            investigation_session_id="live-check-chat",
+        )
+    )
     old = await case(beta, "resolved", 60 * 24 * 10)
     await case(archived, "resolved", 5)
 
@@ -1303,6 +1317,13 @@ async def test_butler_check_ins_list_posted_checks_across_projects(project_reads
         "needs_attention": 1,
         "uncertain": 1,
         "cancelled": 1,
+    }
+    assert body["running_check"] == {
+        "id": live.id,
+        "project_id": research.id,
+        "status": "investigating",
+        "started_at": live.model_dump(mode="json")["started_at"],
+        "check_session_id": "live-check-chat",
     }
     first = body["items"][0]
     assert first["project"] == {"id": beta.id, "name": "Beta"}
@@ -1328,6 +1349,7 @@ async def test_butler_check_ins_list_posted_checks_across_projects(project_reads
     body = narrowed.json()
     assert [item["id"] for item in body["items"]] == [blocked.id, full_queue.id]
     assert body["counts"]["all"] == 2 and body["total"] == 2
+    assert body["running_check"]["id"] == live.id
 
     month = await project_reads.client.get(
         "/api/v1/butler/check-ins", params={"days": 30, "limit": 1}, headers=AUTH
@@ -1336,6 +1358,22 @@ async def test_butler_check_ins_list_posted_checks_across_projects(project_reads
     assert body["counts"]["all"] == 6 and body["total"] == 6
     assert len(body["items"]) == 1
     assert old.id not in [item["id"] for item in body["items"]]
+
+    await store.update(
+        ButlerRecoveryCase, live.id,
+        {
+            "status": "resolved", "finished_at": now,
+            "summary_post": {"state": "queued", "reason": "summary_or_decision"},
+        },
+        expected_revision=live.revision,
+    )
+    finished = await project_reads.client.get(
+        "/api/v1/butler/check-ins",
+        headers={**AUTH, "If-None-Match": answer.headers["ETag"]},
+    )
+    assert finished.status_code == 200
+    assert finished.json()["running_check"] is None
+    assert finished.json()["items"][0]["id"] == live.id
 
 
 async def test_session_activity_decodes_only_chats_with_unfinished_turns(

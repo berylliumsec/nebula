@@ -126,6 +126,17 @@ async def seed():
             engagement_id=beta, session_id="checkins-goal-chat", model="test-model",
             provider_profile_id="provider-1", status="complete", final_message_id=late_message.id,
         ))
+        await store.create(ChatSession(
+            id="checkins-live-chat", engagement_id=alpha, title="Live scheduled fixture",
+            model="test-model", provider_profile_id="provider-1", metadata={"control_assistant": True},
+        ))
+        await store.create(ButlerRecoveryCase(
+            id="checkins-running", engagement_id=alpha, trigger="periodic",
+            signal="butler.global_periodic_check", source_event_id="checkins-running-event",
+            source_event_sequence=99, authority_revision=1, status="investigating",
+            summary="Live scheduled fixture", started_at=now - timedelta(minutes=4),
+            investigation_session_id="checkins-live-chat",
+        ))
         roster = [
             {"project_id": alpha, "name": "Alpha idle at check time", "status": "active"},
             {"project_id": beta, "name": "Beta fixture", "status": "active"},
@@ -207,6 +218,19 @@ test("Butler check-ins list finished checks across projects on production LAN Co
       const pane = page.getByRole("region", { name: "Check-ins" });
       const rows = pane.getByRole("button", { name: /Nebula-wide · |fixture · |host command stalled|subagent failed twice/ });
       await expect(rows).toHaveCount(4, { timeout: 30_000 });
+      const running = pane.getByRole("region", { name: "Live scheduled check" });
+      await expect(running).toContainText("Scheduled check running");
+      const timer = running.getByRole("timer", { name: "Elapsed time" });
+      const firstElapsed = await timer.textContent();
+      await expect(timer).not.toHaveText(firstElapsed!);
+      const openRunning = running.getByRole("button", { name: "Open running check chat" });
+      expect((await openRunning.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      await openRunning.focus();
+      await openRunning.press("Enter");
+      const livePopup = page.getByRole("dialog", { name: "Chat: Scheduled Butler check" });
+      await expect(livePopup).toBeVisible();
+      await livePopup.getByRole("button", { name: "Close chat" }).click();
+      await expect(livePopup).toBeHidden();
       await expect(rows.nth(0)).toContainText('Beta fixture · goal "Sample parser fixture" blocked');
       await expect(rows.nth(0)).toContainText("Needs you");
       await expect(rows.nth(1)).toContainText("Nebula-wide · scheduled goal coverage");
@@ -225,6 +249,7 @@ test("Butler check-ins list finished checks across projects on production LAN Co
       await pane.getByRole("button", { name: /^Uncertain\s*1$/ }).click();
       await expect(rows).toHaveCount(1);
       await expect(rows.first()).toContainText("subagent failed twice");
+      await expect(running).toBeVisible();
       await pane.getByRole("button", { name: /^All\s*4$/ }).click();
       await expect(rows).toHaveCount(4);
 
@@ -258,13 +283,15 @@ test("Butler check-ins list finished checks across projects on production LAN Co
       await expect(coverage.getByText("Core reports parser step 4 running.")).toBeVisible();
       await expect(coverage.getByRole("button", { name: "Open goal chat" })).toBeVisible();
       expect(await coverage.evaluate(element => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
-      const accessibility = await new AxeBuilder({ page }).include('[aria-label="Project roster"]').analyze();
+      const accessibility = await new AxeBuilder({ page }).include('[aria-label="Project roster"]').include('[aria-label="Live scheduled check"]').analyze();
       expect(accessibility.violations).toEqual([]);
       await coverage.screenshot({ path: testInfo.outputPath("check-in-project-roster.png") });
       await testInfo.attach("check-in-project-roster", { path: testInfo.outputPath("check-in-project-roster.png"), contentType: "image/png" });
 
       // The URL reopens the section, and the saved roster can be read again.
       await page.reload();
+      await expect(running).toBeVisible();
+      await expect(timer).toHaveText(/^[4-9]:\d{2} elapsed$/);
       await expect(pane.getByRole("button", { name: /host command stalled/ })).toBeVisible({ timeout: 30_000 });
       await rows.nth(1).click();
       await idle.click();
