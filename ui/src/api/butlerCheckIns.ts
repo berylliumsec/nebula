@@ -56,7 +56,16 @@ export interface ButlerGoalCoverage {
 
 export type ButlerCheckInCounts = Record<"all" | ButlerCheckInStatus, number>;
 
+export interface ButlerRunningCheck {
+  id: string;
+  projectId: string;
+  status: "investigating" | "verifying";
+  startedAt: string;
+  checkSessionId?: string;
+}
+
 export interface ButlerCheckInPage {
+  runningCheck?: ButlerRunningCheck;
   items: ButlerCheckIn[];
   counts: ButlerCheckInCounts;
   total: number;
@@ -165,12 +174,30 @@ function mapCheckIn(item: WireCheckIn): ButlerCheckIn {
   };
 }
 
-/** Finished Butler checks across projects, newest first; undefined on 304. */
+interface WireRunningCheck {
+  id: string;
+  project_id: string;
+  status: ButlerRunningCheck["status"];
+  started_at: string;
+  check_session_id?: string | null;
+}
+
+/** The live scheduled check and recent results; undefined on 304. */
 export async function listButlerCheckInsIfChanged(api: ApiClient, query: ButlerCheckInQuery, etag: string | undefined, signal?: AbortSignal): Promise<{ page: ButlerCheckInPage; etag?: string } | undefined> {
-  const answer = await api.requestIfChanged<{ items: WireCheckIn[]; counts: ButlerCheckInCounts; total: number; days: number }>(checkInPath(query), etag, { signal });
+  const answer = await api.requestIfChanged<{ running_check?: WireRunningCheck | null; items: WireCheckIn[]; counts: ButlerCheckInCounts; total: number; days: number }>(checkInPath(query), etag, { signal });
   if (!answer) return undefined;
+  const { running_check: running, items, counts, total, days } = answer.value;
   return {
-    page: { items: answer.value.items.map(mapCheckIn), counts: answer.value.counts, total: answer.value.total, days: answer.value.days },
+    page: {
+      runningCheck: running ? {
+        id: running.id,
+        projectId: running.project_id,
+        status: running.status,
+        startedAt: running.started_at,
+        checkSessionId: running.check_session_id ?? undefined,
+      } : undefined,
+      items: items.map(mapCheckIn), counts, total, days,
+    },
     etag: answer.etag,
   };
 }

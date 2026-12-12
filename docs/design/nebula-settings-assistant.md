@@ -1519,9 +1519,12 @@ is in the top bar, next to **All projects**, which opens the Projects page
 (`/projects`): every project's Work status and, where projects define them,
 their stage cells and Missing a stage filter.
 
-**Check-ins** lists Butler's finished checks across every project that is not
-archived, newest first and grouped by day, so the operator reads check results
-without opening each check chat. A check is listed when Core posted its summary
+**Check-ins** shows a running Nebula-wide scheduled check above the history.
+Its elapsed timer starts from the time Core began the check and continues
+across reloads. Open the running check chat to see its activity. The live row
+stays visible when you filter finished results and disappears when the check
+finishes. Below it, finished checks from nonarchived projects appear newest
+first, grouped by day. A check is listed when Core posted its summary
 to a Butler chat (or would have, but the summary queue was full); checks Core
 does not post, such as "No change" or a check that never ran, are left out.
 Each row shows the finish time in the chosen time zone, the project or

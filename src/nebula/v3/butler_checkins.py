@@ -110,13 +110,14 @@ def butler_checkins_router(store: NebulaStore) -> APIRouter:
         offset: int = Query(default=0, ge=0),
         limit: int = Query(default=50, ge=1, le=100),
     ) -> Any:
-        """Finished Butler checks that posted a summary, newest first.
+        """The live scheduled check and finished checks that posted a summary.
 
         ``days`` (1, 7 or 30) bounds the window by finish time; ``project_id``
         narrows it to one project; ``status`` (repeatable) to some results.
         ``counts`` gives each result's total in the window and project scope,
         ignoring ``status``, so the filter chips and the tab badge stay exact.
-        Archived projects are left out.
+        Archived projects are left out. The live Nebula-wide check is
+        independent of the finished history filters and counts.
         """
 
         response.headers["Cache-Control"] = "no-store"
@@ -136,6 +137,27 @@ def butler_checkins_router(store: NebulaStore) -> APIRouter:
             scope.append(EntityRow.engagement_id == project_id)
         project = aliased(EntityRow)
         async with store.database.session() as database:
+            running = (
+                await database.execute(
+                    select(
+                        EntityRow.id,
+                        EntityRow.engagement_id,
+                        case_status,
+                        _payload_text("started_at"),
+                        _payload_text("investigation_session_id"),
+                    )
+                    .where(
+                        EntityRow.kind == ButlerRecoveryCase.entity_kind,
+                        EntityRow.engagement_id.in_(_visible_projects()),
+                        _payload_text("signal") == GLOBAL_SIGNAL,
+                        case_status.in_(("investigating", "verifying")),
+                        _payload_text("started_at").is_not(None),
+                        finished.is_(None),
+                    )
+                    .order_by(_payload_text("started_at").desc(), EntityRow.id.desc())
+                    .limit(1)
+                )
+            ).first()
             counted = {
                 str(name): int(total)
                 for name, total in await database.execute(
@@ -294,6 +316,13 @@ def butler_checkins_router(store: NebulaStore) -> APIRouter:
             )
         counts = {value: counted.get(value, 0) for value in TERMINAL_STATUSES}
         body = {
+            "running_check": {
+                "id": running[0],
+                "project_id": running[1],
+                "status": running[2],
+                "started_at": running[3],
+                "check_session_id": running[4],
+            } if running else None,
             "items": items,
             "counts": {"all": sum(counts.values()), **counts},
             "total": total,
