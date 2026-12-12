@@ -33,6 +33,8 @@ export interface ButlerGoalCoverage {
   total: number;
   reviewed: number;
   heldExcluded: number;
+  /** Goals left out because the operator prioritized other goals. */
+  unprioritizedExcluded: number;
   missingGoalIds: string[];
   goals: Array<{
     goalId: string;
@@ -99,6 +101,7 @@ interface WireCheckIn {
     total: number;
     reviewed: number;
     held_excluded: number;
+    unprioritized_excluded?: number;
     missing_goal_ids: string[];
     goals: Array<{
       goal_id: string;
@@ -151,6 +154,7 @@ function mapCheckIn(item: WireCheckIn): ButlerCheckIn {
       total: item.goal_coverage.total,
       reviewed: item.goal_coverage.reviewed,
       heldExcluded: item.goal_coverage.held_excluded,
+      unprioritizedExcluded: item.goal_coverage.unprioritized_excluded ?? 0,
       missingGoalIds: item.goal_coverage.missing_goal_ids,
       goals: item.goal_coverage.goals.map((goal) => ({
         goalId: goal.goal_id,
