@@ -243,7 +243,7 @@ export function ButlerRuntimePanel({ catalog, catalogStatus, onRetryCatalog, ite
           </ul>}
         </div>}
         {crossing.length > 0 && <p className={styles.note}><Info size={14} aria-hidden="true" /><span>
-          {crossing.length} {crossing.length === 1 ? "chat moves" : "chats move"} between a provider and a harness. Each keeps its Nebula transcript{target.backend === "harness" ? `; ${profile?.name ?? "the harness"} starts a fresh session from it` : ""}.{closing.length ? ` ${closing.length} harness ${closing.length === 1 ? "session closes" : "sessions close"}.` : ""}
+          {crossing.length} {crossing.length === 1 ? "chat moves" : "chats move"} between a provider and a harness. Each keeps its Nebula transcript{target.backend === "harness" ? `; ${profile?.name ?? "the harness"} starts a fresh session from it` : ""}.{closing.length ? ` ${closing.length} harness ${closing.length === 1 ? "session closes" : "sessions close"}.` : ""}{target.backend === "harness" && !subagents ? " Subagents on a chat's own model turn off; pick a subagent runtime to keep them." : ""}
         </span></p>}
       </>}
       <div className={styles.footer}>
