@@ -2293,7 +2293,8 @@ def _is_provider_control_frame(text: str) -> bool:
 
     A route that does not run the model's tool parser serializes the model's
     own tool markup into the Chat Completions ``content`` field: DeepSeek's
-    DSML, GLM's ``<tool_call>`` arguments or DeepSeek's special tokens. A
+    DSML, GLM's ``<tool_call>`` arguments, DeepSeek's special tokens or the
+    XML ``<tool_name>`` and ``<parameter>`` shapes. A
     frame Core can read completely is recovered into ordinary tool calls
     before a response reaches here, so what is left is a frame Core could not
     read: a fragment, an unknown identity or prose dressed as a call. It is
@@ -2471,12 +2472,19 @@ class _StreamedAnswer:
         if self._stopped:
             return ""
         pending = self._held + delta
-        start = tool_frame_start(pending)
+        # Some frames start only at the start of a line and outside a code
+        # fence, so the line already shown and whether a fence is open are
+        # read with the pending text.
+        context = self.shown[self.shown.rfind("\n") + 1 :]
+        if self.shown.count("```") % 2:
+            context = "```\n" + context
+        start = tool_frame_start(context + pending)
         if start is not None:
             self._stopped = True
-            visible = pending[:start]
+            visible = pending[: max(0, start - len(context))]
         else:
-            visible = pending[: tool_frame_partial_start(pending)]
+            partial = tool_frame_partial_start(context + pending) - len(context)
+            visible = pending[: max(0, partial)]
         self._held = pending[len(visible) :]
         self.shown += visible
         return visible
