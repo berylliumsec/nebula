@@ -123,6 +123,7 @@ from .domain import (
     ToolCallStatus,
     RunEvent,
     ScopePolicy,
+    WorkItem,
     entity_engagement_id,
     message_is_replaced,
     utc_now,
@@ -2693,6 +2694,62 @@ class NebulaStore:
                 )
                 or 0
             )
+
+    async def work_stage_counts(
+        self, engagement_ids: Sequence[str]
+    ) -> list[tuple[str | None, str | None, bool, int]]:
+        """Work item counts grouped by stage, kind and open, for a project tree.
+
+        An item is open unless its status is ``done``; a final outcome always
+        sets ``done``. Rows are ``(stage, kind, open, count)``; the grouping
+        happens in the database so a large tree is never loaded item by item.
+        """
+
+        ids = list(dict.fromkeys(engagement_ids))
+        if not ids:
+            return []
+        stage = EntityRow.payload["stage"].as_string()
+        kind = EntityRow.payload["kind"].as_string()
+        is_open = func.coalesce(EntityRow.payload["status"].as_string(), "") != "done"
+        rows: list[tuple[str | None, str | None, bool, int]] = []
+        async with self.database.session() as session:
+            # Bounded IN lists keep each statement's bind count small.
+            for start in range(0, len(ids), 500):
+                statement = (
+                    select(stage, kind, is_open, func.count(EntityRow.id))
+                    .where(EntityRow.kind == "work_items")
+                    .where(EntityRow.engagement_id.in_(ids[start : start + 500]))
+                    .group_by(stage, kind, is_open)
+                )
+                for row in (await session.execute(statement)).all():
+                    rows.append((row[0], row[1], bool(row[2]), int(row[3])))
+        return rows
+
+    async def open_work_items_at_stage(
+        self, engagement_ids: Sequence[str], stage: str, *, limit: int = 5
+    ) -> list[WorkItem]:
+        """Open Work items at one stage across a project tree, newest first."""
+
+        ids = list(dict.fromkeys(engagement_ids))
+        found: list[WorkItem] = []
+        async with self.database.session() as session:
+            for start in range(0, len(ids), 500):
+                statement = (
+                    select(EntityRow)
+                    .where(EntityRow.kind == "work_items")
+                    .where(EntityRow.engagement_id.in_(ids[start : start + 500]))
+                    .where(EntityRow.payload["stage"].as_string() == stage)
+                    .where(
+                        func.coalesce(EntityRow.payload["status"].as_string(), "")
+                        != "done"
+                    )
+                    .order_by(*_entity_order(True))
+                    .limit(limit)
+                )
+                for row in (await session.scalars(statement)).all():
+                    found.append(_row_to_entity(row, WorkItem))
+        found.sort(key=lambda item: (item.updated_at, item.id), reverse=True)
+        return found[:limit]
 
     async def list_latest_entities(
         self,

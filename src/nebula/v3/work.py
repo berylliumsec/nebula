@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
 import json
@@ -21,14 +22,20 @@ from .domain import (
     Engagement,
     EngagementStatus,
     MAX_STAGE_SUMMARY_LENGTH,
+    MAX_WORK_KINDS,
+    MAX_WORK_OUTCOME_REASON_LENGTH,
+    MAX_WORK_OUTCOMES,
     MAX_WORK_STAGES,
     NebulaModel,
     RiskClass,
     ScopePolicy,
     WORK_STAGE_KEY_PATTERN,
     WorkItem,
+    WorkKind,
+    WorkOutcome,
     WorkStage,
     WorkUpdate,
+    validate_work_schema,
 )
 from .checkin_fabrication_guard import FabricationRejected, GuardResult, check_text
 from .diagnostics import record_caught_exception, record_diagnostic
@@ -59,6 +66,12 @@ class WorkCreate(NebulaModel):
     source_kind: Literal["chat", "mission", "manual", "import"] = "manual"
     source_id: str | None = Field(default=None, max_length=200)
     stage: str | None = Field(default=None, pattern=WORK_STAGE_KEY_PATTERN)
+    kind: str | None = Field(default=None, pattern=WORK_STAGE_KEY_PATTERN)
+    parent_item_id: str | None = Field(default=None, min_length=1, max_length=200)
+    outcome: str | None = Field(default=None, pattern=WORK_STAGE_KEY_PATTERN)
+    outcome_reason: str | None = Field(
+        default=None, max_length=MAX_WORK_OUTCOME_REASON_LENGTH
+    )
     request_id: str | None = Field(default=None, min_length=1, max_length=200)
     # Names the work itself (for example one defect's signature), not this
     # caller's retry: every caller in the project gets the one item it names.
@@ -117,8 +130,21 @@ class WorkCheckIn(NebulaModel):
     status: WorkStatus | None = None
     # Moves the item to this stage with the update; omitted keeps its stage.
     stage: str | None = Field(default=None, pattern=WORK_STAGE_KEY_PATTERN)
+    # Records this project-defined outcome; a final one closes the item at
+    # its stage and needs outcome_reason. reopen clears a recorded outcome.
+    outcome: str | None = Field(default=None, pattern=WORK_STAGE_KEY_PATTERN)
+    outcome_reason: str | None = Field(
+        default=None, max_length=MAX_WORK_OUTCOME_REASON_LENGTH
+    )
+    reopen: bool = False
     request_id: str | None = Field(default=None, min_length=1, max_length=200)
     expected_revision: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def reopen_or_outcome(self) -> "WorkCheckIn":
+        if self.reopen and self.outcome is not None:
+            raise ValueError("send either outcome or reopen, not both")
+        return self
 
 
 class WorkSettingPatch(NebulaModel):
@@ -127,16 +153,22 @@ class WorkSettingPatch(NebulaModel):
 
 
 class WorkStagesPatch(NebulaModel):
-    """Replace a project's ordered Work stages; items keep their stage keys."""
+    """Replace a project's Work schema; items keep their keys.
+
+    ``kinds`` and ``outcomes`` are optional: omitting one keeps the project's
+    saved list, so a stages-only caller does not erase them.
+    """
 
     stages: list[WorkStage] = Field(max_length=MAX_WORK_STAGES)
+    kinds: list[WorkKind] | None = Field(default=None, max_length=MAX_WORK_KINDS)
+    outcomes: list[WorkOutcome] | None = Field(
+        default=None, max_length=MAX_WORK_OUTCOMES
+    )
     expected_revision: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")
     def unique_keys(self) -> "WorkStagesPatch":
-        keys = [stage.key for stage in self.stages]
-        if len(keys) != len(set(keys)):
-            raise ValueError("Work stage keys must be unique in a project")
+        validate_work_schema(self.stages, self.kinds or [], self.outcomes or [])
         return self
 
 
@@ -172,8 +204,15 @@ class WorkPatch(NebulaModel):
     description: str | None = Field(default=None, max_length=20_000)
     priority: WorkPriority | None = None
     assignee_session_id: str | None = Field(default=None, max_length=200)
-    # An explicit null clears the stage.
+    # An explicit null clears the stage, kind, parent or outcome; clearing a
+    # final outcome reopens the item.
     stage: str | None = Field(default=None, pattern=WORK_STAGE_KEY_PATTERN)
+    kind: str | None = Field(default=None, pattern=WORK_STAGE_KEY_PATTERN)
+    parent_item_id: str | None = Field(default=None, min_length=1, max_length=200)
+    outcome: str | None = Field(default=None, pattern=WORK_STAGE_KEY_PATTERN)
+    outcome_reason: str | None = Field(
+        default=None, max_length=MAX_WORK_OUTCOME_REASON_LENGTH
+    )
     expected_revision: int | None = Field(default=None, ge=1)
 
 
@@ -193,8 +232,17 @@ class WorkImportItem(NebulaModel):
     description: str = Field(default="", max_length=20_000)
     status: WorkStatus = "backlog"
     priority: WorkPriority = "normal"
-    # The source owns an imported item's stage: each import sets it.
+    # The source owns an imported item's stage, kind, parent and outcome:
+    # each import that sends one sets it.
     stage: str | None = Field(default=None, pattern=WORK_STAGE_KEY_PATTERN)
+    kind: str | None = Field(default=None, pattern=WORK_STAGE_KEY_PATTERN)
+    # The parent's external_id in the same import project; it must come
+    # earlier in this batch or have been imported before.
+    parent_external_id: str | None = Field(default=None, min_length=1, max_length=200)
+    outcome: str | None = Field(default=None, pattern=WORK_STAGE_KEY_PATTERN)
+    outcome_reason: str | None = Field(
+        default=None, max_length=MAX_WORK_OUTCOME_REASON_LENGTH
+    )
     update: WorkImportUpdate | None = None
 
 
@@ -343,6 +391,107 @@ def work_change_feed(store: NebulaStore) -> WorkChangeFeed:
             _feeds[store] = feed
             store.on_chat_activity_change(feed.publish)
         return feed
+
+
+# Butler's own Work tools send this header so an edit's history names Butler.
+WORK_ACTOR_HEADER = "X-Nebula-Work-Actor"
+
+
+class WorkRuleError(ValueError):
+    """A Work write the project's schema refuses; the API answers 422."""
+
+
+OPEN_WORK_STATUSES = ("backlog", "ready", "in_progress", "blocked", "review")
+_SCHEMA_FIELDS = ("kind", "parent_item_id", "stage", "outcome", "outcome_reason")
+
+
+@dataclass(frozen=True)
+class WorkSchema:
+    """A project's effective Work schema and the project that defines it."""
+
+    stages: tuple[WorkStage, ...]
+    kinds: tuple[WorkKind, ...]
+    outcomes: tuple[WorkOutcome, ...]
+    owner_id: str | None
+
+    def stage_index(self, key: str | None) -> int | None:
+        for index, stage in enumerate(self.stages):
+            if stage.key == key:
+                return index
+        return None
+
+    def stage_label(self, key: str | None) -> str:
+        index = self.stage_index(key)
+        return self.stages[index].label if index is not None else (key or "none")
+
+    def kind(self, key: str | None) -> WorkKind | None:
+        return next((kind for kind in self.kinds if kind.key == key), None)
+
+    def outcome(self, key: str | None) -> WorkOutcome | None:
+        return next((item for item in self.outcomes if item.key == key), None)
+
+    def outcome_label(self, key: str | None) -> str:
+        found = self.outcome(key)
+        return found.label if found is not None else (key or "none")
+
+    def closes(self, key: str | None) -> bool:
+        found = self.outcome(key)
+        return found is not None and found.final
+
+    def agent_view(self) -> dict[str, object]:
+        """The schema as agents read it: keys, labels and entry criteria."""
+
+        return {
+            "stages": [
+                {"key": stage.key, "label": stage.label}
+                | ({"criteria": stage.criteria} if stage.criteria else {})
+                for stage in self.stages
+            ],
+            "kinds": [
+                kind.model_dump(mode="json", exclude_defaults=True)
+                for kind in self.kinds
+            ],
+            "outcomes": [
+                {"key": item.key, "label": item.label, "final": item.final}
+                for item in self.outcomes
+            ],
+        }
+
+
+def _keys(entries: "builtins.list[WorkStage] | tuple[object, ...]") -> str:
+    return ", ".join(getattr(entry, "key") for entry in entries) or "none"
+
+
+class WorkStageCount(NebulaModel):
+    stage: str | None
+    kind: str | None
+    open: int
+    closed: int
+
+
+class WorkStageLead(NebulaModel):
+    id: str
+    engagement_id: str
+    title: str
+    kind: str | None
+
+
+class WorkStageRollup(NebulaModel):
+    """A project's stage, derived from its open items, with per-stage counts.
+
+    ``stage`` is the most advanced stage any open item of the project or its
+    inheriting sub-projects holds; null when no open item has a known stage.
+    ``finished`` is true when the project has items and none is open.
+    """
+
+    engagement_id: str
+    schema_owner_id: str | None
+    stage: str | None
+    leads: builtins.list[WorkStageLead]
+    counts: builtins.list[WorkStageCount]
+    open_items: int
+    closed_items: int
+    finished: bool
 
 
 class WorkService:
@@ -601,6 +750,10 @@ class WorkService:
         items: list[dict[str, object]] = []
         for item in rows[:limit]:
             summary = item.model_dump(mode="json", exclude={"description"})
+            for key in _SCHEMA_FIELDS:
+                # Unused schema fields only cost the agent page room.
+                if summary.get(key) is None:
+                    summary.pop(key, None)
             summary["description_preview"] = item.description[:256]
             summary["description_truncated"] = len(item.description) > 256
             next_count = len(items) + 1
@@ -845,32 +998,22 @@ class WorkService:
             except NotFoundError:
                 # diagnostic-expected: an unused request ID has no existing item.
                 pass
-        item = (
-            WorkItem(
-                id=item_id,
-                engagement_id=engagement_id,
-                title=data.title,
-                description=data.description,
-                status=data.status,
-                priority=data.priority,
-                assignee_session_id=data.assignee_session_id,
-                source_kind=data.source_kind,
-                source_id=data.source_id,
-                stage=data.stage,
-            )
-            if item_id
-            else WorkItem(
-                engagement_id=engagement_id,
-                title=data.title,
-                description=data.description,
-                status=data.status,
-                priority=data.priority,
-                assignee_session_id=data.assignee_session_id,
-                source_kind=data.source_kind,
-                source_id=data.source_id,
-                stage=data.stage,
-            )
+        state = await self._checked(
+            engagement_id,
+            None,
+            {"status": data.status, **{key: getattr(data, key) for key in _SCHEMA_FIELDS}},
         )
+        fields = {
+            "engagement_id": engagement_id,
+            "title": data.title,
+            "description": data.description,
+            "priority": data.priority,
+            "assignee_session_id": data.assignee_session_id,
+            "source_kind": data.source_kind,
+            "source_id": data.source_id,
+            **state,
+        }
+        item = WorkItem(id=item_id, **fields) if item_id else WorkItem(**fields)
         try:
             created = await self.store.create(item)
             if notify:
@@ -882,14 +1025,23 @@ class WorkService:
             raise
 
     async def patch(
-        self, engagement_id: str, item_id: str, data: WorkPatch
+        self,
+        engagement_id: str,
+        item_id: str,
+        data: WorkPatch,
+        *,
+        actor_kind: Literal["operator", "agent", "import"] = "operator",
+        actor_id: str = "operator",
     ) -> WorkItem:
+        """Edit an item; a stage or outcome change also records an update."""
+
         changes = {
             key: value
             for key, value in data.model_dump(
                 exclude_unset=True, exclude={"expected_revision"}
             ).items()
-            if value is not None or key in {"assignee_session_id", "stage"}
+            if value is not None
+            or key in {"assignee_session_id", "stage", *_SCHEMA_FIELDS}
         }
         (await self._session(engagement_id, changes.get("assignee_session_id")))
         for _ in range(1 if data.expected_revision is not None else 3):
@@ -901,10 +1053,56 @@ class WorkService:
                 raise ConflictError("work item changed; read its current revision")
             if not changes:
                 return item
-            try:
-                updated = await self.store.update(
-                    WorkItem, item_id, changes, expected_revision=item.revision
+            touched = [key for key in _SCHEMA_FIELDS if key in changes]
+            history: WorkUpdate | None = None
+            if touched:
+                schema = await self._schema_for(engagement_id)
+                state = await self._checked(
+                    engagement_id,
+                    item,
+                    {
+                        "status": item.status,
+                        **{key: getattr(item, key) for key in _SCHEMA_FIELDS},
+                        **{key: changes[key] for key in touched},
+                    },
+                    schema,
                 )
+                changes = {
+                    **changes,
+                    **{
+                        key: value
+                        for key, value in state.items()
+                        if value != getattr(item, key)
+                    },
+                }
+                summary = self._history_summary(schema, item, state)
+                if summary is not None:
+                    history = WorkUpdate(
+                        engagement_id=engagement_id,
+                        item_id=item_id,
+                        summary=summary,
+                        status=state["status"],  # type: ignore[arg-type]
+                        stage=state.get("stage"),  # type: ignore[arg-type]
+                        effective_stage=state.get("stage"),  # type: ignore[arg-type]
+                        previous_stage=item.stage,
+                        outcome=state.get("outcome"),  # type: ignore[arg-type]
+                        previous_outcome=item.outcome,
+                        outcome_reason=state.get("outcome_reason"),  # type: ignore[arg-type]
+                        actor_kind=actor_kind,
+                        actor_id=actor_id,
+                    )
+                    changes["last_update_at"] = history.created_at
+            try:
+                if history is None:
+                    updated = await self.store.update(
+                        WorkItem, item_id, changes, expected_revision=item.revision
+                    )
+                else:
+                    async with self.store.transaction() as transaction:
+                        (await transaction.add(history))
+                        updated = await transaction.update(
+                            WorkItem, item_id, changes, expected_revision=item.revision
+                        )
                 self.changes.publish()
                 return updated
             except ConflictError:
@@ -1074,6 +1272,45 @@ class WorkService:
                 # back on the operator's Needs-you list with nothing to do.
                 raise ConflictError(NEEDS_YOU_REOPEN_REFUSAL)
             stage = data.stage or item.stage
+            schema = await self._schema_for(engagement_id)
+            outcome_set = data.outcome is not None
+            state = await self._checked(
+                engagement_id,
+                item,
+                {
+                    "status": status,
+                    "kind": item.kind,
+                    "parent_item_id": item.parent_item_id,
+                    "stage": stage,
+                    "outcome": (
+                        data.outcome
+                        if outcome_set
+                        else None
+                        if data.reopen
+                        else item.outcome
+                    ),
+                    "outcome_reason": (
+                        data.outcome_reason
+                        if outcome_set
+                        else None
+                        if data.reopen
+                        else item.outcome_reason
+                    ),
+                },
+                schema,
+            )
+            if data.reopen and state["status"] == "done" and item.status == "done":
+                state = await self._checked(
+                    engagement_id, item, {**state, "status": "in_progress"}, schema
+                )
+            status = state["status"]  # type: ignore[assignment]
+            stage = state["stage"]  # type: ignore[assignment]
+            history = {
+                "previous_stage": item.stage,
+                "outcome": state["outcome"],
+                "previous_outcome": item.outcome,
+                "outcome_reason": state["outcome_reason"],
+            }
             update = (
                 WorkUpdate(
                     id=update_id,
@@ -1091,6 +1328,7 @@ class WorkService:
                     source_engagement_id=source_engagement_id,
                     source_turn_id=source_turn_id,
                     source_run_id=source_run_id,
+                    **history,
                 )
                 if update_id
                 else WorkUpdate(
@@ -1108,6 +1346,7 @@ class WorkService:
                     source_engagement_id=source_engagement_id,
                     source_turn_id=source_turn_id,
                     source_run_id=source_run_id,
+                    **history,
                 )
             )
             try:
@@ -1120,6 +1359,8 @@ class WorkService:
                             {
                                 "status": status,
                                 "stage": stage,
+                                "outcome": state["outcome"],
+                                "outcome_reason": state["outcome_reason"],
                                 "last_update_at": update.created_at,
                             },
                             expected_revision=item.revision,
@@ -1152,14 +1393,33 @@ class WorkService:
     ) -> tuple[builtins.list[WorkStage], Engagement | None]:
         """A project's own stages, else its nearest ancestor's and that ancestor."""
 
+        owner = await self._schema_owner(engagement)
+        if owner is None:
+            return [], None
+        return owner.work_stages, (None if owner.id == engagement.id else owner)
+
+    async def effective_schema(self, engagement: Engagement) -> WorkSchema:
+        """The stages, kinds and outcomes a project uses, from one owner."""
+
+        owner = await self._schema_owner(engagement)
+        if owner is None:
+            return WorkSchema((), (), (), None)
+        return WorkSchema(
+            tuple(owner.work_stages),
+            tuple(owner.work_kinds),
+            tuple(owner.work_outcomes),
+            owner.id,
+        )
+
+    async def _schema_owner(self, engagement: Engagement) -> Engagement | None:
+        """The project itself when it has stages, else its nearest such ancestor."""
+
         current: Engagement | None = engagement
         seen: set[str] = set()
         while current is not None and current.id not in seen:
             seen.add(current.id)
             if current.work_stages:
-                return current.work_stages, (
-                    None if current.id == engagement.id else current
-                )
+                return current
             if current.parent_engagement_id is None:
                 break
             try:
@@ -1173,16 +1433,205 @@ class WorkService:
             except NotFoundError:
                 # diagnostic-expected: a removed parent leaves the project without stages.
                 break
-        return [], None
+        return None
+
+    async def _schema_for(self, engagement_id: str) -> WorkSchema:
+        return await self.effective_schema(
+            await self.store.get(Engagement, engagement_id)
+        )
+
+    async def _open_children(
+        self, engagement_id: str, item_id: str
+    ) -> builtins.list[WorkItem]:
+        return await self.store.find_entities(
+            WorkItem,
+            {"parent_item_id": item_id, "status": list(OPEN_WORK_STATUSES)},
+            engagement_id=engagement_id,
+            limit=6,
+        )
+
+    async def _checked(
+        self,
+        engagement_id: str,
+        before: WorkItem | None,
+        after: dict[str, object],
+        schema: WorkSchema | None = None,
+    ) -> dict[str, object]:
+        """Apply the project's Work schema to an item's next state.
+
+        ``after`` holds the item's next ``status`` and schema fields. Returns
+        it with the status and outcome the rules imply: a final outcome closes
+        the item (status done); clearing a final outcome, or moving a closed
+        item off done, reopens it. A key the item already held is not
+        rechecked, so a schema edit never strands existing items.
+        """
+
+        schema = schema or await self._schema_for(engagement_id)
+        state = dict(after)
+
+        def changed(field: str) -> bool:
+            return before is None or getattr(before, field) != state.get(field)
+
+        stage = state.get("stage")
+        if (
+            isinstance(stage, str)
+            and changed("stage")
+            and schema.stages
+            and schema.stage_index(stage) is None
+        ):
+            raise WorkRuleError(
+                f"Unknown Work stage {stage!r}. This project's stages: "
+                f"{_keys(schema.stages)}."
+            )
+        kind_key = state.get("kind")
+        kind = schema.kind(kind_key if isinstance(kind_key, str) else None)
+        if isinstance(kind_key, str) and kind is None and changed("kind"):
+            raise WorkRuleError(
+                f"Unknown Work kind {kind_key!r}. This project's kinds: "
+                f"{_keys(schema.kinds)}."
+            )
+        if (
+            kind is not None
+            and isinstance(stage, str)
+            and (changed("stage") or changed("kind"))
+            and schema.stage_index(stage) is not None
+        ):
+            index = schema.stage_index(stage)
+            first = schema.stage_index(kind.first_stage)
+            last = schema.stage_index(kind.last_stage)
+            if (first is not None and index < first) or (
+                last is not None and index > last
+            ):
+                raise WorkRuleError(
+                    f"A {kind.label} uses stages "
+                    f"{schema.stage_label(kind.first_stage or schema.stages[0].key)}"
+                    f" to {schema.stage_label(kind.last_stage or schema.stages[-1].key)};"
+                    f" {schema.stage_label(stage)} is outside that range."
+                )
+
+        outcome_key = state.get("outcome")
+        outcome = schema.outcome(outcome_key if isinstance(outcome_key, str) else None)
+        if isinstance(outcome_key, str) and outcome is None and changed("outcome"):
+            raise WorkRuleError(
+                f"Unknown Work outcome {outcome_key!r}. This project's outcomes: "
+                f"{_keys(schema.outcomes)}."
+            )
+        was_closed_by_outcome = before is not None and schema.closes(before.outcome)
+        if outcome is not None and outcome.final and changed("outcome"):
+            reason = state.get("outcome_reason")
+            if not (isinstance(reason, str) and reason.strip()):
+                raise WorkRuleError(
+                    f"The {outcome.label} outcome closes the item and needs a reason."
+                )
+            state["status"] = "done"
+        elif (
+            was_closed_by_outcome
+            and not changed("outcome")
+            and state.get("status") != "done"
+        ):
+            # Moving a closed item off done reopens it and clears its outcome.
+            state["outcome"] = None
+            state["outcome_reason"] = None
+        elif was_closed_by_outcome and changed("outcome"):
+            # A cleared or non-final outcome reopens a closed item.
+            if state.get("status") == "done":
+                state["status"] = "in_progress"
+        if state.get("outcome") is None:
+            state["outcome_reason"] = None
+
+        parent_id = state.get("parent_item_id")
+        is_open = state.get("status") != "done"
+        reopening = before is not None and before.status == "done" and is_open
+        if isinstance(parent_id, str) and (
+            changed("parent_item_id") or changed("kind") or reopening
+        ):
+            if before is not None and parent_id == before.id:
+                raise WorkRuleError("A Work item cannot be its own parent.")
+            try:
+                parent = await self.get(engagement_id, parent_id)
+            except NotFoundError as exc:
+                raise WorkRuleError(
+                    "The parent item is not a Work item of this project."
+                ) from exc
+            if (
+                kind is not None
+                and kind.parent_kind is not None
+                and parent.kind != kind.parent_kind
+            ):
+                parent_kind = schema.kind(kind.parent_kind)
+                raise WorkRuleError(
+                    f"A {kind.label}'s parent must be a "
+                    f"{parent_kind.label if parent_kind else kind.parent_kind}."
+                )
+            ancestor: WorkItem | None = parent
+            for _ in range(64):
+                if ancestor is None or ancestor.parent_item_id is None:
+                    break
+                if before is not None and ancestor.parent_item_id == before.id:
+                    raise WorkRuleError("That parent would put this item inside itself.")
+                try:
+                    ancestor = await self.get(engagement_id, ancestor.parent_item_id)
+                except NotFoundError:
+                    # diagnostic-expected: a deleted ancestor ends the chain.
+                    break
+            if is_open and parent.status == "done":
+                raise WorkRuleError(
+                    f"The parent item {parent.title!r} is closed. Reopen it first."
+                )
+        closing = state.get("status") == "done" and (
+            before is None or before.status != "done"
+        )
+        if closing and before is not None:
+            children = await self._open_children(engagement_id, before.id)
+            if children:
+                names = ", ".join(repr(child.title) for child in children[:5])
+                more = " and more" if len(children) > 5 else ""
+                raise ConflictError(
+                    "A parent stays open while any child is open. Close or move "
+                    f"these first: {names}{more}."
+                )
+        return state
+
+    @staticmethod
+    def _history_summary(
+        schema: WorkSchema, before: WorkItem, state: dict[str, object]
+    ) -> str | None:
+        """A plain line for a stage or outcome change, or None."""
+
+        parts: builtins.list[str] = []
+        if state.get("stage") != before.stage:
+            parts.append(
+                f"Stage: {schema.stage_label(before.stage)} → "
+                f"{schema.stage_label(state.get('stage'))}."  # type: ignore[arg-type]
+            )
+        if state.get("outcome") != before.outcome:
+            if state.get("outcome") is None:
+                parts.append(
+                    f"Reopened (was {schema.outcome_label(before.outcome)})."
+                )
+            else:
+                reason = str(state.get("outcome_reason") or "no reason given").strip()
+                parts.append(
+                    f"Outcome: {schema.outcome_label(state.get('outcome'))}"  # type: ignore[arg-type]
+                    f" — {reason}{'' if reason.endswith(('.', '!', '?')) else '.'}"
+                )
+        return " ".join(parts) if parts else None
 
     async def set_stages(
         self,
         engagement_id: str,
         stages: builtins.list[WorkStage],
         *,
+        kinds: builtins.list[WorkKind] | None = None,
+        outcomes: builtins.list[WorkOutcome] | None = None,
         expected_revision: int | None = None,
     ) -> Engagement:
-        """Save a project's ordered stages; item stage keys are left unchanged."""
+        """Save a project's Work schema; item keys are left unchanged.
+
+        Omitted ``kinds`` or ``outcomes`` keep the project's saved lists. An
+        empty stage list clears the whole schema, so the project inherits
+        again.
+        """
 
         for _ in range(1 if expected_revision is not None else 3):
             project = await self.store.get(Engagement, engagement_id)
@@ -1190,7 +1639,22 @@ class WorkService:
                 raise ConflictError(
                     "project Work stages changed; read its current revision"
                 )
-            if project.work_stages == stages:
+            next_kinds = (
+                [] if not stages else project.work_kinds if kinds is None else kinds
+            )
+            next_outcomes = (
+                []
+                if not stages
+                else project.work_outcomes
+                if outcomes is None
+                else outcomes
+            )
+            validate_work_schema(stages, next_kinds, next_outcomes)
+            if (
+                project.work_stages == stages
+                and project.work_kinds == next_kinds
+                and project.work_outcomes == next_outcomes
+            ):
                 return project
             try:
                 updated = await self.store.update(
@@ -1199,7 +1663,13 @@ class WorkService:
                     {
                         "work_stages": [
                             stage.model_dump(mode="json") for stage in stages
-                        ]
+                        ],
+                        "work_kinds": [
+                            kind.model_dump(mode="json") for kind in next_kinds
+                        ],
+                        "work_outcomes": [
+                            item.model_dump(mode="json") for item in next_outcomes
+                        ],
                     },
                     expected_revision=project.revision,
                 )
@@ -1211,6 +1681,89 @@ class WorkService:
                 # diagnostic-expected: concurrent settings edits are retried.
                 continue
         raise ConflictError("project Work stages changed concurrently; retry")
+
+    async def _inheriting_tree(self, project: Engagement) -> builtins.list[str]:
+        """The project and every descendant that uses its Work schema.
+
+        A descendant with stages of its own starts a separate schema, so it and
+        its subtree are left out. Archived projects are left out too.
+        """
+
+        ids = [project.id]
+        frontier = [project.id]
+        seen = {project.id}
+        while frontier:
+            children = await self.store.find_entities(
+                Engagement, {"parent_engagement_id": frontier}
+            )
+            frontier = []
+            for child in children:
+                if (
+                    child.id in seen
+                    or child.work_stages
+                    or child.status == EngagementStatus.ARCHIVED
+                ):
+                    continue
+                seen.add(child.id)
+                ids.append(child.id)
+                frontier.append(child.id)
+        return ids
+
+    async def stage_rollup(self, engagement_id: str) -> WorkStageRollup:
+        """The project's stage: the most advanced stage of any open item."""
+
+        project = await self.store.get(Engagement, engagement_id)
+        schema = await self.effective_schema(project)
+        ids = await self._inheriting_tree(project)
+        totals: dict[tuple[str | None, str | None], list[int]] = {}
+        open_items = closed_items = 0
+        best: int | None = None
+        for stage, kind, is_open, count in await self.store.work_stage_counts(ids):
+            entry = totals.setdefault((stage, kind), [0, 0])
+            entry[0 if is_open else 1] += count
+            if is_open:
+                open_items += count
+                index = schema.stage_index(stage)
+                if index is not None and (best is None or index > best):
+                    best = index
+            else:
+                closed_items += count
+        stage_key = schema.stages[best].key if best is not None else None
+        leads = (
+            await self.store.open_work_items_at_stage(ids, stage_key, limit=3)
+            if stage_key is not None
+            else []
+        )
+        return WorkStageRollup(
+            engagement_id=engagement_id,
+            schema_owner_id=schema.owner_id,
+            stage=stage_key,
+            leads=[
+                WorkStageLead(
+                    id=item.id,
+                    engagement_id=item.engagement_id,
+                    title=item.title,
+                    kind=item.kind,
+                )
+                for item in leads
+            ],
+            counts=[
+                WorkStageCount(stage=stage, kind=kind, open=values[0], closed=values[1])
+                for (stage, kind), values in sorted(
+                    totals.items(),
+                    key=lambda entry: (
+                        schema.stage_index(entry[0][0])
+                        if schema.stage_index(entry[0][0]) is not None
+                        else len(schema.stages),
+                        entry[0][0] or "",
+                        entry[0][1] or "",
+                    ),
+                )
+            ],
+            open_items=open_items,
+            closed_items=closed_items,
+            finished=open_items == 0 and closed_items > 0,
+        )
 
     async def save_butler_stage_summaries(
         self, engagement_id: str, data: ButlerStageSummariesWrite
@@ -1259,7 +1812,27 @@ class WorkService:
         )
         request_id = sha256(identity.encode("utf-8")).hexdigest()
         actor_id = f"import:{source}"
-        item = await self.create(
+        parent_item_id = (
+            self.import_item_id(
+                engagement_id, project_external_id, actor_id, entry.parent_external_id
+            )
+            if entry.parent_external_id is not None
+            else None
+        )
+        owned = {
+            key: value
+            for key, value in {
+                "stage": entry.stage,
+                "kind": entry.kind,
+                "parent_item_id": parent_item_id,
+                "outcome": entry.outcome,
+                "outcome_reason": entry.outcome_reason,
+            }.items()
+            if (
+                "parent_external_id" if key == "parent_item_id" else key
+            ) in entry.model_fields_set
+        }
+        item, created = await self.create_with_outcome(
             engagement_id,
             WorkCreate(
                 title=entry.title,
@@ -1268,30 +1841,25 @@ class WorkService:
                 priority=entry.priority,
                 source_kind="import",
                 source_id=entry.external_id,
-                stage=entry.stage,
                 request_id=request_id,
+                **owned,
             ),
             actor_id=actor_id,
             notify=False,
         )
-        if "stage" in entry.model_fields_set and item.stage != entry.stage:
-            for _ in range(3):
-                try:
-                    async with self.store.transaction() as transaction:
-                        item = await transaction.update(
-                            WorkItem,
-                            item.id,
-                            {"stage": entry.stage},
-                            expected_revision=item.revision,
-                        )
-                    break
-                except ConflictError:
-                    # diagnostic-expected: a concurrent edit retries on the latest item.
-                    item = await self.get(engagement_id, item.id)
-                    if item.stage == entry.stage:
-                        break
-            else:
-                raise ConflictError("work item changed concurrently; retry")
+        drift = {
+            key: value for key, value in owned.items() if getattr(item, key) != value
+        }
+        if not created and drift:
+            # The source owns these fields: a reimport moves them, through the
+            # same rules and history as any other edit.
+            item = await self.patch(
+                engagement_id,
+                item.id,
+                WorkPatch(**drift),
+                actor_kind="import",
+                actor_id=actor_id,
+            )
         update_id = None
         if entry.update is not None:
             update_request = (
@@ -1325,6 +1893,18 @@ class WorkService:
             update_id = update.id
         return WorkImportItemResult(
             external_id=entry.external_id, item_id=item.id, update_id=update_id
+        )
+
+    @staticmethod
+    def import_item_id(
+        engagement_id: str, project_external_id: str, actor_id: str, external_id: str
+    ) -> str:
+        """The item ID an import gives one source item (see ``import_item``)."""
+
+        identity = json.dumps([project_external_id, external_id], separators=(",", ":"))
+        request_id = sha256(identity.encode("utf-8")).hexdigest()
+        return str(
+            uuid5(NAMESPACE_URL, f"nebula:work:{engagement_id}:{actor_id}:{request_id}")
         )
 
     async def import_batch(self, batch: WorkImportBatch) -> WorkImportResult:
@@ -1534,6 +2114,47 @@ def work_roster_components(
     )
 
 
+WORK_SCHEMA_RULES = (
+    "Stages, kinds and outcomes come from this project's Work schema "
+    "(work_list returns it). An item's stage is the stage it reached; an "
+    "outcome ends or pauses it without moving it. A final outcome closes the "
+    "item and needs outcome_reason. A parent stays open while any child is open."
+)
+# Item fields an agent may set on create (also used by Butler and the gateway).
+WORK_ITEM_SCHEMA_PROPERTIES: dict[str, dict[str, object]] = {
+    "kind": {
+        "type": "string",
+        "pattern": WORK_STAGE_KEY_PATTERN,
+        "description": "A kind key from the project's Work schema.",
+    },
+    "parent_item_id": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 200,
+        "description": "The Work item this one belongs under, such as the track a candidate came from.",
+    },
+}
+# Outcome fields for create and check-in.
+WORK_OUTCOME_PROPERTIES: dict[str, dict[str, object]] = {
+    "outcome": {
+        "type": "string",
+        "pattern": WORK_STAGE_KEY_PATTERN,
+        "description": "An outcome key from the project's Work schema. A final outcome closes the item at its current stage.",
+    },
+    "outcome_reason": {
+        "type": "string",
+        "maxLength": MAX_WORK_OUTCOME_REASON_LENGTH,
+        "description": "Why; required for a final outcome. Cite the evidence.",
+    },
+}
+WORK_REOPEN_PROPERTY: dict[str, dict[str, object]] = {
+    "reopen": {
+        "type": "boolean",
+        "description": "Clear the item's recorded outcome and reopen it at its stage.",
+    }
+}
+
+
 class WorkBroker:
     def __init__(self, service: WorkService) -> None:
         self.service = service
@@ -1555,7 +2176,7 @@ class WorkBroker:
                 invocation.engagement_id,
                 list_request.project_name,
             )
-            stages, _ = await self.service.effective_stages(
+            schema = await self.service.effective_schema(
                 await self.service.store.get(Engagement, target_id)
             )
             return ToolExecutionResult(
@@ -1565,13 +2186,8 @@ class WorkBroker:
                         offset=list_request.offset,
                         limit=list_request.limit,
                         envelope=(
-                            {
-                                "stages": [
-                                    {"key": stage.key, "label": stage.label}
-                                    for stage in stages
-                                ]
-                            }
-                            if stages
+                            {**schema.agent_view(), "schema_rules": WORK_SCHEMA_RULES}
+                            if schema.stages
                             else None
                         ),
                     )
@@ -1719,11 +2335,13 @@ def work_components(
                     "pattern": WORK_STAGE_KEY_PATTERN,
                     "description": "A stage key from work_list's stages, when the project defines stages.",
                 },
+                **WORK_ITEM_SCHEMA_PROPERTIES,
+                **WORK_OUTCOME_PROPERTIES,
             },
             ["title"],
         ),
         "work_check_in": (
-            "Post progress to this project's item or a linked child project's item. A blocker saves the item as blocked, whatever status you pass; leave blocker out unless the work cannot continue. Give request_id for retry safety.",
+            "Post progress to this project's item or a linked child project's item. Send stage and outcome by key from work_list's schema. A blocker saves the item as blocked, whatever status you pass; leave blocker out unless the work cannot continue. Give request_id for retry safety.",
             {
                 "item_id": {"type": "string", "minLength": 1, "maxLength": 200},
                 "summary": {"type": "string", "minLength": 1, "maxLength": 4000},
@@ -1749,6 +2367,8 @@ def work_components(
                     "pattern": WORK_STAGE_KEY_PATTERN,
                     "description": "Move the item to this stage key from work_list's stages, when the project defines stages.",
                 },
+                **WORK_OUTCOME_PROPERTIES,
+                **WORK_REOPEN_PROPERTY,
                 "request_id": {"type": "string", "minLength": 1, "maxLength": 200},
             },
             ["item_id", "summary"],
@@ -1779,5 +2399,5 @@ def work_components(
         scope=require_project_scope(scope, "Work"),
         workspace=workspace,
         specs=specs,
-        runtime_digest="work-v3",
+        runtime_digest="work-v4",
     )

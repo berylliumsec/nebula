@@ -925,20 +925,114 @@ MAX_WORK_STAGES = 12
 MAX_STAGE_SUMMARY_LENGTH = 240
 
 
+MAX_WORK_KINDS = 12
+MAX_WORK_OUTCOMES = 16
+MAX_WORK_CRITERIA_LENGTH = 500
+MAX_WORK_OUTCOME_REASON_LENGTH = 2_000
+WorkOutcomeTone = Literal["green", "red", "orange", "blue", "muted"]
+
+
+def _label_text(value: str, what: str) -> str:
+    value = value.strip()
+    if not value:
+        raise ValueError(f"{what} label must not be blank")
+    return value
+
+
 class WorkStage(NebulaModel):
     """One project-defined Work stage; the key links items, the label is shown."""
 
     key: str = Field(pattern=WORK_STAGE_KEY_PATTERN)
     label: str = Field(min_length=1, max_length=60)
     flag_when_empty: bool = False
+    # What must be true for an item to enter this stage; shown to agents.
+    criteria: str = Field(default="", max_length=MAX_WORK_CRITERIA_LENGTH)
 
     @field_validator("label")
     @classmethod
     def label_must_have_text(cls, value: str) -> str:
-        value = value.strip()
-        if not value:
-            raise ValueError("stage label must not be blank")
-        return value
+        return _label_text(value, "stage")
+
+
+class WorkKind(NebulaModel):
+    """One project-defined kind of Work item, such as a track or a candidate.
+
+    A kind may name a parent kind (its items then link to an item of that
+    kind) and the first and last stage its items may use.
+    """
+
+    key: str = Field(pattern=WORK_STAGE_KEY_PATTERN)
+    label: str = Field(min_length=1, max_length=60)
+    description: str = Field(default="", max_length=MAX_WORK_CRITERIA_LENGTH)
+    parent_kind: str | None = Field(default=None, pattern=WORK_STAGE_KEY_PATTERN)
+    first_stage: str | None = Field(default=None, pattern=WORK_STAGE_KEY_PATTERN)
+    last_stage: str | None = Field(default=None, pattern=WORK_STAGE_KEY_PATTERN)
+
+    @field_validator("label")
+    @classmethod
+    def label_must_have_text(cls, value: str) -> str:
+        return _label_text(value, "kind")
+
+
+class WorkOutcome(NebulaModel):
+    """One project-defined way a Work item ends, such as rejected or signed.
+
+    A final outcome closes the item at the stage it reached; a non-final one
+    (for example paused) records why the item waits and keeps it open.
+    """
+
+    key: str = Field(pattern=WORK_STAGE_KEY_PATTERN)
+    label: str = Field(min_length=1, max_length=60)
+    final: bool = True
+    tone: WorkOutcomeTone = "muted"
+
+    @field_validator("label")
+    @classmethod
+    def label_must_have_text(cls, value: str) -> str:
+        return _label_text(value, "outcome")
+
+
+def validate_work_schema(
+    stages: list[WorkStage], kinds: list[WorkKind], outcomes: list[WorkOutcome]
+) -> None:
+    """Refuse a Work schema whose kinds or outcomes do not fit its stages."""
+
+    for name, keys in (
+        ("stage", [stage.key for stage in stages]),
+        ("kind", [kind.key for kind in kinds]),
+        ("outcome", [outcome.key for outcome in outcomes]),
+    ):
+        if len(keys) != len(set(keys)):
+            raise ValueError(f"Work {name} keys must be unique in a project")
+    if (kinds or outcomes) and not stages:
+        raise ValueError("Work kinds and outcomes need at least one stage")
+    order = {stage.key: index for index, stage in enumerate(stages)}
+    by_key = {kind.key: kind for kind in kinds}
+    for kind in kinds:
+        for bound in (kind.first_stage, kind.last_stage):
+            if bound is not None and bound not in order:
+                raise ValueError(
+                    f"Work kind {kind.key} names unknown stage {bound}"
+                )
+        if (
+            kind.first_stage is not None
+            and kind.last_stage is not None
+            and order[kind.first_stage] > order[kind.last_stage]
+        ):
+            raise ValueError(
+                f"Work kind {kind.key} starts after its last stage"
+            )
+        if kind.parent_kind is not None and kind.parent_kind not in by_key:
+            raise ValueError(
+                f"Work kind {kind.key} names unknown parent kind {kind.parent_kind}"
+            )
+        seen = {kind.key}
+        parent = kind.parent_kind
+        while parent is not None:
+            if parent in seen:
+                raise ValueError(f"Work kind {kind.key} is its own ancestor")
+            seen.add(parent)
+            parent = by_key[parent].parent_kind
 
 
 class GoalCoordinationGroup(BaseModel):
@@ -958,6 +1052,12 @@ class Engagement(Entity):
     work_enabled: bool = True
     work_stages: list[WorkStage] = Field(
         default_factory=list, max_length=MAX_WORK_STAGES
+    )
+    # Kinds and outcomes belong to the same schema as work_stages: a
+    # sub-project without its own stages inherits all three from one ancestor.
+    work_kinds: list[WorkKind] = Field(default_factory=list, max_length=MAX_WORK_KINDS)
+    work_outcomes: list[WorkOutcome] = Field(
+        default_factory=list, max_length=MAX_WORK_OUTCOMES
     )
     butler_stage_summaries: dict[str, str] = Field(
         default_factory=dict, max_length=MAX_WORK_STAGES
@@ -1003,6 +1103,15 @@ class WorkItem(Entity):
     source_id: str | None = Field(default=None, max_length=200)
     stage: str | None = Field(default=None, pattern=WORK_STAGE_KEY_PATTERN)
     last_update_at: datetime | None = None
+    # Project-defined kind (WorkKind.key) and the item it belongs under.
+    kind: str | None = Field(default=None, pattern=WORK_STAGE_KEY_PATTERN)
+    parent_item_id: str | None = Field(default=None, max_length=200)
+    # Project-defined outcome (WorkOutcome.key). A final outcome closes the
+    # item at its stage; the stage itself never changes when it closes.
+    outcome: str | None = Field(default=None, pattern=WORK_STAGE_KEY_PATTERN)
+    outcome_reason: str | None = Field(
+        default=None, max_length=MAX_WORK_OUTCOME_REASON_LENGTH
+    )
 
 
 class WorkUpdate(Entity):
@@ -1023,6 +1132,16 @@ class WorkUpdate(Entity):
     source_engagement_id: str | None = Field(default=None, max_length=200)
     source_turn_id: str | None = Field(default=None, max_length=200)
     source_run_id: str | None = Field(default=None, max_length=200)
+    # Stage and outcome history. Set on updates written since outcomes
+    # existed; an older update leaves them empty.
+    previous_stage: str | None = Field(default=None, pattern=WORK_STAGE_KEY_PATTERN)
+    outcome: str | None = Field(default=None, pattern=WORK_STAGE_KEY_PATTERN)
+    previous_outcome: str | None = Field(
+        default=None, pattern=WORK_STAGE_KEY_PATTERN
+    )
+    outcome_reason: str | None = Field(
+        default=None, max_length=MAX_WORK_OUTCOME_REASON_LENGTH
+    )
 
 
 class AutomationProjectPolicy(Entity):

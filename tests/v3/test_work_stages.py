@@ -141,7 +141,13 @@ async def test_reimport_moves_stage_and_posts_new_updates_by_update_id(tmp_path)
     )
     item = await service.get(project_id, item_id)
     assert (item.stage, item.status) == ("review", "review")
-    assert len(await service.updates(project_id, item_id)) == 2
+    updates = await service.updates(project_id, item_id)
+    # Two source updates, plus the history entry the stage move recorded.
+    assert len(updates) == 3
+    moves = [update for update in updates if update.summary.startswith("Stage:")]
+    assert [(m.summary, m.actor_kind) for m in moves] == [
+        ("Stage: draft → review.", "import")
+    ]
 
 
 async def test_stage_api_and_agent_tools(tmp_path):
