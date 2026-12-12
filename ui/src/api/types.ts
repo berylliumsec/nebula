@@ -113,6 +113,30 @@ export interface WorkStage {
   key: string;
   label: string;
   flagWhenEmpty: boolean;
+  /** What must be true for an item to enter this stage; agents see it too. */
+  criteria?: string;
+}
+
+/** A kind of Work item, such as a track and the candidates under it. */
+export interface WorkKind {
+  key: string;
+  label: string;
+  description?: string;
+  /** Items of this kind sit under an item of this kind. */
+  parentKind?: string | null;
+  /** The first and last stage this kind may take; unset means no bound. */
+  firstStage?: string | null;
+  lastStage?: string | null;
+}
+
+export type WorkOutcomeTone = "green" | "red" | "orange" | "blue" | "muted";
+
+/** How an item ended (or paused). A final outcome closes the item at its stage. */
+export interface WorkOutcome {
+  key: string;
+  label: string;
+  final: boolean;
+  tone: WorkOutcomeTone;
 }
 
 /** The project Work stage a chat is at: its newest open assigned Work item's stage, from Core. */
@@ -134,6 +158,9 @@ export interface EngagementSummary {
   workEnabled: boolean;
   /** The project's ordered Work stages; empty when the project defines none. */
   workStages?: WorkStage[];
+  /** The project's own item kinds and outcomes; empty when it defines none. */
+  workKinds?: WorkKind[];
+  workOutcomes?: WorkOutcome[];
   /** Core's project revision, for revision-checked project settings. */
   revision?: number;
   parentEngagementId?: string;

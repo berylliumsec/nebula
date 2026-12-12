@@ -1,4 +1,4 @@
-import { act, render, screen, within } from "@testing-library/react";
+import { act, render, screen, within, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -19,6 +19,7 @@ const { workspace, saved, live } = vi.hoisted(() => {
     // Hooks set by a test: a change another client makes just before this PATCH lands, and Core's 409 for a stale revision.
     beforePatch: undefined as undefined | ((item: Record<string, unknown>) => void),
     conflict: (() => new Error("conflict")) as () => Error,
+    rollup: undefined as undefined | Record<string, unknown>,
   };
   const live = {
     onChange: undefined as undefined | ((kind: "work" | "projects") => void),
@@ -65,6 +66,7 @@ const { workspace, saved, live } = vi.hoisted(() => {
     }
     if (path.endsWith("/work/item-1/updates")) return saved.updates;
     if (path.endsWith("/work")) return saved.items;
+    if (path.endsWith("/work-stage-rollup")) return saved.rollup ?? { engagement_id: project.id, stage: null, finished: false, open_items: 0, closed_items: 0, leads: [] };
     return [];
   });
   return {
@@ -551,6 +553,52 @@ describe("Work stages", () => {
     expect(screen.getByText("Release notes")).toBeVisible();
   });
 
+  it("shows the derived project stage, records a final outcome with a reason and keeps a parent open while a child is", async () => {
+    const user = userEvent.setup();
+    workspace.engagements = [staged({
+      workKinds: [
+        { key: "track", label: "Track", parentKind: null, firstStage: null, lastStage: "review" },
+        { key: "lead", label: "Lead", parentKind: "track", firstStage: "review", lastStage: null },
+      ],
+      workOutcomes: [
+        { key: "won", label: "Won", final: true, tone: "green" },
+        { key: "paused", label: "Paused", final: false, tone: "orange" },
+      ],
+    })] as typeof workspace.engagements;
+    saved.items = [
+      { ...saved.item, kind: "track", stage: "review", status: "in_progress" },
+      { ...saved.item, id: "item-2", title: "Acme lead", kind: "lead", parent_item_id: "item-1", stage: "ship", status: "in_progress", revision: 1 },
+    ];
+    saved.rollup = { engagement_id: "project-1", stage: "ship", finished: false, open_items: 2, closed_items: 0, leads: [{ id: "item-2", engagement_id: "project-1", title: "Acme lead", kind: "lead" }] };
+    try {
+      render(<MemoryRouter initialEntries={["/projects/project-1/work/item-1?group=stage"]}><Routes><Route path="/projects/:projectId/work/:itemId?" element={<WorkPage />} /></Routes></MemoryRouter>);
+      expect(await screen.findByText(/Stage:/)).toHaveTextContent("Stage: Ship");
+      const board = screen.getByRole("region", { name: "Project board by stage" });
+      expect(within(board).getByText("Under Build the search page")).toBeVisible();
+      // A track keeps to Draft–Review.
+      expect(within(screen.getByRole("combobox", { name: "Stage" })).queryByRole("option", { name: "Ship" })).toBeNull();
+      await user.selectOptions(screen.getByRole("combobox", { name: "Outcome" }), "won");
+      expect(screen.getByRole("note")).toHaveTextContent("Close its open items first: Acme lead");
+      await user.type(screen.getByRole("textbox", { name: "Reason" }), "Chosen supplier.");
+      expect(screen.getByRole("button", { name: "Close as Won" })).toBeDisabled();
+
+      // Close the child first, then the parent.
+      saved.items[1] = { ...saved.items[1], outcome: "won", outcome_reason: "Signed.", status: "done" };
+      live.onChange?.("work");
+      await waitFor(() => expect(screen.getByRole("button", { name: "Close as Won" })).toBeEnabled());
+      await user.click(screen.getByRole("button", { name: "Close as Won" }));
+      const patch = workspace.api.request.mock.calls.find(([path, init]) => path === "engagements/project-1/work/item-1" && init?.method === "PATCH");
+      expect(JSON.parse(String(patch?.[1]?.body))).toEqual({ outcome: "won", outcome_reason: "Chosen supplier.", expected_revision: 1 });
+      saved.items[0] = { ...saved.items[0], status: "done" };
+      live.onChange?.("work");
+      await user.click(await screen.findByRole("button", { name: "Reopen" }));
+      const reopen = workspace.api.request.mock.calls.filter(([path, init]) => path === "engagements/project-1/work/item-1" && init?.method === "PATCH").at(-1);
+      expect(JSON.parse(String(reopen?.[1]?.body))).toEqual({ outcome: null, expected_revision: 2 });
+    } finally {
+      saved.rollup = undefined;
+    }
+  });
+
   it("groups the board by stage from the URL and moves an item to another stage", async () => {
     const user = userEvent.setup();
     render(<MemoryRouter initialEntries={["/projects/project-1/work/item-1?group=stage"]}><Routes><Route path="/projects/:projectId/work/:itemId?" element={<WorkPage />} /></Routes></MemoryRouter>);
@@ -586,10 +634,12 @@ describe("Work stages", () => {
       const patch = workspace.api.request.mock.calls.find(([path, init]) => path === "engagements/project-1/work/stages" && init?.method === "PATCH");
       expect(JSON.parse(String(patch?.[1]?.body))).toEqual({
         stages: [
-          { key: "draft", label: "Draft", flag_when_empty: true },
-          { key: "final-check", label: "Final check", flag_when_empty: false },
-          { key: "review", label: "Review", flag_when_empty: true },
+          { key: "draft", label: "Draft", flag_when_empty: true, criteria: "" },
+          { key: "final-check", label: "Final check", flag_when_empty: false, criteria: "" },
+          { key: "review", label: "Review", flag_when_empty: true, criteria: "" },
         ],
+        kinds: [],
+        outcomes: [],
         expected_revision: 4,
       });
       expect(workspace.retryResource).toHaveBeenCalledWith("projects");
