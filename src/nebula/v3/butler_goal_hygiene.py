@@ -34,6 +34,7 @@ from .domain import (
     ChatGoalStatus,
     ChatTurn,
     ChatTurnStatus,
+    Engagement,
     RiskClass,
     WorkItem,
     utc_now,
@@ -451,6 +452,20 @@ class _Tick:
 
     # 3. Work item ----------------------------------------------------------
 
+    async def _hygiene_stage(self, project_id: str) -> str:
+        """The configured default stage, or the project's first stage when its
+        schema does not list it (Core refuses an unlisted stage key)."""
+
+        default = self.policy.hygiene_default_stage
+        service = getattr(self.work, "work_service", None)
+        if service is None:
+            return default
+        project = await self.store.get(Engagement, project_id)
+        stages, _ = await service.effective_stages(project)
+        if not stages or any(stage.key == default for stage in stages):
+            return default
+        return stages[0].key
+
     async def ensure_work_item(self, project_id: str, goal: ChatGoal) -> None:
         if goal.status != ChatGoalStatus.RUNNING or goal.parent_goal_id:
             return
@@ -460,7 +475,7 @@ class _Tick:
             engagement_id=project_id,
         )
         open_items = [item for item in items if item.status != "done"]
-        stage = self.policy.hygiene_default_stage
+        stage = await self._hygiene_stage(project_id)
         if open_items:
             staged = [item for item in open_items if item.stage]
             if staged:
