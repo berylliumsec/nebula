@@ -426,7 +426,8 @@ class OpenRouterCreditObserver:
         # Only an OpenRouter profile has account credits to read; the others
         # have nothing to check, which is not a failure.
         try:
-            profile = await self.store.get(ProviderProfile, provider_id)
+            with self.store.database.read_only():
+                profile = await self.store.get(ProviderProfile, provider_id)
         except NotFoundError:
             # diagnostic-expected: the profile may be removed after use was
             # signaled; there is no configured account left to check.
