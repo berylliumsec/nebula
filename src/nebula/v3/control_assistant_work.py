@@ -5344,7 +5344,7 @@ _ALL_WORK_TOOLS: tuple[tuple[str, str, dict[str, Any], bool], ...] = (
     ),
     (
         "nebula.work.set_priority",
-        "Mark one chat (session_id) or, without session_id, the whole project as high or normal priority. High-priority work, including its subagents, is taken first wherever it waits for provider, tool, Host command or worker capacity; nothing running is interrupted. Act when the operator asks; no confirmation is needed. Review and unblock high-priority chats before others.",
+        "Mark one chat (session_id) or, without session_id, the whole project as high or normal priority. High-priority work, including its subagents, is taken first wherever it waits for provider, tool, Host command or worker capacity; nothing running is interrupted. Once any goal is high, Butler's scheduled check-ins cover only high-priority goals. Act when the operator asks; no confirmation is needed. Review and unblock high-priority chats before others.",
         SET_PRIORITY_SCHEMA,
         False,
     ),

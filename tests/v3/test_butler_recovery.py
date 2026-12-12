@@ -419,6 +419,37 @@ async def test_periodic_check_is_coalesced_and_act_revocation_stops_new_cases(tm
     assert (await recovery._claim_case(project.id, worker_id)) is None
 
 
+async def test_periodic_check_skips_projects_without_a_high_priority_goal(tmp_path):
+    from nebula.v3 import work_priority
+
+    store, project, parent, _, _, worker_id = await _setup(tmp_path)
+    other = await store.create(Engagement(name="Other"))
+    focused = await store.create(
+        ChatSession(
+            engagement_id=other.id,
+            title="Focused",
+            provider_profile_id=parent.provider_profile_id,
+            model="model-a",
+            metadata={"priority": "high"},
+        )
+    )
+    for project_id, session_id in ((project.id, parent.id), (other.id, focused.id)):
+        await store.create(
+            ButlerGoalWatch(
+                engagement_id=project_id,
+                goal_id=f"goal-{project_id}",
+                session_id=session_id,
+                status=ChatGoalStatus.RUNNING,
+                coverage_reason="Goal lifecycle",
+            )
+        )
+    work_priority.forget()
+    recovery = ButlerRecoveryService(store)
+    assert not (await recovery.fire_periodic_check(project.id, worker_id))
+    await work_priority.set_project_priority(store, project.id, "high")
+    assert await recovery.fire_periodic_check(project.id, worker_id)
+
+
 async def test_project_fallback_check_uses_nebula_wide_saved_interval(tmp_path):
     store, project, parent, _, _, worker_id = await _setup(tmp_path)
     (
