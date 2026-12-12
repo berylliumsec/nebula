@@ -3549,7 +3549,9 @@ def _decoded_result(value: object) -> dict[str, Any] | None:
 async def unarchive_chat_session(store: NebulaStore, session_id: str) -> None:
     """Return an archived conversation to the active list when the operator writes to it."""
     for _ in range(3):
-        current = await store.get(ChatSession, session_id)
+        # The update below is revision-checked, so the read needs no writer key.
+        with store.database.read_only():
+            current = await store.get(ChatSession, session_id)
         if "archived_at" not in current.metadata:
             return
         try:
@@ -7418,11 +7420,15 @@ class ChatService:
 
     async def prepare_async(self, request: ChatCompletionRequest) -> PreparedChat:
         started_at = utc_now()
-        scoped_session = (
-            (await self.store.get(ChatSession, request.session_id))
-            if request.session_id
-            else None
-        )
+        # This runs while a chat start holds its project's work lane. Its plain
+        # reads skip the runtime writer key so they do not queue behind the
+        # project's running turns; its writes keep the key.
+        with self.store.database.read_only():
+            scoped_session = (
+                (await self.store.get(ChatSession, request.session_id))
+                if request.session_id
+                else None
+            )
         request = isolate_settings_assistant_request(request, scoped_session)
         from .chat_agent_messages import resolve_agent_messaging_choice
 
@@ -7467,7 +7473,8 @@ class ChatService:
             raise ChatConfigurationError(
                 "harness chat requests must be dispatched through HarnessRuntimeService"
             )
-        profile = await self.store.get(ProviderProfile, request.provider_id)
+        with self.store.database.read_only():
+            profile = await self.store.get(ProviderProfile, request.provider_id)
         if not routable(profile):
             raise ChatConfigurationError(unavailable_detail(profile))
         provider = self.provider_factory(profile)
@@ -7489,7 +7496,8 @@ class ChatService:
             )
 
         if request.session_id:
-            session = await self.store.get(ChatSession, request.session_id)
+            with self.store.database.read_only():
+                session = await self.store.get(ChatSession, request.session_id)
             if engagement_id and engagement_id != session.engagement_id:
                 raise ChatHistoryConflict(
                     "chat session does not belong to the requested engagement"
@@ -7803,7 +7811,8 @@ class ChatService:
             # and tool ranking. Core's own naming and precompaction save it in
             # the meantime, which is not the operator's concern; a runtime
             # someone selected since then is, and still stops the switch.
-            current = await self.store.get(ChatSession, session.id)
+            with self.store.database.read_only():
+                current = await self.store.get(ChatSession, session.id)
             if self._runtime_selection(current) != self._runtime_selection(session):
                 raise ChatHistoryConflict(
                     "conversation changed; reload it before changing provider or model"
@@ -7831,7 +7840,8 @@ class ChatService:
 
         engagement: Engagement | None = None
         if engagement_id:
-            engagement = await self.store.get(Engagement, engagement_id)
+            with self.store.database.read_only():
+                engagement = await self.store.get(Engagement, engagement_id)
             (await self._enforce_engagement_privacy(engagement, provider))
             if session is None:
                 pending_session = ChatSession(
@@ -8821,12 +8831,13 @@ class ChatService:
                 not tools_enabled
                 and (owner := (session or pending_session)) is not None
             ):
-                async with self.store.database.session() as database_session:
-                    previous = await read_manifest(
-                        database_session,
-                        project_id=owner.engagement_id,
-                        session_id=owner.id,
-                    )
+                with self.store.database.read_only():
+                    async with self.store.database.session() as database_session:
+                        previous = await read_manifest(
+                            database_session,
+                            project_id=owner.engagement_id,
+                            session_id=owner.id,
+                        )
                 if previous.revision:
                     tool_manifest = reconcile_tool_manifest(
                         previous, {}, native=[], deferred=[]
@@ -19153,7 +19164,8 @@ class ChatService:
     async def _session_messages(
         self, session: ChatSession, *, include_replaced: bool = False
     ) -> list[ChatMessage]:
-        messages = await self.store.list_session_entities(ChatMessage, session.id)
+        with self.store.database.read_only():
+            messages = await self.store.list_session_entities(ChatMessage, session.id)
         if not include_replaced:
             messages = [
                 message for message in messages if not message_is_replaced(message)

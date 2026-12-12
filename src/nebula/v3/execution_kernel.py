@@ -1980,7 +1980,8 @@ def create_execution_kernel(
         return await tool_platform.workspace_for(engagement_id)
 
     async def native_workspace(engagement_id: str) -> Path:
-        engagement = await store.get(Engagement, engagement_id)
+        with store.database.read_only():
+            engagement = await store.get(Engagement, engagement_id)
         if engagement.workspace_path:
             workspace = (
                 Path(engagement.workspace_path).expanduser().resolve(strict=True)
@@ -11102,14 +11103,18 @@ def create_execution_kernel(
                 ),
             )
             request = request.model_copy(update={"session_id": reserved.id})
-        scoped_chat = (
-            (await store.get(ChatSession, request.session_id))
-            if request.session_id
-            else None
-        )
+        # Plain reads while a chat start holds the project's work lane: they
+        # skip the runtime writer key (see ChatService.prepare_async).
+        with store.database.read_only():
+            scoped_chat = (
+                (await store.get(ChatSession, request.session_id))
+                if request.session_id
+                else None
+            )
         request = isolate_settings_assistant_request(request, scoped_chat)
         if request.session_id:
-            selected_chat = await store.get(ChatSession, request.session_id)
+            with store.database.read_only():
+                selected_chat = await store.get(ChatSession, request.session_id)
             if selected_chat.metadata.get("side_chat") is True:
                 # The side pane is a history-only conversation. A stale tab or
                 # direct API caller cannot attach the parent's project tools,

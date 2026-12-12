@@ -412,3 +412,118 @@ async def test_kernel_reads_skip_the_writer_key_and_writing_reads_retry_with_it(
         if item["operation"] == "http.read_only.writer_retry"
     ]
     assert retried and retried[0]["count"] == 1
+
+
+@asynccontextmanager
+async def holding_the_writer_key(worker):
+    """Hold this runtime's writer key from another connection, as a busy
+    project write does, so anything that queues for it times out."""
+    async with worker.control.database.session() as writer:
+        if writer.bind.dialect.name == "sqlite":
+            await writer.execute(text("BEGIN IMMEDIATE"))
+        else:
+            await writer.execute(
+                text(
+                    "SELECT pg_advisory_xact_lock(hashtext(current_schema()), "
+                    "hashtext('nebula:execution-runtime:v1:worker'))"
+                )
+            )
+        yield
+
+
+async def test_chat_start_read_helpers_do_not_queue_for_the_writer_key(worker):
+    from nebula.v3.browser_companion_tools import attached_session
+    from nebula.v3.chat import unarchive_chat_session
+    from nebula.v3.chat_agent_messages import (
+        AgentMessageService,
+        resolve_agent_messaging_choice,
+    )
+    from nebula.v3.chat_decisions import decisions_for
+    from nebula.v3.privacy import validate_engagement_provider_privacy
+    from nebula.v3.project_hold_gate import active_holds
+    from nebula.v3.work import WorkService
+    from nebula.v3.working_notes import read_working_notes
+
+    platform = RuntimePlatform(
+        store=worker.runtime,
+        artifact_store=ArtifactStore(worker.tmp_path / "start-artifacts"),
+        data_root=worker.tmp_path / "start-runtime",
+    )
+    session = await worker.control.create(
+        ChatSession(
+            engagement_id="project",
+            title="Synthetic",
+            provider_profile_id="inert-fixture",
+            model="fixture",
+        )
+    )
+    project = await worker.control.get(Engagement, "project")
+    store = worker.runtime
+    await store.database.initialize()
+    await platform.workspace_for("project")
+    async with holding_the_writer_key(worker):
+        with execution_context(worker.lease):
+            async with asyncio.timeout(3):
+                assert await decisions_for(store, session.id, "project") == []
+                assert await active_holds(store, "project") == []
+                assert await WorkService(store).enabled("project") in {True, False}
+                await validate_engagement_provider_privacy(store, project, None)
+                assert (await platform.workspace_for("project")).is_dir()
+                assert await ChatService(store)._session_messages(session) == []
+                assert await AgentMessageService(store).pending(session.id) == []
+                assert await resolve_agent_messaging_choice(
+                    store, "project", None, None
+                ) in {True, False}
+                assert await attached_session(store, "project", session.id) is None
+                assert await read_working_notes(store, session.id) is None
+                # Not archived: a read, and nothing to write.
+                await unarchive_chat_session(store, session.id)
+    # An archived chat the operator writes to still returns to the list: the
+    # read skips the key and the revision-checked update takes it.
+    await worker.control.update(
+        ChatSession, session.id, {"metadata": {"archived_at": "2026-01-01T00:00:00Z"}}
+    )
+    with execution_context(worker.lease):
+        await unarchive_chat_session(store, session.id)
+    assert (
+        "archived_at"
+        not in (await worker.control.get(ChatSession, session.id)).metadata
+    )
+
+
+async def test_chat_start_preparation_reads_while_a_writer_holds_the_project(
+    worker, monkeypatch
+):
+    profile = await worker.control.create(_profile(local=True))
+    provider = FakeProvider(profile.id, local=True)
+    chat = ChatService(worker.runtime, provider_factory=lambda _: provider)
+    session = await worker.control.create(
+        ChatSession(
+            engagement_id="project",
+            title="Synthetic",
+            provider_profile_id=profile.id,
+            model="model-a",
+        )
+    )
+
+    async def defer_persistence(prepared):
+        pass
+
+    # The turn-input write is the one part of preparation that needs the key.
+    monkeypatch.setattr(chat, "_persist_turn_inputs", defer_persistence)
+    await worker.runtime.database.initialize()
+    async with holding_the_writer_key(worker):
+        with execution_context(worker.lease):
+            async with asyncio.timeout(3):
+                prepared = await chat.prepare_async(
+                    ChatCompletionRequest(
+                        provider_id=profile.id,
+                        engagement_id=session.engagement_id,
+                        session_id=session.id,
+                        messages=[{"role": "user", "content": "Start this"}],
+                        include_knowledge=False,
+                        stream=True,
+                    )
+                )
+    assert prepared.turn is not None
+    await chat.shutdown()

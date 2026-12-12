@@ -87,11 +87,13 @@ async def active_holds(
 
     if not engagement_id:
         return []
-    return await store.find_entities(
-        ProjectHold,
-        {"status": list(ACTIVE_HOLD_STATUSES)},
-        engagement_id=engagement_id,
-    )
+    # Checked before every chat start: a read must not wait for the writer key.
+    with store.database.read_only():
+        return await store.find_entities(
+            ProjectHold,
+            {"status": list(ACTIVE_HOLD_STATUSES)},
+            engagement_id=engagement_id,
+        )
 
 
 async def active_hold(

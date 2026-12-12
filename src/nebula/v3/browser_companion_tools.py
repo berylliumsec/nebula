@@ -155,11 +155,12 @@ async def attached_session(
 ) -> str | None:
     if not conversation_id:
         return None
-    sessions = await store.find_entities(
-        BrowserSession,
-        {"metadata.conversation_id": conversation_id},
-        engagement_id=project_id,
-    )
+    with store.database.read_only():
+        sessions = await store.find_entities(
+            BrowserSession,
+            {"metadata.conversation_id": conversation_id},
+            engagement_id=project_id,
+        )
     visible = await BrowserCompanion.visible_mode(store)
     return next(
         (
