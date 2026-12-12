@@ -22,7 +22,7 @@ the local Core database.
 | Group projects | Existing projects can be linked to a parent without overwriting tasks; the Work page nests children, searches names, and shows parent rollups | Core project parent ID | API, component, and real Core browser |
 | Find imported work | The overview pages Work items, uses one active-agent query, and lets the operator search a large project list | Core list routes and UI query | component and browser |
 | Agent pages Work | An eligible agent can follow `next_offset` until null; every list result fits the provider model bound, and `work_get`/`work.get` can read a full description in chunks | Core Work records; per-call offset | provider and gateway |
-| Work stages | A project saves an ordered stage list (name, key, flag when empty) at its revision; items carry a stage key set on create, edit, check-in, or import; All projects shows each project's stage counts, gaps and Missing a stage / Blocked filters; the board groups by stage from the URL | Core project `work_stages`, item `stage`; URL owns grouping and focus | service, API, component, and real Core browser |
+| Work stages | A project saves an ordered stage list (name, key, flag when empty, entry criteria), optional item kinds (parent kind, stage range) and outcomes (final or not) at its revision; Core derives the project stage from its most advanced open item; final outcomes close an item at its stage with a reason, and a parent stays open while a child is; items carry a stage key set on create, edit, check-in, or import; All projects shows each project's stage counts, gaps and Missing a stage / Blocked filters; the board groups by stage from the URL | Core project `work_stages`, item `stage`; URL owns grouping and focus | service, API, component, and real Core browser |
 | Disable Work posting | The gateway refuses Work writes and stops advertising list/get/create/check-in after a session reconnects; the read-only roster remains available | Core project setting | gateway and API |
 
 The built-in session MCP gateway supplies `work.list`, `work.get`, `work.create`, and
@@ -125,6 +125,67 @@ blocked, in review, in progress, or not started counts. A flagged stage that
 no item has reached shows as a gap ("None yet"); Missing a stage lists those
 projects. Each cell opens the project's board grouped by stage
 (`?group=stage&stage=<key>`). Projects without stages keep their status row.
+
+### Kinds, outcomes and the derived project stage
+
+Stages can carry optional entry `criteria` (up to 500 characters): what must
+be true for an item to be there. Agents receive them with the stages. The same
+`PATCH .../work/stages` also takes optional `kinds` and `outcomes` lists, up
+to 12 and 16. A list that is left out keeps its saved value; clearing the
+stages clears all three. Like stage names, kinds and outcomes are the
+operator's own data. Nebula ships no presets, and its tests use neutral names.
+
+- A **kind** (key, label, description) names a type of item, such as a track
+  and the candidates under it. It can name a `parent_kind` and a
+  `first_stage`–`last_stage` range. An item of that kind must sit in its range
+  and under an item of the parent kind. Kinds cannot form a cycle. Kind bounds
+  must name listed stages, so a stage a kind still uses cannot be removed.
+- An **outcome** (key, label, `final`, `tone`) records how an item ended. A
+  final outcome sets the item to Done at its current stage, so the record
+  shows where it stopped. It needs an `outcome_reason`. A non-final outcome,
+  such as paused, leaves the item open. Clearing the outcome (`outcome: null`,
+  or a check-in's `reopen: true`) reopens a closed item.
+
+Items gain `kind`, `parent_item_id`, `outcome` and `outcome_reason`. When the
+project (or the ancestor whose stages it uses) defines stages, Core refuses
+any stage, kind or outcome key it does not list (422). This applies only when
+a key changes, so existing items keep loading. A parent cannot take a final
+outcome or be set to Done while one of its items is open; Core returns 409 and
+names up to five of them. An open item cannot be added under a closed parent
+(422). Every stage or outcome change, from any source, records a
+history update ("Stage: A → B.", "Outcome: Label — reason.", "Reopened (was
+Label).") with `previous_stage`, `outcome` and `previous_outcome`. That history
+is the audit trail of how work moved.
+
+A project's stage is never set by hand. `GET
+/api/v1/engagements/{id}/work-stage-rollup` derives it from the open items of
+the project and of its subprojects that use its stages. The stage is the most
+advanced stage any open item holds. The response also gives the items at that
+stage (`leads`), per-stage and per-kind open and closed counts, and `finished`
+(items exist and none is open). Closed items never move the stage, so a
+candidate that ended at a late stage does not make the project look further
+along. Core counts with one grouped read, never by loading items. The board
+shows the result as a **Stage:** chip.
+
+On the board, Group: Stage can filter by kind (`?kind=`) and show closed items
+(`?closed=show`), dimmed and with their outcome. Cards name their kind, outcome
+and parent. The item drawer limits the Stage list to the item's kind range and
+shows the stage's criteria. Its **Set outcome** panel takes an outcome and a
+reason; the panel refuses a final outcome while a child is open. A closed item
+shows its outcome, reason and **Reopen**. The stage editor adds criteria per
+stage, **Item kinds** (parent kind and stage range) and **Outcomes** (colour
+and whether the outcome closes the item).
+
+Agent tools carry the same schema. `work_list` (and the harness gateway's
+`work.list`) returns the stages with criteria, kinds, outcomes and the rules.
+`work_create` accepts kind and parent, and `work_check_in` and the gateway's
+`work.check_in` accept stage, outcome, outcome reason and `reopen`. Butler's
+`nebula.work.work_stages` also returns the derived `project_stage`.
+`nebula.work.set_work_stages` takes kinds and outcomes, and Butler's item tools
+accept the new fields. Butler's edits are recorded as Butler in history. Work
+import accepts `kind`, `parent_external_id` (resolved within the same source
+project), `outcome` and `outcome_reason`; a re-import that changes any of them
+goes through the same rules and history.
 
 An imported item's stage follows its source: each import that includes
 `stage` sets it, and an import that omits it leaves the item's stage alone.
