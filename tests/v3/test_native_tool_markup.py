@@ -38,6 +38,8 @@ from nebula.v3.providers import (
     ProviderKind,
     StreamEventType,
     ToolCall,
+    ToolDefinition,
+    _adapter_response,
 )
 from tests.v3.test_chat_tool_loop import RecordingBroker, _prepared, _response
 
@@ -54,7 +56,9 @@ def _provider(model: str, response: httpx.Response) -> OpenAICompatibleProvider:
             flavor=ProviderFlavor.CUSTOM,
             base_url="https://provider.invalid/v1",
             default_model=model,
-            capabilities=ModelCapabilities(tools=True, streaming=True),
+            capabilities=ModelCapabilities(
+                tools=True, streaming=True, strict_tools=True
+            ),
             options={"retry_backoff_seconds": 0},
         ),
         transport=httpx.MockTransport(lambda _request: response),
@@ -81,6 +85,7 @@ async def _reply(
     reasoning: str = "",
     tool_call: dict[str, Any] | None = None,
     finish: str = "stop",
+    tools: list[ToolDefinition] | None = None,
 ) -> tuple[ModelResponse, list[ModelStreamEvent]]:
     """What the adapter makes of one reply, whole or streamed in these pieces."""
 
@@ -115,7 +120,9 @@ async def _reply(
             },
         )
     provider = _provider(model, wire)
-    request = ModelRequest(messages=[ModelMessage(role="user", content="value?")])
+    request = ModelRequest(
+        messages=[ModelMessage(role="user", content="value?")], tools=tools or []
+    )
     if not streamed:
         return (await provider.complete(request)), []
     events = await _collect(provider.stream(request))
@@ -378,8 +385,20 @@ async def test_final_synthesis_keeps_only_the_answer_before_unreadable_native_ma
         DEEPSEEK_FENCED,
         DEEPSEEK_BARE.replace("\uff5c", "|"),
         "<tool_call>safe_read\nthe file I mentioned\n",
+        '<tool_call>\n<tool_name>run_command</tool_name>\n<parameter name="command">',
+        '<parameter name="tool_name">run_command</parameter>\n',
+        '<parameter name="command">echo hi</parameter>\n</parameter>',
     ],
-    ids=["glm-newline", "glm-compact", "deepseek", "deepseek-ascii-pipes", "glm-prose"],
+    ids=[
+        "glm-newline",
+        "glm-compact",
+        "deepseek",
+        "deepseek-ascii-pipes",
+        "glm-prose",
+        "xml-named",
+        "xml-parameters",
+        "xml-parameters-unnamed",
+    ],
 )
 def test_a_streamed_answer_never_shows_native_markup(frame):
     for size in (1, 3, 7, 64):
@@ -398,6 +417,9 @@ def test_a_streamed_answer_never_shows_native_markup(frame):
         "Qwen writes <tool_call> and then a JSON object.",
         "A reply may close its thought with </think> before the answer.",
         "Compare a<b and c <tool_ids> here.",
+        'Pass it as <parameter name="command">echo hi</parameter> in the call.',
+        'The format is:\n```\n<parameter name="command">echo hi</parameter>\n```',
+        "Wrap it as <run_command><command>echo hi</command></run_command>.",
     ],
 )
 def test_text_that_mentions_markup_is_an_answer(text):
@@ -552,6 +574,209 @@ async def test_a_think_block_then_native_markup_is_reasoning_and_a_call(streamed
         assert not any(
             "think" in delta for delta in _deltas(events, StreamEventType.TEXT_DELTA)
         )
+
+
+# XML shapes no template defines, read against the request's offered tools.
+COMMAND_TOOL = ToolDefinition(
+    name="ssh.run_command",
+    description="Run one command.",
+    input_schema={
+        "type": "object",
+        "properties": {
+            "command": {"type": "string"},
+            "timeout_ms": {"type": "integer"},
+            "raw": {"type": "boolean"},
+        },
+        "required": ["command"],
+        "additionalProperties": False,
+    },
+)
+# A vendor cannot take the dot, so the model is shown the wire name.
+COMMAND_WIRE = "ssh_run_command"
+XML_NAMED = (
+    f"<tool_call>\n<tool_name>{COMMAND_WIRE}</tool_name>\n"
+    '<parameter name="command">echo 42</parameter>\n'
+    '<parameter name="timeout_ms">60000</parameter>\n</tool_call>'
+)
+XML_PARAMETERS = (
+    f'<parameter name="tool_name">{COMMAND_WIRE}</parameter>\n'
+    '<parameter name="command">echo 42</parameter>\n'
+    '<parameter name="timeout_ms">60000</parameter>\n</parameter>'
+)
+XML_ELEMENT = (
+    f"<{COMMAND_WIRE}>\n<command>echo 42</command>\n"
+    f"<timeout_ms>60000</timeout_ms>\n</{COMMAND_WIRE}>"
+)
+XML_CALLS = pytest.mark.parametrize(
+    "markup",
+    [
+        XML_NAMED,
+        XML_PARAMETERS,
+        XML_ELEMENT,
+        # The Nebula name works as well as the wire name.
+        XML_ELEMENT.replace(COMMAND_WIRE, COMMAND_TOOL.name),
+    ],
+    ids=["named", "parameters", "element", "element-nebula-name"],
+)
+
+
+@XML_CALLS
+@MODES
+async def test_xml_tool_markup_is_recovered_against_the_offered_tools(markup, streamed):
+    response, _ = await _reply(
+        DEEPSEEK,
+        ["Checking the value.", "\n", *_pieces(markup, 6)],
+        streamed=streamed,
+        tools=[COMMAND_TOOL],
+    )
+
+    # The wire name decodes to the tool, and the integer is one by schema.
+    assert _calls(response) == [
+        ("ssh.run_command", {"command": "echo 42", "timeout_ms": 60000})
+    ]
+    assert response.tool_calls[0].invalid_reason is None
+    assert response.text == "Checking the value."
+
+
+@XML_CALLS
+async def test_xml_tool_markup_for_a_tool_not_offered_stays_text(markup):
+    other = ToolDefinition(
+        name="other_tool",
+        description="Another tool.",
+        input_schema=COMMAND_TOOL.input_schema,
+    )
+
+    response, _ = await _reply(DEEPSEEK, [markup], streamed=False, tools=[other])
+
+    assert response.tool_calls == []
+    assert response.text == markup
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'Pass it as <parameter name="command">echo 42</parameter> in the call.',
+        f"Wrap it as <{COMMAND_WIRE}><note>echo 42</note></{COMMAND_WIRE}>.",
+        f"```\n<{COMMAND_WIRE}>\n<command>echo 42</command>\n</{COMMAND_WIRE}>\n```",
+    ],
+    ids=["inline-parameter", "no-schema-argument", "fenced"],
+)
+async def test_prose_that_mentions_xml_tool_markup_is_an_answer(text):
+    response, _ = await _reply(DEEPSEEK, [text], streamed=False, tools=[COMMAND_TOOL])
+
+    assert response.tool_calls == []
+    assert response.text == text
+    assert _operator_answer_text(response.text) == text
+
+
+@pytest.mark.parametrize(
+    ("markup", "reason"),
+    [
+        (
+            XML_ELEMENT.replace("<command>", "<cwd>/tmp</cwd>\n<command>"),
+            "'cwd' is not a parameter",
+        ),
+        (XML_NAMED.replace(">60000<", ">soon<"), "'timeout_ms' is not a valid integer"),
+        (
+            XML_PARAMETERS.replace('"command">echo 42', '"raw">true'),
+            "missing required parameter 'command'",
+        ),
+    ],
+    ids=["unknown-parameter", "not-an-integer", "missing-required"],
+)
+async def test_xml_markup_for_an_offered_tool_that_does_not_fit_is_refused(
+    markup, reason
+):
+    response, _ = await _reply(
+        DEEPSEEK, [f"Checking.\n{markup}"], streamed=False, tools=[COMMAND_TOOL]
+    )
+
+    # It never runs: no arguments, and the model is told why.
+    assert _calls(response) == [("ssh.run_command", {})]
+    assert reason in (response.tool_calls[0].invalid_reason or "")
+    assert response.text == "Checking."
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [XML_NAMED, XML_PARAMETERS.replace(COMMAND_WIRE, "other_tool")],
+    ids=["named", "parameters"],
+)
+async def test_unreadable_xml_markup_is_quarantined_not_answered(frame):
+    # Without the request's tools nothing reads the call, so the frame is
+    # what the quarantine refuses.
+    alone = ModelResponse(provider_id="upstream", model=DEEPSEEK, text=frame)
+    narrated = ModelResponse(
+        provider_id="upstream", model=DEEPSEEK, text=f"The value is a.\n{frame}"
+    )
+
+    assert alone.tool_calls == narrated.tool_calls == []
+    assert _final_answer_problem(alone) == "provider_control_frame"
+    assert _operator_answer_text(narrated.text) == "The value is a."
+
+
+async def test_xml_markup_that_does_not_fit_is_refused_and_reissued_in_the_turn(
+    tmp_path,
+):
+    request = ModelRequest(
+        messages=[ModelMessage(role="user", content="Use the safe tool once.")],
+        tools=[
+            ToolDefinition(
+                name="safe_read",
+                description="Return one bounded value.",
+                input_schema={
+                    "type": "object",
+                    "properties": {"value": {"type": "string"}},
+                    "required": ["value"],
+                    "additionalProperties": False,
+                },
+            )
+        ],
+    )
+
+    def recovered(text: str) -> ModelResponse:
+        return _adapter_response(
+            request,
+            provider_id="provider",
+            model="model-a",
+            text=text,
+            finish_reason="stop",
+        )
+
+    broker = RecordingBroker()
+    store, service, prepared, provider = await _prepared(
+        tmp_path,
+        [
+            recovered(
+                "Reading it.\n<safe_read>\n<value>a</value>\n<x>1</x>\n</safe_read>"
+            ),
+            recovered(
+                '<parameter name="tool_name">safe_read</parameter>\n'
+                '<parameter name="value">a</parameter>'
+            ),
+            _response(
+                calls=[ToolCall(id="finish-1", name="finish_response", arguments={})]
+            ),
+            _response(text="The safe tool returned a."),
+        ],
+        broker,
+    )
+
+    completion = await service.complete(prepared)
+
+    assert completion.message.content.endswith("The safe tool returned a.")
+    # The call that did not fit never ran; the re-issued one did.
+    assert [(call.tool_name, call.arguments) for call in broker.calls] == [
+        ("safe_read", {"value": "a"})
+    ]
+    refusals = [
+        str(result.output)
+        for sent in provider.requests
+        for result in sent.tool_results
+        if "did not run" in str(result.output)
+    ]
+    assert refusals and "'x' is not a parameter" in str(refusals[0])
+    assert (await store.get(ChatTurn, "turn")).status == ChatTurnStatus.COMPLETE
 
 
 pytestmark = pytest.mark.anyio

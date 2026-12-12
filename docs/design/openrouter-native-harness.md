@@ -597,6 +597,20 @@ stall limit blocks it. A real answer from that synthesis is kept. Recovery
 receipts for empty answers record `http_status` and the routed
 `upstream_provider` (OpenRouter's `provider`) when the route reports them.
 
+A route that does not run the model's tool parser can leave a call in the
+answer text instead. Core reads DSML, GLM and Qwen `<tool_call>` tags and
+DeepSeek special tokens there (`src/nebula/v3/tool_markup.py`), and three XML
+shapes no template defines, only against the tools the request offered (Nebula
+or wire names) and parsed by each tool's input schema: `<tool_call>` with a
+`<tool_name>` element and `<parameter name="…">` elements, bare `<parameter>`
+elements one of which is `name="tool_name"`, and an element named after the
+tool with one child element per argument. Bare parameters and elements need
+at least one argument the schema declares, and none is read inside a fenced
+code block. Such a frame whose arguments do not fit the schema becomes a call
+that never runs and is answered with the reason, so the model re-issues it in
+the same turn. Every recovered call takes the broker, policy and approval path,
+and a frame Core cannot read is quarantined, never shown as the answer.
+
 DeepSeek V4 on some routes writes its tool call into the reasoning channel and
 sends no `tool_calls` and no answer. When a reply has neither answer text nor a
 call, Core reads a complete DSML or DeepSeek special-token frame in its

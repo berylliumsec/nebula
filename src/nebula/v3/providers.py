@@ -831,10 +831,17 @@ class ModelResponse(BaseModel):
         tool a vendor cannot name as Nebula does (``tool_output.search`` goes
         out as ``tool_output_search``). An adapter builds its response with
         :func:`_adapter_response`, so a recovered name decodes against the
-        request exactly as a structured call's does.
+        request exactly as a structured call's does. XML shapes no template
+        defines are read only against the request's offered tools and their
+        input schemas; one that names an offered tool but whose arguments do
+        not fit becomes a call with ``invalid_reason``, which never runs and
+        is answered with the reason so the model re-issues it.
         """
 
-        found = _recover_tool_markup(self.text)
+        context = info.context if isinstance(info.context, dict) else {}
+        found = _recover_tool_markup(
+            self.text, _markup_tool_schemas(context.get(_RESPONSE_REQUEST))
+        )
         if not found.recovered:
             return self._recover_reasoning_tool_calls(info)
         recovered = self._recovered_calls(found, info)
@@ -855,6 +862,9 @@ class ModelResponse(BaseModel):
                 "recovered_count": len(recovered),
                 "count": found.unparsed_frames,
                 "format": ",".join(sorted({call.markup for call in found.calls})),
+                "invalid_count": sum(
+                    1 for call in found.calls if call.invalid_reason is not None
+                ),
             },
         )
         # An after-validator has to settle the model in place; a copy is
@@ -951,6 +961,7 @@ class ModelResponse(BaseModel):
                             else call.name
                         ),
                         arguments=call.arguments,
+                        invalid_reason=call.invalid_reason,
                     )
                 )
             except ValueError as exc:
@@ -4074,6 +4085,23 @@ def _wire_tool_names(request: ModelRequest) -> dict[str, str]:
         used.add(wire)
         mapping[name] = wire
     return mapping
+
+
+def _markup_tool_schemas(request: Any) -> dict[str, dict[str, Any]] | None:
+    """The offered tools' input schemas under every name a model may write.
+
+    A model writes the name it was shown, which is the wire name for a tool a
+    vendor cannot name as Nebula does, so both name the same schema.
+    """
+
+    if not isinstance(request, ModelRequest) or not request.tools:
+        return None
+    wire = _wire_tool_names(request)
+    schemas: dict[str, dict[str, Any]] = {}
+    for tool in request.tools:
+        schemas[tool.name] = tool.input_schema
+        schemas.setdefault(wire.get(tool.name, tool.name), tool.input_schema)
+    return schemas
 
 
 def _decode_tool_name(request: ModelRequest, wire: Any) -> str:
