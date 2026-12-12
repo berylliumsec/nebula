@@ -147,7 +147,12 @@ from .runtime_platform import (
     notes_components,
     restrict_tool_components,
 )
-from .tool_activity import lookup_identifiers, step_brief, tool_activity_block
+from .tool_activity import (
+    TOOL_ACTIVITY_HEADING,
+    lookup_identifiers,
+    step_brief,
+    tool_activity_block,
+)
 from .working_notes import (
     NOTES_ROUTING_INSTRUCTIONS,
     NOTES_WRITE_TOOL_NAME,
@@ -1444,6 +1449,80 @@ def _stored_model_text(message: ChatMessage) -> str:
         )
         return message.content
     return _content_with_selected_context(message.content, attachments)
+
+
+# A goal conversation keeps this many of its latest answers whole in every
+# request; older ones keep their opening and closing narration only.
+_WHOLE_GOAL_ANSWERS = 3
+_EARLIER_ANSWER_HEAD_CHARS = 600
+_EARLIER_ANSWER_TAIL_CHARS = 1_200
+# Narration up to this long is kept whole: cutting it would save little.
+_EARLIER_ANSWER_TRIM_FROM_CHARS = 2_500
+
+
+def _trimmed_earlier_answer(text: str) -> str:
+    """An earlier goal answer as later requests carry it.
+
+    A goal answer narrates every step of its turn and then lists the turn's
+    tool activity. Later turns need where it started and what it concluded;
+    the goal's notes and the latest answers carry the rest. The result depends
+    on ``text`` alone, so every request that carries this answer sends the
+    same bytes and keeps its provider prefix cache.
+    """
+
+    narration, marker, _ = text.partition("\n\n" + TOOL_ACTIVITY_HEADING)
+    long = len(narration) > _EARLIER_ANSWER_TRIM_FROM_CHARS
+    if not long and not marker:
+        return text
+    omitted: list[str] = []
+    if long:
+        head = narration[:_EARLIER_ANSWER_HEAD_CHARS]
+        tail = narration[-_EARLIER_ANSWER_TAIL_CHARS:]
+        # Cut at whitespace so neither side ends mid-word.
+        head = head[: head.rfind(" ")] if " " in head else head
+        tail = tail[tail.find(" ") + 1 :] if " " in tail else tail
+        omitted.append(
+            f"{len(narration) - len(head) - len(tail):,} characters of its "
+            "working narration"
+        )
+    if marker:
+        omitted.append("its tool activity")
+    note = (
+        f"[Nebula omitted {' and '.join(omitted)} from this request; the "
+        "transcript keeps the answer whole.]"
+    )
+    if not long:
+        return f"{narration.rstrip()}\n\n{note}" if narration.strip() else note
+    return f"{head.rstrip()}\n\n{note}\n\n{tail.lstrip()}"
+
+
+def _earlier_goal_answers(history_roles: Sequence[ChatRole]) -> list[int]:
+    """Indexes of the answers in a goal's history that requests trim."""
+
+    answers = [
+        index for index, role in enumerate(history_roles) if role == ChatRole.ASSISTANT
+    ]
+    return answers[:-_WHOLE_GOAL_ANSWERS]
+
+
+def _with_earlier_goal_answers_trimmed(
+    messages: list[ChatRequestMessage],
+) -> list[ChatRequestMessage]:
+    """``messages`` with goal answers before the latest few trimmed.
+
+    A goal runs for many turns, and each answer stays in every later request
+    until compaction, which a large context window reaches late. Only answers
+    behind the latest ``_WHOLE_GOAL_ANSWERS`` are trimmed, so each new turn
+    changes one earlier message and the prefix ahead of it stays cached.
+    """
+
+    trimmed = list(messages)
+    for index in _earlier_goal_answers([item.role for item in messages[:-1]]):
+        message = messages[index]
+        content = _trimmed_earlier_answer(message.content)
+        if content != message.content:
+            trimmed[index] = message.model_copy(update={"content": content})
+    return trimmed
 
 
 def _estimation_message(
@@ -8631,6 +8710,7 @@ class ChatService:
                     # the latest message (often "thanks") is no guide to what
                     # later turns served by the same memory will ask.
                     objective=goal.objective if goal is not None else None,
+                    goal_history=goal is not None,
                     reference=reference,
                 )
             except ContextCapacityError as exc:
@@ -9941,6 +10021,7 @@ class ChatService:
                     else _NO_TOOL_PREFIX
                 ),
                 objective=goal.objective if goal is not None else None,
+                goal_history=goal is not None,
                 # The material the rejected request carried, not a new search.
                 reference=prepared.reference_material,
             )
@@ -10191,6 +10272,7 @@ class ChatService:
                 archive_reserved_tokens=archive_reserved,
                 calibration=prepared.estimate_calibration,
                 objective=goal.objective if goal is not None else None,
+                goal_history=goal is not None,
             )
         except (ContextCapacityError, ContextCompactionError) as exc:
             if goal is not None and exc.usage.total_tokens > 0:
@@ -19156,6 +19238,7 @@ class ChatService:
         calibration: float | None = None,
         objective: str | None = None,
         reference: str = "",
+        goal_history: bool = False,
     ) -> tuple[
         list[ChatRequestMessage],
         str,
@@ -19184,6 +19267,9 @@ class ChatService:
         project knowledge): it joins the current message ahead of any
         excerpts, and every estimate here counts it.
         ``requested_output_tokens`` is the operator's output cap, if any.
+        ``goal_history`` trims the narration of a goal conversation's earlier
+        answers (``_with_earlier_goal_answers_trimmed``) before anything is
+        estimated, so the trimmed form is also what decides compaction.
 
         No message is left out: each is either sent verbatim or covered by the
         snapshot that is sent. Over the target, the excerpts go first, then
@@ -19231,6 +19317,8 @@ class ChatService:
         # Excerpts are matched to the operator's words, not to the reference
         # material attached to them; the message as sent carries both.
         query = messages[-1].content
+        if goal_history:
+            messages = _with_earlier_goal_answers_trimmed(messages)
         messages = _with_reference_material(messages, reference)
 
         if estimate(messages) <= target:
@@ -19783,14 +19871,19 @@ class ChatService:
         if not messages:
             return None, "no_messages"
         images_supported = profile.capabilities.vision
+        texts = [_stored_model_text(message) for message in messages]
+        if goal_id is not None:
+            # Sized as the goal's next request sends them.
+            for index in _earlier_goal_answers([item.role for item in messages]):
+                texts[index] = _trimmed_earlier_answer(texts[index])
         forms = [
             _estimation_message(
                 message.role,
-                _stored_model_text(message),
+                text,
                 message.content_blocks,
                 images_supported=images_supported,
             )
-            for message in messages
+            for message, text in zip(messages, texts, strict=True)
         ]
         instructions = await self._estimated_base_instructions(session.engagement_id)
         calibration = _context_calibration(session.metadata, profile_id, model)

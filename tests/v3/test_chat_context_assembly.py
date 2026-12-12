@@ -954,3 +954,96 @@ async def test_general_followup_recovers_source_sentence_omitted_by_compactor(tm
         assert constraint not in request.instructions
     finally:
         await service.shutdown()
+
+
+async def test_a_goal_request_trims_the_narration_of_earlier_answers(tmp_path):
+    """A goal request keeps its latest answers whole and trims older ones.
+
+    Each answer narrates every step of its turn and lists its tool activity,
+    and stays in every later request until compaction. Of older answers,
+    requests keep the opening and the conclusion.
+    """
+
+    from nebula.v3.tool_activity import TOOL_ACTIVITY_HEADING
+
+    def answer(turn: int, words: int = 1_200) -> str:
+        narration = f"Opening of turn {turn}. " + " ".join(
+            f"step{turn}-{index}" for index in range(words)
+        )
+        activity = (
+            f'{TOOL_ACTIVITY_HEADING}\n{{"steps":[{{"tool_call_id":"call-{turn}"}}]}}'
+        )
+        return f"{narration} Conclusion of turn {turn}.\n\n{activity}"
+
+    history: list[str] = []
+    for turn in range(1, 7):
+        history += [f"Continue the goal ({turn}).", answer(turn)]
+    history[3] = "A short answer stays whole."
+    history[5] = f"A short answer.\n\n{TOOL_ACTIVITY_HEADING}\n{{}}"
+    profile = _profile(local=True)
+    profile.metadata["model_descriptors"] = [
+        {"id": "model-a", "context_window": 1_000_000, "max_output_tokens": 32_000}
+    ]
+    _, service, session, profile, provider = await _chat(
+        tmp_path,
+        lambda provider_id: ReportingProvider(provider_id),
+        history=history,
+        profile=profile,
+    )
+    stored = await service._session_messages(session)
+
+    async def sent(texts: list[str], *, goal_history: bool) -> list[str]:
+        messages = [
+            chat_module.ChatRequestMessage(
+                role=ChatRole.USER if index % 2 == 0 else ChatRole.ASSISTANT,
+                content=text,
+            )
+            for index, text in enumerate([*texts, "Continue the goal."])
+        ]
+        result, _, _, snapshot, _ = await service._model_context(
+            requested_output_tokens=None,
+            profile=profile,
+            provider=provider,
+            model="model-a",
+            messages=messages,
+            stored_messages=stored,
+            session=session,
+            instructions="Be useful.",
+            goal_history=goal_history,
+        )
+        assert snapshot is None
+        return [message.content for message in result]
+
+    # A conversation without a goal is sent as it is.
+    assert (await sent(history, goal_history=False))[:-1] == history
+
+    trimmed = await sent(history, goal_history=True)
+    # The operator's messages, short answers and the latest three answers
+    # are whole.
+    assert trimmed[0::2][:6] == history[0::2]
+    assert trimmed[3] == history[3]
+    assert trimmed[7:12] == history[7:12]
+    # An earlier answer keeps its opening and conclusion only.
+    text = trimmed[1]
+    assert len(text) < len(history[1]) / 4
+    assert text.startswith("Opening of turn 1.")
+    assert text.endswith("Conclusion of turn 1.")
+    assert "working narration and its tool activity from this request" in text
+    assert TOOL_ACTIVITY_HEADING not in text
+    # A short one keeps its words and leaves out its tool activity.
+    assert trimmed[5] == (
+        "A short answer.\n\n[Nebula omitted its tool activity from this "
+        "request; the transcript keeps the answer whole.]"
+    )
+    # The transcript the operator reads is unchanged.
+    assert [item.content for item in await service._session_messages(session)] == (
+        history
+    )
+
+    # The next turn changes only the answer that left the latest three, so
+    # the prefix ahead of it is the same bytes and stays cached.
+    later = await sent(
+        [*history, "Continue the goal (7).", answer(7)], goal_history=True
+    )
+    assert later[:7] == trimmed[:7]
+    assert later[7] != history[7] and later[7].startswith("Opening of turn 4.")
