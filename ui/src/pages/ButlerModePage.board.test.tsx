@@ -558,6 +558,28 @@ it("archives and deletes ticked goal chats after confirming, and keeps Core's re
   expect(fuzz).toHaveAttribute("data-selected", "true");
 });
 
+it("shows a priority change on the card at once and reverts it when Core refuses", async () => {
+  let refuse: (reason: Error) => void = () => undefined;
+  setChatSessionPriority.mockImplementation(() => new Promise((_resolve, reject) => { refuse = reject; }));
+  requestIfChanged.mockImplementation(async (path: string) => {
+    if (path.startsWith("butler/threads")) return { value: { items: [] }, etag: '"t"' };
+    return { value: { ...poll, items: [wire("Fuzz parser", research, "active", "working", "running", "Working")] }, etag: '"p"' };
+  });
+  mount();
+  const board = screen.getByRole("region", { name: "Status board" });
+  const fuzz = await within(board).findByRole("article", { name: "Fuzz parser: Working, Active" });
+  const toggle = within(fuzz).getByRole("button", { name: "High priority: Fuzz parser" });
+  await userEvent.click(toggle);
+  // Core has not answered yet; the card already reads High.
+  expect(toggle).toHaveAttribute("aria-pressed", "true");
+  expect(fuzz).toHaveAttribute("data-priority", "high");
+  expect(toggle.querySelector('[data-icon="high"]')).not.toBeNull();
+  refuse(new Error("Core is busy."));
+  await waitFor(() => expect(toggle).toHaveAttribute("aria-pressed", "false"));
+  expect(fuzz).not.toHaveAttribute("data-priority");
+  expect(within(fuzz).getByText("Core is busy. Retry.")).toBeVisible();
+});
+
 it("lists high-priority chats first with a chevron and toggles priority from the card", async () => {
   setChatSessionPriority.mockResolvedValue({});
   requestIfChanged.mockImplementation(async (path: string) => {
