@@ -61,6 +61,21 @@ export function enabledHarnesses(catalog: RuntimeCatalog): HarnessProfile[] {
   return catalog.harnesses.filter((harness) => harness.enabled && !harness.hold && harness.models.length > 0);
 }
 
+export type RuntimeListState = "loading" | "ready" | "empty" | "failed";
+
+/**
+ * Why the runtime choices are unavailable, if they are. Empty lists alone do
+ * not mean nothing is set up: the workspace may still be loading them, or the
+ * read may have failed.
+ */
+export function runtimeCatalogNotice(catalog: RuntimeCatalog, status: { providers: RuntimeListState; harnesses: RuntimeListState }):
+  { kind: "loading" | "failed" | "empty"; message: string } | undefined {
+  if (catalog.providers.length || catalog.harnesses.length) return undefined;
+  if (status.providers === "failed" || status.harnesses === "failed") return { kind: "failed", message: "Couldn't load providers and harnesses." };
+  if (status.providers === "loading" || status.harnesses === "loading") return { kind: "loading", message: "Loading providers and harnesses…" };
+  return { kind: "empty", message: "No provider or harness is set up yet. Add one in Settings." };
+}
+
 export function chatRuntime(item: Pick<ButlerBoardItem, "backend" | "providerProfileId" | "harnessProfileId" | "model">): ChatRuntime {
   return {
     backend: item.backend,

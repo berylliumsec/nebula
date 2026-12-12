@@ -40,7 +40,7 @@ function queueAnswer(path: string) {
 }
 
 vi.mock("../state/WorkspaceContext", () => ({
-  useWorkspace: () => ({ api, coreState: "online", engagement: project, engagements: [project], providers: [provider], harnesses: [], selectEngagement: vi.fn() }),
+  useWorkspace: () => ({ api, coreState: "online", engagement: project, engagements: [project], providers: [provider], harnesses: [], resourceStatus: { providers: { state: "ready" }, harnesses: { state: "empty" } }, retryResource: vi.fn(), selectEngagement: vi.fn() }),
 }));
 let bridge: { unsavedSettings?: { projectId: string; savedModel?: string } } | null = null;
 vi.mock("../state/ButlerPanelBridge", () => ({ useButlerPanelBridge: () => bridge }));

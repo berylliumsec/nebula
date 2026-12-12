@@ -19,11 +19,13 @@ const getChatSession = vi.fn();
 const updateChatAssistantConfig = vi.fn();
 const api = { getChatSession, updateChatAssistantConfig, request, requestIfChanged, writeChatGoal, getChatGoal, listChatMessages, getPendingChatTurn, setChatSessionPriority, setChatSessionArchived, projectHolds: { holdChats, releaseChats } };
 const runtimes = vi.hoisted(() => ({
+  status: { providers: { state: "ready" }, harnesses: { state: "ready" } } as Record<string, { state: string }>,
+  retryResource: (() => undefined) as (resource: string) => unknown,
   providers: [{ id: "router", name: "OpenRouter", enabled: true, models: ["flash", "pro"], defaultModel: "flash" }],
   harnesses: [{ id: "claude", name: "Claude Code", enabled: true, models: ["opus"], defaultModel: "opus", modelOptions: [{ model: "opus", reasoningEfforts: [{ id: "low", label: "Low" }, { id: "high", label: "High" }], serviceTiers: [] }] }],
 }));
 vi.mock("../state/WorkspaceContext", () => ({
-  useWorkspace: () => ({ api, coreState: "online", engagement: undefined, engagements: [], providers: runtimes.providers, harnesses: runtimes.harnesses, selectEngagement: vi.fn() }),
+  useWorkspace: () => ({ api, coreState: "online", engagement: undefined, engagements: [], providers: runtimes.providers, harnesses: runtimes.harnesses, resourceStatus: runtimes.status, retryResource: async (resource: string) => runtimes.retryResource(resource), selectEngagement: vi.fn() }),
 }));
 vi.mock("../state/ButlerPanelBridge", () => ({ useButlerPanelBridge: () => null }));
 vi.mock("../components/DialogSystem", () => ({ useConfirmation: () => confirm }));
@@ -125,6 +127,28 @@ describe("bulk runtime change", () => {
     await userEvent.click(screen.getByRole("button", { name: "Retry 1" }));
     await waitFor(() => expect(updateChatAssistantConfig).toHaveBeenCalledTimes(1));
     expect(updateChatAssistantConfig).toHaveBeenCalledWith("Rank binaries", 4, { backend: "harness", profileId: "claude", model: "opus", harnessReasoningEffort: "low" });
+  });
+
+  it("says the runtime lists failed to load, not that none is set up, and Retry reads them again", async () => {
+    const saved = { providers: runtimes.providers, harnesses: runtimes.harnesses };
+    runtimes.providers = [];
+    runtimes.harnesses = [];
+    runtimes.status = { providers: { state: "failed" }, harnesses: { state: "failed" } };
+    const retried: string[] = [];
+    runtimes.retryResource = (resource) => { retried.push(resource); };
+    try {
+      mount();
+      const board = await screen.findByRole("region", { name: "Status board" });
+      await userEvent.click(await within(board).findByRole("checkbox", { name: "Select Map services" }));
+      await userEvent.click(within(board).getByRole("button", { name: "Runtime" }));
+      const panel = screen.getByRole("dialog", { name: "Change runtime" });
+      expect(within(panel).getByRole("alert")).toHaveTextContent("Couldn't load providers and harnesses.");
+      expect(within(panel).queryByText(/set up yet/)).toBeNull();
+      await userEvent.click(within(panel).getByRole("button", { name: "Retry loading providers and harnesses" }));
+      expect(retried).toEqual(["providers", "harnesses"]);
+    } finally {
+      Object.assign(runtimes, saved, { status: { providers: { state: "ready" }, harnesses: { state: "ready" } }, retryResource: () => undefined });
+    }
   });
 
   it("Undo puts every switched chat back on its previous runtime", async () => {
