@@ -24,7 +24,7 @@ import { askAboutTarget, askTrayProjects, askTraySummary, butlerQuestionAboutGoa
 import { ButlerCombinedAnswer, ButlerQuestionGoals } from "./ButlerCombinedAnswer";
 import { ButlerProjectPicker } from "./ButlerProjectPicker";
 import { ButlerRuntimePanel } from "./ButlerRuntimePanel";
-import { applyBulkRuntime, bulkRuntimeTally, runtimeLabel, undoPlans, type BulkRuntimeOutcome, type BulkRuntimePlan } from "./butlerBulkRuntime";
+import { applyBulkRuntime, bulkRuntimeTally, runtimeLabel, subagentLabel, undoPlans, type BulkRuntimeOutcome, type BulkRuntimePlan } from "./butlerBulkRuntime";
 import styles from "./ButlerModePage.module.css";
 import { ButlerMarkdown } from "../components/ButlerMarkdown";
 import { useButlerColumns } from "./useButlerColumns";
@@ -831,7 +831,10 @@ export function ButlerModePage() {
     const outcomes = await applyBulkRuntime(api, plans, (done, outcome) => {
       setRuntimeRun({ done, total: work.length, undo });
       const plan = byId.get(outcome.sessionId);
-      const label = plan?.to ? runtimeLabel(runtimeCatalog, plan.to, plan.effort?.value) : plan?.effort ? `${plan.effort.value} effort` : "the new runtime";
+      const label = [
+        plan?.to ? runtimeLabel(runtimeCatalog, plan.to, plan.effort?.value) : plan?.effort ? `${plan.effort.value} effort` : "",
+        plan?.subagents ? subagentLabel(runtimeCatalog, plan.subagents) : "",
+      ].filter(Boolean).join(" · ") || "the new runtime";
       setActionNote((current) => ({
         ...current,
         [outcome.sessionId]: outcome.error

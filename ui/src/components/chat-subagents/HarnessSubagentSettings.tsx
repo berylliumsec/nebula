@@ -31,9 +31,19 @@ export function subagentProviders(providers: ProviderHealth[]): ProviderHealth[]
   return providers.filter((provider) => provider.enabled && !provider.hold && (provider.local || provider.permitsSensitiveData));
 }
 
+/** Harnesses a chat can hand project work to. */
+export function subagentHarnesses(harnesses: HarnessProfile[]): HarnessProfile[] {
+  return harnesses.filter((item) => item.enabled && !item.hold && (item.localOnly || item.permitsSensitiveData));
+}
+
+/** Models a provider subagent may use: the allowlist when there is one. */
+export function subagentProviderModels(provider: ProviderHealth): string[] {
+  return provider.modelAllowlist.length ? provider.modelAllowlist : provider.models;
+}
+
 function providerModels(provider: ProviderHealth | undefined, current: string): string[] {
   if (!provider) return [];
-  const listed = provider.modelAllowlist.length ? provider.modelAllowlist : provider.models;
+  const listed = subagentProviderModels(provider);
   return current && !listed.includes(current) ? [current, ...listed] : listed;
 }
 
@@ -55,7 +65,7 @@ export function defaultSubagentChoice(providers: ProviderHealth[]): Pick<Harness
  */
 export function HarnessSubagentSettings({ providers, harnesses = [], choice, harnessName, disabled = false, onChange }: HarnessSubagentSettingsProps) {
   const eligible = subagentProviders(providers);
-  const eligibleHarnesses = harnesses.filter((item) => item.enabled && !item.hold && (item.localOnly || item.permitsSensitiveData));
+  const eligibleHarnesses = subagentHarnesses(harnesses);
   const childHarness = eligibleHarnesses.find((item) => item.id === choice.harnessId);
   const provider = eligible.find((item) => item.id === choice.providerId);
   const models = childHarness

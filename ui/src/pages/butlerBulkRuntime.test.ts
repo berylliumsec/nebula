@@ -5,7 +5,7 @@ import type { HarnessProfile, ProviderHealth } from "../api/types";
 import { applyBulkRuntime, bulkRuntimeTally, effortOptions, planBulkRuntime, runtimeCatalogNotice, undoPlans, type RuntimeCatalog } from "./butlerBulkRuntime";
 
 const catalog: RuntimeCatalog = {
-  providers: [{ id: "router", name: "OpenRouter", enabled: true, models: ["flash", "pro"], defaultModel: "flash" } as unknown as ProviderHealth],
+  providers: [{ id: "router", name: "OpenRouter", enabled: true, models: ["flash", "pro"], defaultModel: "flash", modelAllowlist: [], permitsSensitiveData: true } as unknown as ProviderHealth],
   harnesses: [{
     id: "claude", name: "Claude Code", enabled: true, models: ["opus"], defaultModel: "opus",
     modelOptions: [{ model: "opus", reasoningEfforts: [{ id: "low", label: "Low" }, { id: "high", label: "High" }], serviceTiers: [] }],
@@ -52,6 +52,48 @@ describe("planBulkRuntime", () => {
     expect(plans[0].effort).toEqual({ field: "reasoningEffort", value: "medium" });
     expect(plans[1].skip).toBe("opus has no medium effort");
     expect(effortOptions(catalog, { backend: "harness", profileId: "claude", model: "opus" })).toEqual(["low", "high"]);
+  });
+});
+
+describe("planBulkRuntime subagents", () => {
+  const harness = () => item("h", { backend: "harness", harnessProfileId: "claude", model: "opus" });
+
+  it("points every chat's subagents at one runtime with one effort, keeping each chat's own runtime", () => {
+    const plans = planBulkRuntime([item("p"), harness()], { subagents: { mode: "provider", profileId: "router", model: "pro" }, subagentEffort: "high" }, catalog);
+    expect(plans.map((plan) => [plan.to, plan.subagents])).toEqual([
+      [undefined, { allowSubagents: true, subagentProviderId: "router", subagentModel: "pro", subagentReasoningEffort: "high" }],
+      [undefined, { allowSubagents: true, subagentProviderId: "router", subagentModel: "pro", subagentReasoningEffort: "high" }],
+    ]);
+  });
+
+  it("offers the chat's own model only to provider chats and leaves effort to a harness subagent", () => {
+    const [provider, harnessChat] = planBulkRuntime([item("p"), harness()], { subagents: { mode: "same" } }, catalog);
+    expect(provider.subagents).toEqual({ allowSubagents: true, subagentProviderId: null, subagentHarnessProfileId: null, subagentModel: null });
+    expect(harnessChat.skip).toBe("A harness chat's subagents need their own runtime");
+    const [onHarness] = planBulkRuntime([item("p")], { subagents: { mode: "harness", profileId: "claude", model: "opus" }, subagentEffort: "high" }, catalog);
+    expect(onHarness.subagents).toEqual({ allowSubagents: true, subagentHarnessProfileId: "claude", subagentModel: "opus" });
+  });
+
+  it("still changes subagents where the chosen chat effort is unavailable", () => {
+    const [plan] = planBulkRuntime([harness()], { effort: "medium", subagents: { mode: "off" } }, catalog);
+    expect(plan.skip).toBeUndefined();
+    expect(plan.effort).toBeUndefined();
+    expect(plan.subagents).toEqual({ allowSubagents: false });
+  });
+
+  it("writes the subagent fields with the switch and Undo restores the chat's previous delegation", async () => {
+    const getChatSession = vi.fn(async () => ({
+      id: "p", revision: 2, backend: "provider", providerId: "router", model: "flash",
+      assistantConfig: { allowSubagents: true, subagentHarnessProfileId: "claude", subagentModel: "opus" },
+    }));
+    const updateChatAssistantConfig = vi.fn(async (id: string, revision: number) => ({ sessionId: id, revision: revision + 1, settings: {}, session: {} }));
+    const api = { getChatSession, updateChatAssistantConfig } as unknown as ApiClient;
+    const items = [item("p")];
+    const plans = planBulkRuntime(items, { subagents: { mode: "provider", profileId: "router", model: "pro" }, subagentEffort: null }, catalog);
+    const outcomes = await applyBulkRuntime(api, plans);
+    expect(updateChatAssistantConfig).toHaveBeenCalledWith("p", 2, { allowSubagents: true, subagentProviderId: "router", subagentModel: "pro", subagentReasoningEffort: null });
+    const [undo] = undoPlans(items, outcomes);
+    expect(undo.subagents).toEqual({ allowSubagents: true, subagentProviderId: null, subagentHarnessProfileId: "claude", subagentModel: "opus", subagentReasoningEffort: null });
   });
 });
 

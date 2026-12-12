@@ -599,6 +599,45 @@ async def test_choosing_current_runtime_withdraws_pending_switch(tmp_path, monke
         await env.close()
 
 
+async def test_runtime_only_switch_drops_choices_the_new_harness_cannot_use(
+    tmp_path, monkeypatch
+):
+    """Butler mode's bulk switch names only the runtime; old-runtime choices yield."""
+
+    _enable(monkeypatch)
+    env = await _env(tmp_path)
+    try:
+        session = await _provider_goal(env, subagents=False, mcp=False)
+        # Same-model delegation, plus a Codex cyber access the chat once had.
+        session = await env.store.update(
+            ChatSession,
+            session.id,
+            {
+                "metadata": {
+                    **session.metadata,
+                    "allow_subagents": True,
+                    "harness_runtime_options": {"cyber_access_program": "daybreakBlue"},
+                }
+            },
+            expected_revision=session.revision,
+        )
+        saved = await update_chat_assistant_config(
+            env.store,
+            session,
+            ChatAssistantConfigPatch(
+                backend=ChatBackend.HARNESS, profile_id="claude", model=HARNESS_MODEL
+            ),
+            expected_revision=session.revision,
+            workspace_resolver=lambda _: env.tmp_path,
+        )
+        config = await chat_assistant_config(env.store, saved)
+        assert config["backend"] == "harness"
+        assert config["harness_cyber_access_program"] == "automatic"
+        assert config["allow_subagents"] is False
+    finally:
+        await env.close()
+
+
 async def test_manual_choice_outside_policy_is_recorded_not_overwritten(
     tmp_path, monkeypatch
 ):

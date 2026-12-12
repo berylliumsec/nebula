@@ -1816,7 +1816,14 @@ press **Runtime** in the selection bar. The panel has four fields, and each
 starts at **Keep each**, so opening it changes nothing: **Runs on** (Provider
 or Harness, in either direction), **Agent** (the provider or harness profile),
 **Model** and **Effort**. Choosing Runs on asks for an agent and a model;
-Effort alone applies where each chat's model offers that level. The preview
+Effort alone applies where each chat's model offers that level. Three more
+fields, also starting at **Keep each**, set who the chats delegate to:
+**Subagents** (Off, On with the chat's own model for provider chats, or On
+with a listed provider or harness that may receive project data),
+**Subagent model**, and **Subagent effort** (Model chooses, or a fixed level;
+a harness subagent runs at its harness's own effort, so the field is
+disabled). A harness chat cannot share its model, so "chat's own model" skips
+it with that reason. The preview
 lists every chat as old → new with when it applies: **Now** for an idle chat,
 **After turn** for a chat whose turn is still running (Core keeps that switch
 pending until the turn ends). Chats that cannot switch are listed under **Not
@@ -1833,7 +1840,7 @@ step, and **Stop the rest** leaves the remaining chats unchanged. Afterwards a
 status line counts the result ("2 switched · 1 after its turn · 1 failed"):
 refused chats keep "Not switched:" with Core's reason and stay ticked, so
 **Retry** acts only on them, and **Undo** puts every switched or pending chat
-back on the runtime and effort it had. On a phone the panel opens as a bottom
+back on the runtime, effort and subagent settings it had. On a phone the panel opens as a bottom
 sheet with the preview collapsed. The settings assistant's **Change runtime of
 several goal chats** entry opens the board.
 

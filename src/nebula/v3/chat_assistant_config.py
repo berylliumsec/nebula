@@ -25,7 +25,7 @@ from .domain import (
 from .mcp import resolve_mcp_profiles
 from .native_hooks import discover_native_hooks, snapshot_native_hook
 from .providers import ReasoningEffort
-from .storage import NebulaStore
+from .storage import NebulaStore, NotFoundError
 
 if TYPE_CHECKING:
     from .chat import ChatRuntimeSwitchPreflight
@@ -312,6 +312,64 @@ async def validate_chat_assistant_selection(
         raise ValueError("agent messaging is available only to main chats")
 
 
+async def _drop_unfit_carried_choices(
+    store: NebulaStore,
+    current: dict[str, Any],
+    selected: dict[str, Any],
+    changes: dict[str, Any],
+) -> None:
+    """Reset choices carried from the old runtime that the new one cannot use.
+
+    A partial runtime change (Butler's bulk switch, goal routing) names only
+    the runtime, so the chat's harness options and its subagent setting from
+    the old runtime would otherwise be judged against the new one and refused.
+    Choices the request names are left for validation to judge.
+    """
+    if selected["backend"] != "harness" or not isinstance(selected["profile_id"], str):
+        return
+    try:
+        harness = await store.get(HarnessProfile, selected["profile_id"])
+    except NotFoundError:  # validation names the unknown harness
+        return
+    options = next(
+        (
+            item
+            for item in harness.capabilities.model_options
+            if item.model == selected["model"]
+        ),
+        None,
+    )
+    advertised: dict[str, set[str]] = {
+        "harness_reasoning_effort": {item.id for item in options.reasoning_efforts}
+        if options
+        else set(),
+        "harness_service_tier": {item.id for item in options.service_tiers}
+        if options
+        else set(),
+        "harness_mode": set(harness.capabilities.modes),
+    }
+    for key, values in advertised.items():
+        if key not in changes and selected[key] not in values:
+            selected[key] = None
+    programs = set(options.cyber_access_programs or []) if options else set()
+    if (
+        "harness_cyber_access_program" not in changes
+        and selected["harness_cyber_access_program"] not in programs
+    ):
+        selected["harness_cyber_access_program"] = "automatic"
+    # A harness cannot delegate to "its own model", so same-model delegation
+    # from a provider chat turns off unless the request names a runtime.
+    named = {"allow_subagents", "subagent_provider_id", "subagent_harness_profile_id"}
+    if (
+        current["backend"] == "provider"
+        and selected["allow_subagents"]
+        and not named & changes.keys()
+        and not selected["subagent_provider_id"]
+        and not selected["subagent_harness_profile_id"]
+    ):
+        selected["allow_subagents"] = False
+
+
 async def update_chat_assistant_config(
     store: NebulaStore,
     session: ChatSession,
@@ -388,6 +446,8 @@ async def update_chat_assistant_config(
         selected["subagent_provider_id"] = None
     if ("backend" in changes or "profile_id" in changes) and "model" not in changes:
         raise ValueError("choose a listed model when changing runtime")
+    if {"backend", "profile_id", "model"} & changes.keys():
+        await _drop_unfit_carried_choices(store, current, selected, changes)
     if (
         butler_delegates_by_default(session)
         and "allow_subagents" not in changes

@@ -21,7 +21,7 @@ const api = { getChatSession, updateChatAssistantConfig, request, requestIfChang
 const runtimes = vi.hoisted(() => ({
   status: { providers: { state: "ready" }, harnesses: { state: "ready" } } as Record<string, { state: string }>,
   retryResource: (() => undefined) as (resource: string) => unknown,
-  providers: [{ id: "router", name: "OpenRouter", enabled: true, models: ["flash", "pro"], defaultModel: "flash" }],
+  providers: [{ id: "router", name: "OpenRouter", enabled: true, models: ["flash", "pro"], defaultModel: "flash", modelAllowlist: [], permitsSensitiveData: true }],
   harnesses: [{ id: "claude", name: "Claude Code", enabled: true, models: ["opus"], defaultModel: "opus", modelOptions: [{ model: "opus", reasoningEfforts: [{ id: "low", label: "Low" }, { id: "high", label: "High" }], serviceTiers: [] }] }],
 }));
 vi.mock("../state/WorkspaceContext", () => ({
@@ -166,6 +166,22 @@ describe("bulk runtime change", () => {
     await userEvent.click(screen.getByRole("button", { name: "Undo" }));
     await waitFor(() => expect(screen.getByText(/^1 put back\./)).toBeVisible());
     expect(updateChatAssistantConfig).toHaveBeenCalledWith("Map services", 2, { harnessReasoningEffort: "high" });
+  });
+
+  it("switches the selected chats' subagent runtime and effort", async () => {
+    updateChatAssistantConfig.mockImplementation(async (id: string, revision: number) => ({ sessionId: id, revision: revision + 1, settings: {}, session: {} }));
+    mount();
+    const board = await screen.findByRole("region", { name: "Status board" });
+    await userEvent.click(await within(board).findByRole("checkbox", { name: "Select Map services" }));
+    await userEvent.click(within(board).getByRole("button", { name: "Runtime" }));
+    const panel = screen.getByRole("dialog", { name: "Change runtime" });
+    await userEvent.selectOptions(within(panel).getByRole("combobox", { name: "Subagents" }), "OpenRouter");
+    await userEvent.selectOptions(within(panel).getByRole("combobox", { name: "Subagent model" }), "pro");
+    await userEvent.selectOptions(within(panel).getByRole("combobox", { name: "Subagent effort" }), "High");
+    expect(within(panel).getByText(/Subagents on OpenRouter · pro · high effort/)).toBeVisible();
+    await userEvent.click(within(panel).getByRole("button", { name: "Switch 1 chat" }));
+    await waitFor(() => expect(screen.getByText(/^1 switched\./)).toBeVisible());
+    expect(updateChatAssistantConfig).toHaveBeenCalledWith("Map services", 2, { allowSubagents: true, subagentProviderId: "router", subagentModel: "pro", subagentReasoningEffort: "high" });
   });
 
   it("opens as a bottom sheet with a collapsed preview on a phone", async () => {
