@@ -1006,13 +1006,37 @@ export function ButlerModePage() {
     const timer = window.setTimeout(() => setHeldUndo(undefined), 15_000);
     return () => window.clearTimeout(timer);
   }, [heldUndo]);
+  // Priority the operator just chose, shown at once until the board reports it.
+  // Once Core accepts, the next board it sends is the authority either way.
+  const [pendingPriority, setPendingPriority] = useState<Record<string, boolean>>({});
+  const acceptedPriority = useRef(new Set<string>());
+  const showPending = (items: ButlerBoardItem[], high: boolean | undefined) => setPendingPriority((current) => {
+    const next = { ...current };
+    for (const item of items) { if (high === undefined) delete next[item.sessionId]; else next[item.sessionId] = high; }
+    return next;
+  });
+  useEffect(() => {
+    if (!board) return;
+    setPendingPriority((current) => {
+      const settled = Object.keys(current).filter((id) => acceptedPriority.current.has(id) || board.items.some((item) => item.sessionId === id && (item.priority === "high") === current[id]));
+      if (!settled.length) return current;
+      const next = { ...current };
+      for (const id of settled) { delete next[id]; acceptedPriority.current.delete(id); }
+      return next;
+    });
+  }, [board]);
+  const shown = (item: ButlerBoardItem): ButlerBoardItem => item.sessionId in pendingPriority ? { ...item, priority: pendingPriority[item.sessionId] ? "high" : undefined } : item;
   const setPriority = async (item: ButlerBoardItem, high: boolean) => {
     if (!api) return;
+    showPending([item], high);
+    acceptedPriority.current.delete(item.sessionId);
     try {
       await api.setChatSessionPriority(item.sessionId, { priority: high ? "high" : "normal" }, item.sessionRevision);
+      acceptedPriority.current.add(item.sessionId);
       setActionNote((current) => { const next = { ...current }; delete next[item.sessionId]; return next; });
     } catch (caught) {
       void logCaughtDiagnostic("interface.butler_mode.priority_failed", "Butler mode could not change a chat's priority.", caught, "butler_mode");
+      showPending([item], undefined);
       setActionNote((current) => ({ ...current, [item.sessionId]: `${caught instanceof Error ? caught.message : "Core could not change the priority."} Retry.` }));
     }
     refreshBoard();
@@ -1021,13 +1045,16 @@ export function ButlerModePage() {
   const setPriorityMany = async (items: ButlerBoardItem[], high: boolean) => {
     if (!api || priorityBusy) return;
     setPriorityBusy(true);
+    showPending(items, high);
     const failed: string[] = [];
     try {
       await Promise.all(items.map(async (item) => {
         try {
           await api.setChatSessionPriority(item.sessionId, { priority: high ? "high" : "normal" }, item.sessionRevision);
+          acceptedPriority.current.add(item.sessionId);
         } catch (caught) {
           failed.push(item.title);
+          showPending([item], undefined);
           void logCaughtDiagnostic("interface.butler_mode.priority_failed", "Butler mode could not change a chat's priority.", caught, "butler_mode");
         }
       }));
@@ -1467,9 +1494,9 @@ export function ButlerModePage() {
   const selectedHoldable = selectedItems.filter(isHoldable);
   const selectedHeld = selectedItems.filter((item) => Boolean(item.hold));
   const selectionBusy = coordinationBusy || selectingActive || Boolean(resumeRun) || holdBusy || Boolean(removeRun) || Boolean(runtimeRun) || priorityBusy;
-  const selectedNormal = selectedItems.filter((item) => item.priority !== "high");
+  const selectedNormal = selectedItems.filter((item) => shown(item).priority !== "high");
   const profileName = useCallback((kind: "provider" | "harness", id?: string) => id ? (kind === "harness" ? harnesses : providers).find((profile) => profile.id === id)?.name : undefined, [harnesses, providers]);
-  const card = (item: ButlerBoardItem) => <BoardCard key={item.sessionId} item={item} clock={clock} expanded={expanded === item.sessionId} approval={approval} deciding={deciding === item.sessionId} note={actionNote[item.sessionId]} onToggle={() => openBrief(item.sessionId)} onDecide={(decision) => void decide(item, decision)} onStop={() => void stopChat(item)} onAsk={() => askAbout(item)} asking={about.some((entry) => entry.sessionId === item.sessionId)} onOpen={() => openPopup(item.sessionId, item.title, item.project.id)} showProject={grouping !== "project"} selectable selected={selected.has(item.sessionId)} selectDisabled={selectionBusy} onSelect={() => toggleSelected(item)} onRelease={() => releaseItems([item])} onPriority={(high) => void setPriority(item, high)} releaseDisabled={holdBusy} profileName={profileName} />;
+  const card = (item: ButlerBoardItem) => <BoardCard key={item.sessionId} item={shown(item)} clock={clock} expanded={expanded === item.sessionId} approval={approval} deciding={deciding === item.sessionId} note={actionNote[item.sessionId]} onToggle={() => openBrief(item.sessionId)} onDecide={(decision) => void decide(item, decision)} onStop={() => void stopChat(item)} onAsk={() => askAbout(item)} asking={about.some((entry) => entry.sessionId === item.sessionId)} onOpen={() => openPopup(item.sessionId, item.title, item.project.id)} showProject={grouping !== "project"} selectable selected={selected.has(item.sessionId)} selectDisabled={selectionBusy} onSelect={() => toggleSelected(item)} onRelease={() => releaseItems([item])} onPriority={(high) => void setPriority(item, high)} releaseDisabled={holdBusy} profileName={profileName} />;
   const coordinationGroups = board?.coordinationGroups ?? [];
   const coordinated = new Set(coordinationGroups.flatMap((group) => group.members.map((member) => member.session_id)));
   const coordinatedSections = new Map(searchedItems.filter((item) => coordinated.has(item.sessionId))
