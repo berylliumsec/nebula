@@ -121,6 +121,23 @@ it("selects every available thread from the rail and clears them together", asyn
   expect(within(rail).queryByRole("group", { name: "Selected threads" })).toBeNull();
 });
 
+it("marks a thread Butler never answered as not answered, and says so when opened", async () => {
+  const items = [
+    { session_id: "refused", title: "what is the status of this goal?", project: bounty, state: "idle", answered: false, updated_at: "2026-11-20T10:00:00Z" },
+    { session_id: "done", title: "Which chats need me?", project: bounty, state: "idle", answered: true, updated_at: "2026-11-20T10:00:00Z" },
+  ];
+  requestIfChanged.mockImplementation(async (path: string) => path.startsWith("butler/threads")
+    ? { value: { items }, etag: '"threads"' }
+    : { value: poll, etag: '"board"' });
+  mount();
+  const rail = await screen.findByRole("navigation", { name: "Butler threads" });
+  const refused = within(rail).getByRole("button", { name: /what is the status of this goal\?/ });
+  expect(refused).toHaveTextContent("Not answered");
+  expect(within(rail).getByRole("button", { name: /Which chats need me\?/ })).toHaveTextContent("Answered");
+  await userEvent.click(refused);
+  expect(await screen.findByText("Butler never received this question. Ask it again below.")).toHaveAttribute("role", "status");
+});
+
 it("shows a goal a model refusal paused with its own badge and count", async () => {
   const refused = wire("Refused triage", research, "idle", "idle", "paused", "Model refusal (2): needs operator review");
   const reason = "Model refusal (category-a) on Model X in turn t1: needs operator review";

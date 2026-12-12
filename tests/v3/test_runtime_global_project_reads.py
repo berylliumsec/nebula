@@ -1502,3 +1502,50 @@ async def test_butler_check_ins_refreshes_after_linked_reply_is_saved(project_re
         "The main agent replied after this check closed. The check timed out."
     )
     assert after.json()["items"][0]["status"] == "uncertain"
+
+
+async def test_butler_threads_answered_only_when_butler_replied_last(project_reads):
+    from nebula.v3.domain import ChatMessage, ChatRole
+
+    store = project_reads.store
+    project = await store.create(Engagement(name="Bounty"))
+
+    async def thread(title, *roles, retract_last=False):
+        session = await store.create(
+            ChatSession(
+                engagement_id=project.id,
+                title=title,
+                provider_profile_id="provider",
+                model="model",
+                metadata={"control_assistant": True, "butler_thread": True},
+            )
+        )
+        for sequence, role in enumerate(roles, start=1):
+            retracted = retract_last and sequence == len(roles)
+            await store.create(
+                ChatMessage(
+                    engagement_id=project.id,
+                    session_id=session.id,
+                    sequence=sequence,
+                    role=role,
+                    content=f"{role} {sequence}",
+                    metadata={"retracted_at": "2026-12-01T00:00:00Z"} if retracted else {},
+                )
+            )
+        return session
+
+    user, assistant = ChatRole.USER, ChatRole.ASSISTANT
+    # Created, but its first turn was refused before the question was saved.
+    unstarted = await thread("what is the status of this goal?")
+    unanswered = await thread("Pause the fuzzers", user, assistant, user)
+    answered = await thread("Which chats need me?", user, assistant)
+    retracted = await thread("Edited answer", user, assistant, retract_last=True)
+
+    answer = await project_reads.client.get("/api/v1/butler/threads", headers=AUTH)
+    assert answer.status_code == 200, answer.text
+    items = {item["session_id"]: item for item in answer.json()["items"]}
+    assert {key: items[key]["state"] for key in items} == dict.fromkeys(items, "idle")
+    assert items[unstarted.id]["answered"] is False
+    assert items[unanswered.id]["answered"] is False
+    assert items[answered.id]["answered"] is True
+    assert items[retracted.id]["answered"] is False
