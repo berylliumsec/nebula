@@ -48,6 +48,12 @@
 .focused-workbench-heading small { color: var(--muted); font-size: var(--type-meta); }
 .sessions-page .workbench-full-screen-toggle,
 .sessions-page .session-toolbar-actions > .workbench-full-screen-toggle { display: inline-flex; padding-inline: 12px; gap: 7px; width: auto; min-height: 44px; flex: 0 0 auto; white-space: nowrap; }
+/* The labeled toggle also sits in the shell top bar's Workbench toolbar, outside
+   .sessions-page, whose 44px icon-button sizing clipped the label. Phones get the
+   toggle from the conversation header instead, so this toolbar copy stays collapsed there. */
+@media (min-width: 761px) {
+  .compact-workbench-toolbar .session-toolbar-actions > .workbench-full-screen-toggle { display: inline-flex; padding-inline: 12px; gap: 7px; width: auto; min-height: 44px; flex: 0 0 auto; white-space: nowrap; }
+}
 .workbench-full-screen-toggle kbd { padding: 1px 4px; color: var(--muted); border: 1px solid var(--border-soft); border-radius: 4px; }
 @media (max-width: 760px) {
   .sessions-page.full-screen > .focused-workbench-toolbar .session-toolbar-actions,
