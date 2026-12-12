@@ -1401,3 +1401,66 @@ async def test_session_activity_decodes_only_chats_with_unfinished_turns(
     ]
     # The poll lists every chat; it must not read and decode each chat record.
     assert session_rows == []
+
+
+async def test_butler_check_ins_refreshes_after_linked_reply_is_saved(project_reads):
+    from datetime import timedelta
+
+    from nebula.v3.domain import ButlerRecoveryCase, utc_now
+
+    store = project_reads.store
+    project = await store.create(Engagement(name="Build review"))
+    chat = await store.create(
+        ChatSession(
+            engagement_id=project.id, title="Build", provider_profile_id="provider", model="model"
+        )
+    )
+    turn = await store.create(
+        ChatTurn(
+            engagement_id=project.id, session_id=chat.id,
+            provider_profile_id="provider", model="model",
+        )
+    )
+    await store.create(
+        ButlerRecoveryCase(
+            engagement_id=project.id,
+            trigger="immediate",
+            signal="goal.blocked",
+            source_event_id="fixture-event",
+            source_event_sequence=1,
+            authority_revision=1,
+            status="uncertain",
+            summary="Build check",
+            outcome="The check timed out.",
+            finished_at=utc_now() - timedelta(seconds=1),
+            summary_post={"state": "queued", "reason": "summary_or_decision"},
+            dialogue_pending_turns=[
+                {"turn_id": turn.id, "project_id": project.id, "session_id": chat.id}
+            ],
+        )
+    )
+    client = project_reads.client
+    path = "/api/v1/butler/check-ins"
+    before = await client.get(path, headers=AUTH)
+    assert before.json()["items"][0]["outcome"] == "The check timed out."
+    headers = {**AUTH, "If-None-Match": before.headers["ETag"]}
+    assert (await client.get(path, headers=headers)).status_code == 304
+
+    reply = await store.create(
+        ChatMessage(
+            engagement_id=project.id, session_id=chat.id, role="assistant",
+            sequence=1, content="The build finished.",
+        )
+    )
+    await store.update(
+        ChatTurn,
+        turn.id,
+        {"status": ChatTurnStatus.COMPLETE, "final_message_id": reply.id},
+        expected_revision=turn.revision,
+    )
+    after = await client.get(path, headers=headers)
+    assert after.status_code == 200
+    assert after.json()["items"][0]["outcome"] == (
+        "The main agent replied after this check closed. The check timed out."
+    )
+    assert after.json()["items"][0]["status"] == "uncertain"

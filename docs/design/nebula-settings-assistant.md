@@ -1541,7 +1541,9 @@ Filters choose the project, **Last 24 hours**, **Last 7 days** (default) or
 **Last 30 days**, and results, each chip with its count. Clicking a row expands
 Butler's full reply with **Open check chat**, **Open** the chat the check was
 about, and **Ask Butler about this**, which starts the composer with that
-check. The tab badge counts Needs you check-ins from the last 24 hours, so an
+check. If the main agent saves its reply after a check closes, the expanded
+check shows that arrival alongside Core's original outcome. The tab badge
+counts Needs you check-ins from the last 24 hours, so an
 older backlog does not inflate it. Core
 serves the list from `GET /api/v1/butler/check-ins` (`project_id`, repeatable
 `status`, `days` of 1, 7 or 30, `offset`, `limit` up to 100); its `counts` ignore

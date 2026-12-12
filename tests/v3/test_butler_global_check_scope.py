@@ -515,7 +515,8 @@ async def test_scheduled_checklist_rejects_unknown_and_duplicate_goal_ids(nebula
     assert all(row["review"] is None for row in (await nebula.store.get(ButlerRecoveryCase, case.id)).goal_checklist)
 
 
-async def test_scheduled_check_completion_requires_recorded_goal_roster(nebula):
+@pytest.mark.parametrize("opening_packet", [False, True])
+async def test_scheduled_check_completion_requires_recorded_goal_roster(nebula, opening_packet):
     session = await nebula.store.create(
         ChatSession(
             engagement_id="anchor",
@@ -571,10 +572,23 @@ async def test_scheduled_check_completion_requires_recorded_goal_roster(nebula):
         await broker.execute(invocation, scope)
 
     butler = await nebula.capabilities()
-    first = await butler.invoke(
-        {"operation": "nebula.global.roster", "arguments": {"cursor": 0, "limit": 1}},
-        change=False,
-    )
+    if opening_packet:
+        actions = ButlerGlobalActions(
+            nebula.store, None, nebula.root, nebula.case.id, runtime_local=True
+        )
+        first = await actions.roster(cursor=0, limit=1)
+        agent = ButlerRecoveryAgent(
+            nebula.store, provider_factory=None, harness_runtime=None,
+            artifact_store=None, work=None, memory=None,
+        )
+        await agent._record_investigation_turn(
+            nebula.case.id, turn, roster_packet=json.dumps(first)
+        )
+    else:
+        first = await butler.invoke(
+            {"operation": "nebula.global.roster", "arguments": {"cursor": 0, "limit": 1}},
+            change=False,
+        )
     assert first["roster_page"]["next_cursor"] == 1
     assert missing_scheduled_roster_cursor(
         (await nebula.store.get(ButlerRecoveryCase, nebula.case.id)).steps

@@ -510,12 +510,19 @@ def missing_scheduled_roster_cursor(steps: list[dict[str, Any]]) -> int | None:
     """Return the first goal-roster page a scheduled check has not read."""
 
     pages: dict[int, dict[str, Any]] = {}
+    opening_page = None
     for step in steps:
-        if step.get("operation") != "nebula.global.roster" or step.get("status") != "applied":
-            continue
         page = step.get("roster_page")
-        if isinstance(page, dict) and type(page.get("cursor")) is int:
+        if not isinstance(page, dict) or type(page.get("cursor")) is not int:
+            continue
+        operation = step.get("operation")
+        status = step.get("status")
+        if operation == "nebula.global.roster" and status == "applied":
             pages[page["cursor"]] = page
+        elif operation == "scheduled_roster_packet" and status == "included" and page["cursor"] == 0:
+            opening_page = page
+    if opening_page is not None:
+        pages.setdefault(0, opening_page)
     cursor = 0
     total: int | None = None
     visited: set[int] = set()
@@ -1392,22 +1399,39 @@ class ButlerRecoveryAgent:
         )
         return session
 
-    async def _record_investigation_turn(self, case_id: str, turn: ChatTurn) -> None:
+    async def _record_investigation_turn(
+        self, case_id: str, turn: ChatTurn, *, roster_packet: str | None = None
+    ) -> None:
         current = await self.store.get(ButlerRecoveryCase, case_id)
         ids = list(current.investigation_turn_ids)
         if turn.id not in ids:
             ids.append(turn.id)
+        changes: dict[str, Any] = {
+            "investigation_turn_ids": ids,
+            "model_backend": turn.backend,
+            "model_profile_id": turn.provider_profile_id
+            or turn.request_snapshot.get("harness_profile_id"),
+            "model": turn.model,
+        }
+        if roster_packet is not None:
+            packet = json.loads(roster_packet)
+            if "roster_page" in packet:
+                changes["steps"] = [
+                    *current.steps,
+                    {
+                        "operation": "scheduled_roster_packet",
+                        "status": "included",
+                        "turn_id": turn.id,
+                        "roster_page": {
+                            **packet["roster_page"],
+                            "goals_shown": sum(
+                                len(row["goals"]) for row in packet["act_projects"]
+                            ),
+                        },
+                    },
+                ]
         await self.store.update(
-            ButlerRecoveryCase,
-            case_id,
-            {
-                "investigation_turn_ids": ids,
-                "model_backend": turn.backend,
-                "model_profile_id": turn.provider_profile_id
-                or turn.request_snapshot.get("harness_profile_id"),
-                "model": turn.model,
-            },
-            expected_revision=current.revision,
+            ButlerRecoveryCase, case_id, changes, expected_revision=current.revision
         )
 
     async def _scheduled_goal(self, case: ButlerRecoveryCase, session: ChatSession) -> ChatGoal:
@@ -1667,7 +1691,11 @@ class ButlerRecoveryAgent:
                     harness_reasoning_effort=config["harness_reasoning_effort"],
                     harness_cyber_access_program=config["harness_cyber_access_program"],
                 )
-                await self._record_investigation_turn(case.id, started)
+                await self._record_investigation_turn(
+                    case.id,
+                    started,
+                    roster_packet=packet if scheduled and prompt == packet else None,
+                )
                 await self._record_model_turn(
                     case.id, backend, runtime.id, model, harness_turn.id
                 )
@@ -1744,7 +1772,11 @@ class ButlerRecoveryAgent:
                 prepared_turn = prepared.turn
                 if prepared_turn is None:
                     raise ValueError("Background investigation requires a durable turn")
-                await self._record_investigation_turn(case.id, prepared_turn)
+                await self._record_investigation_turn(
+                    case.id,
+                    prepared_turn,
+                    roster_packet=packet if scheduled and prompt == packet else None,
+                )
                 await chat.start_provider_turn(prepared)
                 return prepared_turn, ""
 
