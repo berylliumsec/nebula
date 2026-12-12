@@ -232,11 +232,7 @@ def _invalidate_provider_verification(
         and candidate.provider_type == "openrouter"
         and any(
             old_options.get(key) != new_options.get(key)
-            for key in (
-                "openrouter_providers",
-                "openrouter_provider_order",
-                "openrouter_zdr",
-            )
+            for key in ("openrouter_providers", "openrouter_zdr")
         )
     )
     metadata = dict(candidate.metadata)
