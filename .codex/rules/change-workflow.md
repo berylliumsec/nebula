@@ -1,5 +1,13 @@
 # Branch, validation, and pull request workflow
 
+## Start from current main
+
+Run `git fetch origin` before designing, planning or answering a question about
+Nebula, and use `origin/main` as the source of truth (`git show
+origin/main:<path>`, or a worktree based on it). Never pull into a checkout that
+holds another task's branch or uncommitted changes. If the fetch fails, say the
+work or answer may be based on stale code.
+
 ## Isolate the change
 
 Start each implementation on a task-specific branch. Create a separate worktree

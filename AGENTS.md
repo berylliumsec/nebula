@@ -1,5 +1,14 @@
 # Nebula agent guidance
 
+**Sync with origin/main first.** Before designing anything (a mockup, plan,
+spec or code change) and before answering any question about Nebula's code,
+behaviour or docs, run `git fetch origin` and work from `origin/main`: read
+files with `git show origin/main:<path>`, or base a new worktree on it. A local
+checkout is often on another task's branch or behind main, and answers from it
+can describe code that has since changed. Do not pull into a checkout that has
+another task's branch or uncommitted work; fetch and read origin/main instead.
+If fetching fails, say that the answer is based on a possibly stale checkout.
+
 Read and follow these repository rules before working in Nebula:
 
 - [Branch, validation, and PR workflow](.codex/rules/change-workflow.md) for every change,
