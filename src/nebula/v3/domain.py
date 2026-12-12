@@ -4495,6 +4495,8 @@ class ButlerRecoveryCase(Entity):
     goal_checklist_projects: list[dict[str, Any]] = Field(default_factory=list)
     goal_checklist_started_at: datetime | None = None
     held_goal_count: int = Field(default=0, ge=0)
+    # Open main goals left out because the operator prioritized other goals.
+    unprioritized_goal_count: int = Field(default=0, ge=0)
     goal_checklist_exempted_ids: list[str] = Field(default_factory=list)
     model_backend: ChatBackend | None = None
     model_profile_id: str | None = Field(default=None, max_length=200)

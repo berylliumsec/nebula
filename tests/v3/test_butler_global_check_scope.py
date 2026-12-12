@@ -490,8 +490,32 @@ async def test_scheduled_checklist_excludes_held_goals_and_freezes_membership(ne
         "total": 1,
         "reviewed": 0,
         "held_excluded": 2,
+        "unprioritized_excluded": 0,
         "missing_goal_ids": [],
     }
+
+
+async def test_scheduled_checklist_covers_only_prioritized_goals(nebula):
+    from nebula.v3 import work_priority
+
+    session = nebula.chats["steered"]
+    await nebula.store.update(
+        ChatSession,
+        session.id,
+        {"metadata": {**session.metadata, "priority": "high"}},
+        expected_revision=session.revision,
+    )
+    work_priority.forget()
+    actions = ButlerGlobalActions(
+        nebula.store, nebula.work, nebula.root, nebula.case.id, runtime_local=True
+    )
+    page = await actions.roster_page({"cursor": 0, "limit": 100})
+    ids = [goal["goal_id"] for row in page["act_projects"] for goal in row["goals"]]
+    assert ids == [nebula.goals["steered"].id]
+    assert page["unprioritized_goals_excluded"] == 1
+    assert page["goal_coverage"]["unprioritized_excluded"] == 1
+    assert page["goal_coverage"]["missing_goal_ids"] == ids
+    assert page["act_project_count"] == 2
 
 
 async def test_scheduled_checklist_rejects_unknown_and_duplicate_goal_ids(nebula):

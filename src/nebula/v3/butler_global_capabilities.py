@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from .project_hold_gate import active_hold, held_detail
 from .butler_goal_checklist import VERDICTS, coverage, goal_is_held
+from . import work_priority
 from .async_utils import async_first
 
 import hashlib
@@ -370,6 +371,7 @@ class ButlerGlobalActions:
         entries: list[dict[str, Any]] = []
         project_rows: list[dict[str, Any]] = []
         held = 0
+        high_goal_ids: set[str] = set()
         with global_check_reads():
             projects, policies = await self._act_projects()
             for project in projects:
@@ -401,6 +403,10 @@ class ButlerGlobalActions:
                     if await goal_is_held(self.store, goal):
                         held += 1
                         continue
+                    if await work_priority.is_high(
+                        self.store, project.id, goal.session_id
+                    ):
+                        high_goal_ids.add(goal.id)
                     entries.append(
                         {
                             "goal_id": goal.id,
@@ -416,6 +422,12 @@ class ButlerGlobalActions:
                             "review": None,
                         }
                     )
+        # Once the operator prioritizes any goal (its chat, the chat it reports
+        # to, or its project), scheduled checks cover only prioritized goals.
+        unprioritized = 0
+        if high_goal_ids:
+            unprioritized = len(entries) - len(high_goal_ids)
+            entries = [item for item in entries if item["goal_id"] in high_goal_ids]
         return await self.store.update(
             ButlerRecoveryCase,
             case.id,
@@ -424,6 +436,7 @@ class ButlerGlobalActions:
                 "goal_checklist_projects": project_rows,
                 "goal_checklist_started_at": utc_now(),
                 "held_goal_count": held,
+                "unprioritized_goal_count": unprioritized,
             },
             expected_revision=case.revision,
         )
@@ -523,6 +536,7 @@ class ButlerGlobalActions:
             "act_projects": rows,
             "act_project_count": len(projects),
             "held_goals_excluded": case.held_goal_count,
+            "unprioritized_goals_excluded": case.unprioritized_goal_count,
             "goal_coverage": await coverage(self.store, case),
             "roster_page": {
                 "cursor": cursor,

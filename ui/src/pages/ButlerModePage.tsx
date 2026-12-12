@@ -1017,6 +1017,25 @@ export function ButlerModePage() {
     }
     refreshBoard();
   };
+  const [priorityBusy, setPriorityBusy] = useState(false);
+  const setPriorityMany = async (items: ButlerBoardItem[], high: boolean) => {
+    if (!api || priorityBusy) return;
+    setPriorityBusy(true);
+    const failed: string[] = [];
+    try {
+      await Promise.all(items.map(async (item) => {
+        try {
+          await api.setChatSessionPriority(item.sessionId, { priority: high ? "high" : "normal" }, item.sessionRevision);
+        } catch (caught) {
+          failed.push(item.title);
+          void logCaughtDiagnostic("interface.butler_mode.priority_failed", "Butler mode could not change a chat's priority.", caught, "butler_mode");
+        }
+      }));
+      setResumeSummary(failed.length
+        ? { text: `Priority not changed for ${failed.length} of ${items.length}: ${failed.slice(0, 3).join(", ")}${failed.length > 3 ? "…" : ""}. Retry.`, failed: true }
+        : { text: `${high ? "Marked" : "Cleared"} high priority for ${items.length.toLocaleString()} ${items.length === 1 ? "chat" : "chats"}.`, failed: false });
+    } finally { setPriorityBusy(false); refreshBoard(); }
+  };
   useEffect(() => {
     if (!selected.size && !selectingActive) return;
     const onKey = (event: globalThis.KeyboardEvent) => {
@@ -1447,7 +1466,8 @@ export function ButlerModePage() {
   const selectedResumable = selectedItems.filter(isResumableIdle);
   const selectedHoldable = selectedItems.filter(isHoldable);
   const selectedHeld = selectedItems.filter((item) => Boolean(item.hold));
-  const selectionBusy = coordinationBusy || selectingActive || Boolean(resumeRun) || holdBusy || Boolean(removeRun) || Boolean(runtimeRun);
+  const selectionBusy = coordinationBusy || selectingActive || Boolean(resumeRun) || holdBusy || Boolean(removeRun) || Boolean(runtimeRun) || priorityBusy;
+  const selectedNormal = selectedItems.filter((item) => item.priority !== "high");
   const profileName = useCallback((kind: "provider" | "harness", id?: string) => id ? (kind === "harness" ? harnesses : providers).find((profile) => profile.id === id)?.name : undefined, [harnesses, providers]);
   const card = (item: ButlerBoardItem) => <BoardCard key={item.sessionId} item={item} clock={clock} expanded={expanded === item.sessionId} approval={approval} deciding={deciding === item.sessionId} note={actionNote[item.sessionId]} onToggle={() => openBrief(item.sessionId)} onDecide={(decision) => void decide(item, decision)} onStop={() => void stopChat(item)} onAsk={() => askAbout(item)} asking={about.some((entry) => entry.sessionId === item.sessionId)} onOpen={() => openPopup(item.sessionId, item.title, item.project.id)} showProject={grouping !== "project"} selectable selected={selected.has(item.sessionId)} selectDisabled={selectionBusy} onSelect={() => toggleSelected(item)} onRelease={() => releaseItems([item])} onPriority={(high) => void setPriority(item, high)} releaseDisabled={holdBusy} profileName={profileName} />;
   const coordinationGroups = board?.coordinationGroups ?? [];
@@ -1705,6 +1725,9 @@ export function ButlerModePage() {
       {selectedHeld.length > 0 && <button type="button" className={selectedHeld.length === selectedItems.length ? styles.primary : styles.secondary} disabled={selectionBusy} onClick={() => releaseItems(selectedHeld)}>
         <Play size={13} aria-hidden="true" /> {`Release ${selectedHeld.length.toLocaleString()}`}
       </button>}
+      <button type="button" className={styles.secondary} disabled={selectionBusy} aria-pressed={selectedNormal.length === 0} title="High-priority goals are taken first, and Butler's check-ins cover only them" onClick={() => void setPriorityMany(selectedNormal.length ? selectedNormal : selectedItems, selectedNormal.length > 0)}>
+        <ChevronUp size={13} aria-hidden="true" /> {priorityBusy ? "Saving…" : selectedNormal.length ? `High priority ${selectedNormal.length.toLocaleString()}` : `Clear priority ${selectedItems.length.toLocaleString()}`}
+      </button>
       <button type="button" className={styles.secondary} disabled={selectionBusy} aria-expanded={runtimeOpen} aria-haspopup="dialog" data-active={runtimeOpen ? "true" : undefined} onClick={() => setRuntimeOpen((open) => !open)}>
         <Cpu size={13} aria-hidden="true" /> Runtime
       </button>
@@ -2268,6 +2291,7 @@ function BoardCard({ item, clock, expanded, approval, deciding, note, onToggle, 
       {note && !expanded && <span className={styles.cardNote} role="status" data-failed={note.startsWith("Not resumed") || note.startsWith("Not switched") ? "true" : undefined}>{note}</span>}
     </button>
     {held && <button type="button" className={styles.iconButton} disabled={releaseDisabled} aria-label={`Release ${item.title}`} title="Release" onClick={onRelease}><Play size={14} aria-hidden="true" /></button>}
+    <button type="button" className={styles.iconButton} data-priority={high ? "high" : undefined} aria-pressed={high} aria-label={`High priority: ${item.title}`} title={high ? "Clear high priority" : "High priority: taken first, and Butler's check-ins cover only high-priority goals"} onClick={() => onPriority(!high)}><ChevronUp size={14} aria-hidden="true" /></button>
     </div>
     {expanded && <div className={styles.cardDetail}>
       <p className={styles.cardMeta}><Timestamp value={item.updatedAt} prefix="Updated " /></p>
@@ -2287,7 +2311,6 @@ function BoardCard({ item, clock, expanded, approval, deciding, note, onToggle, 
       <div className={styles.actions}>
         <button type="button" className={styles.secondary} onClick={onOpen}>Open chat <ExternalLink size={13} aria-hidden="true" /></button>
         <AskButlerButton asking={asking} onClick={onAsk} />
-        <button type="button" className={styles.secondary} aria-pressed={high} onClick={() => onPriority(!high)}><ChevronUp size={13} aria-hidden="true" /> {high ? "Clear high priority" : "High priority"}</button>
         {item.state === "working" && item.turnId && <button type="button" className={styles.secondary} onClick={onStop}>Stop</button>}
       </div>
     </div>}

@@ -1856,10 +1856,19 @@ children inherit their chat's priority; forks start at normal priority.
 Nothing already running is interrupted and no capacity is set aside, so
 normal work runs at full speed when nothing high-priority is waiting. Blue
 chevrons mark high-priority chats in the list and on Butler board cards, which
-list them first; a card's expanded actions toggle **High priority**. Butler
-sets priority when asked (`nebula.work.set_priority`) and reviews
-high-priority chats first; the operator does not need to tell Butler which
-chats matter.
+list them first. Each board card has an always-visible chevron button that
+toggles **High priority** without expanding the card, and with cards selected
+the selection bar's **High priority N** raises the selected normal chats (or
+**Clear priority N** when all are already high). Butler sets priority when
+asked (`nebula.work.set_priority`) and reviews high-priority chats first; the
+operator does not need to tell Butler which chats matter.
+
+Priority also focuses Butler's scheduled check-ins. Once any open goal is high
+priority (its chat, the chat it reports to, or its project is marked), each
+scheduled check covers only high-priority goals; the rest are left alone and
+the check-in's goal coverage shows "N not high priority, skipped". With no
+high-priority goal, check-ins cover every open goal as before. Checks fired by
+a failure or blocker still run for any goal.
 
 ### Filtering the Butler board by stage
 

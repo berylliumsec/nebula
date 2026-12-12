@@ -55,5 +55,6 @@ async def coverage(store: NebulaStore, case: ButlerRecoveryCase) -> dict[str, An
         "total": len(case.goal_checklist),
         "reviewed": sum(item.get("review") is not None for item in case.goal_checklist),
         "held_excluded": case.held_goal_count + len(exempted),
+        "unprioritized_excluded": case.unprioritized_goal_count,
         "missing_goal_ids": missing,
     }

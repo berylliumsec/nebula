@@ -220,6 +220,7 @@ function CheckInCoverage({ coverage, onOpenChat }: { coverage: ButlerGoalCoverag
       {hasRoster ? `${roster.length} ${roster.length === 1 ? "project" : "projects"} on roster · ` : "Goal coverage: "}
       {coverage.reviewed} of {coverage.total} {hasRoster ? "goals assessed" : "assessed"}
       {coverage.heldExcluded ? ` · ${coverage.heldExcluded} held excluded` : ""}
+      {coverage.unprioritizedExcluded ? ` · ${coverage.unprioritizedExcluded} not high priority, skipped` : ""}
       {coverage.missingGoalIds.length ? ` · ${coverage.missingGoalIds.length} missing` : ""}
     </p>
     {withGoals.map(({ id, name, goals }) => (

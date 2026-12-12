@@ -286,6 +286,7 @@ def butler_checkins_router(store: NebulaStore) -> APIRouter:
                             "total": len(checklist),
                             "reviewed": sum(row.get("review") is not None for row in checklist),
                             "held_excluded": item.held_goal_count + len(exempted),
+                            "unprioritized_excluded": item.unprioritized_goal_count,
                             "missing_goal_ids": [
                                 row["goal_id"] for row in checklist
                                 if row.get("review") is None and row["goal_id"] not in exempted
