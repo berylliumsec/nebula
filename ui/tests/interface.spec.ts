@@ -1000,6 +1000,19 @@ test("stabilization Workbench keeps Automate task clear at a crowded desktop wid
   expect(navRight!.x + navRight!.width).toBeLessThanOrEqual(toolsLeft!.x + 1);
 });
 
+test("Workbench top bar Full screen toggle fits its label", async ({ page }, testInfo) => {
+  test.skip(!["desktop", "compact"].includes(testInfo.project.name), "The top-bar toggle is collapsed at phone width.");
+  await page.goto("/?view=chat");
+  const toggle = page.getByRole("toolbar", { name: "Workbench controls" }).getByRole("button", { name: "Full screen", exact: true });
+  await expect(toggle).toBeVisible();
+  const fit = await toggle.evaluate(button => {
+    const label = button.querySelector("span")!.getBoundingClientRect();
+    const box = button.getBoundingClientRect();
+    return { labelInside: label.width > 0 && label.left >= box.left && label.right <= box.right, overflow: button.scrollWidth - button.clientWidth };
+  });
+  expect(fit).toEqual({ labelInside: true, overflow: 0 });
+});
+
 test("stabilization Coding keeps Save and reviewed actions discoverable", async ({ page }) => {
   await page.goto("/?view=code");
   await expect(page.locator(".code-editor-panel")).toBeVisible();
