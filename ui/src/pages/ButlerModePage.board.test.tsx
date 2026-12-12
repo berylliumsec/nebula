@@ -18,7 +18,7 @@ const setChatSessionArchived = vi.fn();
 const request = vi.fn();
 const api = { request, requestIfChanged, writeChatGoal, getChatGoal, listChatMessages, getPendingChatTurn, setChatSessionPriority, setChatSessionArchived, projectHolds: { holdChats, releaseChats } };
 vi.mock("../state/WorkspaceContext", () => ({
-  useWorkspace: () => ({ api, coreState: "online", engagement: undefined, engagements: [], providers: [], harnesses: [], selectEngagement: vi.fn() }),
+  useWorkspace: () => ({ api, coreState: "online", engagement: undefined, engagements: [], providers: [], harnesses: [], resourceStatus: { providers: { state: "ready" }, harnesses: { state: "empty" } }, retryResource: vi.fn(), selectEngagement: vi.fn() }),
 }));
 vi.mock("../state/ButlerPanelBridge", () => ({ useButlerPanelBridge: () => null }));
 vi.mock("../components/DialogSystem", () => ({ useConfirmation: () => confirm }));

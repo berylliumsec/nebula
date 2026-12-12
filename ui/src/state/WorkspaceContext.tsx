@@ -347,10 +347,28 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
             providers: {state: "loading"},
             harnesses: {state: "loading"},
           }));
+          // Publish the runtime profiles as soon as their own reads end: a
+          // slow catalog read below must not leave every runtime picker empty.
           const runtimeProfiles = Promise.allSettled([
             nextApi.listProviders(controller.signal),
             nextApi.listHarnesses(controller.signal),
-          ]);
+          ]).then(([providerResult, harnessResult]) => {
+            if (!active) return;
+            if (providerResult.status === "fulfilled") {
+              const items = providerResult.value.items;
+              setProviders((current) => providersWithDiscoveredModels(current, items));
+            } else {
+              setProviders([]);
+              loadErrors.push("model providers");
+            }
+            setHarnesses(harnessResult.status === "fulfilled" ? harnessResult.value : []);
+            if (harnessResult.status === "rejected") loadErrors.push("harnesses");
+            setResourceStatus((current) => ({
+              ...current,
+              providers: providerResult.status === "fulfilled" ? { state: providerResult.value.items.length ? "ready" : "empty" } : { state: "failed", error: providerResult.reason },
+              harnesses: harnessResult.status === "fulfilled" ? { state: harnessResult.value.length ? "ready" : "empty" } : { state: "failed", error: harnessResult.reason },
+            }));
+          });
           const otherCatalogs = Promise.allSettled([
             nextApi.listProviderCatalog(controller.signal),
             nextApi.listOperatorProfiles(controller.signal),
@@ -395,23 +413,8 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
           // project resolves. Runtime profiles continue loading for the composer.
           if (openSavedChat) setEngagement(nextEngagement);
 
-          const [providerResult, harnessResult] = await runtimeProfiles;
+          await runtimeProfiles;
           if (!active) return;
-          if (providerResult.status === "fulfilled") {
-            const items = providerResult.value.items;
-            setProviders((current) => providersWithDiscoveredModels(current, items));
-          } else {
-            setProviders([]);
-            loadErrors.push("model providers");
-          }
-          setHarnesses(harnessResult.status === "fulfilled" ? harnessResult.value : []);
-          if (harnessResult.status === "rejected") loadErrors.push("harnesses");
-
-          setResourceStatus((current) => ({
-            ...current,
-            providers: providerResult.status === "fulfilled" ? { state: providerResult.value.items.length ? "ready" : "empty" } : { state: "failed", error: providerResult.reason },
-            harnesses: harnessResult.status === "fulfilled" ? { state: harnessResult.value.length ? "ready" : "empty" } : { state: "failed", error: harnessResult.reason },
-          }));
 
           const [catalogResult, operatorResult, setupResult, libraryResult] = await otherCatalogs;
           if (!active) return;

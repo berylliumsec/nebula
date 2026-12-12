@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, Info, X } from "lucide-react";
+import { ChevronDown, ChevronRight, Info, RefreshCw, X } from "lucide-react";
 import type { ButlerBoardItem } from "../api/butlerBoard";
 import type { ProviderHealth } from "../api/types";
 import {
@@ -7,11 +7,13 @@ import {
   enabledHarnesses,
   enabledProviders,
   planBulkRuntime,
+  runtimeCatalogNotice,
   runtimeLabel,
   type BulkRuntimePlan,
   type BulkRuntimeTarget,
   type RuntimeCatalog,
   type RuntimeKind,
+  type RuntimeListState,
 } from "./butlerBulkRuntime";
 import pageStyles from "./ButlerModePage.module.css";
 import styles from "./ButlerRuntimePanel.module.css";
@@ -27,8 +29,11 @@ function effortLabel(value: string): string {
  * profile, the model and the effort. Every field starts at "Keep each", and
  * the preview shows what each chat moves to and when.
  */
-export function ButlerRuntimePanel({ catalog, items, compact, onClose, onApply }: {
+export function ButlerRuntimePanel({ catalog, catalogStatus, onRetryCatalog, items, compact, onClose, onApply }: {
   catalog: RuntimeCatalog;
+  catalogStatus: { providers: RuntimeListState; harnesses: RuntimeListState };
+  /** Reads the provider and harness lists again; settles when both reads end. */
+  onRetryCatalog: () => Promise<void>;
   items: ButlerBoardItem[];
   compact: boolean;
   onClose: () => void;
@@ -38,7 +43,12 @@ export function ButlerRuntimePanel({ catalog, items, compact, onClose, onApply }
   const [previewOpen, setPreviewOpen] = useState(!compact);
   const [skippedOpen, setSkippedOpen] = useState(true);
   const firstField = useRef<HTMLButtonElement>(null);
-  const loadError = catalog.providers.length || catalog.harnesses.length ? "" : "No provider or harness is set up yet. Add one in Settings.";
+  const notice = runtimeCatalogNotice(catalog, catalogStatus);
+  const [retrying, setRetrying] = useState(false);
+  const retry = () => {
+    setRetrying(true);
+    void onRetryCatalog().finally(() => setRetrying(false));
+  };
 
   useEffect(() => { firstField.current?.focus(); }, []);
   useEffect(() => {
@@ -101,8 +111,13 @@ export function ButlerRuntimePanel({ catalog, items, compact, onClose, onApply }
         <span className={pageStyles.muted}>{total} {total === 1 ? "chat" : "chats"} · {counts.harness} harness · {counts.provider} provider</span>
         <button type="button" className={pageStyles.iconButton} aria-label="Close" title="Close" onClick={onClose}><X size={15} aria-hidden="true" /></button>
       </div>
-      {loadError && <div className={pageStyles.error} role="alert">{loadError}</div>}
-      {!loadError && <>
+      {notice && <div className={notice.kind === "loading" ? styles.notice : pageStyles.error} role={notice.kind === "loading" ? "status" : "alert"}>
+        <span>{notice.message}</span>
+        {notice.kind !== "empty" && <button type="button" className={pageStyles.iconButton} aria-label="Retry loading providers and harnesses" title="Retry" disabled={retrying} onClick={retry}>
+          <RefreshCw size={14} aria-hidden="true" />
+        </button>}
+      </div>}
+      {!notice && <>
         <div className={styles.field}>
           <span className={styles.label} id="bulk-runtime-backend">Runs on</span>
           <div className={styles.segmented} role="radiogroup" aria-labelledby="bulk-runtime-backend">

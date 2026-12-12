@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { ApiClient } from "../api/client";
 import type { ButlerBoardItem } from "../api/butlerBoard";
 import type { HarnessProfile, ProviderHealth } from "../api/types";
-import { applyBulkRuntime, bulkRuntimeTally, effortOptions, planBulkRuntime, undoPlans, type RuntimeCatalog } from "./butlerBulkRuntime";
+import { applyBulkRuntime, bulkRuntimeTally, effortOptions, planBulkRuntime, runtimeCatalogNotice, undoPlans, type RuntimeCatalog } from "./butlerBulkRuntime";
 
 const catalog: RuntimeCatalog = {
   providers: [{ id: "router", name: "OpenRouter", enabled: true, models: ["flash", "pro"], defaultModel: "flash" } as unknown as ProviderHealth],
@@ -107,5 +107,15 @@ describe("applyBulkRuntime", () => {
     const plans = planBulkRuntime([item("a"), item("b"), item("c")], { backend: "provider", profileId: "router", model: "pro" }, catalog);
     const outcomes = await applyBulkRuntime(api, plans, undefined, () => stop, 1);
     expect(outcomes.map((outcome) => outcome.sessionId)).toEqual(["a"]);
+  });
+});
+
+describe("runtimeCatalogNotice", () => {
+  const none = { providers: [], harnesses: [] };
+  it("tells loading and failed reads apart from a Core with nothing set up", () => {
+    expect(runtimeCatalogNotice(none, { providers: "failed", harnesses: "ready" })?.kind).toBe("failed");
+    expect(runtimeCatalogNotice(none, { providers: "loading", harnesses: "empty" })?.kind).toBe("loading");
+    expect(runtimeCatalogNotice(none, { providers: "empty", harnesses: "empty" })?.message).toMatch(/set up yet/);
+    expect(runtimeCatalogNotice({ providers: [{} as ProviderHealth], harnesses: [] }, { providers: "ready", harnesses: "failed" })).toBeUndefined();
   });
 });

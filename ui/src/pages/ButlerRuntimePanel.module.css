@@ -39,6 +39,9 @@
 .head h2 { margin: 0; font-size: var(--type-title, 16px); font-weight: var(--weight-semibold); }
 .head > button { margin-left: auto; }
 
+.notice { display: flex; align-items: center; gap: 8px 12px; padding: 8px 12px; border-radius: var(--radius-control); background: var(--surface-muted); color: var(--muted); font-size: var(--type-secondary); }
+.notice > span { flex: 1 1 auto; }
+
 .field { display: flex; align-items: center; gap: 12px; }
 .panel[data-compact="true"] .field { flex-direction: column; align-items: stretch; gap: 6px; }
 .label { flex: none; width: 70px; color: var(--muted); font-size: var(--type-secondary); }

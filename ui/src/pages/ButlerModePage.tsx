@@ -143,7 +143,7 @@ function ButlerNotes({ projectId, compact }: { projectId: string; compact: boole
  * board is grouped.
  */
 export function ButlerModePage() {
-  const { api, coreState, engagement, engagements, providers, harnesses, selectEngagement, reconnect } = useWorkspace();
+  const { api, coreState, engagement, engagements, providers, harnesses, resourceStatus, retryResource, selectEngagement, reconnect } = useWorkspace();
   const bridge = useButlerPanelBridge();
   const drafts = useOptionalWorkbenchDrafts();
   const butlerDrafts = drafts?.butlerDrafts ?? [];
@@ -805,6 +805,12 @@ export function ButlerModePage() {
     }
   };
   const runtimeCatalog = useMemo(() => ({ providers, harnesses }), [providers, harnesses]);
+  const runtimeCatalogStatus = { providers: resourceStatus.providers.state, harnesses: resourceStatus.harnesses.state };
+  // Read again whichever list is not loaded; the workspace records each failure.
+  const retryRuntimeCatalog = useCallback(async () => {
+    const lists = (["providers", "harnesses"] as const).filter((resource) => resourceStatus[resource].state !== "ready");
+    await Promise.allSettled(lists.map((resource) => retryResource(resource)));
+  }, [resourceStatus, retryResource]);
   // Switch the runtime one Core write per chat; each card keeps its own outcome.
   const runRuntime = async (plans: BulkRuntimePlan[], undo = false) => {
     if (!api || runtimeRun) return;
@@ -1697,7 +1703,7 @@ export function ButlerModePage() {
       <button type="button" className={styles.secondary} disabled={selectionBusy} aria-expanded={runtimeOpen} aria-haspopup="dialog" data-active={runtimeOpen ? "true" : undefined} onClick={() => setRuntimeOpen((open) => !open)}>
         <Cpu size={13} aria-hidden="true" /> Runtime
       </button>
-      {runtimeOpen && <ButlerRuntimePanel catalog={runtimeCatalog} items={selectedItems} compact={compact} onClose={() => setRuntimeOpen(false)} onApply={(plans) => void runRuntime(plans)} />}
+      {runtimeOpen && <ButlerRuntimePanel catalog={runtimeCatalog} catalogStatus={runtimeCatalogStatus} onRetryCatalog={retryRuntimeCatalog} items={selectedItems} compact={compact} onClose={() => setRuntimeOpen(false)} onApply={(plans) => void runRuntime(plans)} />}
       <button type="button" className={styles.secondary} disabled={selectionBusy} onClick={() => void removeChats(selectedItems, "archive")}>
         <Archive size={13} aria-hidden="true" /> {removeRun?.removal === "archive" ? `Archiving ${removeRun.done} of ${removeRun.total}…` : `Archive ${selectedItems.length.toLocaleString()}`}
       </button>
