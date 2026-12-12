@@ -210,6 +210,9 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
   const [engagements, setEngagements] = useState<EngagementSummary[]>([]);
   const [operatorProfiles, setOperatorProfiles] = useState<OperatorProfile[]>([]);
   const [engagement, setEngagement] = useState<EngagementSummary>();
+  // The selected project now, for reads that finish after the operator switched projects.
+  const selectedProjectIdRef = useRef<string | undefined>(undefined);
+  selectedProjectIdRef.current = engagement?.id;
   const [run, setRun] = useState<AgentRunSummary>();
   const [runs, setRuns] = useState<AgentRunSummary[]>([]);
   const [streamState, setStreamState] = useState<StreamState>("closed");
@@ -732,6 +735,10 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
     if (resource === "harnesses") { await refreshHarnesses(); return; }
     if (!api) throw new Error("Nebula Core must be available to retry this resource.");
     setResourceStatus((current) => ({ ...current, [resource]: { state: "loading" } }));
+    // A project collection read that finishes after the operator selected another
+    // project belongs to the previous project: keep it out of the new one.
+    const projectId = engagement?.id;
+    const switched = () => projectId !== undefined && selectedProjectIdRef.current !== projectId;
     try {
       let count = 1;
       if (resource === "projects") { const value = await api.listEngagements(); setEngagements(value.items); count = value.items.length; }
@@ -744,22 +751,25 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
         if (!engagement) throw new Error("Select a Project before retrying this resource.");
         if (resource === "activity") {
           const value = await api.listRuns(engagement.id);
+          if (switched()) return;
           setRuns(value.items);
           setRun(value.items.find((item) => item.id === selectedMissionIdRef.current) ?? value.items[value.items.length - 1]);
           count = value.items.length;
           // Reconnect the selected event stream without reloading project data.
           setStreamAttempt((value) => value + 1);
         }
-        else if (resource === "approvals") { const value = await api.listApprovals(engagement.id); setApprovals(value.items); count = value.items.length; }
-        else if (resource === "assets") { const value = await api.listAssets(engagement.id); setAssets(value.items); count = value.items.length; }
-        else if (resource === "findings") { const value = await api.listFindings(engagement.id); setFindings(value.items); count = value.items.length; }
-        else if (resource === "evidence") { const value = await api.listEvidence(engagement.id); setEvidenceState({ items: value.items, cursor: value.nextCursor }); count = value.items.length; }
-        else if (resource === "notes") { const value = await api.listObservations(engagement.id); setObservations(value.items); count = value.items.length; }
-        else if (resource === "sources") { const value = await api.listKnowledgeSources(engagement.id); setKnowledgeSources(value.items); count = value.items.length; }
-        else if (resource === "reports") { const value = await api.listReports(engagement.id); setReports(value.items); count = value.items.length; }
+        else if (resource === "approvals") { const value = await api.listApprovals(engagement.id); if (switched()) return; setApprovals(value.items); count = value.items.length; }
+        else if (resource === "assets") { const value = await api.listAssets(engagement.id); if (switched()) return; setAssets(value.items); count = value.items.length; }
+        else if (resource === "findings") { const value = await api.listFindings(engagement.id); if (switched()) return; setFindings(value.items); count = value.items.length; }
+        else if (resource === "evidence") { const value = await api.listEvidence(engagement.id); if (switched()) return; setEvidenceState({ items: value.items, cursor: value.nextCursor }); count = value.items.length; }
+        else if (resource === "notes") { const value = await api.listObservations(engagement.id); if (switched()) return; setObservations(value.items); count = value.items.length; }
+        else if (resource === "sources") { const value = await api.listKnowledgeSources(engagement.id); if (switched()) return; setKnowledgeSources(value.items); count = value.items.length; }
+        else if (resource === "reports") { const value = await api.listReports(engagement.id); if (switched()) return; setReports(value.items); count = value.items.length; }
       }
       setResourceStatus((current) => ({ ...current, [resource]: { state: count ? "ready" : "empty" } }));
     } catch (error) {
+      // diagnostic-expected: a read for a project the operator has left has nothing left to report.
+      if (switched()) return;
       // diagnostic-expected: the client recorded this read; the collection reads again when the project runtime answers.
       if (isProjectRuntimeUnavailable(error)) { awaitProjectRuntime(resource); return; }
       void logCaughtDiagnostic(`interface.workspace.resource_${resource}_retry_failed`, `The ${resource} resource could not be reloaded.`, error, "workspace_context");

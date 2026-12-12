@@ -87,6 +87,22 @@ export function currentSnapshotItem(items: SnapshotWorkItem[], sessionId?: strin
   return currentProjectWorkItem(items, sessionId);
 }
 
+/**
+ * The chat's newest check-in that belongs in this project's snapshot. A chat
+ * may check in on its own project or a project linked directly under it, so a
+ * check-in in any other project (a sibling linked project) is passed over for
+ * the chat's newest check-in in this project.
+ */
+async function snapshotLinkedUpdate(api: ApiClient, projectId: string, sessionId: string, signal?: AbortSignal): Promise<SnapshotWorkUpdate | undefined> {
+  const path = `work/updates?source_session_id=${encodeURIComponent(sessionId)}&limit=1`;
+  const [newest] = await api.request<SnapshotWorkUpdate[]>(path, { signal });
+  if (!newest || newest.engagement_id === projectId) return newest;
+  const owner = await api.request<{ parent_engagement_id?: string | null }>(`engagements/${encodeURIComponent(newest.engagement_id)}`, { signal });
+  if (owner.parent_engagement_id === projectId) return newest;
+  const [own] = await api.request<SnapshotWorkUpdate[]>(`${path}&engagement_id=${encodeURIComponent(projectId)}`, { signal });
+  return own;
+}
+
 export interface ProjectSnapshotPanelProps {
   projectId: string;
   /** The project's name, where the opener knows it and Workspace has another project selected (Butler mode). */
@@ -177,12 +193,12 @@ function FloatingProjectSnapshot({
     const sequence = ++workReadSequence.current;
     if (!api) { setWorkError("Core is unavailable."); setWorkLoading(false); return; }
     try {
-      const linked = sessionId ? await api.request<SnapshotWorkUpdate[]>(`work/updates?source_session_id=${encodeURIComponent(sessionId)}&limit=1`, { signal }) : [];
+      const linked = sessionId ? await snapshotLinkedUpdate(api, projectId, sessionId, signal) : undefined;
       let item: SnapshotWorkItem | undefined;
       let workProjectId = projectId;
-      if (linked[0]) {
-        workProjectId = linked[0].engagement_id;
-        item = await api.request<SnapshotWorkItem>(`engagements/${encodeURIComponent(workProjectId)}/work/${encodeURIComponent(linked[0].item_id)}`, { signal });
+      if (linked) {
+        workProjectId = linked.engagement_id;
+        item = await api.request<SnapshotWorkItem>(`engagements/${encodeURIComponent(workProjectId)}/work/${encodeURIComponent(linked.item_id)}`, { signal });
       } else {
         const items = await api.request<SnapshotWorkItem[]>(`engagements/${encodeURIComponent(projectId)}/work`, { signal });
         item = currentSnapshotItem(items, sessionId);
