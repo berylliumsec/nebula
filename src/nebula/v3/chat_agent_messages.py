@@ -108,9 +108,9 @@ async def resolve_agent_messaging_choice(
         return requested
     if session is not None:
         return session.metadata.get("allow_agent_messaging") is True
-    return (
-        await store.get(Engagement, engagement_id)
-    ).assistant_defaults.allow_agent_messaging
+    with store.database.read_only():
+        project = await store.get(Engagement, engagement_id)
+    return project.assistant_defaults.allow_agent_messaging
 
 
 class AgentMessageService:
@@ -205,18 +205,15 @@ class AgentMessageService:
         )
 
     async def pending(self, recipient_session_id: str) -> list[ChatAgentMessage]:
-        return sorted(
-            (
-                await self.store.find_entities(
-                    ChatAgentMessage,
-                    {
-                        "recipient_session_id": recipient_session_id,
-                        "status": ChatAgentMessageStatus.PENDING.value,
-                    },
-                )
-            ),
-            key=lambda item: (item.created_at, item.id),
-        )
+        with self.store.database.read_only():
+            messages = await self.store.find_entities(
+                ChatAgentMessage,
+                {
+                    "recipient_session_id": recipient_session_id,
+                    "status": ChatAgentMessageStatus.PENDING.value,
+                },
+            )
+        return sorted(messages, key=lambda item: (item.created_at, item.id))
 
     async def _mark_delivered(self, messages: Iterable[ChatAgentMessage]) -> None:
         for message in messages:

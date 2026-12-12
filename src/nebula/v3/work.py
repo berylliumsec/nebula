@@ -351,7 +351,8 @@ class WorkService:
         self.changes = work_change_feed(store)
 
     async def enabled(self, engagement_id: str) -> bool:
-        return (await self.store.get(Engagement, engagement_id)).work_enabled
+        with self.store.database.read_only():
+            return (await self.store.get(Engagement, engagement_id)).work_enabled
 
     async def active_agents(
         self, engagement_id: str | None = None, *, include_butler: bool = True

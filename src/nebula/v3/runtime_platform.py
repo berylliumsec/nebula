@@ -696,7 +696,8 @@ class RuntimePlatform:
         return with_butler_focus(components, name, workspace)
 
     async def workspace_for(self, engagement_id: str) -> Path:
-        engagement = await self.store.get(Engagement, engagement_id)
+        with self.store.database.read_only():
+            engagement = await self.store.get(Engagement, engagement_id)
         if engagement.workspace_path:
             workspace = (
                 Path(engagement.workspace_path).expanduser().resolve(strict=True)

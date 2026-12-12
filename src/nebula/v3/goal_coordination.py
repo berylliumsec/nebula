@@ -36,7 +36,8 @@ def group_for_session(
 async def coordination_enabled(store: NebulaStore, session: ChatSession | None) -> bool:
     if session is None:
         return False
-    project = await store.get(Engagement, session.engagement_id)
+    with store.database.read_only():
+        project = await store.get(Engagement, session.engagement_id)
     return group_for_session(project, session.id) is not None
 
 

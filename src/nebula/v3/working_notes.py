@@ -59,7 +59,8 @@ async def read_working_notes(
     store: NebulaStore, session_id: str
 ) -> ChatWorkingNotes | None:
     try:
-        return await store.get(ChatWorkingNotes, working_notes_id(session_id))
+        with store.database.read_only():
+            return await store.get(ChatWorkingNotes, working_notes_id(session_id))
     except (
         NotFoundError
     ):  # diagnostic-expected: the assistant has not written notes for this conversation

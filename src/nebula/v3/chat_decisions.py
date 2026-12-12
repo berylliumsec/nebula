@@ -13,6 +13,13 @@ from .storage import ConflictError
 
 
 async def decisions_for(store, session_id, project_id):
+    # Pure reads: off the runtime writer key, so a chat start or running turn
+    # does not queue behind the project's writes for them.
+    with store.database.read_only():
+        return await _decisions_for(store, session_id, project_id)
+
+
+async def _decisions_for(store, session_id, project_id):
     side_chat = bool(
         session_id
         and (await store.get(ChatSession, session_id)).metadata.get("side_chat") is True
