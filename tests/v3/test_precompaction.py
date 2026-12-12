@@ -422,3 +422,57 @@ async def test_a_turn_the_current_snapshot_still_serves_does_not_wait_for_the_ne
 
 
 pytestmark = pytest.mark.anyio
+
+
+async def test_a_goal_conversation_is_sized_as_its_trimmed_requests_send_it(tmp_path):
+    """Earlier goal answers are trimmed in requests, so they are sized trimmed.
+
+    Sized whole, a goal conversation would be compacted in the background
+    long before its requests reach the target.
+    """
+
+    store = NebulaStore(tmp_path / "precompaction.db")
+    engagement = await store.create(Engagement(id="eng-pre", name="Precompaction"))
+    profile = _profile(local=True)
+    profile.metadata["model_descriptors"] = [
+        {"id": "model-a", "context_window": 100_000, "max_output_tokens": 8_000}
+    ]
+    profile = await store.create(profile)
+    session = await store.create(
+        ChatSession(
+            id="session-pre",
+            engagement_id=engagement.id,
+            title="Precompaction",
+            provider_profile_id=profile.id,
+            model="model-a",
+        )
+    )
+    narration = " ".join(f"step-{index}" for index in range(1_500))
+    await store.create_many(
+        [
+            ChatMessage(
+                id=f"history-{sequence:02d}",
+                engagement_id=engagement.id,
+                session_id=session.id,
+                sequence=sequence,
+                role=ChatRole.USER if sequence % 2 else ChatRole.ASSISTANT,
+                content="Continue the goal."
+                if sequence % 2
+                else f"Turn {sequence}. {narration} Done.",
+            )
+            for sequence in range(1, 17)
+        ]
+    )
+    service = ChatService(
+        store, provider_factory=lambda _: ReportingProvider(profile.id)
+    )
+
+    _, plain = await service._precompaction_plan(
+        session.id, profile.id, "model-a", None
+    )
+    _, goal = await service._precompaction_plan(
+        session.id, profile.id, "model-a", "goal-pre"
+    )
+
+    assert plain != "below_threshold"
+    assert goal == "below_threshold"

@@ -59,6 +59,15 @@ rewrites the canonical transcript or turns a derived summary into evidence.
    `tool_output.read` (by artifact id) reads it from any later turn of the
    same conversation, never from another conversation. The operator's
    transcript shows B's text alone.
+   In a goal conversation, requests send only the latest three answers this
+   way. Each older answer keeps the first 600 and last 1,200 characters of its
+   narration (all of it when the narration is 2,500 characters or less). Its
+   tool activity is left out, and a bracketed note says what was omitted
+   (`_with_earlier_goal_answers_trimmed`). The trimmed form depends on the
+   answer alone, so it is the same bytes on every later request: each new turn
+   changes one older answer, and the prefix ahead of it stays cached. Request
+   sizing, including background pre-compaction, counts the trimmed form; the
+   compactor and retrieved excerpts read the whole stored answer.
 4. If the A/B/C history becomes too large, `_model_context` replaces its older
    portion in the request with a sourced snapshot's memory, carried as a
    labeled block at the start of the first message kept verbatim, and can add
