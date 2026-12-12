@@ -19,6 +19,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 import httpx
 
 from .deployment_protocol import IPC_PROTOCOL
+from .tls_context import shared_client_ssl_context
 
 RPC_PATH = "/internal/nebula-runtime/v1/call"
 MAX_RPC_BYTES = 2 * 1024**2
@@ -285,7 +286,10 @@ class RuntimeRpcClient:
             )
         self.endpoint, self.secret = endpoint, secret
         self.client = httpx.AsyncClient(
-            transport=transport or httpx.AsyncHTTPTransport(uds=endpoint[7:]),
+            transport=transport
+            or httpx.AsyncHTTPTransport(
+                uds=endpoint[7:], verify=shared_client_ssl_context()
+            ),
             base_url="http://nebula-runtime",
             timeout=30,
             trust_env=False,
