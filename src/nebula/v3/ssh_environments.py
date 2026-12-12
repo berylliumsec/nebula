@@ -309,6 +309,50 @@ def resolve_host(alias: str, path: Path | str | None = None) -> ResolvedSshHost:
     return parse_resolved_config(alias, completed.stdout)
 
 
+def _local_host_names() -> set[str]:
+    import socket
+
+    names = {"localhost", "localhost.localdomain", "::1", "0.0.0.0"}
+    hostname = socket.gethostname().strip().rstrip(".").casefold()
+    if hostname:
+        short = hostname.split(".", 1)[0]
+        # ``<name>.local`` is the machine's own mDNS name.
+        names |= {hostname, short, f"{short}.local"}
+    return names
+
+
+# Tool lists are rebuilt every turn; ``ssh -G`` runs at most once a minute per alias.
+_CORE_HOST_CACHE_SECONDS = 60.0
+_core_host_cache: dict[tuple[str, str], tuple[float, bool]] = {}
+
+
+def is_core_host(alias: str, path: Path | str | None = None) -> bool:
+    """Whether ``alias`` connects back to the machine Core runs on.
+
+    Compares the ``ssh -G`` HostName with this machine's own names and
+    loopback addresses, without a DNS lookup. Unknown counts as another host.
+    """
+
+    key = (alias, str(config_path(path)))
+    now = time.monotonic()
+    cached = _core_host_cache.get(key)
+    if cached is not None and now - cached[0] < _CORE_HOST_CACHE_SECONDS:
+        return cached[1]
+    try:
+        hostname = resolve_host(alias, path).hostname
+    except (
+        OSError,
+        ValueError,
+        subprocess.SubprocessError,
+    ):  # diagnostic-expected: an unresolvable alias is described as another host
+        result = False
+    else:
+        name = hostname.strip().rstrip(".").casefold()
+        result = name.startswith("127.") or name in _local_host_names()
+    _core_host_cache[key] = (now, result)
+    return result
+
+
 def _validate_alias(alias: str) -> None:
     if (
         not alias
@@ -446,6 +490,17 @@ def parse_probe_output(alias: str, output: str, latency_ms: int) -> SshProbeResu
     )
 
 
+# What a runner installed before SSH support (#1533) prints when Core calls its
+# ``client`` mode: the daemon's argparse usage error.
+_OUTDATED_RUNNER_MARKER = "the following arguments are required: --client-user"
+
+
+def is_outdated_runner_output(text: str) -> bool:
+    """Whether ``text`` is a pre-``client`` runner rejecting ``client`` mode."""
+
+    return _OUTDATED_RUNNER_MARKER in text
+
+
 def parse_memory_runner(value: str) -> tuple[str, str, int | None, str]:
     """The probe's memory-runner line as ``(status, detail, capacity, enforcement)``.
 
@@ -459,6 +514,15 @@ def parse_memory_runner(value: str) -> tuple[str, str, int | None, str]:
         return "", "", None, ""
     if value in {"missing", "unsupported"}:
         return value, "", None, ""
+    if is_outdated_runner_output(value):
+        return (
+            "stopped",
+            "Installed before SSH command support, so commands are held. "
+            "Install memory runner again to update it; that restarts the "
+            "runner and ends commands it is running.",
+            None,
+            "",
+        )
     try:
         reply = json.loads(value)
     except ValueError:  # diagnostic-expected: shown as the runner's state

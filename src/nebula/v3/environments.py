@@ -359,7 +359,7 @@ def ssh_tool_name(alias: str) -> str:
     return f"ssh.{stem}.run_command"
 
 
-def _describe(environment: SshEnvironment) -> str:
+def _describe(environment: SshEnvironment, *, core_host: bool = False) -> str:
     facts: list[str] = []
     probe = environment.last_probe
     if probe is not None and probe.status == "reachable":
@@ -381,6 +381,13 @@ def _describe(environment: SshEnvironment) -> str:
         "The command runs in /bin/sh on that machine, not in the Nebula workspace; "
         "files there are separate from the workspace.",
     ]
+    if core_host:
+        lines.append(
+            "This SSH host is the same machine as the Nebula host, where Nebula "
+            "Core runs. A run_command that runs directly on the Nebula host runs "
+            "here too, so an error from this tool means the SSH route failed, not "
+            "that the machine is down."
+        )
     if facts:
         lines.append("Host: " + "; ".join(facts) + ".")
     if environment.working_directory:
@@ -577,7 +584,10 @@ def build_ssh_tool_plugins(
             self.environment = environment
             self.spec = ToolSpec(
                 name=ssh_tool_name(environment.alias),
-                description=_describe(environment)[:10_000],
+                description=_describe(
+                    environment,
+                    core_host=ssh.is_core_host(environment.alias, config_path),
+                )[:10_000],
                 input_schema={
                     "type": "object",
                     "properties": {
