@@ -45,6 +45,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 from sqlalchemy.pool import AsyncAdaptedQueuePool
+from sqlalchemy.util.queue import AsyncAdaptedQueue, Empty
 from sqlalchemy.exc import (
     DBAPIError,
     DisconnectionError,
@@ -100,6 +101,28 @@ def _keep_psycopg_cancellation() -> None:
 
 
 _keep_psycopg_cancellation()
+
+
+class _CancelSafeQueue(AsyncAdaptedQueue):
+    """SQLAlchemy's async pool queue, waiting for a connection cancel-safely.
+
+    The stock queue waits with ``asyncio.wait_for``, which on Python 3.11 hands
+    a returned connection to a task cancelled in the same loop pass and drops
+    the cancellation. The task then runs on as if it had never been cancelled.
+    """
+
+    def get(self, block: bool = True, timeout: float | None = None) -> Any:
+        if not block or timeout is None:
+            return super().get(block, timeout)
+        try:
+            return self.await_(_cancel_safe_wait_for(self._queue.get(), timeout))
+        except TimeoutError as err:
+            raise Empty() from err
+
+
+class _CancelSafePool(AsyncAdaptedQueuePool):
+    _queue_class = _CancelSafeQueue
+
 
 CURRENT_SCHEMA_VERSION = 5
 SCRATCH_PROJECT_BOOTSTRAP_KEY = "scratch_project_v1"
@@ -1463,7 +1486,7 @@ class Database:
         options: dict[str, Any] = {"echo": self._echo, "pool_pre_ping": True}
         memory = self.url.startswith("sqlite") and self.url.endswith(":memory:")
         options.update(
-            poolclass=AsyncAdaptedQueuePool,
+            poolclass=_CancelSafePool,
             pool_size=1 if memory else size,
             max_overflow=0,
             pool_timeout=self._pool_settings.timeout if self._pool_settings else 30,
