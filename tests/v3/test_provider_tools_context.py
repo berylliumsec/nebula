@@ -148,8 +148,13 @@ def _section(request):
     the operator's message), so a duplicate shows up as two entries.
     """
 
-    directory = json.loads(request.instructions.split(SECTION_START)[1].split("\n")[0])[
+    groups = json.loads(request.instructions.split(SECTION_START)[1].split("\n")[0])[
         "deferred"
+    ]
+    directory = [
+        {"name": name, "source": group["source"], "purpose": purpose}
+        for group in groups
+        for name, purpose in group["tools"].items()
     ]
     loaded = []
     for message in request.messages:

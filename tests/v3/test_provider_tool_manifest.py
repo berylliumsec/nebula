@@ -19,6 +19,7 @@ from nebula.v3.providers import ModelMessage, ModelRequest, ModelToolResult
 from nebula.v3.provider_tool_manifest import (
     HINTS_START,
     LOADED_START,
+    SECTION_END,
     SECTION_START,
     ToolManifest,
     absent_candidates,
@@ -35,6 +36,7 @@ from nebula.v3.provider_tool_manifest import (
 )
 from nebula.v3.storage import ConflictError, NebulaStore
 from nebula.v3.tool_catalog import fingerprint
+from nebula.v3.tool_results import MCP_RESULT_NOTE
 from tests.v3.test_tool_suggestions import MCP_TOOL, _spec
 from tests.v3.test_execution_scope import execution as execution
 from tests.v3.test_runtime_coordination import location as location
@@ -80,9 +82,10 @@ def test_one_canonical_section_preserves_the_complete_definition():
     value = json.loads(once.instructions.split(SECTION_START)[1].split("\n")[0])
     assert value["deferred"] == [
         {
-            "name": MCP_TOOL,
-            "purpose": " ".join(description.split())[:120],
             "source": spec.source_id,
+            "tools": {
+                MCP_TOOL: " ".join(description.split())[:119].rsplit(" ", 1)[0] + "…"
+            },
         }
     ]
     assert '"input_schema"' not in once.instructions
@@ -92,6 +95,61 @@ def test_one_canonical_section_preserves_the_complete_definition():
     assert loaded["description"] == description
     assert loaded["input_schema"] == spec.input_schema
     assert spec.name not in {tool.name for tool in once.tools}
+
+
+def test_directory_groups_by_source_and_spends_purposes_on_tool_text():
+    note = " ".join(MCP_RESULT_NOTE.split())
+    specs = [
+        _spec(
+            "mcp.beta.write", "Write a record.\n" + MCP_RESULT_NOTE, source="mcp:beta"
+        ),
+        _spec(
+            "mcp.alpha.list",
+            "List items. " + "detail " * 40 + MCP_RESULT_NOTE,
+            source="mcp:alpha",
+        ),
+        _spec(
+            "mcp.alpha.read", "Read one item.\n\n" + MCP_RESULT_NOTE, source="mcp:alpha"
+        ),
+        # A description cut at its length cap can end inside the note.
+        _spec("mcp.beta.cut", "Cut short. " + note[:60], source="mcp:beta"),
+    ]
+    by_name = {spec.name: spec for spec in specs}
+    forward = reconcile(
+        ToolManifest(session_id="chat", project_id="project"),
+        by_name,
+        native=[],
+        deferred=list(by_name),
+    )
+    backward = reconcile(
+        ToolManifest(session_id="chat", project_id="project"),
+        dict(reversed(by_name.items())),
+        native=[],
+        deferred=list(reversed(by_name)),
+    )
+    text = render_tools(forward)
+    assert text == render_tools(backward) == render_tools(forward)
+    groups = json.loads(text.split(SECTION_START)[1].split(SECTION_END)[0])["deferred"]
+    assert groups == [
+        {
+            "source": "mcp:alpha",
+            "tools": {
+                "mcp.alpha.list": ("List items. " + "detail " * 40)[:119].rsplit(
+                    " ", 1
+                )[0]
+                + "…",
+                "mcp.alpha.read": "Read one item.",
+            },
+        },
+        {
+            "source": "mcp:beta",
+            "tools": {
+                "mcp.beta.cut": "Cut short.",
+                "mcp.beta.write": "Write a record.",
+            },
+        },
+    ]
+    assert text.count('"mcp:alpha"') == 1 and "nebula.tool-result" not in text
 
 
 def test_loading_a_schema_leaves_the_instructions_byte_identical():

@@ -3,6 +3,7 @@ from tests.v3.async_test_support import (
     close_database_handles as close_database_handles,
 )
 import asyncio
+import hashlib
 import json
 import stat
 from dataclasses import replace
@@ -34,7 +35,11 @@ from nebula.v3.tool_results import (
     ToolResultReceipt,
     ToolResultStatus,
 )
-from nebula.v3.tool_failures import FAILURE_SCHEMA, tool_failure
+from nebula.v3.tool_failures import (
+    FAILURE_SCHEMA,
+    tool_failure,
+    with_failed_result_receipt,
+)
 from nebula.v3.tools import (
     AnalysisTool,
     BudgetExhausted,
@@ -114,6 +119,34 @@ def test_failure_contract_keeps_exact_schema_in_private_diagnostic(tmp_path):
         assert "SHA-256 digest" in detail["original_failure"]
     finally:
         shutdown_diagnostics()
+
+
+def test_schema_is_repeated_only_for_failures_about_the_input():
+    spec = _spec().model_copy(
+        update={"name": "mutating.write", "risk_class": RiskClass.WORKSPACE_WRITE}
+    )
+    failed = with_failed_result_receipt(
+        tool_failure(
+            spec,
+            {"artifact_id": "receipt-id"},
+            RuntimeError("exit status 2"),
+            phase="after_execution",
+        ),
+        {"schema": "nebula.tool-result/v2", "tool_call_id": "call-1", "exit_code": 2},
+    )
+    assert failed["category"] == "execution_failed"
+    assert failed["effective_input_schema"] is None
+    assert failed["schema_truncated"] is False
+    assert failed["schema_reference"].startswith("mutating.write@")
+    assert "schema" not in failed["next_action"]
+    invalid = tool_failure(
+        spec,
+        {"artifact_id": 7},
+        InvalidToolArguments("artifact_id has the wrong type"),
+        phase="before_execution",
+    )
+    assert invalid["category"] == "invalid_arguments"
+    assert invalid["effective_input_schema"] == spec.input_schema
 
 
 @pytest.mark.parametrize(
@@ -591,9 +624,9 @@ async def test_mission_failed_receipt_reaches_next_request_with_uncertain_effect
     assert failure["retry_safe"] is False
     assert failure["result_receipt"]["tool_call_id"]
     assert failure["result_receipt"]["output_preview"][0]["text"] == "partial result"
-    assert (
-        failure["effective_input_schema"] == specialist.specs["nmap.tcp"].input_schema
-    )
+    # A timeout leaves nothing in the input to correct.
+    assert failure["effective_input_schema"] is None
+    assert failure["schema_reference"].startswith("nmap.tcp@")
 
 
 @pytest.mark.parametrize(
@@ -680,7 +713,12 @@ async def test_gateway_preserves_mcp_schema_and_name_on_denial():
     assert response["isError"] is True
     assert failure["schema"] == FAILURE_SCHEMA
     assert failure["tool"] == "mcp_abc_readFile"
-    assert failure["effective_input_schema"] == schema
+    # A denial leaves nothing in the input to correct: the MCP schema is named
+    # by its digest, not repeated.
+    assert failure["effective_input_schema"] is None
+    assert failure["schema_reference"].endswith(
+        hashlib.sha256(json.dumps(schema, sort_keys=True).encode()).hexdigest()
+    )
     assert failure["category"] == "permission_denied"
     assert failure["side_effects"] == "none"
     assert "private path" not in json.dumps(failure)
