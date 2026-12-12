@@ -38,6 +38,9 @@ from nebula.v3.domain import (
     PairedDeviceSession,
     ScopePolicy,
     WorkItem,
+    WorkKind,
+    WorkOutcome,
+    WorkStage,
     WorkUpdate,
     utc_now,
 )
@@ -62,7 +65,7 @@ from nebula.v3.runtime_work_batches import (
     _import_id,
 )
 from nebula.v3.storage import ConflictError, NebulaStore, NotFoundError
-from nebula.v3.work import WorkImportBatch, WorkProjectBatchUpdate
+from nebula.v3.work import WorkImportBatch, WorkProjectBatchUpdate, WorkService
 from tests.v3.test_deployment_lifecycle import manifest
 from tests.v3.test_runtime_coordination import location as location
 
@@ -341,6 +344,82 @@ async def test_batch_reimport_moves_source_stage_inside_project_fence(batch):
     assert (await page(batch, again))[1] == 200
     assert (await batch.store.get(WorkItem, item_id)).stage == "review"
     assert await batch.store.count(WorkItem) == 1
+
+
+async def test_import_into_subproject_uses_parent_work_schema(batch):
+    # A child project with no stages of its own inherits its parent's schema.
+    # The batch reads that parent while it applies the rules, and a key the
+    # inherited schema refuses fails the batch instead of holding it queued.
+    await WorkService(batch.store).set_stages(
+        "parent",
+        [
+            WorkStage(key="intake", label="Intake"),
+            WorkStage(key="review", label="Review"),
+        ],
+        kinds=[
+            WorkKind(key="track", label="Track"),
+            WorkKind(
+                key="option", label="Option", parent_kind="track", first_stage="review"
+            ),
+        ],
+        outcomes=[WorkOutcome(key="rejected", label="Rejected")],
+    )
+
+    def body(stage):
+        return {
+            "source": "inherit",
+            "projects": [
+                {
+                    "external_id": "child",
+                    "name": "Child",
+                    "parent_engagement_id": "parent",
+                    "items": [
+                        {
+                            "external_id": "track",
+                            "title": "Track",
+                            "kind": "track",
+                            "stage": "review",
+                        },
+                        {
+                            "external_id": "option",
+                            "title": "Option",
+                            "kind": "option",
+                            "stage": stage,
+                            "parent_external_id": "track",
+                            "outcome": "rejected",
+                            "outcome_reason": "Too slow.",
+                        },
+                    ],
+                }
+            ],
+        }
+
+    receipt = await accepted(batch, "POST", body("review"), key="inherit")
+    await batch.service.reconcile()
+    _, status, result = await page(batch, receipt)
+    assert status == 200, result
+    track_id, option_id = (item["item_id"] for item in result["projects"][0]["items"])
+    option = await batch.store.get(WorkItem, option_id)
+    assert (option.kind, option.status, option.outcome, option.parent_item_id) == (
+        "option",
+        "done",
+        "rejected",
+        track_id,
+    )
+    refused = await accepted(batch, "POST", body("draft"), key="refused")
+    await batch.service.reconcile()
+    response, status, _ = await page(batch, refused)
+    assert response.state == "failed" and status == 422
+    assert (await batch.store.get(WorkItem, option_id)).stage == "review"
+    async with batch.database.session() as session:
+        assert (
+            await session.scalar(
+                select(func.count())
+                .select_from(RuntimeWorkBatchProjectRow)
+                .where(RuntimeWorkBatchProjectRow.state == "barrier")
+            )
+            == 0
+        )
 
 
 async def test_multi_project_metadata_is_atomic_and_revision_checked(batch):
