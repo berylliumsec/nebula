@@ -111,6 +111,16 @@ def unavailable_detail(alias: str, reason: str = "") -> str:
     return f"{detail} ({reason})" if reason else detail
 
 
+def outdated_detail(alias: str) -> str:
+    return (
+        f"SSH host {alias} has a Nebula memory runner from before SSH command "
+        "support, so its commands are held. The runner may still be serving "
+        "local commands there. Use Install memory runner on this host in "
+        "Settings › SSH environments to update it; that restarts the runner "
+        "and ends commands it is running."
+    )
+
+
 def install_script() -> str:
     """A ``/bin/sh`` script that installs and starts the runner for the login user.
 
@@ -471,6 +481,8 @@ class SshMemoryRunner:
         if refused is not None:
             raise HostRunnerError(*refused)
         lines = [line for line in stdout.splitlines() if line.strip()]
+        if process.returncode != 0 and ssh.is_outdated_runner_output(error_text):
+            raise HostRunnerError("unavailable", outdated_detail(self.alias))
         if process.returncode != 0 or not lines:
             raise HostRunnerError(
                 "unavailable",

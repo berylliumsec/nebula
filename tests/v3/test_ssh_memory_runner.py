@@ -22,7 +22,6 @@ from nebula.v3.host_memory_client import HostRunnerError, host_group_id
 from nebula.v3.memory_budget import MemoryBudgetService
 from nebula.v3.memory_policy import (
     GIB,
-    MIB,
     MemoryAdministratorLimits,
     MemoryBudgetUpdate,
     MemoryEnforcementUnavailable,
@@ -464,3 +463,55 @@ async def test_real_unknown_group_is_refused_without_running(budgets):
     with pytest.raises(HostRunnerError) as caught:
         await runner.run("never-created", "echo should-not-run", timeout_seconds=10)
     assert caught.value.code == "absent"
+
+
+OUTDATED_RUNNER_STDERR = (
+    "usage: host_memory_runner.py [-h] --client-user CLIENT_USER [--socket SOCKET]\n"
+    "host_memory_runner.py: error: the following arguments are required: "
+    "--client-user"
+)
+
+
+async def test_runner_installed_before_ssh_support_is_named_as_outdated(monkeypatch):
+    runner = SshMemoryRunner("lab-a")
+
+    async def argv(**_kwargs):
+        script = f"printf '%s\\n' {OUTDATED_RUNNER_STDERR!r} >&2; exit 2"
+        return ["/bin/sh", "-c", script]
+
+    monkeypatch.setattr(runner, "_argv", argv)
+    healthy, detail = await runner.available()
+    assert not healthy
+    assert "from before SSH command support" in detail
+    assert "no running" not in detail
+    status, probe_detail, _, _ = parse_memory_runner(
+        OUTDATED_RUNNER_STDERR.splitlines()[-1]
+    )
+    assert status == "stopped" and "before SSH command support" in probe_detail
+
+
+def test_ssh_tool_says_when_its_host_is_the_core_machine(monkeypatch):
+    import socket
+
+    from nebula.v3 import ssh_environments as ssh
+
+    short = socket.gethostname().split(".", 1)[0]
+    hostnames = {"self": f"{short}.local", "lab-a": "lab-a.example.net"}
+    monkeypatch.setattr(ssh, "_core_host_cache", {})
+    monkeypatch.setattr(
+        ssh,
+        "resolve_host",
+        lambda alias, _path=None: SimpleNamespace(hostname=hostnames[alias]),
+    )
+    plugins = environments.build_ssh_tool_plugins(
+        tuple(
+            SshEnvironment(id=f"ssh:{alias}", alias=alias, enabled=True)
+            for alias in ("self", "lab-a")
+        )
+    )
+    own, other = (plugin.spec.description for plugin in plugins)
+    assert "same machine as the Nebula host" in own
+    assert own.splitlines()[0].startswith(
+        "Run a shell command on the operator's machine"
+    )
+    assert "same machine as the Nebula host" not in other
