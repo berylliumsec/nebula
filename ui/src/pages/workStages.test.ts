@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { NO_STAGE_KEY, OTHER_STAGE_KEY, chatStageDescription, chatStageName, chatStageState, effectiveStages, hasStageGap, parseChatWorkStage, stageCells, stageColumns, stageKeyFor, stageRollup, type StagedItem } from "./workStages";
+import { NO_STAGE_KEY, OTHER_STAGE_KEY, chatStageDescription, chatStageName, chatStageState, effectiveStages, hasStageGap, parseChatWorkStage, stageCells, stageColumns, stageKeyFor, stageRollup, stagesForKind, type StagedItem } from "./workStages";
 
 const stages = [
   { key: "draft", label: "Draft", flagWhenEmpty: true },
@@ -101,5 +101,14 @@ describe("a chat's project Work stage", () => {
     const stage = parseChatWorkStage(wire)!;
     expect(chatStageName(stage)).toBe("Work stage Validation, blocked");
     expect(chatStageDescription(stage)).toBe("Work stage Validation: Validate crash, blocked");
+  });
+});
+
+describe("stagesForKind", () => {
+  const stages = ["a", "b", "c", "d"].map((key) => ({ key, label: key.toUpperCase(), flagWhenEmpty: false }));
+  it("keeps a kind to its stage range and leaves open ends unbounded", () => {
+    expect(stagesForKind(stages, { key: "k", label: "K", firstStage: "b", lastStage: "c" }).map((stage) => stage.key)).toEqual(["b", "c"]);
+    expect(stagesForKind(stages, { key: "k", label: "K", firstStage: "c" }).map((stage) => stage.key)).toEqual(["c", "d"]);
+    expect(stagesForKind(stages, undefined)).toHaveLength(4);
   });
 });

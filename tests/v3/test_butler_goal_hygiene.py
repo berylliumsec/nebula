@@ -576,6 +576,40 @@ async def test_real_control_assistant_work_nulls_budgets_and_creates_item(tmp_pa
     assert created[0]["item_id"] == item.id
 
 
+async def test_hygiene_uses_the_first_stage_when_the_schema_lacks_the_default(
+    tmp_path,
+):
+    from nebula.v3.api import create_app
+    from nebula.v3.artifacts import ArtifactStore
+    from nebula.v3.domain import WorkStage
+    from nebula.v3.runtime_platform import RuntimePlatform
+    from nebula.v3.work import WorkService
+
+    store = NebulaStore(tmp_path / "core.db")
+    artifacts = ArtifactStore(tmp_path / "artifacts")
+    runtime = RuntimePlatform(
+        store=store, artifact_store=artifacts, data_root=tmp_path / "runtime"
+    )
+    app = create_app(
+        store, auth_token="test-token", artifact_store=artifacts, tool_platform=runtime
+    )
+    project, profile = await _project(store)
+    await WorkService(store).set_stages(
+        project.id,
+        [WorkStage(key="intake", label="Intake"), WorkStage(key="build", label="Build")],
+    )
+    goal = await _goal(store, project, profile, status=ChatGoalStatus.RUNNING)
+    result = await run_hygiene_tick(
+        store, app.state.control_assistant_work, _policy(tmp_path, [project.id])
+    )
+    assert result["errors"] == [], result
+    (item,) = await store.find_entities(
+        WorkItem, {"assignee_session_id": goal.session_id}, engagement_id=project.id
+    )
+    # "triage" is not one of this project's stages, so Core would refuse it.
+    assert item.stage == "intake"
+
+
 def test_a_recoverable_refusal_block_is_not_resumed_blindly():
     goal = ChatGoal(
         id="goal-rr",

@@ -3,13 +3,13 @@ import { ArrowLeft, ArrowRight, ChevronDown, ChevronRight, CircleAlert, Clock3, 
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { ApiError } from "../api/client";
 import { readWhenProjectReady } from "../api/projectRuntime";
-import type { ChatSessionActivity, WorkStage } from "../api/types";
+import type { ChatSessionActivity, WorkKind, WorkOutcome, WorkStage } from "../api/types";
 import { logCaughtDiagnostic } from "../diagnostics";
 import { projectRoot, projectSurface, resourcePath } from "../resourceRoutes";
 import { useWorkspace } from "../state/WorkspaceContext";
 import { useOptionalChrome } from "../state/ChromeContext";
 import { WorkStageEditor } from "./WorkStageEditor";
-import { effectiveStages, hasStageGap, stageCells, stageColumns, stageRollup, type StageCell, type StageRollupCell } from "./workStages";
+import { NO_STAGE_KEY, OTHER_STAGE_KEY, effectiveSchema, effectiveStages, hasStageGap, stageCells, stageColumns, stageRollup, stagesForKind, type StageCell, type StageRollupCell } from "./workStages";
 import "./WorkPage.css";
 
 type Status = "backlog" | "ready" | "in_progress" | "blocked" | "review" | "done";
@@ -19,7 +19,16 @@ type WorkItem = {
   status: Status; priority: Priority; assignee_session_id: string | null;
   source_kind: "chat" | "mission" | "manual" | "import"; source_id: string | null;
   stage?: string | null;
+  /** Operator-defined schema fields; absent when unused. */
+  kind?: string | null; parent_item_id?: string | null;
+  outcome?: string | null; outcome_reason?: string | null;
   created_at: string; updated_at: string; last_update_at: string | null; revision: number;
+};
+/** Core's derived project stage: the most advanced stage any open item holds. */
+type ProjectStageRollup = {
+  engagement_id: string; stage: string | null; finished: boolean;
+  open_items: number; closed_items: number;
+  leads: { id: string; engagement_id: string; title: string; kind: string | null }[];
 };
 type WorkUpdate = {
   id: string; engagement_id: string; item_id: string; summary: string;
@@ -27,6 +36,7 @@ type WorkUpdate = {
   actor_kind: "operator" | "agent" | "import"; actor_id: string;
   source_session_id: string | null; source_engagement_id: string | null; source_turn_id: string | null;
   source_run_id: string | null; created_at: string;
+  previous_stage?: string | null; outcome?: string | null; previous_outcome?: string | null;
 };
 type WorkAgentActivity = {
   session_id: string; engagement_id: string; title: string;
@@ -53,6 +63,12 @@ function WorkUpdateDetails({ update, projectId }: { update: WorkUpdate; projectI
     {update.blocker && <small className="work-blocker">Blocked: {update.blocker}</small>}
     {update.source_session_id && <Link to={resourcePath(update.source_engagement_id ?? projectId, "conversation", update.source_session_id)}>Open conversation <ArrowRight size={13} /></Link>}
   </>;
+}
+
+/** An item's outcome, coloured by the operator's chosen tone. */
+function OutcomeBadge({ outcome, outcomes }: { outcome: string; outcomes: WorkOutcome[] }) {
+  const known = outcomes.find((candidate) => candidate.key === outcome);
+  return <span className="work-outcome" data-tone={known?.tone ?? "muted"}>{known?.label ?? outcome}</span>;
 }
 
 type ProjectStatusCountValues = { working: number; waiting: number; inProgress: number; blocked: number; review: number };
@@ -125,6 +141,11 @@ export function WorkPage() {
   const [description, setDescription] = useState("");
   const [createProjectId, setCreateProjectId] = useState(engagement?.id ?? "");
   const [createStage, setCreateStage] = useState("");
+  const [createKind, setCreateKind] = useState("");
+  const [createParent, setCreateParent] = useState("");
+  const [projectStage, setProjectStage] = useState<ProjectStageRollup>();
+  const [outcomeChoice, setOutcomeChoice] = useState("");
+  const [outcomeReason, setOutcomeReason] = useState("");
   const [stageFilter, setStageFilter] = useState<"all" | "gap" | "blocked">("all");
   const [summary, setSummary] = useState("");
   const [nextStep, setNextStep] = useState("");
@@ -151,9 +172,12 @@ export function WorkPage() {
   const hasChildren = directChildren.length > 0;
   // The URL owns which grouping and stage are shown, so a stage link and reload land on the same view.
   // A subproject without its own stages uses its nearest parent's.
-  const { stages: projectStages, from: stagesFrom } = effectiveStages(selectedProject, projectById);
+  const { stages: projectStages, kinds: projectKinds, outcomes: projectOutcomes, from: stagesFrom } = effectiveSchema(selectedProject, projectById);
   const groupByStage = searchParams.get("group") === "stage";
   const focusedStage = searchParams.get("stage");
+  // The URL owns the kind filter and whether closed items show on the stage board.
+  const kindFilter = searchParams.get("kind");
+  const showClosed = searchParams.get("closed") === "show";
   const editingStages = Boolean(projectId) && searchParams.get("stages") === "edit";
   const anyStages = activeProjects.some((project) => (project.workStages ?? []).length > 0);
   const projectsView: "stages" | "status" = anyStages && searchParams.get("view") !== "status" ? "stages" : "status";
@@ -200,6 +224,14 @@ export function WorkPage() {
       }
       if (signal?.aborted) return;
       setItems(loaded);
+      if (projectId) {
+        // Core derives the project's stage from its open items and its subprojects' items.
+        const derived = await api.request<ProjectStageRollup>(`engagements/${encodeURIComponent(projectId)}/work-stage-rollup`, { signal });
+        if (signal?.aborted) return;
+        setProjectStage(derived);
+      } else {
+        setProjectStage(undefined);
+      }
       // A parent's stage roll-up reads every project's items from Core's shared listing, which wakes no project worker.
       if (projectId && hasChildren) {
         const family = await readAllItems();
@@ -245,6 +277,7 @@ export function WorkPage() {
   }, [api, projectId, itemId, hasChildren]);
 
   useEffect(() => { setEnabled(selectedProject?.workEnabled ?? false); }, [projectId, selectedProject?.workEnabled]);
+  useEffect(() => { setOutcomeChoice(""); setOutcomeReason(""); }, [itemId]);
   useEffect(() => { setSummaryView(projectId ? "working" : null); }, [projectId]);
 
   useEffect(() => {
@@ -399,7 +432,16 @@ export function WorkPage() {
     .filter((project) => project.name.toLocaleLowerCase().includes(projectQuery.trim().toLocaleLowerCase()))
     .slice(0, visibleProjectLimit)
     .map((project) => ({ project, depth: 0 })), [projectsView, stageFilter, visibleProjects, activeProjects, cellsByProject, blockedProjects, projectQuery]);
-  const boardColumns = useMemo(() => stageColumns(projectStages, items), [projectStages, items]);
+  const boardItems = useMemo(() => kindFilter ? items.filter((item) => item.kind === kindFilter) : items, [items, kindFilter]);
+  const boardColumns = useMemo(() => stageColumns(projectStages, boardItems), [projectStages, boardItems]);
+  const itemById = useMemo(() => new Map(items.map((item) => [item.id, item])), [items]);
+  const kindLabel = (key: string | null | undefined) => key ? projectKinds.find((kind) => kind.key === key)?.label ?? key : undefined;
+  const selectedKind: WorkKind | undefined = projectKinds.find((kind) => kind.key === selectedItem?.kind);
+  const selectedStages = stagesForKind(projectStages, selectedKind);
+  const selectedStage = projectStages.find((stage) => stage.key === selectedItem?.stage);
+  const openChildren = selectedItem ? items.filter((item) => item.parent_item_id === selectedItem.id && item.status !== "done") : [];
+  const finalOutcomes = projectOutcomes.filter((outcome) => outcome.final);
+  const chosenOutcome = projectOutcomes.find((outcome) => outcome.key === outcomeChoice);
   // The URL owns the subproject stage filter: `substage` names the stage, `subreach=missing` lists those that have not reached it.
   const subStage = searchParams.get("substage");
   const subMissing = searchParams.get("subreach") === "missing";
@@ -417,7 +459,10 @@ export function WorkPage() {
   };
   const stageLabel = (key: string | null | undefined) => key ? projectStages.find((stage) => stage.key === key)?.label ?? key : "No stage";
   const createTarget = engagements.find((project) => project.id === (projectId ?? createProjectId));
-  const createStages = effectiveStages(createTarget, projectById).stages;
+  const createSchema = effectiveSchema(createTarget, projectById);
+  const createKindDef = createSchema.kinds.find((kind) => kind.key === createKind);
+  const createStages = stagesForKind(createSchema.stages, createKindDef);
+  const createParents = createKindDef?.parentKind ? items.filter((item) => item.kind === createKindDef.parentKind && item.status !== "done" && item.engagement_id === (projectId ?? createProjectId)) : [];
   const activeItems = useMemo(() => items.filter((item) => item.status !== "done"), [items]);
   const agentEntries = useMemo(() => Object.entries(activity).filter(([, state]) => state === "working" || state === "waiting").map(([sessionId, state]) => ({
     sessionId,
@@ -503,9 +548,14 @@ export function WorkPage() {
     setBusy(true); setError(undefined);
     try {
       const item = await api.request<WorkItem>(`engagements/${encodeURIComponent(target)}/work`, {
-        method: "POST", body: JSON.stringify({ title: title.trim(), description: description.trim(), status: "ready", ...(createStage && createStages.some((stage) => stage.key === createStage) ? { stage: createStage } : {}) }),
+        method: "POST", body: JSON.stringify({
+          title: title.trim(), description: description.trim(), status: "ready",
+          ...(createStage && createStages.some((stage) => stage.key === createStage) ? { stage: createStage } : {}),
+          ...(createKindDef ? { kind: createKindDef.key } : {}),
+          ...(createParent && createParents.some((item) => item.id === createParent) ? { parent_item_id: createParent } : {}),
+        }),
       });
-      setTitle(""); setDescription(""); setCreateStage(""); setShowCreate(false);
+      setTitle(""); setDescription(""); setCreateStage(""); setCreateKind(""); setCreateParent(""); setShowCreate(false);
       await refresh();
       navigate(projectSurface(target, "work", item.id));
     } catch (failure) {
@@ -549,11 +599,50 @@ export function WorkPage() {
     } finally { setBusy(false); }
   };
 
-  const saveStages = async (stages: WorkStage[], expectedRevision: number | undefined) => {
+  // A final outcome closes the item at its stage and needs a reason; Core refuses it while a child is open.
+  const setOutcome = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!api || !projectId || !selectedItem || !chosenOutcome) return;
+    if (chosenOutcome.final && !outcomeReason.trim()) return;
+    setBusy(true); setError(undefined);
+    try {
+      await api.request<WorkItem>(`engagements/${encodeURIComponent(projectId)}/work/${encodeURIComponent(selectedItem.id)}`, {
+        method: "PATCH", body: JSON.stringify({ outcome: chosenOutcome.key, outcome_reason: outcomeReason.trim() || null, expected_revision: selectedItem.revision }),
+      });
+      setOutcomeChoice(""); setOutcomeReason("");
+      await refresh();
+    } catch (failure) {
+      void logCaughtDiagnostic("interface.work_page.outcome_failed", "A Work item's outcome could not be saved.", failure, "work_page");
+      setError(failure instanceof ApiError && failure.status === 409 && !/open/i.test(failure.message) ? "This item changed. Its latest version is shown; set the outcome again." : errorText(failure));
+      await refresh();
+    } finally { setBusy(false); }
+  };
+
+  const reopen = async () => {
+    if (!api || !projectId || !selectedItem) return;
+    setBusy(true); setError(undefined);
+    try {
+      await api.request<WorkItem>(`engagements/${encodeURIComponent(projectId)}/work/${encodeURIComponent(selectedItem.id)}`, {
+        method: "PATCH", body: JSON.stringify({ outcome: null, expected_revision: selectedItem.revision }),
+      });
+      await refresh();
+    } catch (failure) {
+      void logCaughtDiagnostic("interface.work_page.reopen_failed", "A Work item could not be reopened.", failure, "work_page");
+      setError(errorText(failure));
+      await refresh();
+    } finally { setBusy(false); }
+  };
+
+  const saveStages = async (stages: WorkStage[], expectedRevision: number | undefined, kinds?: WorkKind[], outcomes?: WorkOutcome[]) => {
     if (!api || !projectId) return;
     await api.request(`engagements/${encodeURIComponent(projectId)}/work/stages`, {
       method: "PATCH",
-      body: JSON.stringify({ stages: stages.map((stage) => ({ key: stage.key, label: stage.label, flag_when_empty: stage.flagWhenEmpty })), ...(expectedRevision ? { expected_revision: expectedRevision } : {}) }),
+      body: JSON.stringify({
+        stages: stages.map((stage) => ({ key: stage.key, label: stage.label, flag_when_empty: stage.flagWhenEmpty, criteria: stage.criteria ?? "" })),
+        ...(kinds ? { kinds: kinds.map((kind) => ({ key: kind.key, label: kind.label, description: kind.description ?? "", parent_kind: kind.parentKind || null, first_stage: kind.firstStage || null, last_stage: kind.lastStage || null })) } : {}),
+        ...(outcomes ? { outcomes: outcomes.map((outcome) => ({ key: outcome.key, label: outcome.label, final: outcome.final, tone: outcome.tone })) } : {}),
+        ...(expectedRevision ? { expected_revision: expectedRevision } : {}),
+      }),
     });
     // The project list carries the stages, so reread it before closing.
     await retryResource("projects");
@@ -663,7 +752,12 @@ export function WorkPage() {
         </section>}
         <div className={`work-project-layout${itemId ? " has-detail" : ""}`}>
           <div className="work-board-tools">
-            <div className="work-segmented" role="group" aria-label="Group items"><button type="button" aria-pressed={!groupByStage} onClick={() => { setParam("group", null); setParam("stage", null); }}>Status</button><button type="button" aria-pressed={groupByStage} onClick={() => setParam("group", "stage")}>Stage</button></div>
+            <div className="work-board-tools-left">
+              <div className="work-segmented" role="group" aria-label="Group items"><button type="button" aria-pressed={!groupByStage} onClick={() => { setParam("group", null); setParam("stage", null); }}>Status</button><button type="button" aria-pressed={groupByStage} onClick={() => setParam("group", "stage")}>Stage</button></div>
+              {projectStages.length > 0 && projectStage && <span className="work-project-stage" role="status" title={projectStage.leads.length ? `Most advanced open work: ${projectStage.leads.map((lead) => lead.title).join(", ")}` : undefined}>{projectStage.stage ? <>Stage: <strong>{stageLabel(projectStage.stage)}</strong></> : projectStage.finished ? "Finished" : "No open staged work"}<small>{projectStage.open_items.toLocaleString()} open · {projectStage.closed_items.toLocaleString()} closed</small></span>}
+              {groupByStage && projectKinds.length > 0 && <label className="work-kind-filter"><span className="sr-only">Kind</span><select value={kindFilter ?? ""} onChange={(event) => setParam("kind", event.target.value || null)}><option value="">All kinds</option>{projectKinds.map((kind) => <option key={kind.key} value={kind.key}>{kind.label}</option>)}</select></label>}
+              {groupByStage && <label className="work-closed-toggle"><input type="checkbox" checked={showClosed} onChange={(event) => setParam("closed", event.target.checked ? "show" : null)} /> Show closed</label>}
+            </div>
             <button type="button" className="button quiet" onClick={() => setParam("stages", "edit")}><Columns3 size={15} aria-hidden="true" /> Stages</button>
           </div>
           {groupByStage ? <section className="work-board work-stage-board" aria-label="Project board by stage" tabIndex={0}>
@@ -671,17 +765,21 @@ export function WorkPage() {
             {!projectStages.length && <p className="work-empty-inline">This project has no stages yet. <button type="button" className="button quiet" onClick={() => setParam("stages", "edit")}>Define stages</button></p>}
             {boardColumns.map((column) => <section className="work-column" key={column.key} data-focused={focusedStage === column.key || undefined} aria-labelledby={`work-stage-column-${column.key}`}>
               <header><h2 id={`work-stage-column-${column.key}`}>{column.label}</h2><span>{column.open.length}</span></header>
-              <div className="work-column-items">{column.open.map((item) => <Link key={item.id} className={`work-card${item.id === itemId ? " selected" : ""}`} to={`${projectSurface(projectId, "work", item.id)}?group=stage`}>
-                <span className={`work-status ${item.status}`}>{label(item.status)}</span><strong>{item.title}</strong>
-                <small>{assignee(item)}{item.assignee_session_id && activity[item.assignee_session_id] === "working" ? " · Working" : ""}</small>
-                <span className="work-card-time"><Clock3 size={13} /> {time(item.last_update_at)}</span>
-              </Link>)}{!column.open.length && <p className="work-column-empty">No open items</p>}{column.done > 0 && <p className="work-column-done">{column.done} done</p>}</div>
+              <div className="work-column-items">{[...column.open, ...(showClosed ? boardItems.filter((item) => item.status === "done" && column.key === (item.stage && projectStages.some((stage) => stage.key === item.stage) ? item.stage : item.stage ? OTHER_STAGE_KEY : NO_STAGE_KEY)) : [])].map((item) => {
+                const parent = item.parent_item_id ? itemById.get(item.parent_item_id) : undefined;
+                return <Link key={item.id} className={`work-card${item.id === itemId ? " selected" : ""}${item.status === "done" ? " is-closed" : ""}`} to={`${projectSurface(projectId, "work", item.id)}?${new URLSearchParams({ group: "stage", ...(kindFilter ? { kind: kindFilter } : {}), ...(showClosed ? { closed: "show" } : {}) })}`}>
+                  <span className="work-card-tags">{item.kind && <span className="work-kind">{kindLabel(item.kind)}</span>}{item.outcome ? <OutcomeBadge outcome={item.outcome} outcomes={projectOutcomes} /> : <span className={`work-status ${item.status}`}>{label(item.status)}</span>}</span><strong>{item.title}</strong>
+                  {parent && <small className="work-card-parent">Under {parent.title}</small>}
+                  <small>{assignee(item)}{item.assignee_session_id && activity[item.assignee_session_id] === "working" ? " · Working" : ""}</small>
+                  <span className="work-card-time"><Clock3 size={13} /> {time(item.last_update_at)}</span>
+                </Link>;
+              })}{!column.open.length && !(showClosed && column.done) && <p className="work-column-empty">No open items</p>}{column.done > 0 && !showClosed && <p className="work-column-done">{column.done} closed</p>}</div>
             </section>)}
           </section> : <section className="work-board" aria-label="Project board" tabIndex={0}>
             {columns.map((column) => <section className="work-column" key={column.id} aria-labelledby={`work-column-${column.id}`}>
               <header><h2 id={`work-column-${column.id}`}>{column.label}</h2><span>{counts[column.id]}</span></header>
               <div className="work-column-items">{items.filter((item) => item.status === column.id).map((item) => <Link key={item.id} className={`work-card${item.id === itemId ? " selected" : ""}`} to={projectSurface(projectId, "work", item.id)}>
-                <span className={`work-priority ${item.priority}`}>{item.priority}</span><strong>{item.title}</strong>
+                <span className="work-card-tags"><span className={`work-priority ${item.priority}`}>{item.priority}</span>{item.kind && <span className="work-kind">{kindLabel(item.kind)}</span>}{item.outcome && <OutcomeBadge outcome={item.outcome} outcomes={projectOutcomes} />}</span><strong>{item.title}</strong>
                 <small>{assignee(item)}{item.assignee_session_id && activity[item.assignee_session_id] === "working" ? " · Working" : ""}</small>
                 <span className="work-card-time"><Clock3 size={13} /> {time(item.last_update_at)}</span>
               </Link>)}{!counts[column.id] && <p className="work-column-empty">No items</p>}</div>
@@ -690,7 +788,7 @@ export function WorkPage() {
           {itemId && <aside className="work-detail" aria-labelledby="work-detail-title">
             <div className="work-detail-top"><span>Work item</span><Link title="Close item" aria-label="Close item" to={`${projectSurface(projectId, "work")}${groupByStage ? "?group=stage" : ""}`}><X size={17} /></Link></div>
             {selectedItem ? <>
-              <h2 id="work-detail-title">{selectedItem.title}</h2><div className="work-detail-meta"><span className={`work-status ${selectedItem.status}`}>{label(selectedItem.status)}</span><span>{selectedItem.priority} priority</span></div>
+              <h2 id="work-detail-title">{selectedItem.title}</h2><div className="work-detail-meta">{selectedItem.kind && <span className="work-kind">{kindLabel(selectedItem.kind)}</span>}{selectedItem.outcome ? <OutcomeBadge outcome={selectedItem.outcome} outcomes={projectOutcomes} /> : <span className={`work-status ${selectedItem.status}`}>{label(selectedItem.status)}</span>}<span>{selectedItem.priority} priority</span></div>
               {latestUpdate && <section className="work-current-update" aria-labelledby="work-current-update-title">
                 <div className="work-current-update-head"><h3 id="work-current-update-title">Current progress</h3><time dateTime={latestUpdate.created_at}>{time(latestUpdate.created_at)}</time></div>
                 <WorkUpdateDetails update={latestUpdate} projectId={selectedItem.engagement_id} />
@@ -698,8 +796,22 @@ export function WorkPage() {
               {selectedItem.description && (selectedItem.source_kind === "import" && latestUpdate
                 ? <details className="work-original-description"><summary>Original brief</summary><p className="work-description">{selectedItem.description}</p></details>
                 : <p className="work-description">{selectedItem.description}</p>)}
-              <dl className="work-fields">{(projectStages.length > 0 || selectedItem.stage) && <div><dt><label htmlFor="work-item-stage">Stage</label></dt><dd><select id="work-item-stage" value={selectedItem.stage ?? ""} disabled={busy} onChange={(event) => void changeStage(event.target.value)}><option value="">No stage</option>{projectStages.map((stage) => <option key={stage.key} value={stage.key}>{stage.label}</option>)}{selectedItem.stage && !projectStages.some((stage) => stage.key === selectedItem.stage) && <option value={selectedItem.stage}>{stageLabel(selectedItem.stage)} (not listed)</option>}</select></dd></div>}<div><dt>Assigned to</dt><dd>{selectedItem.assignee_session_id ? <Link to={resourcePath(projectId, "conversation", selectedItem.assignee_session_id)}>{assignee(selectedItem)}</Link> : "Unassigned"}</dd></div><div><dt>Last update</dt><dd>{time(selectedItem.last_update_at)}</dd></div></dl>
+              <dl className="work-fields">{(projectStages.length > 0 || selectedItem.stage) && <div><dt><label htmlFor="work-item-stage">Stage</label></dt><dd><select id="work-item-stage" value={selectedItem.stage ?? ""} disabled={busy} onChange={(event) => void changeStage(event.target.value)}><option value="">No stage</option>{selectedStages.map((stage) => <option key={stage.key} value={stage.key}>{stage.label}</option>)}{selectedItem.stage && !selectedStages.some((stage) => stage.key === selectedItem.stage) && <option value={selectedItem.stage}>{stageLabel(selectedItem.stage)} (not listed)</option>}</select></dd></div>}{selectedStage?.criteria && <p className="work-stage-criteria"><span>To be in {selectedStage.label}:</span> {selectedStage.criteria}</p>}{selectedItem.parent_item_id && <div><dt>Under</dt><dd>{itemById.get(selectedItem.parent_item_id) ? <Link to={projectSurface(projectId, "work", selectedItem.parent_item_id)}>{itemById.get(selectedItem.parent_item_id)?.title}</Link> : "Another item"}</dd></div>}<div><dt>Assigned to</dt><dd>{selectedItem.assignee_session_id ? <Link to={resourcePath(projectId, "conversation", selectedItem.assignee_session_id)}>{assignee(selectedItem)}</Link> : "Unassigned"}</dd></div><div><dt>Last update</dt><dd>{time(selectedItem.last_update_at)}</dd></div></dl>
               {selectedUpdates.length !== 1 && <><h3>Earlier check-ins</h3><ol className="work-timeline">{selectedUpdates.slice(1).map((update) => <li key={update.id}><span className="work-timeline-dot" /><div><div className="work-timeline-top"><strong>{update.actor_kind === "agent" ? "Agent" : update.actor_kind === "import" ? "Imported" : "Operator"}</strong><time dateTime={update.created_at}>{time(update.created_at)}</time></div><WorkUpdateDetails update={update} projectId={selectedItem.engagement_id} /></div></li>)}{!selectedUpdates.length && <li className="work-no-updates">No check-ins yet.</li>}</ol></>}
+              {projectOutcomes.length > 0 && (selectedItem.outcome && selectedItem.status === "done" ? <section className="work-outcome-panel" aria-labelledby="work-outcome-title">
+                <h3 id="work-outcome-title">Outcome</h3>
+                <p><OutcomeBadge outcome={selectedItem.outcome} outcomes={projectOutcomes} /> at {stageLabel(selectedItem.stage)}</p>
+                {selectedItem.outcome_reason && <p className="work-outcome-reason">{selectedItem.outcome_reason}</p>}
+                <button type="button" className="button quiet" disabled={busy} onClick={() => void reopen()}>Reopen</button>
+              </section> : <form className="work-outcome-panel" aria-labelledby="work-outcome-title" onSubmit={(event) => void setOutcome(event)}>
+                <h3 id="work-outcome-title">Set outcome</h3>
+                {selectedItem.outcome && <p><OutcomeBadge outcome={selectedItem.outcome} outcomes={projectOutcomes} /> (item stays open)</p>}
+                <label>Outcome<select value={outcomeChoice} onChange={(event) => setOutcomeChoice(event.target.value)}><option value="">Choose an outcome</option>{projectOutcomes.map((outcome) => <option key={outcome.key} value={outcome.key}>{outcome.label}{outcome.final ? "" : " (keeps it open)"}</option>)}</select></label>
+                <label>Reason{chosenOutcome?.final ? "" : " (optional)"}<textarea maxLength={2000} required={Boolean(chosenOutcome?.final)} value={outcomeReason} onChange={(event) => setOutcomeReason(event.target.value)} placeholder="Why it ended here" /></label>
+                {chosenOutcome?.final && openChildren.length > 0 && <p className="work-field-hint" role="note">Close its open items first: {openChildren.slice(0, 3).map((child) => child.title).join(", ")}{openChildren.length > 3 ? ` and ${openChildren.length - 3} more` : ""}.</p>}
+                <button className="button" type="submit" disabled={busy || !chosenOutcome || (chosenOutcome.final && (!outcomeReason.trim() || openChildren.length > 0))}>{chosenOutcome?.final ? `Close as ${chosenOutcome.label}` : "Save outcome"}</button>
+                {finalOutcomes.length > 0 && <small className="work-field-hint">A final outcome closes the item at its current stage. It stays on the record.</small>}
+              </form>)}
               <form className="work-checkin-form" onSubmit={(event) => void checkIn(event)}><h3>Post an update</h3><label>Progress<textarea required maxLength={4000} value={summary} onChange={(event) => setSummary(event.target.value)} placeholder="What changed?" /></label><label>Next step<input maxLength={2000} value={nextStep} onChange={(event) => setNextStep(event.target.value)} /></label><label>Blocker<input maxLength={2000} value={blocker} onChange={(event) => setBlocker(event.target.value)} /></label><label>Status<select value={checkInStatus} disabled={blocked} aria-describedby={blocked ? blockerHintId : undefined} onChange={(event) => setStatusChoice({ itemId: selectedItem.id, status: event.target.value as Status })}>{columns.map((column) => <option key={column.id} value={column.id}>{column.label}</option>)}</select>{blocked && <small id={blockerHintId} className="work-field-hint">A blocker saves this update as Blocked.</small>}</label><button className="button primary" type="submit" disabled={busy || !summary.trim()}>Save update</button></form>
             </> : <div role="alert" className="work-empty-inline">This item is unavailable. <Link to={projectSurface(projectId, "work")}>Return to board</Link></div>}
           </aside>}
@@ -712,8 +824,8 @@ export function WorkPage() {
           <div className="work-project-search"><input type="search" aria-label="Search subprojects" placeholder="Search subprojects" value={projectQuery} onChange={(event) => setProjectQuery(event.target.value)} /></div><div className="work-project-list">{listedChildren.slice(0, visibleProjectLimit).map((child) => <div className="work-project-row" key={child.id}><span className="work-project-spacer" /><Link to={projectSurface(child.id, "work")}><span><strong>{child.name}</strong><small>{child.workEnabled ? "Agent tools on" : "Agent tools off"}</small></span><ArrowRight size={16} /></Link></div>)}{!listedChildren.length && <p className="work-empty-inline">No subprojects match.</p>}</div>{listedChildren.length > visibleProjectLimit && <p className="work-empty-inline">Showing {visibleProjectLimit} of {listedChildren.length.toLocaleString()}. Search to narrow the list.</p>}</section>}
       </>}
     </>}
-    {editingStages && selectedProject && <WorkStageEditor key={selectedProject.id} project={selectedProject} inherited={stagesFrom ? { from: stagesFrom.name, stages: projectStages } : undefined} itemCounts={Object.fromEntries(boardColumns.map((column) => [column.key, column.open.length]))} save={saveStages} close={() => setParam("stages", null)} />}
-    {showCreate && <div className="work-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) setShowCreate(false); }}><form className="work-dialog" role="dialog" aria-modal="true" aria-labelledby="work-create-title" onSubmit={(event) => void create(event)}><header><h2 id="work-create-title">New work item</h2><button className="work-dialog-close" type="button" aria-label="Close" disabled={busy} onClick={() => setShowCreate(false)}><X size={18} /></button></header>{!projectId && <label>Project<select required value={createProjectId} onChange={(event) => setCreateProjectId(event.target.value)}><option value="">Choose a project</option>{engagements.filter((project) => project.status !== "archived").map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label>}<label>Title<input autoFocus required maxLength={300} value={title} onChange={(event) => setTitle(event.target.value)} /></label>{createStages.length > 0 && <label>Stage<select value={createStage} onChange={(event) => setCreateStage(event.target.value)}><option value="">No stage</option>{createStages.map((stage) => <option key={stage.key} value={stage.key}>{stage.label}</option>)}</select></label>}<label>Description<textarea maxLength={20000} value={description} onChange={(event) => setDescription(event.target.value)} /></label><footer><button type="button" className="button quiet" disabled={busy} onClick={() => setShowCreate(false)}>Cancel</button><button type="submit" className="button primary" aria-busy={busy} disabled={busy || !title.trim()}>{busy ? <LoaderCircle className="spin" size={16} aria-hidden="true" /> : <ListTodo size={16} />} Create item</button></footer></form></div>}
+    {editingStages && selectedProject && <WorkStageEditor key={selectedProject.id} project={selectedProject} inherited={stagesFrom ? { from: stagesFrom.name, stages: projectStages, kinds: projectKinds, outcomes: projectOutcomes } : undefined} itemCounts={Object.fromEntries(boardColumns.map((column) => [column.key, column.open.length]))} save={saveStages} close={() => setParam("stages", null)} />}
+    {showCreate && <div className="work-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) setShowCreate(false); }}><form className="work-dialog" role="dialog" aria-modal="true" aria-labelledby="work-create-title" onSubmit={(event) => void create(event)}><header><h2 id="work-create-title">New work item</h2><button className="work-dialog-close" type="button" aria-label="Close" disabled={busy} onClick={() => setShowCreate(false)}><X size={18} /></button></header>{!projectId && <label>Project<select required value={createProjectId} onChange={(event) => setCreateProjectId(event.target.value)}><option value="">Choose a project</option>{engagements.filter((project) => project.status !== "archived").map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label>}<label>Title<input autoFocus required maxLength={300} value={title} onChange={(event) => setTitle(event.target.value)} /></label>{createSchema.kinds.length > 0 && <label>Kind<select value={createKind} onChange={(event) => { setCreateKind(event.target.value); setCreateParent(""); setCreateStage(""); }}><option value="">No kind</option>{createSchema.kinds.map((kind) => <option key={kind.key} value={kind.key}>{kind.label}</option>)}</select></label>}{createKindDef?.parentKind && <label>Under<select value={createParent} onChange={(event) => setCreateParent(event.target.value)}><option value="">No parent</option>{createParents.map((item) => <option key={item.id} value={item.id}>{item.title}</option>)}</select></label>}{createStages.length > 0 && <label>Stage<select value={createStage} onChange={(event) => setCreateStage(event.target.value)}><option value="">No stage</option>{createStages.map((stage) => <option key={stage.key} value={stage.key}>{stage.label}</option>)}</select></label>}<label>Description<textarea maxLength={20000} value={description} onChange={(event) => setDescription(event.target.value)} /></label><footer><button type="button" className="button quiet" disabled={busy} onClick={() => setShowCreate(false)}>Cancel</button><button type="submit" className="button primary" aria-busy={busy} disabled={busy || !title.trim()}>{busy ? <LoaderCircle className="spin" size={16} aria-hidden="true" /> : <ListTodo size={16} />} Create item</button></footer></form></div>}
     {trackingAgent && <div className="work-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) setTrackingAgent(null); }}><form className="work-dialog" role="dialog" aria-modal="true" aria-labelledby="work-track-title" onSubmit={(event) => void trackWork(event)}><header><h2 id="work-track-title">Track conversation work</h2><button className="work-dialog-close" type="button" aria-label="Close" title="Close" disabled={busy} onClick={() => setTrackingAgent(null)}><X size={18} aria-hidden="true" /></button></header><p className="work-track-context">{projectName(trackingAgent.projectId)} · {trackingAgent.title}</p>
       {availableTrackItems.length > 0 && <><label>Find an existing item<input type="search" value={trackSearch} onChange={(event) => setTrackSearch(event.target.value)} placeholder="Search open items" /></label><label>Work item<select value={trackItemId} onChange={(event) => setTrackItemId(event.target.value)}><option value="">Create a new item</option>{visibleTrackItems.map((item) => <option key={item.id} value={item.id}>{item.title} · {label(item.status)}</option>)}</select></label></>}
       {!trackItemId && <label>Title<input autoFocus required maxLength={300} value={trackTitle} onChange={(event) => setTrackTitle(event.target.value)} /></label>}

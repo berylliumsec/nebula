@@ -98,7 +98,12 @@ from .settings_assistant_tools import model_choices
 from .database import EntityRow
 from .storage import NebulaStore, NotFoundError, readable_entities
 from .work import (
+    WORK_ACTOR_HEADER,
     WORK_DEDUPE_KEY_DESCRIPTION,
+    WORK_ITEM_SCHEMA_PROPERTIES,
+    WORK_OUTCOME_PROPERTIES,
+    WORK_REOPEN_PROPERTY,
+    WORK_SCHEMA_RULES,
     ButlerStageSummariesWrite,
     WorkCheckIn,
     WorkCreate,
@@ -650,6 +655,8 @@ WORK_ITEM_CREATE_SCHEMA: dict[str, Any] = {
         "priority": {"type": "string", "enum": ["low", "normal", "high", "urgent"]},
         "assignee_session_id": {"type": "string", "minLength": 1, "maxLength": 200},
         "stage": WORK_STAGE_KEY_SCHEMA,
+        **WORK_ITEM_SCHEMA_PROPERTIES,
+        **WORK_OUTCOME_PROPERTIES,
         "request_id": {"type": "string", "minLength": 1, "maxLength": 200},
         "dedupe_key": {
             "type": "string",
@@ -675,6 +682,20 @@ WORK_ITEM_UPDATE_SCHEMA: dict[str, Any] = {
             "pattern": WORK_STAGE_KEY_SCHEMA["pattern"],
             "description": "A stage key from nebula.work.work_stages; null clears it.",
         },
+        "kind": {
+            **WORK_ITEM_SCHEMA_PROPERTIES["kind"],
+            "type": ["string", "null"],
+        },
+        "parent_item_id": {
+            **WORK_ITEM_SCHEMA_PROPERTIES["parent_item_id"],
+            "type": ["string", "null"],
+        },
+        "outcome": {
+            **WORK_OUTCOME_PROPERTIES["outcome"],
+            "type": ["string", "null"],
+            "description": "An outcome key from nebula.work.work_stages; a final one closes the item at its stage; null reopens it.",
+        },
+        "outcome_reason": WORK_OUTCOME_PROPERTIES["outcome_reason"],
     },
     "required": ["item_id", "expected_revision"],
 }
@@ -693,6 +714,8 @@ WORK_ITEM_CHECK_IN_SCHEMA: dict[str, Any] = {
         },
         "status": WORK_ITEM_CREATE_SCHEMA["properties"]["status"],
         "stage": WORK_STAGE_KEY_SCHEMA,
+        **WORK_OUTCOME_PROPERTIES,
+        **WORK_REOPEN_PROPERTY,
         "request_id": {"type": "string", "minLength": 1, "maxLength": 200},
     },
     "required": ["item_id", "expected_revision", "summary", "request_id"],
@@ -721,6 +744,48 @@ WORK_STAGES_SCHEMA: dict[str, Any] = {
                     "key": WORK_STAGE_KEY_SCHEMA,
                     "label": {"type": "string", "minLength": 1, "maxLength": 60},
                     "flag_when_empty": {"type": "boolean"},
+                    "criteria": {
+                        "type": "string",
+                        "maxLength": 500,
+                        "description": "What must be true for an item to enter this stage; agents see it.",
+                    },
+                },
+                "required": ["key", "label"],
+            },
+        },
+        "kinds": {
+            "type": "array",
+            "maxItems": 12,
+            "description": "Optional: the full list of item kinds; omit to keep the saved list.",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "key": WORK_STAGE_KEY_SCHEMA,
+                    "label": {"type": "string", "minLength": 1, "maxLength": 60},
+                    "description": {"type": "string", "maxLength": 500},
+                    "parent_kind": WORK_STAGE_KEY_SCHEMA,
+                    "first_stage": WORK_STAGE_KEY_SCHEMA,
+                    "last_stage": WORK_STAGE_KEY_SCHEMA,
+                },
+                "required": ["key", "label"],
+            },
+        },
+        "outcomes": {
+            "type": "array",
+            "maxItems": 16,
+            "description": "Optional: the full list of outcomes; omit to keep the saved list.",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "key": WORK_STAGE_KEY_SCHEMA,
+                    "label": {"type": "string", "minLength": 1, "maxLength": 60},
+                    "final": {"type": "boolean"},
+                    "tone": {
+                        "type": "string",
+                        "enum": ["green", "red", "orange", "blue", "muted"],
+                    },
                 },
                 "required": ["key", "label"],
             },
@@ -1977,12 +2042,29 @@ class ControlAssistantWork:
     async def work_stages(self, project_id: str) -> dict[str, Any]:
         project = await self._project(project_id)
         effective, source = await self.work_service.effective_stages(project)
+        schema = await self.work_service.effective_schema(project)
+        rollup = await self.work_service.stage_rollup(project_id)
         return {
             "project_id": project_id,
-            # The project's own stages; set_work_stages replaces only these.
+            # The project's own schema; set_work_stages replaces only these.
             "stages": [stage.model_dump(mode="json") for stage in project.work_stages],
+            "kinds": [kind.model_dump(mode="json") for kind in project.work_kinds],
+            "outcomes": [
+                outcome.model_dump(mode="json") for outcome in project.work_outcomes
+            ],
             # What its board uses: its own, else its nearest parent's.
             "effective_stages": [stage.model_dump(mode="json") for stage in effective],
+            "effective_kinds": [kind.model_dump(mode="json") for kind in schema.kinds],
+            "effective_outcomes": [
+                outcome.model_dump(mode="json") for outcome in schema.outcomes
+            ],
+            "schema_rules": WORK_SCHEMA_RULES,
+            # Derived by Core from open items; never set by hand.
+            "project_stage": rollup.stage,
+            "project_stage_leads": [
+                lead.model_dump(mode="json") for lead in rollup.leads
+            ],
+            "project_finished": rollup.finished,
             "stage_summaries": {
                 stage.key: project.butler_stage_summaries.get(stage.key)
                 for stage in effective
@@ -2010,10 +2092,22 @@ class ControlAssistantWork:
             request.model_dump(mode="json", exclude_unset=True),
         )
         observed = await self.work_stages(project_id)
+        expected_saved = {
+            "stages": [stage.model_dump(mode="json") for stage in request.stages],
+            **(
+                {"kinds": [kind.model_dump(mode="json") for kind in request.kinds]}
+                if request.kinds is not None
+                else {}
+            ),
+            **(
+                {"outcomes": [item.model_dump(mode="json") for item in request.outcomes]}
+                if request.outcomes is not None
+                else {}
+            ),
+        }
         return {
             **observed,
-            "saved": observed["stages"]
-            == [stage.model_dump(mode="json") for stage in request.stages]
+            "saved": all(observed[key] == value for key, value in expected_saved.items())
             and observed["revision"] == saved["revision"],
         }
 
@@ -2100,6 +2194,7 @@ class ControlAssistantWork:
             "PATCH",
             f"/api/v1/engagements/{quote(project_id, safe='')}/work/{quote(item_id, safe='')}",
             request.model_dump(mode="json", exclude_unset=True),
+            headers={WORK_ACTOR_HEADER: "butler"},
         )
         return await self.work_item(project_id, {"item_id": item_id})
 
@@ -2116,6 +2211,7 @@ class ControlAssistantWork:
             "POST",
             f"/api/v1/engagements/{quote(project_id, safe='')}/work/{quote(item_id, safe='')}/updates",
             request.model_dump(mode="json", exclude_unset=True),
+            headers={WORK_ACTOR_HEADER: "butler"},
         )
         current = await self.work_service.get(project_id, item_id)
         return {
@@ -4986,13 +5082,13 @@ _ALL_WORK_TOOLS: tuple[tuple[str, str, dict[str, Any], bool], ...] = (
     ),
     (
         "nebula.work.work_stages",
-        "Read this project's ordered Work stages (key, label, flag when empty) and the current project revision. A subproject without its own stages uses its nearest parent's: effective_stages and inherited_from report them. stage_summaries contains Butler’s saved notes. Items use a stage key; the Work board can group by stage.",
+        "Read this project's Work schema: ordered stages (key, label, entry criteria, flag when empty), item kinds (parent kind, stage range) and outcomes (final or not), with the current project revision. A subproject without its own stages uses its nearest parent's schema: effective_stages, effective_kinds, effective_outcomes and inherited_from report it. project_stage is derived by Core from the most advanced open item and cannot be set. stage_summaries contains Butler’s saved notes.",
         EMPTY_SCHEMA,
         True,
     ),
     (
         "nebula.work.set_work_stages",
-        "Replace this project's ordered Work stages after explicit operator instruction. Read them first, pass the full list and the current project revision. Items keep their stage keys; an item whose key is no longer listed shows under Other stage.",
+        "Replace this project's Work schema after explicit operator instruction. Read it first, pass the full stage list and the current project revision; pass kinds or outcomes only to replace those lists. Items keep their keys; an item whose stage is no longer listed shows under Other stage.",
         WORK_STAGES_SCHEMA,
         False,
     ),
@@ -5022,13 +5118,13 @@ _ALL_WORK_TOOLS: tuple[tuple[str, str, dict[str, Any], bool], ...] = (
     ),
     (
         "nebula.work.update_work_item",
-        "Change the title, description, priority or assignment of one Work item after explicit operator instruction. Read it first and pass its current revision; use assignee_session_id=null to unassign.",
+        "Change the title, description, priority, assignment, stage, kind, parent or outcome of one Work item after explicit operator instruction. Read it first and pass its current revision; use assignee_session_id=null to unassign. A final outcome needs outcome_reason and closes the item at its stage; outcome=null reopens it. A parent cannot close while a child is open.",
         WORK_ITEM_UPDATE_SCHEMA,
         False,
     ),
     (
         "nebula.work.check_in_work_item",
-        "Post a progress update and optionally change status on one Work item after explicit operator instruction. Read it first, pass its revision and a stable request_id, then verify the saved status. A blocker sets status to blocked.",
+        "Post a progress update and optionally change status, stage or outcome on one Work item after explicit operator instruction. Read it first, pass its revision and a stable request_id, then verify the saved status. A blocker sets status to blocked. A final outcome needs outcome_reason and closes the item at its stage; reopen=true clears it.",
         WORK_ITEM_CHECK_IN_SCHEMA,
         False,
     ),

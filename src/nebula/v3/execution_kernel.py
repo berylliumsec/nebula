@@ -273,9 +273,11 @@ from .work import (
     WorkPatch,
     WorkSettingPatch,
     WorkStagesPatch,
+    WorkStageRollup,
     WorkProjectBatchResult,
     WorkProjectBatchUpdate,
     WorkService,
+    WORK_ACTOR_HEADER,
 )
 from .event_history import pause_between_batches, prune_orphaned_event_history
 from .diagnostics import (
@@ -2206,6 +2208,13 @@ def create_execution_kernel(
         # Work can begin before the user chooses a display name. Attribute that
         # technical activity to the system rather than inventing a human actor.
         return active.id if active is not None else "system"
+
+    async def work_actor(request: Request) -> tuple[Literal["operator", "agent"], str]:
+        """Who a Work edit's history names. Butler's own tools mark their calls."""
+
+        if request.headers.get(WORK_ACTOR_HEADER) == "butler":
+            return "agent", "butler"
+        return "operator", await active_operator_id()
 
     from .tool_suggestions import (
         SETTINGS_ID as TYPESAFE_SETTINGS_ID,
@@ -8596,6 +8605,15 @@ def create_execution_kernel(
     async def read_work_stage_notes(engagement_id: str) -> list[WorkStageNote]:
         return await project_work_stage_notes(store, engagement_id)
 
+    @app.get(
+        f"{API_PREFIX}/engagements/{{engagement_id}}/work-stage-rollup",
+        response_model=WorkStageRollup,
+        tags=["work"],
+        dependencies=[Depends(require_auth)],
+    )
+    async def read_work_stage_rollup(engagement_id: str) -> WorkStageRollup:
+        return await work_service.stage_rollup(engagement_id)
+
     @app.patch(
         f"{API_PREFIX}/engagements/{{engagement_id}}/work/setting",
         response_model=Engagement,
@@ -8628,7 +8646,11 @@ def create_execution_kernel(
     )
     async def set_work_stages(engagement_id: str, body: WorkStagesPatch) -> Engagement:
         return await work_service.set_stages(
-            engagement_id, body.stages, expected_revision=body.expected_revision
+            engagement_id,
+            body.stages,
+            kinds=body.kinds,
+            outcomes=body.outcomes,
+            expected_revision=body.expected_revision,
         )
 
     @app.post(
@@ -8657,8 +8679,13 @@ def create_execution_kernel(
         tags=["work"],
         dependencies=[Depends(require_auth)],
     )
-    async def patch_work(engagement_id: str, item_id: str, body: WorkPatch) -> WorkItem:
-        return await work_service.patch(engagement_id, item_id, body)
+    async def patch_work(
+        engagement_id: str, item_id: str, body: WorkPatch, request: Request
+    ) -> WorkItem:
+        actor_kind, actor_id = await work_actor(request)
+        return await work_service.patch(
+            engagement_id, item_id, body, actor_kind=actor_kind, actor_id=actor_id
+        )
 
     @app.get(
         f"{API_PREFIX}/engagements/{{engagement_id}}/work/{{item_id}}/updates",
@@ -8676,14 +8703,15 @@ def create_execution_kernel(
         dependencies=[Depends(require_auth)],
     )
     async def add_work_update(
-        engagement_id: str, item_id: str, body: WorkCheckIn
+        engagement_id: str, item_id: str, body: WorkCheckIn, request: Request
     ) -> WorkUpdate:
+        actor_kind, actor_id = await work_actor(request)
         return await work_service.check_in(
             engagement_id,
             item_id,
             body,
-            actor_kind="operator",
-            actor_id=(await active_operator_id()),
+            actor_kind=actor_kind,
+            actor_id=actor_id,
         )
 
     @app.patch(

@@ -16,6 +16,9 @@ describe("Work stages discovery", () => {
   it("opens from an explicit request and resolves to the selected project's editor", () => {
     expect(settingToOpen("Open Work stages")?.id).toBe("settings.work-stages");
     expect(settingToOpen("take me to project stages")?.id).toBe("settings.work-stages");
+    expect(settingToOpen("open work outcomes")?.id).toBe("settings.work-stages");
+    expect(settingToOpen("where do I set item kinds")?.id).toBe("settings.work-stages");
+    expect(destinationToOpen("open item kinds")?.id).toBe("work-stages");
     const destination = destinationToOpen("open work stages");
     expect(destination?.id).toBe("work-stages");
     expect(assistantDestinationPath(assistantDestination("work-stages")!, "p 1")).toBe("/projects/p%201/work?stages=edit");

@@ -16,6 +16,7 @@ from .stored_entities import decode_stored
 from .butler_board import butler_board_router
 from .butler_case_stage import with_case_status
 from .chat_work_stage import WorkStageNote, project_work_stage_notes, with_work_stage
+from .work import WorkService, WorkStageRollup
 from .file_attribution import file_attribution_router
 from .chat_turn_headers import pending_engagement_turn_headers
 from .conditional_reads import conditional, content_etag
@@ -94,6 +95,18 @@ def mount_global_project_reads(
     ) -> list[WorkStageNote]:
         response.headers["Cache-Control"] = "no-store"
         return await project_work_stage_notes(store, engagement_id)
+
+    @app.get(
+        "/api/v1/engagements/{engagement_id}/work-stage-rollup",
+        response_model=WorkStageRollup,
+        dependencies=dependencies,
+    )
+    async def read_work_stage_rollup(
+        engagement_id: str, response: Response
+    ) -> WorkStageRollup:
+        response.headers["Cache-Control"] = "no-store"
+        with store.database.read_only():
+            return await WorkService(store).stage_rollup(engagement_id)
 
     @app.get(
         "/api/v1/engagements/{engagement_id}/work",

@@ -1,4 +1,4 @@
-import type { ChatWorkStage, WorkStage } from "../api/types";
+import type { ChatWorkStage, WorkKind, WorkOutcome, WorkStage } from "../api/types";
 
 /** The Work item fields stage views read. */
 export interface StagedItem {
@@ -110,6 +110,24 @@ export interface StageOwner {
   name: string;
   parentEngagementId?: string | null;
   workStages?: WorkStage[];
+  workKinds?: WorkKind[];
+  workOutcomes?: WorkOutcome[];
+}
+
+/** The schema a project's board uses: its own stages, kinds and outcomes, or its nearest ancestor's. */
+export function effectiveSchema<T extends StageOwner>(project: T | undefined, byId: ReadonlyMap<string, T>): { stages: WorkStage[]; kinds: WorkKind[]; outcomes: WorkOutcome[]; from?: T } {
+  const { stages, from } = effectiveStages(project, byId);
+  const owner = from ?? project;
+  if (!stages.length || !owner) return { stages: [], kinds: [], outcomes: [] };
+  return { stages, kinds: owner.workKinds ?? [], outcomes: owner.workOutcomes ?? [], from };
+}
+
+/** The stages an item of this kind may take, in order. */
+export function stagesForKind(stages: WorkStage[], kind: WorkKind | undefined): WorkStage[] {
+  if (!kind) return stages;
+  const first = kind.firstStage ? stages.findIndex((stage) => stage.key === kind.firstStage) : 0;
+  const last = kind.lastStage ? stages.findIndex((stage) => stage.key === kind.lastStage) : stages.length - 1;
+  return stages.slice(Math.max(first, 0), last < 0 ? stages.length : last + 1);
 }
 
 /** A project's own stages, or else its nearest ancestor's; `from` names that ancestor. */
