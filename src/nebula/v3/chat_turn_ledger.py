@@ -12,7 +12,7 @@ import math
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 from uuid import uuid4
 
 from sqlalchemy import and_, func, select, text
@@ -136,9 +136,10 @@ def checkpoint_token_trigger(
 ) -> int:
     """Unfolded tokens that advance the checkpoint, for the route's prices.
 
-    An advance resends ``rewrite_tokens`` (the checkpoint and the recent
-    window) uncached; between advances, each step resends the unfolded steps
-    from the cache, about half the trigger on average. With uncached input
+    An advance resends ``rewrite_tokens`` (the advanced checkpoint and the
+    recent window) uncached; between advances, each step resends the unfolded
+    steps from the cache, about half the trigger on average. Both are counted
+    as the route is sent them. With uncached input
     ``cache_discount`` times the cached price and ``step_tokens`` added per
     step, the cost per step is lowest at sqrt(2 * rewrite * step * discount).
     Never below ``CHECKPOINT_TOKEN_TRIGGER``, which suits a route without a
@@ -156,6 +157,96 @@ def checkpoint_token_trigger(
     return int(
         min(CHECKPOINT_TOKEN_TRIGGER_CEILING, max(CHECKPOINT_TOKEN_TRIGGER, balanced))
     )
+
+
+def _receipt(item: dict[str, Any], tool_index: int) -> list[Any]:
+    """One folded step's checkpoint receipt (``CHECKPOINT_STEP_FIELDS``)."""
+
+    receipt: list[Any] = [
+        _step(item),
+        tool_index,
+        str(item.get("status") or "complete")[:40],
+    ]
+    # What the call acted on, beside what came of it: a receipt that
+    # says only "completed" cannot tell the model which file it read.
+    brief = step_brief(item.get("arguments"))
+    outcome = result_summary(item.get("result_summary"), _RECEIPT_SUMMARY_CHARS)
+    # A folded lookup keeps what it found, so its receipt still answers.
+    found = lookup_identifiers(
+        item.get("name"), item.get("arguments"), item.get("provider_result")
+    )
+    if found:
+        outcome = clipped(
+            "; ".join(part for part in (outcome, "found " + ", ".join(found)) if part),
+            _RECEIPT_SUMMARY_CHARS,
+        )
+    references = [
+        str(ref.get("artifact_id"))[:120]
+        for ref in item.get("artifacts") or []
+        if isinstance(ref, dict) and ref.get("artifact_id")
+    ][:8]
+    if item.get("result_artifact_id"):
+        references.insert(0, str(item["result_artifact_id"])[:120])
+    failure = _failure_facts(item)
+    # Only a recorded problem repeats the summary; an entry with
+    # neither (a step left running) must not match on two Nones.
+    if (
+        failure
+        and "problem" in failure
+        and failure["problem"] == item.get("result_summary")
+    ):
+        del failure["problem"]
+    # Trailing fields are left off; an empty placeholder keeps the
+    # position of a later one.
+    trailing: list[Any] = [brief, outcome, references, failure]
+    while trailing and not trailing[-1]:
+        trailing.pop()
+    receipt.extend(
+        value if value else ([] if index == 2 else "")
+        for index, value in enumerate(trailing)
+    )
+    return receipt
+
+
+def _advanced_checkpoint_tokens(
+    checkpoint: TurnCheckpoint | None,
+    entries: list[dict[str, Any]],
+    byte_limit: int,
+) -> int:
+    """The checkpoint an advance now would send, in estimated tokens.
+
+    An advance resends the new checkpoint, not the one it replaces: that one
+    plus a receipt for each step it folds, the receipts bounded by
+    ``byte_limit`` and the working notes it carries outside that bound.
+    Before the first advance there is no checkpoint, yet the advance sends
+    one. Never below the current checkpoint.
+    """
+
+    current = checkpoint.token_estimate if checkpoint is not None else 0
+    tools = set(checkpoint.summary.get("tools") or []) if checkpoint else set()
+    added = 0
+    for entry in entries:
+        tool = str(entry.get("name") or "unknown")[:80]
+        if tool not in tools:
+            tools.add(tool)
+            added += _token_estimate(tool)
+        added += _token_estimate(_receipt(entry, len(tools) - 1))
+    notes = checkpoint.summary.get("working_notes") if checkpoint else None
+    bound = math.ceil(byte_limit / _BYTES_PER_TOKEN) + (
+        _token_estimate(notes) if notes else 0
+    )
+    return max(current, min(bound, current + added))
+
+
+def _wire_tokens(
+    entries: list[dict[str, Any]], group: Callable[[dict[str, Any]], str]
+) -> int:
+    """``entries`` as the route is sent them, one response group at a time."""
+
+    members: dict[str, list[dict[str, Any]]] = {}
+    for entry in entries:
+        members.setdefault(group(entry), []).append(entry)
+    return sum(_group_wire_tokens(batch) for batch in members.values())
 
 
 def recent_window_tokens(input_capacity: int) -> int:
@@ -913,7 +1004,9 @@ class ChatTurnLedger:
         ``cache_discount`` (how many times cheaper the route bills cached
         input) raises both block sizes in step (``checkpoint_token_trigger``):
         on a route with cheap cache reads, an advance's uncached rewrite costs
-        more than replaying a few more steps from the cache.
+        more than replaying a few more steps from the cache. There the
+        unfolded steps are counted as the route is sent them, as the trigger
+        is, which only ever folds later than counting them as stored.
         """
 
         history = await self.history(turn)
@@ -936,23 +1029,36 @@ class ChatTurnLedger:
             CHECKPOINT_TOKEN_TRIGGER,
             CHECKPOINT_STEP_INTERVAL,
         )
+        # The balanced trigger is in tokens as the route is sent them, so the
+        # unfolded steps are counted that way too. As stored, every call of a
+        # batch repeats its response's reasoning, in more than one field,
+        # beside bookkeeping the route never sees: counted so, a turn folded
+        # well before the balance.
+        as_sent = False
         if cache_discount is not None and uncheckpointed and not advance:
-            members: dict[str, list[dict[str, Any]]] = {}
-            for entry in history:
-                if self._group(entry) in keep_groups:
-                    members.setdefault(self._group(entry), []).append(entry)
-            window = sum(_group_wire_tokens(group) for group in members.values())
-            rewrite = window + (checkpoint.token_estimate if checkpoint else 0)
+            kept = [entry for entry in history if self._group(entry) in keep_groups]
+            window = _wire_tokens(kept, self._group)
+            # An advance resends everything from the checkpoint on uncached:
+            # the checkpoint as it advances, then the recent window.
+            rewrite = window + _advanced_checkpoint_tokens(
+                checkpoint, uncheckpointed, byte_limit
+            )
             token_trigger = checkpoint_token_trigger(
                 rewrite, window / max(1, len(keep_groups)), cache_discount
             )
             step_interval = math.ceil(
                 CHECKPOINT_STEP_INTERVAL * token_trigger / CHECKPOINT_TOKEN_TRIGGER
             )
+            as_sent = cache_discount > 1
         should_checkpoint = bool(uncheckpointed) and (
             advance
             or len(uncheckpointed) >= step_interval
-            or _token_estimate(uncheckpointed) >= token_trigger
+            or (
+                _wire_tokens(uncheckpointed, self._group)
+                if as_sent
+                else _token_estimate(uncheckpointed)
+            )
+            >= token_trigger
         )
         if should_checkpoint:
             checkpoint = await self._write_checkpoint(
@@ -983,52 +1089,7 @@ class ChatTurnLedger:
             tool = str(item.get("name") or "unknown")[:80]
             if tool not in tools:
                 tools.append(tool)
-            receipt: list[Any] = [
-                _step(item),
-                tools.index(tool),
-                str(item.get("status") or "complete")[:40],
-            ]
-            # What the call acted on, beside what came of it: a receipt that
-            # says only "completed" cannot tell the model which file it read.
-            brief = step_brief(item.get("arguments"))
-            outcome = result_summary(item.get("result_summary"), _RECEIPT_SUMMARY_CHARS)
-            # A folded lookup keeps what it found, so its receipt still answers.
-            found = lookup_identifiers(
-                item.get("name"), item.get("arguments"), item.get("provider_result")
-            )
-            if found:
-                outcome = clipped(
-                    "; ".join(
-                        part for part in (outcome, "found " + ", ".join(found)) if part
-                    ),
-                    _RECEIPT_SUMMARY_CHARS,
-                )
-            references = [
-                str(ref.get("artifact_id"))[:120]
-                for ref in item.get("artifacts") or []
-                if isinstance(ref, dict) and ref.get("artifact_id")
-            ][:8]
-            if item.get("result_artifact_id"):
-                references.insert(0, str(item["result_artifact_id"])[:120])
-            failure = _failure_facts(item)
-            # Only a recorded problem repeats the summary; an entry with
-            # neither (a step left running) must not match on two Nones.
-            if (
-                failure
-                and "problem" in failure
-                and failure["problem"] == item.get("result_summary")
-            ):
-                del failure["problem"]
-            # Trailing fields are left off; an empty placeholder keeps the
-            # position of a later one.
-            trailing: list[Any] = [brief, outcome, references, failure]
-            while trailing and not trailing[-1]:
-                trailing.pop()
-            receipt.extend(
-                value if value else ([] if index == 2 else "")
-                for index, value in enumerate(trailing)
-            )
-            steps.append(receipt)
+            steps.append(_receipt(item, tools.index(tool)))
         digest = hashlib.sha256(_canonical(entries)).hexdigest()
         summary: dict[str, Any] = {
             "schema": CHECKPOINT_SCHEMA,
