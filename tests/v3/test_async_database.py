@@ -8,7 +8,7 @@ from tests.v3.async_test_support import (
 import asyncio
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -153,6 +153,62 @@ async def test_psycopg_socket_wait_raises_a_cancel_that_meets_readiness():
     waiter.cancel()
     with pytest.raises(asyncio.CancelledError):
         await waiter
+
+
+async def test_pool_wait_raises_a_cancel_that_meets_a_returned_connection(tmp_path):
+    db = Database(
+        tmp_path / "pool-cancel.db", pool_settings=PoolSettings(1, 0, 1, timeout=5)
+    )
+    release = asyncio.Event()
+    held = asyncio.Queue()
+
+    async def hold():
+        async with db.session() as session:
+            await session.execute(text("SELECT 1"))
+            held.put_nowait(True)
+            await release.wait()
+
+    holders = []
+    try:
+        await db.initialize()
+        holders = [
+            asyncio.create_task(hold())
+            for _ in range(db.engine.sync_engine.pool.size())
+        ]
+        for _ in holders:
+            await asyncio.wait_for(held.get(), 5)
+
+        async def wait_for_connection():
+            async with db.session() as session:
+                await session.execute(text("SELECT 1"))
+
+        waiter = asyncio.create_task(wait_for_connection())
+        while db.pool_snapshot()["waiters"] == 0:
+            await asyncio.sleep(0)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        loop = asyncio.get_running_loop()
+
+        def cancel_with_the_returned_connection(*_):
+            # Runs before the woken pool getter's task step, so the cancel and
+            # the returned connection reach the waiter in the same loop pass.
+            loop.call_soon(waiter.cancel)
+
+        event.listen(
+            db.engine.sync_engine,
+            "checkin",
+            cancel_with_the_returned_connection,
+            once=True,
+        )
+        release.set()
+        await asyncio.gather(*holders)
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        assert db.pool_snapshot()["checked_out"] == 0
+    finally:
+        release.set()
+        await asyncio.gather(*holders)
+        await db.dispose()
 
 
 async def test_full_pool_waits_asynchronously_and_timeout_does_not_leak(tmp_path):
