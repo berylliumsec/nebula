@@ -5807,7 +5807,7 @@
     },
     {
       "key": "ui/src/pages/ButlerModePage.tsx::setChatSessionPriority",
-      "count": 1
+      "count": 2
     },
     {
       "key": "ui/src/pages/ButlerModePage.tsx::streamChat",
