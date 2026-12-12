@@ -212,6 +212,26 @@ describe("workspace resource recovery", () => {
     await waitFor(() => expect(state().workspace).toBe("ready"));
   });
 
+  it("keeps a collection retry that finishes after a project switch out of the new project", async () => {
+    fixture.methods.listEngagements.mockResolvedValue({ items: [
+      { id: "project", name: "Linked project A", status: "active" },
+      { id: "project-b", name: "Linked project B", status: "active" },
+    ] });
+    await mount();
+    let finishStale!: (value: unknown) => void;
+    fixture.methods.listEvidence.mockImplementationOnce(() => new Promise((resolve) => { finishStale = resolve; }));
+    fireEvent.click(screen.getByText("Retry evidence"));
+    await waitFor(() => expect(fixture.methods.listEvidence.mock.lastCall?.[0]).toBe("project"));
+
+    fixture.methods.listEvidence.mockResolvedValueOnce({ items: [{ id: "evidence-b" }] });
+    fireEvent.click(screen.getByText("Select project B"));
+    await waitFor(() => expect(state().evidence).toEqual([{ id: "evidence-b" }]));
+    await act(async () => finishStale({ items: [{ id: "evidence-a" }] }));
+    expect(state().engagement).toBe("project-b");
+    expect(state().evidence).toEqual([{ id: "evidence-b" }]);
+    expect(state().status.evidence.state).toBe("ready");
+  });
+
   it("shows a selected project before its resources finish and does not reload global catalogs", async () => {
     fixture.methods.listEngagements.mockResolvedValue({ items: [
       { id: "project", name: "Project A", status: "active" },

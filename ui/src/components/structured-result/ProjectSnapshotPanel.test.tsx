@@ -148,14 +148,31 @@ describe("the floating Project Snapshot", () => {
     const linked = { ...workUpdate, id: "linked", engagement_id: "child-project", item_id: childItem.id };
     const newest = { ...linked, id: "newest", summary: "The latest saved check-in.", source_session_id: null, source_engagement_id: null };
     workApi.request.mockImplementation(async (path: string) => path.startsWith("work/updates?") ? [linked]
-      : path.endsWith("/updates") ? [newest]
-        : path.endsWith("/work/child-work") ? childItem : []);
+      : path === "engagements/child-project" ? { id: "child-project", parent_engagement_id: "project-1" }
+        : path.endsWith("/updates") ? [newest]
+          : path.endsWith("/work/child-work") ? childItem : []);
     panel({ sessionId: "session-1" });
     const progress = await screen.findByRole("region", { name: "Current progress" });
     await waitFor(() => expect(progress).toHaveTextContent(newest.summary));
     expect(screen.getByRole("link", { name: "Open work item" })).toHaveAttribute("href", "/projects/child-project/work/child-work");
     expect(screen.getByRole("link", { name: "Open conversation" })).toHaveAttribute("href", "/projects/project-1/workbench?view=chat&session=session-1");
     expect(workApi.request).not.toHaveBeenCalledWith("engagements/project-1/work", expect.anything());
+  });
+
+  it("passes over a sibling linked project's check-in for this project's own", async () => {
+    const siblingUpdate = { ...workUpdate, id: "sibling", engagement_id: "sibling-project", item_id: "sibling-work", summary: "Sibling project progress." };
+    const ownUpdate = { ...workUpdate, id: "own", summary: "This project's own progress." };
+    workApi.request.mockImplementation(async (path: string) => path.startsWith("work/updates?")
+      ? path.includes("engagement_id=project-1") ? [ownUpdate] : [siblingUpdate]
+      : path === "engagements/sibling-project" ? { id: "sibling-project", parent_engagement_id: "parent-project" }
+        : path.endsWith("/updates") ? [ownUpdate]
+          : path === `engagements/project-1/work/${workItem.id}` ? workItem : []);
+    panel({ sessionId: "session-1" });
+    const progress = await screen.findByRole("region", { name: "Current progress" });
+    await waitFor(() => expect(progress).toHaveTextContent(ownUpdate.summary));
+    expect(progress).not.toHaveTextContent(siblingUpdate.summary);
+    expect(screen.getByRole("link", { name: "Open work item" })).toHaveAttribute("href", `/projects/project-1/work/${workItem.id}`);
+    expect(workApi.request).not.toHaveBeenCalledWith(expect.stringContaining("sibling-work"), expect.anything());
   });
 
   it("explains an empty or failed Work read and offers retry", async () => {
