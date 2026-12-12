@@ -151,6 +151,10 @@ from .harness_instructions import (
 )
 from .work import (
     WORK_DEDUPE_KEY_DESCRIPTION,
+    WORK_ITEM_SCHEMA_PROPERTIES,
+    WORK_OUTCOME_PROPERTIES,
+    WORK_REOPEN_PROPERTY,
+    WORK_SCHEMA_RULES,
     WorkCheckIn,
     WorkCreate,
     WorkGetRequest,
@@ -164,6 +168,7 @@ from .credentials import CredentialError, CredentialStore
 from .artifacts import ArtifactStore
 from .deployment_protocol import BUTLER_HOME_PROJECT
 from .domain import (
+    WORK_STAGE_KEY_PATTERN,
     BrowserSession,
     AgentRun,
     Approval,
@@ -775,6 +780,13 @@ _GATEWAY_WORK_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
                     "description": WORK_DEDUPE_KEY_DESCRIPTION,
                 },
                 "project_name": {"type": "string", "minLength": 1, "maxLength": 300},
+                "stage": {
+                    "type": "string",
+                    "pattern": WORK_STAGE_KEY_PATTERN,
+                    "description": "A stage key from work.list's stages, when the project defines stages.",
+                },
+                **WORK_ITEM_SCHEMA_PROPERTIES,
+                **WORK_OUTCOME_PROPERTIES,
             },
             "required": ["title"],
             "additionalProperties": False,
@@ -804,6 +816,13 @@ _GATEWAY_WORK_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
                         "done",
                     ],
                 },
+                "stage": {
+                    "type": "string",
+                    "pattern": WORK_STAGE_KEY_PATTERN,
+                    "description": "Move the item to this stage key from work.list's stages, when the project defines stages.",
+                },
+                **WORK_OUTCOME_PROPERTIES,
+                **WORK_REOPEN_PROPERTY,
                 "request_id": {"type": "string", "minLength": 1, "maxLength": 200},
             },
             "required": ["item_id", "summary"],
@@ -19590,8 +19609,18 @@ class HarnessRuntimeService:
                 target_id = await self.work.agent_project(
                     turn.engagement_id, list_request.project_name
                 )
+                schema = await self.work.effective_schema(
+                    await self.store.get(Engagement, target_id)
+                )
                 result = await self.work.agent_list_page(
-                    target_id, offset=list_request.offset, limit=list_request.limit
+                    target_id,
+                    offset=list_request.offset,
+                    limit=list_request.limit,
+                    envelope=(
+                        {**schema.agent_view(), "schema_rules": WORK_SCHEMA_RULES}
+                        if schema.stages
+                        else None
+                    ),
                 )
             elif name == "work.get":
                 get_request = WorkGetRequest.model_validate(arguments)
