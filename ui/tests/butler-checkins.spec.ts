@@ -108,7 +108,7 @@ import asyncio, sys
 from datetime import timedelta
 from pathlib import Path
 from nebula.v3.async_utils import close_store_resources
-from nebula.v3.domain import ButlerRecoveryCase, ChatSession, utc_now
+from nebula.v3.domain import ButlerRecoveryCase, ChatMessage, ChatSession, ChatTurn, utc_now
 from nebula.v3.storage import NebulaStore
 
 async def seed():
@@ -118,6 +118,14 @@ async def seed():
         alpha, beta = sys.argv[2], sys.argv[3]
         await store.create(ChatSession(id="checkins-goal-chat", engagement_id=beta, title="Sample parser fixture", model="test-model", provider_profile_id="provider-1"))
         await store.create(ChatSession(id="checkins-check-chat", engagement_id=beta, title="Butler check fixture", model="test-model", provider_profile_id="provider-1", metadata={"control_assistant": True}))
+        late_message = await store.create(ChatMessage(
+            engagement_id=beta, session_id="checkins-goal-chat", sequence=1,
+            role="assistant", content="The fixture work finished.",
+        ))
+        late_turn = await store.create(ChatTurn(
+            engagement_id=beta, session_id="checkins-goal-chat", model="test-model",
+            provider_profile_id="provider-1", status="complete", final_message_id=late_message.id,
+        ))
         roster = [
             {"project_id": alpha, "name": "Alpha idle at check time", "status": "active"},
             {"project_id": beta, "name": "Beta fixture", "status": "active"},
@@ -137,6 +145,9 @@ async def seed():
                 investigation_session_id=check, finished_at=now - timedelta(minutes=minutes),
                 summary_post={"state": "queued", "reason": "summary_or_decision"},
                 goal_checklist_started_at=now if scheduled else None,
+                dialogue_pending_turns=[
+                    {"project_id": beta, "session_id": source, "turn_id": late_turn.id}
+                ] if key == "needs" else [],
                 held_goal_count=1 if scheduled else 0,
                 goal_checklist_projects=roster if scheduled else [],
                 goal_checklist=[{"goal_id": "fixture-goal", "project_id": beta, "project_name": "Beta fixture", "session_id": "checkins-goal-chat", "title": "Sample parser fixture", "objective": "Continue parser research", "status": "running", "revision": 2, "review": {"verdict": "action_taken", "evidence": "Core reports parser step 4 running.", "next_step": "Verify the next turn."}}] if scheduled else [],
@@ -221,6 +232,7 @@ test("Butler check-ins list finished checks across projects on production LAN Co
       await rows.nth(0).click();
       await expect(rows.nth(0)).toHaveAttribute("aria-expanded", "true");
       await expect(pane.getByText("Approve or deny it in the chat.")).toBeVisible();
+      await expect(pane.getByText("Core: The main agent replied after this check closed.")).toBeVisible();
       await expect(pane.getByRole("button", { name: "Open Sample parser fixture" })).toBeVisible();
       await page.screenshot({ path: testInfo.outputPath("check-in-expanded.png") });
       await testInfo.attach("check-in-expanded", { path: testInfo.outputPath("check-in-expanded.png"), contentType: "image/png" });

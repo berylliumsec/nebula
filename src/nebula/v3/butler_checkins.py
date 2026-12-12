@@ -15,7 +15,7 @@ out, exactly as they are left out of the Butler chat.
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any, Literal
 
 from fastapi import APIRouter, Query, Request, Response
@@ -28,7 +28,9 @@ from .conditional_reads import conditional, content_etag
 from .database import EntityRow
 from .domain import (
     ButlerRecoveryCase,
+    ChatMessage,
     ChatSession,
+    ChatTurn,
     Engagement,
     EngagementStatus,
     utc_now,
@@ -189,11 +191,58 @@ def butler_checkins_router(store: NebulaStore) -> APIRouter:
                         )
                     )
                 }
+            pending_turn_ids = {
+                target["turn_id"]
+                for item, _ in cases
+                for target in item.dialogue_pending_turns
+            }
+            saved_replies = {}
+            if pending_turn_ids:
+                message = aliased(EntityRow)
+                saved_replies = {
+                    (turn_id, project_id, session_id): datetime.fromisoformat(saved_at)
+                    for turn_id, project_id, session_id, saved_at in await database.execute(
+                        select(
+                            EntityRow.id,
+                            EntityRow.engagement_id,
+                            _payload_text("session_id"),
+                            message.payload["created_at"].as_string(),
+                        )
+                        .join(message, message.id == _payload_text("final_message_id"))
+                        .where(
+                            EntityRow.kind == ChatTurn.entity_kind,
+                            EntityRow.id.in_(pending_turn_ids),
+                            _payload_text("status") == "complete",
+                            message.kind == ChatMessage.entity_kind,
+                            message.engagement_id == EntityRow.engagement_id,
+                            message.payload["session_id"].as_string() == _payload_text("session_id"),
+                            message.payload["role"].as_string() == "assistant",
+                            message.payload["metadata"]["kind"].as_string().is_(None),
+                            message.payload["metadata"]["retracted_at"].as_string().is_(None),
+                        )
+                    )
+                }
         items = []
         for item, name in cases:
             source = item.source_session_id
             checklist = item.goal_checklist
             exempted = set(item.goal_checklist_exempted_ids)
+            late_replies = sum(
+                saved_at > item.finished_at
+                for target in item.dialogue_pending_turns
+                if item.finished_at is not None
+                and (saved_at := saved_replies.get(
+                    (target["turn_id"], target["project_id"], target["session_id"])
+                )) is not None
+            )
+            outcome = item.outcome.strip()
+            if late_replies:
+                arrival = (
+                    "The main agent replied after this check closed."
+                    if late_replies == 1
+                    else f"{late_replies} main-agent replies arrived after this check closed."
+                )
+                outcome = f"{arrival} {outcome}".strip()
             items.append(
                 {
                     "id": item.id,
@@ -205,7 +254,7 @@ def butler_checkins_router(store: NebulaStore) -> APIRouter:
                     "title": item.summary,
                     "result": result_line(item),
                     "summary": _clip(item.check_summary.strip(), SUMMARY_CHARACTERS),
-                    "outcome": _clip(item.outcome.strip(), 500),
+                    "outcome": _clip(outcome, 500),
                     "goal_coverage": (
                         {
                             "projects": [
