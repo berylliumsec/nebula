@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ButlerModePage } from "./ButlerModePage";
+import { ApiError } from "../api/client";
 import butlerModeCss from "./ButlerModePage.module.css?raw";
 
 const requestIfChanged = vi.fn();
@@ -15,8 +16,10 @@ const holdChats = vi.fn();
 const releaseChats = vi.fn();
 const setChatSessionPriority = vi.fn();
 const setChatSessionArchived = vi.fn();
+const getChatSession = vi.fn();
+const renameChatSession = vi.fn();
 const request = vi.fn();
-const api = { request, requestIfChanged, writeChatGoal, getChatGoal, listChatMessages, getPendingChatTurn, setChatSessionPriority, setChatSessionArchived, projectHolds: { holdChats, releaseChats } };
+const api = { getChatSession, renameChatSession, request, requestIfChanged, writeChatGoal, getChatGoal, listChatMessages, getPendingChatTurn, setChatSessionPriority, setChatSessionArchived, projectHolds: { holdChats, releaseChats } };
 vi.mock("../state/WorkspaceContext", () => ({
   useWorkspace: () => ({ api, coreState: "online", engagement: undefined, engagements: [], providers: [], harnesses: [], resourceStatus: { providers: { state: "ready" }, harnesses: { state: "empty" } }, retryResource: vi.fn(), selectEngagement: vi.fn() }),
 }));
@@ -119,6 +122,43 @@ it("selects every available thread from the rail and clears them together", asyn
   expect(first).not.toBeChecked();
   expect(second).not.toBeChecked();
   expect(within(rail).queryByRole("group", { name: "Selected threads" })).toBeNull();
+});
+
+it("renames the open thread, keeps Butler's later name out, and keeps the old name when Core refuses", async () => {
+  const items = [{ session_id: "t1", title: "Summarize the board", project: bounty, state: "idle", updated_at: "2026-11-20T10:00:00Z" }];
+  requestIfChanged.mockImplementation(async (path: string) => path.startsWith("butler/threads")
+    ? { value: { items }, etag: `"${items[0].title}"` }
+    : { value: poll, etag: '"board"' });
+  getChatSession.mockResolvedValue({ id: "t1", title: "Summarize the board", revision: 4 });
+  // Butler named the thread between the read and the write; the retry carries the new revision.
+  renameChatSession
+    .mockRejectedValueOnce(Object.assign(Object.create(ApiError.prototype) as ApiError, { message: "revision changed", status: 409 }))
+    .mockImplementationOnce(async (_id: string, body: { title: string }) => { items[0] = { ...items[0], title: body.title }; return { id: "t1", title: body.title, revision: 6 }; })
+    .mockRejectedValueOnce(new Error("Core is busy."));
+  render(<MemoryRouter initialEntries={["/butler?thread=t1"]}><ButlerModePage /></MemoryRouter>);
+  const thread = await screen.findByRole("region", { name: "Thread: Summarize the board" });
+  await userEvent.click(within(thread).getByRole("button", { name: "Rename thread" }));
+  const field = within(thread).getByRole("textbox", { name: "Thread name" });
+  expect(field).toHaveValue("Summarize the board");
+  await userEvent.clear(field);
+  await userEvent.type(field, "  Board   summary {Enter}");
+  await within(thread).findByRole("heading", { name: "Board summary" });
+  expect(renameChatSession).toHaveBeenCalledTimes(2);
+  expect(renameChatSession).toHaveBeenLastCalledWith("t1", { title: "Board summary", expectedRevision: 4 });
+  expect(within(screen.getByRole("navigation", { name: "Butler threads" })).getByText("Board summary")).toBeVisible();
+
+  // Escape leaves the name as it was.
+  await userEvent.click(within(thread).getByRole("button", { name: "Rename thread" }));
+  await userEvent.type(within(thread).getByRole("textbox", { name: "Thread name" }), " draft{Escape}");
+  expect(within(thread).getByRole("heading", { name: "Board summary" })).toBeVisible();
+  expect(renameChatSession).toHaveBeenCalledTimes(2);
+
+  // A refusal keeps the field open with Core's reason.
+  await userEvent.click(within(thread).getByRole("button", { name: "Rename thread" }));
+  await userEvent.type(within(thread).getByRole("textbox", { name: "Thread name" }), " v2");
+  await userEvent.click(within(thread).getByRole("button", { name: "Save name" }));
+  expect(await within(thread).findByText("Core is busy. The name is unchanged.")).toHaveAttribute("role", "alert");
+  expect(within(thread).getByRole("textbox", { name: "Thread name" })).toHaveValue("Board summary v2");
 });
 
 it("marks a thread Butler never answered as not answered, and says so when opened", async () => {

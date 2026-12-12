@@ -13,6 +13,7 @@ from tests.v3.async_test_support import AsyncTestClient as TestClient
 
 from nebula.v3.api import create_app
 from nebula.v3.butler_sessions import ButlerSessionReservation, reserve_butler_session
+from nebula.v3.chat_naming import should_name
 from nebula.v3.credentials import CredentialStore
 from nebula.v3.domain import (
     ChatBackend,
@@ -199,8 +200,9 @@ async def test_thread_reservation_runs_beside_the_current_butler_conversation(
     for thread in threads:
         assert thread.metadata["control_assistant"] is True
         assert thread.metadata["butler_thread"] is True
-        # Core does not rename a thread from its first exchange.
-        assert thread.metadata["initial_title_state"] == "operator"
+        # Butler names a thread from its first message, like any chat.
+        assert thread.metadata["initial_title_state"] == "pending"
+        assert should_name(thread)
     assert "butler_thread" not in current.metadata
 
     # The panel's conversation stays the project's current Butler session.

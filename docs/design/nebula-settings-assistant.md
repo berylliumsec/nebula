@@ -1562,7 +1562,11 @@ whose chats need the operator or are working stay under **Active** with their
 counts above **Quiet**, ↑/↓ move, Enter opens the project's thread and Esc
 closes the list. It renders the first 80 matches and says to keep typing for
 more. Parallel
-**Threads** follow below. Text added to Butler from the selection menu while in
+**Threads** follow below. A new thread shows the operator's first message as its
+name until Butler's runtime names it from that message, as any chat is named;
+**Rename thread** (pencil) in the open thread's header saves the operator's own
+name in Core (Enter saves, Esc cancels) and Butler never renames it after that.
+Text added to Butler from the selection menu while in
 Butler mode joins the composer's **selected context** and is sent with the next
 message; remove an item with its ×.
 
