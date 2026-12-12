@@ -106,6 +106,7 @@ describe("providerWithDiscoveredModels", () => {
   it.each([
     ["ZDR", { openrouter_providers: ["wafer"], openrouter_zdr: true }],
     ["allowed upstreams", { openrouter_providers: ["relace"] }],
+    ["preferred upstream order", { openrouter_providers: ["wafer"], openrouter_provider_order: ["wafer"] }],
   ])("drops old OpenRouter discovery when %s changes", (_change, options) => {
     const previous = checked({
       providerType: "openrouter",

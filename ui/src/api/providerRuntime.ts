@@ -29,6 +29,7 @@ export function providerWithDiscoveredModels(
   const sameOpenRouterPolicy = previous?.providerType !== "openrouter" || (
     previous.options.openrouter_zdr === next.options.openrouter_zdr
     && JSON.stringify(previous.options.openrouter_providers ?? []) === JSON.stringify(next.options.openrouter_providers ?? [])
+    && JSON.stringify(previous.options.openrouter_provider_order ?? []) === JSON.stringify(next.options.openrouter_provider_order ?? [])
   );
   const checked = previous?.lastCheckedAt
     && previous.id === next.id

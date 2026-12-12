@@ -4148,6 +4148,20 @@ def _remember_session_upstream(request: ModelRequest, upstream: Any) -> None:
         _SESSION_UPSTREAMS.popitem(last=False)
 
 
+def _openrouter_slug_list(raw: Any) -> list[str]:
+    """Trimmed, lowercased, deduplicated upstream slugs from a profile option."""
+
+    if not isinstance(raw, list):
+        return []
+    return list(
+        dict.fromkeys(
+            item.strip().lower()
+            for item in raw
+            if isinstance(item, str) and item.strip()
+        )
+    )
+
+
 def session_upstream(session_id: str) -> str | None:
     """The upstream that last answered ``session_id`` in this process."""
 
@@ -4659,13 +4673,31 @@ class OpenAICompatibleProvider(ModelProvider):
                 payload["provider"] = {**payload.get("provider", {}), "only": allowed}
             if self.openrouter_require_zdr:
                 payload["provider"] = {**payload.get("provider", {}), "zdr": True}
-            previous = session_upstream(session_id) if session_id else None
+            operator_order = [
+                slug
+                for slug in self.openrouter_provider_order
+                if not allowed or slug in allowed
+            ]
+            previous = (
+                session_upstream(session_id)
+                if session_id and not operator_order
+                else None
+            )
             preferred = (
                 self.config.openrouter_provider_slugs.get(previous.casefold())
                 if previous
                 else None
             )
-            if preferred and (not allowed or preferred in allowed):
+            if operator_order:
+                # The operator's preferred upstreams, most preferred first. A
+                # stable order sends every request of a chat to the same
+                # upstream, so its prompt cache stays warm; fallbacks stay on.
+                # The session's last upstream never overrides this choice.
+                payload["provider"] = {
+                    **payload.get("provider", {}),
+                    "order": operator_order,
+                }
+            elif preferred and (not allowed or preferred in allowed):
                 # The upstream whose prompt cache holds this conversation goes
                 # first; fallbacks stay on, so it is a preference, not a pin.
                 payload["provider"] = {
@@ -5175,15 +5207,14 @@ class OpenAICompatibleProvider(ModelProvider):
     def openrouter_allowed_providers(self) -> list[str]:
         """Upstream provider slugs the operator allows (empty means any)."""
 
-        raw = self.config.options.get("openrouter_providers")
-        if not isinstance(raw, list):
-            return []
-        return list(
-            dict.fromkeys(
-                item.strip().lower()
-                for item in raw
-                if isinstance(item, str) and item.strip()
-            )
+        return _openrouter_slug_list(self.config.options.get("openrouter_providers"))
+
+    @property
+    def openrouter_provider_order(self) -> list[str]:
+        """Upstream slugs the operator prefers, most preferred first."""
+
+        return _openrouter_slug_list(
+            self.config.options.get("openrouter_provider_order")
         )
 
     @property

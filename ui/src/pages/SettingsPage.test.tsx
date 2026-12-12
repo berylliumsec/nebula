@@ -391,6 +391,29 @@ describe("settings page dialogs", () => {
     ));
   });
 
+  it("keeps the preferred upstream order when an OpenRouter profile is edited", async () => {
+    workspace.providerCatalog = [openrouter] as never[];
+    workspace.providers = [{
+      ...savedOpenrouter,
+      options: { ...savedOpenrouter.options, openrouter_provider_order: ["upstream-b", "upstream-a"] },
+    }] as never[];
+    workspace.updateProvider.mockResolvedValue(undefined);
+    const user = userEvent.setup();
+    renderSettings("/settings#provider-settings");
+
+    await user.click(screen.getByRole("button", { name: "Edit OpenRouter" }));
+    const dialog = screen.getByRole("dialog", { name: "Edit OpenRouter" });
+    await user.click(within(dialog).getByRole("checkbox", { name: /Require zero data retention/ }));
+    await user.click(within(dialog).getByRole("button", { name: "Save provider" }));
+
+    await waitFor(() => expect(workspace.updateProvider).toHaveBeenCalledWith(
+      savedOpenrouter.id,
+      expect.objectContaining({
+        options: { openrouter_providers: ["relace"], openrouter_provider_order: ["upstream-b", "upstream-a"] },
+      }),
+    ));
+  });
+
   it("describes the output default Core sizes from the model", async () => {
     const user = userEvent.setup();
     renderSettings("/settings");

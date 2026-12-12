@@ -2619,6 +2619,23 @@ class ProviderProfile(Entity):
                 and type(options["openrouter_zdr"]) is not bool
             ):
                 raise ValueError("provider option openrouter_zdr must be a boolean")
+            if (
+                self.provider_type == "openrouter"
+                and "openrouter_provider_order" in options
+            ):
+                order = options["openrouter_provider_order"]
+                if not isinstance(order, list) or not all(
+                    isinstance(item, str) for item in order
+                ):
+                    raise ValueError(
+                        "provider option openrouter_provider_order must be a list of upstream provider slugs"
+                    )
+                # Most preferred first; empty entries and repeats carry no order.
+                options["openrouter_provider_order"] = list(
+                    dict.fromkeys(
+                        item.strip().lower() for item in order if item.strip()
+                    )
+                )
             for key in ("context_window", "max_output_tokens"):
                 value = options.get(key)
                 if value is not None and (

@@ -235,4 +235,34 @@ def test_zdr_option_requires_a_boolean():
         )
 
 
+def test_upstream_order_option_is_normalized_and_must_be_a_list():
+    profile = ProviderProfile(
+        name="OpenRouter",
+        provider_type="openrouter",
+        metadata={
+            "options": {
+                "openrouter_provider_order": [
+                    " Upstream-B",
+                    "upstream-a",
+                    "upstream-b",
+                    "",
+                ]
+            }
+        },
+    )
+    assert profile.metadata["options"]["openrouter_provider_order"] == [
+        "upstream-b",
+        "upstream-a",
+    ]
+    for invalid in ("upstream-a", ["upstream-a", 3]):
+        with pytest.raises(
+            ValueError, match="openrouter_provider_order must be a list"
+        ):
+            ProviderProfile(
+                name="OpenRouter",
+                provider_type="openrouter",
+                metadata={"options": {"openrouter_provider_order": invalid}},
+            )
+
+
 pytestmark = pytest.mark.anyio
