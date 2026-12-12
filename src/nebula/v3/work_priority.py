@@ -15,7 +15,7 @@ from __future__ import annotations
 import time
 from typing import TYPE_CHECKING, Literal
 
-from .domain import ChatSession, Engagement
+from .domain import ButlerGoalWatch, ChatSession, Engagement
 from .storage import NotFoundError
 
 if TYPE_CHECKING:
@@ -151,3 +151,21 @@ async def high_project_ids(store: "NebulaStore") -> frozenset[str]:
     )
     _projects_cache = (now, frozenset(projects))
     return _projects_cache[1]
+
+
+async def projects_with_high_running_goal(store: "NebulaStore") -> frozenset[str]:
+    """Projects with a running goal whose chat is high priority.
+
+    When any exist, Butler's scheduled checks cover only prioritized goals, so
+    a per-project scheduled check skips the other projects.
+    """
+
+    found: set[str] = set()
+    for project_id in await high_project_ids(store):
+        for watch in await store.find_entities(
+            ButlerGoalWatch, {"status": "running"}, engagement_id=project_id
+        ):
+            if await is_high(store, project_id, watch.session_id):
+                found.add(project_id)
+                break
+    return frozenset(found)
