@@ -109,6 +109,12 @@ def read_work_stage_parent(parent_id: str) -> Iterator[None]:
         _work_stage_parent.reset(token)
 
 
+def work_stage_parent() -> str | None:
+    """The parent Engagement a ``read_work_stage_parent`` block may read."""
+
+    return _work_stage_parent.get()
+
+
 @contextmanager
 def observer_reads() -> Iterator[None]:
     """Let the Butler home worker's reads see every project's committed rows.

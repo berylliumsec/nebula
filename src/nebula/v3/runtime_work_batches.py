@@ -31,6 +31,7 @@ from .database import (
 )
 from .deployment_protocol import GLOBAL_EXECUTION_PROJECT, ReleaseManifest
 from .diagnostics import record_caught_exception
+from .execution_scope import work_stage_parent
 from .domain import Engagement, WorkItem, WorkUpdate
 from .runtime_coordination import (
     HTTP_FOLLOW_COMMAND,
@@ -49,6 +50,7 @@ from .work import (
     WorkImportProjectResult,
     WorkImportResult,
     WorkProjectBatchUpdate,
+    WorkRuleError,
     WorkService,
 )
 
@@ -151,7 +153,10 @@ class _ProjectStore(GlobalSqlStore):
             if isinstance(entity, Engagement)
             else getattr(entity, "engagement_id", None)
         )
-        if owner != self.project_id:
+        # A sub-project without stages reads the ancestor whose Work schema
+        # it inherits; that one Engagement read is the only cross-project read.
+        inherited = isinstance(entity, Engagement) and entity.id == work_stage_parent()
+        if owner != self.project_id and not inherited:
             raise LeaseLost("A Work batch cannot read another project's Work records")
         return entity
 
@@ -993,6 +998,14 @@ class RuntimeWorkBatches:
                 )
             try:
                 result = await self._apply(body)
+            except (WorkRuleError, LeaseLost) as error:
+                # diagnostic-expected: the project's Work schema refused an item,
+                # or the plan reached outside its project. Both repeat on every
+                # retry, so the batch fails (rolled back) instead of holding its
+                # participants' Work lanes behind a queued barrier.
+                raise _InvalidBatch(
+                    f"The Work batch was not applied: {error}"
+                ) from None
             except ValidationError:
                 # diagnostic-expected: an older accepted plan can pass the
                 # import DTO but fail domain construction. Roll back the whole
