@@ -584,3 +584,67 @@ async def test_running_turn_reads_do_not_queue_for_the_writer_key(worker):
     # The precompaction plan read only: it never fell back to the writer key.
     assert retries[0] == 0
     await chat.shutdown()
+
+
+async def test_execution_claim_reads_do_not_queue_for_the_writer_key(worker):
+    from types import SimpleNamespace
+
+    from nebula.v3.chat import ChatHistoryConflict
+    from nebula.v3.domain import utc_now
+
+    profile = await worker.control.create(_profile(local=True))
+    chat = ChatService(worker.runtime)
+    session = await worker.control.create(
+        ChatSession(
+            engagement_id="project",
+            title="Synthetic",
+            provider_profile_id=profile.id,
+            model="model-a",
+        )
+    )
+    owned = await worker.control.create(
+        ChatTurn(
+            session_id=session.id,
+            engagement_id="project",
+            provider_profile_id=profile.id,
+            model="model-a",
+            status=ChatTurnStatus.ROUTING,
+            execution_owner_id=chat.worker_id,
+            execution_claim_id="this-claim",
+            execution_claimed_at=utc_now(),
+        )
+    )
+    other = await worker.control.create(
+        ChatTurn(
+            session_id=session.id,
+            engagement_id="project",
+            provider_profile_id=profile.id,
+            model="model-a",
+            status=ChatTurnStatus.ROUTING,
+            execution_owner_id="another-worker",
+            execution_claim_id="their-claim",
+            execution_claimed_at=utc_now(),
+        )
+    )
+    await worker.runtime.database.initialize()
+    async with holding_the_writer_key(worker):
+        with execution_context(worker.lease):
+            async with asyncio.timeout(3):
+                mine = SimpleNamespace(turn=owned, execution_claim_id="this-claim")
+                assert (await chat._assert_execution_owner(mine)).id == owned.id
+                stale = SimpleNamespace(turn=other, execution_claim_id="this-claim")
+                with pytest.raises(ChatHistoryConflict, match="ownership changed"):
+                    await chat._assert_execution_owner(stale)
+                # Another worker's claim is refused, and releasing a claim
+                # this worker no longer holds changes nothing, by reads alone.
+                taken = SimpleNamespace(turn=other, execution_claim_id=None)
+                with pytest.raises(ChatHistoryConflict, match="already owned"):
+                    await chat._claim_execution_once(taken)
+                gone = SimpleNamespace(
+                    turn=other,
+                    execution_claim_id="this-claim",
+                    execution_claim_released=False,
+                )
+                await chat._release_execution(gone)
+                assert gone.execution_claim_released is False
+    await chat.shutdown()
