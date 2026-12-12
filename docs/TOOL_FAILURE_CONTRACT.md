@@ -3,7 +3,10 @@
 `nebula.tool-failure/v1` is the model-facing failure envelope for Core-owned
 tools. It carries the actual offered tool description, required argument names,
 and effective input schema, plus a Core-authored problem and next action. The
-schema is inline when it fits within 4,000 bytes. Larger schemas carry the
+schema is repeated only when the failure is about the call's input
+(`invalid_arguments`, or a named `invalid_input`); other failures, such as a
+command that exited non-zero, a denial or a timeout, carry `null` and the
+schema reference. The schema is inline when it fits within 4,000 bytes. Larger schemas carry the
 relevant field, a SHA-256 schema reference, and `schema_truncated: true`. The whole
 envelope stays within the 8 KiB model-result limit; optional previews and long
 descriptions are reduced before the schema or recovery instruction.
@@ -42,7 +45,7 @@ Core writes them, and none holds tool or exception text.
 | `side_effects` | `none` or `unknown` |
 | `invalid_input` | the argument at fault, or `null` |
 | `usage` | bounded offered tool description, required argument names, and declaration source; `null` when the tool was never offered |
-| `effective_input_schema` | the schema offered for the call (see above), or `null` |
+| `effective_input_schema` | the schema offered for the call when the input is at fault (see above), or `null` |
 | `schema_truncated` | `true` when only the relevant field is repeated |
 | `schema_reference` | `<tool>@<version>:sha256:<digest>` of the full schema, or `null` |
 | `next_action` | Core's fixed guidance for the category and effects |

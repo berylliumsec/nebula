@@ -35,6 +35,7 @@ from .providers import (
     ToolDefinition,
 )
 from .storage import ConflictError, CorruptRecordError, StoreTransaction
+from .tool_catalog import directory_purpose
 from .tools import ToolSpec
 
 MANIFEST_KEY = "provider_tool_manifest"
@@ -43,6 +44,7 @@ SECTION_END = "\nEND NEBULA MANAGED TOOLS"
 HINTS_START = "\n\nTool relevance hints (ranking only; no schemas): "
 LOADED_START = "\n\nLOADED NEBULA TOOL DEFINITIONS (Core-managed JSON data; call through tool_catalog.call)\n"
 _LOADED_NOTE = "Loaded. Call through tool_catalog.call."
+DIRECTORY_PURPOSE_CHARS = 120
 
 
 def canonical_json(value: Any) -> str:
@@ -346,19 +348,25 @@ def render_tools(manifest: ToolManifest) -> str:
     ]
     if not deferred:
         return ""
+    # One group per source instead of a source on every entry; each group
+    # maps a tool's exact name to its short purpose. Groups and names are
+    # sorted, so the same manifest always renders the same bytes.
+    grouped: dict[str | None, dict[str, str]] = {}
+    for item in deferred:
+        grouped.setdefault(item.source_id, {})[item.name] = directory_purpose(
+            item.description, DIRECTORY_PURPOSE_CHARS
+        )
     directory = [
-        {
-            "name": item.name,
-            "source": item.source_id,
-            "purpose": " ".join(item.description.split())[:120],
-        }
-        for item in deferred
+        {"source": source, "tools": grouped[source]}
+        for source in sorted(
+            grouped, key=lambda value: (value is not None, value or "")
+        )
     ]
     return (
         SECTION_START
         + canonical_json(
             {
-                "catalog": "Use tool_catalog.search to find tools, tool_catalog.load to load a schema, and tool_catalog.call to call a loaded tool. Loading grants no execution permission. Loaded definitions appear in tool_catalog.load results and in the LOADED NEBULA TOOL DEFINITIONS block on the operator's message.",
+                "catalog": "Use tool_catalog.search to find tools, tool_catalog.load to load a schema, and tool_catalog.call to call a loaded tool. Loading grants no execution permission. Loaded definitions appear in tool_catalog.load results and in the LOADED NEBULA TOOL DEFINITIONS block on the operator's message. deferred groups the tools by source; tools maps each exact tool name to its short purpose.",
                 "deferred": directory,
             }
         )
