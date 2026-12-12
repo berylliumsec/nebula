@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { ArrowDown, ArrowLeft, ArrowUp, Cpu, Check, ChevronDown, ChevronUp, Columns3, Square, ChevronRight, ExternalLink, Archive, Trash2, ListTodo, MoreHorizontal, PanelLeft, PanelRight, Pause, Pencil, Play, Plus, Search, SlidersHorizontal, Workflow, Send, X } from "lucide-react";
-import type { ApiClient } from "../api/client";
+import { ApiError, type ApiClient } from "../api/client";
 import { butlerCaseStage } from "../butlerStage";
 import { chatStageName } from "./workStages";
 import { Timestamp } from "../components/Timestamp";
@@ -9,7 +9,7 @@ import { ButlerStageLabel } from "../components/ButlerStageLabel";
 import { WorkStageLabel } from "../components/WorkStageLabel";
 import { ALL_PROJECTS, NO_STAGE_FILTER, parseStageFilter, stageFilterActive, stageFilterOptions, stageFilterSummary, toggleStageFilter, type BoardStageFilter, SECTION_LABEL, VIEW_SECTION_LABEL, holdAllActive, holdBoardChats, isHoldable, releaseBoardHolds, releaseSummary, type BoardViewSection, type PlacedHold, boardElapsed, boardSectionOpen, boardStatusLabel, cancelProposedGoalChat, removeBoardChats, type BoardChatRemoval, isResumableIdle, listActiveGoals, listResumableIdle, resumeIdleGoals, goalChatProposalFromReceipt, parseBoardSectionState, sectionOfGoalStatus, startProposedGoalChat, toggleBoardSection, type BoardSectionOpenState, type GoalChatProposal, getButlerBoardIfChanged, groupButlerBoard, operatorActionCheckLabel, resolveOperatorAction, type OperatorActionOutcome, type OperatorActionRequest, listButlerThreadsIfChanged, type ButlerBoard, type ButlerBoardGroup, type ButlerBoardGrouping, type ButlerBoardItem, type ButlerBoardSectionGroup, type ButlerThread } from "../api/butlerBoard";
 import { startBoardCoordination, stopBoardCoordination, type BoardCoordinationGroup } from "../api/butlerBoard";
-import type { ChatStreamEvent, PersistedChatMessage } from "../api/types";
+import type { ChatSessionSummary, ChatStreamEvent, PersistedChatMessage } from "../api/types";
 import { ButlerLiveWorkBlock, ButlerSavedWorkBlock, butlerAnswerText, butlerLiveWork, type ButlerLiveWork } from "../components/ButlerWork";
 import { activityFromEvent, activityFromPendingTurn, type ThreadActivity } from "./butlerThreadActivity";
 import { startVisiblePoll } from "../api/visiblePoll";
@@ -556,7 +556,35 @@ export function ButlerModePage() {
   const [bulkBusy, setBulkBusy] = useState<"archive" | "delete">();
   const [bulkConfirm, setBulkConfirm] = useState(false);
   const [bulkNote, setBulkNote] = useState<{ text: string; failed: boolean }>();
-  useEffect(() => { setConfirmDelete(undefined); setThreadAction(undefined); }, [openThreadId]);
+  // The open thread's name while the operator edits it.
+  const [rename, setRename] = useState<{ sessionId: string; draft: string; busy?: boolean; error?: string }>();
+  useEffect(() => { setConfirmDelete(undefined); setThreadAction(undefined); setRename(undefined); }, [openThreadId]);
+  // Renames a thread in Core; Butler then leaves the operator's name alone.
+  const renameThread = async (sessionId: string) => {
+    if (!api || !rename || rename.sessionId !== sessionId || rename.busy) return;
+    const title = rename.draft.replace(/\s+/g, " ").trim();
+    const current = threads.find((item) => item.sessionId === sessionId);
+    if (!title || title === current?.title) { setRename(undefined); return; }
+    setRename({ ...rename, busy: true, error: undefined });
+    try {
+      const write = async () => api.renameChatSession(sessionId, { title, expectedRevision: (await api.getChatSession(sessionId)).revision });
+      let updated: ChatSessionSummary;
+      try {
+        updated = await write();
+      } catch (caught) {
+        // Butler naming the thread at the same moment moves its revision; the operator's name still wins.
+        if (!(caught instanceof ApiError) || caught.status !== 409) throw caught;
+        updated = await write();
+      }
+      setThreads((items) => items.map((item) => item.sessionId === sessionId ? { ...item, title: updated.title } : item));
+      setRename(undefined);
+      threadsEtag.current = undefined;
+      threadsPoll.current?.poke();
+    } catch (caught) {
+      void logCaughtDiagnostic("interface.butler_mode.thread_rename_failed", "Butler mode could not rename a thread.", caught, "butler_mode");
+      setRename((prior) => prior && prior.sessionId === sessionId ? { ...prior, busy: false, error: `${caught instanceof Error ? caught.message : "Core could not rename this thread."} The name is unchanged.` } : prior);
+    }
+  };
   // Archives or deletes one thread in Core and drops it from Butler mode; throws when Core refuses.
   const applyThreadRemoval = async (client: ApiClient, sessionId: string, action: "archive" | "delete") => {
     if (action === "archive") await client.setChatSessionArchived(sessionId, true);
@@ -1907,7 +1935,13 @@ export function ButlerModePage() {
       {compact && <button type="button" className={styles.iconButton} aria-label="Back to threads" title="Back to threads" onClick={() => openThread(undefined)}><ArrowLeft size={16} aria-hidden="true" /></button>}
       {railToggle}
       <div className={styles.threadIdentity}>
-        <h2>{openThreadSummary?.title ?? "New thread"}</h2>
+        {openThreadSummary && rename?.sessionId === openThreadSummary.sessionId
+          ? <form className={styles.renameForm} onSubmit={(event) => { event.preventDefault(); void renameThread(openThreadSummary.sessionId); }}>
+            <input value={rename.draft} maxLength={200} autoFocus aria-label="Thread name" disabled={rename.busy} onChange={(event) => setRename({ ...rename, draft: event.target.value, error: undefined })} onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); setRename(undefined); } }} />
+            <button type="submit" className={styles.iconButton} disabled={rename.busy || !rename.draft.trim()} aria-label="Save name" aria-busy={rename.busy} title="Save name"><Check size={16} aria-hidden="true" /></button>
+            <button type="button" className={styles.iconButton} disabled={rename.busy} aria-label="Cancel rename" title="Cancel rename" onClick={() => setRename(undefined)}><X size={16} aria-hidden="true" /></button>
+          </form>
+          : <h2>{openThreadSummary?.title ?? "New thread"}</h2>}
         {openThreadSummary && <span className={styles.muted}>{showCombined ? `${openSiblings.length + 1} projects` : openThreadSummary.project.name}</span>}
       </div>
       {openThreadSummary && (() => {
@@ -1915,6 +1949,7 @@ export function ButlerModePage() {
         const busy = threadAction?.sessionId === openThreadSummary.sessionId ? threadAction.busy : undefined;
         const why = running ? "Butler is still answering this thread. Wait for it to finish first." : undefined;
         return <span className={styles.threadActions}>
+          {rename?.sessionId !== openThreadSummary.sessionId && <button type="button" className={styles.iconButton} disabled={Boolean(busy)} aria-label="Rename thread" title="Rename thread" onClick={() => setRename({ sessionId: openThreadSummary.sessionId, draft: openThreadSummary.title })}><Pencil size={16} aria-hidden="true" /></button>}
           <button type="button" className={styles.iconButton} disabled={running || Boolean(busy)} aria-label="Archive" aria-busy={busy === "archive"} title={why ?? "Archive thread"} onClick={() => void removeThread(openThreadSummary.sessionId, "archive")}><Archive size={16} aria-hidden="true" /></button>
           <button type="button" className={`${styles.threadAction} ${styles.threadDelete}`} disabled={running || Boolean(busy)} title={why ?? "Delete this thread and its messages"} aria-expanded={confirmDelete === openThreadSummary.sessionId} onClick={() => setConfirmDelete(openThreadSummary.sessionId)}>Delete</button>
         </span>;
@@ -1929,6 +1964,7 @@ export function ButlerModePage() {
       </span>
     </div>}
     {openThreadSummary && threadAction?.sessionId === openThreadSummary.sessionId && threadAction.error && <div className={styles.error} role="alert">{threadAction.error}</div>}
+    {openThreadSummary && rename?.sessionId === openThreadSummary.sessionId && rename.error && <div className={styles.error} role="alert">{rename.error}</div>}
     {openSiblings.length > 0 && !showCombined && <p className={styles.siblings}><button type="button" className={styles.link} onClick={() => openThread(openThreadId)}>Combined answer</button><span className={styles.muted}>Asked together with</span>{openSiblings.map((item) => <button key={item.threadId} type="button" className={styles.link} onClick={() => openThread(item.threadId, true)}>{item.projectName} →</button>)}</p>}
     <div className={styles.messagesWrap}>
     <div ref={messagesRef} className={styles.messages} role="log" aria-label="Butler thread messages" aria-live="polite" onScroll={measureLatest}>

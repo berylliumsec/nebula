@@ -283,9 +283,11 @@ async def _reserve_butler_session(
         if row is not None and not request.thread:
             return decode_stored(ChatSession, row.payload)
         title = (request.title or "Butler thread") if request.thread else "Butler"
-        # A thread keeps the operator's question as its name.
+        # A thread starts named after the operator's question; Butler's runtime
+        # then names it from that first message, as any chat is named, unless
+        # the operator renames it first.
         thread_metadata = (
-            {"butler_thread": True, "initial_title_state": "operator"}
+            {"butler_thread": True, "initial_title_state": "pending"}
             if request.thread
             else {}
         )

@@ -106,6 +106,15 @@ export const settingCatalog: SettingCatalogEntry[] = [
     keywords: ["stage notes", "project snapshots", "Butler project snapshot", "work by stage", "project stage progress", "what is happening at each stage"],
   },
   {
+    id: "settings.butler-rename-thread",
+    label: "Rename a Butler thread",
+    description: "Butler names each new thread from your first message. Open a Butler thread and choose Rename thread (pencil) to give it your own name; Butler then keeps your name",
+    category: "Automation",
+    scope: "Workspace",
+    target: "butler-threads",
+    keywords: ["butler", "butler threads", "rename thread", "rename butler thread", "thread name", "thread title", "name a thread", "change thread name"],
+  },
+  {
     id: "settings.butler-edit-message",
     label: "Edit a Butler message",
     description: "Open a Butler thread, choose Edit message on one of your messages, then Send edited message to replace it and continue in the same thread",

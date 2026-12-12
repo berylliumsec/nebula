@@ -1551,3 +1551,19 @@ a.sheetRow { text-decoration: none; }
   .projectNotes :global(.note-editor > header) { align-items: stretch; flex-wrap: wrap; }
   .projectNotes :global(.note-editor > header > div) { flex-wrap: wrap; }
 }
+
+/* Renaming the open thread: the name field takes the title's place. */
+.renameForm { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.renameForm input {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-weight: var(--weight-medium);
+}
+.renameForm .iconButton { flex: none; }
+.mode[data-compact="true"] .renameForm input { min-height: var(--touch-target); }
