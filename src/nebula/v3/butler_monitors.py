@@ -1,0 +1,945 @@
+"""Butler monitors: standing instructions that wake a Butler thread.
+
+An operator asks Butler, in a Butler thread, to keep an eye on goal work and
+act when something is true ("watch this goal until it writes a report, then
+open it for review", "keep me posted on this project"). A monitor keeps that
+instruction. See ``docs/design/butler-monitors.md``.
+
+Rules:
+
+* **Target.** One goal, or every goal of a project, in the thread's project
+  (its focus project for a Butler home thread) or one of that project's
+  sub-projects. Only a home thread can reach sub-projects: it runs on Butler's
+  own worker, which may read any project's committed rows. A project-local
+  Butler thread can watch only its own project.
+* **Activity.** Any write to a watched goal (each goal turn, check-in, plan or
+  status change bumps the goal) after ``seen_through`` is new activity. A goal
+  target that completes, is cancelled or is deleted has ended.
+* **One wake per thread.** A pass queues at most one follow-up into a thread
+  (``chat_queue.py``), covering every monitor of that thread with new
+  activity, and queues no other until that one settles. Activity that arrives
+  meanwhile joins the next wake. This only removes duplicates; there is no
+  minimum interval.
+* **Verdict.** Butler resolves each monitor in the wake with
+  ``nebula.monitors.resolve``: ``continue`` or ``done``. A wake that settles
+  without a verdict counts as ``continue`` so the same activity is not offered
+  forever; the history records ``no_verdict``. A target that ended closes the
+  monitor ``target_ended`` after its final wake unless Butler said ``done``.
+* **Lifecycle.** Archiving or deleting the thread cancels its monitors. Holds
+  and deploys need nothing here: the wake is a durable queue item and the
+  monitor is a row.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from contextlib import nullcontext
+from datetime import datetime
+from typing import Any, Literal
+from uuid import uuid4
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+
+from .database import EntityRow
+from .deployment_protocol import BUTLER_HOME_PROJECT
+from .diagnostics import record_caught_exception
+from .domain import (
+    ButlerMonitor,
+    ChatBackend,
+    ChatGoal,
+    ChatGoalStatus,
+    ChatMessage,
+    ChatRole,
+    ChatSession,
+    ChatTurn,
+    Engagement,
+    EngagementStatus,
+    HarnessProfile,
+    ProviderProfile,
+    RiskClass,
+    utc_now,
+)
+from .execution_scope import observer_reads
+from .storage import ConflictError, NebulaStore, NotFoundError
+from .tools import AnalysisTool, IdempotencyBehavior, ToolSpec
+
+MONITOR_CONTEXT_KIND = "butler_monitor"
+WAKE_KEY_PREFIX = "butler-monitor-wake:"
+ACTIVE_LIMIT_PER_THREAD = 20
+SUB_PROJECT_LIMIT = 500
+CHANGED_GOALS_SHOWN = 8
+EXCERPT_CHARACTERS = 800
+HISTORY_LIMIT = 20
+ENDED_GOAL_STATUSES = {ChatGoalStatus.COMPLETED.value, ChatGoalStatus.CANCELLED.value}
+MONITOR_ACTION_NAMES = frozenset(
+    {
+        "nebula.monitors.list",
+        "nebula.monitors.targets",
+        "nebula.monitors.create",
+        "nebula.monitors.cancel",
+        "nebula.monitors.resolve",
+    }
+)
+
+WAKE_INSTRUCTIONS = (
+    "Core sent this because goal activity changed what the operator asked you "
+    "to monitor. It is not an operator message. For each monitor below, judge "
+    "the operator's instruction against the new activity; read the goal "
+    "further (its chat, Work or reports) when the summary is not enough. When "
+    "the instruction's condition is met, do what it asks. Then resolve every "
+    "monitor listed with nebula.monitors.resolve through "
+    "nebula.capabilities.change: verdict 'done' when the instruction is "
+    "complete, otherwise 'continue', with a one-line note. If there is nothing "
+    "new for the operator, reply in one short line."
+)
+
+
+class MonitorError(ValueError):
+    """An operator or Butler request Core refuses, with a plain reason."""
+
+
+def _clip(text: str, limit: int) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _iso(value: datetime | None) -> str | None:
+    return value.isoformat() if value is not None else None
+
+
+def is_home_thread(session: ChatSession) -> bool:
+    return session.engagement_id == BUTLER_HOME_PROJECT
+
+
+def thread_project(session: ChatSession) -> str:
+    """The project a Butler thread is about."""
+
+    if is_home_thread(session):
+        focus = session.metadata.get("butler_focus_project")
+        if isinstance(focus, str) and focus:
+            return focus
+        raise MonitorError(
+            "this Butler thread has no project; pick a project in Butler first"
+        )
+    return session.engagement_id
+
+
+def _reads(session: ChatSession):
+    """Reads of other projects' rows: only Butler's own worker may make them."""
+
+    return observer_reads() if is_home_thread(session) else nullcontext()
+
+
+def monitor_view(monitor: ButlerMonitor) -> dict[str, Any]:
+    return {
+        "id": monitor.id,
+        "revision": monitor.revision,
+        "session_id": monitor.session_id,
+        "target_kind": monitor.target_kind,
+        "target_project_id": monitor.target_project_id,
+        "target_goal_id": monitor.target_goal_id,
+        "target_label": monitor.target_label,
+        "project_label": monitor.project_label,
+        "instruction": monitor.instruction,
+        "until": monitor.until,
+        "status": monitor.status,
+        "created_by": monitor.created_by,
+        "created_at": _iso(monitor.created_at),
+        "wake_count": monitor.wake_count,
+        "waiting": monitor.pending_wake_key is not None,
+        "last_checked_at": _iso(monitor.last_checked_at),
+        "last_note": monitor.last_note,
+        "last_error": monitor.last_error,
+        "ended_at": _iso(monitor.ended_at),
+        "history": monitor.history[-5:],
+    }
+
+
+class ButlerMonitorService:
+    def __init__(self, store: NebulaStore, queue: Any = None) -> None:
+        self.store = store
+        self.queue = queue
+
+    # ----- reads -------------------------------------------------------------
+
+    async def _thread(self, session_id: str) -> ChatSession:
+        try:
+            session = await self.store.get(ChatSession, session_id)
+        except NotFoundError as exc:
+            raise MonitorError("Butler thread not found") from exc
+        if session.metadata.get("control_assistant") is not True:
+            raise MonitorError("monitors belong to Butler threads")
+        if session.parent_session_id:
+            raise MonitorError("monitors belong to a root Butler thread")
+        return session
+
+    async def thread_monitors(
+        self, session_id: str, *, include_ended: bool = False
+    ) -> list[ButlerMonitor]:
+        rows = await self.store.list_session_entities(
+            ButlerMonitor, session_id, newest_first=True, limit=100
+        )
+        return [row for row in rows if include_ended or row.status == "active"]
+
+    async def _projects(self, session: ChatSession) -> dict[str, Engagement]:
+        """The thread's project and, for a home thread, its sub-projects."""
+
+        root_id = thread_project(session)
+        with _reads(session):
+            try:
+                root = await self.store.get(Engagement, root_id)
+            except NotFoundError as exc:
+                raise MonitorError("this Butler thread's project no longer exists") from exc
+            projects = {root.id: root}
+            if not is_home_thread(session):
+                return projects
+            frontier = [root.id]
+            while frontier and len(projects) < SUB_PROJECT_LIMIT:
+                children = await self.store.find_entities(
+                    Engagement, {"parent_engagement_id": frontier}
+                )
+                frontier = []
+                for child in children:
+                    if child.id in projects:
+                        continue
+                    if child.status == EngagementStatus.ARCHIVED:
+                        continue
+                    projects[child.id] = child
+                    frontier.append(child.id)
+        return projects
+
+    async def _goal_title(self, goal: ChatGoal) -> str:
+        try:
+            chat = await self.store.get(ChatSession, goal.session_id)
+            if chat.title:
+                return chat.title
+        except NotFoundError:  # diagnostic-expected: the goal's chat was removed; its objective names it
+            pass
+        return _clip(goal.objective, 120)
+
+    async def targets(self, session_id: str) -> dict[str, Any]:
+        """Projects and goals this thread can monitor, for the picker."""
+
+        session = await self._thread(session_id)
+        projects = await self._projects(session)
+        root_id = thread_project(session)
+        items: list[dict[str, Any]] = []
+        with _reads(session):
+            for project in projects.values():
+                goals = await self.store.find_entities(
+                    ChatGoal, {}, engagement_id=project.id, limit=200
+                )
+                rows = []
+                for goal in goals:
+                    if goal.status.value in ENDED_GOAL_STATUSES:
+                        continue
+                    rows.append(
+                        {
+                            "goal_id": goal.id,
+                            "session_id": goal.session_id,
+                            "title": await self._goal_title(goal),
+                            "status": goal.status.value,
+                        }
+                    )
+                rows.sort(key=lambda row: row["title"].lower())
+                items.append(
+                    {
+                        "project_id": project.id,
+                        "name": project.name,
+                        "parent_project_id": project.parent_engagement_id,
+                        "sub_project": project.id != root_id,
+                        "goals": rows,
+                    }
+                )
+        items.sort(key=lambda row: (row["sub_project"], row["name"].lower()))
+        return {"project_id": root_id, "projects": items}
+
+    # ----- operator and Butler changes ---------------------------------------
+
+    async def create(
+        self,
+        session_id: str,
+        *,
+        instruction: str,
+        goal: str | None = None,
+        project: str | None = None,
+        until: Literal["done", "target_ends"] = "done",
+        created_by: Literal["operator", "butler"] = "operator",
+        request_key: str | None = None,
+    ) -> ButlerMonitor:
+        session = await self._thread(session_id)
+        if session.metadata.get("archived_at"):
+            raise MonitorError("unarchive this Butler thread before adding a monitor")
+        instruction = instruction.strip()
+        if not instruction:
+            raise MonitorError("say what Butler should watch for")
+        monitor_id = (
+            "butler-monitor-"
+            + hashlib.sha256(f"{session_id}:{request_key}".encode()).hexdigest()[:24]
+            if request_key
+            else f"butler-monitor-{uuid4()}"
+        )
+        try:
+            existing = await self.store.get(ButlerMonitor, monitor_id)
+            return existing
+        except NotFoundError:  # diagnostic-expected: a new request key creates the monitor
+            pass
+        if len(await self.thread_monitors(session_id)) >= ACTIVE_LIMIT_PER_THREAD:
+            raise MonitorError(
+                f"this thread already has {ACTIVE_LIMIT_PER_THREAD} active monitors; cancel one first"
+            )
+        projects = await self._projects(session)
+        if goal:
+            with _reads(session):
+                try:
+                    target = await self.store.get(ChatGoal, goal)
+                except NotFoundError as exc:
+                    raise MonitorError("that goal does not exist") from exc
+                if target.engagement_id not in projects:
+                    raise MonitorError(
+                        "choose a goal in this thread's project or its sub-projects"
+                    )
+                if target.status.value in ENDED_GOAL_STATUSES:
+                    raise MonitorError(f"that goal is already {target.status.value}")
+                label = await self._goal_title(target)
+            target_kind: Literal["goal", "project"] = "goal"
+            target_project = target.engagement_id
+        else:
+            target_project = project or thread_project(session)
+            if target_project not in projects:
+                raise MonitorError(
+                    "choose this thread's project or one of its sub-projects"
+                )
+            target_kind = "project"
+            label = f"Any goal in {projects[target_project].name}"
+        monitor = ButlerMonitor(
+            id=monitor_id,
+            engagement_id=session.engagement_id,
+            session_id=session.id,
+            target_kind=target_kind,
+            target_project_id=target_project,
+            target_goal_id=goal if target_kind == "goal" else None,
+            target_label=_clip(label, 500),
+            project_label=_clip(projects[target_project].name, 500),
+            instruction=instruction[:4_000],
+            until=until,
+            created_by=created_by,
+            seen_through=utc_now(),
+        )
+        async with self.store.transaction(immediate=True) as transaction:
+            return await transaction.add(monitor)
+
+    async def _owned(self, session_id: str, monitor_id: str) -> ButlerMonitor:
+        try:
+            monitor = await self.store.get(ButlerMonitor, monitor_id)
+        except NotFoundError as exc:
+            raise MonitorError("that monitor does not exist") from exc
+        if monitor.session_id != session_id:
+            raise MonitorError("that monitor belongs to another Butler thread")
+        return monitor
+
+    async def _write(
+        self, monitor: ButlerMonitor, changes: dict[str, Any]
+    ) -> ButlerMonitor:
+        async with self.store.transaction(immediate=True) as transaction:
+            return await transaction.update(
+                ButlerMonitor, monitor.id, changes, expected_revision=monitor.revision
+            )
+
+    @staticmethod
+    def _history(
+        monitor: ButlerMonitor, verdict: str, note: str
+    ) -> list[dict[str, Any]]:
+        entry = {"at": utc_now().isoformat(), "verdict": verdict, "note": note}
+        return [*monitor.history, entry][-HISTORY_LIMIT:]
+
+    async def cancel(
+        self, session_id: str, monitor_id: str, *, note: str = "Cancelled"
+    ) -> ButlerMonitor:
+        monitor = await self._owned(session_id, monitor_id)
+        if monitor.status != "active":
+            return monitor
+        return await self._write(
+            monitor,
+            {
+                "status": "cancelled",
+                "ended_at": utc_now(),
+                "pending_wake_key": None,
+                "pending_through": None,
+                "last_note": _clip(note, 2_000),
+                "history": self._history(monitor, "cancelled", note),
+            },
+        )
+
+    async def update(
+        self,
+        session_id: str,
+        monitor_id: str,
+        *,
+        expected_revision: int,
+        instruction: str | None = None,
+        until: Literal["done", "target_ends"] | None = None,
+    ) -> ButlerMonitor:
+        monitor = await self._owned(session_id, monitor_id)
+        if monitor.revision != expected_revision:
+            raise ConflictError("This monitor changed; reload it before editing")
+        if monitor.status != "active":
+            raise MonitorError("only an active monitor can be edited")
+        changes: dict[str, Any] = {}
+        if instruction is not None:
+            if not instruction.strip():
+                raise MonitorError("say what Butler should watch for")
+            changes["instruction"] = instruction.strip()[:4_000]
+        if until is not None:
+            changes["until"] = until
+        if not changes:
+            return monitor
+        return await self._write(monitor, changes)
+
+    async def resolve(
+        self,
+        session_id: str,
+        monitor_id: str,
+        *,
+        verdict: Literal["continue", "done"],
+        note: str,
+    ) -> ButlerMonitor:
+        monitor = await self._owned(session_id, monitor_id)
+        if monitor.status != "active":
+            return monitor
+        note = _clip(note or "", 2_000)
+        changes: dict[str, Any] = {
+            "last_note": note,
+            "history": self._history(monitor, verdict, note),
+        }
+        if monitor.pending_through is not None:
+            changes["seen_through"] = monitor.pending_through
+        if verdict == "done":
+            changes.update(status="done", ended_at=utc_now())
+        elif monitor.pending_target_ended:
+            changes.update(status="target_ended", ended_at=utc_now())
+        changes.update(
+            pending_wake_key=None, pending_through=None, pending_target_ended=False
+        )
+        return await self._write(monitor, changes)
+
+    # ----- the pass that wakes threads ---------------------------------------
+
+    async def tick(self) -> int:
+        """Queue one wake into each Butler thread whose monitors saw activity."""
+
+        threads: dict[str, list[ButlerMonitor]] = {}
+        async for monitor in self.store.iter_readable_entities(ButlerMonitor):
+            if monitor.status == "active":
+                threads.setdefault(monitor.session_id, []).append(monitor)
+        woken = 0
+        for session_id, monitors in threads.items():
+            try:
+                woken += int(await self._tick_thread(session_id, monitors))
+            except (ConflictError, NotFoundError) as exc:
+                # diagnostic-expected: a monitor or the thread's queue changed
+                # during the pass; the next pass rereads it.
+                record_caught_exception(
+                    "butler",
+                    "butler.monitor.changed_during_pass",
+                    "A Butler monitor changed while Core checked it; the next pass retries.",
+                    exc,
+                    stage="monitor",
+                )
+            except Exception as exc:  # diagnostic-expected: one thread's failure must not stop other threads' monitors
+                record_caught_exception(
+                    "butler",
+                    "butler.monitor.pass_failed",
+                    "Core could not check a Butler thread's monitors; the next pass retries.",
+                    exc,
+                    stage="monitor",
+                )
+        return woken
+
+    async def _queue_item(self, session_id: str, key: str) -> dict[str, Any] | None:
+        assert self.queue is not None
+        queue = await self.queue.get(session_id)
+        return next((item for item in queue.items if item.get("key") == key), None)
+
+    async def _tick_thread(
+        self, session_id: str, monitors: list[ButlerMonitor]
+    ) -> bool:
+        try:
+            session = await self.store.get(ChatSession, session_id)
+        except NotFoundError:
+            for monitor in monitors:
+                await self._write(
+                    monitor,
+                    {
+                        "status": "cancelled",
+                        "ended_at": utc_now(),
+                        "last_note": "The Butler thread was deleted.",
+                    },
+                )
+            return False
+        if session.metadata.get("archived_at"):
+            for monitor in monitors:
+                await self.cancel(
+                    session_id, monitor.id, note="The Butler thread was archived."
+                )
+            return False
+        if self.queue is None:
+            return False
+        # Settle the wake this thread is waiting on, if it has one.
+        pending = [monitor for monitor in monitors if monitor.pending_wake_key]
+        if pending:
+            item = await self._queue_item(session_id, pending[0].pending_wake_key or "")
+            if item is not None and item.get("status") not in {"complete", "cancelled"}:
+                return False
+            for monitor in pending:
+                current = await self.store.get(ButlerMonitor, monitor.id)
+                if current.pending_wake_key != monitor.pending_wake_key:
+                    continue
+                note = "Butler gave no verdict; still watching."
+                changes: dict[str, Any] = {
+                    "seen_through": current.pending_through or current.seen_through,
+                    "pending_wake_key": None,
+                    "pending_through": None,
+                    "pending_target_ended": False,
+                    "last_note": note,
+                    "last_checked_at": utc_now(),
+                    "history": self._history(current, "no_verdict", note),
+                }
+                if current.pending_target_ended:
+                    changes.update(
+                        status="target_ended",
+                        ended_at=utc_now(),
+                        last_note="The watched goal ended.",
+                    )
+                await self._write(current, changes)
+            return False
+        through = utc_now()
+        changed: list[tuple[ButlerMonitor, dict[str, Any]]] = []
+        for monitor in monitors:
+            activity = await self._activity(session, monitor, through)
+            if activity is not None:
+                changed.append((monitor, activity))
+        if not changed:
+            return False
+        key = WAKE_KEY_PREFIX + hashlib.sha256(
+            json.dumps(
+                sorted((monitor.id, through.isoformat()) for monitor, _ in changed)
+            ).encode()
+        ).hexdigest()[:32]
+        try:
+            await self._enqueue(session, key, changed)
+        except Exception as exc:
+            message = _clip(str(exc) or type(exc).__name__, 1_000)
+            for monitor, _ in changed:
+                if monitor.last_error != message:
+                    await self._write(monitor, {"last_error": message})
+            raise
+        now = utc_now()
+        for monitor, activity in changed:
+            current = await self.store.get(ButlerMonitor, monitor.id)
+            await self._write(
+                current,
+                {
+                    "pending_wake_key": key,
+                    "pending_through": through,
+                    "pending_target_ended": bool(activity.get("target_ended")),
+                    "wake_count": current.wake_count + 1,
+                    "last_checked_at": now,
+                    "last_error": "",
+                },
+            )
+        return True
+
+    async def _activity(
+        self, session: ChatSession, monitor: ButlerMonitor, through: datetime
+    ) -> dict[str, Any] | None:
+        """What changed in the monitor's target since it was last offered."""
+
+        with _reads(session):
+            if monitor.target_kind == "goal":
+                assert monitor.target_goal_id is not None
+                try:
+                    goal = await self.store.get(ChatGoal, monitor.target_goal_id)
+                except NotFoundError:
+                    return {
+                        "target_ended": True,
+                        "goals": [
+                            {
+                                "goal_id": monitor.target_goal_id,
+                                "title": monitor.target_label,
+                                "status": "deleted",
+                            }
+                        ],
+                    }
+                if not (monitor.seen_through < goal.updated_at <= through):
+                    return None
+                return {
+                    "target_ended": goal.status.value in ENDED_GOAL_STATUSES,
+                    "goals": [await self._goal_summary(goal)],
+                }
+            projects = await self._projects(session)
+            scope = (
+                [monitor.target_project_id]
+                if monitor.target_project_id != thread_project(session)
+                else list(projects)
+            )
+            async with self.store.database.session() as database:
+                rows = list(
+                    await database.scalars(
+                        select(EntityRow.id)
+                        .where(
+                            EntityRow.kind == ChatGoal.entity_kind,
+                            EntityRow.engagement_id.in_(scope),
+                            EntityRow.updated_at > monitor.seen_through,
+                            EntityRow.updated_at <= through,
+                        )
+                        .order_by(EntityRow.updated_at.desc())
+                        .limit(CHANGED_GOALS_SHOWN + 1)
+                    )
+                )
+            if not rows:
+                return None
+            goals = []
+            for goal_id in rows[:CHANGED_GOALS_SHOWN]:
+                try:
+                    goals.append(
+                        await self._goal_summary(await self.store.get(ChatGoal, goal_id))
+                    )
+                except NotFoundError:  # diagnostic-expected: removed after the read
+                    continue
+            return {"goals": goals, "more": len(rows) > CHANGED_GOALS_SHOWN}
+
+    async def _goal_summary(self, goal: ChatGoal) -> dict[str, Any]:
+        summary: dict[str, Any] = {
+            "goal_id": goal.id,
+            "project_id": goal.engagement_id,
+            "chat_session_id": goal.session_id,
+            "title": await self._goal_title(goal),
+            "status": goal.status.value,
+            "objective": _clip(goal.objective, 400),
+        }
+        if goal.plan:
+            step = goal.active_plan_index
+            if isinstance(step, int) and 0 <= step < len(goal.plan):
+                summary["plan_step"] = _clip(goal.plan[step], 300)
+        if goal.completion_summary:
+            summary["completion_summary"] = _clip(goal.completion_summary, 800)
+        latest = await self.store.list_session_entities(
+            ChatMessage, goal.session_id, newest_first=True, limit=6
+        )
+        reply = next(
+            (item for item in latest if item.role == ChatRole.ASSISTANT and item.content),
+            None,
+        )
+        if reply is not None:
+            summary["latest_reply"] = _clip(reply.content, EXCERPT_CHARACTERS)
+            summary["latest_reply_at"] = _iso(reply.created_at)
+        return summary
+
+    async def _enqueue(
+        self,
+        session: ChatSession,
+        key: str,
+        changed: list[tuple[ButlerMonitor, dict[str, Any]]],
+    ) -> None:
+        from .chat import ChatCompletionRequest, ChatContextAttachment, ChatRequestMessage
+        from .chat_queue import QueueWrite
+        from .chat_schedules import ChatScheduleService
+
+        packet = {
+            "instructions": WAKE_INSTRUCTIONS,
+            "monitors": [
+                {
+                    "monitor_id": monitor.id,
+                    "target": monitor.target_label,
+                    "project": monitor.project_label,
+                    "instruction": monitor.instruction,
+                    "until": monitor.until,
+                    "target_ended": bool(activity.get("target_ended")),
+                    "new_activity": activity.get("goals", []),
+                    **({"more_goals_changed": True} if activity.get("more") else {}),
+                    "earlier_verdicts": monitor.history[-3:],
+                }
+                for monitor, activity in changed
+            ],
+        }
+        text = json.dumps(packet, ensure_ascii=False, indent=1)
+        if len(text) > 19_000:
+            for entry in packet["monitors"]:
+                for goal in entry["new_activity"]:
+                    goal.pop("latest_reply", None)
+                    goal.pop("objective", None)
+            text = json.dumps(packet, ensure_ascii=False, indent=1)[:19_000]
+        names = ", ".join(monitor.target_label for monitor, _ in changed[:3])
+        count = len(changed)
+        content = (
+            f"Monitor check: new activity on {names}"
+            + (f" and {count - 3} more" if count > 3 else "")
+            + "."
+        )
+        settings = await ChatScheduleService(self.store).turn_settings(session.id)
+        harness = session.backend == ChatBackend.HARNESS
+        profile_id = session.harness_profile_id if harness else session.provider_profile_id
+        if not profile_id:
+            raise MonitorError("this Butler thread has no runtime selected")
+        profile = await self.store.get(
+            HarnessProfile if harness else ProviderProfile, profile_id
+        )
+        local = (
+            profile.privacy.local_only
+            if isinstance(profile, HarnessProfile)
+            else profile.is_local
+        )
+        request = ChatCompletionRequest(
+            control_assistant=True,
+            backend=session.backend,
+            engagement_id=session.engagement_id,
+            session_id=session.id,
+            provider_id=None if harness else profile_id,
+            harness_profile_id=profile_id if harness else None,
+            model=session.model,
+            messages=[ChatRequestMessage(role=ChatRole.USER, content=content)],
+            context_attachments=[
+                ChatContextAttachment(
+                    source_kind=MONITOR_CONTEXT_KIND,
+                    source_id=changed[0][0].id,
+                    source_label="Butler monitors",
+                    text=text,
+                    sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                )
+            ],
+            include_knowledge=False,
+            tools_enabled=settings.tools_enabled,
+            mcp_server_ids=settings.mcp_server_ids,
+            hook_ids=settings.hook_ids,
+            reasoning_effort=None if harness else settings.reasoning_effort,
+            allow_subagents=settings.allow_subagents,
+            allow_agent_messaging=settings.allow_agent_messaging,
+            max_active_subagents=settings.max_active_subagents,
+            allow_cloud_tool_results=not local,
+        )
+        assert self.queue is not None
+        queue = await self.queue.get(session.id)
+        present = await self.queue.exists(session.id)
+        await self.queue.write(
+            session.id,
+            QueueWrite(
+                expected_revision=queue.revision if present else 0,
+                action="enqueue",
+                idempotency_key=key,
+                request=request,
+            ),
+        )
+
+    # ----- Butler actions ----------------------------------------------------
+
+    def actions(self, operator_turn_id: str | None) -> list[AnalysisTool]:
+        async def thread() -> str:
+            if not operator_turn_id:
+                raise MonitorError("monitors are available in a Butler thread")
+            turn = await self.store.get(ChatTurn, operator_turn_id)
+            return turn.session_id
+
+        async def list_monitors(arguments: dict[str, Any]) -> dict[str, Any]:
+            rows = await self.thread_monitors(
+                await thread(), include_ended=bool(arguments.get("include_ended"))
+            )
+            return {"monitors": [monitor_view(row) for row in rows]}
+
+        async def targets(arguments: dict[str, Any]) -> dict[str, Any]:
+            del arguments
+            return await self.targets(await thread())
+
+        async def create(arguments: dict[str, Any]) -> dict[str, Any]:
+            monitor = await self.create(
+                await thread(),
+                instruction=arguments["instruction"],
+                goal=arguments.get("goal_id"),
+                project=arguments.get("project_id"),
+                until=arguments.get("until", "done"),
+                created_by="butler",
+                request_key=arguments["request_id"],
+            )
+            return {"state": "core_records_saved", "monitor": monitor_view(monitor)}
+
+        async def cancel(arguments: dict[str, Any]) -> dict[str, Any]:
+            monitor = await self.cancel(
+                await thread(),
+                arguments["monitor_id"],
+                note=arguments.get("note") or "Cancelled by Butler",
+            )
+            return {"state": "core_records_saved", "monitor": monitor_view(monitor)}
+
+        async def resolve(arguments: dict[str, Any]) -> dict[str, Any]:
+            monitor = await self.resolve(
+                await thread(),
+                arguments["monitor_id"],
+                verdict=arguments["verdict"],
+                note=arguments.get("note", ""),
+            )
+            return {"state": "core_records_saved", "monitor": monitor_view(monitor)}
+
+        identifier = {"type": "string", "minLength": 1, "maxLength": 200}
+        operations: tuple[tuple[str, str, dict[str, Any], list[str], bool, Any], ...] = (
+            (
+                "nebula.monitors.list",
+                "List this Butler thread's monitors: standing instructions Core wakes this thread for when a watched goal or project changes.",
+                {"include_ended": {"type": "boolean"}},
+                [],
+                True,
+                list_monitors,
+            ),
+            (
+                "nebula.monitors.targets",
+                "List the projects and open goals this Butler thread can monitor: its project and, for Butler's own threads, its sub-projects.",
+                {},
+                [],
+                True,
+                targets,
+            ),
+            (
+                "nebula.monitors.create",
+                "Start a monitor when the operator asks you to watch or keep an eye on a goal or project over time (until a report exists, until something happens, or to keep them posted). Give goal_id for one goal (find it with nebula.monitors.targets), or project_id for any goal in a project; leave both out for this thread's project. instruction is the operator's condition and action in their words. until 'done' ends it when you resolve it done; 'target_ends' keeps it until the goal ends or the operator cancels. Core then wakes this thread on new goal activity.",
+                {
+                    "instruction": {"type": "string", "minLength": 1, "maxLength": 4000},
+                    "goal_id": identifier,
+                    "project_id": identifier,
+                    "until": {"type": "string", "enum": ["done", "target_ends"]},
+                    "request_id": {
+                        "type": "string",
+                        "minLength": 8,
+                        "maxLength": 120,
+                        "pattern": r"^[A-Za-z0-9_.:-]+$",
+                        "description": "One stable key for this monitor; reuse it unchanged when retrying.",
+                    },
+                },
+                ["instruction", "request_id"],
+                False,
+                create,
+            ),
+            (
+                "nebula.monitors.cancel",
+                "Stop one of this thread's monitors when the operator asks.",
+                {"monitor_id": identifier, "note": {"type": "string", "maxLength": 2000}},
+                ["monitor_id"],
+                False,
+                cancel,
+            ),
+            (
+                "nebula.monitors.resolve",
+                "Record your verdict on a monitor after a monitor check: 'done' when the operator's instruction is complete (the monitor stops), 'continue' to keep watching. note says what you found in one line.",
+                {
+                    "monitor_id": identifier,
+                    "verdict": {"type": "string", "enum": ["continue", "done"]},
+                    "note": {"type": "string", "maxLength": 2000},
+                },
+                ["monitor_id", "verdict"],
+                False,
+                resolve,
+            ),
+        )
+        return [
+            AnalysisTool(
+                ToolSpec(
+                    name=name,
+                    description=description,
+                    input_schema={
+                        "type": "object",
+                        "properties": properties,
+                        "required": required,
+                        "additionalProperties": False,
+                    },
+                    output_schema={"type": "object", "additionalProperties": True},
+                    risk_class=RiskClass.LOCAL_READ if read else RiskClass.WORKSPACE_WRITE,
+                    idempotency=IdempotencyBehavior.SAFE
+                    if read or name == "nebula.monitors.create"
+                    else IdempotencyBehavior.NON_IDEMPOTENT,
+                ),
+                handler,
+            )
+            for name, description, properties, required, read, handler in operations
+        ]
+
+
+class MonitorCreate(BaseModel):
+    instruction: str = Field(min_length=1, max_length=4_000)
+    # Named without an ``_id`` suffix: request routing treats such fields as
+    # references, and a sub-project goal would route this to another worker.
+    goal: str | None = Field(default=None, max_length=200)
+    project: str | None = Field(default=None, max_length=200)
+    until: Literal["done", "target_ends"] = "done"
+    request_key: str = Field(min_length=8, max_length=120, pattern=r"^[A-Za-z0-9_.:-]+$")
+
+
+class MonitorWrite(BaseModel):
+    expected_revision: int = Field(ge=1)
+    action: Literal["cancel", "edit"]
+    instruction: str | None = Field(default=None, max_length=4_000)
+    until: Literal["done", "target_ends"] | None = None
+
+
+def monitors_router(service: ButlerMonitorService) -> APIRouter:
+    router = APIRouter()
+
+    def refuse(exc: MonitorError) -> HTTPException:
+        return HTTPException(422, str(exc))
+
+    @router.get("/chat/sessions/{session_id}/butler-monitors")
+    async def list_monitors(session_id: str, include_ended: bool = False):
+        try:
+            await service._thread(session_id)
+        except MonitorError as exc:
+            raise refuse(exc) from exc
+        rows = await service.thread_monitors(session_id, include_ended=include_ended)
+        return {"monitors": [monitor_view(row) for row in rows]}
+
+    @router.get("/chat/sessions/{session_id}/butler-monitors/targets")
+    async def monitor_targets(session_id: str):
+        try:
+            return await service.targets(session_id)
+        except MonitorError as exc:
+            raise refuse(exc) from exc
+
+    @router.post("/chat/sessions/{session_id}/butler-monitors", status_code=201)
+    async def create_monitor(session_id: str, body: MonitorCreate):
+        try:
+            monitor = await service.create(
+                session_id,
+                instruction=body.instruction,
+                goal=body.goal,
+                project=body.project,
+                until=body.until,
+                request_key=body.request_key,
+            )
+        except MonitorError as exc:
+            raise refuse(exc) from exc
+        return monitor_view(monitor)
+
+    @router.patch("/chat/sessions/{session_id}/butler-monitors/{monitor_id}")
+    async def write_monitor(session_id: str, monitor_id: str, body: MonitorWrite):
+        try:
+            if body.action == "cancel":
+                current = await service._owned(session_id, monitor_id)
+                if current.revision != body.expected_revision:
+                    raise HTTPException(409, "This monitor changed; reload it")
+                monitor = await service.cancel(
+                    session_id, monitor_id, note="Cancelled by the operator"
+                )
+            else:
+                monitor = await service.update(
+                    session_id,
+                    monitor_id,
+                    expected_revision=body.expected_revision,
+                    instruction=body.instruction,
+                    until=body.until,
+                )
+        except MonitorError as exc:
+            raise refuse(exc) from exc
+        except ConflictError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return monitor_view(monitor)
+
+    return router

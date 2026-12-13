@@ -4118,6 +4118,42 @@ class ChatGoal(Entity):
         return elapsed
 
 
+class ButlerMonitor(Entity):
+    """A standing instruction in one Butler thread, woken by goal activity.
+
+    See docs/design/butler-monitors.md. Core watches the target's goals and,
+    when they change, queues one wake into the Butler thread; Butler judges the
+    operator's instruction and resolves the monitor ``continue`` or ``done``.
+    """
+
+    entity_kind: ClassVar[str] = "butler_monitors"
+    engagement_id: str = Field(min_length=1, max_length=200)
+    # The root Butler thread the monitor wakes.
+    session_id: str = Field(min_length=1, max_length=200)
+    target_kind: Literal["goal", "project"]
+    target_project_id: str = Field(min_length=1, max_length=200)
+    target_goal_id: str | None = Field(default=None, max_length=200)
+    # Display names saved at creation so a list never needs another project.
+    target_label: str = Field(min_length=1, max_length=500)
+    project_label: str = Field(default="", max_length=500)
+    instruction: str = Field(min_length=1, max_length=4_000)
+    until: Literal["done", "target_ends"] = "done"
+    status: Literal["active", "done", "target_ended", "cancelled"] = "active"
+    created_by: Literal["operator", "butler"] = "operator"
+    # Goal activity at or before this instant has been offered to Butler.
+    seen_through: datetime
+    # The wake waiting in the thread's follow-up queue, if any.
+    pending_wake_key: str | None = Field(default=None, max_length=200)
+    pending_through: datetime | None = None
+    pending_target_ended: bool = False
+    wake_count: int = Field(default=0, ge=0)
+    last_checked_at: datetime | None = None
+    last_note: str = Field(default="", max_length=2_000)
+    last_error: str = Field(default="", max_length=1_000)
+    history: list[dict[str, Any]] = Field(default_factory=list, max_length=20)
+    ended_at: datetime | None = None
+
+
 class ButlerGoalWatch(Entity):
     """Core's durable oversight state for one started conversation goal."""
 
@@ -5989,6 +6025,7 @@ ENTITY_MODELS: tuple[type[Entity], ...] = (
     ChatSession,
     ChatGoal,
     ButlerGoalWatch,
+    ButlerMonitor,
     ButlerProjectState,
     ButlerGlobalState,
     ButlerGoalModels,

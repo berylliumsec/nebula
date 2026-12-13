@@ -1,0 +1,69 @@
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import type { ChatMessage } from "../api/types";
+import { ButlerMonitorsBar, isMonitorWake, MonitorWakeCard, type ButlerMonitorView } from "./ButlerMonitors";
+
+const packet = {
+  monitors: [{ monitor_id: "m1", target: "Summarize the weekly sales export", project: "Sales", instruction: "When it writes the report, open it for review.",
+    new_activity: [{ title: "Summarize the weekly sales export", status: "running" }] }],
+};
+const wake: ChatMessage = { role: "user", content: "Monitor check: new activity on Summarize the weekly sales export.",
+  metadata: { context_attachments: [{ source_kind: "butler_monitor", source_label: "Butler monitors", text: JSON.stringify(packet) }] } };
+
+function monitor(overrides: Partial<ButlerMonitorView> = {}): ButlerMonitorView {
+  return { id: "m1", revision: 2, target_kind: "goal", target_label: "Summarize the weekly sales export", project_label: "Sales",
+    instruction: "When it writes the report, open it for review.", until: "done", status: "active", wake_count: 1, waiting: false,
+    last_checked_at: null, last_note: "No report yet.", last_error: "", ...overrides };
+}
+
+describe("Butler monitors", () => {
+  it("shows Core's wake as a monitor card, not an operator message", () => {
+    expect(isMonitorWake(wake)).toBe(true);
+    expect(isMonitorWake({ role: "user", content: "Hello" })).toBe(false);
+    render(<MonitorWakeCard message={wake} />);
+    fireEvent.click(screen.getByText(wake.content));
+    expect(screen.getByText(/1 goal changed/)).toBeTruthy();
+    expect(screen.getByText(packet.monitors[0].instruction)).toBeTruthy();
+  });
+
+  it("lists active monitors and stops one at its saved revision", async () => {
+    let monitors = [monitor()];
+    const request = vi.fn(async (path: string, init?: { method?: string; body?: string }) => {
+      if (init?.method === "PATCH") {
+        expect(path).toBe("chat/sessions/butler/butler-monitors/m1");
+        expect(JSON.parse(init.body ?? "{}")).toEqual({ expected_revision: 2, action: "cancel" });
+        monitors = [];
+        return {};
+      }
+      expect(path).toBe("chat/sessions/butler/butler-monitors");
+      return { monitors };
+    });
+    const api = { request } as unknown as Parameters<typeof ButlerMonitorsBar>[0]["api"];
+    render(<ButlerMonitorsBar api={api} sessionId="butler" creating={false} onCreatingChange={() => undefined} />);
+    fireEvent.click(await screen.findByRole("button", { name: "1 active monitor" }));
+    expect(screen.getByText("Last: No report yet.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Stop monitor on Summarize the weekly sales export" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "1 active monitor" })).toBeNull());
+  });
+
+  it("starts a monitor on a chosen goal from the picker", async () => {
+    const posts: Record<string, unknown>[] = [];
+    const request = vi.fn(async (path: string, init?: { method?: string; body?: string }) => {
+      if (path.endsWith("/targets")) return { project_id: "p", projects: [
+        { project_id: "p", name: "Operations", sub_project: false, goals: [] },
+        { project_id: "sales", name: "Sales", sub_project: true, goals: [{ goal_id: "g1", title: "Summarize the weekly sales export", status: "running" }] },
+      ] };
+      if (init?.method === "POST") { posts.push(JSON.parse(init.body ?? "{}")); return monitor(); }
+      return { monitors: posts.length ? [monitor()] : [] };
+    });
+    const api = { request } as unknown as Parameters<typeof ButlerMonitorsBar>[0]["api"];
+    const onCreatingChange = vi.fn();
+    render(<ButlerMonitorsBar api={api} sessionId="butler" creating onCreatingChange={onCreatingChange} />);
+    fireEvent.click(await screen.findByRole("radio", { name: /^Summarize the weekly sales export/ }));
+    fireEvent.change(screen.getByRole("textbox", { name: "What should Butler watch for, and do?" }), { target: { value: "Tell me when the report exists." } });
+    fireEvent.click(screen.getByRole("button", { name: "Start monitor" }));
+    await waitFor(() => expect(onCreatingChange).toHaveBeenCalledWith(false));
+    expect(posts[0]).toMatchObject({ goal: "g1", instruction: "Tell me when the report exists.", until: "done" });
+    expect(String(posts[0].request_key)).toMatch(/^monitor-/);
+  });
+});
