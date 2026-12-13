@@ -2066,7 +2066,6 @@ export function ButlerModePage() {
       {openThreadId && <ButlerMonitorsBar api={api ?? undefined} sessionId={openThreadId} creating={creatingMonitor} onCreatingChange={setCreatingMonitor} />}
       {composerError && <div className={styles.error} role="alert">{composerError}</div>}
       <div className={styles.inputRow}>
-        {openThreadId && target === "reply" && <button type="button" className={styles.iconButton} aria-label="Monitor a goal" title="Monitor a goal: Butler checks it in this thread as it changes" aria-expanded={creatingMonitor} disabled={!api} onClick={() => setCreatingMonitor((value) => !value)}><Eye size={16} aria-hidden="true" /></button>}
         <textarea ref={composerRef} rows={2} value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={onComposerKey} aria-label="Message Butler" placeholder={replyQueues ? `Queue a reply, or ${sendNowShortcutLabel()} to send it now` : about.length > 1 ? "Ask Butler about these goals" : target === "reply" && openThreadSummary ? "Reply in this thread" : "Ask Butler anything — each question runs as its own thread"} />
         {replyQueues && draft.trim() && <button type="button" className={styles.sendNow} aria-label="Send now" aria-keyshortcuts={sendNowShortcutLabel() === "⌘↵" ? "Meta+Enter" : "Control+Enter"} title={`Stop Butler's answer and send this now (${sendNowShortcutLabel()})`} disabled={starting || stopping || !api || replyEditBusy} onClick={() => void send(undefined, true)}><Send size={14} aria-hidden="true" /><span>Send now</span></button>}
         {showStop
@@ -2085,6 +2084,7 @@ export function ButlerModePage() {
             {visibleProjects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
           </select>
         </label>}
+        {openThreadId && target === "reply" && <button type="button" className={styles.monitorPill} aria-expanded={creatingMonitor} title="Butler checks the goal in this thread each time it changes" disabled={!api} onClick={() => setCreatingMonitor((value) => !value)}><Eye size={14} aria-hidden="true" />Monitor a goal</button>}
       </div>}
     </form>
   </section>;
