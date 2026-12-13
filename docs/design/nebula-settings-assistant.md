@@ -1510,7 +1510,13 @@ chip reads "1 monitor · 3h 12m" (the longest one when there are several), each
 entry shows **Watching for** and when it started, and ended monitors keep their
 total under **Ended**. A goal card in Butler mode shows **Monitored · 3h 12m**
 beside its status while a monitor watches it; clicking it opens the thread that
-holds the monitor. Archiving or deleting the
+holds the monitor. A monitor wakes Butler only on the goal events it watches: status
+changes, the next plan step, blocked, claims done, new evidence, sub-goals,
+stalled and needs you by default, with **Every reply** (at most every 10 min to
+4 h) as an option. The **Monitor** forms show these as checkboxes, and a
+monitor's edit button changes them; Butler can set them when asked
+(`nebula.monitors.update`). A check that cannot run never pauses the thread's
+queue; Core retries it. Archiving or deleting the
 thread stops its monitors. Only Butler's own (Butler mode) threads can watch
 sub-projects; an older project Butler chat can watch only its own project.
 

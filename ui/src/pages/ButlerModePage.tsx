@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { ArrowDown, ArrowLeft, ArrowUp, Cpu, Check, ChevronDown, ChevronUp, Columns3, Eye, Square, ChevronRight, ExternalLink, Archive, Trash2, ListTodo, MoreHorizontal, PanelLeft, PanelRight, Pause, Pencil, Play, Plus, Search, SlidersHorizontal, Workflow, Send, X } from "lucide-react";
-import { ButlerMonitorsBar, isMonitorWake, MonitorWakeCard, requestKey as monitorRequestKey } from "../components/ButlerMonitors";
+import { ButlerMonitorsBar, isMonitorWake, MonitorWakeCard, requestKey as monitorRequestKey, type MonitorEvents } from "../components/ButlerMonitors";
 import { ApiError, type ApiClient } from "../api/client";
 import { butlerCaseStage } from "../butlerStage";
 import { chatStageName } from "./workStages";
@@ -1310,7 +1310,7 @@ export function ButlerModePage() {
    * open thread when it is one, otherwise a new thread named for the monitor.
    * Core keeps it there and wakes that thread when the goal changes.
    */
-  const startGoalMonitor = async (brief: ButlerBrief, instruction: string, until: "done" | "target_ends") => {
+  const startGoalMonitor = async (brief: ButlerBrief, instruction: string, until: "done" | "target_ends", events: MonitorEvents) => {
     if (!api) throw new Error("Core is not connected.");
     const goal = await api.getChatGoal(brief.sessionId);
     let thread = openThreadSummary && openThreadSummary.project.id === brief.project.id ? openThreadSummary : undefined;
@@ -1325,7 +1325,7 @@ export function ButlerModePage() {
       setThreads((existing) => [created, ...existing.filter((item) => item.sessionId !== created.sessionId)]);
       setMessages((existing) => existing[created.sessionId] ? existing : { ...existing, [created.sessionId]: [] });
     }
-    await api.request(`chat/sessions/${encodeURIComponent(thread.sessionId)}/butler-monitors`, { method: "POST", body: JSON.stringify({ instruction, until, goal: goal.id, request_key: monitorRequestKey() }) });
+    await api.request(`chat/sessions/${encodeURIComponent(thread.sessionId)}/butler-monitors`, { method: "POST", body: JSON.stringify({ instruction, until, ...events, goal: goal.id, request_key: monitorRequestKey() }) });
     const threadId = thread.sessionId;
     return { threadTitle: thread.title, open: () => { closeBrief(); openThread(threadId); } };
   };

@@ -22,7 +22,7 @@ describe("Butler monitors", () => {
     expect(isMonitorWake({ role: "user", content: "Hello" })).toBe(false);
     render(<MonitorWakeCard message={wake} />);
     fireEvent.click(screen.getByText(wake.content));
-    expect(screen.getByText(/1 goal changed/)).toBeTruthy();
+    expect(screen.getByText(/1 goal:/)).toBeTruthy();
     expect(screen.getByText(packet.monitors[0].instruction)).toBeTruthy();
   });
 
@@ -85,7 +85,7 @@ describe("Goal card monitor form", () => {
     expect(screen.getByText("Core is restarting.")).toBeTruthy();
     fireEvent.click(start);
     await waitFor(() => expect(onStart).toHaveBeenCalledTimes(2));
-    expect(onStart).toHaveBeenLastCalledWith("Tell me when the report exists.", "target_ends");
+    expect(onStart).toHaveBeenLastCalledWith("Tell me when the report exists.", "target_ends", { wake_on: ["status", "step", "blocked", "completion", "evidence", "subgoals", "stalled", "needs_you"], reply_interval_minutes: 10 });
   });
 });
 
@@ -127,5 +127,30 @@ describe("Monitor timer", () => {
     const { container } = render(<GoalMonitoredBadge api={{ request } as never} goalSessionId="goal-chat" />);
     await waitFor(() => expect(request).toHaveBeenCalled());
     expect(container.querySelector("button")).toBeNull();
+  });
+});
+
+describe("Monitor events", () => {
+  it("starts a monitor with the events the operator picked", async () => {
+    const { GoalMonitorForm } = await import("./ButlerMonitors");
+    const onStart = vi.fn(async () => undefined);
+    render(<GoalMonitorForm goalTitle="Sales" onStart={onStart} onClose={() => undefined} />);
+    fireEvent.change(screen.getByPlaceholderText(/When it writes the report/), { target: { value: "Tell me when it is blocked." } });
+    expect((screen.getByRole("checkbox", { name: "Every reply" }) as HTMLInputElement).checked).toBe(false);
+    fireEvent.click(screen.getByRole("checkbox", { name: "Next plan step" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Every reply" }));
+    fireEvent.change(screen.getByRole("combobox", { name: "Reply interval" }), { target: { value: "30" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start monitor" }));
+    await waitFor(() => expect(onStart).toHaveBeenCalled());
+    const [, , events] = onStart.mock.calls[0] as unknown as [string, string, { wake_on: string[]; reply_interval_minutes: number }];
+    expect(events.wake_on).not.toContain("step");
+    expect(events.wake_on).toContain("replies");
+    expect(events.reply_interval_minutes).toBe(30);
+  });
+
+  it("summarizes a monitor's events in the list", async () => {
+    const { eventsSummary } = await import("./ButlerMonitors");
+    expect(eventsSummary(undefined)).toBe("Wakes on key goal events");
+    expect(eventsSummary(["blocked", "needs_you"])).toBe("Wakes on blocked, needs you");
   });
 });

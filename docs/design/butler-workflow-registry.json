@@ -1421,7 +1421,7 @@
       },
       "authority": "Butler remains selected-project scoped; the browser owns its chosen board/linked snapshot and live subscription; only same-project items and assignees can be mutated",
       "observed_result_test": "tests/v3/test_control_assistant_work.py::test_butler_manages_project_work_items_with_saved_revisions",
-      "result": "Core item and check-in revisions agree with the board; the snapshot reads Butler\u2019s short per-stage summaries from the project",
+      "result": "Core item and check-in revisions agree with the board; the snapshot reads Butler’s short per-stage summaries from the project",
       "status": "supported"
     },
     {
@@ -3797,7 +3797,7 @@
     },
     {
       "id": "host.cpu_budget",
-      "entry_point": "Settings \u2192 Setup \u2192 CPU budget, or an explicit Butler request to configure this Core host",
+      "entry_point": "Settings → Setup → CPU budget, or an explicit Butler request to configure this Core host",
       "ui_calls": [
         "ui/src/api/hostCpuBudget.ts::request::GET \"host-cpu-budget\"",
         "ui/src/api/hostCpuBudget.ts::request::\"PUT\" \"host-cpu-budget\""
@@ -3810,7 +3810,7 @@
       },
       "authority": "Explicit host CPU budget request; enabling/disabling additionally requires an explicit activation request. Use fresh host_id/expected_revision and enabled only when requested; omission preserves state. Core persists and reads back policy. Running requires observed live workers/affinity with executor_state=running and apply_state=applied; disabled requires zero workers. Resize/disable drains accepted PDF work.",
       "observed_result_test": "tests/v3/test_report_cpu_activation.py::test_butler_activates_and_reads_actual_running_then_disabled_workers",
-      "result": "One PDF worker pool shared across this host\u2019s projects. Saving, starting, draining, running, failure and disabled states have distinct observed receipts; other hosts and external chat/tool/LLM/GPU execution are separate.",
+      "result": "One PDF worker pool shared across this host’s projects. Saving, starting, draining, running, failure and disabled states have distinct observed receipts; other hosts and external chat/tool/LLM/GPU execution are separate.",
       "status": "supported"
     },
     {
@@ -3894,7 +3894,7 @@
     },
     {
       "id": "diagnostics.performance",
-      "entry_point": "Settings \u2192 Diagnostics \u2192 Performance, and a chat answer's usage line: where turns and Core spend their time",
+      "entry_point": "Settings → Diagnostics → Performance, and a chat answer's usage line: where turns and Core spend their time",
       "ui_calls": [
         "ui/src/components/TurnTimingBreakdown.tsx::chatMessageTiming",
         "ui/src/diagnostics/PerformancePanel.tsx::performanceSnapshot",
@@ -3922,11 +3922,11 @@
         "ui/src/pages/ButlerModePage.tsx::getChatGoal",
         "ui/src/components/ButlerMonitors.tsx::request::GET listPath"
       ],
-      "core_owner": "ButlerMonitorService (src/nebula/v3/butler_monitors.py): revisioned butler_monitors rows per Butler thread; Core's 15 s pass queues one wake per thread into its ChatQueue",
+      "core_owner": "ButlerMonitorService (src/nebula/v3/butler_monitors.py): revisioned butler_monitors rows per Butler thread; Core's 15 s pass compares each watched goal's event fields (wake_on) and queues one wake per thread into its ChatQueue; a wake that cannot run is cancelled without pausing the queue and offered again",
       "butler": {
         "discover": "nebula.capabilities.search; nebula.monitors.targets",
         "read": "nebula.monitors.list",
-        "change": "nebula.monitors.create; nebula.monitors.cancel; nebula.monitors.resolve"
+        "change": "nebula.monitors.create; nebula.monitors.update; nebula.monitors.cancel; nebula.monitors.resolve"
       },
       "authority": "Normal authenticated Core chat authorization on the Butler thread. Creates use a request key, edits and stops are revision-checked. Targets are limited to the thread's project and, for Butler home threads, its sub-projects. Wakes go through the thread's follow-up queue and wait while the project is held.",
       "observed_result_test": "tests/v3/test_butler_monitors.py::test_butler_finds_and_starts_a_monitor_by_asking",

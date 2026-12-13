@@ -4,7 +4,7 @@ import { ButlerStageLabel } from "../components/ButlerStageLabel";
 import { WorkStageLabel } from "../components/WorkStageLabel";
 import type { ChatWorkStage } from "../api/types";
 import { Archive, ArrowLeft, Check, ChevronDown, ChevronRight, Copy, ExternalLink, Eye, LayoutDashboard, MoreHorizontal, Trash2 } from "lucide-react";
-import { GoalMonitoredBadge, GoalMonitorForm } from "../components/ButlerMonitors";
+import { GoalMonitoredBadge, GoalMonitorForm, type MonitorEvents } from "../components/ButlerMonitors";
 import { ButlerMarkdown } from "../components/ButlerMarkdown";
 import { copySelectionText } from "../components/selection/selectionActions";
 import type { ApiClient } from "../api/client";
@@ -90,7 +90,7 @@ export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, onMonit
   onBack: () => void;
   onAsk: (brief: ButlerBrief) => void;
   /** Starts a Butler monitor on this goal; resolves with the thread that keeps it. */
-  onMonitor?: (brief: ButlerBrief, instruction: string, until: "done" | "target_ends") => Promise<{ threadTitle: string; open: () => void }>;
+  onMonitor?: (brief: ButlerBrief, instruction: string, until: "done" | "target_ends", events: MonitorEvents) => Promise<{ threadTitle: string; open: () => void }>;
   /** Opens the Butler thread that holds a monitor on this goal. */
   onOpenMonitorThread?: (threadId: string) => void;
   /** The chat is in the operator's unsent question to Butler: the button takes it out again. */
@@ -313,7 +313,7 @@ export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, onMonit
       </div>}
       <div className={styles.actions}>{chatActions}</div>
       {monitorOpen && onMonitor && <GoalMonitorForm goalTitle={brief.title} onClose={() => setMonitorOpen(false)}
-        onStart={async (instruction, until) => { setMonitorStarted(await onMonitor(brief, instruction, until)); setMonitorOpen(false); }} />}
+        onStart={async (instruction, until, events) => { setMonitorStarted(await onMonitor(brief, instruction, until, events)); setMonitorOpen(false); }} />}
       {monitorStarted && <p className={styles.note} role="status">Butler is monitoring this goal in “{monitorStarted.threadTitle}”. <button type="button" className={styles.link} onClick={monitorStarted.open}>Open thread</button></p>}
     </section>}
 
