@@ -13,7 +13,7 @@ const wake: ChatMessage = { role: "user", content: "Monitor check: new activity 
 function monitor(overrides: Partial<ButlerMonitorView> = {}): ButlerMonitorView {
   return { id: "m1", revision: 2, target_kind: "goal", target_label: "Summarize the weekly sales export", project_label: "Sales",
     instruction: "When it writes the report, open it for review.", until: "done", status: "active", wake_count: 1, waiting: false,
-    last_checked_at: null, last_note: "No report yet.", last_error: "", ...overrides };
+    last_checked_at: null, last_note: "No report yet.", last_error: "", created_at: new Date(Date.now() - (3 * 60 + 12) * 60_000 - 30_000).toISOString(), ...overrides };
 }
 
 describe("Butler monitors", () => {
@@ -35,15 +35,16 @@ describe("Butler monitors", () => {
         monitors = [];
         return {};
       }
-      expect(path).toBe("chat/sessions/butler/butler-monitors");
+      expect(path).toBe("chat/sessions/butler/butler-monitors?include_ended=true");
       return { monitors };
     });
     const api = { request } as unknown as Parameters<typeof ButlerMonitorsBar>[0]["api"];
     render(<ButlerMonitorsBar api={api} sessionId="butler" creating={false} onCreatingChange={() => undefined} />);
-    fireEvent.click(await screen.findByRole("button", { name: "1 active monitor" }));
+    fireEvent.click(await screen.findByRole("button", { name: "1 active monitor, watching for 3h 12m" }));
     expect(screen.getByText("Last: No report yet.")).toBeTruthy();
+    expect(screen.getByText("Watching for 3h 12m")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Stop monitor on Summarize the weekly sales export" }));
-    await waitFor(() => expect(screen.queryByRole("button", { name: "1 active monitor" })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("button", { name: "1 active monitor, watching for 3h 12m" })).toBeNull());
   });
 
   it("starts a monitor on a chosen goal from the picker", async () => {
@@ -85,5 +86,46 @@ describe("Goal card monitor form", () => {
     fireEvent.click(start);
     await waitFor(() => expect(onStart).toHaveBeenCalledTimes(2));
     expect(onStart).toHaveBeenLastCalledWith("Tell me when the report exists.", "target_ends");
+  });
+});
+
+describe("Monitor timer", () => {
+  it("formats how long a monitor has watched", async () => {
+    const { formatWatching, watchedMs } = await import("./ButlerMonitors");
+    expect(formatWatching(20_000)).toBe("<1m");
+    expect(formatWatching(42 * 60_000)).toBe("42m");
+    expect(formatWatching((3 * 60 + 12) * 60_000)).toBe("3h 12m");
+    expect(formatWatching((52 * 60) * 60_000)).toBe("2d 4h");
+    expect(watchedMs({ created_at: "2026-12-10T10:00:00Z", ended_at: "2026-12-12T14:00:00Z" }, Date.parse("2026-12-13T00:00:00Z"))).toBe(52 * 3_600_000);
+    expect(watchedMs({ created_at: null }, 0)).toBeUndefined();
+  });
+
+  it("freezes an ended monitor's time in the list", async () => {
+    const monitors = [monitor(), monitor({ id: "m2", status: "done", target_label: "Quarterly close", created_at: "2026-12-10T10:00:00Z", ended_at: "2026-12-12T14:00:00Z", wake_count: 31, last_note: "Report opened for review." })];
+    const api = { request: vi.fn(async () => ({ monitors })) } as unknown as Parameters<typeof ButlerMonitorsBar>[0]["api"];
+    render(<ButlerMonitorsBar api={api} sessionId="butler" creating={false} onCreatingChange={() => undefined} />);
+    fireEvent.click(await screen.findByRole("button", { name: /^1 active monitor/ }));
+    expect(screen.getByText("Ended")).toBeTruthy();
+    expect(screen.getByText(/Done · watched for 2d 4h · 31 checks/)).toBeTruthy();
+  });
+
+  it("badges a goal card with its monitor's time and opens that thread", async () => {
+    const { GoalMonitoredBadge } = await import("./ButlerMonitors");
+    const request = vi.fn(async (path: string) => {
+      expect(path).toBe("chat/sessions/goal-chat/monitored-by");
+      return { monitors: [{ ...monitor(), session_id: "butler-thread", thread_title: "Monitor: Summarize the weekly sales export" }] };
+    });
+    const onOpenThread = vi.fn();
+    render(<GoalMonitoredBadge api={{ request } as never} goalSessionId="goal-chat" onOpenThread={onOpenThread} />);
+    fireEvent.click(await screen.findByRole("button", { name: /^Monitored · 3h 12m/ }));
+    expect(onOpenThread).toHaveBeenCalledWith("butler-thread");
+  });
+
+  it("shows no badge when nothing watches the goal", async () => {
+    const { GoalMonitoredBadge } = await import("./ButlerMonitors");
+    const request = vi.fn(async () => ({ monitors: [] }));
+    const { container } = render(<GoalMonitoredBadge api={{ request } as never} goalSessionId="goal-chat" />);
+    await waitFor(() => expect(request).toHaveBeenCalled());
+    expect(container.querySelector("button")).toBeNull();
   });
 });

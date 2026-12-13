@@ -4,7 +4,7 @@ import { ButlerStageLabel } from "../components/ButlerStageLabel";
 import { WorkStageLabel } from "../components/WorkStageLabel";
 import type { ChatWorkStage } from "../api/types";
 import { Archive, ArrowLeft, Check, ChevronDown, ChevronRight, Copy, ExternalLink, Eye, LayoutDashboard, MoreHorizontal, Trash2 } from "lucide-react";
-import { GoalMonitorForm } from "../components/ButlerMonitors";
+import { GoalMonitoredBadge, GoalMonitorForm } from "../components/ButlerMonitors";
 import { ButlerMarkdown } from "../components/ButlerMarkdown";
 import { copySelectionText } from "../components/selection/selectionActions";
 import type { ApiClient } from "../api/client";
@@ -82,7 +82,7 @@ function money(value: number | undefined): string | undefined {
  * steps, and one line per turn. Core owns all of it; the brief polls while
  * visible. The full transcript stays one click away.
  */
-export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, onMonitor, asking = false, onOpenChat, onOpenSnapshot, onOpenTurn, onOpenFile, onDecide, deciding, note, onStop, onRemove, removing, proposalActions, position, butlerCase, workStage }: {
+export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, onMonitor, onOpenMonitorThread, asking = false, onOpenChat, onOpenSnapshot, onOpenTurn, onOpenFile, onDecide, deciding, note, onStop, onRemove, removing, proposalActions, position, butlerCase, workStage }: {
   api: ApiClient;
   sessionId: string;
   /** The running turn, from the board, for Stop. */
@@ -91,6 +91,8 @@ export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, onMonit
   onAsk: (brief: ButlerBrief) => void;
   /** Starts a Butler monitor on this goal; resolves with the thread that keeps it. */
   onMonitor?: (brief: ButlerBrief, instruction: string, until: "done" | "target_ends") => Promise<{ threadTitle: string; open: () => void }>;
+  /** Opens the Butler thread that holds a monitor on this goal. */
+  onOpenMonitorThread?: (threadId: string) => void;
   /** The chat is in the operator's unsent question to Butler: the button takes it out again. */
   asking?: boolean;
   onOpenChat: (projectId: string) => void;
@@ -298,7 +300,8 @@ export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, onMonit
     </div>}
 
     {goal && <section className={styles.card} aria-label="Goal overview">
-      <h3 className={styles.sectionTitle}>Goal <span className={styles.goalStatus}>{goal.status.replaceAll("_", " ")}</span></h3>
+      <h3 className={styles.sectionTitle}>Goal <span className={styles.goalStatus}>{goal.status.replaceAll("_", " ")}</span>
+        <GoalMonitoredBadge api={api} goalSessionId={sessionId} refreshKey={monitorStarted} onOpenThread={onOpenMonitorThread} /></h3>
       <GoalInstructions key={sessionId} objective={goal.objective} />
       {plan && <div className={styles.goalSection}>
         <h4>Work in order</h4>

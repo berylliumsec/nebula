@@ -3918,9 +3918,9 @@
         "ui/src/components/ButlerMonitors.tsx::request::\"PATCH\" `${path}/${encodeURIComponent(monitor.id)}`",
         "ui/src/components/ButlerMonitors.tsx::request::\"POST\" base",
         "ui/src/components/ButlerMonitors.tsx::request::GET `${base}/targets`",
-        "ui/src/components/ButlerMonitors.tsx::request::GET path",
         "ui/src/pages/ButlerModePage.tsx::request::\"POST\" `chat/sessions/${encodeURIComponent(thread.sessionId)}/butler-monitors`",
-        "ui/src/pages/ButlerModePage.tsx::getChatGoal"
+        "ui/src/pages/ButlerModePage.tsx::getChatGoal",
+        "ui/src/components/ButlerMonitors.tsx::request::GET listPath"
       ],
       "core_owner": "ButlerMonitorService (src/nebula/v3/butler_monitors.py): revisioned butler_monitors rows per Butler thread; Core's 15 s pass queues one wake per thread into its ChatQueue",
       "butler": {
@@ -4352,7 +4352,7 @@
       "count": 1
     },
     {
-      "key": "ui/src/components/ButlerMonitors.tsx::request::GET path",
+      "key": "ui/src/components/ButlerMonitors.tsx::request::GET listPath",
       "count": 1
     },
     {

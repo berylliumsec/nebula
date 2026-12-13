@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Eye, Pencil, X } from "lucide-react";
+import { Check, Clock3, Eye, Pencil, X } from "lucide-react";
 import type { ChatMessage } from "../api/types";
 import { ApiError } from "../api/client";
 import { startVisiblePoll } from "../api/visiblePoll";
@@ -32,7 +32,50 @@ export interface ButlerMonitorView {
   last_checked_at?: string | null;
   last_note: string;
   last_error: string;
+  created_at?: string | null;
+  ended_at?: string | null;
 }
+
+/** How long a monitor has watched: "42m", "3h 12m", then "2d 4h". */
+export function formatWatching(ms: number): string {
+  const minutes = Math.max(0, Math.floor(ms / 60_000));
+  if (minutes < 1) return "<1m";
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ${minutes % 60}m`;
+  return `${Math.floor(hours / 24)}d ${hours % 24}h`;
+}
+
+/** Milliseconds a monitor watched: until it ended, or until now. */
+export function watchedMs(monitor: Pick<ButlerMonitorView, "created_at" | "ended_at">, now: number): number | undefined {
+  const start = monitor.created_at ? Date.parse(monitor.created_at) : NaN;
+  if (!Number.isFinite(start)) return undefined;
+  const end = monitor.ended_at ? Date.parse(monitor.ended_at) : now;
+  return Math.max(0, (Number.isFinite(end) ? end : now) - start);
+}
+
+/** The current time, refreshed once a minute so running timers tick. */
+export function useMinuteClock(): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  return now;
+}
+
+function since(iso: string | null | undefined, now: number): string {
+  if (!iso) return "";
+  const at = new Date(iso);
+  const today = new Date(now);
+  const time = at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  if (at.toDateString() === today.toDateString()) return `today ${time}`;
+  const yesterday = new Date(now - 86_400_000);
+  if (at.toDateString() === yesterday.toDateString()) return `yesterday ${time}`;
+  return `${at.toLocaleDateString([], { month: "short", day: "numeric" })} ${time}`;
+}
+
+const ENDED_LABEL: Record<ButlerMonitorView["status"], string> = { active: "Active", done: "Done", target_ended: "Goal ended", cancelled: "Stopped" };
 
 interface MonitorTargets {
   project_id: string;
@@ -98,7 +141,9 @@ export function ButlerMonitorsBar({ api, sessionId, creating, onCreatingChange, 
   onCreatingChange: (open: boolean) => void;
   disabled?: boolean;
 }) {
-  const [monitors, setMonitors] = useState<ButlerMonitorView[]>([]);
+  const [allMonitors, setMonitors] = useState<ButlerMonitorView[]>([]);
+  const monitors = allMonitors.filter((monitor) => monitor.status === "active");
+  const now = useMinuteClock();
   const [listOpen, setListOpen] = useState(false);
   const [error, setError] = useState<string>();
   const [busyId, setBusyId] = useState<string>();
@@ -108,7 +153,8 @@ export function ButlerMonitorsBar({ api, sessionId, creating, onCreatingChange, 
 
   const reload = useCallback(async () => {
     if (!api || !path) return;
-    const saved = await api.request<{ monitors?: ButlerMonitorView[] }>(path);
+    const listPath = `${path}?include_ended=true`;
+    const saved = await api.request<{ monitors?: ButlerMonitorView[] }>(listPath);
     if (activePath.current === path) setMonitors(Array.isArray(saved?.monitors) ? saved.monitors : []);
   }, [api, path]);
 
@@ -145,10 +191,17 @@ export function ButlerMonitorsBar({ api, sessionId, creating, onCreatingChange, 
   };
 
   if (!sessionId) return null;
+  const ended = allMonitors.filter((monitor) => monitor.status !== "active").slice(0, 3);
+  const longest = monitors.reduce<number | undefined>((most, monitor) => {
+    const ms = watchedMs(monitor, now);
+    return ms === undefined ? most : Math.max(most ?? 0, ms);
+  }, undefined);
+  const timer = longest === undefined ? "" : formatWatching(longest);
   return <>
     {(monitors.length > 0 || error) && <div className={styles.bar}>
-      {monitors.length > 0 && <button type="button" className={styles.chip} aria-expanded={listOpen} aria-label={`${monitors.length} active ${monitors.length === 1 ? "monitor" : "monitors"}`} onClick={() => setListOpen((value) => !value)}>
+      {monitors.length > 0 && <button type="button" className={styles.chip} aria-expanded={listOpen} aria-label={`${monitors.length} active ${monitors.length === 1 ? "monitor" : "monitors"}${timer ? `, ${monitors.length === 1 ? "watching for" : "longest"} ${timer}` : ""}`} onClick={() => setListOpen((value) => !value)}>
         <Eye size={14} aria-hidden="true" />{monitors.length} {monitors.length === 1 ? "monitor" : "monitors"}
+        {timer && <span className={styles.chipTime}>· {monitors.length === 1 ? timer : `longest ${timer}`}</span>}
       </button>}
       {error && <span className={styles.error} role="alert">{error}</span>}
     </div>}
@@ -161,6 +214,10 @@ export function ButlerMonitorsBar({ api, sessionId, creating, onCreatingChange, 
           <button type="button" className="icon-button subtle" aria-label={`Stop monitor on ${monitor.target_label}`} title="Stop monitor" disabled={busyId === monitor.id} onClick={() => void change(monitor, { action: "cancel" })}><X size={14} /></button>
         </div>
         <small>{monitor.project_label} · {monitor.until === "done" ? "Until done" : monitor.target_kind === "goal" ? "Until the goal ends" : "Until stopped"}</small>
+        {watchedMs(monitor, now) !== undefined && <div className={styles.timerRow}>
+          <span className={styles.timer}><Clock3 size={12} aria-hidden="true" />Watching for {formatWatching(watchedMs(monitor, now) ?? 0)}</span>
+          <small>since {since(monitor.created_at, now)}</small>
+        </div>}
         {editing?.id === monitor.id
           ? <form className={styles.edit} onSubmit={(event) => { event.preventDefault(); void change(monitor, { action: "edit", instruction: editing.text }); }}>
             <textarea aria-label="Monitor instruction" value={editing.text} maxLength={4000} rows={3} onChange={(event) => setEditing({ id: monitor.id, text: event.target.value })} />
@@ -171,6 +228,17 @@ export function ButlerMonitorsBar({ api, sessionId, creating, onCreatingChange, 
         {monitor.last_note && <small>Last: {monitor.last_note}</small>}
         {monitor.last_error && <small className={styles.error}>{monitor.last_error}</small>}
       </article>)}
+      {ended.length > 0 && <>
+        <span className={styles.groupLabel}>Ended</span>
+        {ended.map((monitor) => {
+          const ms = watchedMs(monitor, now);
+          return <article key={monitor.id} className={`${styles.item} ${styles.ended}`}>
+            <div className={styles.itemHeading}><Check size={14} aria-hidden="true" className={styles.done} /><strong>{monitor.target_label}</strong></div>
+            <small>{[ENDED_LABEL[monitor.status], ms !== undefined ? `watched for ${formatWatching(ms)}` : "", `${monitor.wake_count} ${monitor.wake_count === 1 ? "check" : "checks"}`, monitor.ended_at ? `ended ${since(monitor.ended_at, now)}` : ""].filter(Boolean).join(" · ")}</small>
+            {monitor.last_note && <small>Last: {monitor.last_note}</small>}
+          </article>;
+        })}
+      </>}
     </section>}
     {creating && api && <MonitorCreate api={api} sessionId={sessionId} disabled={disabled} onClose={() => onCreatingChange(false)} onSaved={async () => { onCreatingChange(false); await reload(); setListOpen(true); }} />}
   </>;
@@ -278,4 +346,48 @@ export function GoalMonitorForm({ goalTitle, onStart, onClose }: {
       <button type="button" className="button primary" disabled={!instruction.trim() || saving} onClick={() => void start()}>{saving ? "Starting…" : "Start monitor"}</button>
     </div>
   </section>;
+}
+
+type WatchingMonitor = ButlerMonitorView & { session_id: string; thread_title: string };
+
+/**
+ * The goal card's "Monitored · 3h 12m" badge: the Butler monitors watching this
+ * goal, timed from the earliest. It opens the thread that holds that monitor.
+ */
+export function GoalMonitoredBadge({ api, goalSessionId, refreshKey, onOpenThread }: {
+  api: { request: Api["request"] };
+  goalSessionId: string;
+  /** Changes when the card starts a monitor, so the badge rereads at once. */
+  refreshKey?: unknown;
+  onOpenThread?: (threadId: string) => void;
+}) {
+  const [watching, setWatching] = useState<WatchingMonitor[]>([]);
+  const now = useMinuteClock();
+  useEffect(() => {
+    setWatching([]);
+    const controller = new AbortController();
+    startVisiblePoll({
+      intervalMs: 30_000,
+      signal: controller.signal,
+      read: async () => {
+        try {
+          const saved = await api.request<{ monitors?: WatchingMonitor[] }>(`chat/sessions/${encodeURIComponent(goalSessionId)}/monitored-by`);
+          if (!controller.signal.aborted) setWatching(Array.isArray(saved?.monitors) ? saved.monitors : []);
+        } catch {
+          // diagnostic-expected: the badge is a hint; an unreachable read keeps the last answer and retries on the next poll
+        }
+      },
+    });
+    return () => controller.abort();
+  }, [api, goalSessionId, refreshKey]);
+  if (!watching.length) return null;
+  const first = watching[0];
+  const ms = watchedMs(first, now);
+  const label = `Monitored${ms !== undefined ? ` · ${formatWatching(ms)}` : ""}`;
+  const threads = watching.map((monitor) => `“${monitor.thread_title}”`).join(", ");
+  return <button type="button" className={styles.badge} title={`Butler monitors this goal in ${threads}. Open the thread.`}
+    aria-label={`${label}. ${watching.length === 1 ? "Open the Butler thread that monitors it" : `${watching.length} monitors; open the first thread`}`}
+    disabled={!onOpenThread} onClick={() => onOpenThread?.(first.session_id)}>
+    <Eye size={12} aria-hidden="true" />{label}{watching.length > 1 && <span>· {watching.length}</span>}
+  </button>;
 }
