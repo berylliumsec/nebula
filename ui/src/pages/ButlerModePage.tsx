@@ -2121,6 +2121,7 @@ export function ButlerModePage() {
     onBack={closeBrief}
     onAsk={(value) => askAbout(briefItem ?? itemFromBrief(value))}
     onMonitor={startGoalMonitor}
+    onOpenMonitorThread={(threadId) => { closeBrief(); openThread(threadId); }}
     asking={about.some((entry) => entry.sessionId === briefId)}
     onOpenChat={(projectId) => openPopup(briefId, briefItem?.title ?? "Chat", projectId)}
     onOpenSnapshot={(project) => setSnapshot({ projectId: project.id, projectName: project.name, sessionId: briefId, minimized: false })}

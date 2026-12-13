@@ -184,6 +184,51 @@ class ButlerMonitorService:
         )
         return [row for row in rows if include_ended or row.status == "active"]
 
+    async def goal_watchers(self, goal_session_id: str) -> list[dict[str, Any]]:
+        """Active monitors watching a goal chat's goal, with the thread that holds each.
+
+        Reads the goal's own project: a monitor on the goal itself, or on any
+        goal in that project. Monitors held in Butler's home project are not
+        visible from the project's worker and are not listed here.
+        """
+
+        goals = await self.store.find_entities(
+            ChatGoal, {"session_id": goal_session_id}, limit=1
+        )
+        if not goals:
+            return []
+        goal = goals[0]
+        monitors = await self.store.find_entities(
+            ButlerMonitor,
+            {"status": "active"},
+            engagement_id=goal.engagement_id,
+            limit=200,
+        )
+        watching = [
+            monitor
+            for monitor in monitors
+            if monitor.target_goal_id == goal.id
+            or (
+                monitor.target_kind == "project"
+                and monitor.target_project_id == goal.engagement_id
+            )
+        ]
+        items: list[dict[str, Any]] = []
+        for monitor in sorted(watching, key=lambda row: row.created_at):
+            try:
+                thread = await self.store.get(ChatSession, monitor.session_id)
+            except NotFoundError:
+                continue
+            if thread.metadata.get("archived_at"):
+                continue
+            items.append(
+                {
+                    **monitor_view(monitor),
+                    "thread_title": thread.title or "Butler thread",
+                }
+            )
+        return items
+
     async def _projects(self, session: ChatSession) -> dict[str, Engagement]:
         """The thread's project and, for a home thread, its sub-projects."""
 
@@ -895,6 +940,11 @@ def monitors_router(service: ButlerMonitorService) -> APIRouter:
             raise refuse(exc) from exc
         rows = await service.thread_monitors(session_id, include_ended=include_ended)
         return {"monitors": [monitor_view(row) for row in rows]}
+
+    @router.get("/chat/sessions/{session_id}/monitored-by")
+    async def monitored_by(session_id: str):
+        # A goal chat's id: the Butler monitors watching its goal.
+        return {"monitors": await service.goal_watchers(session_id)}
 
     @router.get("/chat/sessions/{session_id}/butler-monitors/targets")
     async def monitor_targets(session_id: str):

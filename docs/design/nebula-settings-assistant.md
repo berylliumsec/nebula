@@ -1505,7 +1505,12 @@ the new activity, acts when it is met, and records `continue` or `done` with
 next check. A monitor ends when Butler resolves it done, when its goal
 completes, is cancelled or deleted, or when you stop it. The **monitors** chip
 above the composer lists active monitors with their last note; its pencil edits
-the instruction and its stop button ends the monitor. Archiving or deleting the
+the instruction and its stop button ends the monitor. Each monitor shows how long it has been watching: the
+chip reads "1 monitor · 3h 12m" (the longest one when there are several), each
+entry shows **Watching for** and when it started, and ended monitors keep their
+total under **Ended**. A goal card in Butler mode shows **Monitored · 3h 12m**
+beside its status while a monitor watches it; clicking it opens the thread that
+holds the monitor. Archiving or deleting the
 thread stops its monitors. Only Butler's own (Butler mode) threads can watch
 sub-projects; an older project Butler chat can watch only its own project.
 

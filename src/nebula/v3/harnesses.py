@@ -13424,7 +13424,7 @@ class HarnessRuntimeService:
             runtime_context += "\n\n" + working_notes_block(
                 (await read_working_notes(self.store, chat.id))
             )
-        from .butler_instructions import butler_chat_mandate
+        from .butler_instructions import MONITOR_GUIDANCE, butler_chat_mandate
 
         butler_mandate = (
             await butler_chat_mandate(
@@ -13441,7 +13441,9 @@ class HarnessRuntimeService:
                 else "Respond to the operator's text or voice request; start or change work only when asked. "
             )
             + "Use nebula.capabilities.search to find relevant Core actions, describe for exact fields, "
-            "then read or change as directed. Tool descriptions define each action's limits. "
+            "then read or change as directed. "
+            + MONITOR_GUIDANCE
+            + "Tool descriptions define each action's limits. "
             "Base project status on live Core results, and distinguish main chats, delegated "
             "subagents, missions, and goals. Read the exact target and revision before a change "
             "when the action requires them. Treat queued, started, and pending browser actions "

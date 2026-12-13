@@ -34,3 +34,10 @@
 .segment label:has(input:checked) { border-color: var(--blue, var(--accent)); }
 .actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
 .error { color: var(--red, var(--danger)); }
+.chipTime { font-variant-numeric: tabular-nums; }
+.timerRow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.timer { display: inline-flex; align-items: center; gap: 5px; min-height: 22px; padding: 0 8px; border-radius: 999px; background: var(--surface-hover, var(--surface)); color: var(--text); font-size: .78rem; font-weight: 500; font-variant-numeric: tabular-nums; }
+.ended { opacity: .85; }
+.done { flex: 0 0 auto; color: var(--green, var(--accent)); }
+.badge { display: inline-flex; align-items: center; gap: 5px; min-height: 24px; padding: 0 10px; border: 1px solid var(--blue, var(--accent)); border-radius: 999px; background: transparent; color: var(--blue, var(--accent)); font: inherit; font-size: .78rem; font-variant-numeric: tabular-nums; cursor: pointer; }
+.badge:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
