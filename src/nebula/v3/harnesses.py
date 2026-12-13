@@ -321,7 +321,7 @@ CLAUDE_ACTIVITY_MINIMUM_VERSION = Version("0.2.118")
 # catalog call, and Settings and Butler accept only advertised models, so the
 # current exact Claude id is listed here: without it a new profile could pick
 # only the moving ``sonnet``/``opus`` aliases.
-from .claude_catalog import CLAUDE_ADVERTISED_MODELS, CLAUDE_REASONING_EFFORTS  # noqa: E402
+from .claude_catalog import CLAUDE_ADVERTISED_MODELS, CLAUDE_BACKGROUND_TOOLS, CLAUDE_REASONING_EFFORTS  # noqa: E402
 
 CODEX_ACTIVITY_MINIMUM_VERSION = Version("0.144.0")
 # Streamed activity fragments are capped and joined in their own module.
@@ -9765,7 +9765,7 @@ class ClaudeAgentSdkAdapter(HarnessAdapter):
             "enable_file_checkpointing": (
                 native_capabilities.workspace_access == HarnessWorkspaceAccess.WRITE
             ),
-            "disallowed_tools": sorted(_CLAUDE_NATIVE_TOOLS - set(native_tools)),
+            "disallowed_tools": sorted((_CLAUDE_NATIVE_TOOLS - set(native_tools)) | CLAUDE_BACKGROUND_TOOLS),
             # Unrestricted Host sessions run like the operator's own shell, as
             # Codex's danger-full-access does; every other session is sandboxed.
             "sandbox": {"enabled": False}
@@ -13424,7 +13424,7 @@ class HarnessRuntimeService:
             runtime_context += "\n\n" + working_notes_block(
                 (await read_working_notes(self.store, chat.id))
             )
-        from .butler_instructions import butler_chat_mandate
+        from .butler_instructions import MONITOR_GUIDANCE, butler_chat_mandate
 
         butler_mandate = (
             await butler_chat_mandate(
@@ -13441,7 +13441,9 @@ class HarnessRuntimeService:
                 else "Respond to the operator's text or voice request; start or change work only when asked. "
             )
             + "Use nebula.capabilities.search to find relevant Core actions, describe for exact fields, "
-            "then read or change as directed. Tool descriptions define each action's limits. "
+            "then read or change as directed. "
+            + MONITOR_GUIDANCE
+            + "Tool descriptions define each action's limits. "
             "Base project status on live Core results, and distinguish main chats, delegated "
             "subagents, missions, and goals. Read the exact target and revision before a change "
             "when the action requires them. Treat queued, started, and pending browser actions "

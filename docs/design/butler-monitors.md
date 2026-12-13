@@ -121,3 +121,23 @@ short when there is nothing new for the operator.
   across several monitors, resolve `continue` / `done` / missing verdict,
   target ends, hold then release; real-Core Playwright for create, wake card,
   cancel, reload.
+
+## Timer and goal badge
+
+Each monitor shows how long it has watched, from its saved `created_at` to now
+or to `ended_at`, formatted "42m", "3h 12m", then "2d 4h" and ticked once a
+minute. The thread chip shows it (the longest when several run), each list
+entry shows "Watching for" and its start, and ended monitors keep their total.
+`GET /chat/sessions/{goal chat}/monitored-by` lists the active monitors on a
+goal (or on its whole project) with each holding thread's title, read in the
+goal's project; the Butler mode goal card shows **Monitored · <time>** and opens
+the first thread. Monitors held in Butler's home project are not listed there.
+
+## Runtime tools
+
+Butler's instructions name `nebula.monitors.targets` and `nebula.monitors.create`
+for standing watches and forbid a runtime's own background, loop or scheduling
+work, which ends with the session. Claude harness sessions already receive an
+explicit `--tools` list; Claude Code's background and scheduling tools
+(`Monitor`, `ScheduleWakeup`, `Cron*`, `Task*`, `Workflow`, `RemoteTrigger`,
+`PushNotification`) are also disallowed.
