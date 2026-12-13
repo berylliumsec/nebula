@@ -25,7 +25,8 @@ Rules:
   without a verdict counts as ``continue`` so the same activity is not offered
   forever; the history records ``no_verdict``. A target that ended closes the
   monitor ``target_ended`` after its final wake unless Butler said ``done``.
-* **Lifecycle.** Archiving or deleting the thread cancels its monitors. Holds
+* **Lifecycle.** Archiving or deleting the thread cancels its monitors.
+  Cancelling withdraws a check still queued for the monitor. Holds
   and deploys need nothing here: the wake is a durable queue item and the
   monitor is a row.
 """
@@ -54,6 +55,7 @@ from .domain import (
     ChatGoal,
     ChatGoalStatus,
     ChatMessage,
+    ChatQueue,
     ChatRole,
     ChatSession,
     ChatTurn,
@@ -117,7 +119,9 @@ WAKE_INSTRUCTIONS = (
     "monitor listed with nebula.monitors.resolve through "
     "nebula.capabilities.change: verdict 'done' when the instruction is "
     "complete, otherwise 'continue', with a one-line note. If there is nothing "
-    "new for the operator, reply in one short line."
+    "new for the operator, reply in one short line. "
+    "A monitor stopped after this check was queued is gone from "
+    "nebula.monitors.list: do not act on its instruction."
 )
 
 
@@ -508,7 +512,7 @@ class ButlerMonitorService:
         monitor = await self._owned(session_id, monitor_id)
         if monitor.status != "active":
             return monitor
-        return await self._write(
+        cancelled = await self._write(
             monitor,
             {
                 "status": "cancelled",
@@ -520,6 +524,52 @@ class ButlerMonitorService:
                 "history": self._history(monitor, "cancelled", note),
             },
         )
+        if monitor.pending_wake_key:
+            await self._withdraw_wake(session_id, monitor.pending_wake_key)
+        return cancelled
+
+    async def _withdraw_wake(self, session_id: str, key: str) -> None:
+        """Drop a monitor check still waiting in the thread's queue.
+
+        A stopped monitor must not wake Butler: the check already queued for it
+        would otherwise run its instruction once more. The check stays when
+        another active monitor of the thread still waits on it, and a check
+        that has started is left to finish.
+        """
+
+        others = [
+            monitor
+            for monitor in await self.thread_monitors(session_id)
+            if monitor.pending_wake_key == key
+        ]
+        if others:
+            return
+        for _ in range(3):
+            try:
+                queue = await self.store.get(ChatQueue, "chat-queue-" + session_id)
+            except NotFoundError:  # diagnostic-expected: a thread with no queue has no check to withdraw
+                return
+            items = [dict(item) for item in queue.items]
+            waiting = [
+                item
+                for item in items
+                if item.get("key") == key and item.get("status") == "queued"
+            ]
+            if not waiting:
+                return
+            for item in waiting:
+                item.update(status="cancelled", detail="The monitor was stopped.")
+            try:
+                async with self.store.transaction(immediate=True) as transaction:
+                    await transaction.update(
+                        ChatQueue,
+                        queue.id,
+                        {"items": items},
+                        expected_revision=queue.revision,
+                    )
+                return
+            except ConflictError:  # diagnostic-expected: the queue changed meanwhile; reread it
+                continue
 
     async def update(
         self,
@@ -707,8 +757,13 @@ class ButlerMonitorService:
                     await self._write(monitor, {"last_error": message})
             raise
         now = utc_now()
+        waiting = False
         for monitor, activity in changed:
             current = await self.store.get(ButlerMonitor, monitor.id)
+            if current.status != "active":
+                # Stopped while this pass ran: it must not wait on the check.
+                continue
+            waiting = True
             if current.pending_wake_key == key:
                 continue
             await self._write(
@@ -723,6 +778,9 @@ class ButlerMonitorService:
                     "last_error": "",
                 },
             )
+        if not waiting:
+            await self._withdraw_wake(session_id, key)
+            return False
         return True
 
     def _settle(
