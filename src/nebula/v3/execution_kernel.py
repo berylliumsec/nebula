@@ -76,6 +76,7 @@ from fastapi.routing import APIRoute
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pydantic import (
+    ConfigDict,
     Field,
     SecretStr,
     StringConstraints,
@@ -435,6 +436,7 @@ from .domain import (
     SearchScope,
     Task,
     ReportRender,
+    ReportTemplate,
     RunnerIsolation,
     RunnerProfile,
     RunnerRuntime,
@@ -582,6 +584,7 @@ from .provider_settings import (
     persist_provider_model_catalog as persist_provider_catalog,
 )
 from .reporting import ReportRenderError, ReportRenderService
+from . import report_workspace
 from .report_signoff import ReportSignoffRequest, sign_off_report
 from .setup import (
     ImagePreparationCancellationRequest,
@@ -846,6 +849,10 @@ GENERIC_CRUD_RESOURCES: dict[str, str] = {
     "reports": (
         "Report drafts the UI edits here; finalization and deleting a signed "
         "report are refused, so sign-off stays on its dedicated route."
+    ),
+    "report_templates": (
+        "Project report templates the operator imports and edits here; reports "
+        "keep their own snapshot, so edits and deletion never rewrite them."
     ),
     "browser_login_flows": (
         "Operator-authored login workflows; Core only lists them and no "
@@ -1652,6 +1659,30 @@ class ReportRenderRequest(NebulaModel):
     report_revision: int = Field(ge=1)
 
 
+class ReportEditResolveRequest(NebulaModel):
+    """Accept or reject one proposed edit at the report revision the operator saw."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=False)
+
+    accept: bool
+    expected_revision: int = Field(ge=1)
+    # Operator-adjusted replacement text; defaults to Butler's proposal.
+    proposed: str | None = Field(default=None, max_length=100_000)
+
+
+class ReportAssembledField(NebulaModel):
+    text: str
+    length: int = Field(ge=0)
+
+
+class ReportReadinessResponse(NebulaModel):
+    report_id: str
+    revision: int
+    items: list[report_workspace.ReadinessItem]
+    assembled: dict[str, ReportAssembledField]
+    limit_enforcement: str
+
+
 class ButlerNoteDraftRequest(NebulaModel):
     """A requesting-browser note ID for exact create reconciliation."""
 
@@ -1672,6 +1703,9 @@ class ButlerReportDraftRequest(NebulaModel):
     executive_summary: str = Field(default="", max_length=100000)
     finding_ids: list[str] = Field(default_factory=list, max_length=500)
     observation_ids: list[str] = Field(default_factory=list, max_length=500)
+    # A template report: Core copies the template and seeds its sections.
+    template_id: str | None = Field(default=None, max_length=200)
+    goal_session_ids: list[str] = Field(default_factory=list, max_length=20)
 
 
 class DiagnosticIncidentResolveRequest(NebulaModel):
@@ -3118,6 +3152,7 @@ def create_execution_kernel(
         "overview": "projects",
         "providers": "providers",
         "report-renders": "reports",
+        "report-templates": "reports",
         "reports": "reports",
         "writing-ai": "reports",
         "runner-profiles": "sandbox",
@@ -7735,6 +7770,12 @@ def create_execution_kernel(
     async def create_butler_report_draft(request: ButlerReportDraftRequest) -> Report:
         # Keep the generic CRUD route's server-managed ID guard. This narrow
         # contract permits a stable UUID solely for draft-create reconciliation.
+        template_fields: dict[str, Any] = {}
+        if request.template_id is not None:
+            template = await store.get(ReportTemplate, request.template_id)
+            if template.engagement_id != request.engagement_id:
+                raise ValueError("report template is outside the selected project")
+            template_fields = report_workspace.template_report_fields(template)
         report = Report(
             id=str(request.report_id),
             engagement_id=request.engagement_id,
@@ -7742,6 +7783,8 @@ def create_execution_kernel(
             executive_summary=request.executive_summary,
             finding_ids=request.finding_ids,
             observation_ids=request.observation_ids,
+            goal_session_ids=request.goal_session_ids,
+            **template_fields,
         )
         (await entity_validator.validate_create(report))
         created = await relation_service.create_legacy_entity(report)
@@ -7784,6 +7827,55 @@ def create_execution_kernel(
     ) -> ReportRender:
         return await require_report_render_service().request_render(
             report_id, report_revision=request.report_revision
+        )
+
+    @app.get(
+        f"{API_PREFIX}/reports/{{report_id}}/readiness",
+        response_model=ReportReadinessResponse,
+        tags=["reports"],
+        dependencies=[Depends(require_auth)],
+    )
+    async def report_readiness(report_id: str) -> ReportReadinessResponse:
+        report = await store.get(Report, report_id)
+        assembled = report_workspace.assemble(report)
+        return ReportReadinessResponse(
+            report_id=report.id,
+            revision=report.revision,
+            items=report_workspace.readiness(report),
+            limit_enforcement=report_workspace.limit_enforcement(report),
+            assembled={
+                key: ReportAssembledField(
+                    text=text, length=report_workspace.browser_length(text)
+                )
+                for key, text in assembled.items()
+            },
+        )
+
+    @app.get(
+        f"{API_PREFIX}/reports/{{report_id}}/goal-context",
+        tags=["reports"],
+        dependencies=[Depends(require_auth)],
+    )
+    async def report_goal_context(report_id: str) -> dict[str, Any]:
+        report = await store.get(Report, report_id)
+        return await report_workspace.goal_context(store, report)
+
+    @app.post(
+        f"{API_PREFIX}/reports/{{report_id}}/proposed-edits/{{edit_id}}/resolve",
+        response_model=Report,
+        tags=["reports"],
+        dependencies=[Depends(require_auth)],
+    )
+    async def resolve_report_edit(
+        report_id: str, edit_id: str, request: ReportEditResolveRequest
+    ) -> Report:
+        return await report_workspace.resolve_edit(
+            store,
+            report_id,
+            edit_id,
+            accept=request.accept,
+            expected_revision=request.expected_revision,
+            proposed=request.proposed,
         )
 
     @app.get(

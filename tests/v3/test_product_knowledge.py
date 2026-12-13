@@ -1629,3 +1629,13 @@ def test_product_help_finds_tool_follow_up_and_butler_notes(tmp_path, monkeypatc
     index = ChromaKnowledgeIndex(tmp_path / "chroma")
     assert index.sync_product_knowledge()["source_digest"] == digest
     assert index._product_collection.metadata["source_digest"] == digest
+
+
+def test_product_help_explains_report_templates_and_limit_enforcement(monkeypatch):
+    monkeypatch.setattr("nebula.v3.product_knowledge._dense_query", lambda _: None)
+    matches = search_product_knowledge(
+        "enforce report template field limits strict before sign-off"
+    )
+    text = "\n".join(str(item["text"]) for item in matches).lower()
+    assert "limit_enforcement" in text
+    assert "strict" in text and "before sign-off" in text
