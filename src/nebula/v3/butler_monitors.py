@@ -47,6 +47,8 @@ from .database import EntityRow
 from .deployment_protocol import BUTLER_HOME_PROJECT
 from .diagnostics import record_caught_exception
 from .domain import (
+    MONITOR_DEFAULT_EVENTS,
+    MONITOR_EVENTS,
     ButlerMonitor,
     ChatBackend,
     ChatGoal,
@@ -55,6 +57,7 @@ from .domain import (
     ChatRole,
     ChatSession,
     ChatTurn,
+    ChatTurnStatus,
     Engagement,
     EngagementStatus,
     HarnessProfile,
@@ -67,26 +70,47 @@ from .storage import ConflictError, NebulaStore, NotFoundError
 from .tools import AnalysisTool, IdempotencyBehavior, ToolSpec
 
 MONITOR_CONTEXT_KIND = "butler_monitor"
-WAKE_KEY_PREFIX = "butler-monitor-wake:"
+WAKE_KEY_PREFIX = "butler-monitor-wake:"  # chat_queue.MONITOR_WAKE_KEY_PREFIX
 ACTIVE_LIMIT_PER_THREAD = 20
 SUB_PROJECT_LIMIT = 500
 CHANGED_GOALS_SHOWN = 8
 EXCERPT_CHARACTERS = 800
 HISTORY_LIMIT = 20
+# Turns without progress before a goal counts as stalled.
+STALL_TURNS = 3
+# Wakes that could not run before Core moves past that activity.
+FAILED_WAKE_LIMIT = 3
+# Goals whose marks a project monitor keeps.
+MARKS_LIMIT = 500
+EVENT_LABELS = {
+    "status": "status changed",
+    "started": "goal started",
+    "step": "moved to another plan step",
+    "blocked": "blocked or block reason changed",
+    "completion": "claimed completion or awaits completion review",
+    "evidence": "recorded new evidence",
+    "subgoals": "started or ended a sub-goal",
+    "stalled": f"no progress for {STALL_TURNS} turns",
+    "needs_you": "waiting for the operator's approval",
+    "replies": "new reply",
+    "deleted": "goal deleted",
+}
 ENDED_GOAL_STATUSES = {ChatGoalStatus.COMPLETED.value, ChatGoalStatus.CANCELLED.value}
 MONITOR_ACTION_NAMES = frozenset(
     {
         "nebula.monitors.list",
         "nebula.monitors.targets",
         "nebula.monitors.create",
+        "nebula.monitors.update",
         "nebula.monitors.cancel",
         "nebula.monitors.resolve",
     }
 )
 
 WAKE_INSTRUCTIONS = (
-    "Core sent this because goal activity changed what the operator asked you "
-    "to monitor. It is not an operator message. For each monitor below, judge "
+    "Core sent this because an event the operator's monitor watches happened "
+    "(each goal lists its events). It is not an operator message. For each "
+    "monitor below, judge "
     "the operator's instruction against the new activity; read the goal "
     "further (its chat, Work or reports) when the summary is not enough. When "
     "the instruction's condition is met, do what it asks. Then resolve every "
@@ -155,7 +179,67 @@ def monitor_view(monitor: ButlerMonitor) -> dict[str, Any]:
         "last_error": monitor.last_error,
         "ended_at": _iso(monitor.ended_at),
         "history": monitor.history[-5:],
+        "wake_on": list(monitor.wake_on),
+        "reply_interval_minutes": monitor.reply_interval_minutes,
+        "failed_wakes": monitor.failed_wakes,
     }
+
+
+def clean_events(events: list[str] | None) -> list[str]:
+    """Validated wake events, in canonical order; None means the defaults."""
+
+    if events is None:
+        return list(MONITOR_DEFAULT_EVENTS)
+    unknown = sorted(set(events) - set(MONITOR_EVENTS))
+    if unknown:
+        raise MonitorError(
+            "unknown monitor events: " + ", ".join(unknown)
+            + "; choose from " + ", ".join(MONITOR_EVENTS)
+        )
+    chosen = [event for event in MONITOR_EVENTS if event in set(events)]
+    if not chosen:
+        raise MonitorError("choose at least one event to wake on")
+    return chosen
+
+
+def goal_events(
+    old: dict[str, Any] | None,
+    new: dict[str, Any],
+    wake_on: list[str],
+    *,
+    reply_interval_minutes: int,
+    now: datetime,
+) -> tuple[list[str], dict[str, Any]]:
+    """The events between two marks, and the mark to record as offered.
+
+    A reply held back by the interval keeps its old value in the recorded mark,
+    so it is offered once the interval passes.
+    """
+
+    if old is None:
+        return [], dict(new)
+    events = [
+        event
+        for event in MONITOR_EVENTS
+        if event != "replies" and event in wake_on and old.get(event) != new.get(event)
+    ]
+    if new.get("status") in ENDED_GOAL_STATUSES and old.get("status") != new.get("status"):
+        events = events or ["status"]
+    recorded = dict(new)
+    if "replies" in wake_on and new.get("replies") != old.get("replies"):
+        offered_at = old.get("replies_at")
+        due = offered_at is None or (
+            now - datetime.fromisoformat(offered_at)
+        ).total_seconds() >= reply_interval_minutes * 60
+        if events or due:
+            events.append("replies")
+            recorded["replies_at"] = now.isoformat()
+        else:
+            recorded["replies"] = old.get("replies")
+            recorded["replies_at"] = offered_at
+    else:
+        recorded["replies_at"] = old.get("replies_at")
+    return events, recorded
 
 
 class ButlerMonitorService:
@@ -314,8 +398,12 @@ class ButlerMonitorService:
         until: Literal["done", "target_ends"] = "done",
         created_by: Literal["operator", "butler"] = "operator",
         request_key: str | None = None,
+        wake_on: list[str] | None = None,
+        reply_interval_minutes: int | None = None,
     ) -> ButlerMonitor:
         session = await self._thread(session_id)
+        events = clean_events(wake_on)
+        interval = self._interval(reply_interval_minutes)
         if session.metadata.get("archived_at"):
             raise MonitorError("unarchive this Butler thread before adding a monitor")
         instruction = instruction.strip()
@@ -373,9 +461,22 @@ class ButlerMonitorService:
             until=until,
             created_by=created_by,
             seen_through=utc_now(),
+            wake_on=events,
+            reply_interval_minutes=interval,
+        )
+        monitor = monitor.model_copy(
+            update={"goal_marks": await self.baseline(session, monitor)}
         )
         async with self.store.transaction(immediate=True) as transaction:
             return await transaction.add(monitor)
+
+    @staticmethod
+    def _interval(minutes: int | None) -> int:
+        if minutes is None:
+            return 10
+        if not 10 <= minutes <= 1_440:
+            raise MonitorError("the reply interval must be 10 to 1440 minutes")
+        return minutes
 
     async def _owned(self, session_id: str, monitor_id: str) -> ButlerMonitor:
         try:
@@ -414,6 +515,7 @@ class ButlerMonitorService:
                 "ended_at": utc_now(),
                 "pending_wake_key": None,
                 "pending_through": None,
+                "pending_marks": {},
                 "last_note": _clip(note, 2_000),
                 "history": self._history(monitor, "cancelled", note),
             },
@@ -427,6 +529,8 @@ class ButlerMonitorService:
         expected_revision: int,
         instruction: str | None = None,
         until: Literal["done", "target_ends"] | None = None,
+        wake_on: list[str] | None = None,
+        reply_interval_minutes: int | None = None,
     ) -> ButlerMonitor:
         monitor = await self._owned(session_id, monitor_id)
         if monitor.revision != expected_revision:
@@ -440,6 +544,10 @@ class ButlerMonitorService:
             changes["instruction"] = instruction.strip()[:4_000]
         if until is not None:
             changes["until"] = until
+        if wake_on is not None:
+            changes["wake_on"] = clean_events(wake_on)
+        if reply_interval_minutes is not None:
+            changes["reply_interval_minutes"] = self._interval(reply_interval_minutes)
         if not changes:
             return monitor
         return await self._write(monitor, changes)
@@ -462,12 +570,18 @@ class ButlerMonitorService:
         }
         if monitor.pending_through is not None:
             changes["seen_through"] = monitor.pending_through
+        if monitor.pending_marks:
+            changes["goal_marks"] = monitor.pending_marks
+        changes["failed_wakes"] = 0
         if verdict == "done":
             changes.update(status="done", ended_at=utc_now())
         elif monitor.pending_target_ended:
             changes.update(status="target_ended", ended_at=utc_now())
         changes.update(
-            pending_wake_key=None, pending_through=None, pending_target_ended=False
+            pending_wake_key=None,
+            pending_through=None,
+            pending_marks={},
+            pending_target_ended=False,
         )
         return await self._write(monitor, changes)
 
@@ -539,39 +653,49 @@ class ButlerMonitorService:
             item = await self._queue_item(session_id, pending[0].pending_wake_key or "")
             if item is not None and item.get("status") not in {"complete", "cancelled"}:
                 return False
+            failed = (
+                item is not None
+                and item.get("status") == "cancelled"
+                and bool(item.get("dispatch_failed"))
+            )
             for monitor in pending:
                 current = await self.store.get(ButlerMonitor, monitor.id)
                 if current.pending_wake_key != monitor.pending_wake_key:
                     continue
-                note = "Butler gave no verdict; still watching."
-                changes: dict[str, Any] = {
-                    "seen_through": current.pending_through or current.seen_through,
-                    "pending_wake_key": None,
-                    "pending_through": None,
-                    "pending_target_ended": False,
-                    "last_note": note,
-                    "last_checked_at": utc_now(),
-                    "history": self._history(current, "no_verdict", note),
-                }
-                if current.pending_target_ended:
-                    changes.update(
-                        status="target_ended",
-                        ended_at=utc_now(),
-                        last_note="The watched goal ended.",
-                    )
-                await self._write(current, changes)
+                await self._write(current, self._settle(current, item, failed))
             return False
         through = utc_now()
         changed: list[tuple[ButlerMonitor, dict[str, Any]]] = []
         for monitor in monitors:
             activity = await self._activity(session, monitor, through)
-            if activity is not None:
+            if activity is None:
+                continue
+            if activity["goals"]:
                 changed.append((monitor, activity))
+                continue
+            # Nothing it wakes on: record what was seen without a wake.
+            quiet: dict[str, Any] = {}
+            if activity["marks"] != monitor.goal_marks:
+                quiet["goal_marks"] = activity["marks"]
+            if activity["advance"]:
+                quiet["seen_through"] = through
+            if quiet:
+                await self._write(monitor, quiet)
         if not changed:
             return False
+        # Concurrent passes over the same state build the same key, so the
+        # queue's idempotency keeps them to one wake.
         key = WAKE_KEY_PREFIX + hashlib.sha256(
             json.dumps(
-                sorted((monitor.id, through.isoformat()) for monitor, _ in changed)
+                sorted(
+                    (
+                        monitor.id,
+                        monitor.wake_count,
+                        monitor.failed_wakes,
+                        json.dumps(activity["marks"], sort_keys=True, default=str),
+                    )
+                    for monitor, activity in changed
+                )
             ).encode()
         ).hexdigest()[:32]
         try:
@@ -585,11 +709,14 @@ class ButlerMonitorService:
         now = utc_now()
         for monitor, activity in changed:
             current = await self.store.get(ButlerMonitor, monitor.id)
+            if current.pending_wake_key == key:
+                continue
             await self._write(
                 current,
                 {
                     "pending_wake_key": key,
-                    "pending_through": through,
+                    "pending_through": through if activity["advance"] else current.seen_through,
+                    "pending_marks": activity["marks"],
                     "pending_target_ended": bool(activity.get("target_ended")),
                     "wake_count": current.wake_count + 1,
                     "last_checked_at": now,
@@ -598,10 +725,105 @@ class ButlerMonitorService:
             )
         return True
 
+    def _settle(
+        self, monitor: ButlerMonitor, item: dict[str, Any] | None, failed: bool
+    ) -> dict[str, Any]:
+        """Changes that close a wake Butler did not resolve."""
+
+        cleared: dict[str, Any] = {
+            "pending_wake_key": None,
+            "pending_through": None,
+            "pending_marks": {},
+            "pending_target_ended": False,
+            "last_checked_at": utc_now(),
+        }
+        if failed and monitor.failed_wakes + 1 < FAILED_WAKE_LIMIT:
+            # Offer the same activity again on the next pass.
+            detail = _clip(str((item or {}).get("detail") or "the check could not start"), 900)
+            return {
+                **cleared,
+                "failed_wakes": monitor.failed_wakes + 1,
+                "last_error": f"The check could not run; retrying: {detail}",
+            }
+        note = (
+            f"The check could not run {FAILED_WAKE_LIMIT} times; moved past that activity."
+            if failed
+            else "Butler gave no verdict; still watching."
+        )
+        changes: dict[str, Any] = {
+            **cleared,
+            "seen_through": monitor.pending_through or monitor.seen_through,
+            "goal_marks": monitor.pending_marks or monitor.goal_marks,
+            "failed_wakes": 0,
+            "last_note": note,
+            "history": self._history(monitor, "failed" if failed else "no_verdict", note),
+        }
+        if monitor.pending_target_ended:
+            changes.update(
+                status="target_ended",
+                ended_at=utc_now(),
+                last_note="The watched goal ended.",
+            )
+        return changes
+
+    async def _mark(self, goal: ChatGoal) -> dict[str, Any]:
+        """The event fields of one goal, compared between passes."""
+
+        turns = await self.store.list_session_entities(
+            ChatTurn, goal.session_id, newest_first=True, limit=1
+        )
+        replies = await self.store.list_session_entities(
+            ChatMessage, goal.session_id, newest_first=True, limit=6
+        )
+        reply = next(
+            (item for item in replies if item.role == ChatRole.ASSISTANT and item.content),
+            None,
+        )
+        return {
+            "status": goal.status.value,
+            "step": goal.active_plan_index,
+            "blocked": goal.blocked_reason or "",
+            "completion": [bool(goal.completion_summary), goal.completion_requires_review],
+            "evidence": len(goal.completion_evidence),
+            "subgoals": len(goal.child_session_ids),
+            "stalled": goal.consecutive_stalls >= STALL_TURNS,
+            "needs_you": bool(turns) and turns[0].status == ChatTurnStatus.WAITING_APPROVAL,
+            "replies": reply.id if reply is not None else None,
+        }
+
+    async def baseline(self, session: ChatSession, monitor: ButlerMonitor) -> dict[str, dict[str, Any]]:
+        """Marks for the goals a new monitor watches, so it wakes on changes only."""
+
+        with _reads(session):
+            if monitor.target_kind == "goal":
+                assert monitor.target_goal_id is not None
+                goal = await self.store.get(ChatGoal, monitor.target_goal_id)
+                return {goal.id: await self._mark(goal)}
+            marks: dict[str, dict[str, Any]] = {}
+            for project_id in await self._scope(session, monitor):
+                goals = await self.store.find_entities(
+                    ChatGoal, {}, engagement_id=project_id, limit=200
+                )
+                for goal in goals:
+                    if goal.status.value not in ENDED_GOAL_STATUSES and len(marks) < MARKS_LIMIT:
+                        marks[goal.id] = await self._mark(goal)
+            return marks
+
+    async def _scope(self, session: ChatSession, monitor: ButlerMonitor) -> list[str]:
+        if monitor.target_project_id != thread_project(session):
+            return [monitor.target_project_id]
+        return list(await self._projects(session))
+
     async def _activity(
         self, session: ChatSession, monitor: ButlerMonitor, through: datetime
     ) -> dict[str, Any] | None:
-        """What changed in the monitor's target since it was last offered."""
+        """The events in the monitor's target since it was last offered.
+
+        Returns None when no goal changed. Otherwise ``marks`` (what to record
+        as offered), ``advance`` (whether ``seen_through`` may move to
+        ``through``: not while a reply is held back), and ``goals``: the goals
+        with events, empty when nothing the monitor wakes on changed.
+        """
 
         with _reads(session):
             if monitor.target_kind == "goal":
@@ -611,51 +833,98 @@ class ButlerMonitorService:
                 except NotFoundError:
                     return {
                         "target_ended": True,
+                        "advance": True,
+                        "marks": {},
                         "goals": [
                             {
                                 "goal_id": monitor.target_goal_id,
                                 "title": monitor.target_label,
                                 "status": "deleted",
+                                "events": [EVENT_LABELS["deleted"]],
                             }
                         ],
                     }
                 if not (monitor.seen_through < goal.updated_at <= through):
-                    return None
-                return {
-                    "target_ended": goal.status.value in ENDED_GOAL_STATUSES,
-                    "goals": [await self._goal_summary(goal)],
-                }
-            projects = await self._projects(session)
-            scope = (
-                [monitor.target_project_id]
-                if monitor.target_project_id != thread_project(session)
-                else list(projects)
-            )
-            async with self.store.database.session() as database:
-                rows = list(
-                    await database.scalars(
-                        select(EntityRow.id)
-                        .where(
-                            EntityRow.kind == ChatGoal.entity_kind,
-                            EntityRow.engagement_id.in_(scope),
-                            EntityRow.updated_at > monitor.seen_through,
-                            EntityRow.updated_at <= through,
+                    # A reply held back by the interval is due without a new update.
+                    if not self._reply_held(monitor):
+                        return None
+                changed = [goal]
+            else:
+                scope = await self._scope(session, monitor)
+                async with self.store.database.session() as database:
+                    rows = list(
+                        await database.scalars(
+                            select(EntityRow.id)
+                            .where(
+                                EntityRow.kind == ChatGoal.entity_kind,
+                                EntityRow.engagement_id.in_(scope),
+                                EntityRow.updated_at > monitor.seen_through,
+                                EntityRow.updated_at <= through,
+                            )
+                            .order_by(EntityRow.updated_at.desc())
+                            .limit(MARKS_LIMIT)
                         )
-                        .order_by(EntityRow.updated_at.desc())
-                        .limit(CHANGED_GOALS_SHOWN + 1)
                     )
-                )
-            if not rows:
-                return None
-            goals = []
-            for goal_id in rows[:CHANGED_GOALS_SHOWN]:
-                try:
-                    goals.append(
-                        await self._goal_summary(await self.store.get(ChatGoal, goal_id))
+                held = [
+                    goal_id
+                    for goal_id, mark in monitor.goal_marks.items()
+                    if goal_id not in rows and mark.get("held")
+                ]
+                if not rows and not held:
+                    return None
+                changed = []
+                for goal_id in [*rows, *held]:
+                    try:
+                        changed.append(await self.store.get(ChatGoal, goal_id))
+                    except NotFoundError:  # diagnostic-expected: removed after the read
+                        continue
+            now = utc_now()
+            marks = dict(monitor.goal_marks)
+            goals: list[dict[str, Any]] = []
+            advance = True
+            target_ended = False
+            for goal in changed:
+                new = await self._mark(goal)
+                old = marks.get(goal.id)
+                if old is None and goal.created_at > monitor.created_at:
+                    events, recorded = ["started"], dict(new)
+                else:
+                    events, recorded = goal_events(
+                        old,
+                        new,
+                        monitor.wake_on,
+                        reply_interval_minutes=monitor.reply_interval_minutes,
+                        now=now,
                     )
-                except NotFoundError:  # diagnostic-expected: removed after the read
+                recorded["held"] = recorded.get("replies") != new.get("replies")
+                advance = advance and not recorded["held"]
+                marks[goal.id] = recorded
+                if not events:
                     continue
-            return {"goals": goals, "more": len(rows) > CHANGED_GOALS_SHOWN}
+                if goal.status.value in ENDED_GOAL_STATUSES and monitor.target_kind == "goal":
+                    target_ended = True
+                summary = await self._goal_summary(goal)
+                summary["events"] = [EVENT_LABELS.get(event, event) for event in events]
+                goals.append(summary)
+            if len(marks) > MARKS_LIMIT:
+                ended = [
+                    goal_id
+                    for goal_id, mark in marks.items()
+                    if mark.get("status") in ENDED_GOAL_STATUSES
+                ]
+                for goal_id in ended[: len(marks) - MARKS_LIMIT]:
+                    marks.pop(goal_id, None)
+            return {
+                "target_ended": target_ended,
+                "advance": advance,
+                "marks": marks,
+                "goals": goals[:CHANGED_GOALS_SHOWN],
+                "more": len(goals) > CHANGED_GOALS_SHOWN,
+            }
+
+    @staticmethod
+    def _reply_held(monitor: ButlerMonitor) -> bool:
+        return any(mark.get("held") for mark in monitor.goal_marks.values())
 
     async def _goal_summary(self, goal: ChatGoal) -> dict[str, Any]:
         summary: dict[str, Any] = {
@@ -807,6 +1076,22 @@ class ButlerMonitorService:
                 until=arguments.get("until", "done"),
                 created_by="butler",
                 request_key=arguments["request_id"],
+                wake_on=arguments.get("wake_on"),
+                reply_interval_minutes=arguments.get("reply_interval_minutes"),
+            )
+            return {"state": "core_records_saved", "monitor": monitor_view(monitor)}
+
+        async def update(arguments: dict[str, Any]) -> dict[str, Any]:
+            session_id = await thread()
+            current = await self._owned(session_id, arguments["monitor_id"])
+            monitor = await self.update(
+                session_id,
+                current.id,
+                expected_revision=current.revision,
+                instruction=arguments.get("instruction"),
+                until=arguments.get("until"),
+                wake_on=arguments.get("wake_on"),
+                reply_interval_minutes=arguments.get("reply_interval_minutes"),
             )
             return {"state": "core_records_saved", "monitor": monitor_view(monitor)}
 
@@ -828,6 +1113,23 @@ class ButlerMonitorService:
             return {"state": "core_records_saved", "monitor": monitor_view(monitor)}
 
         identifier = {"type": "string", "minLength": 1, "maxLength": 200}
+        events = {
+            "type": "array",
+            "items": {"type": "string", "enum": list(MONITOR_EVENTS)},
+            "minItems": 1,
+            "uniqueItems": True,
+            "description": (
+                "What wakes this thread. status: started, paused, blocked, completed or "
+                "cancelled; step: next plan step; blocked: blocked or reason changed; "
+                "completion: claims done or awaits completion review; evidence: new "
+                "completion evidence (reports, files); subgoals: a sub-goal started or "
+                "ended; stalled: no progress for 3 turns; needs_you: waiting for the "
+                "operator's approval; replies: any new goal reply, at most every "
+                "reply_interval_minutes. Default: everything except replies. Add replies "
+                "only when the instruction depends on what the goal writes."
+            ),
+        }
+        interval = {"type": "integer", "minimum": 10, "maximum": 1440}
         operations: tuple[tuple[str, str, dict[str, Any], list[str], bool, Any], ...] = (
             (
                 "nebula.monitors.list",
@@ -847,12 +1149,14 @@ class ButlerMonitorService:
             ),
             (
                 "nebula.monitors.create",
-                "Start a monitor when the operator asks you to watch or keep an eye on a goal or project over time (until a report exists, until something happens, or to keep them posted). Give goal_id for one goal (find it with nebula.monitors.targets), or project_id for any goal in a project; leave both out for this thread's project. instruction is the operator's condition and action in their words. until 'done' ends it when you resolve it done; 'target_ends' keeps it until the goal ends or the operator cancels. Core then wakes this thread on new goal activity.",
+                "Start a monitor when the operator asks you to watch or keep an eye on a goal or project over time (until a report exists, until something happens, or to keep them posted). Give goal_id for one goal (find it with nebula.monitors.targets), or project_id for any goal in a project; leave both out for this thread's project. instruction is the operator's condition and action in their words. until 'done' ends it when you resolve it done; 'target_ends' keeps it until the goal ends or the operator cancels. Core then wakes this thread when a chosen event happens (wake_on).",
                 {
                     "instruction": {"type": "string", "minLength": 1, "maxLength": 4000},
                     "goal_id": identifier,
                     "project_id": identifier,
                     "until": {"type": "string", "enum": ["done", "target_ends"]},
+                    "wake_on": events,
+                    "reply_interval_minutes": interval,
                     "request_id": {
                         "type": "string",
                         "minLength": 8,
@@ -864,6 +1168,20 @@ class ButlerMonitorService:
                 ["instruction", "request_id"],
                 False,
                 create,
+            ),
+            (
+                "nebula.monitors.update",
+                "Change one of this thread's monitors when the operator asks: its instruction, until, the events that wake it (wake_on), or reply_interval_minutes.",
+                {
+                    "monitor_id": identifier,
+                    "instruction": {"type": "string", "minLength": 1, "maxLength": 4000},
+                    "until": {"type": "string", "enum": ["done", "target_ends"]},
+                    "wake_on": events,
+                    "reply_interval_minutes": interval,
+                },
+                ["monitor_id"],
+                False,
+                update,
             ),
             (
                 "nebula.monitors.cancel",
@@ -917,6 +1235,8 @@ class MonitorCreate(BaseModel):
     project: str | None = Field(default=None, max_length=200)
     until: Literal["done", "target_ends"] = "done"
     request_key: str = Field(min_length=8, max_length=120, pattern=r"^[A-Za-z0-9_.:-]+$")
+    wake_on: list[str] | None = Field(default=None, max_length=20)
+    reply_interval_minutes: int | None = None
 
 
 class MonitorWrite(BaseModel):
@@ -924,6 +1244,8 @@ class MonitorWrite(BaseModel):
     action: Literal["cancel", "edit"]
     instruction: str | None = Field(default=None, max_length=4_000)
     until: Literal["done", "target_ends"] | None = None
+    wake_on: list[str] | None = Field(default=None, max_length=20)
+    reply_interval_minutes: int | None = None
 
 
 def monitors_router(service: ButlerMonitorService) -> APIRouter:
@@ -963,6 +1285,8 @@ def monitors_router(service: ButlerMonitorService) -> APIRouter:
                 project=body.project,
                 until=body.until,
                 request_key=body.request_key,
+                wake_on=body.wake_on,
+                reply_interval_minutes=body.reply_interval_minutes,
             )
         except MonitorError as exc:
             raise refuse(exc) from exc
@@ -985,6 +1309,8 @@ def monitors_router(service: ButlerMonitorService) -> APIRouter:
                     expected_revision=body.expected_revision,
                     instruction=body.instruction,
                     until=body.until,
+                    wake_on=body.wake_on,
+                    reply_interval_minutes=body.reply_interval_minutes,
                 )
         except MonitorError as exc:
             raise refuse(exc) from exc

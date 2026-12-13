@@ -4118,6 +4118,22 @@ class ChatGoal(Entity):
         return elapsed
 
 
+# What a Butler monitor can wake on. Each is a field Core compares between
+# passes; "replies" (a new goal reply) is opt-in and rate-limited.
+MONITOR_EVENTS = (
+    "status",
+    "step",
+    "blocked",
+    "completion",
+    "evidence",
+    "subgoals",
+    "stalled",
+    "needs_you",
+    "replies",
+)
+MONITOR_DEFAULT_EVENTS = tuple(event for event in MONITOR_EVENTS if event != "replies")
+
+
 class ButlerMonitor(Entity):
     """A standing instruction in one Butler thread, woken by goal activity.
 
@@ -4152,6 +4168,18 @@ class ButlerMonitor(Entity):
     last_error: str = Field(default="", max_length=1_000)
     history: list[dict[str, Any]] = Field(default_factory=list, max_length=20)
     ended_at: datetime | None = None
+    # Which goal events wake the thread (MONITOR_EVENTS).
+    wake_on: list[str] = Field(
+        default_factory=lambda: list(MONITOR_DEFAULT_EVENTS), max_length=20
+    )
+    # The shortest gap between wakes for "replies" alone.
+    reply_interval_minutes: int = Field(default=10, ge=10, le=1_440)
+    # Per goal: the event fields last offered to Butler.
+    goal_marks: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    # The marks a queued wake offers; they replace goal_marks once it settles.
+    pending_marks: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    # Consecutive wakes that could not run; the same activity is offered again.
+    failed_wakes: int = Field(default=0, ge=0)
 
 
 class ButlerGoalWatch(Entity):

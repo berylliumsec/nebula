@@ -41,3 +41,10 @@
 .done { flex: 0 0 auto; color: var(--green, var(--accent)); }
 .badge { display: inline-flex; align-items: center; gap: 5px; min-height: 24px; padding: 0 10px; border: 1px solid var(--blue, var(--accent)); border-radius: 999px; background: transparent; color: var(--blue, var(--accent)); font: inherit; font-size: .78rem; font-variant-numeric: tabular-nums; cursor: pointer; }
 .badge:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.events { display: grid; gap: 6px; margin: 0; padding: 0; border: 0; min-width: 0; }
+.events legend { padding: 0; margin-bottom: 4px; color: var(--muted); font-size: .8rem; }
+.eventGrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 4px 12px; }
+.event { display: flex; align-items: center; gap: 6px; min-height: 28px; font-size: .82rem; cursor: pointer; }
+.event input { margin: 0; accent-color: var(--blue, var(--accent)); }
+.interval { display: flex; align-items: center; gap: 8px; font-size: .82rem; color: var(--muted); }
+.interval select { min-height: 28px; }

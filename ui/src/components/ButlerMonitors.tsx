@@ -34,6 +34,57 @@ export interface ButlerMonitorView {
   last_error: string;
   created_at?: string | null;
   ended_at?: string | null;
+  wake_on?: MonitorEvent[];
+  reply_interval_minutes?: number;
+}
+
+export type MonitorEvent = "status" | "step" | "blocked" | "completion" | "evidence" | "subgoals" | "stalled" | "needs_you" | "replies";
+
+/** The goal events that can wake a monitor, in Core's order (MONITOR_EVENTS). */
+export const MONITOR_EVENTS: { id: MonitorEvent; label: string; hint: string }[] = [
+  { id: "status", label: "Status changes", hint: "Started, paused, blocked, completed or cancelled" },
+  { id: "step", label: "Next plan step", hint: "Moves to another step of its plan" },
+  { id: "blocked", label: "Blocked", hint: "Becomes blocked or its reason changes" },
+  { id: "completion", label: "Claims done", hint: "Says it is done or awaits completion review" },
+  { id: "evidence", label: "New evidence", hint: "Records reports or files as completion evidence" },
+  { id: "subgoals", label: "Sub-goals", hint: "Starts or ends a sub-goal" },
+  { id: "stalled", label: "Stalled", hint: "No progress for 3 turns" },
+  { id: "needs_you", label: "Needs you", hint: "Waits for your approval" },
+  { id: "replies", label: "Every reply", hint: "Any new reply, at most once per interval" },
+];
+export const DEFAULT_MONITOR_EVENTS: MonitorEvent[] = MONITOR_EVENTS.map((event) => event.id).filter((id) => id !== "replies");
+export interface MonitorEvents { wake_on: MonitorEvent[]; reply_interval_minutes: number }
+export const DEFAULT_EVENTS: MonitorEvents = { wake_on: DEFAULT_MONITOR_EVENTS, reply_interval_minutes: 10 };
+const REPLY_INTERVALS = [10, 30, 60, 240];
+
+export function eventsSummary(events: MonitorEvent[] | undefined): string {
+  const chosen = events ?? DEFAULT_MONITOR_EVENTS;
+  const isDefault = chosen.length === DEFAULT_MONITOR_EVENTS.length && DEFAULT_MONITOR_EVENTS.every((id) => chosen.includes(id));
+  if (isDefault) return "Wakes on key goal events";
+  return "Wakes on " + MONITOR_EVENTS.filter((event) => chosen.includes(event.id)).map((event) => event.label.toLowerCase()).join(", ");
+}
+
+/** Checkboxes for what wakes a monitor; at least one stays chosen. */
+export function MonitorEventsPicker({ value, onChange, name }: { value: MonitorEvents; onChange: (value: MonitorEvents) => void; name: string }) {
+  const toggle = (id: MonitorEvent) => {
+    const next = value.wake_on.includes(id) ? value.wake_on.filter((event) => event !== id) : [...value.wake_on, id];
+    if (!next.length) return;
+    onChange({ ...value, wake_on: MONITOR_EVENTS.map((event) => event.id).filter((event) => next.includes(event)) });
+  };
+  return <fieldset className={styles.events}>
+    <legend>Wake Butler when the goal…</legend>
+    <div className={styles.eventGrid}>
+      {MONITOR_EVENTS.map((event) => <label key={event.id} className={styles.event} title={event.hint}>
+        <input type="checkbox" name={`${name}-${event.id}`} checked={value.wake_on.includes(event.id)} disabled={value.wake_on.length === 1 && value.wake_on.includes(event.id)} onChange={() => toggle(event.id)} />
+        <span>{event.label}</span>
+      </label>)}
+    </div>
+    {value.wake_on.includes("replies") && <label className={styles.interval}><span>At most every</span>
+      <select aria-label="Reply interval" value={value.reply_interval_minutes} onChange={(event) => onChange({ ...value, reply_interval_minutes: Number(event.target.value) })}>
+        {REPLY_INTERVALS.map((minutes) => <option key={minutes} value={minutes}>{minutes < 60 ? `${minutes} min` : `${minutes / 60} h`}</option>)}
+      </select>
+    </label>}
+  </fieldset>;
 }
 
 /** How long a monitor has watched: "42m", "3h 12m", then "2d 4h". */
@@ -83,7 +134,7 @@ interface MonitorTargets {
 }
 
 interface WakePacket {
-  monitors: { monitor_id: string; target: string; project: string; instruction: string; target_ended?: boolean; new_activity?: { title?: string; status?: string }[]; more_goals_changed?: boolean }[];
+  monitors: { monitor_id: string; target: string; project: string; instruction: string; target_ended?: boolean; new_activity?: { title?: string; status?: string; events?: string[] }[]; more_goals_changed?: boolean }[];
 }
 
 function monitorAttachment(message: ChatMessage): { text: string } | undefined {
@@ -117,7 +168,7 @@ export function MonitorWakeCard({ message }: { message: ChatMessage }) {
       const goals = monitor.new_activity ?? [];
       return <div key={monitor.monitor_id} className={styles.wakeRow}>
         <strong>{monitor.target}</strong>
-        <small>{monitor.target_ended ? "Goal ended · " : ""}{goals.length} {goals.length === 1 ? "goal changed" : "goals changed"}{monitor.more_goals_changed ? " (and more)" : ""}{goals.length ? `: ${goals.map((goal) => `${goal.title ?? "goal"} (${goal.status ?? "?"})`).join(", ")}` : ""}</small>
+        <small>{monitor.target_ended ? "Goal ended · " : ""}{goals.length} {goals.length === 1 ? "goal" : "goals"}{monitor.more_goals_changed ? " (and more)" : ""}{goals.length ? `: ${goals.map((goal) => `${goal.title ?? "goal"} (${goal.events?.length ? goal.events.join(", ") : goal.status ?? "?"})`).join(", ")}` : ""}</small>
         <small className={styles.instruction}>{monitor.instruction}</small>
       </div>;
     })}
@@ -147,7 +198,7 @@ export function ButlerMonitorsBar({ api, sessionId, creating, onCreatingChange, 
   const [listOpen, setListOpen] = useState(false);
   const [error, setError] = useState<string>();
   const [busyId, setBusyId] = useState<string>();
-  const [editing, setEditing] = useState<{ id: string; text: string }>();
+  const [editing, setEditing] = useState<{ id: string; text: string; events: MonitorEvents }>();
   const path = sessionId ? `chat/sessions/${encodeURIComponent(sessionId)}/butler-monitors` : undefined;
   const activePath = useRef(path); activePath.current = path;
 
@@ -210,17 +261,19 @@ export function ButlerMonitorsBar({ api, sessionId, creating, onCreatingChange, 
         <div className={styles.itemHeading}>
           <Eye size={14} aria-hidden="true" className={styles.accent} />
           <strong>{monitor.target_label}</strong>
-          <button type="button" className="icon-button subtle" aria-label={`Edit monitor on ${monitor.target_label}`} title="Edit instruction" disabled={busyId === monitor.id} onClick={() => setEditing({ id: monitor.id, text: monitor.instruction })}><Pencil size={14} /></button>
+          <button type="button" className="icon-button subtle" aria-label={`Edit monitor on ${monitor.target_label}`} title="Edit instruction" disabled={busyId === monitor.id} onClick={() => setEditing({ id: monitor.id, text: monitor.instruction, events: { wake_on: monitor.wake_on ?? DEFAULT_MONITOR_EVENTS, reply_interval_minutes: monitor.reply_interval_minutes ?? 10 } })}><Pencil size={14} /></button>
           <button type="button" className="icon-button subtle" aria-label={`Stop monitor on ${monitor.target_label}`} title="Stop monitor" disabled={busyId === monitor.id} onClick={() => void change(monitor, { action: "cancel" })}><X size={14} /></button>
         </div>
         <small>{monitor.project_label} · {monitor.until === "done" ? "Until done" : monitor.target_kind === "goal" ? "Until the goal ends" : "Until stopped"}</small>
+        <small>{eventsSummary(monitor.wake_on)}{monitor.wake_on?.includes("replies") ? ` (replies at most every ${monitor.reply_interval_minutes ?? 10} min)` : ""}</small>
         {watchedMs(monitor, now) !== undefined && <div className={styles.timerRow}>
           <span className={styles.timer}><Clock3 size={12} aria-hidden="true" />Watching for {formatWatching(watchedMs(monitor, now) ?? 0)}</span>
           <small>since {since(monitor.created_at, now)}</small>
         </div>}
         {editing?.id === monitor.id
-          ? <form className={styles.edit} onSubmit={(event) => { event.preventDefault(); void change(monitor, { action: "edit", instruction: editing.text }); }}>
-            <textarea aria-label="Monitor instruction" value={editing.text} maxLength={4000} rows={3} onChange={(event) => setEditing({ id: monitor.id, text: event.target.value })} />
+          ? <form className={styles.edit} onSubmit={(event) => { event.preventDefault(); void change(monitor, { action: "edit", instruction: editing.text, ...editing.events }); }}>
+            <textarea aria-label="Monitor instruction" value={editing.text} maxLength={4000} rows={3} onChange={(event) => setEditing({ ...editing, text: event.target.value })} />
+            <MonitorEventsPicker name={`edit-${monitor.id}`} value={editing.events} onChange={(events) => setEditing({ ...editing, events })} />
             <div className={styles.actions}><button type="button" className="button quiet" onClick={() => setEditing(undefined)}>Cancel</button><button type="submit" className="button primary" disabled={!editing.text.trim() || busyId === monitor.id}>Save</button></div>
           </form>
           : <p>{monitor.instruction}</p>}
@@ -251,6 +304,7 @@ function MonitorCreate({ api, sessionId, disabled, onClose, onSaved }: { api: Ap
   const [choice, setChoice] = useState<{ goal?: string; project?: string }>();
   const [instruction, setInstruction] = useState("");
   const [until, setUntil] = useState<"done" | "target_ends">("done");
+  const [events, setEvents] = useState<MonitorEvents>(DEFAULT_EVENTS);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
   const key = useRef(requestKey());
@@ -270,7 +324,7 @@ function MonitorCreate({ api, sessionId, disabled, onClose, onSaved }: { api: Ap
     if (!choice) return;
     setSaving(true); setError(undefined);
     try {
-      await api.request(base, { method: "POST", body: JSON.stringify({ instruction, until, request_key: key.current, ...choice }) });
+      await api.request(base, { method: "POST", body: JSON.stringify({ instruction, until, request_key: key.current, ...events, ...choice }) });
       await onSaved();
     } catch (caught) {
       void logDiagnostic({ level: "error", eventCode: "interface.butler_monitors.create_failed", message: "Core did not save a Butler monitor.", outcome: "failure", stage: "monitor", retryable: true, exception: caught });
@@ -304,6 +358,7 @@ function MonitorCreate({ api, sessionId, disabled, onClose, onSaved }: { api: Ap
       <label><input type="radio" name="monitor-until" checked={until === "done"} onChange={() => setUntil("done")} /><span>Until done</span></label>
       <label><input type="radio" name="monitor-until" checked={until === "target_ends"} onChange={() => setUntil("target_ends")} /><span>{choice?.goal ? "Until the goal ends" : "Until stopped"}</span></label>
     </div>
+    <MonitorEventsPicker name="monitor-events" value={events} onChange={setEvents} />
     {error && <p className={styles.error} role="alert">{error}</p>}
     <div className={styles.actions}>
       <button type="button" className="button quiet" onClick={onClose}>Cancel</button>
@@ -315,16 +370,17 @@ function MonitorCreate({ api, sessionId, disabled, onClose, onSaved }: { api: Ap
 /** The goal card's monitor form: the goal is already chosen, so only the instruction and its end remain. */
 export function GoalMonitorForm({ goalTitle, onStart, onClose }: {
   goalTitle: string;
-  onStart: (instruction: string, until: "done" | "target_ends") => Promise<void>;
+  onStart: (instruction: string, until: "done" | "target_ends", events: MonitorEvents) => Promise<void>;
   onClose: () => void;
 }) {
   const [instruction, setInstruction] = useState("");
   const [until, setUntil] = useState<"done" | "target_ends">("done");
+  const [events, setEvents] = useState<MonitorEvents>(DEFAULT_EVENTS);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
   const start = async () => {
     setSaving(true); setError(undefined);
-    try { await onStart(instruction.trim(), until); }
+    try { await onStart(instruction.trim(), until, events); }
     catch (caught) {
       void logDiagnostic({ level: "error", eventCode: "interface.butler_monitors.goal_create_failed", message: "Core did not start a Butler monitor from a goal card.", outcome: "failure", stage: "monitor", retryable: true, exception: caught });
       setError(errorText(caught, "Core did not start the monitor."));
@@ -339,7 +395,8 @@ export function GoalMonitorForm({ goalTitle, onStart, onClose }: {
       <label><input type="radio" name="goal-monitor-until" checked={until === "done"} onChange={() => setUntil("done")} /><span>Until done</span></label>
       <label><input type="radio" name="goal-monitor-until" checked={until === "target_ends"} onChange={() => setUntil("target_ends")} /><span>Until the goal ends</span></label>
     </div>
-    <small>Butler checks it each time the goal changes, in a Butler thread for this project.</small>
+    <MonitorEventsPicker name="goal-monitor-events" value={events} onChange={setEvents} />
+    <small>Butler checks it when one of these happens, in a Butler thread for this project.</small>
     {error && <p className={styles.error} role="alert">{error}</p>}
     <div className={styles.actions}>
       <button type="button" className="button quiet" onClick={onClose}>Cancel</button>

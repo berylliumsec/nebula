@@ -260,6 +260,9 @@ async def link_queue_turn(transaction, claim, turn_id, harness_turn_id=None):
     )
 
 
+# Keys of Butler monitor checks (butler_monitors.WAKE_KEY_PREFIX).
+MONITOR_WAKE_KEY_PREFIX = "butler-monitor-wake:"
+
 class QueueWrite(BaseModel):
     expected_revision: int = Field(ge=0)
     action: str = Field(
@@ -583,13 +586,21 @@ class ChatQueueService:
 
     async def review(self, queue, item_id, detail):
         items = [dict(item) for item in queue.items]
+        pause = False
         for item in items:
-            if item["id"] == item_id:
+            if item["id"] != item_id:
+                continue
+            if str(item.get("key") or "").startswith(MONITOR_WAKE_KEY_PREFIX):
+                # A Butler monitor check is Core's, not the operator's: it never
+                # pauses the operator's queue. The monitor offers it again.
+                item.update(status="cancelled", detail=detail, dispatch_failed=True)
+            else:
                 item.update(status="needs_review", detail=detail)
+                pause = True
         return await self.store.update(
             ChatQueue,
             queue.id,
-            {"items": items, "paused": True},
+            {"items": items, **({"paused": True} if pause else {})},
             expected_revision=queue.revision,
         )
 
@@ -798,6 +809,9 @@ class ChatQueueService:
             latest
             and latest.status != "complete"
             and queue.resume_after_turn_id != latest.id
+            # A monitor check reads the thread afresh; an earlier stopped or
+            # failed response does not need the operator's review first.
+            and not str(item.get("key") or "").startswith(MONITOR_WAKE_KEY_PREFIX)
         ):
             (
                 await self.review(
