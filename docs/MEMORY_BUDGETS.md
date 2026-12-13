@@ -162,9 +162,12 @@ before starting computation. Fixed inspection and fully verified cached-image
 reuse remain available. No provisioning failure falls back to unrestricted
 Docker, BuildKit or a host shell.
 
-Host commands use the protected local memory runner described below. Host
-Notebook kernels still need that runner integration; PDF CPU work needs a
-contained CPU runner; SSH commands use the remote memory runner described
+Host commands use the protected local memory runner described below. Report
+PDFs use it too: each render is one `report_pdf` job whose helper process
+(`nebula.v3.report_pdf_helper`) lays out the saved snapshot inside the job's
+kernel-limited group and returns the PDF on stdout; the reservation is released
+once the runner verifies the group is empty. Without that runner a render is
+held. Host Notebook kernels still need that runner integration; SSH commands use the remote memory runner described
 below, and hosts without one stay held; interactive terminals
 need a memory-managed PTY adapter. Unsupported paths are
 held or rejected with a durable explanation. They cannot fall back to a host
