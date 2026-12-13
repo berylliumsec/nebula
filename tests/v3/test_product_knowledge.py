@@ -1639,3 +1639,14 @@ def test_product_help_explains_report_templates_and_limit_enforcement(monkeypatc
     text = "\n".join(str(item["text"]) for item in matches).lower()
     assert "limit_enforcement" in text
     assert "strict" in text and "before sign-off" in text
+
+
+def test_product_help_finds_background_bundle_export(monkeypatch):
+    monkeypatch.setattr("nebula.v3.product_knowledge._dense_query", lambda _: None)
+    matches = search_product_knowledge(
+        "engagement bundle export worker stopped leave out artifact files download"
+    )
+    text = "\n".join(str(item["text"]) for item in matches).lower()
+    assert "builds the bundle in the background" in text
+    assert "next worker starts the export again" in text
+    assert "leave out artifact files" in text

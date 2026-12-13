@@ -599,6 +599,16 @@ class ReportRenderStatus(StringEnum):
     INTERRUPTED = "interrupted"
 
 
+class EngagementExportStatus(StringEnum):
+    QUEUED = "queued"
+    EXPORTING = "exporting"
+    READY = "ready"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    # A ready bundle whose file was removed when a newer one finished.
+    REPLACED = "replaced"
+
+
 class CorrelationMethod(StringEnum):
     PURL = "purl"
     CPE = "cpe"
@@ -6017,6 +6027,40 @@ class ReportRender(Entity):
         return value.astimezone(timezone.utc) if value is not None else None
 
 
+class EngagementExport(Entity):
+    """One engagement bundle export: a job Core runs, then a file to download.
+
+    The bundle is built by a helper process beside the project worker. A
+    queued or exporting export is started again by the project's next worker
+    after a handoff or restart: building a bundle only reads the project.
+    """
+
+    entity_kind: ClassVar[str] = "engagement_exports"
+    engagement_id: str
+    status: EngagementExportStatus = EngagementExportStatus.QUEUED
+    include_artifact_files: bool = True
+    attempts: int = Field(default=0, ge=0)
+    phase: str | None = Field(default=None, max_length=40)
+    records_written: int = Field(default=0, ge=0)
+    files_written: int = Field(default=0, ge=0)
+    files_total: int | None = Field(default=None, ge=0)
+    file_name: str | None = Field(default=None, max_length=300)
+    size_bytes: int | None = Field(default=None, ge=0)
+    record_count: int | None = Field(default=None, ge=0)
+    file_count: int | None = Field(default=None, ge=0)
+    excluded_entity_kinds: list[str] = Field(default_factory=list, max_length=100)
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+    error_detail: str | None = Field(default=None, max_length=4000)
+
+    @field_validator("started_at", "completed_at")
+    @classmethod
+    def export_time_is_aware(cls, value: datetime | None) -> datetime | None:
+        if value is not None and (value.tzinfo is None or value.utcoffset() is None):
+            raise ValueError("export timestamps must include a timezone")
+        return value.astimezone(timezone.utc) if value is not None else None
+
+
 class RunEvent(NebulaModel):
     """An immutable, monotonically sequenced event in an agent run."""
 
@@ -6360,6 +6404,7 @@ ENTITY_MODELS: tuple[type[Entity], ...] = (
     ReportTemplate,
     Report,
     ReportRender,
+    EngagementExport,
 )
 
 ENTITY_MODEL_BY_KIND: dict[str, type[Entity]] = {

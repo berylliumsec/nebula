@@ -1401,6 +1401,27 @@ export interface ReportRender {
   revision: number;
 }
 
+/** One engagement bundle export: a job Core runs, then a file to download. */
+export interface EngagementExport {
+  id: Identifier;
+  engagementId: Identifier;
+  status: "queued" | "exporting" | "ready" | "failed" | "cancelled" | "replaced";
+  includeArtifactFiles: boolean;
+  attempts: number;
+  phase?: string;
+  recordsWritten: number;
+  filesWritten: number;
+  filesTotal?: number;
+  sizeBytes?: number;
+  recordCount?: number;
+  fileCount?: number;
+  excludedEntityKinds: string[];
+  startedAt?: string;
+  completedAt?: string;
+  errorDetail?: string;
+  revision: number;
+}
+
 export interface PotentialFindingDraft {
   title: string;
   rationale: string;

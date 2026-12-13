@@ -45,18 +45,16 @@ describe("durable client transport", () => {
     expect(await client.getPendingRequests()).toEqual([]);
   });
 
-  it("keeps following an engagement bundle's receipt past the usual deadline until Core answers", async () => {
-    let now = 1_000_000;
-    vi.spyOn(Date, "now").mockImplementation(() => (now += 60_000));
-    const pending = () => json({state: "running", command_id: "command"}, 202, {"Retry-After": "0.001", "X-Nebula-Request-State": "pending"});
+  it("downloads a ready engagement bundle with a plain streamed GET, never a saved command", async () => {
     const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(json(identity))
-      .mockResolvedValueOnce(receipt())
-      .mockResolvedValueOnce(pending()).mockResolvedValueOnce(pending()).mockResolvedValueOnce(pending())
       .mockResolvedValueOnce(new Response("PK-bundle", {headers: {"Content-Type": "application/zip"}}));
     const client = new ApiClient({fetch}); await client.initializeContinuity();
-    const bundle = await client.exportEngagementBundle("project");
-    expect(await bundle.text()).toBe("PK-bundle");
-    expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+    const response = await client.downloadEngagementExport("project", "export-1");
+    expect(await response.text()).toBe("PK-bundle");
+    const [url, init] = fetch.mock.calls[1];
+    expect(new URL(String(url)).pathname).toBe("/api/v1/engagements/project/bundle-exports/export-1/download");
+    expect(init?.method ?? "GET").toBe("GET");
+    expect(new Headers(init?.headers).get("X-Nebula-Sensitive-Data-Acknowledged")).toBe("true");
     expect(await client.getPendingRequests()).toEqual([]);
   });
 

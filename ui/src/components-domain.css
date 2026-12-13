@@ -215,6 +215,9 @@
   .report-preview-dialog > header > div { flex-basis: 100%; }
   .report-preview-dialog > header .button { padding-inline: 10px; }
 }
+.bundle-export-progress { display: flex; gap: 6px; align-items: center; min-width: 0; }
+.bundle-export-progress > .button { flex: 1; min-width: 0; min-height: var(--touch-target); }
+.bundle-export-progress > .icon-button { flex: none; width: var(--touch-target); height: var(--touch-target); }
 .export-formats { padding: 0 10px 12px; text-align: center; }
 
 /* Settings and providers */

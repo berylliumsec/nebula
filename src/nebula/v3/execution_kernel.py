@@ -436,6 +436,7 @@ from .domain import (
     SearchScope,
     Task,
     ReportRender,
+    EngagementExport,
     ReportTemplate,
     RunnerIsolation,
     RunnerProfile,
@@ -462,7 +463,8 @@ from .evidence import (
     InvalidEvidenceUploadError,
     upload_evidence,
 )
-from .exporter import ExportError, export_engagement
+from .engagement_exports import EngagementExportService, ExportUnavailable
+from .exporter import ExportError
 from .executions import (
     ExecutionCapabilities,
     ExecutionPreflightRequest,
@@ -710,6 +712,8 @@ READ_ONLY_RESOURCES = {
 }
 APPEND_ONLY_RESOURCES: set[str] = set()
 CUSTOM_RESOURCES = {
+    # Started, read, cancelled and downloaded through bundle-exports routes.
+    "engagement_exports",
     # Saved-credential rows change only with their encrypted value.
     "saved_credentials",
     "work_items",
@@ -1659,6 +1663,10 @@ class ReportRenderRequest(NebulaModel):
     report_revision: int = Field(ge=1)
 
 
+class EngagementExportRequest(NebulaModel):
+    include_artifact_files: bool = True
+
+
 class ReportEditResolveRequest(NebulaModel):
     """Accept or reject one proposed edit at the report revision the operator saw."""
 
@@ -1783,6 +1791,7 @@ def create_execution_kernel(
     workspace_service: WorkspaceService | None = None,
     debug_service: DebugService | None = None,
     report_render_service: ReportRenderService | None = None,
+    engagement_export_service: EngagementExportService | None = None,
     execution_ai_service: ExecutionAIService | None = None,
     writing_ai_service: WritingAIService | None = None,
     scope_import_service: ScopeImportService | None = None,
@@ -2467,6 +2476,13 @@ def create_execution_kernel(
         )
     if report_renders is not None and report_renders.store is not store:
         raise ValueError("report_render_service must use the API store")
+    engagement_exports = engagement_export_service
+    if engagement_exports is None and artifact_store is not None:
+        engagement_exports = EngagementExportService(
+            store=store,
+            artifact_store=artifact_store,
+            exports_root=artifact_store.root.parent / "exports",
+        )
     execution_ai = execution_ai_service
     if execution_ai is None and artifact_store is not None:
         execution_ai = ExecutionAIService(
@@ -2690,6 +2706,13 @@ def create_execution_kernel(
                     "renderer",
                     report_renders.startup,
                     report_renders.shutdown,
+                )
+            if engagement_exports is not None:
+                await start_component(
+                    "reports",
+                    "engagement_exports",
+                    engagement_exports.startup,
+                    engagement_exports.shutdown,
                 )
             try:
                 await host_cpus.startup()
@@ -3084,6 +3107,7 @@ def create_execution_kernel(
     app.state.workspace_service = workspaces
     app.state.debug_service = debugger
     app.state.report_render_service = report_renders
+    app.state.engagement_export_service = engagement_exports
     app.state.execution_ai_service = execution_ai
     app.state.writing_ai_service = writing_ai
     app.state.scope_import_service = scope_imports
@@ -5633,6 +5657,14 @@ def create_execution_kernel(
             )
         return debugger
 
+    def require_engagement_exports() -> EngagementExportService:
+        if engagement_exports is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Engagement bundle export requires an artifact store",
+            )
+        return engagement_exports
+
     def require_report_render_service() -> ReportRenderService:
         if report_renders is None:
             raise ReportRenderError(
@@ -7902,13 +7934,19 @@ def create_execution_kernel(
         tags=["exports"],
         dependencies=[Depends(require_auth)],
     )
-    async def export_engagement_bundle(
-        engagement_id: str,
-        sensitive_acknowledged: str | None = Header(
-            default=None, alias="X-Nebula-Sensitive-Data-Acknowledged"
-        ),
-    ) -> FileResponse:
-        if sensitive_acknowledged != "true":
+    async def export_engagement_bundle(engagement_id: str) -> None:
+        # Replaced by bundle-exports: a whole bundle as one response could not
+        # outlive a worker handoff, and a large project never finished.
+        raise HTTPException(
+            status_code=410,
+            detail=(
+                "Bundle exports now run in the background. Reload Nebula, or "
+                "update the app, and export the bundle again."
+            ),
+        )
+
+    def require_sensitive_acknowledgement(value: str | None) -> None:
+        if value != "true":
             raise HTTPException(
                 status_code=428,
                 detail=(
@@ -7918,48 +7956,90 @@ def create_execution_kernel(
                     "acknowledge the sensitive-data warning before export"
                 ),
             )
-        if artifact_store is None:
-            raise HTTPException(
-                status_code=503,
-                detail="engagement bundle export requires an artifact store",
-            )
-        engagement = await store.get(Engagement, engagement_id)
-        with tempfile.NamedTemporaryFile(
-            prefix="nebula-export-",
-            suffix=".nebula.zip",
-            dir=artifact_store.root.parent,
-            delete=False,
-        ) as temporary:
-            destination = Path(temporary.name)
+
+    @app.post(
+        f"{API_PREFIX}/engagements/{{engagement_id}}/bundle-exports",
+        response_model=EngagementExport,
+        status_code=202,
+        tags=["exports"],
+        dependencies=[Depends(require_auth)],
+    )
+    async def start_engagement_bundle_export(
+        engagement_id: str,
+        request: EngagementExportRequest,
+        sensitive_acknowledged: str | None = Header(
+            default=None, alias="X-Nebula-Sensitive-Data-Acknowledged"
+        ),
+    ) -> EngagementExport:
+        require_sensitive_acknowledgement(sensitive_acknowledged)
+        return await require_engagement_exports().request(
+            engagement_id, include_artifact_files=request.include_artifact_files
+        )
+
+    @app.get(
+        f"{API_PREFIX}/engagements/{{engagement_id}}/bundle-exports/latest",
+        response_model=EngagementExport | None,
+        tags=["exports"],
+        dependencies=[Depends(require_auth)],
+    )
+    async def latest_engagement_bundle_export(
+        engagement_id: str,
+    ) -> EngagementExport | None:
+        (await store.get(Engagement, engagement_id))
+        return await require_engagement_exports().latest(engagement_id)
+
+    @app.get(
+        f"{API_PREFIX}/engagements/{{engagement_id}}/bundle-exports/{{export_id}}",
+        response_model=EngagementExport,
+        tags=["exports"],
+        dependencies=[Depends(require_auth)],
+    )
+    async def get_engagement_bundle_export(
+        engagement_id: str, export_id: str
+    ) -> EngagementExport:
+        return await require_engagement_exports().get(engagement_id, export_id)
+
+    @app.post(
+        f"{API_PREFIX}/engagements/{{engagement_id}}/bundle-exports/{{export_id}}/cancel",
+        response_model=EngagementExport,
+        tags=["exports"],
+        dependencies=[Depends(require_auth)],
+    )
+    async def cancel_engagement_bundle_export(
+        engagement_id: str, export_id: str
+    ) -> EngagementExport:
+        return await require_engagement_exports().cancel(engagement_id, export_id)
+
+    @app.get(
+        f"{API_PREFIX}/engagements/{{engagement_id}}/bundle-exports/{{export_id}}/download",
+        tags=["exports"],
+        dependencies=[Depends(require_auth)],
+    )
+    async def download_engagement_bundle_export(
+        engagement_id: str,
+        export_id: str,
+        sensitive_acknowledged: str | None = Header(
+            default=None, alias="X-Nebula-Sensitive-Data-Acknowledged"
+        ),
+    ) -> FileResponse:
+        require_sensitive_acknowledgement(sensitive_acknowledged)
         try:
-            await export_engagement(
-                engagement_id=engagement.id,
-                destination=destination,
-                store=store,
-                artifact_store=artifact_store,
-                overwrite=True,
+            _export, path = await require_engagement_exports().file(
+                engagement_id, export_id
             )
-        except Exception as caught_error:
-            record_caught_exception(
-                "api",
-                "api.api.caught_failure_026",
-                "A handled api operation raised an exception.",
-                caught_error,
-                stage="api",
-            )
-            destination.unlink(missing_ok=True)
-            raise
+        except ExportUnavailable as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        engagement = await store.get(Engagement, engagement_id)
         safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", engagement.name).strip("-")
         return FileResponse(
-            destination,
+            path,
             media_type="application/zip",
             filename=f"{safe_name or 'engagement'}.nebula.zip",
-            background=BackgroundTask(destination.unlink, missing_ok=True),
             headers={
                 "Cache-Control": "private, no-store",
                 "X-Content-Type-Options": "nosniff",
                 "X-Nebula-Sensitive-Data": "unredacted-evidence",
-                "X-Nebula-Bundle-Version": "2",
+                "X-Nebula-Bundle-Version": "3",
             },
         )
 

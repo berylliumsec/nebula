@@ -203,19 +203,34 @@ async def test_report_and_bundle_api_are_authenticated_and_sensitive_export_is_e
         assert pdf.status_code == 200
         assert pdf.content.startswith(b"%PDF-")
 
-        refused = await client.post(
+        # The single-response route is gone: a whole bundle as one response
+        # could not outlive a worker handoff.
+        retired = await client.post(
             f"/api/v1/engagements/{engagement.id}/export-bundle", headers=headers
         )
+        assert retired.status_code == 410
+        exports = f"/api/v1/engagements/{engagement.id}/bundle-exports"
+        refused = await client.post(exports, headers=headers, json={})
         assert refused.status_code == 428
-        bundle = await client.post(
-            f"/api/v1/engagements/{engagement.id}/export-bundle",
-            headers={
-                **headers,
-                "X-Nebula-Sensitive-Data-Acknowledged": "true",
-            },
-        )
+        acknowledged = {**headers, "X-Nebula-Sensitive-Data-Acknowledged": "true"}
+        started = await client.post(exports, headers=acknowledged, json={})
+        assert started.status_code == 202
+        export_id = started.json()["id"]
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            detail = await client.get(f"{exports}/{export_id}", headers=headers)
+            if detail.json()["status"] not in {"queued", "exporting"}:
+                break
+            await asyncio.sleep(0.1)
+        assert detail.json()["status"] == "ready", detail.json()
+        latest = await client.get(f"{exports}/latest", headers=headers)
+        assert latest.json()["id"] == export_id
+        assert (
+            await client.get(f"{exports}/{export_id}/download", headers=headers)
+        ).status_code == 428
+        bundle = await client.get(f"{exports}/{export_id}/download", headers=acknowledged)
         assert bundle.status_code == 200
-        assert bundle.headers["x-nebula-bundle-version"] == "2"
+        assert bundle.headers["x-nebula-bundle-version"] == "3"
         bundle_path = tmp_path / "api.nebula.zip"
         bundle_path.write_bytes(bundle.content)
         with zipfile.ZipFile(bundle_path) as archive:

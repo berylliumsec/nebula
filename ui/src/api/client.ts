@@ -163,6 +163,7 @@ import type {
   ReportCreateRequest,
   ReportNoteTransform,
   ReportRender,
+  EngagementExport,
   ReportSummary,
   ReportFieldKind,
   ReportFieldValue,
@@ -1004,6 +1005,24 @@ interface WireReportRender extends WireEntity {
   status: ReportRender["status"];
   warnings?: string[];
   generated_at?: string | null;
+  error_detail?: string | null;
+}
+
+interface WireEngagementExport extends WireEntity {
+  engagement_id: string;
+  status: EngagementExport["status"];
+  include_artifact_files: boolean;
+  attempts: number;
+  phase?: string | null;
+  records_written: number;
+  files_written: number;
+  files_total?: number | null;
+  size_bytes?: number | null;
+  record_count?: number | null;
+  file_count?: number | null;
+  excluded_entity_kinds?: string[];
+  started_at?: string | null;
+  completed_at?: string | null;
   error_detail?: string | null;
 }
 
@@ -2740,6 +2759,28 @@ function mapReportRender(value: WireReportRender): ReportRender {
     status: value.status,
     warnings: value.warnings ?? [],
     generatedAt: value.generated_at ?? undefined,
+    errorDetail: value.error_detail ?? undefined,
+    revision: value.revision,
+  };
+}
+
+function mapEngagementExport(value: WireEngagementExport): EngagementExport {
+  return {
+    id: value.id,
+    engagementId: value.engagement_id,
+    status: value.status,
+    includeArtifactFiles: value.include_artifact_files,
+    attempts: value.attempts,
+    phase: value.phase ?? undefined,
+    recordsWritten: value.records_written,
+    filesWritten: value.files_written,
+    filesTotal: value.files_total ?? undefined,
+    sizeBytes: value.size_bytes ?? undefined,
+    recordCount: value.record_count ?? undefined,
+    fileCount: value.file_count ?? undefined,
+    excludedEntityKinds: value.excluded_entity_kinds ?? [],
+    startedAt: value.started_at ?? undefined,
+    completedAt: value.completed_at ?? undefined,
     errorDetail: value.error_detail ?? undefined,
     revision: value.revision,
   };
@@ -8437,18 +8478,74 @@ export class ApiClient {
     return response.blob();
   }
 
-  async exportEngagementBundle(
+  /** Start a bundle export, or join the project's export already running. */
+  startEngagementExport(
+    engagementId: string,
+    options: { includeArtifactFiles: boolean },
+    signal?: AbortSignal,
+  ): Promise<EngagementExport> {
+    return this.request<WireEngagementExport>(
+      `engagements/${encodeURIComponent(engagementId)}/bundle-exports`,
+      {
+        method: "POST",
+        signal,
+        headers: { "X-Nebula-Sensitive-Data-Acknowledged": "true" },
+        body: JSON.stringify({ include_artifact_files: options.includeArtifactFiles }),
+      },
+    ).then(mapEngagementExport);
+  }
+
+  getEngagementExport(
+    engagementId: string,
+    exportId: string,
+    signal?: AbortSignal,
+  ): Promise<EngagementExport> {
+    return this.request<WireEngagementExport>(
+      `engagements/${encodeURIComponent(engagementId)}/bundle-exports/${encodeURIComponent(exportId)}`,
+      { signal },
+    ).then(mapEngagementExport);
+  }
+
+  /** The project's newest export, or undefined when it has none. */
+  getLatestEngagementExport(
     engagementId: string,
     signal?: AbortSignal,
-  ): Promise<Blob> {
+  ): Promise<EngagementExport | undefined> {
+    return this.request<WireEngagementExport | null>(
+      `engagements/${encodeURIComponent(engagementId)}/bundle-exports/latest`,
+      { signal },
+    ).then((value) => (value ? mapEngagementExport(value) : undefined));
+  }
+
+  cancelEngagementExport(engagementId: string, exportId: string): Promise<EngagementExport> {
+    return this.request<WireEngagementExport>(
+      `engagements/${encodeURIComponent(engagementId)}/bundle-exports/${encodeURIComponent(exportId)}/cancel`,
+      { method: "POST" },
+    ).then(mapEngagementExport);
+  }
+
+  /**
+   * The finished bundle as a streaming response. A GET is streamed through
+   * the API worker as it is read, so a bundle of many gigabytes can be saved
+   * to disk without being held in memory.
+   */
+  async downloadEngagementExport(
+    engagementId: string,
+    exportId: string,
+    signal?: AbortSignal,
+  ): Promise<Response> {
     const headers = new Headers({
       Accept: "application/zip",
       "X-Nebula-Sensitive-Data-Acknowledged": "true",
     });
-    // A large project's bundle takes minutes to build. Core keeps building it
-    // after the first 202 receipt, so follow that receipt until Core answers
-    // (or the caller aborts) instead of abandoning a bundle still being made.
-    return this.requestBlob(`engagements/${encodeURIComponent(engagementId)}/export-bundle`, {method: "POST", headers, signal}, Number.POSITIVE_INFINITY);
+    const token = this.getToken();
+    if (token) headers.set("Authorization", `Bearer ${token}`);
+    const response = await this.fetchImpl(
+      `${this.baseUrl}/engagements/${encodeURIComponent(engagementId)}/bundle-exports/${encodeURIComponent(exportId)}/download`,
+      { headers, signal, credentials: "same-origin" },
+    );
+    if (!response.ok) throw await responseError(response);
+    return response;
   }
 
   listProviders(signal?: AbortSignal): Promise<Page<ProviderHealth>> {

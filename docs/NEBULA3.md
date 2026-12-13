@@ -295,6 +295,24 @@ as sensitive data. They are not described as backups because Nebula 3 does not
 yet provide a restore path. Scratch workspace files are excluded unless an
 operator promoted them to an artifact.
 
+Core builds the bundle in the background, as a saved export job, so you can
+leave the page or reload. A helper process beside the project worker reads the
+project page by page and writes the archive to disk; the worker never holds the
+whole bundle. If the worker stops during a deployment handoff or a restart, the
+project's next worker starts the export again from the beginning (it only reads
+the project). Reports shows the export's progress with a cancel control, then
+**Download bundle** with its size. A bundle up to 512 MiB downloads by itself; a
+larger one downloads when you click Download, and Chromium browsers stream it to
+the file you choose instead of holding it in memory. Bundles leave out internal
+telemetry (workspace provenance and harness quota observations), model request
+snapshots and export records; the manifest lists them in
+`excluded_entity_kinds`. Tick **Leave out artifact files** in the confirmation
+to keep every record, including artifact records, without the stored files,
+which makes a large project's bundle much smaller. An export stops before the
+Core host's free disk falls below 5 GiB (`NEBULA_EXPORT_FREE_SPACE_FLOOR_BYTES`)
+and says how much was free. Each project keeps only its newest finished bundle
+on the Core host, under `<data-dir>/exports/<project>`.
+
 ## Project knowledge and the global Library
 
 Project document uploads are extracted locally and split into bounded, overlapping

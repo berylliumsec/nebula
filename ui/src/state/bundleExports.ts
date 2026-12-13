@@ -1,20 +1,38 @@
-import { useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import type { ApiClient } from "../api/client";
+import type { EngagementExport } from "../api/types";
 
 /**
- * Engagement bundle exports outlive the page that started them.
+ * Engagement bundle exports are jobs Core runs, followed by the app.
  *
- * A large project's bundle takes minutes to build. The export belongs to the
- * app, not to the Reports page: leaving the page neither abandons it nor hides
- * its outcome, the download starts when Core answers, and returning to Reports
- * shows it still running or the error it ended with.
+ * Core builds the bundle in the background and keeps the job through worker
+ * handoffs and restarts. Leaving the page neither abandons the export nor
+ * hides its outcome, and opening Reports later (even after a reload) shows the
+ * export still running or ready to download. A small bundle downloads as soon
+ * as it is ready; a large one waits for a Download click so it can stream to
+ * a file instead of being held in memory.
  */
 export type BundleExportState =
-  | { status: "exporting" }
-  | { status: "failed"; error: string };
+  | { status: "exporting"; job?: EngagementExport }
+  | { status: "ready"; job: EngagementExport; downloading?: boolean }
+  | { status: "failed"; error: string; job?: EngagementExport };
+
+type ExportApi = Pick<
+  ApiClient,
+  | "startEngagementExport"
+  | "getEngagementExport"
+  | "getLatestEngagementExport"
+  | "cancelEngagementExport"
+  | "downloadEngagementExport"
+>;
+
+/** Bundles up to this size download on their own when they are ready. */
+export const AUTO_DOWNLOAD_BYTES = 512 * 1024 * 1024;
+export const POLL_MS = 3000;
 
 const states = new Map<string, BundleExportState>();
-const running = new Map<string, Promise<void>>();
+const following = new Map<string, Promise<void>>();
+const refreshed = new Set<string>();
 const listeners = new Set<() => void>();
 
 function publish(projectId: string, state: BundleExportState | undefined): void {
@@ -28,44 +46,159 @@ export function bundleFilename(projectName: string): string {
   return `${safe || "nebula-project"}.nebula.zip`;
 }
 
-function download(filename: string, content: Blob): void {
-  const url = URL.createObjectURL(content);
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = filename;
-  anchor.click();
-  setTimeout(() => URL.revokeObjectURL(url), 0);
+function active(job: EngagementExport): boolean {
+  return job.status === "queued" || job.status === "exporting";
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function notFound(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "status" in error && (error as { status?: unknown }).status === 404;
+}
+
+/** Follow one export until it ends; the app keeps one follower per project. */
+function follow(api: ExportApi, projectId: string, projectName: string, job: EngagementExport, autoDownload: boolean): void {
+  if (following.has(projectId)) return;
+  const task = (async () => {
+    let current = job;
+    while (active(current)) {
+      await sleep(POLL_MS);
+      try {
+        current = await api.getEngagementExport(projectId, current.id);
+      } catch (error) {
+        // diagnostic-expected: a reconnecting Core or worker handoff is retried; a 404 ends the follow with a shown error.
+        if (notFound(error)) {
+          publish(projectId, { status: "failed", error: "Core no longer has this export. Export the bundle again." });
+          return;
+        }
+        continue;
+      }
+      if (active(current)) publish(projectId, { status: "exporting", job: current });
+    }
+    settle(api, projectId, projectName, current, autoDownload);
+  })().finally(() => following.delete(projectId));
+  following.set(projectId, task);
+}
+
+function settle(api: ExportApi, projectId: string, projectName: string, job: EngagementExport, autoDownload: boolean): void {
+  if (job.status === "ready") {
+    publish(projectId, { status: "ready", job });
+    if (autoDownload && (job.sizeBytes ?? Infinity) <= AUTO_DOWNLOAD_BYTES) {
+      void downloadBundleExport(api, projectId, projectName).catch(() => {
+        // diagnostic-expected: a failed download is published on the export and shown beside its button.
+      });
+    }
+  } else if (job.status === "failed") {
+    publish(projectId, { status: "failed", job, error: job.errorDetail ?? "Core could not build the bundle." });
+  } else {
+    publish(projectId, undefined);
+  }
+}
+
+function activeJob(projectId: string): EngagementExport | undefined {
+  const state = states.get(projectId);
+  return state?.status === "exporting" ? state.job : undefined;
 }
 
 /**
- * Export one project's bundle and download it on this device. A second call
- * while that project's export runs joins it instead of building another.
- * Resolves once the download started; rejects with the export's error.
+ * Start one project's bundle export, or join its export already running.
+ * Resolves once Core saved the export; the app then follows it and downloads
+ * the bundle on this device when it is ready. Rejects if Core refused it.
  */
-export function startBundleExport(
-  api: Pick<ApiClient, "exportEngagementBundle">,
+export async function startBundleExport(
+  api: ExportApi,
   projectId: string,
   projectName: string,
-): Promise<void> {
-  const existing = running.get(projectId);
-  if (existing) return existing;
-  publish(projectId, { status: "exporting" });
-  const task = (async () => {
-    try {
-      download(bundleFilename(projectName), await api.exportEngagementBundle(projectId));
-      publish(projectId, undefined);
-    } catch (error) {
-      publish(projectId, {
-        status: "failed",
-        error: error instanceof Error ? error.message : "Could not export the engagement bundle.",
-      });
-      throw error;
-    } finally {
-      running.delete(projectId);
+  options: { includeArtifactFiles: boolean } = { includeArtifactFiles: true },
+): Promise<EngagementExport> {
+  publish(projectId, { status: "exporting", job: activeJob(projectId) });
+  try {
+    const job = await api.startEngagementExport(projectId, options);
+    if (active(job)) {
+      publish(projectId, { status: "exporting", job });
+      follow(api, projectId, projectName, job, true);
+    } else {
+      settle(api, projectId, projectName, job, true);
     }
-  })();
-  running.set(projectId, task);
-  return task;
+    return job;
+  } catch (error) {
+    publish(projectId, {
+      status: "failed",
+      error: error instanceof Error ? error.message : "Could not export the engagement bundle.",
+    });
+    throw error;
+  }
+}
+
+/** Read the project's saved export once, so a reload shows it running or ready. */
+export async function refreshBundleExport(api: ExportApi, projectId: string, projectName: string): Promise<void> {
+  if (refreshed.has(projectId) || states.has(projectId)) return;
+  refreshed.add(projectId);
+  const job = await api.getLatestEngagementExport(projectId);
+  if (!job || states.has(projectId)) return;
+  if (active(job)) {
+    publish(projectId, { status: "exporting", job });
+    follow(api, projectId, projectName, job, true);
+  } else if (job.status === "ready") {
+    publish(projectId, { status: "ready", job });
+  }
+}
+
+/** Stop the running export; Core removes its partial file. */
+export async function cancelBundleExport(api: ExportApi, projectId: string): Promise<void> {
+  const job = activeJob(projectId);
+  if (!job) return;
+  const cancelled = await api.cancelEngagementExport(projectId, job.id);
+  if (!active(cancelled)) publish(projectId, cancelled.status === "ready" ? { status: "ready", job: cancelled } : undefined);
+}
+
+interface SaveFilePicker {
+  showSaveFilePicker?: (options: { suggestedName: string }) => Promise<{
+    createWritable: () => Promise<WritableStream<Uint8Array>>;
+  }>;
+}
+
+/**
+ * Save the ready bundle on this device. A large bundle streams straight to a
+ * chosen file where the browser can write one; otherwise the bundle downloads
+ * through a Blob, which holds it in memory while it downloads.
+ */
+export async function downloadBundleExport(api: ExportApi, projectId: string, projectName: string): Promise<void> {
+  const state = states.get(projectId);
+  if (state?.status !== "ready" || state.downloading) return;
+  const job = state.job;
+  const filename = bundleFilename(projectName);
+  publish(projectId, { status: "ready", job, downloading: true });
+  try {
+    const picker = (globalThis as unknown as SaveFilePicker).showSaveFilePicker;
+    if (picker && (job.sizeBytes ?? 0) > AUTO_DOWNLOAD_BYTES) {
+      const handle = await picker({ suggestedName: filename });
+      const response = await api.downloadEngagementExport(projectId, job.id);
+      if (!response.body) throw new Error("Core did not send the bundle.");
+      await response.body.pipeTo(await handle.createWritable());
+    } else {
+      const response = await api.downloadEngagementExport(projectId, job.id);
+      const url = URL.createObjectURL(await response.blob());
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = filename;
+      anchor.click();
+      setTimeout(() => URL.revokeObjectURL(url), 0);
+    }
+    publish(projectId, { status: "ready", job });
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") {
+      // The operator closed the save dialog; the bundle stays ready.
+      publish(projectId, { status: "ready", job });
+      return;
+    }
+    publish(projectId, {
+      status: "failed",
+      job,
+      error: error instanceof Error ? error.message : "Could not download the engagement bundle.",
+    });
+    throw error;
+  }
 }
 
 export function dismissBundleExportError(projectId: string): void {
@@ -77,6 +210,29 @@ function subscribe(listener: () => void): () => void {
   return () => listeners.delete(listener);
 }
 
-export function useBundleExport(projectId: string | undefined): BundleExportState | undefined {
+/**
+ * The project's export as this app follows it. With ``refresh``, the saved
+ * export is read once, so a reloaded page shows it running or ready.
+ */
+export function useBundleExport(
+  projectId: string | undefined,
+  refresh?: { api: ExportApi | undefined; projectName: string | undefined },
+): BundleExportState | undefined {
+  const api = refresh?.api;
+  const projectName = refresh?.projectName;
+  useEffect(() => {
+    if (!api || !projectId || projectName === undefined) return;
+    void refreshBundleExport(api, projectId, projectName).catch(() => {
+      // diagnostic-expected: the saved export is read again on the next visit; the export itself is unaffected.
+      refreshed.delete(projectId);
+    });
+  }, [api, projectId, projectName]);
   return useSyncExternalStore(subscribe, () => (projectId ? states.get(projectId) : undefined));
+}
+
+/** Test seam: forget every export the app follows. */
+export function resetBundleExportsForTest(): void {
+  states.clear();
+  following.clear();
+  refreshed.clear();
 }

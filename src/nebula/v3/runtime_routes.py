@@ -87,6 +87,7 @@ def forwarding_lane(scope: dict) -> Literal["read", "work", "control"]:
 
 _CHAT_SESSION = re.compile(r"^/api/v1/chat-sessions/[^/]+$")
 _GOAL = re.compile(r"^/api/v1/chat/sessions/[^/]+/goal$")
+_BUNDLE_EXPORT = re.compile(r"^/api/v1/engagements/[^/]+/bundle-exports$")
 
 
 def rerunnable_request(method: str, path: str, body: bytes | None) -> bool:
@@ -132,6 +133,10 @@ def rerunnable_request(method: str, path: str, body: bytes | None) -> bool:
     if method == "PATCH" and _CHAT_SESSION.fullmatch(path):
         # Rename, archive, pin, flag and settings: one conversation update,
         # then its schedule's pause or resume, all in Core SQL.
+        return True
+    if method == "POST" and _BUNDLE_EXPORT.fullmatch(path):
+        # Starting an export saves the export record; the helper that builds
+        # the bundle starts only after that write and only reads the project.
         return True
     if method == "POST" and path == "/api/v1/chat/control-assistant/session":
         # Reserving Butler's conversation saves it (and, for a harness, its
