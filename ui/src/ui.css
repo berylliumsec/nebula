@@ -343,15 +343,16 @@ body:has(.dialog-backdrop) > .chat-settings-floating {
   .compact-workbench-toolbar .session-conversations-toggle { display: none; }
 }
 .chat-goal-panel:not(.empty) { border: 1px solid var(--border-soft); border-radius: 14px; padding: 10px 12px; display: grid; gap: 10px; background: var(--surface); box-shadow: 0 1px 8px rgb(0 0 0 / 5%); }
-.chat-goal-panel:not(.empty) > header { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.chat-goal-panel:not(.empty) > header { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; min-width: 0; }
 .chat-goal-toggle { width: 32px; height: 32px; flex: none; display: grid; place-items: center; border: 0; border-radius: 8px; color: var(--text-muted); background: transparent; cursor: pointer; }
 .chat-goal-toggle:hover { color: var(--text-strong); background: var(--surface-hover); }
 .chat-goal-toggle:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .chat-goal-panel.is-collapsed .chat-goal-toggle svg { transform: rotate(-90deg); }
-.chat-goal-heading { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+/* The title keeps a readable width; the counters move to their own line before they would leave the card. */
+.chat-goal-heading { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 12rem; }
 .chat-goal-heading > svg { flex: none; color: var(--text-muted); }
 .chat-goal-panel > header strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 650; }
-.chat-goal-panel > header small { display: flex; align-items: center; gap: 8px; flex: none; color: var(--text-muted); white-space: nowrap; }
+.chat-goal-panel > header small { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: none; max-width: 100%; color: var(--text-muted); white-space: nowrap; }
 .chat-goal-panel > header small > span + span::before { content: "·"; margin-right: 8px; color: var(--border-soft); }
 .chat-goal-status { text-transform: capitalize; font-weight: 650; }
 .chat-goal-status.running { color: var(--text-strong); }

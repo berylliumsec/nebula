@@ -14,7 +14,7 @@
 .error { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-top: 1px solid var(--border-soft, var(--border)); color: var(--danger, var(--text)); font-size: 12px; }
 .error span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .list { display: grid; max-height: min(30vh, 220px); margin: 0; padding: 0; overflow-y: auto; overscroll-behavior: contain; border-top: 1px solid var(--border-soft, var(--border)); list-style: none; }
-.list li { display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 40px; padding: 2px 4px 2px 10px; border-bottom: 1px solid var(--border-soft, var(--border)); font-size: 13px; }
+.list li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; min-height: 40px; padding: 2px 4px 2px 10px; border-bottom: 1px solid var(--border-soft, var(--border)); font-size: 13px; }
 .list li:last-child { border-bottom: 0; }
 .list li[data-status="needs_review"], .list li[data-status="failed"] { background: color-mix(in srgb, var(--red-muted, transparent) 30%, transparent); }
 .list li[data-status="sending"], .list li[data-status="claiming"] { background: color-mix(in srgb, var(--blue-muted, transparent) 30%, transparent); }
@@ -23,7 +23,7 @@
 .message { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .body small { color: var(--muted-strong, var(--muted)); font-size: 11px; overflow-wrap: anywhere; }
 .body small[data-tone="attention"] { color: var(--orange, var(--danger, var(--text))); }
-.actions { display: flex; flex: 0 0 auto; align-items: center; gap: 0; }
+.actions { display: flex; flex: 0 0 auto; margin-left: auto; align-items: center; gap: 0; }
 .edit { display: grid; flex: 1; gap: 4px; min-width: 0; padding: 4px 0; }
 .edit textarea { width: 100%; min-width: 0; min-height: 56px; resize: vertical; box-sizing: border-box; padding: 6px 8px; border: 1px solid var(--border-soft, var(--border)); border-radius: 6px; background: var(--surface, transparent); color: inherit; font: inherit; font-size: 16px; }
 .edit div { display: flex; gap: 4px; }

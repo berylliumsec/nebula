@@ -13,6 +13,8 @@
 html, body, #root { width: 100%; min-width: 320px; height: 100%; margin: 0; }
 body { overflow: hidden; background: var(--canvas); color: var(--text); font-weight: var(--weight-regular); }
 button, input, textarea, select { font: inherit; }
+/* Form controls never set their container's minimum width: a long option or placeholder would push a grid track or flex row past its card. */
+:where(input, select, textarea) { min-width: 0; max-width: 100%; }
 button, a { -webkit-tap-highlight-color: transparent; }
 button { color: inherit; }
 a { color: inherit; text-decoration: none; }

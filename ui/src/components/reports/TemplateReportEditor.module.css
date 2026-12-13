@@ -1,13 +1,17 @@
 .workspace {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 280px;
+  display: flex;
+  flex-wrap: wrap;
   gap: 11px;
-  align-items: start;
+  align-items: flex-start;
   min-width: 0;
 }
 
+/* The rail sits beside the document while both fit, and below it otherwise
+   (Butler mode embeds Reports in a pane narrower than the viewport). */
 .document {
+  flex: 999 1 420px;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
   min-width: 0;
   padding: 0 0 18px;
@@ -18,6 +22,7 @@
   top: 0;
   z-index: 2;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
   min-height: 58px;
@@ -28,7 +33,7 @@
 }
 
 .title {
-  flex: 1;
+  flex: 1 1 12rem;
   min-width: 0;
   border: 1px solid transparent;
   background: transparent;
@@ -67,7 +72,8 @@
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  max-width: 280px;
+  min-width: 0;
+  max-width: min(280px, 100%);
   padding: 0 2px 0 10px;
   border: 1px solid var(--border-soft);
   border-radius: 999px;
@@ -206,16 +212,20 @@
   font-size: 12px;
 }
 
+.files li > span { min-width: 0; overflow-wrap: anywhere; }
+
 .fileAdd { display: flex; gap: 6px; margin-top: 6px; }
 
 .sections {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 4px;
   padding: 0 18px;
 }
 
 .section {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   padding: 14px 0;
   border-top: 1px solid var(--border-soft);
@@ -223,12 +233,15 @@
 
 .section > header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
 
 .section h3 {
-  flex: 1;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
   margin: 0;
   color: var(--text-strong);
   font-size: 14px;
@@ -290,6 +303,7 @@
 
 .butlerStatus {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   padding: 6px 10px;
@@ -299,7 +313,7 @@
   font-size: 12px;
 }
 
-.butlerStatus > span { flex: 1; }
+.butlerStatus > span { flex: 1 1 160px; min-width: 0; overflow-wrap: anywhere; }
 
 .butlerStatus[data-state="failed"] { background: var(--red-muted); }
 
@@ -356,9 +370,12 @@
 }
 
 .rail {
+  flex: 1 0 280px;
+  max-width: 100%;
   position: sticky;
   top: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
   padding: 14px;
 }
@@ -399,11 +416,14 @@
   gap: 6px;
   min-height: var(--touch-target, 44px);
   padding: 0 4px 0 10px;
+  flex-wrap: wrap;
   cursor: pointer;
   font-size: 12px;
 }
 
-.assembled summary > span:first-child { flex: 1; }
+.assembled summary > span:first-child { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+
+.assembled summary > .meter { margin-left: auto; }
 
 .assembled pre {
   overflow: auto;
@@ -422,6 +442,8 @@
   text-transform: uppercase;
 }
 
+.copyList > div > span { min-width: 0; overflow-wrap: anywhere; }
+
 .copyList > div {
   display: flex;
   align-items: center;
@@ -430,7 +452,6 @@
 }
 
 @media (max-width: 1100px) {
-  .workspace { grid-template-columns: minmax(0, 1fr); }
   .rail { position: static; }
 }
 

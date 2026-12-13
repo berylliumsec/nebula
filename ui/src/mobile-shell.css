@@ -359,10 +359,12 @@
 :root[data-theme] .assistant-shell-handoff > header h2 { margin: 0; }
 :root[data-theme] .mobile-attention-inbox > header small { display: block; margin-top: 3px; color: var(--muted); }
 :root[data-theme] .mobile-attention-content { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
-:root[data-theme] .mobile-attention-content ul { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+:root[data-theme] .mobile-attention-content ul { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; margin: 0; padding: 0; list-style: none; }
 :root[data-theme] .mobile-attention-content li button {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   width: 100%;
+  min-width: 0;
   min-height: 60px;
   gap: 3px;
   padding: 10px 12px;

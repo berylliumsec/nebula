@@ -758,6 +758,31 @@ async function setInitialZeroDark(page: Page) {
   });
 }
 
+// Controls must stay inside the bordered card or panel that holds them; an
+// auto-sized grid track or unwrapped flex row otherwise pushes them past its edge.
+async function findEscapedControls(page: Page, root = "body") {
+  return page.locator(root).first().evaluate((scope) => {
+    const issues: string[] = [];
+    const visible = (element: Element) => { const box = element.getBoundingClientRect(); return box.width > 0 && box.height > 0 && getComputedStyle(element).visibility !== "hidden"; };
+    for (const control of scope.querySelectorAll<HTMLElement>("input:not([type=checkbox]):not([type=radio]):not([type=hidden]), select, textarea, button, summary, [role=meter]")) {
+      if (!visible(control)) continue;
+      const box = control.getBoundingClientRect();
+      for (let parent = control.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+        const style = getComputedStyle(parent);
+        if (style.position === "fixed" || style.position === "absolute" || style.overflowX !== "visible") break;
+        if (parseFloat(style.borderRightWidth) < 0.5 || parseFloat(style.borderLeftWidth) < 0.5) continue;
+        const frame = parent.getBoundingClientRect();
+        if (box.right > frame.right + 1 || box.left < frame.left - 1) {
+          const label = control.getAttribute("aria-label") || control.textContent?.replace(/\s+/g, " ").trim().slice(0, 40) || control.tagName.toLowerCase();
+          issues.push(`${control.tagName.toLowerCase()} "${label}" spills ${Math.round(Math.max(box.right - frame.right, frame.left - box.left))}px past ${parent.tagName.toLowerCase()}.${String(parent.className).slice(0, 60)}`);
+        }
+        break;
+      }
+    }
+    return issues;
+  });
+}
+
 async function findPathologicalText(page: Page) {
   return page.locator(".page").evaluateAll((roots) => {
     const issues: string[] = [];
@@ -12256,6 +12281,37 @@ test("Light preserves each critical workspace hierarchy", async ({ page }) => {
   }
 });
 
+test("template report rail keeps the limits picker and field meters inside its card", async ({ page }) => {
+  const body = "Detailed reproduction notes. ".repeat(212);
+  const report = {
+    ...entity, id: "report-template", engagement_id: "scratch-project", title: "Apple security report", status: "draft",
+    executive_summary: "", finding_ids: [], observation_ids: [], note_transforms: [], artifact_ids: [],
+    executive_summary_provenance: null, signed_off_by: null, signed_off_at: null, metadata: {},
+    template_id: "template-apple", field_values: {}, goal_session_ids: [], proposed_edits: [], limit_enforcement: null,
+    sections: [{ key: "details", heading: "Steps to reproduce the reported behaviour", body }],
+    template_snapshot: {
+      format: "nebula-report-template/v1", name: "Apple Security Bounty", limit_enforcement: "strict",
+      fields: [{ key: "description", label: "Detailed description", kind: "textarea", max_length: 10000, assembled_from_sections: true }],
+      sections: [{ key: "details", heading: "Steps to reproduce the reported behaviour", max_length: 10000, target_field: "description" }],
+      assembly: { description: { sections: ["details"] } },
+    },
+  };
+  await page.route("**/api/v1/**", async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (request.method() === "GET" && path.endsWith("/reports")) return route.fulfill({ json: [report] });
+    if (request.method() === "GET" && path.endsWith("/reports/report-template")) return route.fulfill({ json: report });
+    if (request.method() === "GET" && path.endsWith("/report-templates")) return route.fulfill({ json: [] });
+    return route.fallback();
+  });
+  await openWorkspace(page, "/reports", "Reports");
+  const rail = page.getByRole("complementary", { name: "Report readiness and export" });
+  await expect(rail.getByRole("combobox")).toHaveValue("");
+  await expect(rail.locator("summary").filter({ hasText: "Detailed description" })).toContainText(/\d,\d{3} \/ 10,000/);
+  expect(await findEscapedControls(page, ".report-layout")).toEqual([]);
+  await rail.screenshot({ path: test.info().outputPath("readiness-rail.png") });
+});
+
 test("stabilization audit every primary workspace view", async ({ page }, testInfo) => {
   // This journey renders 24 full-page captures; software WebKit needs a larger
   // total budget while each interaction and geometry assertion stays unchanged.
@@ -12322,6 +12378,7 @@ test("stabilization audit every primary workspace view", async ({ page }, testIn
       await expect(network).toBeFocused();
     }
     expect(await findPathologicalText(page), `${name} renders prose in a pathologically narrow column`).toEqual([]);
+    expect.soft(await findEscapedControls(page), `${name} has controls past their panel edge`).toEqual([]);
     await page.screenshot({ path: testInfo.outputPath(`${name}.png`), fullPage: true });
     // Optional, inert design snapshots use fixture data and never ship in the app.
     if (process.env.NEBULA_DESIGN_EXPORT_DIR) {
