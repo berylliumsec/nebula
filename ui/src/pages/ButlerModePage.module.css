@@ -673,6 +673,27 @@
   font-weight: var(--weight-medium);
 }
 
+.monitorPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  margin-left: auto;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: var(--type-secondary);
+  cursor: pointer;
+}
+
+.monitorPill:hover { border-color: var(--border); color: var(--text); }
+.monitorPill[aria-expanded="true"] { border-color: var(--blue); color: var(--blue); }
+.monitorPill:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.monitorPill:disabled { opacity: .5; cursor: default; }
+
 .projectPick {
   display: inline-flex;
   align-items: center;
