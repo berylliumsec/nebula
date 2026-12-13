@@ -47,6 +47,7 @@ const ButlerCodeSection = lazy(() => import("./ButlerCodeSection").then((module)
 const ButlerPhoneFiles = lazy(() => import("./ButlerPhoneFiles").then((module) => ({ default: module.ButlerPhoneFiles })));
 const ButlerProjectsList = lazy(() => import("./ButlerProjectsList").then((module) => ({ default: module.ButlerProjectsList })));
 const ButlerCheckIns = lazy(() => import("../components/ButlerCheckIns").then((module) => ({ default: module.ButlerCheckIns })));
+const ReportWorkspace = lazy(() => import("../components/reports/ReportWorkspace").then((module) => ({ default: module.ReportWorkspace })));
 const NotesPanel = lazy(() => import("../components/NotesPanel").then((module) => ({ default: module.NotesPanel })));
 const ButlerChatPopup = lazy(() => import("./ButlerChatPopup").then((module) => ({ default: module.ButlerChatPopup })));
 
@@ -84,7 +85,7 @@ const THREAD_STATE_LABEL = { waiting: "Needs you", working: "Working", idle: "An
 /** An idle thread is answered only when Core says Butler's answer is its newest message. */
 const threadRailState = (state: ButlerThread["state"], answered: boolean | undefined) => state === "idle" && answered === false ? "unanswered" : state;
 
-type Section = "board" | "checkins" | "code" | "oversight" | "memory" | "settings" | "projects" | "notes";
+type Section = "board" | "checkins" | "code" | "oversight" | "memory" | "settings" | "projects" | "notes" | "reports";
 const SECTIONS: Array<{ id: Section; label: string }> = [
   { id: "board", label: "Board" },
   { id: "checkins", label: "Check-ins" },
@@ -92,6 +93,7 @@ const SECTIONS: Array<{ id: Section; label: string }> = [
   { id: "oversight", label: "Oversight" },
   { id: "memory", label: "Memory" },
   { id: "notes", label: "Notes" },
+  { id: "reports", label: "Reports" },
   { id: "settings", label: "Settings" },
   { id: "projects", label: "All projects" },
 ];
@@ -184,6 +186,14 @@ export function ButlerModePage() {
   const briefId = params.get("chat") ?? undefined;
   const projectThreadId = params.get("pthread") ?? undefined;
   const openFilePath = params.get("file") ?? undefined;
+  const openReportId = params.get("report") ?? undefined;
+  // Reports keep their own address inside Butler mode: the section and the report.
+  const reportRoute = useCallback((reportId?: string) => {
+    const next = new URLSearchParams(window.location.search);
+    next.set("section", "reports");
+    if (reportId) next.set("report", reportId); else next.delete("report");
+    return `${window.location.pathname}?${next.toString()}`;
+  }, []);
   const [moreOpen, setMoreOpen] = useState(false);
   // The project Butler mode was opened from: new threads start there and Exit returns there.
   const originProject = params.get("project") ?? engagement?.id;
@@ -491,6 +501,7 @@ export function ButlerModePage() {
     if (value === "board") next.delete("section"); else next.set("section", value);
     next.delete("chat");
     if (value !== "code") next.delete("file");
+    if (value !== "reports") next.delete("report");
     // Settings borrows the Butler panel, which can show one place at a time.
     if (value === "settings") next.delete("pthread");
     next.set("tab", "board");
@@ -2170,6 +2181,10 @@ export function ButlerModePage() {
       <div className={styles.paneHead}><h2>Project notes</h2>{projectPicker}</div>
       {api && scopeProject ? <Suspense fallback={loading}><ButlerNotes projectId={scopeProject} compact={compact} /></Suspense> : noProject}
     </section>
+    : section === "reports" ? <section className={`${styles.pane} ${styles.projectNotes}`} aria-label="Reports in Butler">
+      <div className={styles.paneHead}><h2>Reports</h2>{projectPicker}</div>
+      {api && scopeProject ? <Suspense fallback={loading}><ReportWorkspace key={scopeProject} embedded resourceId={openReportId} routeFor={reportRoute} onOpenThread={(sessionId) => { setSection("board"); window.setTimeout(() => openThread(sessionId), 0); }} /></Suspense> : noProject}
+    </section>
     : section === "settings" ? <section className={styles.pane} aria-label="Butler settings for this project">
       <div className={styles.paneHead}><h2>Settings</h2>{projectPicker}</div>
       {nativeShell && api && <ShellPushSettings api={api} />}
@@ -2240,7 +2255,7 @@ export function ButlerModePage() {
         <button type="button" role="tab" aria-selected={phoneTab === "board" && section === "checkins"} onClick={() => setSection("checkins")}>Check-ins{checkInsNeedingYou ? <span className={styles.tabCount} data-state="waiting">{checkInsNeedingYou}</span> : null}</button>
         <button type="button" role="tab" aria-selected={phoneTab === "threads"} onClick={() => setPhoneTab("threads")}>Threads{runningThreads ? <span className={styles.tabCount} data-state="working">{runningThreads}</span> : null}</button>
         <button type="button" role="tab" aria-selected={phoneTab === "board" && section === "notes"} onClick={() => setSection("notes")}>Notes</button>
-        <button type="button" role="tab" aria-selected={phoneTab === "board" && (section === "code" || section === "oversight" || section === "memory" || section === "settings" || section === "projects")} aria-haspopup="dialog" aria-expanded={moreOpen} onClick={() => setMoreOpen(true)} aria-label="More" title="More"><MoreHorizontal size={18} aria-hidden="true" />{bridge?.attentionCount ? <span className={styles.tabCount} data-state="failed">{bridge.attentionCount}</span> : null}</button>
+        <button type="button" role="tab" aria-selected={phoneTab === "board" && (section === "code" || section === "oversight" || section === "memory" || section === "settings" || section === "projects" || section === "reports")} aria-haspopup="dialog" aria-expanded={moreOpen} onClick={() => setMoreOpen(true)} aria-label="More" title="More"><MoreHorizontal size={18} aria-hidden="true" />{bridge?.attentionCount ? <span className={styles.tabCount} data-state="failed">{bridge.attentionCount}</span> : null}</button>
       </div>
       <div className={styles.phoneBody}>{phoneTab === "threads" ? phoneThreads : section === "code" ? codeSection : workspace}</div>
       {phoneTab === "board" && about.length > 0 && <div className={styles.askBar} role="region" aria-label="Your question to Butler">
@@ -2257,7 +2272,7 @@ export function ButlerModePage() {
           {!nativeShell && <button type="button" className={styles.sheetRow} onClick={exit}>Open full Nebula<ChevronRight size={16} aria-hidden="true" /></button>}
         </div>
       </div>}
-    </> : section === "code" ? <div className={styles.codeBody}>{codeSection}</div> : section === "notes" ? workspace : <div className={styles.body} style={columns.style} data-resizing={columns.dragging ? "true" : undefined} data-rail={railHidden ? "hidden" : undefined} data-board={boardHidden ? "hidden" : undefined}>
+    </> : section === "code" ? <div className={styles.codeBody}>{codeSection}</div> : section === "notes" || section === "reports" ? workspace : <div className={styles.body} style={columns.style} data-resizing={columns.dragging ? "true" : undefined} data-rail={railHidden ? "hidden" : undefined} data-board={boardHidden ? "hidden" : undefined}>
       {!railHidden && <>{threadsRail}{columns.railHandle}</>}
       {leftColumn}
       {!boardHidden && <>{columns.middleHandle}{workspace}</>}

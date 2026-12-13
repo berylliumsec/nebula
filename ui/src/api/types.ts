@@ -1138,9 +1138,125 @@ export interface ReportSummary {
   executiveSummaryProvenance?: AIWritingProvenance;
   signedOffBy?: string;
   signedOffAt?: string;
+  templateId?: Identifier;
+  template?: ReportTemplateSpec;
+  fieldValues: Record<string, ReportFieldValue>;
+  sections: ReportSectionContent[];
+  goalSessionIds: Identifier[];
+  /** The report's own choice; undefined follows its template. */
+  limitEnforcement?: ReportLimitEnforcement;
+  proposedEdits: ReportProposedEdit[];
+  metadata: Record<string, unknown>;
   createdAt: string;
   updatedAt: string;
   revision: number;
+}
+
+export type ReportFieldValue = string | boolean | string[];
+/** How template limits apply: shown only, required before sign-off, or never exceeded. */
+export type ReportLimitEnforcement = "advisory" | "sign_off" | "strict";
+export type ReportFieldKind = "text" | "textarea" | "select" | "radio" | "checkbox" | "file";
+
+export interface ReportTemplateOption {
+  value: string;
+  label: string;
+  group?: string;
+}
+
+export interface ReportTemplateField {
+  key: string;
+  label: string;
+  kind: ReportFieldKind;
+  required: boolean;
+  minLength?: number;
+  maxLength?: number;
+  options: ReportTemplateOption[];
+  optionsBy?: { field: string; map: Record<string, ReportTemplateOption[]> };
+  default?: string;
+  locked: boolean;
+  help: string;
+  portalLabel?: string;
+  multiple: boolean;
+  maxFileSizeBytes?: number;
+  assembledFromSections: boolean;
+}
+
+export interface ReportTemplateSection {
+  key: string;
+  heading: string;
+  guidance: string;
+  required: boolean;
+  maxLength?: number;
+  scaffold: string;
+  targetField?: string;
+}
+
+export interface ReportTemplateAssembly {
+  sections: string[];
+  headingStyle: "plain" | "markdown";
+  separator: string;
+}
+
+export interface ReportTemplateSpec {
+  format: "nebula-report-template/v1";
+  name: string;
+  version: string;
+  description: string;
+  fields: ReportTemplateField[];
+  sections: ReportTemplateSection[];
+  assembly: Record<string, ReportTemplateAssembly>;
+  source: Record<string, unknown>;
+  limitEnforcement: ReportLimitEnforcement;
+}
+
+export interface ReportTemplate {
+  id: Identifier;
+  engagementId: Identifier;
+  isDefault: boolean;
+  spec: ReportTemplateSpec;
+  /** The template file as Core stores it, for edits that keep every key. */
+  rawSpec: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+  revision: number;
+}
+
+export interface ReportSectionContent {
+  key: string;
+  heading: string;
+  body: string;
+}
+
+export interface ReportProposedEdit {
+  id: Identifier;
+  sectionKey?: string;
+  fieldKey?: string;
+  original: string;
+  proposed: string;
+  request: string;
+  sources: string[];
+  createdBy: string;
+  createdAt: string;
+  baseRevision: number;
+}
+
+export interface ReportReadinessItem {
+  key: string;
+  target: "field" | "section";
+  ok: boolean;
+  message: string;
+}
+
+export interface ReportGoalContext {
+  reportId: Identifier;
+  revision: number;
+  goals: Array<{
+    sessionId: Identifier;
+    title?: string;
+    missing?: boolean;
+    goal?: { objective: string; status: string; plan: string[]; completionSummary?: string } | null;
+    agentReportCount: number;
+  }>;
 }
 
 export interface ReportCreateRequest {
@@ -1153,6 +1269,8 @@ export interface ReportCreateRequest {
   observationIds?: string[];
   noteTransforms?: ReportNoteTransform[];
   sourceRunId?: Identifier;
+  templateId?: Identifier;
+  goalSessionIds?: Identifier[];
 }
 
 export interface ReportUpdateRequest {
@@ -1163,6 +1281,11 @@ export interface ReportUpdateRequest {
   observationIds?: string[];
   noteTransforms?: ReportNoteTransform[];
   executiveSummaryProvenance?: AIWritingProvenance | null;
+  fieldValues?: Record<string, ReportFieldValue>;
+  sections?: ReportSectionContent[];
+  goalSessionIds?: Identifier[];
+  limitEnforcement?: ReportLimitEnforcement | null;
+  metadata?: Record<string, unknown>;
   expectedRevision: number;
 }
 

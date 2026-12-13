@@ -5,6 +5,7 @@ from __future__ import annotations
 from pydantic import Field
 from sqlalchemy import text
 
+from . import report_workspace
 from .stored_entities import decode_stored
 from .database import EntityRow
 from .domain import (
@@ -53,6 +54,14 @@ async def sign_off_report(
         )
     if report.status != ReportStatus.REVIEW:
         raise ConflictError("only a report in review can be signed off")
+    if report.proposed_edits:
+        raise ConflictError("accept or reject Butler's proposed edits before sign-off")
+    blocking = report_workspace.blocking_items(report)
+    if blocking:
+        raise ConflictError(
+            "the report does not meet its template yet: "
+            + "; ".join(item.message for item in blocking[:5])
+        )
 
     operator = await store.get(OperatorProfile, request.operator_id)
     if not operator.active:

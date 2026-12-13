@@ -385,6 +385,15 @@ export const settingCatalog: SettingCatalogEntry[] = [
     keywords: ["host pressure", "threshold", "CPU", "memory", "runnable tasks", "load average", "Core I/O PSI", "backup disk", "some avg10", "80%", "100%", "turn off", "waiting for host pressure", "never starts", "queued", "admission", "nebula.work.host_pressure", "nebula.global.host_pressure"],
   },
   {
+    id: "settings.report-templates",
+    label: "Report templates",
+    description: "Import a project's report format (nebula-report-template/v1 JSON): form fields, choices that depend on another field, character limits, fixed values and prose sections joined into a field. Choose how its limits apply: Advisory (shown only), Before sign-off, or Strict (text can never exceed a maximum); each report can override it. Mark one default for New report; reports keep their own copy, so changing or removing a template never rewrites them. Butler lists them with nebula.reports.templates",
+    category: "Project Policy",
+    scope: "Project",
+    target: "report-template-settings",
+    keywords: ["report templates", "report template", "report format", "import report template", "submission form", "report fields", "report sections", "default report template", "bug bounty form", "nebula-report-template", "nebula.reports.templates", "enforce limits", "enforce field limits", "character limits", "strict limits"],
+  },
+  {
     id: "settings.work-stages",
     label: "Work stages",
     description: "Define the ordered stages a project's Work items move through, flag a stage that should not stay empty, and see each project's stages on All projects. Subprojects use their parent's stages unless they define their own, and a parent counts its subprojects by stage. Add entry criteria, item kinds with a parent kind and stage range, and outcomes that close an item at its stage with a reason; the project's stage is derived from its most advanced open item",

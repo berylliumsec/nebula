@@ -1,4 +1,4 @@
-import type { ChatStreamEvent, HarnessProfile } from "../api/types";
+import type { ChatStreamEvent, HarnessProfile, ReportFieldValue } from "../api/types";
 import { THEME_OPTIONS, isThemePreference, type ThemePreference } from "../state/ThemeContext";
 import { settingCatalog, type SettingCatalogEntry } from "../settingsCatalog";
 import { assistantDestination, type AssistantDestination } from "../assistantDestinations";
@@ -57,8 +57,8 @@ export type SettingClientAction =
   | { kind: "library_download" | "library_reindex" | "library_remove"; projectId: string; itemId: string; expectedRevision: number; name: string }
   | { kind: "evidence_upload"; projectId: string }
   | { kind: "evidence_download"; projectId: string; evidenceId: string; expectedRevision: number; title: string; expectedSha256: string }
-  | { kind: "report_create"; projectId: string; reportId: string; title: string; executiveSummary: string; findingIds: string[]; observationIds: string[] }
-  | { kind: "report_update"; projectId: string; reportId: string; expectedRevision: number; title?: string; status?: "draft" | "review"; executiveSummary?: string; findingIds?: string[]; observationIds?: string[] }
+  | { kind: "report_create"; projectId: string; reportId: string; title: string; executiveSummary: string; findingIds: string[]; observationIds: string[]; templateId?: string; goalSessionIds?: string[] }
+  | { kind: "report_update"; projectId: string; reportId: string; expectedRevision: number; title?: string; status?: "draft" | "review"; executiveSummary?: string; findingIds?: string[]; observationIds?: string[]; goalSessionIds?: string[]; fieldValues?: Record<string, ReportFieldValue> }
   | { kind: "report_transform_note"; projectId: string; reportId: string; expectedRevision: number; observationId: string; expectedSourceRevision: number; instruction: string }
   | { kind: "report_signoff" | "report_export_pdf"; projectId: string; reportId: string; expectedRevision: number }
   | { kind: "report_delete"; projectId: string; reportId: string; expectedRevision: number; title: string }
@@ -83,6 +83,21 @@ function validReportReferences(value: unknown): value is string[] {
   return Array.isArray(value) && value.length <= 500
     && value.every((item) => typeof item === "string" && uuidPattern.test(item))
     && new Set(value).size === value.length;
+}
+
+function validReportGoals(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length <= 20
+    && value.every((item) => typeof item === "string" && item.length > 0 && item.length <= 200)
+    && new Set(value).size === value.length;
+}
+
+function validReportFieldValues(value: unknown): value is Record<string, ReportFieldValue> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const entries = Object.entries(value);
+  return entries.length <= 100 && entries.every(([key, item]) => /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(key)
+    && (typeof item === "boolean"
+      || (typeof item === "string" && item.length <= 100_000)
+      || (Array.isArray(item) && item.length <= 100 && item.every((entry) => typeof entry === "string" && entry.length <= 500))));
 }
 
 function validNoteReferences(value: unknown): value is string[] {
@@ -370,24 +385,32 @@ export function settingClientAction(event: ChatStreamEvent, projectId?: string):
     if (operation === "nebula.reports.create" && value.kind === "report_create"
         && typeof value.title === "string" && value.title.trim().length > 0 && value.title.length <= 500
         && typeof value.executive_summary === "string" && value.executive_summary.length <= 100_000
-        && validReportReferences(value.finding_ids) && validReportReferences(value.observation_ids)) {
+        && validReportReferences(value.finding_ids) && validReportReferences(value.observation_ids)
+        && (value.template_id === undefined || (typeof value.template_id === "string" && uuidPattern.test(value.template_id)))
+        && (value.goal_session_ids === undefined || validReportGoals(value.goal_session_ids))) {
       return {kind: "report_create", projectId, reportId, title: value.title,
-        executiveSummary: value.executive_summary, findingIds: value.finding_ids, observationIds: value.observation_ids};
+        executiveSummary: value.executive_summary, findingIds: value.finding_ids, observationIds: value.observation_ids,
+        ...(value.template_id !== undefined ? {templateId: value.template_id as string} : {}),
+        ...(value.goal_session_ids !== undefined ? {goalSessionIds: value.goal_session_ids as string[]} : {})};
     }
     if (operation === "nebula.reports.update" && value.kind === "report_update" && revision) {
-      const changes = ["title", "status", "executive_summary", "finding_ids", "observation_ids"]
+      const changes = ["title", "status", "executive_summary", "finding_ids", "observation_ids", "goal_session_ids", "field_values"]
         .filter((field) => Object.hasOwn(value, field));
       if (!changes.length || (value.title !== undefined && (typeof value.title !== "string" || !value.title.trim() || value.title.length > 500))
           || (value.status !== undefined && value.status !== "draft" && value.status !== "review")
           || (value.executive_summary !== undefined && (typeof value.executive_summary !== "string" || value.executive_summary.length > 100_000))
           || (value.finding_ids !== undefined && !validReportReferences(value.finding_ids))
-          || (value.observation_ids !== undefined && !validReportReferences(value.observation_ids))) return undefined;
+          || (value.observation_ids !== undefined && !validReportReferences(value.observation_ids))
+          || (value.goal_session_ids !== undefined && !validReportGoals(value.goal_session_ids))
+          || (value.field_values !== undefined && !validReportFieldValues(value.field_values))) return undefined;
       return {kind: "report_update", projectId, reportId, expectedRevision: revision,
         ...(value.title !== undefined ? {title: value.title as string} : {}),
         ...(value.status !== undefined ? {status: value.status as "draft" | "review"} : {}),
         ...(value.executive_summary !== undefined ? {executiveSummary: value.executive_summary as string} : {}),
         ...(value.finding_ids !== undefined ? {findingIds: value.finding_ids as string[]} : {}),
-        ...(value.observation_ids !== undefined ? {observationIds: value.observation_ids as string[]} : {})};
+        ...(value.observation_ids !== undefined ? {observationIds: value.observation_ids as string[]} : {}),
+        ...(value.goal_session_ids !== undefined ? {goalSessionIds: value.goal_session_ids as string[]} : {}),
+        ...(value.field_values !== undefined ? {fieldValues: value.field_values as Record<string, ReportFieldValue>} : {})};
     }
     if (operation === "nebula.reports.transform_note" && value.kind === "report_transform_note" && revision
         && typeof value.observation_id === "string" && uuidPattern.test(value.observation_id)

@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReportSummary } from "../api/types";
 import { DialogProvider } from "../components/DialogSystem";
 import { ReportsPage } from "./ReportsPage";
+import { REPORT_SELECTION_EVENT } from "../components/selection/reportSelection";
 
 const { workspace } = vi.hoisted(() => ({
   workspace: {
@@ -19,6 +20,7 @@ const { workspace } = vi.hoisted(() => ({
     observations: [] as never[],
     providers: [] as never[],
     reports: [] as ReportSummary[],
+    adoptConfirmedReport: vi.fn(),
     signOffReport: vi.fn(),
     updateReport: vi.fn(),
   },
@@ -38,6 +40,11 @@ function report(id: string, title: string, overrides: Partial<ReportSummary> = {
     executiveSummary: "",
     findingIds: [],
     observationIds: [],
+    fieldValues: {},
+    sections: [],
+    goalSessionIds: [],
+    proposedEdits: [],
+    metadata: {},
     noteTransforms: [],
     artifactIds: [],
     createdAt: "2026-09-20T09:00:00Z",
@@ -162,5 +169,67 @@ describe("report editor", () => {
     await user.click(within(secondPrompt).getByRole("button", { name: "Discard changes" }));
     await waitFor(() => expect(screen.getByRole("textbox", { name: "Report title" })).toHaveValue("Internal assessment"));
     expect(screen.getByLabelText("Router path")).toHaveTextContent("/projects/project-1/reports/report-2");
+  });
+});
+
+describe("template report workspace", () => {
+  // A made-up program; Nebula ships no real program's form.
+  const template: NonNullable<ReportSummary["template"]> = {
+    format: "nebula-report-template/v1", name: "Example Bounty", version: "1", description: "", source: {}, limitEnforcement: "sign_off",
+    fields: [
+      { key: "surface", label: "Surface", kind: "radio", required: true, options: [{ value: "app", label: "Application" }, { value: "web", label: "Web" }], locked: false, help: "", multiple: false, assembledFromSections: false },
+      { key: "area", label: "Area", kind: "select", required: true, options: [], optionsBy: { field: "surface", map: { app: [{ value: "a1", label: "Parser" }], web: [{ value: "w1", label: "Login", group: "Auth" }] } }, locked: false, help: "", multiple: false, assembledFromSections: false },
+      { key: "body", label: "Body", kind: "textarea", required: true, minLength: 5, maxLength: 500, options: [], locked: false, help: "", multiple: false, assembledFromSections: true },
+    ],
+    sections: [{ key: "steps", heading: "Steps", guidance: "Numbered steps", required: true, scaffold: "", targetField: "body" }],
+    assembly: { body: { sections: ["steps"], headingStyle: "plain", separator: "\n\n" } },
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    workspace.reports = [report("report-1", "Login bypass", {
+      templateId: "template-1", template, fieldValues: { surface: "app" },
+      sections: [{ key: "steps", heading: "Steps", body: "1. Open the app\n2. Submit" }],
+      proposedEdits: [{ id: "edit-1", sectionKey: "steps", original: "2. Submit", proposed: "2. Submit twice", request: "be exact", sources: ["goal outcome"], createdBy: "butler", createdAt: "2026-12-13T09:00:00Z", baseRevision: 1 }],
+    })];
+  });
+
+  it("shows the template's fields, follows a dependent choice and saves the values", async () => {
+    const resolveReportEdit = vi.fn().mockResolvedValue(report("report-1", "Login bypass", { revision: 2 }));
+    workspace.api = { resolveReportEdit, listChatSessions: vi.fn().mockResolvedValue({ items: [] }) };
+    const user = userEvent.setup();
+    renderReports("/projects/project-1/reports/report-1");
+    expect(screen.getByRole("radio", { name: "Application" })).toBeChecked();
+    const area = screen.getByRole("combobox", { name: /^Area/ });
+    expect(within(area).getByRole("option", { name: "Parser" })).toBeInTheDocument();
+    await user.click(screen.getByRole("radio", { name: "Web" }));
+    expect(within(area).getByRole("option", { name: "Login" })).toBeInTheDocument();
+    expect(within(area).queryByRole("option", { name: "Parser" })).not.toBeInTheDocument();
+    expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(workspace.updateReport).toHaveBeenCalledWith("report-1", expect.objectContaining({
+      expectedRevision: 1, fieldValues: { surface: "web" },
+      sections: [{ key: "steps", heading: "Steps", body: "1. Open the app\n2. Submit" }],
+    }));
+  });
+
+  it("opens a change request for selected text and applies an accepted proposal through Core", async () => {
+    const accepted = report("report-1", "Login bypass", { revision: 2 });
+    const resolveReportEdit = vi.fn().mockResolvedValue(accepted);
+    workspace.api = { resolveReportEdit, listChatSessions: vi.fn().mockResolvedValue({ items: [] }) };
+    const user = userEvent.setup();
+    renderReports("/projects/project-1/reports/report-1");
+    const prose = screen.getAllByText(/1\. Open the app/).find((element) => element.dataset.selectionSourceKind);
+    expect(prose).toHaveAttribute("data-selection-source-kind", "report_section");
+    expect(prose).toHaveAttribute("data-selection-source-id", "report-1:steps");
+    window.dispatchEvent(new CustomEvent(REPORT_SELECTION_EVENT, { detail: { sourceId: "report-1:steps", text: "Open the app", truncated: false } }));
+    expect(await screen.findByRole("textbox", { name: "What should Butler change?" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Ask Butler" })).toBeDisabled();
+
+    const proposal = screen.getByRole("article", { name: "Butler's proposed edit" });
+    expect(within(proposal).getByText("2. Submit twice")).toBeInTheDocument();
+    await user.click(within(proposal).getByRole("button", { name: "Accept" }));
+    await waitFor(() => expect(resolveReportEdit).toHaveBeenCalledWith("report-1", "edit-1", { accept: true, expectedRevision: 1, proposed: undefined }));
+    expect(workspace.adoptConfirmedReport).toHaveBeenCalledWith(accepted);
   });
 });

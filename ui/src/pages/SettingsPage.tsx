@@ -17,6 +17,7 @@ import { SavedCredentialsSettings } from "../components/SavedCredentialsSettings
 import { WebSearchRuntimeSettings } from "../components/WebSearchRuntimeSettings";
 import { StorageIntegrations } from "../components/StorageIntegrations";
 import { EngagementPolicySettings } from "../components/EngagementPolicySettings";
+import { ReportTemplateSettings } from "../components/reports/ReportTemplateSettings";
 import { AutomationRuntimeSettings, RunnerSettings } from "../components/ToolingSettings";
 import { EnvironmentSettings } from "../components/EnvironmentSettings";
 import { HarnessSettings } from "../components/HarnessSettings";
@@ -84,7 +85,7 @@ function advancedGroupFromHash(hash = window.location.hash.slice(1)): AdvancedSe
   if (["automation-settings", "memory-budget-settings", "host-command-settings", "butler-check-interval-settings", "butler-instructions-settings", "butler-goal-models-settings", "butler-reviewer-models-settings", "post-tool-assistant-settings", "harness-settings", "mcp-settings", "automation-runtime-settings", "runtime-settings"].includes(hash)) return "automation-settings";
   if (["environments-settings", "ssh-environment-settings"].includes(hash)) return "environments-settings";
   if (["integrations-settings", "storage-integration-settings", "saved-credential-settings", "typesafe-integration-settings", "web-search-runtime-settings"].includes(hash)) return "integrations-settings";
-  if (["project-policy-settings", "engagement-policy-settings"].includes(hash)) return "project-policy-settings";
+  if (["project-policy-settings", "engagement-policy-settings", "report-template-settings"].includes(hash)) return "project-policy-settings";
   if (["identity-security-settings", "operator-settings", "device-pairing-settings", "push-notification-settings", "general-settings", "appearance-settings", "editor-settings", "security-settings"].includes(hash)) return "identity-security-settings";
   if (["release-settings-group", "release-settings"].includes(hash)) return "release-settings-group";
   return "models-settings";
@@ -1029,6 +1030,7 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
       </SettingsGroup>
       <SettingsGroup id="project-policy-settings" title="Project Policy" summary={engagement ? `${engagement.name} · deny network unless scoped` : "Select a project"} open={openAdvancedGroup === "project-policy-settings"} onOpen={openSettingsGroup} hidden={embedded && embeddedAdvancedGroup !== "project-policy-settings"}>
       <EngagementPolicySettings />
+      <ReportTemplateSettings />
       </SettingsGroup>
       <SettingsGroup id="identity-security-settings" title="Identity & Security" summary={operatorProfiles.find((profile) => profile.active)?.displayName ?? "Operator attribution and local credentials"} open={openAdvancedGroup === "identity-security-settings"} onOpen={openSettingsGroup} hidden={embedded && embeddedAdvancedGroup !== "identity-security-settings"}>
       <section className="settings-section" id="operator-settings">

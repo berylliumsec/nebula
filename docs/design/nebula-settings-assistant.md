@@ -192,6 +192,7 @@ Settings assistant and the complete destination catalog.
 | Save Assistant settings together | Open **Assistant settings** in Chat, choose the runtime, model, effort, speed or other settings, then select **Save changes**. The selections stay in the panel while Core checks and saves them. If saving fails, keep the selections and retry with **Save changes**. **Discard changes** restores the last saved choices. If a saved runtime is waiting for active work, the panel reports that state after saving | React owns the draft; Core owns the revision-checked next-turn settings or project defaults | Production LAN browser |
 | Switch a saved harness chat to a provider | Chat → Assistant settings → Runtime → Provider → Save changes checks the chosen provider and model, then Core changes the same chat's durable binding at an idle boundary. The chat ID, transcript, goal ID, budgets and goal status stay in place. A running goal follows the selected runtime at the next safe turn boundary. Core retains a pending selection while a response, unresolved action, child or authorized follow-up still owns work; paused and blocked goals remain so until explicitly resumed | Core chat binding and goal; React owns only the unsaved picker choice | Core unit, desktop/mobile browser, real Core and LAN |
 | Fail over to another Claude account at a usage limit | On by default per project (`harness_failover` in Assistant defaults). A Claude chat or goal turn stopped by a usage limit moves to another Claude profile and continues once on Claude `claude-sonnet-5-5` medium, subagents low on the same model; a Codex chat stopped by a limit also moves to Claude. A Butler chat on Claude moves to another Claude account with its own model and effort, and Butler's shared runtime follows. Codex is never a target: it is kept for independent review. The chat stays there. Change it with `nebula.work.set_assistant_defaults`; no browser control yet (`docs/design/harness-failover.md`) | Core Assistant defaults and settings writer, chat record, project events | `tests/v3/test_harness_failover.py` |
+| Draft and refine reports | Open Reports on the project or in Butler mode (the same workspace), choose a template under New report, link the goals the report is about, and select text to **Ask Butler to change** it. Butler reads `nebula.reports.goal_context` and answers with `nebula.reports.propose_edit`; the operator accepts, edits or rejects each proposal. Import templates in Settings → Project Policy → Report templates (`nebula.reports.templates`). The Readiness rail checks the template's limits and shows each assembled field with copy buttons; sign-off waits until it passes and no proposals remain | Core report templates, report snapshot, proposals and readiness; browser owns the selection request and accept or reject | Core capability/API, component, production LAN browser |
 
 PostgreSQL storage migration is a host administration workflow. Butler can explain
 `nebula-core migrate-to-postgresql` and the procedure in
@@ -432,6 +433,59 @@ For a PDF download,
 `nebula.reports.export_pdf` asks the browser to render and confirm the exact
 report revision. `nebula.reports.export_bundle` asks for separate confirmation
 before downloading the sensitive project bundle. Butler receives no file bytes.
+
+#### Report templates, linked goals and proposed edits
+
+A project can hold report templates (`nebula-report-template/v1`): form
+fields (text, textarea, select, radio, checkbox, file list), choices whose
+options depend on another field, character limits, fixed values, and prose
+sections that are joined into a target field in template order. Nebula ships
+no program-specific template; an operator imports one under Settings › Project
+Policy › Report templates and may mark one default. A report created from a
+template keeps its own copy of it, so changing or removing the template never
+rewrites existing reports, and the generic edit route refuses to swap a
+report's template copy.
+
+Limits are never hardcoded: each template's `limit_enforcement` (Settings ›
+Report templates › Enforce limits) says how its field and section limits
+apply. **Advisory** shows them only. **Before sign-off** (the default) lets
+drafts exceed them but blocks sign-off until they pass. **Strict** also
+refuses any save, proposal or accepted edit that leaves text over a maximum;
+minimums and required values still wait for sign-off. A report's **Limits**
+control in the Readiness rail can override its template.
+
+`nebula.reports.templates` lists the project's templates.
+`nebula.reports.create` takes `template_id` and `goal_session_ids`; Core copies
+the template, fills fixed values and defaults, and seeds each section with its
+scaffold. `nebula.reports.update` takes `goal_session_ids` and `field_values`
+for choice fields only; Butler cannot set prose this way.
+`nebula.reports.section` pages one section with the report revision.
+`nebula.reports.goal_context` reads each linked goal's objective, criteria,
+plan, outcome, completion evidence and the latest main-agent and subagent
+progress reports, bounded per item. Butler drafts only from that context, cites
+sources, and writes `[Not provided]` for facts it cannot find.
+
+Butler never changes report text directly. `nebula.reports.propose_edit`
+records a proposed replacement for one section or one text value at the
+current revision, with the exact original text (or empty for the whole part),
+the operator's request and its sources. Core refuses a proposal whose original
+text is no longer present. The Reports workspace shows each proposal under its
+section as a diff with Accept, Edit and Reject; Core applies it through
+`POST /api/v1/reports/{id}/proposed-edits/{edit_id}/resolve` at the revision
+the operator saw and refuses it if the replaced text changed. `GET
+/api/v1/reports/{id}/readiness` returns each field and section check and every
+assembled field with its length; sign-off is refused while a check fails or a
+proposal is unresolved.
+
+The Reports workspace is one component in two places: the project's Reports
+page and Butler mode's Reports section (`/butler?section=reports&report=<id>`).
+Selecting text in a section or text value offers **Ask Butler to change**; the
+sparkle on a section or field asks about the whole part, and **Draft from
+goals** asks Butler to draft every empty part from the linked goals. The
+request goes to the report's own Butler thread (saved in the report's metadata
+as `butler_thread_session_id`) using the project's saved Butler runtime, and
+the workspace rereads the report when Butler finishes so new proposals appear
+in place. Open thread shows that thread in Butler mode.
 
 ### Project lifecycle
 

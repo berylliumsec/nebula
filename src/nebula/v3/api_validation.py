@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .domain import (
+    ReportTemplate,
     ENTITY_MODELS,
     Advisory,
     AgentAttempt,
@@ -56,6 +57,7 @@ from .domain import (
     ToolCall,
     entity_engagement_id,
 )
+from . import report_workspace
 from .providers import provider_from_profile
 from .storage import ConflictError, NebulaStore, NotFoundError
 
@@ -242,11 +244,47 @@ class ApiEntityValidator:
             raise ApiEntityValidationError(
                 f"harness kind {entity.kind.value!r} is not provided"
             )
+        if isinstance(entity, Report):
+            self._strict_limits(entity)
+            (await self._validate_report_goals(entity, entity.goal_session_ids))
+            if entity.template_id is not None:
+                # Later edits rely on the snapshot alone, so a template can
+                # be removed without stranding the reports made from it.
+                (
+                    await self._referenced_entity(
+                        entity,
+                        field="template_id",
+                        target_model=ReportTemplate,
+                        target_id=entity.template_id,
+                        expected_engagement=entity.engagement_id,
+                    )
+                )
         (await self._validate(entity))
 
     async def validate_update(self, current: Entity, candidate: Entity) -> None:
         if type(current) is not type(candidate):
             raise ApiEntityValidationError("entity type cannot be changed")
+        if isinstance(current, Report) and isinstance(candidate, Report):
+            if (
+                current.template_id != candidate.template_id
+                or current.template_snapshot != candidate.template_snapshot
+            ):
+                raise ApiEntityValidationError(
+                    "a report keeps the template it was created with"
+                )
+            if current.proposed_edits != candidate.proposed_edits:
+                raise ApiEntityValidationError(
+                    "accept or reject proposed edits through their own route"
+                )
+            self._strict_limits(candidate)
+            # A goal chat deleted after it was linked must not block later
+            # edits, so only newly linked goals are checked.
+            added = [
+                session_id
+                for session_id in candidate.goal_session_ids
+                if session_id not in current.goal_session_ids
+            ]
+            (await self._validate_report_goals(candidate, added))
         if (
             isinstance(current, Engagement)
             and isinstance(candidate, Engagement)
@@ -347,6 +385,27 @@ class ApiEntityValidator:
                     values = raw if rule.many else [raw]
                     if target.id in values:
                         self._delete_conflict(target, candidate, rule.field)
+
+    @staticmethod
+    def _strict_limits(report: Report) -> None:
+        try:
+            report_workspace.check_strict_limits(report)
+        except ValueError as exc:
+            raise ApiEntityValidationError(str(exc)) from exc
+
+    async def _validate_report_goals(
+        self, report: Report, session_ids: list[str]
+    ) -> None:
+        for session_id in session_ids:
+            (
+                await self._referenced_entity(
+                    report,
+                    field="goal_session_ids",
+                    target_model=ChatSession,
+                    target_id=session_id,
+                    expected_engagement=report.engagement_id,
+                )
+            )
 
     async def _validate(self, entity: Entity) -> None:
         owner_id = entity_engagement_id(entity)
