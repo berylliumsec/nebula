@@ -232,6 +232,15 @@ async function installTruthfulCore(page: Page) {
         readings: {cpu: 0.12, memory: 0.34, load: 0.1, io: 0}, waiting: false,
         pressure_metric: null, reason: null, sample: {load_average_ratio: 0.1, host_io_pressure_ratio: 0},
         concurrency: {provider_limit: 60, background_limit: 58, active: 0, active_background: 0}};
+    } else if (path.endsWith("/butler/goal-models")) {
+      // Settings > Automation renders Butler goal models; Core always answers
+      // an object, and the catch-all array crashes the Settings workspace.
+      body = {default: null, stages: [], revision: 0, saved_at: null, applied_at: null, pending_apply: false,
+        environment_policy: false, next_check_at: null, stage_catalog: [], goals: [],
+        counts: {goals: 0, pinned: 0, off_model: 0}, template: "", template_in_butler_md: null, preview: ""};
+    } else if (path.endsWith("/butler/reviewer-models")) {
+      body = {default: null, stages: [], revision: 0, saved_at: null, source: "none", environment: null,
+        stage_catalog: [], recent: {last: null, stages: []}};
     } else if (path.includes("/memory-budgets/host-commands")) {
       body = {settings: {revision: 1, running_at_once: 8}, running_count: 0, running: [], queued: []};
     } else if (path.endsWith("/memory-budgets/jobs")) {
