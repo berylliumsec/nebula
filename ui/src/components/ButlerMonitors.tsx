@@ -86,7 +86,7 @@ function errorText(caught: unknown, fallback: string): string {
   return caught instanceof Error ? caught.message : fallback;
 }
 
-function requestKey(): string {
+export function requestKey(): string {
   return `monitor-${crypto.randomUUID()}`;
 }
 
@@ -240,6 +240,42 @@ function MonitorCreate({ api, sessionId, disabled, onClose, onSaved }: { api: Ap
     <div className={styles.actions}>
       <button type="button" className="button quiet" onClick={onClose}>Cancel</button>
       <button type="button" className="button primary" disabled={!choice || !instruction.trim() || saving || disabled} onClick={() => void save()}>{saving ? "Starting…" : "Start monitor"}</button>
+    </div>
+  </section>;
+}
+
+/** The goal card's monitor form: the goal is already chosen, so only the instruction and its end remain. */
+export function GoalMonitorForm({ goalTitle, onStart, onClose }: {
+  goalTitle: string;
+  onStart: (instruction: string, until: "done" | "target_ends") => Promise<void>;
+  onClose: () => void;
+}) {
+  const [instruction, setInstruction] = useState("");
+  const [until, setUntil] = useState<"done" | "target_ends">("done");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string>();
+  const start = async () => {
+    setSaving(true); setError(undefined);
+    try { await onStart(instruction.trim(), until); }
+    catch (caught) {
+      void logDiagnostic({ level: "error", eventCode: "interface.butler_monitors.goal_create_failed", message: "Core did not start a Butler monitor from a goal card.", outcome: "failure", stage: "monitor", retryable: true, exception: caught });
+      setError(errorText(caught, "Core did not start the monitor."));
+    } finally { setSaving(false); }
+  };
+  return <section className={styles.create} aria-label={`Monitor ${goalTitle}`}>
+    <div className={styles.createHeading}><strong>Monitor this goal</strong><button type="button" className="icon-button subtle" aria-label="Close monitor form" onClick={onClose}><X size={16} /></button></div>
+    <label className={styles.field}><span>What should Butler watch for, and do?</span>
+      <textarea autoFocus rows={3} maxLength={4000} value={instruction} placeholder="When it writes the report, open it for review and tell me what changed." onChange={(event) => setInstruction(event.target.value)} />
+    </label>
+    <div className={styles.segment} role="radiogroup" aria-label="When the monitor ends">
+      <label><input type="radio" name="goal-monitor-until" checked={until === "done"} onChange={() => setUntil("done")} /><span>Until done</span></label>
+      <label><input type="radio" name="goal-monitor-until" checked={until === "target_ends"} onChange={() => setUntil("target_ends")} /><span>Until the goal ends</span></label>
+    </div>
+    <small>Butler checks it each time the goal changes, in a Butler thread for this project.</small>
+    {error && <p className={styles.error} role="alert">{error}</p>}
+    <div className={styles.actions}>
+      <button type="button" className="button quiet" onClick={onClose}>Cancel</button>
+      <button type="button" className="button primary" disabled={!instruction.trim() || saving} onClick={() => void start()}>{saving ? "Starting…" : "Start monitor"}</button>
     </div>
   </section>;
 }
