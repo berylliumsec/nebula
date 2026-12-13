@@ -96,6 +96,10 @@ short when there is nothing new for the operator.
 ## Lifecycle
 
 - Thread archived or deleted: its monitors are cancelled.
+- Cancelled (by the operator or Butler): a check still queued for it is withdrawn,
+  so it cannot wake Butler again. A check another active monitor of the thread
+  also waits on stays queued; a check that has started finishes. A pass that
+  read the monitor before the stop withdraws the check it queued.
 - Goal deleted, or project archived: monitor ends `target_ended`.
 - Project hold: no wake starts (the queue already respects holds); the
   cursor keeps the activity for one wake after release.

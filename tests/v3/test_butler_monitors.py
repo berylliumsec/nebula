@@ -320,3 +320,49 @@ async def test_two_passes_over_the_same_state_queue_one_check(tmp_path):
     # A second worker that read the monitors before the first wake was saved.
     await other._tick_thread("butler", stale)
     assert len((await queue.get("butler")).items) == 1
+
+
+async def test_stopping_a_monitor_withdraws_its_queued_check(tmp_path):
+    store, monitors, queue, goal = await setup_monitors(tmp_path)
+    monitor = await monitors.create(
+        "butler", instruction="Send the report for review.", goal=goal.id,
+        request_key="stop-check",
+    )
+    await bump(store, goal.id, active_plan_index=1)
+    assert await monitors.tick() == 1
+    assert (await queue.get("butler")).items[0]["status"] == "queued"
+    # Butler (no queue service) stops it while the check waits behind a turn.
+    await ButlerMonitorService(store).cancel("butler", monitor.id)
+    item = (await queue.get("butler")).items[0]
+    assert item["status"] == "cancelled"
+    assert not item.get("dispatch_failed")
+    await bump(store, goal.id, active_plan_index=2)
+    assert await monitors.tick() == 0
+
+
+async def test_a_check_queued_by_a_pass_that_raced_a_stop_is_withdrawn(tmp_path):
+    store, monitors, queue, goal = await setup_monitors(tmp_path)
+    monitor = await monitors.create(
+        "butler", instruction="Watch it.", goal=goal.id, request_key="race-check",
+    )
+    await bump(store, goal.id, active_plan_index=1)
+    stale = await monitors.thread_monitors("butler")
+    # The operator stops it after the pass read it as active.
+    await monitors.cancel("butler", monitor.id)
+    assert await monitors._tick_thread("butler", stale) is False
+    assert [item["status"] for item in (await queue.get("butler")).items] == ["cancelled"]
+    assert (await store.get(ButlerMonitor, monitor.id)).pending_wake_key is None
+
+
+async def test_stopping_one_monitor_keeps_a_check_another_still_waits_on(tmp_path):
+    store, monitors, queue, goal = await setup_monitors(tmp_path)
+    first = await monitors.create(
+        "butler", instruction="Watch it.", goal=goal.id, request_key="shared-one",
+    )
+    await monitors.create(
+        "butler", instruction="Also watch it.", goal=goal.id, request_key="shared-two",
+    )
+    await bump(store, goal.id, active_plan_index=1)
+    assert await monitors.tick() == 1
+    await monitors.cancel("butler", first.id)
+    assert (await queue.get("butler")).items[0]["status"] == "queued"
