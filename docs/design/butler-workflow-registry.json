@@ -855,12 +855,16 @@
     },
     {
       "id": "report.export_bundle",
-      "entry_point": "Butler request or Reports: export the sensitive full-project bundle",
+      "entry_point": "Butler request or Reports: export the sensitive project bundle, follow its progress, cancel it, download it",
       "ui_calls": [
         "ui/src/components/NebulaControlAssistant.tsx::getProjectLifecycle",
-        "ui/src/state/bundleExports.ts::exportEngagementBundle"
+        "ui/src/state/bundleExports.ts::cancelEngagementExport",
+        "ui/src/state/bundleExports.ts::downloadEngagementExport",
+        "ui/src/state/bundleExports.ts::getEngagementExport",
+        "ui/src/state/bundleExports.ts::getLatestEngagementExport",
+        "ui/src/state/bundleExports.ts::startEngagementExport"
       ],
-      "core_owner": "Core engagement export service and project revision",
+      "core_owner": "Core engagement export jobs (bundle built by a helper process beside the project worker, restarted by the next owner after a handoff) and project revision",
       "butler": {
         "discover": "nebula.projects.detail",
         "read": "nebula.projects.detail",
@@ -868,7 +872,7 @@
       },
       "authority": "Interactive selected project and requesting-browser sensitive-export confirmation",
       "observed_result_test": "ui/tests/real-core.spec.ts::assistant upgrade Butler drafts, transforms, deletes, signs and exports a report on production LAN Core",
-      "result": "Browser receives a sensitive ZIP; Butler receives no bundle bytes",
+      "result": "Core saves an export job and builds the bundle in the background; the requesting browser follows it and downloads the sensitive ZIP with a streamed GET when ready; Butler receives no bundle bytes",
       "status": "supported"
     },
     {
@@ -6710,7 +6714,23 @@
       "count": 1
     },
     {
-      "key": "ui/src/state/bundleExports.ts::exportEngagementBundle",
+      "key": "ui/src/state/bundleExports.ts::cancelEngagementExport",
+      "count": 1
+    },
+    {
+      "key": "ui/src/state/bundleExports.ts::downloadEngagementExport",
+      "count": 2
+    },
+    {
+      "key": "ui/src/state/bundleExports.ts::getEngagementExport",
+      "count": 1
+    },
+    {
+      "key": "ui/src/state/bundleExports.ts::getLatestEngagementExport",
+      "count": 1
+    },
+    {
+      "key": "ui/src/state/bundleExports.ts::startEngagementExport",
       "count": 1
     },
     {

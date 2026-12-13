@@ -292,9 +292,9 @@ adequate real context window or reduce newly selected/requested context delibera
 
 ## migration-import-export | Upgrade, import, or export recovery
 
-Keywords: migration failed, migrate database, PostgreSQL, SQLite write contention, migrate-to-postgresql, import 2x failed, legacy import, external chroma, export failed, restore bundle, backup data, nebula zip
+Keywords: migration failed, migrate database, PostgreSQL, SQLite write contention, migrate-to-postgresql, import 2x failed, legacy import, external chroma, export failed, restore bundle, backup data, nebula zip, engagement bundle, bundle export, export progress, cancel export, download bundle, leave out artifact files, export disk space, worker stopped during export
 
-Sources: docs/postgresql-migration.md, docs/MIGRATING-2-TO-3.md, docs/NEBULA3.md#import-and-export, src/nebula/v3/importer.py, src/nebula/v3/exporter.py
+Sources: docs/postgresql-migration.md, docs/MIGRATING-2-TO-3.md, docs/NEBULA3.md#import-and-export, src/nebula/v3/importer.py, src/nebula/v3/exporter.py, src/nebula/v3/engagement_exports.py
 
 Before upgrading, quit the desktop, stop manually started Core processes, and back
 up the complete Nebula 3 application-data directory, including the database,
@@ -330,6 +330,19 @@ full application-data backup or restore mechanism. It can contain unredacted
 evidence, raw execution output, and raw results for selected human-terminal security
 tools; it also contains metadata-only terminal records. Do not promise a restore path
 that Nebula 3 does not provide.
+
+Export the bundle from Reports (**Export engagement bundle**) or ask Butler. Core
+builds it in the background and keeps the export through worker handoffs and
+restarts, starting it again on the project's next worker; you can leave the page,
+and Reports shows progress, a cancel control, and **Download bundle** with its size
+when it is ready. A small bundle downloads by itself. A large one downloads when you
+click Download; Chromium browsers then stream it to the file you choose. Bundles
+leave out internal telemetry (workspace provenance and harness quota observations),
+model request snapshots and export records. Tick **Leave out artifact files** in the
+confirmation to keep every record but not the stored files, which makes a large
+project's bundle much smaller. An export stops before the Core host's free disk
+falls below 5 GiB (`NEBULA_EXPORT_FREE_SPACE_FLOOR_BYTES`) and says how much was
+free. Each project keeps only its newest finished bundle on the Core host.
 
 ## mcp-servers | Add, import, or troubleshoot MCP servers
 
