@@ -20,8 +20,10 @@ describe("Report templates and the shared Reports workspace", () => {
     expect(butler?.id).toBe("butler-reports");
     expect(assistantDestinationPath(butler!)).toBe("/butler?section=reports");
     const reports = assistantDestination("reports")!;
+    expect(destinationToOpen("open preview report")?.id).toBe("reports");
+    expect(destinationToOpen("open the report preview")?.id).toBe("reports");
     expect(assistantDestinationPath(reports, "p1")).toBe("/projects/p1/reports");
-    for (const term of ["Link goals", "Ask Butler to change", "nebula.reports.goal_context", "nebula.reports.propose_edit", "Accept", "Readiness"]) {
+    for (const term of ["Link goals", "Ask Butler to change", "nebula.reports.goal_context", "nebula.reports.propose_edit", "Accept", "Readiness", "Preview", "saved revision"]) {
       expect((reports as { guide?: string }).guide ?? "").toContain(term);
     }
   });
