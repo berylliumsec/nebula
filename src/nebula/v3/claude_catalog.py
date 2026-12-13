@@ -30,27 +30,3 @@ CLAUDE_REASONING_EFFORTS = (
 # Core compares models for reviewer independence, so an alias must count as
 # the model it stands for: otherwise ``opus`` could review ``claude-opus-5-5``.
 CLAUDE_MODEL_ALIASES = {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5"}
-
-
-# Claude Code's own background, loop and scheduling tools. A harness session's
-# ``--tools`` list already leaves them out; they are also disallowed so a CLI
-# that ignores the list cannot start work that dies with the session. Nebula
-# monitors, schedules and queues own standing work.
-CLAUDE_BACKGROUND_TOOLS = frozenset(
-    {
-        "Monitor",
-        "ScheduleWakeup",
-        "CronCreate",
-        "CronDelete",
-        "CronList",
-        "RemoteTrigger",
-        "PushNotification",
-        "Workflow",
-        "TaskCreate",
-        "TaskGet",
-        "TaskList",
-        "TaskOutput",
-        "TaskStop",
-        "TaskUpdate",
-    }
-)

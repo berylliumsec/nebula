@@ -3178,7 +3178,7 @@ async def test_claude_sdk_strict_mcp_resume_permissions_and_partial_messages(
         assert set(options["mcp_servers"]) == {"workspace_server"}
         assert options["tools"] == []
         assert options["skills"] == []
-        assert set(options["disallowed_tools"]) - harness_module.CLAUDE_BACKGROUND_TOOLS == {
+        assert set(options["disallowed_tools"]) == {
             "Agent",
             "Bash",
             "Edit",
@@ -3409,13 +3409,7 @@ async def test_claude_host_execution_mode_keeps_native_project_tools(
             "NotebookEdit",
             "Bash",
         }.issubset(set(options["tools"]))
-        assert set(options["disallowed_tools"]) == {
-            "Agent",
-            "WebFetch",
-            "WebSearch",
-        } | harness_module.CLAUDE_BACKGROUND_TOOLS
-        # Claude Code's own background and scheduling tools never run in Nebula.
-        assert {"Monitor", "ScheduleWakeup", "CronCreate"} <= set(options["disallowed_tools"])
+        assert options["disallowed_tools"] == ["Agent", "WebFetch", "WebSearch"]
         assert options["enable_file_checkpointing"] is True
         assert (
             "Use vendor-native filesystem and shell tools" in options["system_prompt"]

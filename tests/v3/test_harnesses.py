@@ -3426,8 +3426,8 @@ async def test_butler_harness_has_scoped_capability_gateway_and_isolated_session
     standing = turn.metadata["standing_instructions"]["text"]
     assert "You are Butler, the second-in-command" in standing
     assert "nebula.capabilities.search" in standing
-    # Standing watches go to Nebula monitors, never the runtime's own background tools.
-    assert "nebula.monitors.create" in standing and "ends with the session" in standing
+    # A standing watch on a Nebula goal goes to a Nebula monitor.
+    assert "nebula.monitors.create" in standing
     assert turn.metadata["knowledge_access"] is False
     assert {
         item["name"]

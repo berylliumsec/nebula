@@ -135,9 +135,7 @@ the first thread. Monitors held in Butler's home project are not listed there.
 
 ## Runtime tools
 
-Butler's instructions name `nebula.monitors.targets` and `nebula.monitors.create`
-for standing watches and forbid a runtime's own background, loop or scheduling
-work, which ends with the session. Claude harness sessions already receive an
-explicit `--tools` list; Claude Code's background and scheduling tools
-(`Monitor`, `ScheduleWakeup`, `Cron*`, `Task*`, `Workflow`, `RemoteTrigger`,
-`PushNotification`) are also disallowed.
+Butler's provider and harness instructions name `nebula.monitors.targets` and
+`nebula.monitors.create` for watching a Nebula goal or project over time, so a
+request to "monitor" a goal starts a Nebula monitor that Core keeps across turns
+and restarts. Runtime tools are unchanged.

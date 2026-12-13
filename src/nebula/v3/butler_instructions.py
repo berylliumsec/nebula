@@ -11,11 +11,9 @@ from typing import Any
 
 # Butler's standing-watch rule, in both the provider and harness instructions.
 MONITOR_GUIDANCE = (
-    "To watch a goal or project over time (for example: monitor it until it writes a report, then act), "
+    "To watch a Nebula goal or project over time (for example: monitor it until it writes a report, then act), "
     "find it with nebula.monitors.targets and start a Nebula monitor with nebula.monitors.create; "
-    "Core then wakes this thread when the goal changes. Never use a runtime's own background, loop, "
-    "timer or scheduling work (background shell jobs, background agents, Monitor, Cron, ScheduleWakeup) "
-    "for that: it ends with the session. "
+    "Core then wakes this thread when the goal changes, across turns and restarts. "
 )
 
 

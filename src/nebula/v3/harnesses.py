@@ -321,7 +321,7 @@ CLAUDE_ACTIVITY_MINIMUM_VERSION = Version("0.2.118")
 # catalog call, and Settings and Butler accept only advertised models, so the
 # current exact Claude id is listed here: without it a new profile could pick
 # only the moving ``sonnet``/``opus`` aliases.
-from .claude_catalog import CLAUDE_ADVERTISED_MODELS, CLAUDE_BACKGROUND_TOOLS, CLAUDE_REASONING_EFFORTS  # noqa: E402
+from .claude_catalog import CLAUDE_ADVERTISED_MODELS, CLAUDE_REASONING_EFFORTS  # noqa: E402
 
 CODEX_ACTIVITY_MINIMUM_VERSION = Version("0.144.0")
 # Streamed activity fragments are capped and joined in their own module.
@@ -9765,7 +9765,7 @@ class ClaudeAgentSdkAdapter(HarnessAdapter):
             "enable_file_checkpointing": (
                 native_capabilities.workspace_access == HarnessWorkspaceAccess.WRITE
             ),
-            "disallowed_tools": sorted((_CLAUDE_NATIVE_TOOLS - set(native_tools)) | CLAUDE_BACKGROUND_TOOLS),
+            "disallowed_tools": sorted(_CLAUDE_NATIVE_TOOLS - set(native_tools)),
             # Unrestricted Host sessions run like the operator's own shell, as
             # Codex's danger-full-access does; every other session is sandboxed.
             "sandbox": {"enabled": False}
