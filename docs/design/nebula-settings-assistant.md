@@ -1478,6 +1478,32 @@ conversation. Reloading preserves the same case and investigation, and restartin
 Core reattaches to existing investigation turns rather than duplicating work.
 
 
+## Monitoring goals from a Butler thread
+
+A **monitor** keeps a standing instruction in one Butler thread, such as "watch
+this goal until it writes a report, then open it for review", "make sure this
+goal covers every region before it closes" or "keep me posted on this
+project". Start one with the eye button beside the Butler composer (**Monitor a
+goal**): pick a goal, or **Any goal in** a project, from the thread's project or
+its sub-projects, write what Butler should watch for and do, and choose **Until
+done** or **Until the goal ends** (**Until stopped** for a whole project). You
+can also just ask Butler in words; it finds the goal with
+`nebula.monitors.targets` and starts the monitor with `nebula.monitors.create`.
+
+Core then checks the watched goals and, whenever one changes (a goal turn, a
+check-in, a plan or status change), puts one **Monitor check** into the
+thread's follow-up queue. It is sent when Butler is free, even with no browser
+open, waits while the project is held, and shows in the conversation as a
+compact card rather than your message. Butler judges the instruction against
+the new activity, acts when it is met, and records `continue` or `done` with
+`nebula.monitors.resolve`. Activity that arrives while a check waits joins the
+next check. A monitor ends when Butler resolves it done, when its goal
+completes, is cancelled or deleted, or when you stop it. The **monitors** chip
+above the composer lists active monitors with their last note; its pencil edits
+the instruction and its stop button ends the monitor. Archiving or deleting the
+thread stops its monitors. Only Butler's own (Butler mode) threads can watch
+sub-projects; an older project Butler chat can watch only its own project.
+
 ## Projects paused for a Core update
 
 A Core update can hold a project (`ProjectHold`; see

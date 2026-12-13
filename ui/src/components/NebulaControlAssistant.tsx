@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent as ReactClipboardEvent, type CSSProperties, type ReactNode, type RefObject } from "react";
-import { ChevronDown, GripHorizontal, Image, LayoutDashboard, Minimize2, Send, Settings2, Square, Upload, X } from "lucide-react";
+import { ChevronDown, Eye, GripHorizontal, Image, LayoutDashboard, Minimize2, Send, Settings2, Square, Upload, X } from "lucide-react";
 import { Timestamp } from "./Timestamp";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -66,6 +66,7 @@ import { ButlerLiveWorkBlock, ButlerSavedWorkBlock, butlerAnswerText, butlerLive
 import { activityFromEvent, type ThreadActivity } from "../pages/butlerThreadActivity";
 import { useChatQueue } from "../pages/useChatQueue";
 import { ButlerQueue } from "./ButlerQueue";
+import { ButlerMonitorsBar, isMonitorWake, MonitorWakeCard } from "./ButlerMonitors";
 import { isSendNowShortcut, sendNowShortcutLabel } from "./composerShortcuts";
 import styles from "./NebulaControlAssistant.module.css";
 import { ButlerPanelBridgeContext, butlerModePath, type ButlerPanelEmbed } from "../state/ButlerPanelBridge";
@@ -122,6 +123,7 @@ const ButlerTranscript = memo(function ButlerTranscript({ messages, api, project
   const subagent = report && message.id ? subagentResults.get(message.id) : undefined;
   const openChat = (childSessionId: string) => { if (!projectId) return; onNavigate(`/projects/${encodeURIComponent(projectId)}/workbench?view=chat&session=${encodeURIComponent(childSessionId)}`); onHide(true); };
   const stamp = <Timestamp className={styles.messageTime} value={message.createdAt} />;
+  if (isMonitorWake(message)) return <div key={`${index}-${message.id ?? ""}`}>{stamp}<MonitorWakeCard message={message} /></div>;
   if (report) return <div key={`${index}-${message.id ?? ""}`} className={styles.answer}>{stamp}{subagent
     ? <ChatSubagentResultCard subagent={subagent} postedContent={message.content} onOpenConversation={openChat} />
     : <ChatSubagentPostedResult content={message.content} />}</div>;
@@ -166,6 +168,7 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
   const [destinationQuery, setDestinationQuery] = useState("");
   const [draft, setDraft] = useState("");
   const [pendingImages, setPendingImages] = useState<ChatContentBlock[]>([]);
+  const [creatingMonitor, setCreatingMonitor] = useState(false);
   const [uploadingImage, setUploadingImage] = useState(false);
   const [pendingLibraryAdd, setPendingLibraryAdd] = useState<Extract<SettingClientAction, {kind: "library_add"}>>();
   const [issuedStorageToken, setIssuedStorageToken] = useState<IssuedStorageToken>();
@@ -3100,10 +3103,12 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
       </div>
       {relinkingProject && <span role="status">Checking project folder in Core…</span>}
     </section>}
+    <ButlerMonitorsBar api={api} sessionId={sessionId} creating={creatingMonitor} onCreatingChange={setCreatingMonitor} disabled={coreState !== "online"} />
     {imageHelp && !imageInputSupported && <p id="butler-image-help" className={styles.imageStatus}>This Butler model cannot receive images. <button type="button" className="button quiet" onClick={() => void openImageRuntimeChoice()}>Open conversation to choose an image-capable model</button></p>}
     <form className={styles.composer} onSubmit={(event) => { event.preventDefault(); void send(input.current?.value ?? draft); }}>
       <input ref={imageInput} type="file" hidden multiple accept="image/png,image/jpeg,image/webp" aria-label="Choose images for Butler" onChange={(event) => { const files = [...(event.target.files ?? [])]; event.target.value = ""; void attachImageFiles(files); }} />
       <button className="icon-button subtle" type="button" aria-label="Attach image to Butler" title="Attach image to Butler" aria-describedby={imageHelp && !imageInputSupported ? "butler-image-help" : undefined} disabled={!api || !engagement || deviceBusy || loadingHistory || uploadingImage || !pendingReady} onClick={() => imageInputSupported ? imageInput.current?.click() : setImageHelp(true)}><Image size={18} /></button>
+      <button className="icon-button subtle" type="button" aria-label="Monitor a goal" title="Monitor a goal: Butler checks it as it changes" aria-expanded={creatingMonitor} disabled={!api || !sessionId || loadingHistory} onClick={() => setCreatingMonitor((value) => !value)}><Eye size={18} /></button>
       <textarea ref={input} aria-label="Ask Butler a question" value={draft} onChange={(event) => setDraft(event.target.value)} onPaste={pasteImages} onKeyDown={(event) => { if (isSendNowShortcut(event) && activeBusy && canStopActive) { event.preventDefault(); void send(event.currentTarget.value, true); } else if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send(event.currentTarget.value); } }} rows={2} maxLength={4000} placeholder={activeBusy ? (canStopActive ? `Queue a message, or ${sendNowShortcutLabel()} to send it now…` : "Queue a message for Butler…") : "Message Butler…"} disabled={deviceBusy || loadingHistory || !pendingReady} />
       {activeBusy && canStopActive && (draft.trim() || pendingImages.length > 0) && <button className={`button quiet ${styles.queueButton} ${styles.sendNowButton}`} type="button" aria-label="Send now" aria-keyshortcuts={sendNowShortcutLabel() === "⌘↵" ? "Meta+Enter" : "Control+Enter"} title={`Stop Butler’s response and send this now (${sendNowShortcutLabel()})`} disabled={deviceBusy || loadingHistory || uploadingImage || !pendingReady || !sessionId} onClick={() => void send(input.current?.value ?? draft, true)}><Send size={14} aria-hidden="true" /><span>Send now</span></button>}
       {activeBusy
