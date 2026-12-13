@@ -123,6 +123,18 @@ def linked_memory_helper_command() -> None:
     helper_main()
 
 
+@app.command(
+    "engagement-export-helper",
+    hidden=True,
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+)
+def engagement_export_helper_command(context: typer.Context) -> None:
+    """Build one engagement bundle for a project worker (internal)."""
+    from .engagement_export_helper import main as helper_main
+
+    helper_main(list(context.args))
+
+
 @app.command("report-pdf-helper", hidden=True)
 def report_pdf_helper_command() -> None:
     """Render one report PDF from stdin to stdout (internal)."""

@@ -67,6 +67,9 @@ _HANDLES = {
     "mission_service": ("_tasks", "_scheduled_tasks"),
     "execution_service": ("_tasks",),
     "report_render_service": ("_tasks",),
+    # A running bundle export pins its worker until it finishes; after a
+    # forced stop the next owner starts the export again (it only reads).
+    "engagement_export_service": ("_tasks",),
     "execution_ai_service": ("_tasks",),
     # A storage alert being dispatched: its source callback and incident chat.
     "storage_integrations": ("_dispatching",),
