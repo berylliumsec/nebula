@@ -30,7 +30,7 @@ export function useButlerPanelBridge(): ButlerPanelBridge | null {
 }
 
 /** Butler mode for a project, optionally on one of its sections. */
-export function butlerModePath(projectId: string | undefined, section?: "board" | "code" | "oversight" | "memory" | "settings"): string {
+export function butlerModePath(projectId: string | undefined, section?: "board" | "code" | "oversight" | "memory" | "settings" | "reports"): string {
   const params = new URLSearchParams();
   if (projectId) params.set("project", projectId);
   if (section && section !== "board") params.set("section", section);

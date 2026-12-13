@@ -1242,7 +1242,9 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
       && report.title === action.title && report.status === "draft"
       && report.executiveSummary === action.executiveSummary
       && JSON.stringify(report.findingIds) === JSON.stringify(action.findingIds)
-      && JSON.stringify(report.observationIds) === JSON.stringify(action.observationIds);
+      && JSON.stringify(report.observationIds) === JSON.stringify(action.observationIds)
+      && (report.templateId ?? undefined) === (action.templateId ?? undefined)
+      && JSON.stringify(report.goalSessionIds ?? []) === JSON.stringify(action.goalSessionIds ?? []);
     const currentReport = async (reportId: string, revision: number) => {
       const report = await api.getReport(reportId);
       if (!stillSelected() || report.engagementId !== action.projectId || report.revision !== revision) {
@@ -1262,7 +1264,9 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
         try {
           await createReport({engagementId: action.projectId, reportId: action.reportId,
             title: action.title, executiveSummary: action.executiveSummary,
-            findingIds: action.findingIds, observationIds: action.observationIds});
+            findingIds: action.findingIds, observationIds: action.observationIds,
+            ...(action.templateId ? {templateId: action.templateId} : {}),
+            ...(action.goalSessionIds?.length ? {goalSessionIds: action.goalSessionIds} : {})});
         } catch (caught) {
           createError = caught;
           // A lost response may follow a committed write. Read the fixed ID before retrying.
@@ -1339,6 +1343,8 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
           ...(action.executiveSummary !== undefined ? {executiveSummary: action.executiveSummary} : {}),
           ...(action.findingIds !== undefined ? {findingIds: action.findingIds} : {}),
           ...(action.observationIds !== undefined ? {observationIds: action.observationIds} : {}),
+          ...(action.goalSessionIds !== undefined ? {goalSessionIds: action.goalSessionIds} : {}),
+          ...(action.fieldValues !== undefined ? {fieldValues: action.fieldValues} : {}),
         });
       } catch {
         throw new Error("Core did not confirm the report edit. Read the exact report before asking Butler to retry; it may already be saved.");
@@ -1350,7 +1356,9 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
           || (action.status !== undefined && observed.status !== action.status)
           || (action.executiveSummary !== undefined && observed.executiveSummary !== action.executiveSummary)
           || (action.findingIds !== undefined && JSON.stringify(observed.findingIds) !== JSON.stringify(action.findingIds))
-          || (action.observationIds !== undefined && JSON.stringify(observed.observationIds) !== JSON.stringify(action.observationIds))) {
+          || (action.observationIds !== undefined && JSON.stringify(observed.observationIds) !== JSON.stringify(action.observationIds))
+          || (action.goalSessionIds !== undefined && JSON.stringify(observed.goalSessionIds) !== JSON.stringify(action.goalSessionIds))
+          || (action.fieldValues !== undefined && Object.entries(action.fieldValues).some(([key, value]) => JSON.stringify(observed.fieldValues?.[key]) !== JSON.stringify(value)))) {
         throw new Error("Core did not confirm the exact report edit. Read the report before asking Butler to retry.");
       }
       await retryResource("reports");

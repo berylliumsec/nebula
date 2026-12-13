@@ -10,7 +10,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { Clipboard, MessageSquarePlus, MessageSquareText, NotebookPen, Play } from "lucide-react";
+import { Clipboard, MessageSquarePlus, MessageSquareText, NotebookPen, Play, Sparkles } from "lucide-react";
 import styles from "./SelectionActionsProvider.module.css";
 import {
   copySelectionText,
@@ -24,6 +24,7 @@ import {
   type SelectionActionDraft,
 } from "./selectionActions";
 import { dialogObstacles, placeSelectionToolbar, type ToolbarPlacement } from "./toolbarPlacement";
+import { REPORT_SELECTION_EVENT, REPORT_SELECTION_KIND, type ReportSelectionRequest } from "./reportSelection";
 import { logCaughtDiagnostic } from "../../diagnostics";
 
 interface SelectionActionsContextValue {
@@ -225,6 +226,12 @@ export function SelectionActionsProvider({
         dismissSelectionElegantly();
         onRun(draft);
       }}><Play size={14} /> Run</button>}
+      {draft.source.kind === REPORT_SELECTION_KIND && draft.source.id && <button className={styles.action} type="button" onClick={() => {
+        dismissSelectionElegantly();
+        globalThis.dispatchEvent(new CustomEvent<ReportSelectionRequest>(REPORT_SELECTION_EVENT, {
+          detail: { sourceId: draft.source.id ?? "", text: draft.text, truncated: draft.truncated },
+        }));
+      }}><Sparkles size={14} /> Ask Butler to change</button>}
       <button className={styles.action} type="button" onClick={() => {
         dismissSelectionElegantly();
         onAsk(draft);

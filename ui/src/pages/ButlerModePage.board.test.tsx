@@ -451,7 +451,7 @@ describe("the All projects link", () => {
       expect(await screen.findByLabelText("Goal chat status across projects")).toHaveTextContent("1 need you");
       await userEvent.click(screen.getByRole("tab", { name: /More/ }));
       const sheet = screen.getByRole("dialog", { name: "More in Butler" });
-      expect(within(sheet).getAllByRole("button").map((button) => button.textContent)).toEqual(["All projects", "Code & files", "Memory", "Settings"]);
+      expect(within(sheet).getAllByRole("button").map((button) => button.textContent)).toEqual(["Code & files", "Oversight", "Memory", "Reports", "Settings", "All projects"]);
       expect(within(sheet).queryByRole("button", { name: "Open full Nebula" })).toBeNull();
       expect(screen.queryByRole("link", { name: "All projects" })).toBeNull();
       await userEvent.click(within(sheet).getByRole("button", { name: "All projects" }));
