@@ -5574,8 +5574,8 @@ export class ApiClient {
     this.notifyContinuity();
   }
 
-  private async resolveReceipt(response: Response, record: PendingRequest, signal?: AbortSignal | null): Promise<Response> {
-    const deadline = Date.now() + 120_000;
+  private async resolveReceipt(response: Response, record: PendingRequest, signal?: AbortSignal | null, waitMs = 120_000): Promise<Response> {
+    const deadline = Date.now() + waitMs;
     while (true) {
       const body = response.status === 202 || response.status === 409 ? await receiptBody(response) : undefined;
       await this.saveReceipt(record, response, body);
@@ -5754,7 +5754,7 @@ export class ApiClient {
     return { value, etag: response.headers.get("ETag") ?? undefined };
   }
 
-  private async send(path: string, init: RequestInit, acceptNotModified = false): Promise<Response> {
+  private async send(path: string, init: RequestInit, acceptNotModified = false, receiptWaitMs?: number): Promise<Response> {
     const headers = new Headers(init.headers);
     if (!headers.has("Accept")) headers.set("Accept", "application/json");
     if (init.body && !headers.has("Content-Type")) {
@@ -5781,7 +5781,7 @@ export class ApiClient {
           credentials: "same-origin",
         },
       );
-      if (pending) response = await this.resolveReceipt(response, pending, init.signal);
+      if (pending) response = await this.resolveReceipt(response, pending, init.signal, receiptWaitMs);
     } catch (error) {
       // A request the interface abandoned (view change, project switch, health
       // deadline) is a cancellation: Core was never shown to be unreachable.
@@ -5873,8 +5873,8 @@ export class ApiClient {
     }
   }
 
-  private async requestBlob(path: string, init: RequestInit): Promise<Blob> {
-    const response = await this.send(path, init);
+  private async requestBlob(path: string, init: RequestInit, receiptWaitMs?: number): Promise<Blob> {
+    const response = await this.send(path, init, false, receiptWaitMs);
     const result = await response.blob();
     await this.completeRequest(this.responseAttempts.get(response));
     return result;
@@ -8445,7 +8445,10 @@ export class ApiClient {
       Accept: "application/zip",
       "X-Nebula-Sensitive-Data-Acknowledged": "true",
     });
-    return this.requestBlob(`engagements/${encodeURIComponent(engagementId)}/export-bundle`, {method: "POST", headers, signal});
+    // A large project's bundle takes minutes to build. Core keeps building it
+    // after the first 202 receipt, so follow that receipt until Core answers
+    // (or the caller aborts) instead of abandoning a bundle still being made.
+    return this.requestBlob(`engagements/${encodeURIComponent(engagementId)}/export-bundle`, {method: "POST", headers, signal}, Number.POSITIVE_INFINITY);
   }
 
   listProviders(signal?: AbortSignal): Promise<Page<ProviderHealth>> {
