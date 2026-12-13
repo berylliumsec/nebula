@@ -3910,6 +3910,26 @@
       "observed_result_test": "tests/v3/test_settings_assistant_api.py::test_settings_api_reads_recent_chat_turn_timing",
       "result": "Core-derived timing summaries are observed, not synthesized",
       "status": "supported"
+    },
+    {
+      "id": "butler.monitors",
+      "entry_point": "Butler panel: Monitor a goal (eye button) beside the composer, the monitors chip and list above it, or asking Butler in words to watch a goal",
+      "ui_calls": [
+        "ui/src/components/ButlerMonitors.tsx::request::\"PATCH\" `${path}/${encodeURIComponent(monitor.id)}`",
+        "ui/src/components/ButlerMonitors.tsx::request::\"POST\" base",
+        "ui/src/components/ButlerMonitors.tsx::request::GET `${base}/targets`",
+        "ui/src/components/ButlerMonitors.tsx::request::GET path"
+      ],
+      "core_owner": "ButlerMonitorService (src/nebula/v3/butler_monitors.py): revisioned butler_monitors rows per Butler thread; Core's 15 s pass queues one wake per thread into its ChatQueue",
+      "butler": {
+        "discover": "nebula.capabilities.search; nebula.monitors.targets",
+        "read": "nebula.monitors.list",
+        "change": "nebula.monitors.create; nebula.monitors.cancel; nebula.monitors.resolve"
+      },
+      "authority": "Normal authenticated Core chat authorization on the Butler thread. Creates use a request key, edits and stops are revision-checked. Targets are limited to the thread's project and, for Butler home threads, its sub-projects. Wakes go through the thread's follow-up queue and wait while the project is held.",
+      "observed_result_test": "tests/v3/test_butler_monitors.py::test_butler_finds_and_starts_a_monitor_by_asking",
+      "result": "UI and Butler create, list and stop the same monitors; Core reports the saved monitor and each wake's settlement.",
+      "status": "supported"
     }
   ],
   "ui_api_calls": [
@@ -4315,6 +4335,22 @@
     },
     {
       "key": "ui/src/components/ButlerIssues.tsx::request::editing ? \"PUT\" : \"POST\" path",
+      "count": 1
+    },
+    {
+      "key": "ui/src/components/ButlerMonitors.tsx::request::\"PATCH\" `${path}/${encodeURIComponent(monitor.id)}`",
+      "count": 1
+    },
+    {
+      "key": "ui/src/components/ButlerMonitors.tsx::request::\"POST\" base",
+      "count": 1
+    },
+    {
+      "key": "ui/src/components/ButlerMonitors.tsx::request::GET `${base}/targets`",
+      "count": 1
+    },
+    {
+      "key": "ui/src/components/ButlerMonitors.tsx::request::GET path",
       "count": 1
     },
     {
