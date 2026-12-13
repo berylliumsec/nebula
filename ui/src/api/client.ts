@@ -164,6 +164,14 @@ import type {
   ReportNoteTransform,
   ReportRender,
   ReportSummary,
+  ReportFieldKind,
+  ReportFieldValue,
+  ReportLimitEnforcement,
+  ReportProposedEdit,
+  ReportReadinessItem,
+  ReportTemplate,
+  ReportTemplateOption,
+  ReportTemplateSpec,
   ReportUpdateRequest,
   RelationPredicate,
   ResourceKind,
@@ -871,7 +879,76 @@ interface WireReport extends WireEntity {
   executive_summary_provenance?: WireAIWritingProvenance | null;
   signed_off_by?: string | null;
   signed_off_at?: string | null;
+  template_id?: string | null;
+  template_snapshot?: WireReportTemplateSpec | null;
+  field_values?: Record<string, ReportFieldValue>;
+  sections?: Array<{ key: string; heading: string; body?: string }>;
+  goal_session_ids?: string[];
+  limit_enforcement?: ReportLimitEnforcement | null;
+  proposed_edits?: WireReportProposedEdit[];
   metadata?: JsonObject;
+}
+
+interface WireReportTemplateOption {
+  value: string;
+  label: string;
+  group?: string | null;
+}
+
+interface WireReportTemplateSpec {
+  format: "nebula-report-template/v1";
+  name: string;
+  version?: string;
+  description?: string;
+  fields?: Array<{
+    key: string;
+    label: string;
+    kind: ReportFieldKind;
+    required?: boolean;
+    min_length?: number | null;
+    max_length?: number | null;
+    options?: WireReportTemplateOption[];
+    options_by?: { field: string; map: Record<string, WireReportTemplateOption[]> } | null;
+    default?: string | null;
+    locked?: boolean;
+    help?: string;
+    portal_label?: string | null;
+    multiple?: boolean;
+    max_file_size_bytes?: number | null;
+    assembled_from_sections?: boolean;
+  }>;
+  sections?: Array<{
+    key: string;
+    heading: string;
+    guidance?: string;
+    required?: boolean;
+    max_length?: number | null;
+    scaffold?: string;
+    target_field?: string | null;
+  }>;
+  assembly?: Record<string, { sections: string[]; heading_style?: "plain" | "markdown"; separator?: string }>;
+  source?: Record<string, unknown>;
+  limit_enforcement?: ReportLimitEnforcement;
+}
+
+interface WireReportTemplate extends WireEntity {
+  revision: number;
+  engagement_id: string;
+  is_default?: boolean;
+  spec: WireReportTemplateSpec;
+}
+
+interface WireReportProposedEdit {
+  id: string;
+  section_key?: string | null;
+  field_key?: string | null;
+  original?: string;
+  proposed: string;
+  request?: string;
+  sources?: string[];
+  created_by?: string;
+  created_at: string;
+  base_revision: number;
 }
 
 interface WireAIWritingProvenance extends JsonObject {
@@ -2464,8 +2541,102 @@ function mapFinding(value: WireFinding): FindingSummary {
   };
 }
 
+function mapTemplateOption(value: WireReportTemplateOption): ReportTemplateOption {
+  return { value: value.value, label: value.label, ...(value.group ? { group: value.group } : {}) };
+}
+
+export function mapReportTemplateSpec(value: WireReportTemplateSpec): ReportTemplateSpec {
+  return {
+    format: value.format,
+    name: value.name,
+    version: value.version ?? "1",
+    description: value.description ?? "",
+    fields: (value.fields ?? []).map((field) => ({
+      key: field.key,
+      label: field.label,
+      kind: field.kind,
+      required: field.required ?? false,
+      minLength: field.min_length ?? undefined,
+      maxLength: field.max_length ?? undefined,
+      options: (field.options ?? []).map(mapTemplateOption),
+      optionsBy: field.options_by
+        ? {
+            field: field.options_by.field,
+            map: Object.fromEntries(
+              Object.entries(field.options_by.map).map(([key, options]) => [key, options.map(mapTemplateOption)]),
+            ),
+          }
+        : undefined,
+      default: field.default ?? undefined,
+      locked: field.locked ?? false,
+      help: field.help ?? "",
+      portalLabel: field.portal_label ?? undefined,
+      multiple: field.multiple ?? false,
+      maxFileSizeBytes: field.max_file_size_bytes ?? undefined,
+      assembledFromSections: field.assembled_from_sections ?? false,
+    })),
+    sections: (value.sections ?? []).map((section) => ({
+      key: section.key,
+      heading: section.heading,
+      guidance: section.guidance ?? "",
+      required: section.required ?? false,
+      maxLength: section.max_length ?? undefined,
+      scaffold: section.scaffold ?? "",
+      targetField: section.target_field ?? undefined,
+    })),
+    assembly: Object.fromEntries(
+      Object.entries(value.assembly ?? {}).map(([key, plan]) => [
+        key,
+        { sections: plan.sections, headingStyle: plan.heading_style ?? "plain", separator: plan.separator ?? "\n\n" },
+      ]),
+    ),
+    source: value.source ?? {},
+    limitEnforcement: value.limit_enforcement ?? "sign_off",
+  };
+}
+
+function mapReportTemplate(value: WireReportTemplate): ReportTemplate {
+  return {
+    id: value.id,
+    engagementId: value.engagement_id,
+    isDefault: value.is_default ?? false,
+    spec: mapReportTemplateSpec(value.spec),
+    rawSpec: value.spec as unknown as Record<string, unknown>,
+    createdAt: value.created_at,
+    updatedAt: value.updated_at,
+    revision: value.revision,
+  };
+}
+
+function mapReportProposedEdit(value: WireReportProposedEdit): ReportProposedEdit {
+  return {
+    id: value.id,
+    sectionKey: value.section_key ?? undefined,
+    fieldKey: value.field_key ?? undefined,
+    original: value.original ?? "",
+    proposed: value.proposed,
+    request: value.request ?? "",
+    sources: value.sources ?? [],
+    createdBy: value.created_by ?? "butler",
+    createdAt: value.created_at,
+    baseRevision: value.base_revision,
+  };
+}
+
 function mapReport(value: WireReport): ReportSummary {
   return {
+    templateId: value.template_id ?? undefined,
+    template: value.template_snapshot ? mapReportTemplateSpec(value.template_snapshot) : undefined,
+    fieldValues: value.field_values ?? {},
+    sections: (value.sections ?? []).map((section) => ({
+      key: section.key,
+      heading: section.heading,
+      body: section.body ?? "",
+    })),
+    goalSessionIds: value.goal_session_ids ?? [],
+    limitEnforcement: value.limit_enforcement ?? undefined,
+    proposedEdits: (value.proposed_edits ?? []).map(mapReportProposedEdit),
+    metadata: value.metadata ?? {},
     id: value.id,
     engagementId: value.engagement_id,
     title: value.title,
@@ -7930,6 +8101,8 @@ export class ApiClient {
           executive_summary: body.executiveSummary ?? "",
           finding_ids: body.findingIds ?? [],
           observation_ids: body.observationIds ?? [],
+          ...(body.templateId ? { template_id: body.templateId } : {}),
+          ...(body.goalSessionIds?.length ? { goal_session_ids: body.goalSessionIds } : {}),
         }),
       }).then(mapReport);
     }
@@ -7984,9 +8157,88 @@ export class ApiClient {
                   ? writingProvenanceBody(body.executiveSummaryProvenance)
                   : null,
               }),
+          ...(body.fieldValues === undefined ? {} : { field_values: body.fieldValues }),
+          ...(body.sections === undefined
+            ? {}
+            : { sections: body.sections.map((section) => ({ ...section })) }),
+          ...(body.goalSessionIds === undefined
+            ? {}
+            : { goal_session_ids: body.goalSessionIds }),
+          ...(body.limitEnforcement === undefined
+            ? {}
+            : { limit_enforcement: body.limitEnforcement }),
+          ...(body.metadata === undefined ? {} : { metadata: body.metadata as JsonObject }),
         },
       }),
     }).then(mapReport);
+  }
+
+  listReportTemplates(engagementId: string, signal?: AbortSignal): Promise<ReportTemplate[]> {
+    return this.listAll<WireReportTemplate>("report-templates", signal, engagementId).then(
+      (items) => items.map(mapReportTemplate),
+    );
+  }
+
+  /** Store an imported template; ``spec`` is the template JSON as written. */
+  createReportTemplate(engagementId: string, spec: Record<string, unknown>, isDefault = false): Promise<ReportTemplate> {
+    return this.request<WireReportTemplate>("report-templates", {
+      method: "POST",
+      body: JSON.stringify({ engagement_id: engagementId, is_default: isDefault, spec }),
+    }).then(mapReportTemplate);
+  }
+
+  updateReportTemplate(
+    id: string,
+    expectedRevision: number,
+    changes: { isDefault?: boolean; spec?: Record<string, unknown> },
+  ): Promise<ReportTemplate> {
+    return this.request<WireReportTemplate>(`report-templates/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify({
+        expected_revision: expectedRevision,
+        changes: {
+          ...(changes.isDefault === undefined ? {} : { is_default: changes.isDefault }),
+          ...(changes.spec === undefined ? {} : { spec: changes.spec }),
+        },
+      }),
+    }).then(mapReportTemplate);
+  }
+
+  deleteReportTemplate(id: string, expectedRevision: number): Promise<void> {
+    return this.request<void>(`report-templates/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+      headers: { "If-Match": String(expectedRevision) },
+    });
+  }
+
+  getReportReadiness(id: string, signal?: AbortSignal): Promise<{
+    revision: number;
+    items: ReportReadinessItem[];
+    assembled: Record<string, { text: string; length: number }>;
+  }> {
+    return this.request<{
+      revision: number;
+      items: ReportReadinessItem[];
+      assembled: Record<string, { text: string; length: number }>;
+    }>(`reports/${encodeURIComponent(id)}/readiness`, { signal });
+  }
+
+  resolveReportEdit(
+    reportId: string,
+    editId: string,
+    body: { accept: boolean; expectedRevision: number; proposed?: string },
+  ): Promise<ReportSummary> {
+    return this.request<WireReport>(
+      `reports/${encodeURIComponent(reportId)}/proposed-edits/${encodeURIComponent(editId)}/resolve`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          accept: body.accept,
+          expected_revision: body.expectedRevision,
+          ...(body.proposed === undefined ? {} : { proposed: body.proposed }),
+        }),
+      },
+    ).then(mapReport);
   }
 
   async deleteReportAtRevision(id: string, engagementId: string, expectedRevision: number): Promise<void> {
