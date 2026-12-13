@@ -458,7 +458,7 @@ textarea { border-radius: var(--radius-control); }
   border-radius: var(--radius-dialog);
   box-shadow: var(--shadow-overlay);
 }
-body .dialog-backdrop > .modal-surface.modal-surface:not(.terminal-screenshot-dialog):not(.host-folder-dialog) {
+body .dialog-backdrop > .modal-surface.modal-surface:not(.terminal-screenshot-dialog):not(.host-folder-dialog):not(.report-preview-dialog) {
   width: min(var(--dialog-track), calc(100vw - 32px));
 }
 body .dialog-backdrop > .modal-surface.modal-surface:is(.approval-review-dialog, .execution-review-dialog, .complex-dialog) {

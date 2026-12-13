@@ -110,6 +110,45 @@ describe("report editor", () => {
     expect(workspace.deleteReport).not.toHaveBeenCalled();
   });
 
+  it("previews the saved revision's rendered PDF in a dialog and keeps unsaved edits out of it", async () => {
+    const pdf = new Blob(["%PDF-1.7"], {type: "application/pdf"});
+    const api = {
+      renderReport: vi.fn().mockResolvedValue({id: "render-1", status: "completed", warnings: []}),
+      getReportRender: vi.fn(),
+      downloadReportPdf: vi.fn().mockResolvedValue(pdf),
+    };
+    workspace.api = api;
+    workspace.reports = [report("report-1", "Perimeter assessment", {revision: 3})];
+    // Stands in for the blob: URL; jsdom gives blob: and about:blank frames an
+    // opaque origin, which breaks the shared localStorage cleanup.
+    const createUrl = vi.fn(() => "http://localhost:3000/preview-1.pdf");
+    const revokeUrl = vi.fn();
+    const original = {create: URL.createObjectURL, revoke: URL.revokeObjectURL};
+    URL.createObjectURL = createUrl;
+    URL.revokeObjectURL = revokeUrl;
+    const user = userEvent.setup();
+    renderReports("/projects/project-1/reports/report-1");
+
+    await user.click(screen.getByRole("button", {name: "Preview"}));
+    const dialog = await screen.findByRole("dialog", {name: "Perimeter assessment"});
+    expect(api.renderReport).toHaveBeenCalledWith("report-1", 3);
+    expect(within(dialog).getByText(/Saved revision 3/)).toBeInTheDocument();
+    expect(within(dialog).getByTitle("PDF preview of Perimeter assessment, revision 3")).toHaveAttribute("src", "http://localhost:3000/preview-1.pdf");
+    expect(within(dialog).getByRole("link", {name: /Download PDF/})).toHaveAttribute("download", "Perimeter-assessment.pdf");
+    expect(createUrl).toHaveBeenCalledWith(pdf);
+
+    await user.click(within(dialog).getByRole("button", {name: "Close report preview"}));
+    expect(screen.queryByRole("dialog", {name: "Perimeter assessment"})).not.toBeInTheDocument();
+    expect(revokeUrl).toHaveBeenCalledWith("http://localhost:3000/preview-1.pdf");
+
+    await user.type(screen.getByRole("textbox", {name: "Report title"}), " v2");
+    expect(screen.getByRole("button", {name: "Preview"})).toBeDisabled();
+    expect(screen.getByRole("button", {name: "Preview"})).toHaveAttribute("title", "Save the report before previewing");
+    expect(api.renderReport).toHaveBeenCalledTimes(1);
+    URL.createObjectURL = original.create;
+    URL.revokeObjectURL = original.revoke;
+  });
+
   it("opens Butler's exact review revision for operator attestation and refuses stale links", async () => {
     workspace.reports = [report("report-1", "Perimeter assessment", {status: "review", revision: 3})];
     renderReports("/projects/project-1/reports/report-1?butler_signoff=3");

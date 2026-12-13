@@ -2199,7 +2199,7 @@ button.harness-status-summary:focus-visible { outline: 2px solid var(--focus); o
 .palette-results small, .command-palette footer { font-size: 11px; }
 
 .modal-surface { overflow: hidden; }
-.modal-surface:not(.approval-review-dialog):not(.execution-review-dialog):not(.terminal-screenshot-dialog):not(.host-folder-dialog) { width: min(480px, calc(100vw - 32px)); }
+.modal-surface:not(.approval-review-dialog):not(.execution-review-dialog):not(.terminal-screenshot-dialog):not(.host-folder-dialog):not(.report-preview-dialog) { width: min(480px, calc(100vw - 32px)); }
 .modal-surface.host-folder-dialog {
   display: grid;
   width: min(680px, calc(100vw - 32px));

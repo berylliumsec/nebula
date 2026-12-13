@@ -201,6 +201,20 @@
 .report-review li small { margin-top: 2px; color: var(--muted); font-size: 11px; }
 .export-actions { display: grid; gap: 6px; padding: 13px; }
 .export-actions > .button { min-height: var(--touch-target); }
+.export-pdf-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); gap: 6px; }
+.export-pdf-row > .button { min-height: var(--touch-target); justify-content: center; white-space: nowrap; }
+.report-preview-dialog.modal-surface { width: min(960px, calc(100vw - 32px)); height: calc(100dvh - 64px); max-height: none; display: flex; flex-direction: column; border-radius: var(--radius-dialog, 12px); }
+.report-preview-dialog > header { display: flex; align-items: center; gap: 10px; padding: 12px 14px 12px 20px; border-bottom: 1px solid var(--border); }
+.report-preview-dialog > header > div { flex: 1; min-width: 0; }
+.report-preview-dialog > header small { color: var(--muted); font-size: 11px; }
+.report-preview-dialog > header h2 { margin: 2px 0 0; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.report-preview-frame { flex: 1; width: 100%; min-height: 0; border: 0; background: var(--canvas); }
+@media (max-width: 760px) {
+  .report-preview-dialog.modal-surface { width: calc(100vw - 16px); height: calc(100dvh - 16px); }
+  .report-preview-dialog > header { flex-wrap: wrap; justify-content: flex-end; padding-left: 14px; row-gap: 8px; }
+  .report-preview-dialog > header > div { flex-basis: 100%; }
+  .report-preview-dialog > header .button { padding-inline: 10px; }
+}
 .export-formats { padding: 0 10px 12px; text-align: center; }
 
 /* Settings and providers */
