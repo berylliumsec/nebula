@@ -91,6 +91,13 @@ describe("the floating Project Snapshot", () => {
     expect(document.querySelector(".project-snapshot-launcher")).toHaveClass("opener-layer");
   });
 
+  it("marks selections for Butler only when Butler opens it, since the portal leaves Butler's marked page", () => {
+    const { rerender, props } = panel();
+    expect(screen.getByRole("dialog", { name: "Project Snapshot" })).not.toHaveAttribute("data-selection-recipient");
+    rerender(<MemoryRouter><ProjectSnapshotPanel {...props} selectionRecipient="butler" /></MemoryRouter>);
+    expect(screen.getByRole("dialog", { name: "Project Snapshot" })).toHaveAttribute("data-selection-recipient", "butler");
+  });
+
   it("leads with Work's saved current progress and keeps dashboard totals below", async () => {
     panel();
     const dialog = screen.getByRole("dialog", { name: "Project Snapshot" });

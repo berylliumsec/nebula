@@ -2232,6 +2232,7 @@ export function ButlerModePage() {
     {snapshot && <Suspense fallback={null}><ProjectSnapshotPanel key={`${snapshot.projectId}:${snapshot.sessionId}`} projectId={snapshot.projectId} projectName={snapshot.projectName} sessionId={snapshot.sessionId}
       showStageNotes
       layerClassName={styles.snapshotLayer}
+      selectionRecipient="butler"
       minimized={snapshot.minimized}
       onMinimize={() => setSnapshot((current) => current && { ...current, minimized: true })}
       onRestore={() => setSnapshot((current) => current && { ...current, minimized: false })}

@@ -111,6 +111,9 @@ export interface ProjectSnapshotPanelProps {
   showStageNotes?: boolean;
   /** Stacking class for openers whose own surface sits above the page layer (Butler mode). */
   layerClassName?: string;
+  /** Who "Add context to chat" on a selection inside the snapshot should reach. The panel is portalled out of
+   * its opener's DOM, so the opener's own `data-selection-recipient` marker cannot be found from inside it. */
+  selectionRecipient?: "butler";
   minimized: boolean;
   onMinimize: () => void;
   onRestore: () => void;
@@ -167,7 +170,7 @@ export function ProjectSnapshotPanel(props: ProjectSnapshotPanelProps) {
 }
 
 function FloatingProjectSnapshot({
-  projectId, projectName, sessionId, showStageNotes, layerClassName, onMinimize, onClose, onAsk, rect, onRect, sheet,
+  projectId, projectName, sessionId, showStageNotes, layerClassName, selectionRecipient, onMinimize, onClose, onAsk, rect, onRect, sheet,
 }: ProjectSnapshotPanelProps & {
   rect: ProjectSnapshotRect;
   onRect: (rect: ProjectSnapshotRect) => void;
@@ -314,6 +317,7 @@ function FloatingProjectSnapshot({
     className={`project-snapshot-panel${sheet ? " sheet" : ""}${layerClassName ? ` ${layerClassName}` : ""}`}
     role="dialog"
     aria-labelledby={titleId}
+    data-selection-recipient={selectionRecipient}
     tabIndex={-1}
     style={sheet ? undefined : { left: rect.x, top: rect.y, width: rect.width, height: rect.height }}
     onKeyDown={(event) => {
