@@ -1299,7 +1299,7 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
       }
       const approved = await confirm({
         title: `Export ${before.name}'s sensitive bundle?`,
-        message: "The bundle contains unredacted evidence, raw execution output, retained selected-tool terminal results, metadata-only terminal records, already-rendered report PDFs and audit records. Scratch workspace files are excluded. Store and share it as sensitive data. A large project can take several minutes.",
+        message: "The bundle contains unredacted evidence, raw execution output, retained selected-tool terminal results, metadata-only terminal records, already-rendered report PDFs, artifact files and audit records. Scratch workspace files, internal telemetry and model request snapshots are left out. Store and share it as sensitive data. Core builds it in the background; a large project can take a long time.",
         confirmLabel: "Export bundle", tone: "danger",
       });
       if (!approved) return `${before.name}'s bundle was not exported. No download started.`;
@@ -1309,8 +1309,10 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
       }
       // The bundle is of the project confirmed above; switching projects while
       // it builds does not change what it contains, so the download still runs.
-      await startBundleExport(api, action.projectId, ready.name);
-      return `Started ${ready.name}'s sensitive bundle download on this device.`;
+      const job = await startBundleExport(api, action.projectId, ready.name);
+      return job.status === "ready"
+        ? `${ready.name}'s sensitive bundle is ready; Reports offers its download on this device.`
+        : `Core started ${ready.name}'s sensitive bundle export (${job.id}). It keeps running if you leave this page; Reports shows its progress, and it downloads on this device when ready.`;
     }
     const report = await currentReport(action.reportId, action.expectedRevision);
     if (action.kind === "report_delete") {

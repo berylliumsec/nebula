@@ -12,7 +12,7 @@ import { useLocation, useNavigate } from "react-router-dom";
 import { ResourceRelationsPanel } from "../ResourceRelationsPanel";
 import { TemplateReportEditor } from "./TemplateReportEditor";
 import { ReportPdfPreview } from "./ReportPdfPreview";
-import { startBundleExport, useBundleExport } from "../../state/bundleExports";
+import { cancelBundleExport, downloadBundleExport, startBundleExport, useBundleExport, type BundleExportState } from "../../state/bundleExports";
 
 const discardPrompt = {
   title: "Discard unsaved changes?",
@@ -99,8 +99,7 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
   const [preview, setPreview] = useState<{ reportId: string; revision: number; title: string; pdf: Blob }>();
   // The export is app-owned, so leaving this page neither cancels it nor
   // loses its result; coming back shows it running or how it ended.
-  const bundleExport = useBundleExport(engagement?.id);
-  const bundleSaving = bundleExport?.status === "exporting";
+  const bundleExport = useBundleExport(engagement?.id, { api, projectName: engagement?.name });
   const [signoffOpen, setSignoffOpen] = useState(false);
   const [signoffName, setSignoffName] = useState("");
   const [attestation, setAttestation] = useState("I reviewed this report and approve it as the final record.");
@@ -352,19 +351,34 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
 
   const exportBundle = async () => {
     if (!api || !engagement) return;
+    let withoutFiles = false;
     const approved = await confirm({
       title: "Export sensitive engagement bundle?",
-      message: "The bundle contains unredacted evidence, raw execution output, retained results from selected terminal security tools, metadata-only terminal records, already-rendered report PDFs, and audit records. Store and share it as sensitive data. Scratch workspace files are excluded unless promoted. A large project can take several minutes; you can leave this page while it builds.",
+      message: "The bundle contains unredacted evidence, raw execution output, retained results from selected terminal security tools, metadata-only terminal records, already-rendered report PDFs, artifact files and audit records. Store and share it as sensitive data. Scratch workspace files, internal telemetry and model request snapshots are left out. Core builds it in the background; a large project can take a long time, and you can leave this page.",
       confirmLabel: "Export bundle",
       tone: "danger",
+      remember: {
+        label: "Leave out artifact files",
+        hint: "Keeps every record, including artifact records, but not the stored files. Much smaller for large projects.",
+        onConfirm: (value) => { withoutFiles = value; },
+      },
     });
     if (!approved) return;
     setError(undefined);
     try {
-      await startBundleExport(api, engagement.id, engagement.name);
+      await startBundleExport(api, engagement.id, engagement.name, { includeArtifactFiles: !withoutFiles });
     } catch (bundleError) {
       // The error stays on the export, shown beside its button.
       void logCaughtDiagnostic("interface.reports_page.caught_failure_04", "A handled interface operation failed.", bundleError, "reports_page");
+    }
+  };
+
+  const bundleAction = async (action: () => Promise<void>) => {
+    try {
+      await action();
+    } catch (bundleError) {
+      // The error stays on the export, shown beside its button.
+      void logCaughtDiagnostic("interface.reports_page.bundle_action_failed", "A bundle export action failed.", bundleError, "reports_page");
     }
   };
 
@@ -431,7 +445,7 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
     }
   };
 
-  const exportActions = selected ? <div className="export-actions">{selected.status === "review" && <button className="button primary full" type="button" disabled={dirty || signing} title={dirty ? "Save the report before sign-off" : undefined} onClick={openSignoff}><BadgeCheck size={15} /> Sign off final report</button>}<div className="export-pdf-row"><button className="button secondary" type="button" disabled={dirty || !api || pdfState !== "idle"} title={dirty ? "Save the report before previewing" : `Preview saved revision ${selected.revision}`} onClick={() => void previewPdf()}>{pdfState !== "idle" && pdfPurpose === "preview" ? <LoaderCircle className="spin" size={15} /> : <Eye size={15} />} {pdfState !== "idle" && pdfPurpose === "preview" ? "Rendering…" : "Preview"}</button><button className={`button ${selected.status === "review" ? "secondary" : "primary"}`} type="button" disabled={dirty || !api || pdfState !== "idle"} title={dirty ? "Save the report before exporting" : undefined} onClick={() => void exportPdf()}>{pdfState !== "idle" && pdfPurpose === "export" ? <LoaderCircle className="spin" size={15} /> : <Download size={15} />} {pdfState === "idle" || pdfPurpose !== "export" ? "Export PDF" : pdfState === "downloading" ? "Downloading…" : "Rendering PDF…"}</button></div><button className="button secondary full" type="button" disabled={!api || !engagement || bundleSaving} onClick={() => void exportBundle()}>{bundleSaving ? <LoaderCircle className="spin" size={15} /> : <Archive size={15} />} {bundleSaving ? "Exporting…" : "Export engagement bundle"}</button>{bundleExport?.status === "failed" && <DiagnosticErrorNotice error={bundleExport.error} fallback="Could not export the engagement bundle." compact />}<p className="provider-dialog-note">The .nebula.zip bundle is a portable sensitive export, not a backup. It includes unredacted evidence, retained selected-tool terminal results, and metadata-only terminal records; scratch workspace files are excluded.</p>{!readOnly && <button className="button quiet full" type="button" disabled={!api || dirty || saving || deleting} title={dirty ? "Save or discard edits before deleting" : undefined} onClick={() => void remove()}>{deleting ? <LoaderCircle className="spin" size={15} /> : <Trash2 size={15} />} {deleting ? "Deleting…" : "Delete report"}</button>}</div> : null;
+  const exportActions = selected ? <div className="export-actions">{selected.status === "review" && <button className="button primary full" type="button" disabled={dirty || signing} title={dirty ? "Save the report before sign-off" : undefined} onClick={openSignoff}><BadgeCheck size={15} /> Sign off final report</button>}<div className="export-pdf-row"><button className="button secondary" type="button" disabled={dirty || !api || pdfState !== "idle"} title={dirty ? "Save the report before previewing" : `Preview saved revision ${selected.revision}`} onClick={() => void previewPdf()}>{pdfState !== "idle" && pdfPurpose === "preview" ? <LoaderCircle className="spin" size={15} /> : <Eye size={15} />} {pdfState !== "idle" && pdfPurpose === "preview" ? "Rendering…" : "Preview"}</button><button className={`button ${selected.status === "review" ? "secondary" : "primary"}`} type="button" disabled={dirty || !api || pdfState !== "idle"} title={dirty ? "Save the report before exporting" : undefined} onClick={() => void exportPdf()}>{pdfState !== "idle" && pdfPurpose === "export" ? <LoaderCircle className="spin" size={15} /> : <Download size={15} />} {pdfState === "idle" || pdfPurpose !== "export" ? "Export PDF" : pdfState === "downloading" ? "Downloading…" : "Rendering PDF…"}</button></div><BundleExportControls state={bundleExport} disabled={!api || !engagement} onExport={() => void exportBundle()} onCancel={() => api && engagement && void bundleAction(() => cancelBundleExport(api, engagement.id))} onDownload={() => api && engagement && void bundleAction(() => downloadBundleExport(api, engagement.id, engagement.name))} />{bundleExport?.status === "failed" && <DiagnosticErrorNotice error={bundleExport.error} fallback="Could not export the engagement bundle." compact />}<p className="provider-dialog-note">The .nebula.zip bundle is a portable sensitive export, not a backup. It includes unredacted evidence, retained selected-tool terminal results, and metadata-only terminal records; scratch workspace files, internal telemetry and model request snapshots are left out.</p>{!readOnly && <button className="button quiet full" type="button" disabled={!api || dirty || saving || deleting} title={dirty ? "Save or discard edits before deleting" : undefined} onClick={() => void remove()}>{deleting ? <LoaderCircle className="spin" size={15} /> : <Trash2 size={15} />} {deleting ? "Deleting…" : "Delete report"}</button>}</div> : null;
 
   return (
     <div className={embedded ? "reports-page reports-embedded" : "page reports-page"}>
@@ -528,4 +542,39 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
       />}
     </div>
   );
+}
+
+function formatBundleSize(bytes: number): string {
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+/** Export, progress, cancel and download for the project's bundle. */
+function BundleExportControls({ state, disabled, onExport, onCancel, onDownload }: {
+  state: BundleExportState | undefined;
+  disabled: boolean;
+  onExport: () => void;
+  onCancel: () => void;
+  onDownload: () => void;
+}) {
+  if (state?.status === "exporting") {
+    const job = state.job;
+    const progress = !job ? "Starting…"
+      : job.phase === "files" && job.filesTotal ? `Adding files ${job.filesWritten.toLocaleString()} of ${job.filesTotal.toLocaleString()}`
+      : job.recordsWritten ? `${job.recordsWritten.toLocaleString()} records written`
+      : job.status === "queued" ? "Queued…" : "Reading records…";
+    return <div className="bundle-export-progress" role="status">
+      <button className="button secondary full" type="button" disabled><LoaderCircle className="spin" size={15} /> Exporting… {progress}</button>
+      {job && <button className="icon-button subtle" type="button" aria-label="Cancel bundle export" title="Cancel export" onClick={onCancel}><X size={15} /></button>}
+    </div>;
+  }
+  if (state?.status === "ready") {
+    const size = state.job.sizeBytes !== undefined ? ` · ${formatBundleSize(state.job.sizeBytes)}` : "";
+    return <div className="bundle-export-progress">
+      <button className="button secondary full" type="button" disabled={disabled || state.downloading} onClick={onDownload}>{state.downloading ? <LoaderCircle className="spin" size={15} /> : <Download size={15} />} {state.downloading ? "Downloading bundle…" : `Download bundle${size}`}</button>
+      <button className="icon-button subtle" type="button" aria-label="Export a new bundle" title="Export a new bundle" disabled={disabled || state.downloading} onClick={onExport}><RotateCcw size={15} /></button>
+    </div>;
+  }
+  return <button className="button secondary full" type="button" disabled={disabled} onClick={onExport}><Archive size={15} /> Export engagement bundle</button>;
 }

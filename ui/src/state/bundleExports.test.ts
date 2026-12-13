@@ -1,37 +1,89 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, renderHook } from "@testing-library/react";
-import { startBundleExport, useBundleExport } from "./bundleExports";
+import type { EngagementExport } from "../api/types";
+import {
+  POLL_MS,
+  resetBundleExportsForTest,
+  startBundleExport,
+  useBundleExport,
+} from "./bundleExports";
 
-afterEach(() => { vi.restoreAllMocks(); });
+function job(overrides: Partial<EngagementExport> = {}): EngagementExport {
+  return {
+    id: "export-1",
+    engagementId: "project",
+    status: "exporting",
+    includeArtifactFiles: true,
+    attempts: 1,
+    recordsWritten: 0,
+    filesWritten: 0,
+    excludedEntityKinds: [],
+    revision: 1,
+    ...overrides,
+  };
+}
 
-describe("bundle exports outlive the page that started them", () => {
-  it("downloads after the starting page is gone and shows a later page it is running", async () => {
-    let finish!: (bundle: Blob) => void;
-    const api = { exportEngagementBundle: vi.fn(() => new Promise<Blob>((resolve) => { finish = resolve; })) };
+function exportApi(reads: EngagementExport[]) {
+  return {
+    startEngagementExport: vi.fn(async () => job({ status: "queued" })),
+    getEngagementExport: vi.fn(async () => reads.shift() ?? job({ status: "ready", sizeBytes: 2 })),
+    getLatestEngagementExport: vi.fn(async () => undefined),
+    cancelEngagementExport: vi.fn(async () => job({ status: "cancelled" })),
+    downloadEngagementExport: vi.fn(async () => ({ body: null, blob: async () => new Blob(["PK"]) }) as unknown as Response),
+  };
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  resetBundleExportsForTest();
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+describe("bundle exports are Core jobs the app follows", () => {
+  it("follows the saved export past the starting page and downloads it when ready", async () => {
+    const api = exportApi([job({ recordsWritten: 1200 })]);
     const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
     URL.createObjectURL = vi.fn(() => "blob:bundle");
     URL.revokeObjectURL = vi.fn();
 
     const started = renderHook(() => useBundleExport("project"));
-    let task!: Promise<void>;
-    act(() => { task = startBundleExport(api, "project", "Apple Bug Bounty"); });
+    await act(async () => { await startBundleExport(api, "project", "Apple Bug Bounty", { includeArtifactFiles: false }); });
+    expect(api.startEngagementExport).toHaveBeenCalledWith("project", { includeArtifactFiles: false });
     started.unmount();
 
     const returned = renderHook(() => useBundleExport("project"));
-    expect(returned.result.current).toEqual({ status: "exporting" });
-    // A second click joins the running export instead of building another.
-    void startBundleExport(api, "project", "Apple Bug Bounty");
-    expect(api.exportEngagementBundle).toHaveBeenCalledTimes(1);
+    expect(returned.result.current).toMatchObject({ status: "exporting", job: { status: "queued" } });
 
-    await act(async () => { finish(new Blob(["PK"])); await task; });
-    expect(click).toHaveBeenCalledTimes(1);
-    expect(returned.result.current).toBeUndefined();
+    await act(async () => { await vi.advanceTimersByTimeAsync(POLL_MS); });
+    expect(returned.result.current).toMatchObject({ status: "exporting", job: { recordsWritten: 1200 } });
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(POLL_MS); });
+    expect(api.downloadEngagementExport).toHaveBeenCalledWith("project", "export-1");
+    await act(async () => { await vi.waitFor(() => expect(click).toHaveBeenCalledTimes(1)); });
+    expect(returned.result.current).toEqual({ status: "ready", job: expect.objectContaining({ status: "ready" }) });
   });
 
-  it("keeps the failure for the Reports page to show", async () => {
-    const api = { exportEngagementBundle: vi.fn(async () => { throw new Error("Core could not build the bundle"); }) };
-    await act(async () => { await startBundleExport(api, "failing", "Project").catch(() => {}); });
-    const { result } = renderHook(() => useBundleExport("failing"));
-    expect(result.current).toEqual({ status: "failed", error: "Core could not build the bundle" });
+  it("keeps following through a Core outage instead of failing the export", async () => {
+    const api = exportApi([]);
+    api.getEngagementExport
+      .mockRejectedValueOnce(new Error("Core is reconnecting"))
+      .mockResolvedValueOnce(job({ status: "failed", errorDetail: "The Core host is running out of disk space" }));
+    const { result } = renderHook(() => useBundleExport("project"));
+    await act(async () => { await startBundleExport(api, "project", "Project"); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(POLL_MS * 2); });
+    expect(result.current).toMatchObject({ status: "failed", error: "The Core host is running out of disk space" });
+  });
+
+  it("shows a running export to a page opened after a reload", async () => {
+    const api = exportApi([job({ status: "exporting", recordsWritten: 5 })]);
+    api.getLatestEngagementExport.mockResolvedValueOnce(job({ status: "exporting" }));
+    const { result } = renderHook(() => useBundleExport("project", { api, projectName: "Project" }));
+    await act(async () => { await Promise.resolve(); });
+    expect(result.current).toMatchObject({ status: "exporting", job: { id: "export-1" } });
+    expect(api.startEngagementExport).not.toHaveBeenCalled();
   });
 });
