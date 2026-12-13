@@ -836,6 +836,8 @@ async def test_provider_butler_turn_reads_scoped_memory_without_foreign_source(
     # instructions every turn's cached prefix begins with stay unchanged.
     instructions = prepared.model_request.instructions
     assert "Butler recollections" not in instructions
+    # A standing watch is a Nebula monitor, not the runtime's own background work.
+    assert "nebula.monitors.create" in instructions
     recalled = str(prepared.model_request.messages[-1].content)
     assert recalled.startswith("What source evidence should I check?")
     assert "I prefer concise progress summaries" in recalled

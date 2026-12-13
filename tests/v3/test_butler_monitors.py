@@ -209,3 +209,21 @@ async def test_butler_finds_and_starts_a_monitor_by_asking(tmp_path):
     assert [item["target_label"] for item in listed["monitors"]] == [
         "Summarize the weekly sales export"
     ]
+
+
+async def test_goal_card_lists_the_monitors_watching_its_goal(tmp_path):
+    store, monitors, _, goal = await setup_monitors(tmp_path)
+    assert await monitors.goal_watchers("goal-chat") == []
+    on_goal = await monitors.create(
+        "butler", instruction="Tell me when the report exists.", goal=goal.id,
+        request_key="card-goal",
+    )
+    on_project = await monitors.create(
+        "butler", instruction="Keep me posted.", request_key="card-project"
+    )
+    watching = await monitors.goal_watchers("goal-chat")
+    assert [item["id"] for item in watching] == [on_goal.id, on_project.id]
+    assert watching[0]["thread_title"] and watching[0]["created_at"]
+    await monitors.cancel("butler", on_goal.id)
+    assert [item["id"] for item in await monitors.goal_watchers("goal-chat")] == [on_project.id]
+    assert await monitors.goal_watchers("no-such-chat") == []
