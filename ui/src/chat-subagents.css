@@ -5,11 +5,11 @@
  */
 
 /* Rail: what is delegated, without taking the composer's room. */
-.chat-subagent-rail { display: flex; align-items: center; gap: 8px; min-height: 32px; margin: 2px 0 0 2px; padding: 2px 6px; border: 1px solid var(--border-soft); border-radius: 999px; color: var(--muted); font-size: 11px; }
+.chat-subagent-rail { display: flex; min-width: 0; align-items: center; gap: 8px; min-height: 32px; margin: 2px 0 0 2px; padding: 2px 6px; border: 1px solid var(--border-soft); border-radius: 999px; color: var(--muted); font-size: 11px; }
 .chat-subagent-rail strong { color: var(--text); font-size: 11px; }
 .chat-subagent-counts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
 .chat-subagent-counts > span { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
-.chat-subagent-rail > small { margin-left: auto; white-space: nowrap; }
+.chat-subagent-rail > small { min-width: 0; margin-left: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-subagent-rail .icon-button { width: 28px; min-height: 28px; }
 .chat-subagent-dot { display: inline-block; width: 6px; height: 6px; border-radius: 999px; background: var(--muted); }
 [data-tone="running"] .chat-subagent-dot, .chat-subagent-dot[data-tone="running"] { background: var(--blue); }
@@ -54,9 +54,9 @@
 .chat-subagent-card-body { display: grid; gap: 8px; padding: 0 10px 10px; }
 
 .chat-subagent-steps { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
-.chat-subagent-steps li { display: grid; grid-template-columns: 16px auto minmax(0, 1fr); align-items: baseline; gap: 6px; font-size: 11px; }
+.chat-subagent-steps li { display: grid; grid-template-columns: 16px minmax(0, auto) minmax(0, 1fr); align-items: baseline; gap: 6px; font-size: 11px; }
 .chat-subagent-step-icon { color: var(--muted); }
-.chat-subagent-steps code { font-family: var(--font-mono); font-size: 11px; }
+.chat-subagent-steps code { font-family: var(--font-mono); font-size: 11px; overflow-wrap: anywhere; }
 .chat-subagent-steps small { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-subagent-task, .chat-subagent-result { margin: 0; color: var(--text-secondary); font-size: 11px; overflow-wrap: anywhere; }
 .chat-subagent-capabilities { display: grid; gap: 2px; margin: 0; color: var(--text-secondary); font-size: 11px; overflow-wrap: anywhere; }

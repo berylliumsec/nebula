@@ -59,7 +59,7 @@
 .mono { font-family: var(--font-mono, ui-monospace, monospace); }
 .muted { color: var(--muted); font-size: var(--type-secondary); }
 .error { color: var(--red); font-size: var(--type-secondary); }
-.where { margin: -4px 0 0; color: var(--muted); font-size: var(--type-meta); }
+.where { margin: -4px 0 0; overflow-wrap: anywhere; color: var(--muted); font-size: var(--type-meta); }
 
 .code {
   min-height: 160px;

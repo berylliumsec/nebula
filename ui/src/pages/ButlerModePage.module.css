@@ -175,6 +175,7 @@
 
 .railHead {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   padding: 4px 8px 8px;
@@ -527,7 +528,11 @@
 }
 .askingTag {
   display: inline-flex;
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   align-items: center;
   gap: 3px;
   padding: 0 7px;
@@ -943,6 +948,8 @@
   min-width: 0;
 }
 
+.cardHead > .muted { flex: none; white-space: nowrap; }
+
 .cardMeta {
   margin: 0;
   overflow: hidden;
@@ -1127,6 +1134,9 @@
 /* Sections: the right side switches; Butler's threads stay on the left. */
 .sections {
   display: flex;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
   gap: 2px;
   padding: 3px;
   border: 1px solid var(--border);
@@ -1136,6 +1146,7 @@
 
 .sectionTab {
   display: inline-flex;
+  flex: none;
   align-items: center;
   gap: 6px;
   min-height: 32px;

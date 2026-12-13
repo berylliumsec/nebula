@@ -14,7 +14,8 @@
 .source small, .skipped { color: var(--muted); font-size: var(--type-meta); }
 .skipped { text-align: right; }
 
-.list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+/* Rows stack by the list's own width: settings panes are narrower than the viewport. */
+.list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; container-type: inline-size; }
 
 .row {
   display: grid;
@@ -143,7 +144,7 @@
 .checks li { display: grid; grid-template-columns: 14px 64px minmax(0, 1fr); gap: 8px; font-size: var(--type-secondary); }
 .checks li > span:last-child { color: var(--muted); overflow-wrap: anywhere; }
 
-@media (max-width: 720px) {
+@container (max-width: 760px) {
   .row {
     grid-template-columns: auto minmax(0, 1fr) auto;
     grid-template-areas: "glyph name toggle" ". facts facts" ". status test";
@@ -157,6 +158,9 @@
   .row > .test { grid-area: test; justify-content: center; min-width: var(--touch-target); min-height: var(--touch-target); }
   .testLabel { display: none; }
   .facts:empty { display: none; }
+}
+
+@media (max-width: 720px) {
   .source { flex-wrap: wrap; }
   .skipped { text-align: left; }
   .columns { grid-template-columns: minmax(0, 1fr); }
