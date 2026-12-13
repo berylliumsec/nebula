@@ -1483,8 +1483,13 @@ Core reattaches to existing investigation turns rather than duplicating work.
 A **monitor** keeps a standing instruction in one Butler thread, such as "watch
 this goal until it writes a report, then open it for review", "make sure this
 goal covers every region before it closes" or "keep me posted on this
-project". Start one with the eye button beside the Butler composer (**Monitor a
-goal**): pick a goal, or **Any goal in** a project, from the thread's project or
+project". In Butler mode, open a goal on the board and choose **Monitor**
+beside **Ask Butler about this**: write the instruction, choose **Until done** or
+**Until the goal ends**, and **Start monitor**. Butler keeps it in the open
+thread when that thread is in the goal's project, or else in a new thread named
+**Monitor: <goal>**; **Open thread** goes there. In an open Butler thread, or in
+the floating Butler panel, the eye button beside the composer (**Monitor a
+goal**) does the same with a picker: pick a goal, or **Any goal in** a project, from the thread's project or
 its sub-projects, write what Butler should watch for and do, and choose **Until
 done** or **Until the goal ends** (**Until stopped** for a whole project). You
 can also just ask Butler in words; it finds the goal with

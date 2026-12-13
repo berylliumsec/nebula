@@ -3913,12 +3913,14 @@
     },
     {
       "id": "butler.monitors",
-      "entry_point": "Butler panel: Monitor a goal (eye button) beside the composer, the monitors chip and list above it, or asking Butler in words to watch a goal",
+      "entry_point": "Butler mode: Monitor on a goal card (beside Ask Butler about this) or the eye button in an open thread's composer; the floating Butler panel's eye button; the monitors chip above either composer; or asking Butler in words",
       "ui_calls": [
         "ui/src/components/ButlerMonitors.tsx::request::\"PATCH\" `${path}/${encodeURIComponent(monitor.id)}`",
         "ui/src/components/ButlerMonitors.tsx::request::\"POST\" base",
         "ui/src/components/ButlerMonitors.tsx::request::GET `${base}/targets`",
-        "ui/src/components/ButlerMonitors.tsx::request::GET path"
+        "ui/src/components/ButlerMonitors.tsx::request::GET path",
+        "ui/src/pages/ButlerModePage.tsx::request::\"POST\" `chat/sessions/${encodeURIComponent(thread.sessionId)}/butler-monitors`",
+        "ui/src/pages/ButlerModePage.tsx::getChatGoal"
       ],
       "core_owner": "ButlerMonitorService (src/nebula/v3/butler_monitors.py): revisioned butler_monitors rows per Butler thread; Core's 15 s pass queues one wake per thread into its ChatQueue",
       "butler": {
@@ -5842,16 +5844,20 @@
       "count": 1
     },
     {
+      "key": "ui/src/pages/ButlerModePage.tsx::getChatGoal",
+      "count": 1
+    },
+    {
       "key": "ui/src/pages/ButlerModePage.tsx::getChatSession",
       "count": 2
     },
     {
       "key": "ui/src/pages/ButlerModePage.tsx::getControlAssistantSession",
-      "count": 3
+      "count": 4
     },
     {
       "key": "ui/src/pages/ButlerModePage.tsx::getOrCreateControlAssistantSession",
-      "count": 2
+      "count": 3
     },
     {
       "key": "ui/src/pages/ButlerModePage.tsx::getPendingChatTurn",
@@ -5863,6 +5869,10 @@
     },
     {
       "key": "ui/src/pages/ButlerModePage.tsx::renameChatSession",
+      "count": 1
+    },
+    {
+      "key": "ui/src/pages/ButlerModePage.tsx::request::\"POST\" `chat/sessions/${encodeURIComponent(thread.sessionId)}/butler-monitors`",
       "count": 1
     },
     {

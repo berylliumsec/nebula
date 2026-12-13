@@ -3,7 +3,8 @@ import type { ButlerStage } from "../butlerStage";
 import { ButlerStageLabel } from "../components/ButlerStageLabel";
 import { WorkStageLabel } from "../components/WorkStageLabel";
 import type { ChatWorkStage } from "../api/types";
-import { Archive, ArrowLeft, Check, ChevronDown, ChevronRight, Copy, ExternalLink, LayoutDashboard, MoreHorizontal, Trash2 } from "lucide-react";
+import { Archive, ArrowLeft, Check, ChevronDown, ChevronRight, Copy, ExternalLink, Eye, LayoutDashboard, MoreHorizontal, Trash2 } from "lucide-react";
+import { GoalMonitorForm } from "../components/ButlerMonitors";
 import { ButlerMarkdown } from "../components/ButlerMarkdown";
 import { copySelectionText } from "../components/selection/selectionActions";
 import type { ApiClient } from "../api/client";
@@ -81,13 +82,15 @@ function money(value: number | undefined): string | undefined {
  * steps, and one line per turn. Core owns all of it; the brief polls while
  * visible. The full transcript stays one click away.
  */
-export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, asking = false, onOpenChat, onOpenSnapshot, onOpenTurn, onOpenFile, onDecide, deciding, note, onStop, onRemove, removing, proposalActions, position, butlerCase, workStage }: {
+export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, onMonitor, asking = false, onOpenChat, onOpenSnapshot, onOpenTurn, onOpenFile, onDecide, deciding, note, onStop, onRemove, removing, proposalActions, position, butlerCase, workStage }: {
   api: ApiClient;
   sessionId: string;
   /** The running turn, from the board, for Stop. */
   turnId?: string;
   onBack: () => void;
   onAsk: (brief: ButlerBrief) => void;
+  /** Starts a Butler monitor on this goal; resolves with the thread that keeps it. */
+  onMonitor?: (brief: ButlerBrief, instruction: string, until: "done" | "target_ends") => Promise<{ threadTitle: string; open: () => void }>;
   /** The chat is in the operator's unsent question to Butler: the button takes it out again. */
   asking?: boolean;
   onOpenChat: (projectId: string) => void;
@@ -118,6 +121,9 @@ export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, asking 
   const [openSteps, setOpenSteps] = useState<Set<number | "recent">>(new Set());
   const [goalBusy, setGoalBusy] = useState(false);
   const [goalNote, setGoalNote] = useState("");
+  const [monitorOpen, setMonitorOpen] = useState(false);
+  const [monitorStarted, setMonitorStarted] = useState<{ threadTitle: string; open: () => void }>();
+  useEffect(() => { setMonitorOpen(false); setMonitorStarted(undefined); }, [sessionId]);
   const etag = useRef<string | undefined>(undefined);
   const poll = useRef<{ poke: () => void } | undefined>(undefined);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -230,6 +236,7 @@ export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, asking 
   const canRemove = onRemove && !proposalActions;
   const chatActions = <>
     <button type="button" className={styles.secondary} data-asking={asking ? "true" : undefined} title={asking ? "Remove from your question to Butler" : "Add to your question to Butler"} onClick={() => onAsk(brief)}>{asking ? <><Check size={13} aria-hidden="true" /> Added to question</> : "Ask Butler about this"}</button>
+    {goal && onMonitor && <button type="button" className={styles.secondary} aria-expanded={monitorOpen} title="Have Butler watch this goal and act when your instruction is met" onClick={() => { setMonitorOpen((value) => !value); setMonitorStarted(undefined); }}><Eye size={13} aria-hidden="true" /> Monitor</button>}
     {goalLive && <button type="button" className={styles.secondary} disabled={goalBusy} onClick={() => void changeGoal("pause")}>Pause goal</button>}
     {goal?.status === "paused" && <button type="button" className={styles.secondary} disabled={goalBusy} onClick={() => void changeGoal("resume")}>Resume goal</button>}
     {canStop && <button type="button" className={styles.secondary} onClick={onStop}>Stop</button>}
@@ -302,6 +309,9 @@ export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, asking 
         <ul className={styles.completion}>{goal.completionCriteria.map((criterion, index) => <li key={index}>{criterion}</li>)}</ul>
       </div>}
       <div className={styles.actions}>{chatActions}</div>
+      {monitorOpen && onMonitor && <GoalMonitorForm goalTitle={brief.title} onClose={() => setMonitorOpen(false)}
+        onStart={async (instruction, until) => { setMonitorStarted(await onMonitor(brief, instruction, until)); setMonitorOpen(false); }} />}
+      {monitorStarted && <p className={styles.note} role="status">Butler is monitoring this goal in “{monitorStarted.threadTitle}”. <button type="button" className={styles.link} onClick={monitorStarted.open}>Open thread</button></p>}
     </section>}
 
     {brief.files.length > 0 && <div className={styles.files}>

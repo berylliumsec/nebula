@@ -67,3 +67,23 @@ describe("Butler monitors", () => {
     expect(String(posts[0].request_key)).toMatch(/^monitor-/);
   });
 });
+
+describe("Goal card monitor form", () => {
+  it("starts a monitor with the operator's instruction and keeps it open with Core's error", async () => {
+    const { GoalMonitorForm } = await import("./ButlerMonitors");
+    const onStart = vi.fn()
+      .mockRejectedValueOnce(new Error("Core is restarting."))
+      .mockResolvedValueOnce(undefined);
+    render(<GoalMonitorForm goalTitle="Summarize the weekly sales export" onStart={onStart} onClose={() => undefined} />);
+    const start = screen.getByRole("button", { name: "Start monitor" });
+    expect((start as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.change(screen.getByRole("textbox", { name: "What should Butler watch for, and do?" }), { target: { value: "Tell me when the report exists." } });
+    fireEvent.click(screen.getByRole("radio", { name: "Until the goal ends" }));
+    fireEvent.click(start);
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(screen.getByText("Core is restarting.")).toBeTruthy();
+    fireEvent.click(start);
+    await waitFor(() => expect(onStart).toHaveBeenCalledTimes(2));
+    expect(onStart).toHaveBeenLastCalledWith("Tell me when the report exists.", "target_ends");
+  });
+});

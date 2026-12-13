@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
-import { ArrowDown, ArrowLeft, ArrowUp, Cpu, Check, ChevronDown, ChevronUp, Columns3, Square, ChevronRight, ExternalLink, Archive, Trash2, ListTodo, MoreHorizontal, PanelLeft, PanelRight, Pause, Pencil, Play, Plus, Search, SlidersHorizontal, Workflow, Send, X } from "lucide-react";
+import { ArrowDown, ArrowLeft, ArrowUp, Cpu, Check, ChevronDown, ChevronUp, Columns3, Eye, Square, ChevronRight, ExternalLink, Archive, Trash2, ListTodo, MoreHorizontal, PanelLeft, PanelRight, Pause, Pencil, Play, Plus, Search, SlidersHorizontal, Workflow, Send, X } from "lucide-react";
+import { ButlerMonitorsBar, isMonitorWake, MonitorWakeCard, requestKey as monitorRequestKey } from "../components/ButlerMonitors";
 import { ApiError, type ApiClient } from "../api/client";
 import { butlerCaseStage } from "../butlerStage";
 import { chatStageName } from "./workStages";
@@ -250,6 +251,8 @@ export function ButlerModePage() {
   const messageReads = useRef(new Map<string, object>());
   const editTrigger = useRef<HTMLButtonElement>(null);
   const [target, setTarget] = useState<"new" | "reply">("new");
+  const [creatingMonitor, setCreatingMonitor] = useState(false);
+  useEffect(() => { setCreatingMonitor(false); }, [openThreadId]);
   // The goals attached to the unsent question, in the order they were added; this tab keeps them across a reload.
   const [about, setAbout] = useState<ButlerBoardItem[]>(readAskTray);
   // After four chips the rest fold into "+N more" until the operator expands them.
@@ -1302,6 +1305,31 @@ export function ButlerModePage() {
     return butlerThreadRuntime(config, providers, harnesses);
   };
 
+  /**
+   * A goal card's monitor lives in a Butler thread of the goal's project: the
+   * open thread when it is one, otherwise a new thread named for the monitor.
+   * Core keeps it there and wakes that thread when the goal changes.
+   */
+  const startGoalMonitor = async (brief: ButlerBrief, instruction: string, until: "done" | "target_ends") => {
+    if (!api) throw new Error("Core is not connected.");
+    const goal = await api.getChatGoal(brief.sessionId);
+    let thread = openThreadSummary && openThreadSummary.project.id === brief.project.id ? openThreadSummary : undefined;
+    if (!thread) {
+      const current = await api.getControlAssistantSession(brief.project.id);
+      const runtime = await readThreadRuntime(current?.id);
+      if (!runtime.ok) throw new Error(runtime.error);
+      const title = `Monitor: ${brief.title}`.slice(0, 200);
+      const sessionId = (await api.getOrCreateControlAssistantSession(butlerThreadReservation(brief.project.id, runtime, title))).id;
+      thread = { sessionId, title, project: brief.project, state: "idle", updatedAt: new Date().toISOString() };
+      const created = thread;
+      setThreads((existing) => [created, ...existing.filter((item) => item.sessionId !== created.sessionId)]);
+      setMessages((existing) => existing[created.sessionId] ? existing : { ...existing, [created.sessionId]: [] });
+    }
+    await api.request(`chat/sessions/${encodeURIComponent(thread.sessionId)}/butler-monitors`, { method: "POST", body: JSON.stringify({ instruction, until, goal: goal.id, request_key: monitorRequestKey() }) });
+    const threadId = thread.sessionId;
+    return { threadTitle: thread.title, open: () => { closeBrief(); openThread(threadId); } };
+  };
+
   const resendMessage = async (event: FormEvent) => {
     event.preventDefault();
     if (!api || !messageEdit || messageEdit.busy || starting || !openThreadSummary || openThreadSummary.state !== "idle" || threadRunning(openThreadSummary)) return;
@@ -1977,6 +2005,7 @@ export function ButlerModePage() {
           {combinedAnswer}
         </div>;
         if (showCombined && index > firstQuestionIndex && (nextQuestionIndex < 0 || index < nextQuestionIndex)) return null;
+        if (isMonitorWake(message)) return <div key={message.id ?? index}><MonitorWakeCard message={message} /></div>;
         return <div key={message.id ?? index} className={message.role === "user" ? styles.question : styles.answer}>
           <div className={message.role === "user" ? styles.questionHeader : undefined}>
             <Timestamp className={styles.messageTime} value={message.createdAt} />
@@ -2034,8 +2063,10 @@ export function ButlerModePage() {
       </div>}
       {trayUndo && <p className={styles.note} role="status">{trayUndo.message} <button type="button" className={styles.link} onClick={undoTray}>Undo</button></p>}
       {openThreadId && <QueuedMessages queue={threadQueue} label="Thread queue" sentWhen="when Butler finishes this answer" className={styles.threadQueue} interrupts={openAnswering} onSendNow={(item) => void (async () => { if (await threadQueue.mutate({ action: "interrupt", item_id: item.id }) && openAnswering) await stopOpenThread(); })()} />}
+      {openThreadId && <ButlerMonitorsBar api={api ?? undefined} sessionId={openThreadId} creating={creatingMonitor} onCreatingChange={setCreatingMonitor} />}
       {composerError && <div className={styles.error} role="alert">{composerError}</div>}
       <div className={styles.inputRow}>
+        {openThreadId && target === "reply" && <button type="button" className={styles.iconButton} aria-label="Monitor a goal" title="Monitor a goal: Butler checks it in this thread as it changes" aria-expanded={creatingMonitor} disabled={!api} onClick={() => setCreatingMonitor((value) => !value)}><Eye size={16} aria-hidden="true" /></button>}
         <textarea ref={composerRef} rows={2} value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={onComposerKey} aria-label="Message Butler" placeholder={replyQueues ? `Queue a reply, or ${sendNowShortcutLabel()} to send it now` : about.length > 1 ? "Ask Butler about these goals" : target === "reply" && openThreadSummary ? "Reply in this thread" : "Ask Butler anything — each question runs as its own thread"} />
         {replyQueues && draft.trim() && <button type="button" className={styles.sendNow} aria-label="Send now" aria-keyshortcuts={sendNowShortcutLabel() === "⌘↵" ? "Meta+Enter" : "Control+Enter"} title={`Stop Butler's answer and send this now (${sendNowShortcutLabel()})`} disabled={starting || stopping || !api || replyEditBusy} onClick={() => void send(undefined, true)}><Send size={14} aria-hidden="true" /><span>Send now</span></button>}
         {showStop
@@ -2089,6 +2120,7 @@ export function ButlerModePage() {
     position={briefIndex >= 0 ? `${briefIndex + 1} of ${boardOrder.length}` : undefined}
     onBack={closeBrief}
     onAsk={(value) => askAbout(briefItem ?? itemFromBrief(value))}
+    onMonitor={startGoalMonitor}
     asking={about.some((entry) => entry.sessionId === briefId)}
     onOpenChat={(projectId) => openPopup(briefId, briefItem?.title ?? "Chat", projectId)}
     onOpenSnapshot={(project) => setSnapshot({ projectId: project.id, projectName: project.name, sessionId: briefId, minimized: false })}
