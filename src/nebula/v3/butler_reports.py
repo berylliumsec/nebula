@@ -7,6 +7,7 @@ from .async_utils import call_async
 from typing import Any
 from uuid import uuid4
 
+from . import report_workspace
 from .domain import (
     Engagement,
     Finding,
@@ -14,6 +15,7 @@ from .domain import (
     Report,
     ReportRender,
     ReportStatus,
+    ReportTemplate,
     RiskClass,
 )
 from .relations import ResourceRelationService
@@ -31,6 +33,24 @@ _TITLE = {"type": "string", "minLength": 1, "maxLength": 500}
 _SUMMARY = {"type": "string", "maxLength": 100000}
 _INSTRUCTION = {"type": "string", "minLength": 1, "maxLength": 4000}
 _REFERENCES = {"type": "array", "items": _ID, "maxItems": 500, "uniqueItems": True}
+_GOALS = {"type": "array", "items": _ID, "maxItems": 20, "uniqueItems": True}
+_KEY = {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,63}$"}
+_FIELD_VALUES = {
+    "type": "object",
+    "maxProperties": 100,
+    "additionalProperties": {
+        "anyOf": [
+            {"type": "string", "maxLength": 100000},
+            {"type": "boolean"},
+            {
+                "type": "array",
+                "items": {"type": "string", "maxLength": 500},
+                "maxItems": 100,
+            },
+        ]
+    },
+}
+_SECTION_CHUNK = 8000
 
 
 def _schema(properties: dict[str, Any], *required: str) -> dict[str, Any]:
@@ -71,8 +91,34 @@ _CREATE = _schema(
         "executive_summary": _SUMMARY,
         "finding_ids": _REFERENCES,
         "observation_ids": _REFERENCES,
+        "template_id": _ID,
+        "goal_session_ids": _GOALS,
     },
     "title",
+)
+_SECTION = _schema(
+    {"report_id": _ID, "section_key": _KEY, "body_offset": _NOTE_OFFSET},
+    "report_id",
+    "section_key",
+)
+_PROPOSE = _schema(
+    {
+        "report_id": _ID,
+        "expected_revision": _REVISION,
+        "section_key": _KEY,
+        "field_key": _KEY,
+        "original": {"type": "string", "maxLength": 20000},
+        "proposed": {"type": "string", "maxLength": 100000},
+        "request": {"type": "string", "maxLength": 4000},
+        "sources": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1, "maxLength": 500},
+            "maxItems": 50,
+        },
+    },
+    "report_id",
+    "expected_revision",
+    "proposed",
 )
 _UPDATE = _schema(
     {
@@ -83,6 +129,8 @@ _UPDATE = _schema(
         "executive_summary": _SUMMARY,
         "finding_ids": _REFERENCES,
         "observation_ids": _REFERENCES,
+        "goal_session_ids": _GOALS,
+        "field_values": _FIELD_VALUES,
     },
     "report_id",
     "expected_revision",
@@ -106,6 +154,11 @@ class ButlerReports:
             "revision": report.revision,
             "finding_count": len(report.finding_ids),
             "note_count": len(report.observation_ids),
+            "template": (
+                report.template_snapshot.name if report.template_snapshot else None
+            ),
+            "goal_session_ids": report.goal_session_ids,
+            "proposed_edit_count": len(report.proposed_edits),
             "url": f"/projects/{report.engagement_id}/reports/{report.id}",
         }
 
@@ -217,6 +270,135 @@ class ButlerReports:
             "signed_off_at": (
                 report.signed_off_at.isoformat() if report.signed_off_at else None
             ),
+            **self._template_detail(report),
+        }
+
+    @staticmethod
+    def _template_detail(report: Report) -> dict[str, Any]:
+        spec = report.template_snapshot
+        if spec is None:
+            return {}
+        bodies = {section.key: section.body for section in report.sections}
+        return {
+            "template": {
+                "name": spec.name,
+                "version": spec.version,
+                "fields": [
+                    {
+                        "key": field.key,
+                        "label": field.label,
+                        "kind": field.kind.value,
+                        "required": field.required,
+                        "min_length": field.min_length,
+                        "max_length": field.max_length,
+                        "locked": field.locked,
+                        "assembled_from_sections": field.assembled_from_sections,
+                        "help": field.help,
+                        "options_depend_on": (
+                            field.options_by.field if field.options_by else None
+                        ),
+                        "option_count": len(field.options),
+                    }
+                    for field in spec.fields
+                ],
+            },
+            "field_values": report.field_values,
+            "sections": [
+                {
+                    "key": section.key,
+                    "heading": section.heading,
+                    "guidance": section.guidance,
+                    "required": section.required,
+                    "length": len(bodies.get(section.key, "")),
+                    "preview": bodies.get(section.key, "")[:400],
+                }
+                for section in spec.sections
+            ],
+            "proposed_edits": [
+                {
+                    "id": edit.id,
+                    "section_key": edit.section_key,
+                    "field_key": edit.field_key,
+                    "request": edit.request,
+                }
+                for edit in report.proposed_edits
+            ],
+            "readiness": [
+                item.model_dump(mode="json")
+                for item in report_workspace.readiness(report)
+                if not item.ok
+            ],
+            # advisory: shown only; sign_off: must pass before sign-off;
+            # strict: no saved or proposed text may exceed a maximum.
+            "limit_enforcement": report_workspace.limit_enforcement(report),
+        }
+
+    async def section(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        report = await self._report(arguments["report_id"])
+        key = arguments["section_key"]
+        section = next((item for item in report.sections if item.key == key), None)
+        if section is None:
+            raise ValueError(f"report has no section {key}")
+        offset = arguments.get("body_offset", 0)
+        end = min(offset + _SECTION_CHUNK, len(section.body))
+        return {
+            "report_id": report.id,
+            "revision": report.revision,
+            "section_key": key,
+            "heading": section.heading,
+            "body": section.body[offset:end],
+            "body_offset": offset,
+            "next_body_offset": end if end < len(section.body) else None,
+        }
+
+    async def templates(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        rows = await self.store.list_entities(
+            ReportTemplate, engagement_id=self.project_id, limit=100
+        )
+        return {
+            "templates": [
+                {
+                    "template_id": item.id,
+                    "name": item.spec.name,
+                    "version": item.spec.version,
+                    "is_default": item.is_default,
+                    "fields": [field.key for field in item.spec.fields],
+                    "sections": [section.key for section in item.spec.sections],
+                }
+                for item in rows
+            ]
+        }
+
+    async def goal_context(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        report = await self._report(arguments["report_id"])
+        if not report.goal_session_ids:
+            raise ValueError(
+                "this report has no linked goals; ask the operator to link one"
+            )
+        return await report_workspace.goal_context(self.store, report)
+
+    async def propose_edit(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        report = await self._current(arguments)
+        updated, edit = await report_workspace.propose_edit(
+            self.store,
+            report.id,
+            engagement_id=self.project_id,
+            section_key=arguments.get("section_key"),
+            field_key=arguments.get("field_key"),
+            original=arguments.get("original", ""),
+            proposed=arguments["proposed"],
+            request=arguments.get("request", ""),
+            sources=arguments.get("sources", []),
+        )
+        return {
+            "state": "proposed",
+            "report_id": updated.id,
+            "revision": updated.revision,
+            "edit_id": edit.id,
+            "note": (
+                "Saved as a proposal. The report text changes only when the "
+                "operator accepts it in Reports."
+            ),
         }
 
     async def source_note(self, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -237,6 +419,8 @@ class ButlerReports:
         if not title:
             raise ValueError("report title cannot be blank")
         findings = arguments.get("finding_ids")
+        if findings is None and "template_id" in arguments:
+            findings = []
         if findings is None:
             findings = []
             offset = 0
@@ -260,6 +444,13 @@ class ButlerReports:
             "finding_ids": findings,
             "observation_ids": arguments.get("observation_ids", []),
         }
+        if "template_id" in arguments:
+            template = await self.store.get(ReportTemplate, arguments["template_id"])
+            if template.engagement_id != self.project_id:
+                raise ValueError("report template is outside the selected project")
+            changes["template_id"] = template.id
+        if "goal_session_ids" in arguments:
+            changes["goal_session_ids"] = arguments["goal_session_ids"]
         (await self._references(changes))
         return self._pending(
             {
@@ -282,6 +473,8 @@ class ButlerReports:
                 "executive_summary",
                 "finding_ids",
                 "observation_ids",
+                "goal_session_ids",
+                "field_values",
             )
             if field in arguments
         }
@@ -291,6 +484,10 @@ class ButlerReports:
             changes["title"] = changes["title"].strip()
             if not changes["title"]:
                 raise ValueError("report title cannot be blank")
+        if "field_values" in changes:
+            changes["field_values"] = self._merged_values(
+                report, changes["field_values"]
+            )
         (await self._references(changes))
         return self._pending(
             {
@@ -301,6 +498,31 @@ class ButlerReports:
                 **changes,
             }
         )
+
+    @staticmethod
+    def _merged_values(report: Report, values: dict[str, Any]) -> dict[str, Any]:
+        """Choice values only; prose goes through propose_edit for review."""
+
+        spec = report.template_snapshot
+        if spec is None:
+            raise ValueError("only template reports have form values")
+        fields = {field.key: field for field in spec.fields}
+        for key in values:
+            field = fields.get(key)
+            if field is None:
+                raise ValueError(f"the template has no field {key}")
+            if field.locked:
+                raise ValueError(f"{field.label} is fixed by the template")
+            if field.kind.value in {"text", "textarea"}:
+                raise ValueError(
+                    f"propose a change to {field.label} with nebula.reports.propose_edit"
+                )
+        merged = {**report.field_values, **values}
+        candidate = report.model_copy(update={"field_values": merged})
+        for item in report_workspace.readiness(candidate):
+            if item.key in values and not item.ok and "allowed choice" in item.message:
+                raise ValueError(item.message)
+        return merged
 
     async def transform_note(self, arguments: dict[str, Any]) -> dict[str, Any]:
         report = await self._current(arguments)
@@ -421,6 +643,34 @@ class ButlerReports:
                 self.detail,
             ),
             (
+                "nebula.reports.templates",
+                "List the selected project's report templates: their form fields and prose sections.",
+                _schema({}),
+                RiskClass.LOCAL_READ,
+                self.templates,
+            ),
+            (
+                "nebula.reports.section",
+                "Read one section of a template report in bounded chunks, with the report's current revision.",
+                _SECTION,
+                RiskClass.LOCAL_READ,
+                self.section,
+            ),
+            (
+                "nebula.reports.goal_context",
+                "Read the goals linked to a report: objective, criteria, plan, outcome, completion evidence and the latest main-agent and subagent progress reports. Draft report text only from this context; cite where each claim comes from and write [Not provided] for unknown facts.",
+                _REPORT,
+                RiskClass.LOCAL_READ,
+                self.goal_context,
+            ),
+            (
+                "nebula.reports.propose_edit",
+                "Propose replacement text for one report section (section_key) or one text form value (field_key) at the report's current revision. original is the exact text to replace (the operator's highlighted selection); leave it empty to replace the whole section or value, e.g. to draft an empty section. Respect the template's length limits; when nebula.reports.detail says limit_enforcement is strict, Core refuses a proposal that leaves text over a maximum. Core saves a proposal only; the report changes when the operator accepts it. Use this instead of nebula.reports.update for any prose change.",
+                _PROPOSE,
+                RiskClass.WORKSPACE_WRITE,
+                self.propose_edit,
+            ),
+            (
                 "nebula.reports.source_note",
                 "Read one selected-project note and its current revision in bounded chunks before requesting a report section transform. Project note content may be sensitive; do not send it to a cloud runtime without the operator's confirmation.",
                 _SOURCE_NOTE,
@@ -429,14 +679,14 @@ class ButlerReports:
             ),
             (
                 "nebula.reports.create",
-                "Create a draft report through the requesting browser and Core validation after an explicit operator request. Omitted finding IDs default to validated and confirmed project findings. Inspect reports after an uncertain response before retrying.",
+                "Create a draft report through the requesting browser and Core validation after an explicit operator request. With template_id, Core copies the template and seeds its sections; link the goals the report is about with goal_session_ids. Without a template, omitted finding IDs default to validated and confirmed project findings. Inspect reports after an uncertain response before retrying.",
                 _CREATE,
                 RiskClass.WORKSPACE_WRITE,
                 self.create,
             ),
             (
                 "nebula.reports.update",
-                "Edit a non-final report through the requesting browser with its current revision; Core validates project references and reads back the saved fields.",
+                "Edit a non-final report through the requesting browser with its current revision; Core validates project references and reads back the saved fields. field_values sets choice fields (select, radio, checkbox, files) of a template report; change prose with nebula.reports.propose_edit.",
                 _UPDATE,
                 RiskClass.WORKSPACE_WRITE,
                 self.update,

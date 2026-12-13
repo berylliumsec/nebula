@@ -295,7 +295,7 @@ _CATEGORIES = (
     },
     {
         "id": "reports",
-        "description": "Selected-project report and source discovery, draft changes, operator signoff handoff, and requesting-device exports",
+        "description": "Selected-project report and template discovery, goal context for drafting, proposed edits the operator accepts, draft changes, operator signoff handoff, and requesting-device exports",
     },
     {
         "id": "assets",

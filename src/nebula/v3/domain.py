@@ -5701,6 +5701,222 @@ class ReportNoteTransform(NebulaModel):
     provenance: AIWritingProvenance
 
 
+REPORT_TEMPLATE_FORMAT = "nebula-report-template/v1"
+_REPORT_KEY = r"^[A-Za-z][A-Za-z0-9_]{0,63}$"
+# Report prose keeps its exact whitespace: selections and proposed edits
+# match text byte for byte.
+_VERBATIM = ConfigDict(
+    extra="forbid",
+    validate_assignment=True,
+    populate_by_name=True,
+    protected_namespaces=(),
+    str_strip_whitespace=False,
+)
+
+
+ReportLimitEnforcement = Literal["advisory", "sign_off", "strict"]
+
+
+class ReportFieldKind(StringEnum):
+    TEXT = "text"
+    TEXTAREA = "textarea"
+    SELECT = "select"
+    RADIO = "radio"
+    CHECKBOX = "checkbox"
+    FILE = "file"
+
+
+class ReportTemplateOption(NebulaModel):
+    value: str = Field(min_length=1, max_length=200)
+    label: str = Field(min_length=1, max_length=300)
+    group: str | None = Field(default=None, max_length=200)
+
+
+class ReportTemplateDependentOptions(NebulaModel):
+    """Options that depend on another field's value, e.g. area by platform."""
+
+    field: str = Field(pattern=_REPORT_KEY)
+    map: dict[str, list[ReportTemplateOption]] = Field(max_length=100)
+
+    @field_validator("map")
+    @classmethod
+    def bounded_option_lists(
+        cls, value: dict[str, list[ReportTemplateOption]]
+    ) -> dict[str, list[ReportTemplateOption]]:
+        if any(len(options) > 1000 for options in value.values()):
+            raise ValueError("a dependent option list can hold at most 1000 options")
+        return value
+
+
+class ReportTemplateField(NebulaModel):
+    """One form value a report of this template carries."""
+
+    key: str = Field(pattern=_REPORT_KEY)
+    label: str = Field(min_length=1, max_length=200)
+    kind: ReportFieldKind
+    required: bool = False
+    min_length: int | None = Field(default=None, ge=0, le=1_000_000)
+    max_length: int | None = Field(default=None, ge=1, le=1_000_000)
+    options: list[ReportTemplateOption] = Field(default_factory=list, max_length=1000)
+    options_by: ReportTemplateDependentOptions | None = None
+    default: str | None = Field(default=None, max_length=2000)
+    locked: bool = False
+    help: str = Field(default="", max_length=1000)
+    portal_label: str | None = Field(default=None, max_length=500)
+    multiple: bool = False
+    max_file_size_bytes: int | None = Field(default=None, ge=1)
+    assembled_from_sections: bool = False
+
+    @model_validator(mode="after")
+    def coherent_field(self) -> "ReportTemplateField":
+        if (
+            self.min_length is not None
+            and self.max_length is not None
+            and self.min_length > self.max_length
+        ):
+            raise ValueError(f"field {self.key}: min_length exceeds max_length")
+        if self.options_by is not None and self.kind is not ReportFieldKind.SELECT:
+            raise ValueError(f"field {self.key}: dependent options need a select")
+        if self.locked and self.default is None:
+            raise ValueError(f"field {self.key}: a locked field needs a default")
+        values = [option.value for option in self.options]
+        if len(values) != len(set(values)):
+            raise ValueError(f"field {self.key}: option values must be unique")
+        return self
+
+
+class ReportTemplateSection(NebulaModel):
+    """One prose section; sections with a target field assemble into it."""
+
+    model_config = _VERBATIM
+
+    key: str = Field(pattern=_REPORT_KEY)
+    heading: str = Field(min_length=1, max_length=200)
+    guidance: str = Field(default="", max_length=2000)
+    required: bool = False
+    max_length: int | None = Field(default=None, ge=1, le=1_000_000)
+    scaffold: str = Field(default="", max_length=4000)
+    target_field: str | None = Field(default=None, pattern=_REPORT_KEY)
+
+
+class ReportTemplateAssembly(NebulaModel):
+    model_config = _VERBATIM
+
+    sections: list[str] = Field(max_length=100)
+    heading_style: Literal["plain", "markdown"] = "plain"
+    separator: str = Field(default="\n\n", max_length=20)
+
+
+class ReportTemplateSpec(NebulaModel):
+    """A project's report format: form fields plus prose sections.
+
+    Nebula ships no program-specific templates; operators import them.
+    """
+
+    format: Literal["nebula-report-template/v1"] = REPORT_TEMPLATE_FORMAT
+    name: str = Field(min_length=1, max_length=200)
+    version: str = Field(default="1", min_length=1, max_length=200)
+    description: str = Field(default="", max_length=2000)
+    fields: list[ReportTemplateField] = Field(default_factory=list, max_length=100)
+    sections: list[ReportTemplateSection] = Field(default_factory=list, max_length=100)
+    assembly: dict[str, ReportTemplateAssembly] = Field(
+        default_factory=dict, max_length=20
+    )
+    source: dict[str, Any] = Field(default_factory=dict, max_length=50)
+    # How the field and section limits apply: shown only (advisory), required
+    # before sign-off, or strict (no save or accepted edit may exceed a maximum).
+    limit_enforcement: ReportLimitEnforcement = "sign_off"
+
+    @model_validator(mode="after")
+    def references_resolve(self) -> "ReportTemplateSpec":
+        field_keys = [field.key for field in self.fields]
+        section_keys = [section.key for section in self.sections]
+        if len(field_keys) != len(set(field_keys)):
+            raise ValueError("template field keys must be unique")
+        if len(section_keys) != len(set(section_keys)):
+            raise ValueError("template section keys must be unique")
+        if not field_keys and not section_keys:
+            raise ValueError("a template needs at least one field or section")
+        fields = {field.key: field for field in self.fields}
+        for field in self.fields:
+            if field.options_by is None:
+                continue
+            parent = fields.get(field.options_by.field)
+            if parent is None or parent.key == field.key:
+                raise ValueError(
+                    f"field {field.key}: options depend on unknown field "
+                    f"{field.options_by.field}"
+                )
+            parent_values = {option.value for option in parent.options}
+            unknown = set(field.options_by.map) - parent_values
+            if parent_values and unknown:
+                raise ValueError(
+                    f"field {field.key}: options keyed by unknown values "
+                    f"{sorted(unknown)}"
+                )
+        for section in self.sections:
+            if section.target_field is not None and section.target_field not in fields:
+                raise ValueError(
+                    f"section {section.key}: unknown target field {section.target_field}"
+                )
+        for target, plan in self.assembly.items():
+            if target not in fields:
+                raise ValueError(f"assembly targets unknown field {target}")
+            missing = [key for key in plan.sections if key not in section_keys]
+            if missing:
+                raise ValueError(
+                    f"assembly for {target} names unknown sections {missing}"
+                )
+        return self
+
+
+class ReportTemplate(Entity):
+    """A project-owned report template; reports keep a snapshot of it."""
+
+    entity_kind: ClassVar[str] = "report_templates"
+    engagement_id: str
+    is_default: bool = False
+    spec: ReportTemplateSpec
+
+
+class ReportSection(NebulaModel):
+    model_config = _VERBATIM
+
+    key: str = Field(pattern=_REPORT_KEY)
+    heading: str = Field(min_length=1, max_length=200)
+    body: str = Field(default="", max_length=100_000)
+
+
+class ReportProposedEdit(NebulaModel):
+    """A change Butler proposed; the report changes only when it is accepted."""
+
+    model_config = _VERBATIM
+
+    id: str = Field(default_factory=lambda: str(uuid4()), min_length=1, max_length=200)
+    # Exactly one target: a section body or a text form value.
+    section_key: str | None = Field(default=None, pattern=_REPORT_KEY)
+    field_key: str | None = Field(default=None, pattern=_REPORT_KEY)
+    # The exact text to replace; empty replaces the whole target.
+    original: str = Field(default="", max_length=20_000)
+    proposed: str = Field(max_length=100_000)
+    request: str = Field(default="", max_length=4000)
+    sources: list[str] = Field(default_factory=list, max_length=50)
+    created_by: str = Field(default="butler", min_length=1, max_length=200)
+    created_at: datetime = Field(default_factory=utc_now)
+    base_revision: int = Field(ge=1)
+
+    @model_validator(mode="after")
+    def one_target(self) -> "ReportProposedEdit":
+        if (self.section_key is None) == (self.field_key is None):
+            raise ValueError("a proposed edit targets exactly one section or field")
+        if any(len(source) > 500 for source in self.sources):
+            raise ValueError("proposed edit sources are at most 500 characters")
+        return self
+
+
+ReportFieldValue = str | bool | list[str]
+
+
 class Report(Entity):
     entity_kind: ClassVar[str] = "reports"
     engagement_id: str
@@ -5716,7 +5932,46 @@ class Report(Entity):
     executive_summary_provenance: AIWritingProvenance | None = None
     signed_off_by: str | None = None
     signed_off_at: datetime | None = None
+    # Template reports: the template's frozen copy, form values and sections.
+    template_id: str | None = Field(default=None, max_length=200)
+    template_snapshot: ReportTemplateSpec | None = None
+    field_values: dict[str, ReportFieldValue] = Field(
+        default_factory=dict, max_length=100
+    )
+    sections: list[ReportSection] = Field(default_factory=list, max_length=100)
+    # Goals (chat sessions with a goal) Butler drafts this report from.
+    goal_session_ids: list[str] = Field(default_factory=list, max_length=20)
+    # The report's own choice; None follows its template copy.
+    limit_enforcement: ReportLimitEnforcement | None = None
+    proposed_edits: list[ReportProposedEdit] = Field(
+        default_factory=list, max_length=100
+    )
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def template_content_is_coherent(self) -> "Report":
+        if self.template_id is not None and self.template_snapshot is None:
+            raise ValueError("a template report needs its template snapshot")
+        keys = [section.key for section in self.sections]
+        if len(keys) != len(set(keys)):
+            raise ValueError("report section keys must be unique")
+        if len(self.goal_session_ids) != len(set(self.goal_session_ids)):
+            raise ValueError("report goals must be unique")
+        if self.template_snapshot is not None:
+            known = {field.key for field in self.template_snapshot.fields}
+            unknown = sorted(set(self.field_values) - known)
+            if unknown:
+                raise ValueError(f"report values name unknown fields {unknown}")
+        for value in self.field_values.values():
+            if isinstance(value, str) and len(value) > 100_000:
+                raise ValueError("a report field value is at most 100000 characters")
+            if isinstance(value, list) and (
+                len(value) > 100 or any(len(item) > 500 for item in value)
+            ):
+                raise ValueError("a report list value holds at most 100 short items")
+        if self.status == ReportStatus.FINAL and self.proposed_edits:
+            raise ValueError("resolve proposed edits before finalizing a report")
+        return self
 
     @model_validator(mode="after")
     def final_reports_require_complete_signoff(self) -> "Report":
@@ -6102,6 +6357,7 @@ ENTITY_MODELS: tuple[type[Entity], ...] = (
     ContextSegment,
     OperatorExecution,
     GeneratedDraft,
+    ReportTemplate,
     Report,
     ReportRender,
 )
