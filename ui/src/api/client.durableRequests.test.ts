@@ -45,6 +45,21 @@ describe("durable client transport", () => {
     expect(await client.getPendingRequests()).toEqual([]);
   });
 
+  it("keeps following an engagement bundle's receipt past the usual deadline until Core answers", async () => {
+    let now = 1_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => (now += 60_000));
+    const pending = () => json({state: "running", command_id: "command"}, 202, {"Retry-After": "0.001", "X-Nebula-Request-State": "pending"});
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(json(identity))
+      .mockResolvedValueOnce(receipt())
+      .mockResolvedValueOnce(pending()).mockResolvedValueOnce(pending()).mockResolvedValueOnce(pending())
+      .mockResolvedValueOnce(new Response("PK-bundle", {headers: {"Content-Type": "application/zip"}}));
+    const client = new ApiClient({fetch}); await client.initializeContinuity();
+    const bundle = await client.exportEngagementBundle("project");
+    expect(await bundle.text()).toBe("PK-bundle");
+    expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+    expect(await client.getPendingRequests()).toEqual([]);
+  });
+
   it("treats an unmarked 202 resource from an older or direct Core as the final answer", async () => {
     const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(json(identity))
       .mockResolvedValueOnce(json({id: "render", status: "queued", revision: 1}, 202, {"X-Nebula-Command-Id": "command"}))

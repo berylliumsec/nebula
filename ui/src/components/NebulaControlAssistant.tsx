@@ -19,6 +19,7 @@ import { isNebulaShell } from "../hooks/useCompactLayout";
 import { startVisiblePoll } from "../api/visiblePoll";
 import { logDiagnostic } from "../diagnostics";
 import type { ToolSharingRuntime } from "../api/toolSharingConsent";
+import { startBundleExport } from "../state/bundleExports";
 import { useWorkspace } from "../state/WorkspaceContext";
 import { useOptionalWorkbenchDrafts } from "../state/WorkbenchDraftContext";
 import { createHashedSelectionAttachment } from "./selection/selectionActions";
@@ -1298,7 +1299,7 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
       }
       const approved = await confirm({
         title: `Export ${before.name}'s sensitive bundle?`,
-        message: "The bundle contains unredacted evidence, raw execution output, retained selected-tool terminal results, metadata-only terminal records, PDFs and audit records. Scratch workspace files are excluded. Store and share it as sensitive data.",
+        message: "The bundle contains unredacted evidence, raw execution output, retained selected-tool terminal results, metadata-only terminal records, already-rendered report PDFs and audit records. Scratch workspace files are excluded. Store and share it as sensitive data. A large project can take several minutes.",
         confirmLabel: "Export bundle", tone: "danger",
       });
       if (!approved) return `${before.name}'s bundle was not exported. No download started.`;
@@ -1306,13 +1307,9 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
       if (!stillSelected() || ready.revision !== action.expectedProjectRevision) {
         throw new Error("The project changed during confirmation. Ask Butler to read it again.");
       }
-      const bundle = await api.exportEngagementBundle(action.projectId);
-      if (!stillSelected()) throw new Error("The selected project changed during export. Inspect Reports before retrying.");
-      const filename = `${ready.name.trim().replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "nebula-project"}.nebula.zip`;
-      const url = URL.createObjectURL(bundle);
-      const anchor = document.createElement("a");
-      anchor.href = url; anchor.download = filename; anchor.click();
-      setTimeout(() => URL.revokeObjectURL(url), 0);
+      // The bundle is of the project confirmed above; switching projects while
+      // it builds does not change what it contains, so the download still runs.
+      await startBundleExport(api, action.projectId, ready.name);
       return `Started ${ready.name}'s sensitive bundle download on this device.`;
     }
     const report = await currentReport(action.reportId, action.expectedRevision);

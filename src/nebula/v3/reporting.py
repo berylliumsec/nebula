@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 from xml.sax.saxutils import escape
 
 import reportlab
@@ -73,6 +74,8 @@ FONT_FILES = {
     "mono_bold": "NotoSansMono-Bold.ttf",
 }
 GLYPH_WARNING_LISTED_CODEPOINTS = 40
+# A report PDF lays out in seconds; a helper still running after this is stuck.
+PDF_HELPER_TIMEOUT_SECONDS = 300.0
 
 
 class ReportRenderError(RuntimeError):
@@ -101,11 +104,14 @@ class ReportRenderService:
         operator_id: (MaybeAsync[[], str] | None) = None,
         font_root: str | Path | None = None,
         cpu_workers: CpuWorkerPool | ReportCpuExecutor | None = None,
+        pdf_runner=None,
     ) -> None:
         self.store = store
         self.artifact_store = artifact_store
         self.operator_id = operator_id or (lambda: "system")
         self.cpu_workers = cpu_workers
+        # The protected host memory runner PDFs run in; tests inject one.
+        self.pdf_runner = pdf_runner
         self.memory_compute = MemoryComputeController(
             MemoryBudgetService(store.database), artifact_store.root
         )
@@ -293,16 +299,96 @@ class ReportRenderService:
         self, render: ReportRender, snapshot: dict[str, Any]
     ) -> tuple[bytes, list[str]]:
         # Every rendering entry point, including injected pools, crosses this
-        # boundary. A CPU/PDF runner must provide protected admission before it
-        # can replace this hold; an affinity-only pool is not that adapter.
-        await self.memory_compute.reject_unsupported(
-            "cpu-worker",
+        # boundary. Only the protected host memory runner can admit the job:
+        # it runs the layout in a helper process inside a kernel-limited
+        # group. Without it the render stays held; an affinity-only pool or a
+        # Core thread cannot enforce the job's memory budget.
+        runner = await self._pdf_runner()
+        if runner is None:
+            await self.memory_compute.reject_unsupported(
+                "cpu-worker",
+                project_id=render.engagement_id,
+                resource_kind="report_pdf",
+                resource_id=render.id,
+                detail="PDF computation requires a memory-managed CPU runner. Start the Nebula memory runner (nebula-memory-runner@<core user>) on the Core host, then export again; unrestricted threads and affinity-only pools cannot enforce this job's memory budget.",
+            )
+            raise AssertionError("unsupported memory runner returned")
+        return await self._render_pdf_in_runner(runner, render, snapshot)
+
+    async def _pdf_runner(self):
+        """The host memory runner when its socket answers, else ``None``."""
+
+        from .host_memory_client import HostMemoryRunner
+
+        runner = self.pdf_runner or HostMemoryRunner.from_environment()
+        available, _detail = await runner.available()
+        return runner if available else None
+
+    async def _render_pdf_in_runner(
+        self, runner, render: ReportRender, snapshot: dict[str, Any]
+    ) -> tuple[bytes, list[str]]:
+        from .report_pdf_helper import (
+            decode_reply,
+            encode_request,
+            helper_command,
+            helper_environment,
+        )
+
+        # A new identity per attempt: a job's identity is never reused.
+        job = await self.memory_compute.open_host_job(
+            runner,
+            job_id=f"report-pdf-{render.id}-{uuid4().hex[:8]}",
             project_id=render.engagement_id,
             resource_kind="report_pdf",
             resource_id=render.id,
-            detail="PDF computation requires a memory-managed CPU runner. Configure a protected runner before explicitly retrying; unrestricted threads and affinity-only pools cannot enforce this job's memory budget.",
+            labels={"report_id": render.report_id},
         )
-        raise AssertionError("unsupported memory runner returned")
+        outcome = "failed"
+        try:
+            process = await runner.spawn(
+                job.job_id,
+                helper_command(),
+                str(self.font_root),
+                helper_environment(),
+            )
+            request = encode_request(
+                snapshot,
+                str(self.font_root),
+                tuple(sorted(self.font_hashes.items())),
+            )
+
+            async def feed() -> None:
+                process.stdin.write(request)
+                await process.stdin.drain()
+                process.stdin.close()
+
+            try:
+                _fed, stdout, stderr, code = await asyncio.wait_for(
+                    asyncio.gather(
+                        feed(),
+                        process.stdout.read(),
+                        process.stderr.read(),
+                        process.wait(),
+                    ),
+                    timeout=PDF_HELPER_TIMEOUT_SECONDS,
+                )
+            except BaseException:
+                await process.signal("KILL")
+                raise
+            finally:
+                await process.close()
+            if code != 0:
+                raise ReportRenderError(
+                    "render_failed",
+                    "The PDF helper stopped before finishing the report"
+                    + (f" (exit {code})" if code else "")
+                    + (f": {stderr.decode(errors='replace').strip()[-400:]}" if stderr else ""),
+                )
+            result = decode_reply(stdout)
+            outcome = "completed"
+            return result
+        finally:
+            await job.close(outcome)
 
     async def _render(
         self, render_id: str, snapshot: dict[str, Any], *, input_bytes: int = 0

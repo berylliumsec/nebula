@@ -11,6 +11,7 @@ import { DiagnosticErrorNotice, logCaughtDiagnostic } from "../../diagnostics";
 import { useLocation, useNavigate } from "react-router-dom";
 import { ResourceRelationsPanel } from "../ResourceRelationsPanel";
 import { TemplateReportEditor } from "./TemplateReportEditor";
+import { startBundleExport, useBundleExport } from "../../state/bundleExports";
 
 const discardPrompt = {
   title: "Discard unsaved changes?",
@@ -92,7 +93,10 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
   const [newTemplateId, setNewTemplateId] = useState("");
   const [createSaving, setCreateSaving] = useState(false);
   const [pdfState, setPdfState] = useState<"idle" | "queued" | "rendering" | "downloading">("idle");
-  const [bundleSaving, setBundleSaving] = useState(false);
+  // The export is app-owned, so leaving this page neither cancels it nor
+  // loses its result; coming back shows it running or how it ended.
+  const bundleExport = useBundleExport(engagement?.id);
+  const bundleSaving = bundleExport?.status === "exporting";
   const [signoffOpen, setSignoffOpen] = useState(false);
   const [signoffName, setSignoffName] = useState("");
   const [attestation, setAttestation] = useState("I reviewed this report and approve it as the final record.");
@@ -322,21 +326,17 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
     if (!api || !engagement) return;
     const approved = await confirm({
       title: "Export sensitive engagement bundle?",
-      message: "The bundle contains unredacted evidence, raw execution output, retained results from selected terminal security tools, metadata-only terminal records, PDFs, and audit records. Store and share it as sensitive data. Scratch workspace files are excluded unless promoted.",
+      message: "The bundle contains unredacted evidence, raw execution output, retained results from selected terminal security tools, metadata-only terminal records, already-rendered report PDFs, and audit records. Store and share it as sensitive data. Scratch workspace files are excluded unless promoted. A large project can take several minutes; you can leave this page while it builds.",
       confirmLabel: "Export bundle",
       tone: "danger",
     });
     if (!approved) return;
-    setBundleSaving(true);
     setError(undefined);
     try {
-      const bundle = await api.exportEngagementBundle(engagement.id);
-      downloadBlob(`${safeFilename(engagement.name)}.nebula.zip`, bundle);
+      await startBundleExport(api, engagement.id, engagement.name);
     } catch (bundleError) {
+      // The error stays on the export, shown beside its button.
       void logCaughtDiagnostic("interface.reports_page.caught_failure_04", "A handled interface operation failed.", bundleError, "reports_page");
-      setError(bundleError instanceof Error ? bundleError.message : "Could not export the engagement bundle.");
-    } finally {
-      setBundleSaving(false);
     }
   };
 
@@ -403,7 +403,7 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
     }
   };
 
-  const exportActions = selected ? <div className="export-actions">{selected.status === "review" && <button className="button primary full" type="button" disabled={dirty || signing} title={dirty ? "Save the report before sign-off" : undefined} onClick={openSignoff}><BadgeCheck size={15} /> Sign off final report</button>}<button className={`button ${selected.status === "review" ? "secondary" : "primary"} full`} type="button" disabled={dirty || !api || pdfState !== "idle"} title={dirty ? "Save the report before exporting" : undefined} onClick={() => void exportPdf()}>{pdfState === "idle" ? <Download size={15} /> : <LoaderCircle className="spin" size={15} />} {pdfState === "idle" ? "Export PDF" : pdfState === "downloading" ? "Downloading…" : "Rendering PDF…"}</button><button className="button secondary full" type="button" disabled={!api || !engagement || bundleSaving} onClick={() => void exportBundle()}>{bundleSaving ? <LoaderCircle className="spin" size={15} /> : <Archive size={15} />} {bundleSaving ? "Exporting…" : "Export engagement bundle"}</button><p className="provider-dialog-note">The .nebula.zip bundle is a portable sensitive export, not a backup. It includes unredacted evidence, retained selected-tool terminal results, and metadata-only terminal records; scratch workspace files are excluded.</p>{!readOnly && <button className="button quiet full" type="button" disabled={!api || dirty || saving || deleting} title={dirty ? "Save or discard edits before deleting" : undefined} onClick={() => void remove()}>{deleting ? <LoaderCircle className="spin" size={15} /> : <Trash2 size={15} />} {deleting ? "Deleting…" : "Delete report"}</button>}</div> : null;
+  const exportActions = selected ? <div className="export-actions">{selected.status === "review" && <button className="button primary full" type="button" disabled={dirty || signing} title={dirty ? "Save the report before sign-off" : undefined} onClick={openSignoff}><BadgeCheck size={15} /> Sign off final report</button>}<button className={`button ${selected.status === "review" ? "secondary" : "primary"} full`} type="button" disabled={dirty || !api || pdfState !== "idle"} title={dirty ? "Save the report before exporting" : undefined} onClick={() => void exportPdf()}>{pdfState === "idle" ? <Download size={15} /> : <LoaderCircle className="spin" size={15} />} {pdfState === "idle" ? "Export PDF" : pdfState === "downloading" ? "Downloading…" : "Rendering PDF…"}</button><button className="button secondary full" type="button" disabled={!api || !engagement || bundleSaving} onClick={() => void exportBundle()}>{bundleSaving ? <LoaderCircle className="spin" size={15} /> : <Archive size={15} />} {bundleSaving ? "Exporting…" : "Export engagement bundle"}</button>{bundleExport?.status === "failed" && <DiagnosticErrorNotice error={bundleExport.error} fallback="Could not export the engagement bundle." compact />}<p className="provider-dialog-note">The .nebula.zip bundle is a portable sensitive export, not a backup. It includes unredacted evidence, retained selected-tool terminal results, and metadata-only terminal records; scratch workspace files are excluded.</p>{!readOnly && <button className="button quiet full" type="button" disabled={!api || dirty || saving || deleting} title={dirty ? "Save or discard edits before deleting" : undefined} onClick={() => void remove()}>{deleting ? <LoaderCircle className="spin" size={15} /> : <Trash2 size={15} />} {deleting ? "Deleting…" : "Delete report"}</button>}</div> : null;
 
   return (
     <div className={embedded ? "reports-page reports-embedded" : "page reports-page"}>

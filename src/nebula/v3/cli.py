@@ -123,6 +123,14 @@ def linked_memory_helper_command() -> None:
     helper_main()
 
 
+@app.command("report-pdf-helper", hidden=True)
+def report_pdf_helper_command() -> None:
+    """Render one report PDF from stdin to stdout (internal)."""
+    from .report_pdf_helper import main as helper_main
+
+    helper_main()
+
+
 _cli_stores: ContextVar[list[NebulaStore] | None] = ContextVar(
     "nebula_cli_stores", default=None
 )

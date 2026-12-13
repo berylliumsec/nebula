@@ -964,3 +964,36 @@ async def test_real_leftover_detached_process_is_killed_when_its_turn_ends(
     job = await controller.service.get_job("command-d")
     assert job.evidence.group_empty and len(reaped) == 1
     await manager.shutdown()
+
+
+@real
+async def test_real_report_pdf_renders_in_a_protected_group_and_releases(
+    budgets, tmp_path, monkeypatch
+):
+    from nebula.v3.domain import Report, ReportRenderStatus
+    from nebula.v3.reporting import ReportRenderService
+
+    monkeypatch.setenv("NEBULA_HOST_MEMORY_RUNNER_SOCKET", REAL_SOCKET)
+    store, controller = budgets
+    report = await store.create(
+        Report(engagement_id="project", title="Runner PDF", executive_summary="Held no more.")
+    )
+    service = ReportRenderService(
+        store=store, artifact_store=ArtifactStore(tmp_path / "artifacts")
+    )
+    service.memory_compute = controller
+
+    queued = await service.request_render(report.id, report_revision=report.revision)
+    await service._tasks[queued.id]
+
+    render = await service.store.get(type(queued), queued.id)
+    assert render.status == ReportRenderStatus.COMPLETED, render.error_detail
+    _artifact, path = await service.pdf(queued.id)
+    assert path.read_bytes().startswith(b"%PDF-")
+    jobs = [
+        job
+        for job in await controller.service.list_jobs()
+        if job.resource_kind == "report_pdf"
+    ]
+    assert len(jobs) == 1 and jobs[0].state == "finished"
+    assert jobs[0].outcome == "completed"
