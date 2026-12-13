@@ -2154,6 +2154,63 @@ class NebulaStore:
                 _row_to_entity(row, model) for row in (await session.scalars(statement))
             ]
 
+    async def iter_project_entity_pages(
+        self,
+        model: type[EntityT],
+        engagement_id: str,
+        *,
+        page_size: int = 500,
+        id_page_size: int = 20_000,
+    ) -> AsyncIterator[list[EntityT]]:
+        """Every record of ``model`` in a project, oldest first, a page at a time.
+
+        For exports of very large projects. ``list_entities`` pages with
+        OFFSET, which rereads every earlier row on each page, so millions of
+        rows take hours. This reads ids in keyset windows over
+        ``(created_at, id)`` and then each page's records by id: no query
+        revisits an earlier window and no window holds more than
+        ``id_page_size`` ids. Temporary chats are included, since an export
+        needs the sessions its messages belong to. An unreadable record raises
+        as in ``list_entities``; an export never silently leaves one out.
+        """
+
+        if not 1 <= page_size <= 1000:
+            raise ValueError("page_size must be between 1 and 1000")
+        base = select(EntityRow.id, EntityRow.created_at).where(
+            EntityRow.kind == model.entity_kind,
+            EntityRow.engagement_id == engagement_id,
+        )
+        if model.entity_kind == "engagements":
+            base = base.where(not_reserved_project())
+        after: tuple[datetime, str] | None = None
+        while True:
+            statement = base
+            if after is not None:
+                statement = statement.where(
+                    or_(
+                        EntityRow.created_at > after[0],
+                        and_(
+                            EntityRow.created_at == after[0], EntityRow.id > after[1]
+                        ),
+                    )
+                )
+            statement = statement.order_by(*_entity_order(False)).limit(id_page_size)
+            async with self.database.session(bulk=True) as session:
+                window = (await session.execute(statement)).all()
+            if not window:
+                return
+            after = (window[-1].created_at, window[-1].id)
+            ids = [row.id for row in window]
+            for start in range(0, len(ids), page_size):
+                page = ids[start : start + page_size]
+                rows = await self.get_many(model, page)
+                # A record deleted since its id was read is left out.
+                entities = [rows[entity_id] for entity_id in page if entity_id in rows]
+                if entities:
+                    yield entities
+            if len(window) < id_page_size:
+                return
+
     async def chat_session_ids(self, engagement_id: str) -> list[str]:
         """The IDs of a project's listed chats, in ``list_entities`` order.
 
@@ -4462,6 +4519,45 @@ class NebulaStore:
                 self._row_to_operation_event(row)
                 for row in (await session.scalars(statement)).all()
             ]
+
+    async def iter_operation_event_pages(
+        self, engagement_id: str, *, page_size: int = 5000
+    ) -> AsyncIterator[list[OperationEvent]]:
+        """A project's operation events in ``list_operation_events`` order.
+
+        Keyset pages over ``(occurred_at, id)``: no page rereads earlier ones,
+        unlike OFFSET pages, so an export of millions of events stays linear.
+        """
+
+        if not 1 <= page_size <= 10_000:
+            raise ValueError("invalid operation event page")
+        after: tuple[datetime, str] | None = None
+        while True:
+            statement = select(OperationEventRow).where(
+                OperationEventRow.engagement_id == engagement_id
+            )
+            if after is not None:
+                statement = statement.where(
+                    or_(
+                        OperationEventRow.occurred_at > after[0],
+                        and_(
+                            OperationEventRow.occurred_at == after[0],
+                            OperationEventRow.id > after[1],
+                        ),
+                    )
+                )
+            statement = statement.order_by(
+                OperationEventRow.occurred_at, OperationEventRow.id
+            ).limit(page_size)
+            async with self.database.session(bulk=True) as session:
+                rows = (await session.scalars(statement)).all()
+                if rows:
+                    after = (rows[-1].occurred_at, rows[-1].id)
+                page = [self._row_to_operation_event(row) for row in rows]
+            if page:
+                yield page
+            if len(page) < page_size:
+                return
 
     @staticmethod
     def _row_to_operation_event(row: OperationEventRow) -> OperationEvent:
