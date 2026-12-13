@@ -2071,6 +2071,66 @@ async def test_pending_callback_turn_returns_saved_thinking_and_partial_answer(
     ]
 
 
+async def test_pending_harness_turn_describes_its_running_commands(tmp_path):
+    from nebula.v3.domain import RiskClass, ToolCall, ToolCallOrigin, ToolCallStatus
+
+    store = NebulaStore(tmp_path / "harness-pending-turn.db")
+    engagement = await store.create(Engagement(name="Harness chat"))
+    profile = await store.create(
+        ProviderProfile(name="Provider", provider_type="vllm", is_local=True)
+    )
+    session = await store.create(
+        ChatSession(
+            engagement_id=engagement.id,
+            title="Butler",
+            provider_profile_id=profile.id,
+            model="model-a",
+        )
+    )
+    turn = await store.create(
+        ChatTurn(
+            engagement_id=engagement.id,
+            session_id=session.id,
+            provider_profile_id=profile.id,
+            model="model-a",
+            status=ChatTurnStatus.ROUTING,
+        )
+    )
+    call = await store.create(
+        ToolCall(
+            engagement_id=engagement.id,
+            run_id=turn.id,
+            origin=ToolCallOrigin.CHAT,
+            chat_session_id=session.id,
+            chat_turn_id=turn.id,
+            tool_name="vendor:codex:commandExecution",
+            status=ToolCallStatus.RUNNING,
+            risk_class=RiskClass.LOCAL_READ,
+            arguments={"command": "pytest -x tests/v3"},
+        )
+    )
+    # A harness records its calls on the chat turn by ID only.
+    await store.update(ChatTurn, turn.id, {"tool_call_ids": [call.id, "gone"]})
+    client = TestClient(create_app(store, auth_token="test-token"))
+
+    response = await client.get(
+        f"/api/v1/chat/sessions/{session.id}/pending-turn", headers=_auth()
+    )
+
+    assert response.status_code == 200
+    assert response.json()["tool_call_ids"] == [call.id, "gone"]
+    assert response.json()["tool_calls"] == [
+        {
+            "tool_call_id": call.id,
+            "capability": "vendor:codex:commandExecution",
+            "display_name": None,
+            "status": "running",
+            "arguments": {"command": "pytest -x tests/v3"},
+            "summary": None,
+        }
+    ]
+
+
 async def test_chat_subagent_routes_list_and_stop_within_their_conversation(tmp_path):
     from nebula.v3.domain import ChatSubagent
 
