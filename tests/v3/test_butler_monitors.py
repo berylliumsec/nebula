@@ -15,6 +15,7 @@ from nebula.v3.butler_monitors import (
 from nebula.v3.chat import ChatService
 from nebula.v3.chat_queue import ChatQueueService
 from nebula.v3.domain import (
+    utc_now,
     ButlerMonitor,
     ChatGoal,
     ChatGoalStatus,
@@ -55,6 +56,7 @@ async def setup_monitors(tmp_path):
             session_id="goal-chat",
             objective="Summarize the weekly sales export and write a report.",
             completion_criteria=["A sales report exists"],
+            plan=["Read the export", "Total by region", "Write", "Review"],
             status=ChatGoalStatus.RUNNING,
         )
     )
@@ -94,8 +96,11 @@ async def test_goal_activity_wakes_thread_once_until_resolved(tmp_path):
     assert monitor.target_label == "Summarize the weekly sales export"
     # Nothing happened since it started: no wake.
     assert await monitors.tick() == 0
-
+    # An ordinary goal turn (usage, step counter) is not an event.
     await bump(store, goal.id)
+    assert await monitors.tick() == 0
+
+    await bump(store, goal.id, active_plan_index=1)
     assert await monitors.tick() == 1
     items = (await queue.get("butler")).items
     assert len(items) == 1
@@ -106,9 +111,10 @@ async def test_goal_activity_wakes_thread_once_until_resolved(tmp_path):
     packet = json.loads(attachment["text"])
     assert packet["monitors"][0]["monitor_id"] == monitor.id
     assert packet["monitors"][0]["new_activity"][0]["goal_id"] == goal.id
+    assert packet["monitors"][0]["new_activity"][0]["events"] == ["moved to another plan step"]
 
     # More activity while the wake waits joins the next one, not a second wake.
-    await bump(store, goal.id)
+    await bump(store, goal.id, active_plan_index=2)
     assert await monitors.tick() == 0
     assert len((await queue.get("butler")).items) == 1
 
@@ -123,7 +129,7 @@ async def test_goal_activity_wakes_thread_once_until_resolved(tmp_path):
     await monitors.resolve("butler", monitor.id, verdict="done", note="Report opened.")
     assert (await store.get(ButlerMonitor, monitor.id)).status == "done"
     await settle_queue(store)
-    await bump(store, goal.id)
+    await bump(store, goal.id, active_plan_index=3)
     assert await monitors.tick() == 0
 
 
@@ -227,3 +233,90 @@ async def test_goal_card_lists_the_monitors_watching_its_goal(tmp_path):
     await monitors.cancel("butler", on_goal.id)
     assert [item["id"] for item in await monitors.goal_watchers("goal-chat")] == [on_project.id]
     assert await monitors.goal_watchers("no-such-chat") == []
+
+
+async def test_monitor_wakes_only_on_its_chosen_events(tmp_path):
+    store, monitors, queue, goal = await setup_monitors(tmp_path)
+    with pytest.raises(MonitorError):
+        await monitors.create(
+            "butler", instruction="x", goal=goal.id, wake_on=["weather"],
+            request_key="bad-events",
+        )
+    monitor = await monitors.create(
+        "butler", instruction="Tell me when it is blocked.", goal=goal.id,
+        wake_on=["blocked", "status"], request_key="blocked-only",
+    )
+    assert monitor.wake_on == ["status", "blocked"]
+    await bump(store, goal.id, active_plan_index=1)
+    assert await monitors.tick() == 0
+    # The step change was recorded, so it is not offered later either.
+    assert (await store.get(ButlerMonitor, monitor.id)).goal_marks[goal.id]["step"] == 1
+    await bump(store, goal.id, blocked_reason="Waiting for the export file.")
+    assert await monitors.tick() == 1
+    packet = json.loads(
+        (await queue.get("butler")).items[0]["request"]["context_attachments"][0]["text"]
+    )
+    assert packet["monitors"][0]["new_activity"][0]["events"] == [
+        "blocked or block reason changed"
+    ]
+    current = await store.get(ButlerMonitor, monitor.id)
+    edited = await monitors.update(
+        "butler", monitor.id, expected_revision=current.revision, wake_on=["evidence"]
+    )
+    assert edited.wake_on == ["evidence"]
+
+
+async def test_replies_wake_at_most_once_per_interval(tmp_path):
+    from datetime import timedelta
+
+    from nebula.v3.butler_monitors import goal_events
+
+    now = utc_now()
+    old = {"status": "running", "replies": "m1", "replies_at": now.isoformat()}
+    new = {"status": "running", "replies": "m2"}
+    events, recorded = goal_events(
+        old, new, ["status", "replies"], reply_interval_minutes=10, now=now
+    )
+    # Held back: the mark keeps the old reply so it is offered once due.
+    assert events == [] and recorded["replies"] == "m1"
+    events, recorded = goal_events(
+        old, new, ["status", "replies"], reply_interval_minutes=10,
+        now=now + timedelta(minutes=11),
+    )
+    assert events == ["replies"] and recorded["replies"] == "m2"
+    # Without replies chosen, a reply is not an event.
+    assert goal_events(old, new, ["status"], reply_interval_minutes=10, now=now)[0] == []
+
+
+async def test_a_failed_check_never_pauses_the_queue_and_is_offered_again(tmp_path):
+    store, monitors, queue, goal = await setup_monitors(tmp_path)
+    monitor = await monitors.create(
+        "butler", instruction="Watch it.", goal=goal.id, request_key="retry-check",
+    )
+    await bump(store, goal.id, active_plan_index=1)
+    assert await monitors.tick() == 1
+    current = await queue.get("butler")
+    await queue.review(current, current.items[0]["id"], "Follow-up could not be dispatched")
+    after = await queue.get("butler")
+    assert after.paused is False
+    assert after.items[0]["status"] == "cancelled" and after.items[0]["dispatch_failed"]
+    # The pass settles the failed check and offers the same activity again.
+    assert await monitors.tick() == 0
+    retried = await store.get(ButlerMonitor, monitor.id)
+    assert retried.failed_wakes == 1 and "retrying" in retried.last_error
+    assert await monitors.tick() == 1
+    assert len((await queue.get("butler")).items) == 2
+
+
+async def test_two_passes_over_the_same_state_queue_one_check(tmp_path):
+    store, monitors, queue, goal = await setup_monitors(tmp_path)
+    await monitors.create(
+        "butler", instruction="Watch it.", goal=goal.id, request_key="dedupe-check",
+    )
+    await bump(store, goal.id, active_plan_index=1)
+    other = ButlerMonitorService(store, queue)
+    stale = await monitors.thread_monitors("butler")
+    assert await monitors.tick() == 1
+    # A second worker that read the monitors before the first wake was saved.
+    await other._tick_thread("butler", stale)
+    assert len((await queue.get("butler")).items) == 1

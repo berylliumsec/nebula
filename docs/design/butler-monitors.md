@@ -139,3 +139,41 @@ Butler's provider and harness instructions name `nebula.monitors.targets` and
 `nebula.monitors.create` for watching a Nebula goal or project over time, so a
 request to "monitor" a goal starts a Nebula monitor that Core keeps across turns
 and restarts. Runtime tools are unchanged.
+
+## Wake events
+
+A monitor wakes its thread on events, not on every goal update: a running goal
+updates itself every turn (usage, elapsed time, turn list), which woke Butler
+about once per goal turn. Each monitor keeps `goal_marks`, per goal the fields
+below as last offered to Butler, and the pass compares them with the goal now.
+`wake_on` chooses which count:
+
+| Event | Compared |
+|---|---|
+| `status` | goal status (a new goal in a watched project counts as started) |
+| `step` | `active_plan_index` |
+| `blocked` | `blocked_reason` |
+| `completion` | completion summary present, `completion_requires_review` |
+| `evidence` | number of completion evidence entries |
+| `subgoals` | number of child goal chats |
+| `stalled` | `consecutive_stalls` reaching 3 |
+| `needs_you` | the goal chat's latest turn waits for approval |
+| `replies` | the latest goal reply (opt-in; at most every `reply_interval_minutes`, 10 to 1440) |
+
+The default is every event except `replies`. Changes to fields not chosen are
+recorded without a wake. A reply held back by the interval keeps its old mark,
+and `seen_through` does not advance, so it is offered once due. The wake packet
+lists each goal's events. The operator chooses events in the create forms and
+edits them on a monitor; Butler uses `wake_on` on `nebula.monitors.create` and
+`nebula.monitors.update`.
+
+## Checks never pause the operator's queue
+
+A wake's queue key starts with `butler-monitor-wake:`. When the queue would put
+such an item to review (dispatch failed, its turn failed, a restart), it is
+cancelled with `dispatch_failed` instead and the queue is not paused. The pass
+then offers the same activity again (its marks are kept), up to three
+consecutive failures, after which it moves past that activity and notes it. A
+stopped or failed earlier turn does not hold a monitor check for review. The
+wake key hashes the monitors, their counts and the offered marks, so two passes
+over the same state (old and new workers during a deploy) queue one wake.
