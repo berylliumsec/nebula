@@ -1065,6 +1065,16 @@ class ButlerMonitorService:
             if isinstance(profile, HarnessProfile)
             else profile.is_local
         )
+        # A harness turn with subagents needs the child runtime the operator
+        # chose, which every send saves on the thread. (Provider sends fill it
+        # in themselves.) Without one, the wake runs without subagents rather
+        # than failing dispatch.
+        child = session.metadata.get("provider_subagent") if harness else None
+        if not isinstance(child, dict) or not (
+            child.get("harness_profile_id") or child.get("provider_profile_id")
+        ):
+            child = None
+        allow_subagents = settings.allow_subagents and (not harness or child is not None)
         request = ChatCompletionRequest(
             control_assistant=True,
             backend=session.backend,
@@ -1088,7 +1098,10 @@ class ButlerMonitorService:
             mcp_server_ids=settings.mcp_server_ids,
             hook_ids=settings.hook_ids,
             reasoning_effort=None if harness else settings.reasoning_effort,
-            allow_subagents=settings.allow_subagents,
+            allow_subagents=allow_subagents,
+            subagent_harness_profile_id=(child or {}).get("harness_profile_id") or None,
+            subagent_provider_id=(child or {}).get("provider_profile_id") or None,
+            subagent_model=(child or {}).get("model") or None,
             allow_agent_messaging=settings.allow_agent_messaging,
             max_active_subagents=settings.max_active_subagents,
             allow_cloud_tool_results=not local,

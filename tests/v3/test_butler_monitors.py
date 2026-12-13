@@ -2,6 +2,7 @@ from tests.v3.async_test_support import (
     anyio_backend as anyio_backend,
     close_database_handles as close_database_handles,
 )
+import asyncio
 import json
 
 import pytest
@@ -366,3 +367,74 @@ async def test_stopping_one_monitor_keeps_a_check_another_still_waits_on(tmp_pat
     assert await monitors.tick() == 1
     await monitors.cancel("butler", first.id)
     assert (await queue.get("butler")).items[0]["status"] == "queued"
+
+
+async def test_harness_butler_thread_wake_dispatches_with_its_saved_child_runtime(
+    tmp_path,
+):
+    """A harness Butler thread's wake runs with the child runtime it saved."""
+
+    from tests.v3.test_harness_provider_subagents import _setup
+    from nebula.v3.domain import HarnessTurn
+
+    store, project, harness, chat, _adapter, runtime = await _setup(tmp_path)
+    setting = {"harness_profile_id": harness.id, "model": "gpt-test"}
+    thread, _, first = await runtime.prepare_chat(
+        engagement_id=project.id,
+        profile_id=harness.id,
+        model=None,
+        prompt="Keep an eye on the export goal.",
+        chat_session_id=None,
+        harness_session_id=None,
+        mcp_server_ids=[],
+        provider_subagent=setting,
+        allow_agent_messaging=True,
+        control_assistant=True,
+    )
+    await (await runtime.start_chat_turn(first.id))
+    thread = await store.get(ChatSession, thread.id)
+    await store.update(
+        ChatSession,
+        thread.id,
+        {"metadata": {**thread.metadata, "allow_subagents": True}},
+        expected_revision=thread.revision,
+    )
+    await store.create(
+        ChatSession(
+            id="goal-chat",
+            engagement_id=project.id,
+            provider_profile_id="provider",
+            model="model-a",
+            title="Summarize the export",
+        )
+    )
+    goal = await store.create(
+        ChatGoal(
+            id="goal",
+            engagement_id=project.id,
+            session_id="goal-chat",
+            objective="Summarize the export.",
+            completion_criteria=["A summary exists"],
+            plan=["Read", "Write"],
+            status=ChatGoalStatus.RUNNING,
+        )
+    )
+    queue = ChatQueueService(store, chat, runtime)
+    monitors = ButlerMonitorService(store, queue)
+    await monitors.create(
+        thread.id, instruction="Watch it.", goal=goal.id, request_key="harness"
+    )
+    await bump(store, goal.id, active_plan_index=1)
+    assert await monitors.tick() == 1
+
+    for _ in range(200):
+        current = await queue.get(thread.id)
+        await queue.step(current)
+        item = (await queue.get(thread.id)).items[0]
+        if item["status"] in {"complete", "cancelled", "needs_review"}:
+            break
+        await asyncio.sleep(0.01)
+    assert item["status"] == "complete", item.get("detail")
+    turn = await store.get(HarnessTurn, item["harness_turn_id"])
+    assert turn.metadata["provider_subagent"]["harness_profile_id"] == harness.id
+    await runtime.shutdown()
