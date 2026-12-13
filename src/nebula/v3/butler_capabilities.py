@@ -33,6 +33,7 @@ from .domain import (
     message_is_replaced,
     utc_now,
 )
+from .butler_monitors import MONITOR_ACTION_NAMES
 from .execution_scope import observer_reads
 from .runtime_butler_actions import ButlerAction, butler_work_changes
 from .settings_assistant_tools import provider_plugins
@@ -545,6 +546,18 @@ class ButlerCapabilities:
                 {
                     plugin.spec.name: plugin
                     for plugin in ButlerChatExport(store, project_id).actions()
+                }
+            )
+            from .butler_monitors import ButlerMonitorService
+
+            # Monitors belong to the Butler thread itself, never the focus
+            # project, so they run where Butler is (see invoke).
+            self._actions.update(
+                {
+                    plugin.spec.name: plugin
+                    for plugin in ButlerMonitorService(store).actions(
+                        operator_turn_id
+                    )
                 }
             )
             if workspace is not None:
@@ -1522,7 +1535,7 @@ class ButlerCapabilities:
                 f"use nebula.capabilities.{route} for {name}",
                 reason=f"use_{route}",
             )
-        local = name in HOST_SUPERVISOR_ACTIONS
+        local = name in HOST_SUPERVISOR_ACTIONS or name in MONITOR_ACTION_NAMES
         if (
             self._observer
             and change

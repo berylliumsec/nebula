@@ -425,6 +425,7 @@ _CHAT_SESSION_ID_ENTITY_KINDS = frozenset(
     {
         "butler_agent_reports",
         "butler_goal_watches",
+        "butler_monitors",
         "chat_bookmarks",
         "chat_decisions",
         "chat_goals",
@@ -3693,6 +3694,7 @@ class NebulaStore:
                         (
                             "butler_agent_reports",
                             "butler_goal_watches",
+                            "butler_monitors",
                             "chat_messages",
                             "chat_turns",
                             "chat_goals",

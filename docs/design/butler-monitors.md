@@ -1,0 +1,123 @@
+# Butler monitors
+
+Status: built (2026-12-13). Mockup: Nebula Figma file, page "Butler monitors".
+
+An operator asks Butler, in a Butler thread, to keep an eye on work and act
+when something is true: "watch this goal until it writes a report, then send
+it for review", "make sure this goal covers every region before it
+closes", "keep me posted on this goal". A **monitor** is that standing
+instruction. Core keeps it, wakes the Butler thread when the watched work
+changes, and Butler decides each time whether the instruction is done.
+
+The UI calls these *monitors*, not *watches*: "Watch" already names the
+default Butler oversight authority level (`butler-oversight-ui.md`).
+
+## Contract
+
+| Journey step | Observable invariant | State authority |
+| --- | --- | --- |
+| Create from the composer | Pick a goal (or a whole project) from the thread's project and its sub-projects, write the instruction, choose "until done" or "until the goal ends"; the chip appears only after Core saves it | Core `ButlerMonitor` row |
+| Create by asking | "Watch X until …" makes the same row through `butler.monitor.create`; Butler resolves the goal by name and asks only when ambiguous | Core row; Butler's tool call |
+| Watched work changes | The thread wakes without operator input and shows one monitor card listing the new activity | Core event stream + `ChatQueue` |
+| Butler checks | Every wake ends with a verdict per monitor: `continue` or `done`; a `continue` with nothing to tell the operator collapses to one line | Core row (cursor, last verdict) |
+| Criteria met | Butler acts, the monitor becomes `done`, and the chip disappears | Core row |
+| Goal ends first | One final wake; an unmet monitor ends as `target_ended` with Butler's note | Core row |
+| Cancel or edit | From the chip popover or by asking Butler; the change shows only after Core reloads it | Core row revision |
+| Hold, deploy, reload, reconnect | A held project or a deploy handoff delays the wake; no activity is lost and the chip survives reload | Core row + cursor |
+
+## Model
+
+`ButlerMonitor` (project-scoped to the Butler thread's project):
+
+- `butler_session_id`: the root Butler thread it wakes.
+- `target`: `{kind: "goal", project_id, goal_id}` or
+  `{kind: "project", project_id}` (any goal in that project). Targets are
+  limited to the thread's project and its sub-projects
+  (`parent_engagement_id` descendants).
+- `instruction`: the operator's words, kept verbatim. It holds both the
+  condition and what to do, and may be open-ended ("keep me updated").
+- `until`: `done` (Butler decides the instruction is complete) or
+  `target_ends` (ongoing updates; ends with the goal or on cancel).
+- `status`: `active`, `done`, `target_ended`, `cancelled`.
+- `seen_through`: goal writes up to this instant have been offered to Butler.
+- `history`: a bounded list of verdicts and notes, so a later wake knows what
+  Butler already said or did.
+- `created_by`: operator (UI) or the Butler turn and the operator message it
+  answered. That message is the authorization for the monitor's actions.
+
+No expiry by default: a monitor runs until it is done, its target ends, or
+the operator cancels it.
+
+## What wakes a monitor
+
+Instructions are free-form, so a monitor does not subscribe to chosen event
+types. It wakes on any **goal activity** in its target: a goal turn ending,
+a Work check-in, a status change (blocked, completed, cancelled, resumed), a
+plan change, a report or artifact written, a subagent report, an operator
+action request. Individual tool calls do not wake it; Butler reads the goal's
+transcript when an instruction needs that detail ("make sure it covers
+every region").
+
+Delivery uses the existing durable follow-up queue (`chat_queue.py`):
+
+- One pending wake per Butler thread. Activity that arrives before Butler's
+  turn starts, or while a turn runs, joins that wake; one turn handles every
+  monitor of the thread that has new activity. This removes duplicates; it is
+  not a rate limit (`.codex/rules/no-throttling.md`).
+- The wake message is Core's (`metadata.kind == "butler_monitor_wake"`),
+  rendered as a card, never as operator text.
+- Matching runs every 15 seconds on the worker that owns the thread, beside
+  chat schedules, and reads only goals written since the monitor's cursor.
+  Butler mode threads live in Butler's home project, whose worker may read any
+  project's committed rows, so they can watch sub-projects. An older
+  project-local Butler chat can watch only its own project.
+
+## Butler's turn
+
+The wake gives Butler, per monitor: the instruction, its history, the new
+activity since the cursor, and a fresh goal snapshot. Butler ends with
+`butler.monitor.resolve(monitor_id, verdict, note)`:
+
+- `continue`: the cursor advances; the monitor stays active.
+- `done`: the monitor ends (only for `until: done`).
+- A wake that settles (its queue item completes or is removed) without a
+  verdict counts as `continue`: the cursor advances and the history records
+  `no_verdict`, so the same activity is never offered forever. A wake a deploy
+  interrupts settles the same way; per Core's crash-recovery policy Butler may
+  repeat an action and sees its own history to avoid that.
+
+Actions run with Butler's normal authority in that thread. Steering a goal
+needs the project's Steer grant; anything that needs approval still asks.
+
+Butler tools: `butler.monitor.create`, `.list`, `.update`, `.cancel`,
+`.resolve`. `BUTLER.md` guidance tells Butler to keep `continue` replies
+short when there is nothing new for the operator.
+
+## Lifecycle
+
+- Thread archived or deleted: its monitors are cancelled.
+- Goal deleted, or project archived: monitor ends `target_ended`.
+- Project hold: no wake starts (the queue already respects holds); the
+  cursor keeps the activity for one wake after release.
+- Deploy handoff: monitors are rows and cursors; nothing lives in a worker.
+
+## UI
+
+- Composer `+` menu: **Monitor a goal** → goal picker grouped by project and
+  sub-project (plus "Any goal in this project") → instruction field →
+  `Until done` / `Until the goal ends`.
+- Above the composer: an icon chip with the active monitor count; its popover
+  lists each monitor (target, instruction, last checked, last note) with
+  cancel and edit.
+- Transcript: a monitor card for each wake; Butler's `continue` with nothing
+  new collapses to one line; a finished monitor shows a closing row.
+
+## Also in this change
+
+- Settings assistant: destination and action discovery for monitors
+  (`ui/src/settingsCatalog.ts`, `nebula-settings-assistant.md`), product
+  knowledge index regenerated.
+- Tests: matcher (activity in target and sub-project → one wake), merged wake
+  across several monitors, resolve `continue` / `done` / missing verdict,
+  target ends, hold then release; real-Core Playwright for create, wake card,
+  cancel, reload.

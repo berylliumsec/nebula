@@ -768,6 +768,7 @@ CUSTOM_RESOURCES = {
     # proxy rules) that only the dedicated routes grant.
     "chat_goals",
     "butler_goal_watches",
+    "butler_monitors",
     "butler_project_states",
     "butler_global_states",
     # Goal models change only through PUT /butler/goal-models and the
@@ -2281,6 +2282,9 @@ def create_execution_kernel(
     )
 
     chat_queue = ChatQueueService(store, provider_chat, harness_runtime)
+    from .butler_monitors import ButlerMonitorService, monitors_router
+
+    butler_monitors = ButlerMonitorService(store, chat_queue)
     from .butler_oversight import ButlerOversightService, butler_router
     from .butler_review import ProviderButlerReviewer
 
@@ -2703,6 +2707,18 @@ def create_execution_kernel(
                 await startup_complete.wait()
                 while True:
                     await asyncio.sleep(15)
+                    try:
+                        # Butler monitors queue their wakes as follow-ups;
+                        # each thread fails alone inside the pass.
+                        await butler_monitors.tick()
+                    except Exception as exc:
+                        record_caught_exception(
+                            "butler",
+                            "butler.monitor.tick_failed",
+                            "A Butler monitor pass failed; the next pass retries.",
+                            exc,
+                            stage="monitor",
+                        )
                     try:
                         await provider_chat.fire_due_schedules()
                     except Exception as exc:
@@ -12352,6 +12368,11 @@ def create_execution_kernel(
     )
     app.include_router(
         queue_router(chat_queue),
+        prefix=API_PREFIX,
+        dependencies=[Depends(require_auth)],
+    )
+    app.include_router(
+        monitors_router(butler_monitors),
         prefix=API_PREFIX,
         dependencies=[Depends(require_auth)],
     )
