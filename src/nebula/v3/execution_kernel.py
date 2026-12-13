@@ -15219,6 +15219,7 @@ async def _chat_turn_summary(service: ChatService, turn: ChatTurn) -> ChatTurnSu
         else []
     )
     history = await service.turn_ledger.history(turn)
+    tool_call_ids = await service.turn_ledger.tool_call_ids(turn)
     waiting = (
         next(
             (
@@ -15233,6 +15234,39 @@ async def _chat_turn_summary(service: ChatService, turn: ChatTurn) -> ChatTurnSu
     )
     subagent_wait = waiting.get("subagent_wait") if waiting else None
     wait_ids = subagent_wait.get("ids") if isinstance(subagent_wait, dict) else None
+    ledger_calls = [
+        ChatTurnToolCallSummary(
+            tool_call_id=str(item["tool_call_id"]),
+            capability=str(item["name"]),
+            display_name=(
+                str(item["display_name"]) if item.get("display_name") else None
+            ),
+            status=str(item.get("status") or "running"),
+            arguments=(
+                item["arguments"] if isinstance(item.get("arguments"), dict) else {}
+            ),
+            summary=(
+                str(item["result_summary"]) if item.get("result_summary") else None
+            ),
+        )
+        for item in history
+        if item.get("tool_call_id") and item.get("name")
+    ]
+    # A harness turn records its calls only by ID: describe each from its
+    # ToolCall record, so the operator sees what is running, not a bare ID.
+    described = {call.tool_call_id for call in ledger_calls}
+    unrecorded = [call_id for call_id in tool_call_ids if call_id not in described]
+    records = await service.store.get_many(ToolCall, unrecorded) if unrecorded else {}
+    recorded_calls = [
+        ChatTurnToolCallSummary(
+            tool_call_id=record.id,
+            capability=record.tool_name,
+            status=record.status.value,
+            arguments=dict(record.arguments),
+        )
+        for call_id in unrecorded
+        if (record := records.get(call_id)) is not None
+    ]
     return ChatTurnSummary(
         id=turn.id,
         session_id=turn.session_id,
@@ -15247,25 +15281,8 @@ async def _chat_turn_summary(service: ChatService, turn: ChatTurn) -> ChatTurnSu
         reasoning=(await service.turn_reasoning(turn)),
         approval_id=turn.approval_id,
         harness_turn_id=turn.harness_turn_id,
-        tool_call_ids=(await service.turn_ledger.tool_call_ids(turn)),
-        tool_calls=[
-            ChatTurnToolCallSummary(
-                tool_call_id=str(item["tool_call_id"]),
-                capability=str(item["name"]),
-                display_name=(
-                    str(item["display_name"]) if item.get("display_name") else None
-                ),
-                status=str(item.get("status") or "running"),
-                arguments=(
-                    item["arguments"] if isinstance(item.get("arguments"), dict) else {}
-                ),
-                summary=(
-                    str(item["result_summary"]) if item.get("result_summary") else None
-                ),
-            )
-            for item in history
-            if item.get("tool_call_id") and item.get("name")
-        ],
+        tool_call_ids=tool_call_ids,
+        tool_calls=[*ledger_calls, *recorded_calls],
         revision=turn.revision,
         error=turn.error,
         recovery_blocked=bool(unresolved or unresolved_hooks),

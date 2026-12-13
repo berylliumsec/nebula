@@ -272,9 +272,23 @@ export function harnessLedgerEntries(items: HarnessActivityItem[]): ActivityLedg
   });
 }
 
+/** The command a call runs, as one short line: what the operator wants to see while it runs. */
+function commandText(args: Record<string, unknown> | undefined): string | undefined {
+  const raw = args?.command ?? args?.cmd;
+  const text = Array.isArray(raw) ? raw.filter((part) => typeof part === "string").join(" ") : typeof raw === "string" ? raw : "";
+  const line = text.split(/\r?\n/).map((part) => part.trim()).find(Boolean);
+  if (!line) return undefined;
+  return line.length > 120 ? `${line.slice(0, 119)}…` : line;
+}
+
 function nativeToolLabel(item: NativeActivitySource): string {
   if (item.capability === "wait_subagents") return "Collect delegated reports";
   if (item.capability === "web.search") return "Web search";
+  const command = commandText(item.arguments);
+  if (command) {
+    const host = sshToolHost(item.capability);
+    return host ? `${command} · ${host}` : command;
+  }
   const displayName = item.displayName?.trim();
   if (sshToolHost(item.capability) || !displayName || displayName.toLowerCase() === "command runtime") {
     return meaningfulLabel(item.capability, item.summary, "execution");

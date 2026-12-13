@@ -180,10 +180,18 @@ describe("activity ledger presentation model", () => {
       { assistantId: "assistant-1", toolCallId: "running-ssh", capability: "ssh.simulation-host.run_command", displayName: "Command runtime", status: "running", arguments: { command: "inspect corpus_index.json" }, evidenceIds: [], artifacts: [] },
     ]);
     expect(model.status).toBe("active");
-    expect(model.currentAction).toBe("Command on simulation-host");
-    expect(model.entries[0].label).toBe("Command on simulation-host");
+    expect(model.currentAction).toBe("inspect corpus_index.json · simulation-host");
+    expect(model.entries[0].label).toBe("inspect corpus_index.json · simulation-host");
     expect(model.entries[0].sourceTool?.arguments).toEqual({ command: "inspect corpus_index.json" });
     expect(model.entries[1].status).toBe("failed");
+  });
+
+  it("names a running harness command by what it runs", () => {
+    const model = activityLedgerFromNative("Work summary", "streaming", [
+      { assistantId: "a", toolCallId: "host", capability: "run_command", displayName: "Command runtime", status: "running", arguments: { command: "pytest tests/v3/test_chat_api.py\n-x" }, evidenceIds: [], artifacts: [] },
+      { assistantId: "a", toolCallId: "codex", capability: "vendor:codex:commandExecution", status: "running", arguments: { command: ["bash", "-lc", "ls -la"] }, evidenceIds: [], artifacts: [] },
+    ]);
+    expect(model.entries.map((entry) => entry.label)).toEqual(["bash -lc ls -la", "pytest tests/v3/test_chat_api.py"]);
   });
 
   it("keeps a Host command cancelled while queued legible", () => {
