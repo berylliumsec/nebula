@@ -27,7 +27,7 @@ function exportApi(reads: EngagementExport[]) {
   return {
     startEngagementExport: vi.fn(async () => job({ status: "queued" })),
     getEngagementExport: vi.fn(async () => reads.shift() ?? job({ status: "ready", sizeBytes: 2 })),
-    getLatestEngagementExport: vi.fn(async () => undefined),
+    getLatestEngagementExport: vi.fn(async (): Promise<EngagementExport | undefined> => undefined),
     cancelEngagementExport: vi.fn(async () => job({ status: "cancelled" })),
     downloadEngagementExport: vi.fn(async () => ({ body: null, blob: async () => new Blob(["PK"]) }) as unknown as Response),
   };
