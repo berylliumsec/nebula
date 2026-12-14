@@ -1,7 +1,7 @@
 <div align="center">
   <img src="images/logo.png" alt="Nebula Quiet Lens logo" width="120" height="120">
   <h1>Nebula</h1>
-  <p>An agentic harness for authorized security research: scoped targets, Kali and browser tooling, evidence-backed findings, and agents that keep working until the research is done</p>
+  <p>The security research harness that supervises its own agents, proves what they find, and learns from every engagement</p>
 </div>
 
 ![Quiet Lens in an empty Nebula chat, revealing the separate navigation, Session rail, composer, and top menu on hover](docs/images/quiet-lens-blank-tour.gif)
