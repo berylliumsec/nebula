@@ -68,7 +68,60 @@ from .storage import ConflictError, NotFoundError
 from .turn_incarnation import created_by_earlier_owner
 
 if TYPE_CHECKING:
+    from .domain import OperationEvent
     from .harnesses import HarnessRuntimeService
+
+# Status and coordination reads that cannot advance a goal by themselves. A
+# continuation that calls only these, such as checking for peer messages, made
+# no progress: three in a row pause the goal like tool-free ones. Reads of
+# files, commands and every write still count as activity.
+GOAL_IDLE_READ_TOOLS = frozenset(
+    {
+        "agent.list",
+        "agent.read",
+        "subagent.list",
+        "work.agents",
+        "work.get",
+        "work.list",
+    }
+)
+_GOAL_IDLE_READ_GATEWAY_TOOLS = frozenset(
+    name.replace(".", "_") for name in GOAL_IDLE_READ_TOOLS
+)
+
+
+def _idle_read(payload: dict) -> bool:
+    return (
+        payload.get("server_id") == "nebula"
+        and payload.get("tool_name") in _GOAL_IDLE_READ_GATEWAY_TOOLS
+    )
+
+
+def status_read_events_only(events: list[OperationEvent]) -> bool:
+    """Whether a turn's activity events are all Nebula status reads.
+
+    Streamed tool input or progress (Claude ``input_json_delta``, Codex MCP
+    progress) names no tool, only its ``item_id``. It belongs to the status
+    read whose start or completion event names the same item; every other
+    unnamed event still counts as activity.
+    """
+
+    idle_items = {
+        event.payload["item_id"]
+        for event in events
+        if event.payload.get("item_id") and _idle_read(event.payload)
+    }
+    return all(
+        _idle_read(event.payload)
+        or (
+            event.payload.get("type") == "output_delta"
+            and event.payload.get("server_id") is None
+            and event.payload.get("tool_name") is None
+            and event.payload.get("item_id") in idle_items
+        )
+        for event in events
+    )
+
 
 _LIVE_HARNESS_TURN_STATUSES = frozenset(
     {
