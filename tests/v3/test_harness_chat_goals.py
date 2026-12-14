@@ -377,6 +377,16 @@ async def test_status_read_only_continuations_pause_like_tool_free_ones(tmp_path
                     server_id="nebula",
                     tool_name="work_list",
                 )
+                # Claude streams the tool input under the vendor name only.
+                yield HarnessEvent(
+                    type="output_delta",
+                    item_id=item_id,
+                    item_kind="tool",
+                    item_status="streaming",
+                    title="mcp__nebula__work_list",
+                    stream="tool_input",
+                    delta="{}",
+                )
                 reads.append(
                     await runtime._gateway_call(self.request.session, "work.list", {})
                 )
@@ -1281,7 +1291,9 @@ async def test_stale_goal_dispatch_preserves_operator_resume(tmp_path, monkeypat
 
     monkeypatch.setattr(runtime, "prepare_chat", prepare_during_pause)
     try:
-        dispatched = await runtime.dispatch_running_goal(session_id, "Summarize the agenda")
+        dispatched = await runtime.dispatch_running_goal(
+            session_id, "Summarize the agenda"
+        )
         assert dispatched is None
         assert resumed is not None
         saved = await goals.get(session_id)
