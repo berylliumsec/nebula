@@ -93,6 +93,12 @@ Butler tools: `butler.monitor.create`, `.list`, `.update`, `.cancel`,
 `.resolve`. `BUTLER.md` guidance tells Butler to keep `continue` replies
 short when there is nothing new for the operator.
 
+`nebula.monitors.create` requires `goal_id` or `project_id`. A project monitor
+wakes its thread on every goal in that project, so two threads that each meant
+to watch one goal would wake each other; Butler gives `project_id` only when the
+operator asked for every goal. `goal_id` also accepts the goal chat's
+conversation id, which is what the "About the chat" preamble gives Butler.
+
 ## Lifecycle
 
 - Thread archived or deleted: its monitors are cancelled.

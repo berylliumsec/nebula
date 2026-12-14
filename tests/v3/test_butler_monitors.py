@@ -438,3 +438,70 @@ async def test_harness_butler_thread_wake_dispatches_with_its_saved_child_runtim
     turn = await store.get(HarnessTurn, item["harness_turn_id"])
     assert turn.metadata["provider_subagent"]["harness_profile_id"] == harness.id
     await runtime.shutdown()
+
+
+async def test_butler_monitors_for_two_goals_wake_only_their_own_threads(tmp_path):
+    from nebula.v3.artifacts import ArtifactStore
+    from nebula.v3.butler_capabilities import ButlerCapabilities
+    from nebula.v3.domain import ChatTurn
+
+    store, monitors, queue, goal = await setup_monitors(tmp_path)
+    profile_id = (await store.get(ChatSession, "butler")).provider_profile_id
+    for session_id, title in (("butler-b", "Butler B"), ("other-chat", "Write the forecast")):
+        await store.create(
+            ChatSession(
+                id=session_id,
+                engagement_id="p",
+                provider_profile_id=profile_id,
+                model="model-a",
+                title=title,
+                metadata={"control_assistant": True} if session_id == "butler-b" else {},
+            )
+        )
+    other = await store.create(
+        ChatGoal(
+            engagement_id="p",
+            session_id="other-chat",
+            objective="Write the forecast.",
+            completion_criteria=["A forecast exists"],
+            plan=["Draft", "Review"],
+            status=ChatGoalStatus.RUNNING,
+        )
+    )
+
+    async def ask(thread: str, arguments: dict) -> dict:
+        turn = await store.create(
+            ChatTurn(
+                engagement_id="p",
+                session_id=thread,
+                model="model-a",
+                provider_profile_id=profile_id,
+            )
+        )
+        capabilities = await ButlerCapabilities.create(
+            store, ArtifactStore(tmp_path / "artifacts"), "p", operator_turn_id=turn.id
+        )
+        return await capabilities.invoke(
+            {"operation": "nebula.monitors.create", "arguments": arguments},
+            change=True,
+        )
+
+    # No silent project-wide monitor: Butler must name the goal or the project.
+    with pytest.raises(Exception, match="goal_id"):
+        await ask("butler", {"instruction": "Watch the sales goal.", "request_id": "no-target-1"})
+    # The "About the chat" preamble gives Butler the goal chat's conversation id.
+    first = await ask(
+        "butler",
+        {"instruction": "Watch the sales goal.", "goal_id": "goal-chat", "request_id": "sales-goal-1"},
+    )
+    assert first["monitor"]["target_kind"] == "goal"
+    assert first["monitor"]["target_goal_id"] == goal.id
+    await ask(
+        "butler-b",
+        {"instruction": "Watch the forecast.", "goal_id": other.id, "request_id": "forecast-1"},
+    )
+
+    await bump(store, other.id, active_plan_index=1)
+    assert await monitors.tick() == 1
+    assert (await queue.get("butler")).items == []
+    assert len((await queue.get("butler-b")).items) == 1
