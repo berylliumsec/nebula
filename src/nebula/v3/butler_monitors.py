@@ -292,6 +292,11 @@ class ButlerMonitorService:
             engagement_id=goal.engagement_id,
             limit=200,
         )
+        holders = {
+            monitor.session_id for monitor in monitors if monitor.target_goal_id == goal.id
+        }
+        # A project monitor does not wake for a goal another thread monitors
+        # by itself (see _claimed_elsewhere), so it is not listed for it.
         watching = [
             monitor
             for monitor in monitors
@@ -299,6 +304,7 @@ class ButlerMonitorService:
             or (
                 monitor.target_kind == "project"
                 and monitor.target_project_id == goal.engagement_id
+                and not holders - {monitor.session_id}
             )
         ]
         items: list[dict[str, Any]] = []
@@ -949,8 +955,13 @@ class ButlerMonitorService:
             goals: list[dict[str, Any]] = []
             advance = True
             target_ended = False
+            claimed = await self._claimed_elsewhere(monitor, changed)
             for goal in changed:
                 new = await self._mark(goal)
+                if goal.id in claimed:
+                    # Another thread monitors this goal: only that thread wakes.
+                    marks[goal.id] = {**new, "held": False}
+                    continue
                 old = marks.get(goal.id)
                 if old is None and goal.created_at > monitor.created_at:
                     events, recorded = ["started"], dict(new)
@@ -987,6 +998,31 @@ class ButlerMonitorService:
                 "goals": goals[:CHANGED_GOALS_SHOWN],
                 "more": len(goals) > CHANGED_GOALS_SHOWN,
             }
+
+    async def _claimed_elsewhere(
+        self, monitor: ButlerMonitor, goals: list[ChatGoal]
+    ) -> set[str]:
+        """Goals a project monitor skips: another thread monitors each by itself.
+
+        A goal's wakes go only to the threads monitoring that goal, so a
+        project monitor in a different thread stays quiet for it.
+        """
+
+        if monitor.target_kind != "project" or not goals:
+            return set()
+        watchers = await self.store.find_entities(
+            ButlerMonitor,
+            {
+                "status": "active",
+                "target_kind": "goal",
+                "target_goal_id": [goal.id for goal in goals],
+            },
+        )
+        return {
+            watcher.target_goal_id
+            for watcher in watchers
+            if watcher.target_goal_id and watcher.session_id != monitor.session_id
+        }
 
     @staticmethod
     def _reply_held(monitor: ButlerMonitor) -> bool:
@@ -1235,7 +1271,7 @@ class ButlerMonitorService:
             ),
             (
                 "nebula.monitors.create",
-                "Start a monitor when the operator asks you to watch or keep an eye on a goal or project over time (until a report exists, until something happens, or to keep them posted). Give goal_id for one goal (its goal id from nebula.monitors.targets, or the goal chat's conversation id), or project_id only when the operator asked to watch every goal in a project: a project monitor wakes this thread on any goal there. One of the two is required. instruction is the operator's condition and action in their words. until 'done' ends it when you resolve it done; 'target_ends' keeps it until the goal ends or the operator cancels. Core then wakes this thread when a chosen event happens (wake_on).",
+                "Start a monitor when the operator asks you to watch or keep an eye on a goal or project over time (until a report exists, until something happens, or to keep them posted). Give goal_id for one goal (its goal id from nebula.monitors.targets, or the goal chat's conversation id), or project_id only when the operator asked to watch every goal in a project: a project monitor wakes this thread on any goal there that no other thread monitors. One of the two is required. instruction is the operator's condition and action in their words. until 'done' ends it when you resolve it done; 'target_ends' keeps it until the goal ends or the operator cancels. Core then wakes this thread when a chosen event happens (wake_on).",
                 {
                     "instruction": {"type": "string", "minLength": 1, "maxLength": 4000},
                     "goal_id": identifier,

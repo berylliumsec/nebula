@@ -505,3 +505,64 @@ async def test_butler_monitors_for_two_goals_wake_only_their_own_threads(tmp_pat
     assert await monitors.tick() == 1
     assert (await queue.get("butler")).items == []
     assert len((await queue.get("butler-b")).items) == 1
+
+
+async def test_a_watched_goal_wakes_only_the_thread_monitoring_it(tmp_path):
+    store, monitors, queue, goal = await setup_monitors(tmp_path)
+    profile_id = (await store.get(ChatSession, "butler")).provider_profile_id
+    await store.create(
+        ChatSession(
+            id="butler-b",
+            engagement_id="p",
+            provider_profile_id=profile_id,
+            model="model-a",
+            title="Butler B",
+            metadata={"control_assistant": True},
+        )
+    )
+    owned = await monitors.create(
+        "butler", instruction="Tell me when the sales goal moves.", goal=goal.id
+    )
+    # Another thread watches every goal in the project.
+    await monitors.create(
+        "butler-b", instruction="Keep me posted on this project.", project="p"
+    )
+
+    await bump(store, goal.id, active_plan_index=1)
+    assert await monitors.tick() == 1
+    assert len((await queue.get("butler")).items) == 1
+    assert (await queue.get("butler-b")).items == []
+    # The goal card names only the thread that wakes for it.
+    assert [row["session_id"] for row in await monitors.goal_watchers("goal-chat")] == ["butler"]
+
+    # Once that monitor ends, the project monitor does not replay what it skipped.
+    await monitors.cancel("butler", owned.id)
+    assert await monitors.tick() == 0
+    assert (await queue.get("butler-b")).items == []
+
+    # A goal no thread monitors on its own still wakes the project monitor.
+    await store.create(
+        ChatSession(
+            id="other-chat",
+            engagement_id="p",
+            provider_profile_id=profile_id,
+            model="model-a",
+            title="Write the forecast",
+        )
+    )
+    other = await store.create(
+        ChatGoal(
+            engagement_id="p",
+            session_id="other-chat",
+            objective="Write the forecast.",
+            completion_criteria=["A forecast exists"],
+            plan=["Draft", "Review"],
+            status=ChatGoalStatus.RUNNING,
+        )
+    )
+    await bump(store, other.id, active_plan_index=1)
+    assert await monitors.tick() == 1
+    items = (await queue.get("butler-b")).items
+    assert len(items) == 1
+    packet = json.loads(items[0]["request"]["context_attachments"][0]["text"])
+    assert [row["goal_id"] for row in packet["monitors"][0]["new_activity"]] == [other.id]

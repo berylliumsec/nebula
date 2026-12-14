@@ -99,6 +99,12 @@ to watch one goal would wake each other; Butler gives `project_id` only when the
 operator asked for every goal. `goal_id` also accepts the goal chat's
 conversation id, which is what the "About the chat" preamble gives Butler.
 
+A goal's activity wakes only the threads that monitor that goal. A project
+monitor skips any goal that an active goal monitor in another thread watches:
+it records the goal's marks without waking, so its thread stays quiet while
+that thread holds the goal, and it resumes from the current state once that
+monitor ends. A goal no other thread monitors still wakes the project monitor.
+
 ## Lifecycle
 
 - Thread archived or deleted: its monitors are cancelled.
