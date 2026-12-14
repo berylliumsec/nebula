@@ -434,7 +434,15 @@ class ButlerMonitorService:
                 try:
                     target = await self.store.get(ChatGoal, goal)
                 except NotFoundError as exc:
-                    raise MonitorError("that goal does not exist") from exc
+                    # Butler often knows a goal only by its chat's conversation
+                    # id (the "About the chat" preamble carries that one).
+                    found = await self.store.find_entities(
+                        ChatGoal, {"session_id": goal}, limit=1
+                    )
+                    if not found:
+                        raise MonitorError("that goal does not exist") from exc
+                    target = found[0]
+                goal = target.id
                 if target.engagement_id not in projects:
                     raise MonitorError(
                         "choose a goal in this thread's project or its sub-projects"
@@ -1139,6 +1147,13 @@ class ButlerMonitorService:
             return await self.targets(await thread())
 
         async def create(arguments: dict[str, Any]) -> dict[str, Any]:
+            if not arguments.get("goal_id") and not arguments.get("project_id"):
+                # A silent project-wide default woke every thread in the project
+                # on every goal's events when the operator meant one goal.
+                raise MonitorError(
+                    "give goal_id for one goal, or project_id when the operator asked "
+                    "to watch every goal in a project"
+                )
             monitor = await self.create(
                 await thread(),
                 instruction=arguments["instruction"],
@@ -1220,7 +1235,7 @@ class ButlerMonitorService:
             ),
             (
                 "nebula.monitors.create",
-                "Start a monitor when the operator asks you to watch or keep an eye on a goal or project over time (until a report exists, until something happens, or to keep them posted). Give goal_id for one goal (find it with nebula.monitors.targets), or project_id for any goal in a project; leave both out for this thread's project. instruction is the operator's condition and action in their words. until 'done' ends it when you resolve it done; 'target_ends' keeps it until the goal ends or the operator cancels. Core then wakes this thread when a chosen event happens (wake_on).",
+                "Start a monitor when the operator asks you to watch or keep an eye on a goal or project over time (until a report exists, until something happens, or to keep them posted). Give goal_id for one goal (its goal id from nebula.monitors.targets, or the goal chat's conversation id), or project_id only when the operator asked to watch every goal in a project: a project monitor wakes this thread on any goal there. One of the two is required. instruction is the operator's condition and action in their words. until 'done' ends it when you resolve it done; 'target_ends' keeps it until the goal ends or the operator cancels. Core then wakes this thread when a chosen event happens (wake_on).",
                 {
                     "instruction": {"type": "string", "minLength": 1, "maxLength": 4000},
                     "goal_id": identifier,
