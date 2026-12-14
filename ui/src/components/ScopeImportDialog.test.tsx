@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import type { ApiClient } from "../api/client";
+import { ApiError, type ApiClient } from "../api/client";
 import type {
   EngagementScopePolicy,
   HarnessProfile,
@@ -119,9 +119,13 @@ describe("ScopeImportDialog", () => {
     expect(
       screen.getByRole("checkbox", { name: /192\.0\.2\.7\/32/ }),
     ).toBeChecked();
+    // Excluded targets are warnings only: the allowlist cannot enforce them.
     expect(
-      screen.getByRole("checkbox", { name: /admin\.example\.test/ }),
-    ).toBeDisabled();
+      screen.queryByRole("checkbox", { name: /admin\.example\.test/ }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { name: /Out of scope · 1 · warning only/ }),
+    ).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Apply 1 target" }));
 
     await waitFor(() =>
@@ -134,6 +138,7 @@ describe("ScopeImportDialog", () => {
     );
     expect(onApplied).toHaveBeenCalledWith(
       expect.objectContaining({ revision: 5 }),
+      1,
     );
     expect(onClose).toHaveBeenCalled();
   });
@@ -179,5 +184,60 @@ describe("ScopeImportDialog", () => {
         model: "codex-model",
       }),
     ));
+  });
+
+  it("reloads a scope changed elsewhere and keeps the review for a second apply", async () => {
+    const applyScopeImport = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiError("revision conflict", 409))
+      .mockResolvedValueOnce({
+        scope: { ...scope, revision: 6 },
+        scopeImport: { ...imported, status: "applied" },
+      });
+    const latest = { ...scope, allowedDomains: ["other.test"], revision: 5 };
+    const getEngagementScope = vi.fn().mockResolvedValue(latest);
+    const onScopeRefreshed = vi.fn();
+    const api = {
+      createScopeImport: vi.fn().mockResolvedValue(imported),
+      applyScopeImport,
+      getEngagementScope,
+      discardScopeImport: vi.fn(),
+    } as unknown as ApiClient;
+    const props = {
+      api,
+      engagementId: "eng-1",
+      providers: [provider],
+      onApplied: vi.fn(),
+      onScopeRefreshed,
+      onClose: vi.fn(),
+    };
+    const { rerender } = render(<ScopeImportDialog {...props} scope={scope} />);
+    fireEvent.change(screen.getByLabelText("Choose scope document"), {
+      target: { files: [new File(["target"], "scope.csv", { type: "text/csv" })] },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Analyze document" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Apply 1 target" }));
+    await screen.findByText(/changed elsewhere \(now revision 5\)/);
+    expect(onScopeRefreshed).toHaveBeenCalledWith(latest);
+    rerender(<ScopeImportDialog {...props} scope={latest} />);
+    fireEvent.click(screen.getByRole("button", { name: "Apply 1 target" }));
+    await waitFor(() =>
+      expect(applyScopeImport).toHaveBeenLastCalledWith("eng-1", "import-1", ["allowed"], 5),
+    );
+  });
+
+  it("explains that a Local only project cannot send the brief to a cloud runtime", () => {
+    render(
+      <ScopeImportDialog
+        api={{} as ApiClient}
+        engagementId="eng-1"
+        scope={scope}
+        providers={[{ ...provider, local: false, kind: "commercial", privacy: "cloud" } as ProviderHealth]}
+        onApplied={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(screen.getByText(/This project is Local only/)).toBeVisible();
+    expect(screen.queryByRole("checkbox", { name: /Allow this request/ })).not.toBeInTheDocument();
   });
 });

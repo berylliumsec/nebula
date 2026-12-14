@@ -324,11 +324,11 @@ export const settingCatalog: SettingCatalogEntry[] = [
   {
     id: "settings.network-scope",
     label: "Project policy and network scope",
-    description: "Control targets, ports, URLs, approvals, limits and Always loaded tools. Never bypasses permissions and scope restrictions for all enabled Core-managed tools",
+    description: "Control targets, ports, URLs, approvals, limits and Always loaded tools; Import from document extracts allowed targets from a bug bounty brief or SOW for review. Never bypasses permissions and scope restrictions for all enabled Core-managed tools",
     category: "Project Policy",
     scope: "Project",
     target: "engagement-policy-settings",
-    keywords: ["project scope", "network action", "high impact action", "persistent change", "destructive change", "host mode", "docker mode", "execution mode", "backup", "network", "scope", "domain", "cidr", "port", "url", "allowlist", "all targets", "approval", "privacy", "timeout", "prohibited actions", "always loaded tools", "pinned tools", "on demand tools", "mcp tools", "loaded schemas", "tool context", "tool compaction", "notebook", "notebook host consent", "notebook package downloads", "notebook package installation", "restart notebook kernel", "notebook file index", "connect notebook index", "remove notebook index", "scope import", "scope document", "review targets", "discard import"],
+    keywords: ["project scope", "network action", "high impact action", "persistent change", "destructive change", "host mode", "docker mode", "execution mode", "backup", "network", "scope", "domain", "cidr", "port", "url", "allowlist", "all targets", "approval", "privacy", "timeout", "prohibited actions", "always loaded tools", "pinned tools", "on demand tools", "mcp tools", "loaded schemas", "tool context", "tool compaction", "notebook", "notebook host consent", "notebook package downloads", "notebook package installation", "restart notebook kernel", "notebook file index", "connect notebook index", "remove notebook index", "scope import", "scope document", "review targets", "discard import", "import from document", "import scope from document", "bug bounty brief", "program brief", "program policy", "statement of work", "SOW", "rules of engagement", "out-of-scope targets", "excluded targets"],
   },
   {
     id: "settings.operators",

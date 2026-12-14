@@ -5,13 +5,14 @@ import {
   type ChangeEvent,
   type FormEvent,
 } from "react";
-import { FileUp, LoaderCircle, ShieldCheck, X } from "lucide-react";
-import type { ApiClient } from "../api/client";
+import { AlertTriangle, FileUp, LoaderCircle, ShieldCheck, X } from "lucide-react";
+import { ApiError, type ApiClient } from "../api/client";
 import type {
   EngagementScopePolicy,
   HarnessProfile,
   ProviderHealth,
   ScopeImport,
+  ScopeImportCandidate,
 } from "../api/types";
 import { DiagnosticErrorNotice, logCaughtDiagnostic } from "../diagnostics";
 import { aiRuntimeLabel, aiRuntimeOptions } from "./aiRuntimes";
@@ -27,8 +28,32 @@ interface ScopeImportDialogProps {
   scope: EngagementScopePolicy;
   providers: ProviderHealth[];
   harnesses?: HarnessProfile[];
-  onApplied: (scope: EngagementScopePolicy) => void;
+  /** Receives Core's saved scope and how many reviewed targets it added. */
+  onApplied: (scope: EngagementScopePolicy, appliedCount: number) => void;
+  /** Receives Core's current scope after another change made the review stale. */
+  onScopeRefreshed?: (scope: EngagementScopePolicy) => void;
   onClose: () => void;
+}
+
+function selectable(candidate: ScopeImportCandidate): boolean {
+  return candidate.classification === "allowed" && Boolean(candidate.normalizedValue);
+}
+
+function CandidateText({ candidate }: { candidate: ScopeImportCandidate }) {
+  return (
+    <span>
+      <strong>{candidate.normalizedValue ?? candidate.rawValue}</strong>
+      <small>
+        {candidate.targetType.toUpperCase()} · {candidate.sourceLocation}
+      </small>
+      {candidate.sourceExcerpt && <em>{candidate.sourceExcerpt}</em>}
+      {candidate.warnings.map((warning) => (
+        <em className="scope-import-candidate-warning" key={warning}>
+          <AlertTriangle size={12} aria-hidden="true" /> {warning}
+        </em>
+      ))}
+    </span>
+  );
 }
 
 function encodeBase64(buffer: ArrayBuffer): string {
@@ -47,6 +72,7 @@ export function ScopeImportDialog({
   providers,
   harnesses = [],
   onApplied,
+  onScopeRefreshed,
   onClose,
 }: ScopeImportDialogProps) {
   const inputRef = useRef<HTMLInputElement>(null);
@@ -65,12 +91,25 @@ export function ScopeImportDialog({
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [busy, setBusy] = useState<"extract" | "apply">();
   const [error, setError] = useState<string>();
+  // Core refuses a remote runtime for a Local only project, so say so here
+  // rather than after the document has been uploaded.
+  const localOnlyBlocked = Boolean(
+    selectedRuntime && !selectedRuntime.local && scope.localOnly,
+  );
   const cloudBlocked = Boolean(
-    selectedRuntime && !selectedRuntime.local && !selectedRuntime.permitsSensitiveData,
+    selectedRuntime && !selectedRuntime.local
+      && (scope.localOnly || !selectedRuntime.permitsSensitiveData),
   );
   const needsCloudConfirmation = Boolean(
-    selectedRuntime && !selectedRuntime.local && selectedRuntime.permitsSensitiveData,
+    selectedRuntime && !selectedRuntime.local && !cloudBlocked,
   );
+  const allowed = result?.candidates.filter(selectable) ?? [];
+  const excluded = result?.candidates.filter(
+    (candidate) => candidate.classification === "excluded",
+  ) ?? [];
+  const unresolved = result?.candidates.filter(
+    (candidate) => candidate.classification !== "excluded" && !selectable(candidate),
+  ) ?? [];
 
   const chooseFile = (event: ChangeEvent<HTMLInputElement>) => {
     const next = event.target.files?.[0];
@@ -114,15 +153,7 @@ export function ScopeImportDialog({
       });
       setResult(created);
       setSelectedIds(
-        new Set(
-          created.candidates
-            .filter(
-              (candidate) =>
-                candidate.classification === "allowed" &&
-                candidate.normalizedValue,
-            )
-            .map((candidate) => candidate.id),
-        ),
+        new Set(created.candidates.filter(selectable).map((candidate) => candidate.id)),
       );
     } catch (caughtError) {
       void logCaughtDiagnostic(
@@ -152,7 +183,7 @@ export function ScopeImportDialog({
         [...selectedIds],
         scope.revision,
       );
-      onApplied(applied.scope);
+      onApplied(applied.scope, selectedIds.size);
       onClose();
     } catch (caughtError) {
       void logCaughtDiagnostic(
@@ -161,6 +192,29 @@ export function ScopeImportDialog({
         caughtError,
         "scope_import_dialog",
       );
+      if (
+        caughtError instanceof ApiError &&
+        caughtError.status === 409 &&
+        onScopeRefreshed
+      ) {
+        // Another device or agent saved the scope meanwhile. Apply only adds
+        // entries, so the same review can be applied to the newer revision.
+        try {
+          const latest = await api.getEngagementScope(engagementId);
+          onScopeRefreshed(latest);
+          setError(
+            `Network scope changed elsewhere (now revision ${latest.revision}). Review the targets and apply again.`,
+          );
+          return;
+        } catch (readError) {
+          void logCaughtDiagnostic(
+            "interface.scope_import.scope_reload_failed",
+            "Network scope could not be reloaded after an apply conflict.",
+            readError,
+            "scope_import_dialog",
+          );
+        }
+      }
       setError(
         caughtError instanceof Error
           ? caughtError.message
@@ -279,7 +333,11 @@ export function ScopeImportDialog({
             )}
             {cloudBlocked && (
               <DiagnosticErrorNotice
-                error={`${selectedRuntime?.name ?? "This runtime"} cannot receive project data.`}
+                error={
+                  localOnlyBlocked
+                    ? "This project is Local only. Choose a local runtime, or turn off Local only in Network scope and save first."
+                    : `${selectedRuntime?.name ?? "This runtime"} cannot receive project data.`
+                }
                 fallback="This runtime cannot receive the document."
                 compact
               />
@@ -324,55 +382,85 @@ export function ScopeImportDialog({
                 </ul>
               </details>
             )}
+            {scope.allowAllTargets && (
+              <p className="provider-dialog-note">
+                This project currently allows all destinations. Applied targets
+                are saved and take effect when Network scope is set to Bounded.
+              </p>
+            )}
             <div
               className="scope-import-candidates"
               role="group"
               aria-label="Proposed scope targets"
             >
-              {result.candidates.map((candidate) => {
-                const selectable =
-                  candidate.classification === "allowed" &&
-                  Boolean(candidate.normalizedValue);
-                return (
-                  <label
-                    className={`scope-import-candidate ${candidate.classification}`}
-                    key={candidate.id}
-                  >
-                    <input
-                      type="checkbox"
-                      disabled={!selectable || busy === "apply"}
-                      checked={selectable && selectedIds.has(candidate.id)}
-                      onChange={(event) =>
-                        setSelectedIds((current) => {
-                          const next = new Set(current);
-                          if (event.target.checked) next.add(candidate.id);
-                          else next.delete(candidate.id);
-                          return next;
-                        })
-                      }
-                    />
-                    <span>
-                      <strong>
-                        {candidate.normalizedValue ?? candidate.rawValue}
-                      </strong>
-                      <small>
-                        {candidate.targetType.toUpperCase()} ·{" "}
-                        {candidate.classification} · {candidate.sourceLocation}
-                      </small>
-                      {candidate.sourceExcerpt && (
-                        <em>{candidate.sourceExcerpt}</em>
-                      )}
-                      {candidate.warnings.map((warning) => (
-                        <em key={warning}>{warning}</em>
-                      ))}
-                    </span>
-                  </label>
-                );
-              })}
               {result.candidates.length === 0 && (
                 <p>No scope targets were found in this document.</p>
               )}
+              {allowed.length > 0 && (
+                <section aria-labelledby="scope-import-allowed">
+                  <h3 id="scope-import-allowed">
+                    Add to allowed targets · {selectedIds.size} of {allowed.length}
+                  </h3>
+                  {allowed.map((candidate) => (
+                    <label className="scope-import-candidate allowed" key={candidate.id}>
+                      <input
+                        type="checkbox"
+                        disabled={busy === "apply"}
+                        checked={selectedIds.has(candidate.id)}
+                        onChange={(event) =>
+                          setSelectedIds((current) => {
+                            const next = new Set(current);
+                            if (event.target.checked) next.add(candidate.id);
+                            else next.delete(candidate.id);
+                            return next;
+                          })
+                        }
+                      />
+                      <CandidateText candidate={candidate} />
+                    </label>
+                  ))}
+                </section>
+              )}
+              {excluded.length > 0 && (
+                <section aria-labelledby="scope-import-excluded">
+                  <h3 id="scope-import-excluded">
+                    Out of scope · {excluded.length} · warning only
+                  </h3>
+                  <p className="provider-dialog-note">
+                    Network scope is an allowlist and cannot block these. They
+                    stay unauthorized only while no allowed entry covers them.
+                  </p>
+                  <ul>
+                    {excluded.map((candidate) => (
+                      <li className="scope-import-candidate excluded" key={candidate.id}>
+                        <CandidateText candidate={candidate} />
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
+              {unresolved.length > 0 && (
+                <section aria-labelledby="scope-import-unresolved">
+                  <h3 id="scope-import-unresolved">
+                    Needs your decision · {unresolved.length} · not applied
+                  </h3>
+                  <p className="provider-dialog-note">
+                    Add any you confirm in Network scope after this import.
+                  </p>
+                  <ul>
+                    {unresolved.map((candidate) => (
+                      <li className="scope-import-candidate ambiguous" key={candidate.id}>
+                        <CandidateText candidate={candidate} />
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
             </div>
+            <p className="provider-dialog-note">
+              Applying adds only checked targets to the saved Network scope.
+              Ports, time window and other settings stay unchanged.
+            </p>
           </div>
         )}
         {error && (

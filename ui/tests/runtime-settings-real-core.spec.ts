@@ -159,3 +159,91 @@ for (const runtime of ["provider", "harness"] as const) {
     }
   });
 }
+
+test("stabilization real Core network scope imports a reviewed program brief", async ({page, resources}) => {
+  test.setTimeout(120_000);
+  page.setDefaultTimeout(15_000);
+  // Synthetic program brief: every proposed value appears verbatim, as Core requires.
+  const brief = [
+    "# Synthetic Shop bug bounty program",
+    "## In scope",
+    "- *.shop.example (all subdomains)",
+    "- 198.51.100.0/24 (staging network)",
+    "## Out of scope",
+    "- admin.shop.example (internal staff portal)",
+    "## Unclear",
+    "- https://partner.example/api may be in scope; confirm with the program team.",
+  ].join("\n");
+  const extraction = {
+    candidates: [
+      {target_type: "domain", classification: "allowed", raw_value: "*.shop.example", source_location: "In scope", source_excerpt: "all subdomains"},
+      {target_type: "cidr", classification: "allowed", raw_value: "198.51.100.0/24", source_location: "In scope", source_excerpt: "staging network"},
+      {target_type: "domain", classification: "excluded", raw_value: "admin.shop.example", source_location: "Out of scope", source_excerpt: "internal staff portal"},
+      {target_type: "url", classification: "ambiguous", raw_value: "https://partner.example/api", source_location: "Unclear", source_excerpt: "confirm with the program team"},
+    ],
+    warnings: [],
+  };
+  const stub = await startLocalModelStub({responseContent: JSON.stringify(extraction)});
+  resources.own("model service", stub, stopLocalModelStub);
+  const core = await startRealCore({bindHost: "0.0.0.0", browserHost: localNetworkIpv4()});
+  resources.own("Core", core, stopRealCore, value => value.logs?.() ?? "Core logs unavailable.");
+  const api = await playwrightRequest.newContext({baseURL: `${core.origin}/api/v1/`, extraHTTPHeaders: {Authorization: `Bearer ${core.token}`}});
+  resources.own("API context", api, value => value.dispose());
+  const created = await api.post("engagements", {data: {name: "Synthetic Shop bounty", status: "active", client_name: null, tags: [], workspace_path: null, metadata: {}}});
+  expect(created.ok(), await created.text()).toBe(true);
+  const projectId = (await created.json() as {id: string}).id;
+  const providerResponse = await api.post("providers", {data: {name: "Local scope extractor", provider_type: "vllm", endpoint: `${stub.origin}/v1`, enabled: true,
+    is_local: true, model_allowlist: ["security-model"], privacy: {local_only: true, residency: [], permits_sensitive_data: false},
+    metadata: {default_model: "security-model", options: {context_window: 32768}}}});
+  expect(providerResponse.ok(), await providerResponse.text()).toBe(true);
+  const provider = await providerResponse.json() as {id: string; revision: number};
+  const verified = await api.post(`providers/${provider.id}/capabilities/verify`, {data: {model: "security-model", expected_revision: provider.revision}});
+  expect(verified.ok(), await verified.text()).toBe(true);
+
+  await pairRealCoreBrowser(page, core, "Scope import LAN browser");
+  // Opening the project selects it; Settings then edits that project's policy.
+  await page.goto(`${core.origin}/projects/${projectId}/workbench?view=chat`);
+  await expect(page.locator(".connection-chip")).toHaveClass(/\b(ready|degraded)\b/, {timeout: 20_000});
+  await page.goto(`${core.origin}/settings#engagement-policy-settings`);
+  await expect(page.getByText("Synthetic Shop bounty · deny network unless scoped")).toBeVisible();
+  const domains = page.getByRole("textbox", {name: /^Allowed domains/});
+  const cidrs = page.getByRole("textbox", {name: /^Allowed CIDRs/});
+  // The project's worker starts on first use; the policy form waits for it.
+  await expect(domains).toBeEnabled({timeout: 60_000});
+  await expect(domains).toHaveValue("");
+  await page.getByRole("button", {name: "Import from document"}).click();
+  const dialog = page.getByRole("dialog", {name: "Import scope targets"});
+  await dialog.getByLabel("Choose scope document").setInputFiles({name: "shop-bounty-brief.md", mimeType: "text/markdown", buffer: Buffer.from(brief)});
+  await expect(dialog.getByRole("combobox", {name: "Scope import runtime"})).toHaveValue(`provider:${provider.id}`);
+  await dialog.getByRole("button", {name: "Analyze document"}).click();
+
+  await expect(dialog.getByRole("heading", {name: /Add to allowed targets · 2 of 2/})).toBeVisible({timeout: 30_000});
+  await expect(dialog.getByRole("heading", {name: /Out of scope · 1 · warning only/})).toBeVisible();
+  await expect(dialog.getByText(/cannot block these/)).toBeVisible();
+  // The wildcard that covers the excluded host warns on the target itself.
+  await expect(dialog.locator("label.scope-import-candidate", {hasText: "*.shop.example"}).locator(".scope-import-candidate-warning")).toContainText("covers excluded target admin.shop.example");
+  await expect(dialog.getByRole("heading", {name: /Needs your decision · 1 · not applied/})).toBeVisible();
+  await expect(dialog.getByRole("checkbox")).toHaveCount(2);
+
+  // Another device saves the scope meanwhile; the review must survive Core's conflict.
+  const {id: _id, engagement_id: _project, created_at: _created, updated_at: _updated, revision, ...current} = await (await api.get(`engagements/${projectId}/scope`)).json() as Record<string, unknown> & {revision: number};
+  const elsewhere = await api.put(`engagements/${projectId}/scope`, {data: {...current, prohibited_actions: ["denial of service"], expected_revision: revision}});
+  expect(elsewhere.ok(), await elsewhere.text()).toBe(true);
+  await dialog.getByRole("button", {name: "Apply 2 targets"}).click();
+  await expect(dialog.getByText(/Network scope changed elsewhere/)).toBeVisible();
+  await dialog.getByRole("button", {name: "Apply 2 targets"}).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByRole("status").filter({hasText: "Added 2 imported targets to Network scope."})).toBeVisible();
+  await expect(domains).toHaveValue("*.shop.example");
+  await expect(cidrs).toHaveValue("198.51.100.0/24");
+  await expect(page.getByRole("textbox", {name: /^Prohibited actions/})).toHaveValue("denial of service");
+
+  const saved = await (await api.get(`engagements/${projectId}/scope`)).json() as {allowed_domains: string[]; allowed_cidrs: string[]; allowed_urls: string[]; prohibited_actions: string[]};
+  expect(saved.allowed_domains).toEqual(["*.shop.example"]);
+  expect(saved.allowed_cidrs).toEqual(["198.51.100.0/24"]);
+  expect(saved.allowed_urls).toEqual([]);
+  expect(saved.prohibited_actions).toEqual(["denial of service"]);
+  await page.reload();
+  await expect(domains).toHaveValue("*.shop.example");
+  await expect(cidrs).toHaveValue("198.51.100.0/24");
+});
