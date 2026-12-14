@@ -30,6 +30,20 @@ def _auth():
     return {"Authorization": "Bearer test-token"}
 
 
+async def _require_approval(store: NebulaStore, project: Engagement) -> None:
+    """Opt the project into on_boundary; new projects default to never, which
+    bypasses scope checks and auto-approves browser actions."""
+    [policy] = await store.list_entities(
+        AutomationProjectPolicy, engagement_id=project.id
+    )
+    await store.update(
+        AutomationProjectPolicy,
+        policy.id,
+        {"approval_policy": "on_boundary"},
+        expected_revision=policy.revision,
+    )
+
+
 async def _project(
     client: TestClient, store: NebulaStore
 ) -> tuple[Engagement, ScopePolicy]:
@@ -38,6 +52,7 @@ async def _project(
     )
     assert response.status_code == 201
     project = await store.get(Engagement, response.json()["id"])
+    await _require_approval(store, project)
     scope = await store.get(ScopePolicy, project.scope_policy_id)
     scope = await store.update(
         ScopePolicy,
