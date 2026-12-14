@@ -11,6 +11,7 @@ from tests.v3.async_test_support import AsyncTestClient as TestClient
 from nebula.v3.api import create_app
 from nebula.v3.artifacts import ArtifactStore
 from nebula.v3.domain import (
+    AutomationProjectPolicy,
     BrowserCrawlJob,
     BrowserInterceptItem,
     BrowserRepeaterTab,
@@ -46,6 +47,17 @@ async def _setup(tmp_path):
     )
     assert created.status_code == 201, created.text
     project = await store.get(Engagement, created.json()["id"])
+    # New projects default to never, which bypasses scope checks; these tests
+    # exercise the scoped, approval-required behaviour.
+    [policy] = await store.list_entities(
+        AutomationProjectPolicy, engagement_id=project.id
+    )
+    await store.update(
+        AutomationProjectPolicy,
+        policy.id,
+        {"approval_policy": "on_boundary"},
+        expected_revision=policy.revision,
+    )
     scope = await store.get(ScopePolicy, project.scope_policy_id)
     (
         await store.update(
