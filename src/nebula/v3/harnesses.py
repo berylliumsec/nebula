@@ -268,6 +268,10 @@ from .tool_results import (
     ToolOutputService,
     ToolResultReceipt,
     WorkspaceOutputService,
+    tool_output_read_description,
+    tool_output_read_schema,
+    tool_output_search_description,
+    tool_output_search_schema,
 )
 from .tool_failures import (
     FAILURE_SCHEMA,
@@ -541,45 +545,16 @@ _CODEX_NATIVE_ITEM_TYPES = {
     "contextCompaction",
 }
 
+# The same descriptions Core's own tools carry, so a harness agent learns
+# about views (view/where, json_path, function) as a provider agent does.
+_GATEWAY_RETRIEVAL_DESCRIPTIONS: dict[str, str] = {
+    "tool_output.search": tool_output_search_description(),
+    "tool_output.read": tool_output_read_description(),
+}
+
 _GATEWAY_RETRIEVAL_SCHEMAS: dict[str, dict[str, Any]] = {
-    "tool_output.search": {
-        "type": "object",
-        "properties": {
-            "tool_call_id": {"type": "string"},
-            "query": {"type": "string", "minLength": 1, "maxLength": 512},
-            "mode": {"type": "string", "enum": ["literal", "regex"]},
-            "case_sensitive": {"type": "boolean"},
-            "context_lines": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 5,
-                "description": "Maximum 5 context lines.",
-            },
-            "match_limit": {"type": "integer", "minimum": 1, "maximum": 100},
-            "cursor": {"type": ["string", "null"]},
-        },
-        "required": ["tool_call_id", "query"],
-        "additionalProperties": False,
-    },
-    "tool_output.read": {
-        "type": "object",
-        "properties": {
-            "artifact_id": {
-                "type": "string",
-                "description": "Artifact ID from an authorized tool result receipt; sha256 is a content digest, not an artifact ID.",
-            },
-            "starting_line": {"type": "integer", "minimum": 1},
-            "line_count": {
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 400,
-                "description": "Maximum 400 lines and 8 KiB per page; follow continuation_cursor for more.",
-            },
-            "continuation_cursor": {"type": "string", "maxLength": 4096},
-        },
-        "required": ["artifact_id"],
-        "additionalProperties": False,
-    },
+    "tool_output.search": tool_output_search_schema(),
+    "tool_output.read": tool_output_read_schema(),
     "workspace.find": {
         "type": "object",
         "properties": {
@@ -1109,8 +1084,7 @@ def _session_created_without_tools(session: HarnessSession) -> bool:
         metadata.get("command_runtime_enabled") is False
         and "command_runtime_unavailable" not in metadata
         and isinstance(raw, dict)
-        and HarnessNativeCapabilities.model_validate(raw)
-        == HarnessNativeCapabilities()
+        and HarnessNativeCapabilities.model_validate(raw) == HarnessNativeCapabilities()
     )
 
 
@@ -18434,7 +18408,9 @@ class HarnessRuntimeService:
             tools.append(
                 {
                     "name": name,
-                    "description": "Retrieve redacted, line-numbered output up to 8 KiB.",
+                    "description": _GATEWAY_RETRIEVAL_DESCRIPTIONS.get(
+                        name, "Retrieve redacted, line-numbered output up to 8 KiB."
+                    ),
                     "inputSchema": schema,
                     "annotations": {
                         "readOnlyHint": True,

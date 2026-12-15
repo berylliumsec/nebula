@@ -52,7 +52,6 @@ from .providers import ModelProvider
 from .storage import NebulaStore, StoreTransaction
 from .tool_results import (
     ArtifactKind,
-    MAX_TOOL_OUTPUT_READ_LINES,
     ToolOutputPreview,
     ToolResultReceipt,
     ToolResultStatus,
@@ -60,7 +59,12 @@ from .tool_results import (
     ToolOutputService,
     WorkspaceOutputService,
     artifact_ref,
+    artifact_views,
     command_output_preview,
+    tool_output_read_description,
+    tool_output_read_schema,
+    tool_output_search_description,
+    tool_output_search_schema,
 )
 from .research_results import ResearchResultService
 from .tools import (
@@ -172,21 +176,8 @@ def command_specs(
         ToolSpec(
             name="tool_output.search",
             parallelism=ParallelismPolicy.SAFE_READ,
-            description="Search immutable output from a completed command. context_lines must be 0-5; match_limit must be 1-100.",
-            input_schema={
-                "type": "object",
-                "properties": {
-                    "tool_call_id": {"type": "string"},
-                    "query": {"type": "string", "minLength": 1, "maxLength": 512},
-                    "mode": {"type": "string", "enum": ["literal", "regex"]},
-                    "case_sensitive": {"type": "boolean"},
-                    "context_lines": {"type": "integer", "minimum": 0, "maximum": 5},
-                    "match_limit": {"type": "integer", "minimum": 1, "maximum": 100},
-                    "cursor": {"type": ["string", "null"]},
-                },
-                "required": ["tool_call_id", "query"],
-                "additionalProperties": False,
-            },
+            description=tool_output_search_description(),
+            input_schema=tool_output_search_schema(),
             output_schema=common_output,
             risk_class=RiskClass.LOCAL_READ,
             budget_class="artifact_query",
@@ -194,25 +185,8 @@ def command_specs(
         ToolSpec(
             name="tool_output.read",
             parallelism=ParallelismPolicy.SAFE_READ,
-            description="Read a bounded redacted excerpt (up to 400 lines and 8 KiB) from one tool artifact. Use continuation_cursor to resume within a long line; starting_line remains available for line-based reads.",
-            input_schema={
-                "type": "object",
-                "properties": {
-                    "artifact_id": {
-                        "type": "string",
-                        "description": "Artifact ID from an authorized tool result receipt; sha256 is a content digest, not an artifact ID.",
-                    },
-                    "starting_line": {"type": "integer", "minimum": 1},
-                    "line_count": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": MAX_TOOL_OUTPUT_READ_LINES,
-                    },
-                    "continuation_cursor": {"type": "string", "maxLength": 4096},
-                },
-                "required": ["artifact_id"],
-                "additionalProperties": False,
-            },
+            description=tool_output_read_description(),
+            input_schema=tool_output_read_schema(),
             output_schema=common_output,
             risk_class=RiskClass.LOCAL_READ,
             budget_class="artifact_query",
@@ -855,6 +829,13 @@ class AutomationBroker:
                     execution.stdout_truncated
                     if kind == "stdout"
                     else execution.stderr_truncated
+                ),
+                views=(
+                    []
+                    if execution.status == CommandExecutionStatus.RUNNING
+                    else await asyncio.to_thread(
+                        artifact_views, self.output_service.artifact_store, artifact
+                    )
                 ),
             )
             refs.append(ref)

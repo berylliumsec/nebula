@@ -288,7 +288,12 @@ def tool_failure(
     phase: str,
     call_id: str | None = None,
 ) -> dict[str, Any]:
-    """Classify without copying untrusted error text or argument values to a model."""
+    """Classify without copying untrusted error text or argument values to a model.
+
+    The one exception is ``ToolOutputQueryError``: Core writes that text to say
+    how to fix a retrieval call (whose cursor it is, which JSON keys exist), and
+    it is redacted like the output it describes, which the model may read anyway.
+    """
 
     field = _invalid_field(error, arguments)
     query_error = isinstance(error, ToolOutputQueryError)
@@ -403,6 +408,12 @@ def tool_failure(
         problem, action = _CAPABILITY_GUIDANCE[error.reason]
     elif invalid:
         problem = f"Invalid input{f' in {field}' if field else ''}."
+        if query_error:
+            # Core authors these messages (what a cursor belongs to, which
+            # keys exist), and the fix is in them.
+            detail = sanitize_display_text(redact_text(str(error)))[:500]
+            if detail:
+                problem = f"{problem[:-1]}: {detail}"
         action = (
             "Correct the indicated argument using the effective input schema, then issue a new call."
             if no_effects

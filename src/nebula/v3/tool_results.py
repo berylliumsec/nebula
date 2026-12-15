@@ -10,8 +10,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import io
 import json
 import os
+import re
 from collections import deque
 from dataclasses import dataclass
 from enum import Enum
@@ -51,6 +53,8 @@ from .domain import (
     ToolCallOrigin,
     ToolCallStatus,
 )
+from . import output_views
+from .output_views import json_view
 from .redaction import redacted_display
 from .storage import NebulaStore, NotFoundError
 
@@ -61,6 +65,7 @@ MAX_GENERATED_FILES = 256
 MAX_GENERATED_BYTES = 100 * 1024 * 1024
 MAX_EXCERPT_BYTES = 8 * 1024
 MAX_INLINE_OUTPUT_BYTES = 4 * 1024
+MAX_OUTPUT_PREVIEWS = 2
 MAX_READ_LINES = 200
 # tool_output.read pages are bounded by MAX_EXCERPT_BYTES first; the line
 # limit only stops a page of very short lines from growing without end.
@@ -72,6 +77,8 @@ PREVIEW_WINDOW_BYTES = 64 * 1024
 MAX_REGEX_PATTERN = 512
 DEFAULT_REGEX_DEADLINE_SECONDS = 0.25
 DEFAULT_TOOL_OUTPUT_SEARCH_SECONDS = 5.0
+MAX_SEARCH_CONTEXT_LINES = 5
+MAX_SEARCH_MATCH_LIMIT = 100
 DEFAULT_WORKSPACE_SEARCH_SECONDS = 5.0
 DEFAULT_WORKSPACE_SEARCH_BYTES = 64 * 1024 * 1024
 WORKSPACE_SEARCH_EXCLUDES = frozenset(
@@ -129,6 +136,16 @@ class ToolArtifactRef(BaseModel):
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     searchable: bool = False
     truncated: bool = False
+    # Structured views tool_output.search can query (view=...), detected from
+    # the artifact's first bytes. Omitted when empty.
+    views: list[str] = Field(default_factory=list, max_length=8)
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_views(self, handler: SerializerFunctionWrapHandler) -> Any:
+        value = handler(self)
+        if isinstance(value, dict) and not value.get("views"):
+            value.pop("views", None)
+        return value
 
 
 class ToolOutputOmission(BaseModel):
@@ -156,8 +173,9 @@ MCP_RESULT_NOTE = (
 
 # ``mcp_text`` previews an MCP server's plain-text content: a text block, or
 # an ``output`` string its structured content carries. Structured ``stdout``
-# and ``stderr`` strings keep their stream names.
-PreviewKind: TypeAlias = Literal["stdout", "stderr", "mcp_text"]
+# and ``stderr`` strings keep their stream names. ``mcp_json`` is small
+# structured content shown whole, pretty-printed, so it needs no search.
+PreviewKind: TypeAlias = Literal["stdout", "stderr", "mcp_text", "mcp_json"]
 
 
 class ToolOutputPreview(BaseModel):
@@ -287,7 +305,9 @@ class ToolResultReceipt(BaseModel):
     observations: list[ToolObservation] = Field(default_factory=list, max_length=100)
     timing: ToolTimingReceipt = Field(default_factory=ToolTimingReceipt)
     artifacts: list[ToolArtifactRef] = Field(default_factory=list, max_length=12)
-    output_preview: list[ToolOutputPreview] = Field(default_factory=list, max_length=2)
+    output_preview: list[ToolOutputPreview] = Field(
+        default_factory=list, max_length=MAX_OUTPUT_PREVIEWS
+    )
     truncated: bool = False
     incomplete: bool = False
     parser: ToolParserReceipt = Field(default_factory=ToolParserReceipt)
@@ -323,6 +343,7 @@ def artifact_ref(
     observed_byte_count: int | None = None,
     searchable: bool | None = None,
     truncated: bool = False,
+    views: list[str] | None = None,
 ) -> ToolArtifactRef:
     if searchable is None:
         searchable = _media_type_is_searchable(artifact.media_type)
@@ -342,7 +363,21 @@ def artifact_ref(
         sha256=artifact.sha256,
         searchable=searchable,
         truncated=truncated,
+        views=list(views or []),
     )
+
+
+def artifact_views(artifact_store: ArtifactStore, artifact: Artifact) -> list[str]:
+    """The structured views tool_output.search offers for this artifact."""
+
+    try:
+        with artifact_store.open(artifact) as stream:
+            head = stream.read(8192)
+    except OSError:  # diagnostic-expected: views are an optional hint
+        return []
+    if not bytes_are_searchable(head, media_type=artifact.media_type):
+        return []
+    return output_views.sniff_views(head, media_type=artifact.media_type)
 
 
 def _previewable(ref: ToolArtifactRef) -> bool:
@@ -428,6 +463,40 @@ def small_output_preview(
     ):
         return []
     return previews
+
+
+def structured_output_preview(
+    previews: list[ToolOutputPreview],
+    structured: list[tuple[str, Any]],
+    fits: Callable[[list[ToolOutputPreview]], bool],
+) -> list[ToolOutputPreview]:
+    """``previews`` plus small structured results shown whole.
+
+    Each value is pretty-printed and redacted. It is added only when every
+    other preview is complete, all previews stay within the inline budget, and
+    ``fits`` accepts the receipt, so the model never needs a search for a
+    result smaller than the search's own answer.
+    """
+
+    if any(item.partial for item in previews):
+        return previews
+    used = sum(len(item.text.encode("utf-8")) for item in previews)
+    result = list(previews)
+    for artifact_id, value in structured:
+        if len(result) >= MAX_OUTPUT_PREVIEWS:
+            break
+        text = redacted_display(json.dumps(value, indent=2, ensure_ascii=False))
+        size = len(text.encode("utf-8"))
+        if used + size > MAX_INLINE_OUTPUT_BYTES:
+            continue
+        candidate = [
+            *result,
+            ToolOutputPreview(artifact_id=artifact_id, kind="mcp_json", text=text),
+        ]
+        if fits(candidate):
+            result = candidate
+            used += size
+    return result
 
 
 def command_output_preview(
@@ -824,11 +893,13 @@ class ToolOutputService:
         *,
         search_seconds: float = DEFAULT_TOOL_OUTPUT_SEARCH_SECONDS,
         regex_deadline_seconds: float = DEFAULT_REGEX_DEADLINE_SECONDS,
+        view_build_seconds: float = output_views.VIEW_BUILD_SECONDS,
     ) -> None:
         self.store = store
         self.artifact_store = artifact_store
         self.search_seconds = search_seconds
         self.regex_deadline_seconds = regex_deadline_seconds
+        self.view_build_seconds = view_build_seconds
 
     async def search(
         self,
@@ -836,58 +907,95 @@ class ToolOutputService:
         engagement_id: str,
         owner_id: str,
         tool_call_id: str,
-        query: str,
+        query: str | None = None,
         mode: Literal["literal", "regex"] = "literal",
         case_sensitive: bool = False,
         context_lines: int = 0,
         match_limit: int = 20,
         cursor: str | None = None,
+        view: str | None = None,
+        where: list[dict[str, Any]] | None = None,
+        artifact_id: str | None = None,
     ) -> dict[str, Any]:
-        if not query:
-            raise ToolOutputQueryError("query cannot be empty")
-        if len(query) > MAX_REGEX_PATTERN:
+        warnings: list[str] = []
+        if query is not None and not query:
+            query = None
+        if query is None and view is None:
+            raise ToolOutputQueryError(
+                "query is required unless view (and optionally where) is given"
+            )
+        if query is not None and len(query) > MAX_REGEX_PATTERN:
             raise ToolOutputQueryError("query cannot exceed 512 characters")
-        if not 0 <= context_lines <= 5:
-            raise ToolOutputQueryError("context_lines must be between 0 and 5")
-        if not 1 <= match_limit <= 100:
-            raise ToolOutputQueryError("match_limit must be between 1 and 100")
+        if context_lines < 0:
+            raise ToolOutputQueryError("context_lines cannot be negative")
+        if context_lines > MAX_SEARCH_CONTEXT_LINES:
+            warnings.append(
+                f"context_lines {context_lines} was lowered to {MAX_SEARCH_CONTEXT_LINES}; "
+                "read the surrounding lines with tool_output.read, or a whole function "
+                "with tool_output.read function"
+            )
+            context_lines = MAX_SEARCH_CONTEXT_LINES
+        if match_limit < 1:
+            raise ToolOutputQueryError("match_limit must be at least 1")
+        if match_limit > MAX_SEARCH_MATCH_LIMIT:
+            warnings.append(
+                f"match_limit {match_limit} was lowered to {MAX_SEARCH_MATCH_LIMIT}; "
+                "follow continuation_cursor for more"
+            )
+            match_limit = MAX_SEARCH_MATCH_LIMIT
         call = await self._authorized_call(
             engagement_id=engagement_id, owner_id=owner_id, tool_call_id=tool_call_id
         )
         artifacts = await self._call_artifacts(call)
-        return await asyncio.to_thread(
-            self._search_artifacts,
-            call,
-            artifacts,
-            query=query,
-            mode=mode,
-            case_sensitive=case_sensitive,
-            context_lines=context_lines,
-            match_limit=match_limit,
-            cursor=cursor,
-        )
+        if view is not None:
+            try:
+                result = await asyncio.to_thread(
+                    self._search_view,
+                    call,
+                    artifacts,
+                    view_name=view,
+                    where=where,
+                    query=query,
+                    mode=mode,
+                    case_sensitive=case_sensitive,
+                    match_limit=match_limit,
+                    cursor=cursor,
+                    artifact_id=artifact_id,
+                )
+            except output_views.ViewQueryError as exc:
+                raise ToolOutputQueryError(str(exc)) from exc
+        else:
+            if where:
+                raise ToolOutputQueryError("where needs a view; pass view as well")
+            assert query is not None
+            result = await asyncio.to_thread(
+                self._search_artifacts,
+                call,
+                artifacts,
+                query=query,
+                mode=mode,
+                case_sensitive=case_sensitive,
+                context_lines=context_lines,
+                match_limit=match_limit,
+                cursor=cursor,
+                artifact_id=artifact_id,
+            )
+        if warnings:
+            result["warnings"] = [*warnings, *result.get("warnings", [])]
+        return result
 
-    def _search_artifacts(
+    def _scan(
         self,
-        call: ToolCall,
         artifacts: list[Artifact],
         *,
-        query: str,
-        mode: Literal["literal", "regex"],
-        case_sensitive: bool,
+        matcher: "_Matcher",
         context_lines: int,
         match_limit: int,
-        cursor: str | None,
-    ) -> dict[str, Any]:
-        start_artifact, start_line = _decode_cursor(cursor)
-        # The regex guard bounds one line; the search budget bounds the scan.
-        matcher = _Matcher(
-            query,
-            mode=mode,
-            case_sensitive=case_sensitive,
-            deadline=monotonic() + self.search_seconds,
-            regex_seconds=self.regex_deadline_seconds,
-        )
+        start_artifact: str | None,
+        start_line: int,
+    ) -> tuple[
+        list[dict[str, Any]], list[dict[str, str]], str | None, str | None, bool
+    ]:
         matches: list[dict[str, Any]] = []
         skipped: list[dict[str, str]] = []
         encoded_size = 0
@@ -905,8 +1013,14 @@ class ToolOutputService:
                 )
                 continue
             line_floor = start_line if artifact.id == start_artifact else 1
+            pretty = self._pretty_json(artifact)
+            stream_label = _stream_label(artifact)
             try:
-                with self.artifact_store.open(artifact) as stream:
+                with (
+                    io.BytesIO(pretty)
+                    if pretty is not None
+                    else self.artifact_store.open(artifact)
+                ) as stream:
                     for line_no, context in _matching_lines(
                         stream,
                         matcher=matcher,
@@ -931,6 +1045,12 @@ class ToolOutputService:
                         item = {
                             "artifact_id": artifact.id,
                             "filename": artifact.filename,
+                            "stream": stream_label,
+                            **(
+                                {"rendering": "pretty_json"}
+                                if pretty is not None
+                                else {}
+                            ),
                             "line": line_no,
                             "context": bounded_context,
                         }
@@ -957,21 +1077,304 @@ class ToolOutputService:
                 )
             if next_cursor is not None:
                 break
+        return matches, skipped, next_cursor, reason, started
+
+    def _search_artifacts(
+        self,
+        call: ToolCall,
+        artifacts: list[Artifact],
+        *,
+        query: str,
+        mode: Literal["literal", "regex"],
+        case_sensitive: bool,
+        context_lines: int,
+        match_limit: int,
+        cursor: str | None,
+        artifact_id: str | None = None,
+    ) -> dict[str, Any]:
+        start_artifact, start_line = _decode_search_cursor(cursor)
+        if artifact_id is not None:
+            artifacts = [item for item in artifacts if item.id == artifact_id]
+            if not artifacts:
+                raise ToolOutputQueryError(
+                    "artifact_id is not an output of this tool call"
+                )
+        # The regex guard bounds one line; the search budget bounds the scan.
+        deadline = monotonic() + self.search_seconds
+        matcher = _Matcher(
+            query,
+            mode=mode,
+            case_sensitive=case_sensitive,
+            deadline=deadline,
+            regex_seconds=self.regex_deadline_seconds,
+        )
+        matches, skipped, next_cursor, reason, started = self._scan(
+            artifacts,
+            matcher=matcher,
+            context_lines=context_lines,
+            match_limit=match_limit,
+            start_artifact=start_artifact,
+            start_line=start_line,
+        )
         if not started:
             raise ToolOutputQueryError(
                 "continuation cursor is no longer available; restart the search"
             )
-        return {
+        effective_query, effective_mode = query, mode
+        notes: list[str] = []
+        alternatives = [part.strip() for part in query.split("|") if part.strip()]
+        if (
+            mode == "literal"
+            and len(alternatives) > 1
+            and not matches
+            and next_cursor is None
+            and reason is None
+            and cursor is None
+        ):
+            # A literal "a|b" almost always meant alternation; it matched nothing
+            # as written, so search for any of its parts instead.
+            effective_query = "|".join(regex.escape(part) for part in alternatives)
+            effective_mode = "regex"
+            matcher = _Matcher(
+                effective_query,
+                mode="regex",
+                case_sensitive=case_sensitive,
+                deadline=deadline,
+                regex_seconds=self.regex_deadline_seconds,
+            )
+            matches, skipped, next_cursor, reason, _ = self._scan(
+                artifacts,
+                matcher=matcher,
+                context_lines=context_lines,
+                match_limit=match_limit,
+                start_artifact=None,
+                start_line=1,
+            )
+            notes.append(
+                "the literal query contained '|' and matched nothing as written, so it "
+                "was searched as an alternation of its parts; mode and query below are "
+                "the ones that ran (reuse them with continuation_cursor)"
+            )
+        result: dict[str, Any] = {
             "schema": "nebula.tool-output.search/v1",
             "tool_call_id": call.id,
-            "query": query,
-            "mode": mode,
+            "query": effective_query,
+            "mode": effective_mode,
+            "source": _call_source(call),
             "matches": matches,
             "skipped": skipped[:20],
             "truncated": next_cursor is not None,
             "continuation_cursor": next_cursor,
             "reason": reason,
         }
+        if notes:
+            result["warnings"] = notes
+        if not matches or next_cursor is not None or reason is not None:
+            hint = self._view_hint(artifacts)
+            if hint:
+                result["hint"] = hint
+        return result
+
+    def _views_for(self, artifact: Artifact) -> list[str]:
+        if not self._artifact_searchable(artifact):
+            return []
+        with self.artifact_store.open(artifact) as stream:
+            head = stream.read(8192)
+        return output_views.sniff_views(head, media_type=artifact.media_type)
+
+    def _view_hint(self, artifacts: list[Artifact]) -> str | None:
+        found: dict[str, str] = {}
+        for artifact in artifacts[:MAX_MODEL_ARTIFACT_REFS]:
+            try:
+                names = self._views_for(artifact)
+            except OSError:  # diagnostic-expected: a hint is optional
+                continue
+            for name in names:
+                found.setdefault(name, artifact.id)
+        if not found:
+            return None
+        parts = []
+        for name, artifact_id in found.items():
+            view = output_views.view_named(name)
+            fields = sorted(
+                {field for record in view.records.values() for field in record.fields}
+            )
+            parts.append(
+                f"view={name!r} (artifact {artifact_id}; where fields: {', '.join(fields)})"
+            )
+        return (
+            "This output can be queried by structure instead of text: call "
+            "tool_output.search with " + "; or ".join(parts) + "."
+        )
+
+    def _pretty_json(self, artifact: Artifact) -> bytes | None:
+        """Minified JSON too long for one page, re-rendered one value per line."""
+
+        if not MAX_EXCERPT_BYTES < artifact.size <= json_view.JSON_VIEW_MAX_BYTES:
+            return None
+        with self.artifact_store.open(artifact) as stream:
+            head = stream.read(8192)
+            if b"\n" in head.rstrip(b"\r\n") or not json_view.looks_like_json(
+                head.decode("utf-8", errors="replace"), artifact.media_type
+            ):
+                return None
+            data = head + stream.read()
+        try:
+            return json_view.pretty_bytes(json.loads(data))
+        except (
+            ValueError,
+            RecursionError,
+        ):  # diagnostic-expected: not JSON after all; search the raw bytes
+            return None
+
+    def _open_view(self, artifact: Artifact, view: output_views.OutputView):
+        return output_views.open_index(
+            self.artifact_store.root / "derived" / "output-views",
+            sha256=artifact.sha256,
+            view=view,
+            open_stream=lambda: self.artifact_store.open(artifact),
+            build_seconds=self.view_build_seconds,
+        )
+
+    def _search_view(
+        self,
+        call: ToolCall,
+        artifacts: list[Artifact],
+        *,
+        view_name: str,
+        where: list[dict[str, Any]] | None,
+        query: str | None,
+        mode: Literal["literal", "regex"],
+        case_sensitive: bool,
+        match_limit: int,
+        cursor: str | None,
+        artifact_id: str | None,
+    ) -> dict[str, Any]:
+        view = output_views.view_named(view_name)
+        predicates = output_views.parse_where(where)
+        start_artifact: str | None = None
+        after_row = 0
+        if cursor is not None:
+            payload = output_views.decode_view_cursor(cursor)
+            if payload is None or payload["w"] != view.name:
+                raise ToolOutputQueryError(
+                    f"this continuation_cursor is not from a {view.name} view search; "
+                    "repeat the search without cursor, or pass the cursor to the search "
+                    "that returned it"
+                )
+            start_artifact, after_row = payload["a"], payload["r"]
+        matcher = (
+            _Matcher(
+                query,
+                mode=mode,
+                case_sensitive=case_sensitive,
+                deadline=monotonic() + self.search_seconds,
+                regex_seconds=self.regex_deadline_seconds,
+            )
+            if query is not None
+            else None
+        )
+        detected: dict[str, list[str]] = {}
+        candidates: list[Artifact] = []
+        for artifact in artifacts:
+            if artifact_id is not None and artifact.id != artifact_id:
+                continue
+            names = self._views_for(artifact)
+            detected[artifact.id] = names
+            if view.name in names:
+                candidates.append(artifact)
+        if not candidates:
+            if artifact_id is not None and artifact_id not in detected:
+                raise ToolOutputQueryError(
+                    "artifact_id is not an output of this tool call"
+                )
+            other = sorted({name for names in detected.values() for name in names})
+            raise ToolOutputQueryError(
+                f"no output of this tool call has a {view.name} view"
+                + (f"; views it does have: {', '.join(other)}" if other else "")
+                + ". Use tool_output.search with query and no view."
+            )
+        records: list[dict[str, Any]] = []
+        encoded_size = 0
+        next_cursor: str | None = None
+        reason: str | None = None
+        built: dict[str, int] = {}
+        kind: str | None = None
+        started = start_artifact is None
+        for artifact in candidates:
+            row_floor = 0
+            if not started:
+                if artifact.id != start_artifact:
+                    continue
+                started, row_floor = True, after_row
+            opened = self._open_view(artifact, view)
+            if opened.built_ms is not None:
+                built[artifact.id] = opened.built_ms
+            last_row = row_floor
+            try:
+                compiled = output_views.compile_query(
+                    view, predicates, after_row=row_floor
+                )
+                kind = compiled.kind
+                spec = view.records[compiled.kind]
+                for row in opened.db.execute(compiled.sql, compiled.params):
+                    if matcher is not None and not any(
+                        matcher.matches(text) for text in spec.match_text(row)
+                    ):
+                        last_row = row["id"]
+                        continue
+                    record = {"artifact_id": artifact.id, **spec.render(row)}
+                    size = len(
+                        json.dumps(
+                            record, ensure_ascii=False, separators=(",", ":")
+                        ).encode()
+                    )
+                    if records and (
+                        len(records) >= match_limit
+                        or encoded_size + size > MAX_EXCERPT_BYTES - 2048
+                    ):
+                        next_cursor = output_views.encode_view_cursor(
+                            view.name, artifact.id, last_row
+                        )
+                        break
+                    records.append(record)
+                    encoded_size += size
+                    last_row = row["id"]
+            except _SearchBudgetExhausted:
+                # diagnostic-expected: an exhausted search budget is an explicit partial page with a resume cursor.
+                next_cursor = output_views.encode_view_cursor(
+                    view.name, artifact.id, last_row
+                )
+                reason = (
+                    "search time budget exhausted; continue with continuation_cursor"
+                )
+            finally:
+                opened.db.close()
+            if next_cursor is not None:
+                break
+        if not started:
+            raise ToolOutputQueryError(
+                "continuation cursor is no longer available; restart the search"
+            )
+        result: dict[str, Any] = {
+            "schema": "nebula.tool-output.search/v2",
+            "tool_call_id": call.id,
+            "view": view.name,
+            "kind": kind,
+            "where": [predicate.__dict__ for predicate in predicates],
+            **({"query": query, "mode": mode} if query is not None else {}),
+            "source": _call_source(call),
+            "records": records,
+            "truncated": next_cursor is not None,
+            "continuation_cursor": next_cursor,
+            "reason": reason,
+        }
+        if built:
+            result["index_built_ms"] = built
+        if not records and kind is not None:
+            result["fields"] = sorted(view.records[kind].fields)
+            result["record_kinds"] = list(view.records)
+        return result
 
     async def read(
         self,
@@ -982,6 +1385,8 @@ class ToolOutputService:
         starting_line: int = 1,
         line_count: int = DEFAULT_TOOL_OUTPUT_READ_LINES,
         continuation_cursor: str | None = None,
+        json_path: str | None = None,
+        function: str | None = None,
     ) -> dict[str, Any]:
         if starting_line < 1:
             raise ToolOutputQueryError("starting_line must be at least 1")
@@ -989,17 +1394,107 @@ class ToolOutputService:
             raise ToolOutputQueryError(
                 f"line_count must be between 1 and {MAX_TOOL_OUTPUT_READ_LINES}"
             )
+        if json_path is not None and function is not None:
+            raise ToolOutputQueryError("pass json_path or function, not both")
         artifact = await self._authorized_artifact(
             engagement_id=engagement_id,
             owner_id=owner_id,
             artifact_id=artifact_id,
         )
-        return await asyncio.to_thread(
-            self._read_artifact,
-            artifact,
-            starting_line=starting_line,
-            line_count=line_count,
-            continuation_cursor=continuation_cursor,
+        try:
+            return await asyncio.to_thread(
+                self._read_artifact,
+                artifact,
+                starting_line=starting_line,
+                line_count=line_count,
+                continuation_cursor=continuation_cursor,
+                json_path=json_path,
+                function=function,
+            )
+        except output_views.ViewQueryError as exc:
+            raise ToolOutputQueryError(str(exc)) from exc
+
+    def _function_lines(self, artifact: Artifact, function: str) -> dict[str, Any]:
+        if "disassembly" not in self._views_for(artifact):
+            raise ToolOutputQueryError(
+                "this artifact has no disassembly view; read it by starting_line"
+            )
+        view = output_views.view_named("disassembly")
+        opened = self._open_view(artifact, view)
+        try:
+            text = function.strip()
+            predicates = []
+            if re.fullmatch(r"0[xX][0-9A-Fa-f]{1,16}", text):
+                predicates = [output_views.Predicate("address", "covers", text)]
+            else:
+                predicates = [output_views.Predicate("function", "eq", text)]
+            compiled = output_views.compile_query(view, predicates, after_row=0)
+            rows = list(opened.db.execute(compiled.sql, compiled.params).fetchmany(2))
+            if not rows and not predicates[0].op == "covers":
+                like = output_views.compile_query(
+                    view,
+                    [output_views.Predicate("function", "contains", text)],
+                    after_row=0,
+                )
+                names = [
+                    row["name"]
+                    for row in opened.db.execute(like.sql, like.params).fetchmany(10)
+                ]
+                raise ToolOutputQueryError(
+                    f"no function named {text!r} in this artifact"
+                    + (f"; similar names: {', '.join(names)}" if names else "")
+                )
+            if not rows:
+                raise ToolOutputQueryError(
+                    f"no function in this artifact covers {text}"
+                )
+            return {
+                **view.records["function"].render(rows[0]),
+                **({"ambiguous": True} if len(rows) > 1 else {}),
+            }
+        finally:
+            opened.db.close()
+
+    def _decode_read_cursor_for(
+        self, artifact: Artifact, cursor: str, warnings: list[str]
+    ) -> tuple[int, int, dict[str, Any]]:
+        try:
+            return _decode_read_cursor_full(cursor, artifact.id)
+        except (
+            ToolOutputQueryError
+        ):  # diagnostic-expected: explained below with what the cursor is
+            payload = _cursor_payload(cursor)
+        if isinstance(payload, dict):
+            owner = payload.get("a")
+            if isinstance(owner, str) and owner != artifact.id and "l" in payload:
+                raise ToolOutputQueryError(
+                    f"this continuation_cursor belongs to artifact {owner}; call "
+                    f"tool_output.read with artifact_id {owner!r} and the same cursor"
+                )
+            line = payload.get("l")
+            if (
+                isinstance(payload.get("v"), str)
+                and isinstance(line, int)
+                and line >= 1
+            ):
+                if payload["v"] == artifact.id:
+                    warnings.append(
+                        "continuation_cursor came from tool_output.search; reading from "
+                        f"its line {line}"
+                    )
+                    return line, 0, {}
+                raise ToolOutputQueryError(
+                    "this is a tool_output.search cursor; pass it to tool_output.search "
+                    f"as cursor, or read artifact {payload['v']!r} from starting_line {line}"
+                )
+            if isinstance(payload.get("w"), str):
+                raise ToolOutputQueryError(
+                    "this is a tool_output.search view cursor; pass it to "
+                    f"tool_output.search with view={payload['w']!r}"
+                )
+        raise ToolOutputQueryError(
+            "invalid continuation cursor: pass continuation_cursor from this artifact's "
+            "previous tool_output.read result unchanged, or restart with starting_line"
         )
 
     def _read_artifact(
@@ -1009,15 +1504,27 @@ class ToolOutputService:
         starting_line,
         line_count,
         continuation_cursor,
+        json_path: str | None = None,
+        function: str | None = None,
     ) -> dict[str, Any]:
+        warnings: list[str] = []
+        end_line: int | None = None
+        cursor_extra: dict[str, Any] = {}
         if continuation_cursor is not None:
-            if starting_line != 1:
-                raise ToolOutputQueryError(
-                    "starting_line and continuation_cursor cannot be combined"
-                )
-            starting_line, starting_offset = _decode_read_cursor(
-                continuation_cursor, artifact.id
+            line, starting_offset, extra = self._decode_read_cursor_for(
+                artifact, continuation_cursor, warnings
             )
+            if starting_line != 1:
+                warnings.append(
+                    "starting_line was ignored because continuation_cursor was given"
+                )
+            starting_line = line
+            if isinstance(extra.get("j"), str):
+                json_path = extra["j"]
+            if isinstance(extra.get("e"), int):
+                end_line = extra["e"]
+                cursor_extra["e"] = end_line
+            function = None
         else:
             starting_offset = 0
         if not self._artifact_searchable(artifact):
@@ -1027,13 +1534,52 @@ class ToolOutputService:
                 "searchable": False,
                 "reason": "binary_or_non_text",
             }
+        rendering: str | None = None
+        function_info: dict[str, Any] | None = None
+        source: Callable[[], Any]
+        if json_path is not None:
+            with self.artifact_store.open(artifact) as stream:
+                document = json_view.load_document(stream, artifact.size)
+            data = json_view.pretty_bytes(json_view.subtree(document, json_path))
+            source = lambda: io.BytesIO(data)  # noqa: E731
+            rendering = "pretty_json" if json_path == "$" else "json_path"
+            cursor_extra["j"] = json_path
+        else:
+            if function is not None:
+                function_info = self._function_lines(artifact, function)
+                if starting_line == 1 or starting_line < function_info["line_start"]:
+                    starting_line = function_info["line_start"]
+                end_line = function_info["line_end"]
+                cursor_extra["e"] = end_line
+            pretty = self._pretty_json(artifact) if end_line is None else None
+            if pretty is not None:
+                source = lambda: io.BytesIO(pretty)  # noqa: E731
+                rendering = "pretty_json"
+                cursor_extra["j"] = "$"
+            else:
+                source = lambda: self.artifact_store.open(artifact)  # noqa: E731
+
+        def page(lines: list[dict[str, Any]], cursor: str | None) -> dict[str, Any]:
+            result = _read_page(artifact, starting_line, lines, cursor)
+            if rendering is not None:
+                result["rendering"] = rendering
+                if json_path is not None:
+                    result["json_path"] = json_path
+            if function_info is not None:
+                result["function"] = function_info
+            if warnings:
+                result["warnings"] = warnings
+            return result
+
         lines: list[dict[str, Any]] = []
         next_line: int | None = None
         next_offset = 0
-        with self.artifact_store.open(artifact) as stream:
+        with source() as stream:
             for line_no, raw in _iter_complete_read_lines(stream):
                 if line_no < starting_line:
                     continue
+                if end_line is not None and line_no > end_line:
+                    break
                 if len(lines) >= line_count:
                     next_line = line_no
                     break
@@ -1045,13 +1591,11 @@ class ToolOutputService:
                     raise ToolOutputQueryError("continuation cursor is no longer valid")
                 remaining = text[offset:]
                 item = {"line": line_no, "text": remaining}
-                reserved_cursor = _encode_read_cursor(artifact.id, line_no + 1, 0)
+                reserved_cursor = _encode_read_cursor(
+                    artifact.id, line_no + 1, 0, cursor_extra
+                )
                 if (
-                    model_result_bytes(
-                        _read_page(
-                            artifact, starting_line, [*lines, item], reserved_cursor
-                        )
-                    )
+                    model_result_bytes(page([*lines, item], reserved_cursor))
                     <= MAX_EXCERPT_BYTES
                 ):
                     lines.append(item)
@@ -1062,16 +1606,16 @@ class ToolOutputService:
                 low, high = 0, len(remaining)
                 while low < high:
                     middle = (low + high + 1) // 2
-                    cursor = _encode_read_cursor(artifact.id, line_no, offset + middle)
+                    cursor = _encode_read_cursor(
+                        artifact.id, line_no, offset + middle, cursor_extra
+                    )
                     candidate = {
                         "line": line_no,
                         "text": remaining[:middle],
                         "line_truncated": True,
                     }
                     if (
-                        model_result_bytes(
-                            _read_page(artifact, starting_line, [candidate], cursor)
-                        )
+                        model_result_bytes(page([candidate], cursor))
                         <= MAX_EXCERPT_BYTES
                     ):
                         low = middle
@@ -1089,11 +1633,11 @@ class ToolOutputService:
                 lines.append(item)
                 break
         read_cursor = (
-            _encode_read_cursor(artifact.id, next_line, next_offset)
+            _encode_read_cursor(artifact.id, next_line, next_offset, cursor_extra)
             if next_line is not None
             else None
         )
-        return _read_page(artifact, starting_line, lines, read_cursor)
+        return page(lines, read_cursor)
 
     async def _authorized_call(
         self, *, engagement_id: str, owner_id: str, tool_call_id: str
@@ -1678,6 +2222,18 @@ def _encode_cursor(value: str, line: int) -> str:
     return base64.urlsafe_b64encode(payload).decode().rstrip("=")
 
 
+def _cursor_payload(cursor: str) -> Any:
+    try:
+        if len(cursor) > 8192:
+            return None
+        return json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+    except (
+        ValueError,
+        TypeError,
+    ):  # diagnostic-expected: callers explain an unreadable cursor
+        return None
+
+
 def _decode_cursor(cursor: str | None) -> tuple[str | None, int]:
     if cursor is None:
         return None, 1
@@ -1693,14 +2249,43 @@ def _decode_cursor(cursor: str | None) -> tuple[str | None, int]:
         raise ToolOutputQueryError("invalid continuation cursor") from exc
 
 
-def _encode_read_cursor(artifact_id: str, line: int, offset: int) -> str:
+def _decode_search_cursor(cursor: str | None) -> tuple[str | None, int]:
+    """``_decode_cursor`` with errors that say which call the cursor belongs to."""
+
+    try:
+        return _decode_cursor(cursor)
+    except ToolOutputQueryError:
+        payload = _cursor_payload(cursor or "")
+        if isinstance(payload, dict) and "a" in payload and "o" in payload:
+            raise ToolOutputQueryError(
+                "this is a tool_output.read continuation_cursor; pass it to "
+                f"tool_output.read with artifact_id {payload['a']!r}, or repeat this "
+                "search without cursor"
+            ) from None
+        if isinstance(payload, dict) and isinstance(payload.get("w"), str):
+            raise ToolOutputQueryError(
+                f"this cursor is from a view search; pass view={payload['w']!r} with it"
+            ) from None
+        raise ToolOutputQueryError(
+            "invalid continuation cursor: pass continuation_cursor from the previous "
+            "tool_output.search result unchanged, or repeat the search without cursor"
+        ) from None
+
+
+def _encode_read_cursor(
+    artifact_id: str, line: int, offset: int, extra: dict[str, Any] | None = None
+) -> str:
     payload = json.dumps(
-        {"a": artifact_id, "l": line, "o": offset}, separators=(",", ":")
+        {"a": artifact_id, "l": line, "o": offset, **(extra or {})},
+        separators=(",", ":"),
+        ensure_ascii=False,
     ).encode()
     return base64.urlsafe_b64encode(payload).decode().rstrip("=")
 
 
-def _decode_read_cursor(cursor: str, artifact_id: str) -> tuple[int, int]:
+def _decode_read_cursor_full(
+    cursor: str, artifact_id: str
+) -> tuple[int, int, dict[str, Any]]:
     try:
         if len(cursor) > 4096:
             raise ValueError
@@ -1717,9 +2302,25 @@ def _decode_read_cursor(cursor: str, artifact_id: str) -> tuple[int, int]:
             or offset < 0
         ):
             raise ValueError
-        return line, offset
+        extra = {
+            key: payload[key]
+            for key in ("j", "e")
+            if key in payload
+            and (
+                isinstance(payload[key], str)
+                if key == "j"
+                else isinstance(payload[key], int)
+                and not isinstance(payload[key], bool)
+            )
+        }
+        return line, offset, extra
     except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
         raise ToolOutputQueryError("invalid continuation cursor") from exc
+
+
+def _decode_read_cursor(cursor: str, artifact_id: str) -> tuple[int, int]:
+    line, offset, _ = _decode_read_cursor_full(cursor, artifact_id)
+    return line, offset
 
 
 def _read_page(
@@ -1728,7 +2329,7 @@ def _read_page(
     lines: list[dict[str, Any]],
     cursor: str | None,
 ) -> dict[str, Any]:
-    offset = _decode_read_cursor(cursor, artifact.id)[1] if cursor else 0
+    decoded = _decode_read_cursor_full(cursor, artifact.id) if cursor else None
     return {
         "schema": "nebula.tool-output.read/v1",
         "artifact_id": artifact.id,
@@ -1738,14 +2339,41 @@ def _read_page(
         "lines": lines,
         "truncated": cursor is not None,
         "continuation": (
-            {"continuation_cursor": cursor}
-            if offset
-            else {"starting_line": _decode_read_cursor(cursor, artifact.id)[0]}
-            if cursor
-            else None
+            None
+            if decoded is None
+            else {"continuation_cursor": cursor}
+            if decoded[1] or decoded[2]
+            else {"starting_line": decoded[0]}
         ),
         "continuation_cursor": cursor,
     }
+
+
+def _stream_label(artifact: Artifact) -> str:
+    """What a matched artifact is: a process stream, MCP content, a file…"""
+
+    metadata = artifact.metadata
+    preview = metadata.get("preview_kind")
+    if preview in {"stdout", "stderr"}:
+        return str(preview)
+    kind = metadata.get("kind")
+    return str(kind) if isinstance(kind, str) and kind else "output"
+
+
+def _call_source(call: ToolCall) -> dict[str, Any]:
+    """The searched call's tool, status and exit code, so a match has context."""
+
+    source: dict[str, Any] = {
+        "tool": call.tool_name,
+        "status": call.status.value
+        if hasattr(call.status, "value")
+        else str(call.status),
+    }
+    if isinstance(call.result, dict):
+        exit_code = call.result.get("exit_code")
+        if isinstance(exit_code, int) and not isinstance(exit_code, bool):
+            source["exit_code"] = exit_code
+    return source
 
 
 def _utf8_prefix(value: str, maximum_bytes: int) -> str:
@@ -1944,11 +2572,16 @@ def _oversized_result_receipt(artifact: Artifact) -> dict[str, Any]:
         "warning": "Full tool result is available through tool_output.read.",
         "artifact_id": artifact.id,
         "artifacts": [
-            artifact_ref(artifact, kind="parsed", searchable=True).model_dump(
-                mode="json"
-            )
+            artifact_ref(
+                artifact, kind="parsed", searchable=True, views=["json"]
+            ).model_dump(mode="json")
         ],
         "next_actions": ["tool_output.read"],
+        "hint": (
+            'Ask for only what you need: tool_output.search with view="json" and '
+            'where=[{"field": "key", "op": "eq", "value": ...}], or '
+            "tool_output.read with json_path for one subtree."
+        ),
     }
 
 
@@ -2132,6 +2765,8 @@ def compact_model_receipt(value: dict[str, Any] | str) -> dict[str, Any] | str:
             compact["observed_byte_count"] = observed
         if ref.get("searchable") is False:
             compact["searchable"] = False
+        if isinstance(ref.get("views"), list) and ref["views"]:
+            compact["views"] = ref["views"]
         artifacts.append(compact)
     if artifacts:
         result["artifacts"] = artifacts
@@ -2142,6 +2777,12 @@ def compact_model_receipt(value: dict[str, Any] | str) -> dict[str, Any] | str:
 
 __all__ = [
     "MCP_RESULT_NOTE",
+    "artifact_views",
+    "structured_output_preview",
+    "tool_output_read_description",
+    "tool_output_read_schema",
+    "tool_output_search_description",
+    "tool_output_search_schema",
     "DEFAULT_TOOL_OUTPUT_READ_LINES",
     "MAX_CAPTURE_BYTES",
     "MAX_EXCERPT_BYTES",
@@ -2174,3 +2815,103 @@ __all__ = [
     "serialize_model_result",
     "without_results_api_key",
 ]
+
+
+# ------------------------------------------------- shared retrieval schemas
+
+
+def tool_output_search_description() -> str:
+    return (
+        "Search a prior tool call's output. Text: query over lines (literal or "
+        "regex). Structured: view plus where=[{field, op, value}] (ops eq, in, "
+        "prefix, contains, range [lo, hi], covers address) returns records; a "
+        "receipt's artifact lists its views. Views and fields: "
+        + output_views.tool_description_summary()
+        + "."
+    )
+
+
+def tool_output_search_schema() -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": {
+            "tool_call_id": {"type": "string"},
+            "query": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": MAX_REGEX_PATTERN,
+            },
+            "mode": {
+                "type": "string",
+                "enum": ["literal", "regex"],
+                "default": "literal",
+            },
+            "case_sensitive": {"type": "boolean", "default": False},
+            "context_lines": {
+                "type": "integer",
+                "minimum": 0,
+                "default": 0,
+            },
+            "match_limit": {
+                "type": "integer",
+                "minimum": 1,
+                "default": 20,
+            },
+            "cursor": {"type": ["string", "null"]},
+            "view": {
+                "type": "string",
+                "enum": sorted(output_views.views()),
+            },
+            "where": {
+                "type": "array",
+                "maxItems": 16,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "field": {"type": "string", "minLength": 1},
+                        "op": {"type": "string", "enum": list(output_views.OPERATORS)},
+                        "value": {},
+                    },
+                    "required": ["field", "value"],
+                    "additionalProperties": False,
+                },
+            },
+            "artifact_id": {
+                "type": "string",
+            },
+        },
+        "required": ["tool_call_id"],
+        "additionalProperties": False,
+    }
+
+
+def tool_output_read_description() -> str:
+    return (
+        f"Read up to {MAX_TOOL_OUTPUT_READ_LINES} lines / 8 KiB of one tool artifact; "
+        "resume with continuation_cursor. json_path reads one JSON subtree; "
+        "function reads one disassembly function (name or address inside it)."
+    )
+
+
+def tool_output_read_schema() -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": {
+            "artifact_id": {
+                "type": "string",
+                "description": "Artifact ID from an authorized tool result receipt; sha256 is a content digest, not an artifact ID.",
+            },
+            "starting_line": {"type": "integer", "minimum": 1, "default": 1},
+            "line_count": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": MAX_TOOL_OUTPUT_READ_LINES,
+                "default": DEFAULT_TOOL_OUTPUT_READ_LINES,
+            },
+            "continuation_cursor": {"type": "string", "maxLength": 4096},
+            "json_path": {"type": "string", "minLength": 1, "maxLength": 1024},
+            "function": {"type": "string", "minLength": 1, "maxLength": 512},
+        },
+        "required": ["artifact_id"],
+        "additionalProperties": False,
+    }

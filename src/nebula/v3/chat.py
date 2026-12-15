@@ -465,6 +465,7 @@ from .tool_results import (
     ToolResultStatus,
     ToolTimingReceipt,
     artifact_ref,
+    artifact_views,
     preserve_oversized_model_result,
     compact_model_receipt,
     sanitize_model_history_result,
@@ -16096,6 +16097,9 @@ class ChatService:
                     observed_byte_count=observed,
                     searchable=searchable if isinstance(searchable, bool) else None,
                     truncated=truncated,
+                    views=await asyncio.to_thread(
+                        artifact_views, self.artifact_store, artifact
+                    ),
                 )
             )
         return refs[:MAX_MODEL_ARTIFACT_REFS]

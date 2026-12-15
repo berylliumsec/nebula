@@ -1000,12 +1000,22 @@ async def test_callback_result_reaches_the_model_through_the_results_webhook(
         assert read["schema"] == "nebula.tool-output.read/v1"
         assert [line["text"] for line in read["lines"][:2]] == ["started", nonce]
         # Replayed on the synthesis request, the typed query instructions
-        # persist, whether the result was cleared or was already smaller than
-        # its cleared receipt.
-        assert (
-            routed[-1].tool_results[0].output["research_result"]
-            == replayed["research_result"]
-        )
+        # persist, whether the result was cleared, was already smaller than
+        # its cleared receipt, or was folded into the turn checkpoint.
+        synthesis = routed[-1]
+        replayed_results = [
+            item.output
+            for item in synthesis.tool_results
+            if isinstance(item.output, dict) and "research_result" in item.output
+        ]
+        if replayed_results:
+            assert replayed_results[0]["research_result"] == replayed["research_result"]
+        else:
+            checkpoint = json.dumps(
+                [message.model_dump(mode="json") for message in synthesis.messages]
+            )
+            assert replayed["research_result"]["handle"] in checkpoint
+            assert "research_result_describe" in checkpoint
         await chat.shutdown()
         server.should_exit = True
         await asyncio.wait_for(server_task, timeout=10)

@@ -53,11 +53,11 @@ from .redaction import redacted_display
 from .sandbox import SandboxRunner
 from .storage import ConflictError, NebulaStore, NotFoundError
 from .tool_results import (
+    MAX_CAPTURE_BYTES,
+    MAX_EXCERPT_BYTES,
     MAX_GENERATED_BYTES,
     MAX_GENERATED_FILES,
     MAX_MODEL_ARTIFACT_REFS,
-    MAX_TOOL_OUTPUT_READ_LINES,
-    DEFAULT_TOOL_OUTPUT_READ_LINES,
     ParserState,
     ToolArtifactRef,
     ToolOutputPreview,
@@ -71,9 +71,16 @@ from .tool_results import (
     WebResultObservation,
     WorkspaceOutputService,
     artifact_ref,
+    artifact_views,
     command_output_preview,
     bytes_are_searchable,
+    model_result_bytes,
     small_output_preview,
+    structured_output_preview,
+    tool_output_read_description,
+    tool_output_read_schema,
+    tool_output_search_description,
+    tool_output_search_schema,
 )
 
 
@@ -821,6 +828,12 @@ class StoreToolLedger:
         changes: dict[str, Any] = {"status": status}
         if result is not None:
             changes["result"] = result
+        if isinstance(result, dict):
+            # The size the model receives, so output cost can be measured per tool.
+            changes["metadata"] = {
+                **call.metadata,
+                "result_bytes": model_result_bytes(result),
+            }
         if error is not None:
             changes["error"] = error
         if approval_id is not None:
@@ -1007,6 +1020,81 @@ def _mcp_text_json_values(blocks: list[dict[str, Any]]) -> list[Any]:
 # Structured MCP content fields that carry command-like text output, in the
 # order they are previewed. ``output`` is used only when neither stream is.
 _MCP_TEXT_FIELDS = ("stdout", "stderr", "output")
+
+
+_MCP_BASE64_FIELDS = (
+    ("stdout_base64", "stdout"),
+    ("stderr_base64", "stderr"),
+    ("output_base64", "output"),
+)
+
+
+def _decoded_stream_text(value: Any) -> str | None:
+    """A ``*_base64`` stream field as text, or None if it is not text."""
+
+    if not isinstance(value, str) or not value:
+        return None
+    if len(value) > 4 * ((MAX_CAPTURE_BYTES + 2) // 3):
+        return None
+    try:
+        data = base64.b64decode(value, validate=True)
+    except (
+        ValueError,
+        TypeError,
+    ):  # diagnostic-expected: not base64; the envelope keeps it
+        return None
+    if not data or not bytes_are_searchable(data[:8192], media_type="text/plain"):
+        return None
+    return data.decode("utf-8", errors="replace")
+
+
+def _base64_stream_envelopes(value: Any, depth: int = 0) -> Iterator[dict[str, Any]]:
+    """Objects, up to three levels deep, that carry ``*_base64`` streams."""
+
+    if depth > 3:
+        return
+    if isinstance(value, dict):
+        if any(isinstance(value.get(key), str) for key, _ in _MCP_BASE64_FIELDS):
+            yield value
+        for child in value.values():
+            if isinstance(child, (dict, list)):
+                yield from _base64_stream_envelopes(child, depth + 1)
+    elif isinstance(value, list):
+        for child in value[:16]:
+            yield from _base64_stream_envelopes(child, depth + 1)
+
+
+def _mcp_stream_fields(
+    blocks: list[dict[str, Any]], text_values: list[Any]
+) -> tuple[list[tuple[str, str]], dict[str, Any] | None]:
+    """Command streams an MCP result reports, and the base64 envelope if any.
+
+    Plain ``stdout``/``stderr``/``output`` strings come first. Otherwise a
+    server that reports streams base64-encoded (``stdout_base64`` …) has them
+    decoded, so the command's real output becomes searchable text instead of
+    an opaque string inside JSON.
+    """
+
+    plain = _mcp_text_fields(blocks, text_values)
+    if plain:
+        return plain, None
+    values = [
+        block.get("value")
+        for block in blocks
+        if block.get("type") == "structured_content"
+    ] + text_values
+    for value in values:
+        for envelope in _base64_stream_envelopes(value):
+            fields = []
+            for key, name in _MCP_BASE64_FIELDS:
+                text = _decoded_stream_text(envelope.get(key))
+                if text:
+                    fields.append((name, text))
+            streams = [(name, text) for name, text in fields if name != "output"]
+            chosen = streams or fields
+            if chosen:
+                return chosen, envelope
+    return [], None
 
 
 def _mcp_text_fields(
@@ -1196,6 +1284,7 @@ class StoreToolEvidenceRecorder:
         references = []
         stream_artifacts = []
         mcp_text_artifacts: list[tuple[Artifact, ToolArtifactRef]] = []
+        mcp_structured: list[tuple[str, Any]] = []
         warnings: list[str] = []
 
         async def store_stream(
@@ -1366,15 +1455,28 @@ class StoreToolEvidenceRecorder:
             references.append(reference)
             if block_type == "text" and media_type == "text/plain":
                 mcp_text_artifacts.append((stored.artifact, reference))
+            elif block_type == "structured_content" and searchable:
+                mcp_structured.append((stored.artifact.id, block.get("value")))
 
         # MCP text is previewed inline like process output. When the server
         # reports a command's streams as structured fields and its text does
         # not fit whole, the fields are kept as their own text artifacts and
         # previewed instead, so a partial preview reads as output, not JSON.
         preview_streams = [*stream_artifacts, *mcp_text_artifacts]
-        mcp_fields = _mcp_text_fields(result.mcp_content_blocks, text_values)
-        if mcp_fields and not await asyncio.to_thread(
-            small_output_preview, self.artifact_store, preview_streams
+        mcp_fields, base64_envelope = _mcp_stream_fields(
+            result.mcp_content_blocks, text_values
+        )
+        if base64_envelope is not None:
+            for name in ("stdout", "stderr"):
+                if base64_envelope.get(f"{name}_truncated") is True:
+                    warnings.append(
+                        f"the MCP server truncated {name} before returning it"
+                    )
+        if mcp_fields and (
+            base64_envelope is not None
+            or not await asyncio.to_thread(
+                small_output_preview, self.artifact_store, preview_streams
+            )
         ):
             field_artifacts: list[tuple[Artifact, ToolArtifactRef]] = []
             for name, text in mcp_fields:
@@ -1393,6 +1495,11 @@ class StoreToolEvidenceRecorder:
                         "block_type": f"structured_{name}",
                         "preview_kind": name,
                         "searchable": searchable,
+                        **(
+                            {"decoded_from": f"{name}_base64"}
+                            if base64_envelope is not None
+                            else {}
+                        ),
                     },
                 )
                 stored_items.append(stored)
@@ -1403,6 +1510,10 @@ class StoreToolEvidenceRecorder:
                 references.append(reference)
                 field_artifacts.append((stored.artifact, reference))
             preview_streams = [*stream_artifacts, *field_artifacts]
+        if mcp_fields or base64_envelope is not None:
+            # The structured content is a command envelope whose streams are
+            # previewed (or decoded) above; showing it again adds nothing.
+            mcp_structured = []
 
         generated_count = 0
         generated_bytes = 0
@@ -1578,6 +1689,41 @@ class StoreToolEvidenceRecorder:
                 f"{warning_count - len(warnings)} additional warnings are available in execution diagnostics"
             )
 
+        artifacts_by_id = {artifact.id: artifact for artifact in artifact_entities}
+        for reference in model_references:
+            artifact = artifacts_by_id.get(reference.artifact_id)
+            if (
+                base64_envelope is not None
+                and artifact is not None
+                and artifact.metadata.get("kind") == "mcp_content"
+                and "decoded_from" not in artifact.metadata
+            ):
+                # The envelope only holds the encoded streams, which are
+                # stored decoded beside it; a view of it would mislead.
+                continue
+            if artifact is not None and reference.searchable:
+                reference.views = await asyncio.to_thread(
+                    artifact_views, self.artifact_store, artifact
+                )
+        view_actions = sorted(
+            {
+                f"tool_output.search view={name}"
+                for reference in model_references
+                for name in reference.views
+            }
+        )
+
+        def unpreviewed_view_actions(preview: list[ToolOutputPreview]) -> list[str]:
+            shown = {item.artifact_id for item in preview}
+            return sorted(
+                {
+                    f"tool_output.search view={name}"
+                    for reference in model_references
+                    if reference.artifact_id not in shown
+                    for name in reference.views
+                }
+            )
+
         def build_receipt(preview: list[ToolOutputPreview]) -> ToolResultReceipt:
             complete = bool(preview) and not any(item.partial for item in preview)
             return ToolResultReceipt(
@@ -1596,7 +1742,11 @@ class StoreToolEvidenceRecorder:
                 artifacts=model_references,
                 output_preview=preview,
                 next_actions=(
-                    [] if complete else ["tool_output.search", "tool_output.read"]
+                    # A complete preview of one block can sit beside a large
+                    # structured artifact; still point at that artifact's views.
+                    unpreviewed_view_actions(preview)
+                    if complete
+                    else ["tool_output.search", "tool_output.read", *view_actions]
                 ),
                 truncated=truncated,
                 incomplete=incomplete,
@@ -1608,14 +1758,22 @@ class StoreToolEvidenceRecorder:
                 warnings=warnings,
             )
 
-        receipt = build_receipt(
-            await asyncio.to_thread(
-                command_output_preview,
-                self.artifact_store,
-                preview_streams,
-                lambda candidate: build_receipt(candidate).as_model_result(),
-            )
+        preview = await asyncio.to_thread(
+            command_output_preview,
+            self.artifact_store,
+            preview_streams,
+            lambda candidate: build_receipt(candidate).as_model_result(),
         )
+        if mcp_structured:
+            preview = structured_output_preview(
+                preview,
+                mcp_structured,
+                lambda candidate: (
+                    model_result_bytes(build_receipt(candidate).as_model_result())
+                    <= MAX_EXCERPT_BYTES
+                ),
+            )
+        receipt = build_receipt(preview)
         receipt_payload = json.dumps(
             receipt.as_model_result(),
             sort_keys=True,
@@ -1789,59 +1947,14 @@ def register_artifact_retrieval_tools(
         ),
         (
             "tool_output.search",
-            "Search output artifacts from a prior tool call. context_lines must be 0-5; match_limit must be 1-100.",
-            {
-                "type": "object",
-                "properties": {
-                    "tool_call_id": {"type": "string"},
-                    "query": {"type": "string", "minLength": 1, "maxLength": 512},
-                    "mode": {
-                        "type": "string",
-                        "enum": ["literal", "regex"],
-                        "default": "literal",
-                    },
-                    "case_sensitive": {"type": "boolean", "default": False},
-                    "context_lines": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "maximum": 5,
-                        "default": 0,
-                    },
-                    "match_limit": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 100,
-                        "default": 20,
-                    },
-                    "cursor": {"type": ["string", "null"]},
-                },
-                "required": ["tool_call_id", "query"],
-                "additionalProperties": False,
-            },
+            tool_output_search_description(),
+            tool_output_search_schema(),
             tool_search,
         ),
         (
             "tool_output.read",
-            f"Read at most {MAX_TOOL_OUTPUT_READ_LINES} lines and 8 KiB from one authorized tool artifact. Follow continuation_cursor to resume inside a long line.",
-            {
-                "type": "object",
-                "properties": {
-                    "artifact_id": {
-                        "type": "string",
-                        "description": "Artifact ID from an authorized tool result receipt; sha256 is a content digest, not an artifact ID.",
-                    },
-                    "starting_line": {"type": "integer", "minimum": 1, "default": 1},
-                    "line_count": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": MAX_TOOL_OUTPUT_READ_LINES,
-                        "default": DEFAULT_TOOL_OUTPUT_READ_LINES,
-                    },
-                    "continuation_cursor": {"type": "string", "maxLength": 4096},
-                },
-                "required": ["artifact_id"],
-                "additionalProperties": False,
-            },
+            tool_output_read_description(),
+            tool_output_read_schema(),
             tool_read,
         ),
         (
