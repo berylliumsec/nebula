@@ -349,3 +349,50 @@ def test_retrieval_errors_reach_the_model_with_their_fix():
         phase="execution",
     )
     assert "pass it to tool_output.search as cursor" in failure["problem"]
+
+
+async def test_small_structured_results_are_shown_whole(tmp_path):
+    value = {"hosts": [{"address": "203.0.113.7", "open": [22, 443]}]}
+    receipt, *_ = await _recorded(
+        tmp_path,
+        _mcp(
+            {"type": "text", "text": "1 host"},
+            {"type": "structured_content", "value": value},
+        ),
+        "mcp.scanner.hosts",
+    )
+    kinds = [item.kind for item in receipt.output_preview]
+    assert kinds == ["mcp_text", "mcp_json"]
+    shown = receipt.output_preview[1]
+    assert json.loads(shown.text) == value
+    assert shown.partial is False
+    # Everything is in the receipt, so no follow-up search is suggested.
+    assert receipt.next_actions == []
+
+
+async def test_a_base64_envelope_is_not_previewed_as_json(tmp_path):
+    envelope = {
+        "exit_code": 0,
+        "stdout_base64": base64.b64encode(b"hello\n").decode(),
+    }
+    receipt, *_ = await _recorded(
+        tmp_path,
+        _mcp({"type": "structured_content", "value": envelope}),
+        "mcp.macos.run_shell",
+    )
+    assert [item.kind for item in receipt.output_preview] == ["stdout"]
+    assert receipt.output_preview[0].text == "hello\n"
+
+
+def test_harness_agents_get_the_same_retrieval_descriptions():
+    from nebula.v3.harnesses import _GATEWAY_RETRIEVAL_DESCRIPTIONS
+    from nebula.v3.tool_results import (
+        tool_output_read_description,
+        tool_output_search_description,
+    )
+
+    assert _GATEWAY_RETRIEVAL_DESCRIPTIONS == {
+        "tool_output.search": tool_output_search_description(),
+        "tool_output.read": tool_output_read_description(),
+    }
+    assert "view" in _GATEWAY_RETRIEVAL_DESCRIPTIONS["tool_output.search"]

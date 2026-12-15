@@ -268,7 +268,9 @@ from .tool_results import (
     ToolOutputService,
     ToolResultReceipt,
     WorkspaceOutputService,
+    tool_output_read_description,
     tool_output_read_schema,
+    tool_output_search_description,
     tool_output_search_schema,
 )
 from .tool_failures import (
@@ -541,6 +543,13 @@ _CODEX_NATIVE_ITEM_TYPES = {
     "enteredReviewMode",
     "exitedReviewMode",
     "contextCompaction",
+}
+
+# The same descriptions Core's own tools carry, so a harness agent learns
+# about views (view/where, json_path, function) as a provider agent does.
+_GATEWAY_RETRIEVAL_DESCRIPTIONS: dict[str, str] = {
+    "tool_output.search": tool_output_search_description(),
+    "tool_output.read": tool_output_read_description(),
 }
 
 _GATEWAY_RETRIEVAL_SCHEMAS: dict[str, dict[str, Any]] = {
@@ -1075,8 +1084,7 @@ def _session_created_without_tools(session: HarnessSession) -> bool:
         metadata.get("command_runtime_enabled") is False
         and "command_runtime_unavailable" not in metadata
         and isinstance(raw, dict)
-        and HarnessNativeCapabilities.model_validate(raw)
-        == HarnessNativeCapabilities()
+        and HarnessNativeCapabilities.model_validate(raw) == HarnessNativeCapabilities()
     )
 
 
@@ -18400,7 +18408,9 @@ class HarnessRuntimeService:
             tools.append(
                 {
                     "name": name,
-                    "description": "Retrieve redacted, line-numbered output up to 8 KiB.",
+                    "description": _GATEWAY_RETRIEVAL_DESCRIPTIONS.get(
+                        name, "Retrieve redacted, line-numbered output up to 8 KiB."
+                    ),
                     "inputSchema": schema,
                     "annotations": {
                         "readOnlyHint": True,

@@ -54,6 +54,7 @@ from .sandbox import SandboxRunner
 from .storage import ConflictError, NebulaStore, NotFoundError
 from .tool_results import (
     MAX_CAPTURE_BYTES,
+    MAX_EXCERPT_BYTES,
     MAX_GENERATED_BYTES,
     MAX_GENERATED_FILES,
     MAX_MODEL_ARTIFACT_REFS,
@@ -75,6 +76,7 @@ from .tool_results import (
     bytes_are_searchable,
     model_result_bytes,
     small_output_preview,
+    structured_output_preview,
     tool_output_read_description,
     tool_output_read_schema,
     tool_output_search_description,
@@ -1282,6 +1284,7 @@ class StoreToolEvidenceRecorder:
         references = []
         stream_artifacts = []
         mcp_text_artifacts: list[tuple[Artifact, ToolArtifactRef]] = []
+        mcp_structured: list[tuple[str, Any]] = []
         warnings: list[str] = []
 
         async def store_stream(
@@ -1452,6 +1455,8 @@ class StoreToolEvidenceRecorder:
             references.append(reference)
             if block_type == "text" and media_type == "text/plain":
                 mcp_text_artifacts.append((stored.artifact, reference))
+            elif block_type == "structured_content" and searchable:
+                mcp_structured.append((stored.artifact.id, block.get("value")))
 
         # MCP text is previewed inline like process output. When the server
         # reports a command's streams as structured fields and its text does
@@ -1505,6 +1510,10 @@ class StoreToolEvidenceRecorder:
                 references.append(reference)
                 field_artifacts.append((stored.artifact, reference))
             preview_streams = [*stream_artifacts, *field_artifacts]
+        if mcp_fields or base64_envelope is not None:
+            # The structured content is a command envelope whose streams are
+            # previewed (or decoded) above; showing it again adds nothing.
+            mcp_structured = []
 
         generated_count = 0
         generated_bytes = 0
@@ -1740,14 +1749,22 @@ class StoreToolEvidenceRecorder:
                 warnings=warnings,
             )
 
-        receipt = build_receipt(
-            await asyncio.to_thread(
-                command_output_preview,
-                self.artifact_store,
-                preview_streams,
-                lambda candidate: build_receipt(candidate).as_model_result(),
-            )
+        preview = await asyncio.to_thread(
+            command_output_preview,
+            self.artifact_store,
+            preview_streams,
+            lambda candidate: build_receipt(candidate).as_model_result(),
         )
+        if mcp_structured:
+            preview = structured_output_preview(
+                preview,
+                mcp_structured,
+                lambda candidate: (
+                    model_result_bytes(build_receipt(candidate).as_model_result())
+                    <= MAX_EXCERPT_BYTES
+                ),
+            )
+        receipt = build_receipt(preview)
         receipt_payload = json.dumps(
             receipt.as_model_result(),
             sort_keys=True,

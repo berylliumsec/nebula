@@ -65,6 +65,7 @@ MAX_GENERATED_FILES = 256
 MAX_GENERATED_BYTES = 100 * 1024 * 1024
 MAX_EXCERPT_BYTES = 8 * 1024
 MAX_INLINE_OUTPUT_BYTES = 4 * 1024
+MAX_OUTPUT_PREVIEWS = 2
 MAX_READ_LINES = 200
 # tool_output.read pages are bounded by MAX_EXCERPT_BYTES first; the line
 # limit only stops a page of very short lines from growing without end.
@@ -172,8 +173,9 @@ MCP_RESULT_NOTE = (
 
 # ``mcp_text`` previews an MCP server's plain-text content: a text block, or
 # an ``output`` string its structured content carries. Structured ``stdout``
-# and ``stderr`` strings keep their stream names.
-PreviewKind: TypeAlias = Literal["stdout", "stderr", "mcp_text"]
+# and ``stderr`` strings keep their stream names. ``mcp_json`` is small
+# structured content shown whole, pretty-printed, so it needs no search.
+PreviewKind: TypeAlias = Literal["stdout", "stderr", "mcp_text", "mcp_json"]
 
 
 class ToolOutputPreview(BaseModel):
@@ -303,7 +305,9 @@ class ToolResultReceipt(BaseModel):
     observations: list[ToolObservation] = Field(default_factory=list, max_length=100)
     timing: ToolTimingReceipt = Field(default_factory=ToolTimingReceipt)
     artifacts: list[ToolArtifactRef] = Field(default_factory=list, max_length=12)
-    output_preview: list[ToolOutputPreview] = Field(default_factory=list, max_length=2)
+    output_preview: list[ToolOutputPreview] = Field(
+        default_factory=list, max_length=MAX_OUTPUT_PREVIEWS
+    )
     truncated: bool = False
     incomplete: bool = False
     parser: ToolParserReceipt = Field(default_factory=ToolParserReceipt)
@@ -459,6 +463,40 @@ def small_output_preview(
     ):
         return []
     return previews
+
+
+def structured_output_preview(
+    previews: list[ToolOutputPreview],
+    structured: list[tuple[str, Any]],
+    fits: Callable[[list[ToolOutputPreview]], bool],
+) -> list[ToolOutputPreview]:
+    """``previews`` plus small structured results shown whole.
+
+    Each value is pretty-printed and redacted. It is added only when every
+    other preview is complete, all previews stay within the inline budget, and
+    ``fits`` accepts the receipt, so the model never needs a search for a
+    result smaller than the search's own answer.
+    """
+
+    if any(item.partial for item in previews):
+        return previews
+    used = sum(len(item.text.encode("utf-8")) for item in previews)
+    result = list(previews)
+    for artifact_id, value in structured:
+        if len(result) >= MAX_OUTPUT_PREVIEWS:
+            break
+        text = redacted_display(json.dumps(value, indent=2, ensure_ascii=False))
+        size = len(text.encode("utf-8"))
+        if used + size > MAX_INLINE_OUTPUT_BYTES:
+            continue
+        candidate = [
+            *result,
+            ToolOutputPreview(artifact_id=artifact_id, kind="mcp_json", text=text),
+        ]
+        if fits(candidate):
+            result = candidate
+            used += size
+    return result
 
 
 def command_output_preview(
@@ -2740,6 +2778,7 @@ def compact_model_receipt(value: dict[str, Any] | str) -> dict[str, Any] | str:
 __all__ = [
     "MCP_RESULT_NOTE",
     "artifact_views",
+    "structured_output_preview",
     "tool_output_read_description",
     "tool_output_read_schema",
     "tool_output_search_description",
