@@ -143,6 +143,11 @@ from .chat_subagents import (
 from .chat_agent_messages import AgentMessageService
 from .goal_coordination import coordination_enabled
 from .harness_idle_goals import GOAL_IDLE_READ_TOOLS, status_read_events_only
+from .harness_tool_routing import (
+    ROUTED_INSTRUCTIONS,
+    nebula_routed_session,
+    sync_tool_routing,
+)
 from .harness_instructions import (
     grok_channel_barrier,
     grok_channel_is_confirmed,
@@ -1165,6 +1170,8 @@ def _without_native_shell(
 def _session_native_capabilities(
     session: HarnessSession, profile: HarnessProfile
 ) -> HarnessNativeCapabilities:
+    if nebula_routed_session(session):
+        return HarnessNativeCapabilities()
     if _gateway_only_core_planned_session(session, profile.kind):
         # Codex and Grok have no fail-closed callback for every native tool.
         # Planned turns use the Core gateway instead, where every call is guarded.
@@ -1209,6 +1216,7 @@ def _gateway_only_core_planned_session(
 ) -> bool:
     return kind in {HarnessKind.CODEX_APP_SERVER, HarnessKind.GROK_ACP} and (
         session.metadata.get("core_guarded_tools") is True
+        or nebula_routed_session(session)
         or (
             kind == HarnessKind.GROK_ACP
             and session.metadata.get("core_plan_isolated") is True
@@ -1319,7 +1327,9 @@ def _harness_developer_instructions(
     return (
         f"Nebula {vendor} session. "
         + (
-            "The process cwd is the linked project workspace. Use vendor-native filesystem and shell tools for project operations; supplied Nebula tools provide additional audited capabilities. "
+            ROUTED_INSTRUCTIONS
+            if nebula_routed_session(session)
+            else "The process cwd is the linked project workspace. Use vendor-native filesystem and shell tools for project operations; supplied Nebula tools provide additional audited capabilities. "
             if native_workspace
             else "The process cwd is private scratch, not the project workspace. Project operations use the supplied Nebula tools; their project root is cwd '.'. "
         )
@@ -11426,6 +11436,7 @@ class HarnessRuntimeService:
             **({"core_plan_isolated": True} if core_plan_isolated else {}),
             "execution_mode": execution_mode,
             "harness_permission_mode": profile.permission_mode,
+            "harness_tool_routing": profile.tool_routing,
             "approval_policy": (await self._project_approval_policy(engagement_id)),
             "native_capabilities": native_capabilities.model_dump(mode="json"),
             "tools_enabled": tools_enabled,
@@ -21237,6 +21248,7 @@ class HarnessRuntimeService:
                 },
                 expected_revision=session.revision,
             )
+        session = await sync_tool_routing(self, session, turn)
         standing = turn.metadata.get("standing_instructions")
         if standing is not None:
             snapshot_text(standing)
