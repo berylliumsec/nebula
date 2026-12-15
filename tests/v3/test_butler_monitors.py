@@ -440,6 +440,95 @@ async def test_harness_butler_thread_wake_dispatches_with_its_saved_child_runtim
     await runtime.shutdown()
 
 
+async def test_a_wake_moves_the_thread_to_butlers_current_account(tmp_path):
+    """After the operator switches Butler's account, a wake runs on the new one."""
+
+    from tests.v3.test_harness_provider_subagents import _setup
+    from nebula.v3.domain import HarnessProfile, HarnessSession, HarnessTurn
+
+    store, project, harness, chat, _adapter, runtime = await _setup(tmp_path)
+    chat.runtime_switcher.harness_runtime = runtime
+    second = await store.create(
+        harness.model_copy(update={"id": "codex-2", "name": "Second account"})
+    )
+    second = await store.update(
+        HarnessProfile,
+        second.id,
+        {"capabilities": {**second.capabilities.model_dump(), "models": ["gpt-test"]}},
+        expected_revision=second.revision,
+    )
+    thread, _, first = await runtime.prepare_chat(
+        engagement_id=project.id,
+        profile_id=harness.id,
+        model=None,
+        prompt="Keep an eye on the export goal.",
+        chat_session_id=None,
+        harness_session_id=None,
+        mcp_server_ids=[],
+        control_assistant=True,
+    )
+    await (await runtime.start_chat_turn(first.id))
+    thread = await store.get(ChatSession, thread.id)
+    thread = await store.update(
+        ChatSession,
+        thread.id,
+        {"metadata": {**thread.metadata, "butler_thread": True}},
+        expected_revision=thread.revision,
+    )
+    # Butler's own chat is already on the second account.
+    butler, _, opening = await runtime.prepare_chat(
+        engagement_id=project.id,
+        profile_id=second.id,
+        model=None,
+        prompt="Hello Butler.",
+        chat_session_id=None,
+        harness_session_id=None,
+        mcp_server_ids=[],
+        control_assistant=True,
+    )
+    await (await runtime.start_chat_turn(opening.id))
+    await store.create(
+        ChatSession(
+            id="goal-chat",
+            engagement_id=project.id,
+            provider_profile_id="provider",
+            model="model-a",
+            title="Summarize the export",
+        )
+    )
+    goal = await store.create(
+        ChatGoal(
+            id="goal",
+            engagement_id=project.id,
+            session_id="goal-chat",
+            objective="Summarize the export.",
+            completion_criteria=["A summary exists"],
+            plan=["Read", "Write"],
+            status=ChatGoalStatus.RUNNING,
+        )
+    )
+    queue = ChatQueueService(store, chat, runtime)
+    monitors = ButlerMonitorService(store, queue)
+    await monitors.create(
+        thread.id, instruction="Watch it.", goal=goal.id, request_key="account"
+    )
+    await bump(store, goal.id, active_plan_index=1)
+    assert await monitors.tick() == 1
+
+    assert (await store.get(ChatSession, thread.id)).harness_profile_id == second.id
+    for _ in range(200):
+        current = await queue.get(thread.id)
+        await queue.step(current)
+        item = (await queue.get(thread.id)).items[0]
+        if item["status"] in {"complete", "cancelled", "needs_review"}:
+            break
+        await asyncio.sleep(0.01)
+    assert item["status"] == "complete", item.get("detail")
+    turn = await store.get(HarnessTurn, item["harness_turn_id"])
+    assert (await store.get(HarnessSession, turn.harness_session_id)).harness_profile_id == second.id
+    await runtime.shutdown()
+
+
 async def test_butler_monitors_for_two_goals_wake_only_their_own_threads(tmp_path):
     from nebula.v3.artifacts import ArtifactStore
     from nebula.v3.butler_capabilities import ButlerCapabilities

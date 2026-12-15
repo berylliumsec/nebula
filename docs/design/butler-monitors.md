@@ -66,6 +66,13 @@ Delivery uses the existing durable follow-up queue (`chat_queue.py`):
   not a rate limit (`.codex/rules/no-throttling.md`).
 - The wake message is Core's (`metadata.kind == "butler_monitor_wake"`),
   rendered as a card, never as operator text.
+- A Butler mode thread wakes on Butler's current runtime, as the operator's own
+  sends in that thread do. When the operator has moved Butler to another
+  account or model since the thread's last turn, Core first switches the
+  thread with the Assistant settings writer. A busy thread switches when it is
+  idle and is woken on the next pass. A runtime the thread cannot take is
+  recorded as `butler.monitor.thread_runtime_follow_failed`, and the wake runs
+  on the thread's own runtime.
 - Matching runs every 15 seconds on the worker that owns the thread, beside
   chat schedules, and reads only goals written since the monitor's cursor.
   Butler mode threads live in Butler's home project, whose worker may read any

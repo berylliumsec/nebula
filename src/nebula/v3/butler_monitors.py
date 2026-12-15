@@ -747,6 +747,12 @@ class ButlerMonitorService:
                 await self._write(monitor, quiet)
         if not changed:
             return False
+        followed = await self._follow_butler_runtime(session)
+        if followed is None:
+            # The thread moves to Butler's runtime once it is idle; the next
+            # pass sees the same activity and wakes it there.
+            return False
+        session = followed
         # Concurrent passes over the same state build the same key, so the
         # queue's idempotency keeps them to one wake.
         key = WAKE_KEY_PREFIX + hashlib.sha256(
@@ -796,6 +802,90 @@ class ButlerMonitorService:
             await self._withdraw_wake(session_id, key)
             return False
         return True
+
+    async def _follow_butler_runtime(self, session: ChatSession) -> ChatSession | None:
+        """Move a Butler thread onto Butler's current runtime before a wake.
+
+        Butler mode sends every operator message in a thread with the
+        project's Butler settings, which moves the thread. A wake has no
+        operator send, so without this it would run on whatever account the
+        thread last used, even after the operator switched Butler's account.
+        Returns the thread to wake, or None while the switch waits for the
+        thread to be idle.
+        """
+
+        from .chat_assistant_config import (
+            ChatAssistantConfigPatch,
+            chat_assistant_config,
+            update_chat_assistant_config,
+        )
+        from .chat import ChatConfigurationError
+        from .goal_runtime_routing import _workspace_resolver
+        from .project_reads import active_control_assistant_session
+
+        if session.metadata.get("butler_thread") is not True:
+            return session
+        butler = await active_control_assistant_session(self.store, session.engagement_id)
+        if butler is None:
+            return session
+        wanted = await chat_assistant_config(self.store, butler, butler_default=False)
+        current = await chat_assistant_config(self.store, session, butler_default=False)
+        runtime = ("backend", "profile_id", "model")
+        if all(wanted[key] == current[key] for key in runtime):
+            return session
+        pending = session.metadata.get("pending_runtime_switch")
+        if isinstance(pending, dict):
+            binding = pending.get("binding") or {}
+            harness = binding.get("backend") == ChatBackend.HARNESS.value
+            if (
+                binding.get("backend"),
+                binding.get("harness_profile_id" if harness else "provider_profile_id"),
+                binding.get("model"),
+            ) == tuple(wanted[key] for key in runtime):
+                return None
+        harness = wanted["backend"] == ChatBackend.HARNESS.value
+        fields = {
+            *runtime,
+            *(
+                ("harness_reasoning_effort", "harness_service_tier", "harness_cyber_access_program")
+                if harness
+                else ("reasoning_effort",)
+            ),
+            "allow_subagents",
+            "max_active_subagents",
+            "subagent_provider_id",
+            "subagent_harness_profile_id",
+            "subagent_model",
+            "subagent_reasoning_effort",
+        }
+        patch = ChatAssistantConfigPatch.model_validate(
+            {key: wanted[key] for key in fields if key in wanted}
+        )
+        try:
+            saved = await update_chat_assistant_config(
+                self.store,
+                session,
+                patch,
+                expected_revision=session.revision,
+                workspace_resolver=_workspace_resolver(self.store),
+                preserve_selection=True,
+            )
+        except ConflictError:
+            raise
+        except (ValueError, ChatConfigurationError) as exc:
+            # diagnostic-expected: a Butler runtime this thread cannot take
+            # (for example a model its account does not offer) leaves the
+            # thread where it is, and the wake runs there as before.
+            record_caught_exception(
+                "butler",
+                "butler.monitor.thread_runtime_follow_failed",
+                "A Butler thread could not move to Butler's current runtime; "
+                "the monitor wakes it on its own runtime.",
+                exc,
+                stage="monitor",
+            )
+            return session
+        return None if saved.metadata.get("pending_runtime_switch") else saved
 
     def _settle(
         self, monitor: ButlerMonitor, item: dict[str, Any] | None, failed: bool
