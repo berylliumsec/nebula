@@ -45,7 +45,7 @@ from .domain import (
 from . import mcp_gateway as gateway_shim
 from .mcp_gateway import MAX_MCP_MESSAGE_BYTES, MCP_PROTOCOL_VERSION
 from .mcp_scope import mcp_metadata_is_visible
-from .redaction import redact_text
+from .redaction import redact_text_strict
 from .storage import NebulaStore
 from .tool_results import MCP_RESULT_NOTE
 
@@ -327,9 +327,8 @@ class _StdioMcpClient(_McpClient):
         if self.process.stderr is None:
             return
         while chunk := await self.process.stderr.read(4096):
-            self.stderr_tail = (
-                self.stderr_tail + redact_text(chunk.decode("utf-8", errors="replace"))
-            )[-8_000:]
+            text = redact_text_strict(chunk.decode("utf-8", errors="replace"))
+            self.stderr_tail = (self.stderr_tail + text)[-8_000:]
 
     async def close(self) -> None:
         if self.process.returncode is None:
@@ -995,7 +994,7 @@ def _process_environment(extra: dict[str, str]) -> dict[str, str]:
 def _safe(value: Any) -> str:
     if isinstance(value, BaseException):
         value = str(value) or type(value).__name__
-    text = redact_text(str(value)).strip()
+    text = redact_text_strict(str(value)).strip()
     return (text or "MCP probe failed")[:1_000]
 
 

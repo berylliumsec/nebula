@@ -1005,7 +1005,7 @@ async def test_authenticated_terminal_audit_api_is_read_only_and_protects_raw_ou
         manifest_sha256="d" * 64,
         default_tools=["hashcat", "nmap"],
     )
-    output = "password=super-secret-value\n☃\n".encode()
+    output = "Authorization: Bearer super-secret-value\n☃\n".encode()
     now = datetime.now(timezone.utc)
     record = history.record_capture(
         engagement_id=project.id,
@@ -1151,7 +1151,7 @@ async def test_authenticated_terminal_audit_api_is_read_only_and_protects_raw_ou
         assert cleared.json()["code"] == "immutable_audit_history"
 
         output_url = f"{base}/{record.id}/output"
-        expected_redacted = "password=[REDACTED]\n☃\n".encode()
+        expected_redacted = "Authorization: Bearer [REDACTED]\n☃\n".encode()
         redacted = await client.get(output_url, headers=headers)
         assert redacted.content == expected_redacted
         assert b"super-secret-value" not in redacted.content

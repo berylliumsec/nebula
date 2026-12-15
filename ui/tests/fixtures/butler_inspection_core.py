@@ -79,7 +79,8 @@ async def seed_inspection(store, artifacts):
         )
     )
     raw_bytes = (
-        b"progress recorded\npassword=RAW_INSPECTION_SECRET\nfinished observation\n"
+        b"progress recorded\npassword=sk-RAW_INSPECTION_SECRET_0123\n"
+        b"finished observation\n"
     )
     output = await store.create(
         artifacts.put_bytes(

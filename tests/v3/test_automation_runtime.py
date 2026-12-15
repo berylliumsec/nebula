@@ -2999,7 +2999,8 @@ async def test_large_text_command_output_gets_a_partial_preview(tmp_path):
     (preview,) = receipt.output_preview
     assert preview.artifact_id == out.id and preview.partial
     assert preview.text.startswith("row 00001 ok\n")
-    assert preview.text.endswith("done: token=[REDACTED]\n")
+    # ``token=`` labels are research output, not obvious secrets.
+    assert preview.text.endswith("done: token=abcdefghijklmnop\n")
     assert preview.total_lines == 5_001
     assert preview.omitted is not None and preview.omitted.start_line > 1
     assert "tool_output.read" in receipt.next_actions

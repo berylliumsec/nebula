@@ -384,14 +384,16 @@ def test_selected_skill_instructions_reach_jev_redacted_and_bounded():
         [
             _skill("recon", "x" * (MAX_SKILL_INSTRUCTION_CHARS + 500)),
             _skill("blank", "   "),
-            _skill("triage", "Check the tracker first. api_key: hunter2hunter2"),
+            _skill(
+                "triage", "Check the tracker first. key sk-hunter2hunter2hunter2hunter2"
+            ),
         ],
     )
 
     skills = state["operator_selected_skills"]
     assert [item["name"] for item in skills] == ["recon", "triage"]
     assert len(skills[0]["instructions"]) == MAX_SKILL_INSTRUCTION_CHARS
-    assert skills[1]["instructions"] == "Check the tracker first. api_key: [REDACTED]"
+    assert skills[1]["instructions"] == "Check the tracker first. key [REDACTED TOKEN]"
 
 
 def test_state_keeps_the_newest_skills_inside_the_window():

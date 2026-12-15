@@ -1,4 +1,18 @@
-"""Shared secret redaction and terminal-safe display encoding."""
+"""Shared secret redaction and terminal-safe display encoding.
+
+``redact_text`` hides only secrets with unmistakable structure: PEM private-key
+blocks, ``Bearer`` credentials, JWTs and known-prefix provider tokens. Tool
+output, source, configs and ``strings`` dumps pass through it; the
+``key=value`` heuristics it no longer applies matched ordinary research output.
+
+``redact_text_strict`` adds those heuristics (labeled ``password=``/``token:``
+values, secret URL query parameters and ``Basic`` credentials) for the few
+callers that wrap Core's own connections or errors, write diagnostics, or
+publish text outside Nebula.
+
+Both are fast on text with nothing to hide: one scan of the lowercased text
+decides whether any pattern can match before a pattern runs.
+"""
 
 from __future__ import annotations
 
@@ -12,16 +26,18 @@ _PRIVATE_KEY = re.compile(
 )
 _BEARER_TOKEN = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}")
 _JWT = re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b")
+_KNOWN_TOKEN = re.compile(
+    r"\b(?:AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|"
+    r"github_pat_[A-Za-z0-9_]{22,}|sk-[A-Za-z0-9_-]{20,}|"
+    r"AIza[0-9A-Za-z_-]{35}|xox[abeprs]-[A-Za-z0-9-]{10,})\b"
+)
+# Strict-only heuristics. They also match ordinary research output (``strings``
+# dumps, configs, source), so only ``redact_text_strict`` applies them.
 # A Basic credential pair is base64 (mixed case, digits, "+", "/" or "="),
 # which prose such as "Basic authentication" is not.
 _BASIC_AUTH = re.compile(
     r"\b(?i:basic)\s+(?=[A-Za-z0-9+/]*(?:[0-9+/=]|[a-z][A-Za-z0-9+/]*[A-Z]))"
     r"[A-Za-z0-9+/]{12,}={0,2}"
-)
-_KNOWN_TOKEN = re.compile(
-    r"\b(?:AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|"
-    r"github_pat_[A-Za-z0-9_]{22,}|sk-[A-Za-z0-9_-]{20,}|"
-    r"AIza[0-9A-Za-z_-]{35}|xox[abeprs]-[A-Za-z0-9-]{10,})\b"
 )
 _QUERY_SECRET = re.compile(
     r"(?i)([?&](?:key|api[_-]?key|apikey|token|access[_-]?token|auth[_-]?token|"
@@ -34,49 +50,148 @@ _LABELED_SECRET = re.compile(
     r"passwd|secret)\b\s*[:=]\s*[\"']?)(?!\[REDACTED)[^\s\"',;]{8,}"
 )
 _PRIVATE_KEY_BEGIN = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+
+# Prefilters run on ``value.lower()``: one plain alternation of lowercase
+# literals is several times faster than a ``(?i)`` one. Every match of a
+# pattern contains one of its literals once lowercased, so a miss proves that
+# no pattern can match and the text is returned untouched.
+_OBVIOUS_TRIGGERS = re.compile(
+    r"private key|bearer|eyj|akia|gh[pousr]_|github_pat_|sk-|aiza|xox[abeprs]-"
+)
+# ``key`` covers api_key, apikey and aws_secret_access_key; ``auth`` covers
+# auth_token and ``?auth=``; ``sig`` covers ``signature``.
+_STRICT_TRIGGERS = re.compile(r"basic|key|token|auth|sig|secret|passw")
+# Under ``re``'s IGNORECASE these also match an ASCII letter of a ``(?i)``
+# pattern, but ``str.lower`` does not map them onto it: fold them first.
+_IGNORECASE_FOLDS = str.maketrans({"İ": "i", "ı": "i", "ſ": "s"})
+
+
+def _lowered(value: str) -> str:
+    if value.isascii():
+        return value.lower()
+    return value.translate(_IGNORECASE_FOLDS).lower()
+
+
 _BIDI_CONTROLS = {
-    "\u061c",
-    "\u200e",
-    "\u200f",
-    "\u202a",
-    "\u202b",
-    "\u202c",
-    "\u202d",
-    "\u202e",
-    "\u2066",
-    "\u2067",
-    "\u2068",
-    "\u2069",
+    "؜",
+    "‎",
+    "‏",
+    "‪",
+    "‫",
+    "‬",
+    "‭",
+    "‮",
+    "⁦",
+    "⁧",
+    "⁨",
+    "⁩",
 }
+# Every character ``sanitize_display_text`` changes: C0 controls except
+# newline and tab (carriage return included), DEL, and the bidi controls.
+_UNSAFE_DISPLAY = re.compile(
+    "[\x00-\x08\x0b-\x1f\x7f" + "".join(sorted(_BIDI_CONTROLS)) + "]"
+)
+_DISPLAY_TABLE: dict[int, str] = {
+    codepoint: f"<0x{codepoint:02X}>"
+    for codepoint in (*range(32), 127)
+    if codepoint not in (ord("\n"), ord("\t"))
+}
+_DISPLAY_TABLE[ord("\r")] = "\n"
+_DISPLAY_TABLE.update(
+    {ord(character): f"<U+{ord(character):04X}>" for character in _BIDI_CONTROLS}
+)
 
 
 def redact_text(value: str) -> str:
+    """Hide PEM private keys, Bearer values, JWTs and known-prefix tokens.
+
+    The patterns run in sequence rather than as one alternation: a known-prefix
+    token can run into a following ``-----BEGIN`` marker, and a single leftmost
+    scan would then consume the marker and leave the key body visible.
+    """
+
+    if _OBVIOUS_TRIGGERS.search(_lowered(value)) is None:
+        return value
     redacted = _PRIVATE_KEY.sub("[REDACTED PRIVATE KEY]", value)
     redacted = _BEARER_TOKEN.sub("Bearer [REDACTED]", redacted)
-    redacted = _BASIC_AUTH.sub("Basic [REDACTED]", redacted)
     redacted = _JWT.sub("[REDACTED JWT]", redacted)
-    redacted = _KNOWN_TOKEN.sub("[REDACTED TOKEN]", redacted)
-    redacted = _QUERY_SECRET.sub(r"\1[REDACTED]", redacted)
-    return _LABELED_SECRET.sub(r"\1[REDACTED]", redacted)
+    return _KNOWN_TOKEN.sub("[REDACTED TOKEN]", redacted)
+
+
+def redact_text_strict(value: str) -> str:
+    """``redact_text`` plus the labeled, URL-query and Basic heuristics.
+
+    For Core's own errors and connections (provider, MCP, harness-process and
+    host-service failures, whose text can carry Core's credentials),
+    diagnostics, and text published outside Nebula. Never for tool output.
+    The passes run in the order redaction always used.
+    """
+
+    lowered = _lowered(value)
+    obvious = _OBVIOUS_TRIGGERS.search(lowered) is not None
+    strict = _STRICT_TRIGGERS.search(lowered) is not None
+    redacted = value
+    if obvious:
+        redacted = _PRIVATE_KEY.sub("[REDACTED PRIVATE KEY]", redacted)
+        redacted = _BEARER_TOKEN.sub("Bearer [REDACTED]", redacted)
+    if strict:
+        redacted = _BASIC_AUTH.sub("Basic [REDACTED]", redacted)
+    if obvious:
+        redacted = _JWT.sub("[REDACTED JWT]", redacted)
+        redacted = _KNOWN_TOKEN.sub("[REDACTED TOKEN]", redacted)
+    if strict:
+        redacted = _QUERY_SECRET.sub(r"\1[REDACTED]", redacted)
+        redacted = _LABELED_SECRET.sub(r"\1[REDACTED]", redacted)
+    return redacted
 
 
 def sanitize_display_text(value: str) -> str:
     """Make control sequences visible without changing stored raw bytes."""
 
-    safe: list[str] = []
-    for character in value:
-        codepoint = ord(character)
-        if character in {"\n", "\t"}:
-            safe.append(character)
-        elif character == "\r":
-            safe.append("\n")
-        elif character in _BIDI_CONTROLS:
-            safe.append(f"<U+{codepoint:04X}>")
-        elif codepoint < 32 or codepoint == 127:
-            safe.append(f"<0x{codepoint:02X}>")
-        else:
-            safe.append(character)
-    return "".join(safe)
+    if _UNSAFE_DISPLAY.search(value) is None:
+        return value
+    return value.translate(_DISPLAY_TABLE)
+
+
+_WHITESPACE_BACKOFF = 512
+
+
+def _safe_cut(buffer: str, cut: int) -> int:
+    """Move ``cut`` back so it never falls inside a secret.
+
+    Half a secret no longer matches its pattern, so the part emitted first
+    would leave unredacted. A private key is held from its BEGIN marker until
+    its whole block has arrived; a Bearer value, JWT or token that spans the
+    cut is held from its start.
+    """
+
+    if cut <= 0 or _OBVIOUS_TRIGGERS.search(_lowered(buffer)) is None:
+        return max(cut, 0)
+    # Prefer to cut at whitespace: a cut inside a run of token characters can
+    # also create a match that the whole text does not have.
+    for index in range(cut - 1, max(cut - _WHITESPACE_BACKOFF, 0) - 1, -1):
+        if buffer[index].isspace():
+            cut = index + 1
+            break
+    for marker in _PRIVATE_KEY_BEGIN.finditer(buffer):
+        if marker.start() >= cut:
+            break
+        block = _PRIVATE_KEY.match(buffer, marker.start())
+        if block is None or block.end() > cut:
+            cut = marker.start()
+            break
+    moved = True
+    while moved and cut > 0:
+        moved = False
+        for pattern in (_BEARER_TOKEN, _JWT, _KNOWN_TOKEN):
+            for match in pattern.finditer(buffer, 0, len(buffer)):
+                if match.start() >= cut:
+                    break
+                if match.end() > cut:
+                    cut = match.start()
+                    moved = True
+                    break
+    return cut
 
 
 @dataclass
@@ -90,12 +205,8 @@ class StatefulRedactor:
         self._buffer += value
         if len(self._buffer) <= self.carry_characters:
             return ""
-        cut = len(self._buffer) - self.carry_characters
+        cut = _safe_cut(self._buffer, len(self._buffer) - self.carry_characters)
         prefix = self._buffer[:cut]
-        match = _PRIVATE_KEY_BEGIN.search(prefix)
-        if match and "-----END " not in self._buffer[match.start() :]:
-            cut = match.start()
-            prefix = self._buffer[:cut]
         self._buffer = self._buffer[cut:]
         return sanitize_display_text(redact_text(prefix))
 
@@ -112,6 +223,7 @@ def redacted_display(value: str) -> str:
 __all__ = [
     "StatefulRedactor",
     "redact_text",
+    "redact_text_strict",
     "redacted_display",
     "sanitize_display_text",
 ]

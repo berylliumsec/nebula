@@ -36,7 +36,7 @@ from .domain import (
     NebulaModel,
 )
 from .mcp import McpProbeService
-from .redaction import redact_text
+from .redaction import redact_text_strict
 from .storage import ConflictError, NebulaStore, NotFoundError
 
 
@@ -99,7 +99,7 @@ def _outgoing(candidate: ButlerIssueCandidate) -> tuple[str, str]:
 
 
 def _unsafe_field(value: str, *, public: bool) -> str | None:
-    if redact_text(value) != value:
+    if redact_text_strict(value) != value:
         return "secret_detected"
     if public and _PUBLIC_PRIVATE.search(value):
         return "private_or_research_detail"

@@ -22,7 +22,7 @@ from .memory_policy import (
     MemoryEnforcementUnavailable,
 )
 from .policy import PolicyEngine, PolicyRequest
-from .redaction import redact_text
+from .redaction import redact_text, redact_text_strict
 from .runtime_coordination import CoordinationConflict, ProjectLease
 from .runtime_ipc import RuntimeIpcError
 from .shared_memory_rpc import MemoryAuthority
@@ -151,7 +151,8 @@ async def _authorize(session, request: HostSearchRequest) -> tuple[str, ...]:
 
 def _failure(error: Exception) -> HostSearchFailure:
     values: dict[str, object] = {
-        "detail": redact_text(str(error))[:1_000] or "Host search is unavailable",
+        "detail": redact_text_strict(str(error))[:1_000]
+        or "Host search is unavailable",
     }
     for name, bound in (
         ("memory_job_id", 200),
