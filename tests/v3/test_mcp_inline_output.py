@@ -185,7 +185,7 @@ async def test_small_structured_json_text_is_shown_whole(tmp_path):
     assert len(preview.text.encode()) <= MAX_INLINE_OUTPUT_BYTES
 
 
-async def test_mcp_tool_description_names_the_inline_preview(tmp_path):
+async def test_mcp_tool_description_leaves_receipt_guidance_to_the_chat(tmp_path):
     store = NebulaStore(tmp_path / "mcp.db")
     profile = await store.create(
         McpServerProfile(
@@ -204,7 +204,11 @@ async def test_mcp_tool_description_names_the_inline_preview(tmp_path):
     )
     [plugin] = await build_mcp_tool_plugins(service, (profile,))
 
-    assert "output_preview" in plugin.spec.description
+    # Said once in the chat's tool instructions, not in every MCP tool.
+    from nebula.v3.chat import _CHAT_TOOL_INSTRUCTIONS
+
+    assert "output_preview" not in plugin.spec.description
+    assert "output_preview" in _CHAT_TOOL_INSTRUCTIONS
 
 
 # A stdio server whose ``slow`` tool never answers. It logs every message it
