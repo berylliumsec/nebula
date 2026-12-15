@@ -212,7 +212,8 @@ async def test_butler_tool_output_is_scoped_redacted_and_artifact_metadata_is_pa
                 "starting_line": 2,
             },
         )
-        assert "RAW_INSPECTION_SECRET" not in str(read) and "[REDACTED]" in str(read)
+        assert "RAW_INSPECTION_SECRET" not in str(read)
+        assert "[REDACTED TOKEN]" in str(read)
         search = await invoke(
             capabilities,
             "search_output",

@@ -244,7 +244,7 @@ from .browser_tools import AUTONOMOUS_BROWSER_TOOLS, combine_tool_components
 from .providers import _RETRYABLE_STATUS_CODES, REASONING_EFFORTS
 from .policy import PolicyEffect, PolicyEngine, PolicyRequest
 from .process_reaping import new_owner_token, owner_environment, stop_process_tree
-from .redaction import redact_text, sanitize_display_text
+from .redaction import redact_text, redact_text_strict, sanitize_display_text
 from .storage import (
     ConflictError,
     CorruptRecordError,
@@ -2857,7 +2857,7 @@ class _CodexRpc:
             )
         # Codex colours its log lines even on a pipe.
         tail = sanitize_display_text(
-            re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", redact_text(self.stderr_tail))
+            re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", redact_text_strict(self.stderr_tail))
         ).strip()
         if not tail:
             return detail
@@ -2999,7 +2999,7 @@ class _CodexRpc:
     async def _drain_stderr(self) -> None:
         assert self.process is not None and self.process.stderr is not None
         while chunk := await self.process.stderr.read(4096):
-            text = redact_text(chunk.decode("utf-8", errors="replace"))
+            text = redact_text_strict(chunk.decode("utf-8", errors="replace"))
             self.stderr_tail = (self.stderr_tail + text)[-8_000:]
 
     async def close(self) -> None:
@@ -9944,9 +9944,12 @@ async def _wait_for_required_claude_mcp(
             state = str(status.get("status")) if status else "missing"
             if state in {"failed", "needs-auth", "disabled"}:
                 detail = status.get("error") if status else None
+                # The server's error can echo the URL, header or environment
+                # Core configured for it.
+                safe = redact_text_strict(str(detail or "connection failed"))
                 raise HarnessUnavailableError(
                     f"required MCP server {name!r} is {state}: "
-                    f"{_bounded(detail or 'connection failed', limit=1_000)}"
+                    f"{_bounded(safe, limit=1_000)}"
                 )
             if state != "connected":
                 missing.append(name)
@@ -9986,7 +9989,7 @@ def _parse_claude_mcp_name(value: str) -> tuple[str | None, str]:
 
 
 def _safe_error(exc: BaseException) -> str:
-    detail = redact_text(str(exc)).strip()
+    detail = redact_text_strict(str(exc)).strip()
     return (detail or type(exc).__name__)[:1_000]
 
 

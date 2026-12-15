@@ -321,7 +321,7 @@ from .providers import (
     default_reasoning_effort,
     provider_from_profile,
 )
-from .redaction import redact_text, sanitize_display_text
+from .redaction import redact_text, redact_text_strict, sanitize_display_text
 from .chat_turn_outcomes import (
     TURN_OUTCOME_FINISH_REASON,
     is_turn_outcome,
@@ -17043,7 +17043,7 @@ class ChatService:
         else:
             outcome = execution.error or "did not complete"
             reason_code = "dependency_unavailable"
-        stderr = sanitize_display_text(redact_text(execution.stderr)).strip()
+        stderr = sanitize_display_text(redact_text_strict(execution.stderr)).strip()
         if len(stderr) > _HOOK_STDERR_EXCERPT_CHARS:
             stderr = "…" + stderr[-_HOOK_STDERR_EXCERPT_CHARS:]
         detail = (
@@ -20617,7 +20617,7 @@ class ChatService:
 
     @staticmethod
     def _redact_secrets(value: str) -> str:
-        return redact_text(value)
+        return redact_text_strict(value)
 
     @staticmethod
     def _assistant_settings(prepared: PreparedChat) -> dict[str, Any]:

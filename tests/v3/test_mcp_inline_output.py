@@ -49,7 +49,7 @@ def _mcp_result(*blocks: dict) -> ToolExecutionResult:
     )
 
 
-async def test_mcp_text_is_previewed_inline_and_redacted(tmp_path):
+async def test_mcp_text_is_previewed_inline_and_verbatim(tmp_path):
     text = f"uid=501(operator)\n{SECRET}\n"
     recorded, kinds = await _record(
         tmp_path,
@@ -63,9 +63,8 @@ async def test_mcp_text_is_previewed_inline_and_redacted(tmp_path):
     assert preview.kind == "mcp_text"
     assert preview.partial is False
     assert preview.artifact_id == receipt.artifacts[0].artifact_id
-    assert preview.text.startswith("uid=501(operator)\n")
-    assert "abcdEFGHijkl" not in preview.text
-    assert "AWS_SECRET_ACCESS_KEY=[REDACTED]" in preview.text
+    # A labeled value is not an obvious secret: the model sees it verbatim.
+    assert preview.text == text
     # A complete preview needs no follow-up read.
     assert receipt.next_actions == []
     assert "output_preview" in receipt.as_model_result()

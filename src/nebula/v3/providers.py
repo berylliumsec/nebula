@@ -74,7 +74,7 @@ from .model_catalog import (
     route_limits_verified,
 )
 from .model_pricing import provider_token_rates
-from .redaction import redact_text
+from .redaction import redact_text_strict
 from .tls_context import shared_client_ssl_context
 from .tool_markup import control_fragment as _tool_markup_fragment
 from .tool_markup import recover as _recover_tool_markup
@@ -1582,7 +1582,7 @@ async def _send_with_retry(
 def _transport_failure(exc: httpx.HTTPError) -> ProviderError:
     """Name a transport failure; ``str(httpx.ReadTimeout(""))`` is empty."""
 
-    reason = redact_text(" ".join(str(exc).split()))[:300]
+    reason = redact_text_strict(" ".join(str(exc).split()))[:300]
     kind = type(exc).__name__
     verb = "timed out" if isinstance(exc, httpx.TimeoutException) else "failed"
     return ProviderError(
@@ -5359,10 +5359,10 @@ def _trace_value(value: Any, key: str = "", depth: int = 0) -> Any:
             return f"<{len(value)} chars>"
         if key == "message" and len(value) <= _TRACE_MESSAGE_CHARACTERS:
             # An error's own words name the failure; secrets are redacted.
-            return redact_text(value)
+            return redact_text_strict(value)
         if len(value) > _TRACE_STRING_CHARACTERS:
             return f"<{len(value)} chars>"
-        return redact_text(value)
+        return redact_text_strict(value)
     if isinstance(value, dict):
         return {
             str(name)[:40]: _trace_value(item, str(name), depth + 1)
@@ -6712,7 +6712,7 @@ def _bedrock_error_detail(exc: BaseException) -> str:
         message = re.sub(r"\s+", " ", str(error.get("Message") or "")).strip()
         detail = ": ".join(part for part in (code, message) if part)
         if detail:
-            return redact_text(detail)[:500]
+            return redact_text_strict(detail)[:500]
     return type(exc).__name__
 
 

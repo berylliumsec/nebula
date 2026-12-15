@@ -130,7 +130,7 @@ async def test_a_command_stream_redaction_leaves_unchanged_is_stored_once(tmp_pa
 
 async def test_a_command_stream_with_a_secret_keeps_a_separate_redacted_copy(tmp_path):
     store, artifacts, engagement, call, execution, _result = await _run_command(
-        tmp_path, "echo password=hunter2hunter2"
+        tmp_path, "echo Bearer hunter2hunter2"
     )
 
     raw = await store.get(Artifact, execution.stdout_artifact_id)
@@ -148,7 +148,7 @@ async def test_a_command_stream_with_a_secret_keeps_a_separate_redacted_copy(tmp
         engagement_id=engagement.id,
         owner_id="turn-1",
         tool_call_id=call.id,
-        query="password",
+        query="Bearer",
     )
     assert [item["artifact_id"] for item in found["matches"]] == [raw.id]
     assert "hunter2hunter2" not in json.dumps(found)

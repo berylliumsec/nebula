@@ -87,7 +87,7 @@ from .butler_supervisor_policy import (
     write_audit,
 )
 from .diagnostics import record_caught_exception
-from .redaction import redact_text, sanitize_display_text
+from .redaction import redact_text_strict, sanitize_display_text
 from .domain import (
     GOAL_COMPLETION_PROPOSAL_KEY,
     ChatGoal,
@@ -545,7 +545,7 @@ def reviewer_failure(exc: Exception, label: str) -> ReviewUnavailable:
     """
 
     message = " ".join(str(exc).split()) or type(exc).__name__
-    detail = sanitize_display_text(redact_text(f"{label}: {message}"))[:400]
+    detail = sanitize_display_text(redact_text_strict(f"{label}: {message}"))[:400]
     quota = getattr(exc, "reason_code", None) == "quota_exhausted" or bool(
         _QUOTA_TEXT.search(message)
     )
@@ -605,9 +605,9 @@ def delivery_error(exc: Exception) -> str:
     """A bounded, redacted description of a failed delivery step."""
 
     message = " ".join(str(exc).split()) or type(exc).__name__
-    return sanitize_display_text(redact_text(f"{type(exc).__name__}: {message}"))[
-        :400
-    ]
+    return sanitize_display_text(
+        redact_text_strict(f"{type(exc).__name__}: {message}")
+    )[:400]
 
 
 class ButlerIndependentReview:

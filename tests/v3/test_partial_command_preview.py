@@ -120,7 +120,7 @@ def test_both_streams_share_the_bound_and_a_small_one_stays_whole(tmp_path):
     assert model_result_bytes(_receipt(both).as_model_result()) <= MAX_EXCERPT_BYTES
 
 
-def test_partial_preview_redacts_secrets_at_head_and_tail(tmp_path):
+def test_partial_preview_redacts_obvious_secrets_at_head_and_tail(tmp_path):
     secret = "ghp_" + "A" * 36
     data = (
         f"Authorization: Bearer {'b' * 40}\ntoken={secret}\n".encode()
@@ -132,7 +132,8 @@ def test_partial_preview_redacts_secrets_at_head_and_tail(tmp_path):
     assert preview.partial
     assert secret not in preview.text
     assert "b" * 40 not in preview.text
-    assert "hunter2hunter2" not in preview.text
+    # A labeled value is research output, not an obvious secret: kept verbatim.
+    assert "password=hunter2hunter2\n" in preview.text
     assert "Bearer [REDACTED]" in preview.text
     assert preview.text.endswith("export GH=[REDACTED TOKEN]\n")
 
@@ -159,13 +160,13 @@ def test_partial_preview_never_cuts_into_a_private_key(tmp_path):
     assert "MIIEv" not in preview.text
 
 
-def test_one_huge_line_shows_its_redacted_ends(tmp_path):
+def test_one_huge_line_shows_its_ends(tmp_path):
     data = b"[" + b'"value",' * 40_000 + b'"token=' + b"s" * 30 + b'"]'
     (preview,) = _preview(tmp_path, stdout=data)
 
     assert preview.partial
     assert preview.text.startswith('["value",')
-    assert preview.text.endswith('"token=[REDACTED]"]')
+    assert preview.text.endswith('"token=' + "s" * 30 + '"]')
     assert preview.total_lines == 1
     assert preview.omitted is not None
     assert (preview.omitted.start_line, preview.omitted.end_line) == (1, 1)

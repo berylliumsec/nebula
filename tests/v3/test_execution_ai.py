@@ -110,7 +110,9 @@ async def _fixture(tmp_path, *, local: bool = True, strict: bool = True):
     artifacts = ArtifactStore(tmp_path / "artifacts")
     engagement = await store.create(Engagement(name="AI execution notes"))
     source_bytes = (
-        "password=supersecret123\nprint('start')\n" + "λ" * 20_000 + "\nprint('end')"
+        "AUTH = 'Bearer supersecret123'\nprint('start')\n"
+        + "λ" * 20_000
+        + "\nprint('end')"
     ).encode()
     source = artifacts.put_bytes(
         source_bytes,
@@ -163,7 +165,10 @@ async def _fixture(tmp_path, *, local: bool = True, strict: bool = True):
             "execution",
             engagement.id,
             "execution.stdout",
-            {"stream": "stdout", "text": "api_key=anothersecret123\nhello\n"},
+            {
+                "stream": "stdout",
+                "text": "Authorization: Bearer anothersecret123\nhello\n",
+            },
         )
     )
     (
