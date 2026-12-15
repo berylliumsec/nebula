@@ -209,6 +209,29 @@ it("saves and displays unrestricted Claude permission mode", async () => {
   expect(within(screen.getByRole("dialog")).getByRole("combobox", {name: "Harness permissions"})).toHaveValue("unrestricted");
 });
 
+it("saves and displays routing all harness tool calls through Nebula", async () => {
+  let saved: HarnessProfile | undefined;
+  api.listHarnesses.mockImplementation(async () => saved ? [saved] : []);
+  api.listMcpServers.mockResolvedValue([]);
+  api.createHarness.mockImplementation(async (body: {tool_routing: HarnessProfile["toolRouting"]}) => (saved = {
+    ...profile, id: "claude-routed", name: "Claude routed", kind: "claude_agent_sdk", executable: undefined, toolRouting: body.tool_routing,
+  }));
+  api.checkHarness.mockResolvedValue({healthy: true});
+  render(<MemoryRouter><DialogProvider><HarnessSettings /></DialogProvider></MemoryRouter>);
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", {name: "Add Claude"}));
+  const dialog = screen.getByRole("dialog", {name: "Add Claude"});
+  expect(within(dialog).getByRole("combobox", {name: "Tool calls"})).toHaveValue("native");
+  await user.type(within(dialog).getByRole("textbox", {name: "Name"}), "Claude routed");
+  await user.selectOptions(within(dialog).getByRole("combobox", {name: "Tool calls"}), "nebula");
+  expect(dialog).toHaveTextContent(/built-in tools are off/);
+  await user.click(within(dialog).getByRole("button", {name: "Save harness"}));
+  await waitFor(() => expect(api.createHarness).toHaveBeenCalledWith(expect.objectContaining({tool_routing: "nebula"})));
+  expect(await screen.findByText("Routed through Nebula")).toBeVisible();
+  await user.click(screen.getByRole("button", {name: "Edit Claude routed"}));
+  expect(within(screen.getByRole("dialog")).getByRole("combobox", {name: "Tool calls"})).toHaveValue("nebula");
+});
+
 for (const vendor of ["Grok", "Codex"] as const) {
   it(`saves and displays unrestricted ${vendor} permission mode`, async () => {
     let saved: HarnessProfile | undefined;
