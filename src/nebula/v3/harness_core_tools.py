@@ -12,6 +12,7 @@ from .async_utils import resolve_workspace
 import asyncio
 import hashlib
 import json
+from types import SimpleNamespace
 from typing import Any
 
 from .automation_tools import command_specs
@@ -46,6 +47,11 @@ from .runtime_platform import (
 from .sandbox import AnalysisOnlyRunner
 from .policy import PolicyEngine
 from .skill_catalog import SkillSnapshot, skill_resource_components
+from .harness_tool_deferral import (
+    catalog_directory,
+    core_tool_deferred,
+    runtime_tool_deferred,
+)
 from .tool_catalog import catalog_components
 from .tools import (
     ApprovalRequired,
@@ -154,15 +160,39 @@ async def core_components(
             allow_empty=True,
         )
         components = combine_tool_components(components, extra)
-        allowed = snapshot.get("allowed_tool_names")
-        deferred = {
-            name
-            for name, spec in extra.specs.items()
-            if spec.source_id and (allowed is None or name in allowed)
-        }
-        catalog = catalog_components(components, deferred=deferred)
-        if catalog is not None:
-            components = combine_tool_components(components, catalog)
+    allowed = snapshot.get("allowed_tool_names")
+    deferred = {
+        name
+        for name, spec in components.specs.items()
+        if (spec.source_id or core_tool_deferred(name))
+        and (allowed is None or name in allowed)
+    }
+    # Rarely used command-runtime tools are listed here for search and load;
+    # the harness routes their tool_catalog.call to the runtime's own broker.
+    runtime_components = await runtime._ensure_oci_components(session)
+    runtime_specs = {
+        name: spec
+        for name, spec in (
+            runtime_components.specs.items() if runtime_components else ()
+        )
+        if spec.budget_class == "execution"
+        and runtime_tool_deferred(name)
+        and (allowed is None or name in allowed)
+        and name not in components.specs
+    }
+    lookup = SimpleNamespace(
+        specs={**components.specs, **runtime_specs},
+        scope=components.scope,
+        workspace=components.workspace,
+    )
+    offered = deferred | set(runtime_specs)
+    catalog = catalog_components(
+        lookup,
+        deferred=offered,
+        search_note=catalog_directory({name: lookup.specs[name] for name in offered}),
+    )
+    if catalog is not None:
+        components = combine_tool_components(components, catalog)
     if turn.goal_id:
         components = combine_tool_components(
             components,
@@ -243,17 +273,18 @@ async def call_core_tool(
         if (
             not isinstance(target_name, str)
             or target_name not in components.specs
-            or not components.specs[target_name].source_id
+            or not (
+                components.specs[target_name].source_id
+                or core_tool_deferred(target_name)
+            )
             or not isinstance(target_arguments, dict)
         ):
             raise InvalidToolArguments(
                 "choose a catalog tool and use its loaded input schema"
             )
+        # No load is required first: a harness keeps an earlier load result
+        # in its own context across turns, and the schema is enforced below.
         name, arguments = target_name, target_arguments
-        if name not in chat_turn.request_snapshot.get("core_loaded_tools", []):
-            raise InvalidToolArguments(
-                "load this tool's schema with tool_catalog.load before calling it"
-            )
     allowed = chat_turn.request_snapshot.get("allowed_tool_names")
     if catalog_call and allowed is not None and name not in allowed:
         raise ToolNotPermitted(
@@ -261,9 +292,18 @@ async def call_core_tool(
             rule="harness.child_tools",
         )
     spec = components.specs[name]
-    from jsonschema import Draft202012Validator
+    from jsonschema import Draft202012Validator, ValidationError
 
-    Draft202012Validator(spec.input_schema).validate(arguments)
+    try:
+        Draft202012Validator(spec.input_schema).validate(arguments)
+    except ValidationError as exc:
+        if not catalog_call:
+            raise
+        # Hand back the schema so a wrong call needs no search or load.
+        raise InvalidToolArguments(
+            f"{name} arguments are invalid ({exc.message[:300]}); input schema: "
+            + json.dumps(spec.input_schema, separators=(",", ":"))[:6_000]
+        ) from exc
     digest = hashlib.sha256(
         json.dumps([name, arguments], sort_keys=True).encode()
     ).hexdigest()

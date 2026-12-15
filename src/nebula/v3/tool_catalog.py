@@ -105,10 +105,25 @@ class CatalogReceipt(NebulaModel):
     scores: dict[str, float] = Field(default_factory=dict)
 
 
-def is_deferrable(spec: ToolSpec) -> bool:
-    """Built-in Nebula tools have no source; every sourced tool is non-standard."""
+# Built-in tools that are rarely needed and long to describe: provider and
+# harness chats offer them on demand, like tools from connected sources.
+DEFERRED_CORE_TOOLS = frozenset(
+    {
+        "research_result_catalog",
+        "research_result_describe",
+        "research_result_query",
+        "research_result_read",
+        "research_result_search",
+    }
+)
 
-    return spec.source_id is not None and spec.name not in CATALOG_TOOL_NAMES
+
+def is_deferrable(spec: ToolSpec) -> bool:
+    """Sourced tools, and the rarely used built-ins in ``DEFERRED_CORE_TOOLS``."""
+
+    return (
+        spec.source_id is not None or spec.name in DEFERRED_CORE_TOOLS
+    ) and spec.name not in CATALOG_TOOL_NAMES
 
 
 def deferrable_specs(
@@ -221,7 +236,9 @@ def _tool_directory(
         spec = specs.get(name)
         if spec is None:
             continue
-        label = spec.source_id or "Other source"
+        label = spec.source_id or (
+            "Nebula" if spec.name in DEFERRED_CORE_TOOLS else "Other source"
+        )
         if spec.display_name and " · " in spec.display_name:
             label = spec.display_name.rsplit(" · ", 1)[0]
         source_id = spec.source_id or label
@@ -458,8 +475,8 @@ def catalog_instructions(
     if not deferred:
         return ""
     text = (
-        f"\n\nOn-demand tools: {len(deferred)} tools from connected sources are not "
-        f"in the function list. Use {CATALOG_SEARCH} to find one, {CATALOG_LOAD} to "
+        f"\n\nOn-demand tools: {len(deferred)} tools are not in the function "
+        f"list. Use {CATALOG_SEARCH} to find one, {CATALOG_LOAD} to "
         f"read its schema, then {CATALOG_CALL} with its name and arguments."
     )
     directory = _tool_directory(deferred, specs)
@@ -611,7 +628,15 @@ def catalog_components(
     deferred: Iterable[str],
     index: ToolIndex | None = None,
     complete_definitions: bool = False,
+    search_note: str = "",
 ) -> RuntimeToolComponents | None:
+    """The three catalog tools over ``deferred``.
+
+    ``search_note`` is appended to the search tool's description; harness
+    sessions put the deferred-tool directory there, since their vendor reads
+    tool descriptions once per process and gets no per-turn instructions.
+    """
+
     names = sorted(set(deferred) & set(components.specs))
     if not names:
         return None
@@ -624,7 +649,8 @@ def catalog_components(
                 description=(
                     "Search on-demand tools from connected sources by what they do. "
                     "Returns names and short summaries only."
-                ),
+                )
+                + search_note,
                 input_schema={
                     "type": "object",
                     "properties": {
