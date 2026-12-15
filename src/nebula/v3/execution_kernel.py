@@ -1460,18 +1460,24 @@ class CheckpointCaptureRequest(NebulaModel):
 
 
 class ToolOutputSearchRequest(NebulaModel):
-    query: str = Field(min_length=1, max_length=512)
+    query: str | None = Field(default=None, min_length=1, max_length=512)
     mode: str = Field(default="literal", pattern=r"^(literal|regex)$")
     case_sensitive: bool = False
-    context_lines: int = Field(default=0, ge=0, le=5)
-    match_limit: int = Field(default=20, ge=1, le=100)
+    # Larger values are lowered by the service, with a warning.
+    context_lines: int = Field(default=0, ge=0, le=1000)
+    match_limit: int = Field(default=20, ge=1, le=10_000)
     cursor: str | None = Field(default=None, max_length=4096)
+    view: str | None = Field(default=None, max_length=40)
+    where: list[dict[str, Any]] | None = Field(default=None, max_length=16)
+    artifact_id: str | None = Field(default=None, max_length=200)
 
 
 class ToolOutputReadRequest(NebulaModel):
     starting_line: int = Field(default=1, ge=1)
     line_count: int = Field(default=100, ge=1, le=200)
     continuation_cursor: str | None = Field(default=None, max_length=4096)
+    json_path: str | None = Field(default=None, min_length=1, max_length=1024)
+    function: str | None = Field(default=None, min_length=1, max_length=512)
 
 
 class KnowledgeIngestRequest(NebulaModel):
