@@ -111,25 +111,24 @@ class OutputView(Protocol):
     version: int         # bump to invalidate stored indexes
     filters: Mapping[str, FilterSpec]   # advertised fields and operators
 
-    def sniff(self, head: bytes, *, media_type: str, command: str | None) -> bool: ...
-    def build(self, stream: BinaryIO, sink: IndexSink, *, deadline: float) -> BuildResult: ...
+    def sniff(self, head: str, *, media_type: str | None) -> bool: ...
+    def build(self, db: sqlite3.Connection, lines: Iterator[tuple[int, str]], *, deadline: float) -> None: ...
 ```
 
-- **`sniff`** runs at capture time on the first 8 KiB of a stream that is
-  already being read for the preview, plus the command text when there is
-  one. Content decides. The command only breaks ties. For example, the
-  objdump dialect is recognized by `file format mach-o` or `Disassembly of
-  section` plus `<sym>:` headers, and otool by `(__TEXT,__text) section`.
-  Because most searched dumps are unpiped, the command is a useful hint,
-  but `… | grep` output must not be treated as a full dump. Content sniffing
-  handles that, since filtered lines lack the headers.
+- **`sniff`** runs at capture time on the first 8 KiB of each searchable
+  artifact. Only content decides; the command text is not used. For example,
+  the objdump dialect is recognized by `Disassembly of section` plus
+  `<sym>:` headers, and otool by `(__TEXT,__text) section`. Output piped
+  through `grep` lacks the headers, so it is not mistaken for a full dump.
 - **`build`** runs the first time an agent queries the view, not at capture.
   Only a small fraction of disassembly calls are ever searched, so indexing
-  every dump at capture would waste work and memory. The
-  index is a SQLite file saved as a derived artifact with metadata
-  `kind=index`, `view`, `view_version`, `parent_artifact_id` and `parent_sha256`.
-  Later queries reuse it until the view version changes. Artifacts are
-  immutable, so the index never goes stale.
+  every dump at capture would waste work and memory. The index is a SQLite
+  file in a cache beside the artifact store,
+  `derived/output-views/<sha256>.<view>.v<version>.sqlite`. It is keyed by
+  content, so identical outputs share one index, and a new view version
+  builds a new file. Artifacts are immutable, so an index never goes stale.
+  The file is built under a temporary name and renamed into place, with a
+  per-key lock so concurrent first queries build it once.
 - **Where it lives.** Views live in Core, in a new package
   `src/nebula/v3/output_views/` with one module per view and a static registry.
   They are not a third-party plugin interface:
@@ -153,23 +152,21 @@ output. Filter operators:
 
 #### `json`
 
-- **Records:** one record per scalar leaf, with fields `path` (JSONPath-like,
-  for example `$.items[3].status`), `key`, `type` and `value` (truncated to
-  256 bytes).
-- **Filters:** `path` (`eq`/`prefix`), `key` (`eq`/`in`), and `value`
-  (`eq`/`contains`, plus the existing `literal`/`regex` query applied to the
-  value).
-- **Results:** matches are grouped by their nearest object or array element
-  and return that element's path with up to 1 KiB of pretty-printed
-  neighbouring keys, instead of a 384-byte slice of a 100 KB line.
+- **Records:** one record per node (objects and arrays too), with fields
+  `json_path` (for example `$.items[3].status`), `key`, `type`, `value`
+  (scalars, or compact JSON for containers, truncated to 256 bytes) and
+  `depth`.
+- **Filters:** any field with `eq`/`in`/`prefix`/`contains`, `depth` with
+  `range`, plus the existing `literal`/`regex` query applied to key and value.
+- **Results:** one record per matching node with its `json_path`, instead of
+  a 384-byte slice of a 100 KB line. The path is then read with `json_path`.
 - **Read:** `tool_output.read` gains `json_path`, which returns the
-  pretty-printed subtree at that path, paged with the existing cursor.
+  pretty-printed subtree at that path, paged with the existing cursor. A
+  path that does not exist lists the keys that do.
 - **Sniff:** media type `application/json`, or a first non-space byte of `{`
-  or `[` that parses.
-- **Build:** streaming. A multi-megabyte observation result must not load into memory
-  whole, so build with a streaming tokenizer (`ijson`, which would be a new Core
-  dependency). Otherwise, cap the input
-  at 32 MB and fall back to generic search above that.
+  or `[`.
+- **Build:** `json.loads` on artifacts up to 32 MiB; larger ones keep the
+  generic search. No new dependency.
 
 #### `disassembly`
 
@@ -276,15 +273,15 @@ when `view` is absent.
 A model learns about views in three places. All three are short.
 
 1. **The receipt.** `ToolArtifactRef` gains `views: list[str]` (empty by
-   default and omitted when empty) from the capture-time sniff. The receipt's
-   `next_actions` then names the call, for example:
-   `tool_output.search(view="disassembly", where=[{field:"function", op:"eq", value:…}])`.
-   This is the same pattern as `research_result.first_call`, which agents
-   already follow.
-2. **The tool description.** One sentence per view listing its fields, about
-   400 bytes in total, added to the `tool_output.search` description in
-   `tools.py` and `automation_tools.py`. Both descriptions are cached prompt
-   prefix, so this is paid once per cache.
+   default and omitted when empty) from the capture-time sniff, and the
+   compact replayed receipt keeps it. The receipt's `next_actions` then adds
+   `tool_output.search view=<name>`, also when a small text block was
+   previewed in full beside a large structured artifact.
+2. **The tool description.** The view names and their fields, added to one
+   shared `tool_output.search` schema and description that Core tools, the
+   automation runtime, the harness gateway and the HTTP API all use. The
+   description and schema grew by about 950 bytes (about 240 tokens) of
+   cached prompt prefix.
 3. **Generic-search nudges.** When a plain search on an artifact that has a
    view returns zero matches, exhausts the budget or is truncated, `reason`
    adds one line, for example: "this artifact has a disassembly view; filter
@@ -311,14 +308,12 @@ result fields.
     then took **0.02 ms**.
   - **For comparison,** a generic regex search over the same artifact can use
     the whole 5 s budget and still need a cursor.
-  - **If a build misses its deadline,** the call returns the generic result
-    with `reason: "view index still building"`. The build finishes in the
-    background, and the next query uses it. No artifact is indexed twice at
-    once; a per-artifact lock makes the second caller wait for the first.
-- **Storage.** An index is roughly 30–60% of the raw size. Indexes are
-  derived, so they can be deleted and rebuilt. They follow the parent
-  artifact's retention and are excluded from engagement bundle export by
-  default.
+  - **If a build misses its deadline,** the call fails with a message that
+    says to use `tool_output.search` without `view`. No artifact is indexed
+    twice at once; a per-key lock makes the second caller wait for the first.
+- **Storage.** An index is roughly 30–60% of the raw size. Indexes are a
+  cache, not artifacts, so they can be deleted and rebuilt, and engagement
+  bundle export does not include them.
 - **No throttling.** Per `.codex/rules/no-throttling.md`, there is no
   per-agent rate limit or cooldown. Containment stays in Mercury's resource
   limits on the worker.
@@ -334,11 +329,11 @@ straight from the evidence:
    `stderr` text artifacts, exactly as plain `stdout`/`stderr` strings are
    today. They then get previews, line search and `tool_output.read`.
    - The JSON envelope stays as its own artifact, for provenance.
-   - Invalid base64 is kept as is, with a warning.
-   - When the envelope says output spilled to a remote file (for example a
-     `stdout.bin` path with an `expires_at`), the receipt says so and names
-     the server's own retrieval tool. Core cannot search bytes it never
-     received.
+   - Invalid or binary base64 is left in the envelope.
+   - When the envelope sets `stdout_truncated`/`stderr_truncated`, the
+     receipt warns that the server truncated that stream.
+   - Not built yet: when the envelope says output spilled to a remote file,
+     naming the server's own retrieval tool.
 
 1. **Out-of-range limits.** Clamp `context_lines` to 5 and `match_limit` to
    100 with a warning, instead of failing validation. These errors were a
@@ -347,9 +342,10 @@ straight from the evidence:
    each match, and `exit_code` and `status` of the searched call to the
    result. Agents can then tell an error message from output without a read.
    This covers the bash request.
-3. **Raw lines for JSON artifacts.** A JSON artifact searched without a view
-   matches against its pretty-printed lines, using a streaming re-render
-   capped at 32 MB, instead of the single minified line. This alone fixes
+3. **Raw lines for JSON artifacts.** A one-line JSON artifact larger than
+   8 KiB, searched or read without a view, uses its pretty-printed lines
+   (`rendering: "pretty_json"`, up to 32 MiB) instead of the single minified
+   line. This alone fixes
    most of the in-line read cursors, even for agents that never pass
    `view`.
 4. **Literal `|` falls back to alternation.** When a `literal` query contains
@@ -363,7 +359,10 @@ straight from the evidence:
      Read cursors and search cursors are not interchangeable.
    - The error also gives the exact call to restart from: `starting_line`
      taken from the cursor's own line when it can be decoded.
-6. **Inline small structured results.** Many searched artifacts
+   - These messages now reach the model. Before this change, the failure
+     receipt replaced every `tool_output` query error with "Invalid input in
+     <field>", which hid the explanation.
+6. **Inline small structured results.** (Not built yet.) Many searched artifacts
    are under 8 KiB, the inline limit. For those, a search costs more than
    showing the result. Preview small JSON structured content in the receipt
    (pretty-printed, within the existing preview budget), as text MCP content
@@ -422,11 +421,26 @@ Phase 1 ships.
    the window. Candidates to watch: firmware tooling (high zero-match rate)
    and `git`.
 
+## Implementation status
+
+Phases 0–3 are implemented together in one change, except generic fix 6 and
+the remote-spill note in fix 0:
+
+- `src/nebula/v3/output_views/` holds the registry, the index cache and the
+  `json`, `disassembly` (llvm-objdump, otool -tV, rizin pd/pdf) and `symbols`
+  (nm, nm -m, rz-bin -s) views.
+- `ToolOutputService` in `tool_results.py` runs view queries and the generic
+  fixes. The base64 decoding and the receipt views are in the evidence
+  recorder in `tools.py`. Completed calls record `result_bytes` in their
+  metadata.
+- Focused tests are in `tests/v3/test_tool_output_views.py`. They were also
+  run end to end on a staging Core with fake data and a fixture MCP server
+  (base64 shell envelope, objdump listing, 115 KB JSON).
+
 ## Open questions
 
-- Whether `ijson` (or another streaming JSON parser) can be added to Core's
-  dependencies, or whether the `json` view must cap input and fall back to
-  generic search above that cap.
+- Whether JSON results above 32 MiB are common enough to need a streaming
+  parser.
 - Whether harness shells (Codex `commandExecution`, Claude `Bash`) save artifacts that `tool_output.search` can reach. Their searches
   barely appear in the evidence, which suggests their output stays in the
   vendor transcript. If they do save artifacts, views apply unchanged.
