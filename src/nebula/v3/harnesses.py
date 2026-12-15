@@ -51,6 +51,11 @@ from .harness_commands import (
     parse_harness_command,
     usage_reply,
 )
+from .harness_gateway_reads import (
+    catalog_chat_turn_reader,
+    gateway_reads,
+    read_only_or_write,
+)
 from .harness_quota import HarnessQuotaSnapshot, claude_quota_snapshots
 from .harness_quota_observations import (
     TURN_REPORTED_SOURCES,
@@ -18186,6 +18191,9 @@ class HarnessRuntimeService:
             active = self._active.get(current.id)
             if active is not None:
                 turn = await self.store.get(HarnessTurn, active.turn_id)
+        # The chat turn is consulted once per core spec below; one read serves
+        # the whole build.
+        catalog_chat_turn = catalog_chat_turn_reader(self.store, turn)
         if settings_only:
             for plugin in (
                 await self._butler_capabilities(
@@ -18297,7 +18305,7 @@ class HarnessRuntimeService:
                 )
         if not current.metadata.get("analysis_only"):
             if turn is not None and turn.chat_turn_id and not settings_only:
-                chat_turn = await self.store.get(ChatTurn, turn.chat_turn_id)
+                chat_turn = await catalog_chat_turn()
                 if chat_turn.request_snapshot.get("plan_behavior") == "advisory":
                     tools.append(
                         {
@@ -18385,7 +18393,7 @@ class HarnessRuntimeService:
                     "plan.submit",
                     "skill.read_resource",
                 }
-                if (await self.store.get(ChatTurn, turn.chat_turn_id)).goal_id:
+                if (await catalog_chat_turn()).goal_id:
                     always.update(
                         {
                             "report_progress",
@@ -18519,9 +18527,9 @@ class HarnessRuntimeService:
                     }
                 )
         if turn is not None and turn.chat_turn_id:
-            allowed = (
-                await self.store.get(ChatTurn, turn.chat_turn_id)
-            ).request_snapshot.get("allowed_tool_names")
+            allowed = (await catalog_chat_turn()).request_snapshot.get(
+                "allowed_tool_names"
+            )
             if allowed is not None:
                 from .mcp import mcp_tool_runtime_name
 
@@ -18534,7 +18542,7 @@ class HarnessRuntimeService:
                     "plan.submit",
                     "skill.read_resource",
                 }
-                if (await self.store.get(ChatTurn, turn.chat_turn_id)).goal_id:
+                if (await catalog_chat_turn()).goal_id:
                     required.update(
                         {
                             "report_progress",
@@ -18611,20 +18619,22 @@ class HarnessRuntimeService:
         active = self._active.get(session_id)
         if active is None:
             raise HarnessStateError("gateway session has no active harness turn")
-        return await self.store.get(HarnessTurn, active.turn_id)
+        with gateway_reads(self.store):
+            return await self.store.get(HarnessTurn, active.turn_id)
 
     async def _gateway_execution_gate(self, turn: HarnessTurn) -> asyncio.Semaphore:
         gate = self._gateway_execution_gates.get(turn.id)
         if gate is not None:
             return gate
         limit = 1
-        if turn.run_id is not None:
-            run = await self.store.get(AgentRun, turn.run_id)
-            limit = run.budget.max_concurrency
-        engagement = await self.store.get(Engagement, turn.engagement_id)
-        if engagement.scope_policy_id:
-            scope = await self.store.get(ScopePolicy, engagement.scope_policy_id)
-            limit = min(limit, scope.max_concurrency)
+        with gateway_reads(self.store):
+            if turn.run_id is not None:
+                run = await self.store.get(AgentRun, turn.run_id)
+                limit = run.budget.max_concurrency
+            engagement = await self.store.get(Engagement, turn.engagement_id)
+            if engagement.scope_policy_id:
+                scope = await self.store.get(ScopePolicy, engagement.scope_policy_id)
+                limit = min(limit, scope.max_concurrency)
         # The reads above yield: a concurrent caller may have stored the gate
         # meanwhile, and both must share one so the limit holds.
         return self._gateway_execution_gates.setdefault(
@@ -18647,9 +18657,9 @@ class HarnessRuntimeService:
             return None
         limit = 1
         if turn.run_id is not None:
-            limit = (
-                await self.store.get(AgentRun, turn.run_id)
-            ).budget.per_target_active_operations
+            with gateway_reads(self.store):
+                run = await self.store.get(AgentRun, turn.run_id)
+            limit = run.budget.per_target_active_operations
         key = (turn.id, tool_name, target.strip().casefold())
         gate = self._gateway_target_gates.get(key)
         if gate is None:
@@ -18800,17 +18810,16 @@ class HarnessRuntimeService:
         offered = None
         available_names: list[str] = []
         try:
+            # The offered-catalog check only reads (bar a new session's first
+            # command-runtime snapshot): keep it off the worker's write lock.
             if name == "subagent.capabilities":
-                offered = await self._gateway_capabilities_offer(session)
+                offered = await read_only_or_write(
+                    self.store, lambda: self._gateway_capabilities_offer(session)
+                )
             else:
-                if name in {"work.agents", "agent.list"}:
-                    offered, available_names = await self._gateway_offered_tool(
-                        session, name
-                    )
-                else:
-                    offered, available_names = await self._gateway_offered_tool(
-                        session, name
-                    )
+                offered, available_names = await read_only_or_write(
+                    self.store, lambda: self._gateway_offered_tool(session, name)
+                )
         except Exception as exc:  # diagnostic-expected: tool_failure records the original exception and effective schema below.
             fallback = ToolSpec.model_construct(
                 name=name,
@@ -18937,9 +18946,9 @@ class HarnessRuntimeService:
         if name == "subagent.capabilities":
             return await self._gateway_capabilities_read(session, arguments)
         turn = await self._active_gateway_turn(session.id)
-        planner_target = (
-            await self.store.get(HarnessSession, session.id)
-        ).metadata.get("planning_target_turn_id")
+        with gateway_reads(self.store):
+            current = await self.store.get(HarnessSession, session.id)
+        planner_target = current.metadata.get("planning_target_turn_id")
         if isinstance(planner_target, str):
             plan = await self.plans.for_turn(planner_target)
             if plan is None:
@@ -19017,14 +19026,15 @@ class HarnessRuntimeService:
                     "isError": False,
                 }
         if turn.chat_turn_id is not None:
-            chat_turn = await self.store.get(ChatTurn, turn.chat_turn_id)
-            chat = await self.store.get(ChatSession, chat_turn.session_id)
-            if await self.plans.required(chat_turn, chat):
+            with gateway_reads(self.store):
+                chat_turn = await self.store.get(ChatTurn, turn.chat_turn_id)
+                chat = await self.store.get(ChatSession, chat_turn.session_id)
+                plan_required = await self.plans.required(chat_turn, chat)
+            if plan_required:
                 (await self.plans.ensure(chat_turn, chat))
                 (await self.plans.guard(chat_turn.id, name))
-        settings_only = (await self.store.get(HarnessSession, session.id)).metadata.get(
-            "control_assistant"
-        ) is True
+        # Read once above, before any plan write: the flag is fixed per session.
+        settings_only = current.metadata.get("control_assistant") is True
         if (
             name.startswith(
                 (
@@ -19310,9 +19320,9 @@ class HarnessRuntimeService:
         task = asyncio.create_task(work, name=f"harness-gateway-{turn.id}")
         running = self._gateway_work.setdefault(turn.id, set())
         running.add(task)
-        budget = _gateway_call_budget_seconds(
-            (await self.store.get(HarnessProfile, session.harness_profile_id)).kind
-        )
+        with gateway_reads(self.store):
+            profile = await self.store.get(HarnessProfile, session.harness_profile_id)
+        budget = _gateway_call_budget_seconds(profile.kind)
         try:
             done, _ = await asyncio.wait({task}, timeout=budget)
             if not done:
@@ -20257,10 +20267,9 @@ class HarnessRuntimeService:
         return at once and keep their own limit.
         """
 
-        limit_ms = _foreground_timeout_limit_ms(
-            spec,
-            (await self.store.get(HarnessProfile, session.harness_profile_id)).kind,
-        )
+        with gateway_reads(self.store):
+            profile = await self.store.get(HarnessProfile, session.harness_profile_id)
+        limit_ms = _foreground_timeout_limit_ms(spec, profile.kind)
         if limit_ms is None or arguments.get("background") is True:
             return arguments
         requested = arguments.get("timeout_ms")
@@ -20353,14 +20362,9 @@ class HarnessRuntimeService:
             return self._gateway_policy_failure(
                 components.specs[tool_name], arguments, denial, invocation.id
             )
-        finally:
-            try:
-                (await self._attach_gateway_tool_call(turn, invocation.id))
-            except (
-                NotFoundError
-            ):  # diagnostic-expected: no provisional call exists before reservation
-                # Validation or budget reservation can fail before a call exists.
-                pass
+        # The ledger keys this call by its idempotency key, never by
+        # ``invocation.id``: it is attached to the turn once, from its receipt,
+        # below. (Attaching ``invocation.id`` here as well only ever missed.)
         if result.receipt is None:
             # Trusted passive runtimes may return structured values directly.
             # The MCP boundary still converts them into the same durable,
