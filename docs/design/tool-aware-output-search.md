@@ -14,9 +14,18 @@ returned to the model per answered lookup**, and fewer calls per lookup.
 ## Summary
 
 `tool_output.search` treats every artifact as lines of text. That works for
-most output, but two kinds of output cost agents many extra calls and tokens:
+most output, but three kinds of output cost agents many extra calls and
+tokens:
 
-1. **Large JSON results stored on one line.** When a tool returns JSON larger
+1. **Command output hidden in base64.** Some MCP shell tools report a
+   command's streams as `stdout_base64`/`stderr_base64` strings inside a JSON
+   envelope. Core lifts plain `stdout`/`stderr`/`output` strings into their
+   own text artifacts (`_mcp_text_fields` in `tools.py`), but not base64
+   ones. The real output is therefore never searchable. Agents end up
+   searching for the envelope's keys (`stdout_base64`, `expires_at`) instead
+   of the output, and get nothing usable back. This is the largest single
+   cause of wasted searches.
+2. **Large JSON results stored on one line.** When a tool returns JSON larger
    than the inline limit (about 8 KiB, `MAX_EXCERPT_BYTES`), Core keeps it out
    of the model's context. It saves the full JSON as an artifact
    (`preserve_oversized_model_result`) and gives the model a receipt instead.
@@ -27,7 +36,7 @@ most output, but two kinds of output cost agents many extra calls and tokens:
    A line search can only return that one line, cut to 384 bytes, so the agent
    pages through it with `tool_output.read` 8 KiB at a time, using in-line
    cursors. Most of what those pages return is JSON the agent did not ask for.
-2. **Disassembly and symbol dumps** from `llvm-objdump`, `otool`, `rizin` and
+3. **Disassembly and symbol dumps** from `llvm-objdump`, `otool`, `rizin` and
    `nm`. These artifacts can run to tens of megabytes. A line search
    has to be repeated to locate a function, often runs out of the 5 s search
    budget, and cannot return "the whole function around this address", so
@@ -39,8 +48,10 @@ filters through the existing `tool_output.search` and `tool_output.read`.
 Each result points back to raw line numbers, so the agent can still read the
 tool's real output.
 
-- **First phase:** the `json` view. It covers the largest search volume and
-  needs no tool detection.
+- **First phase:** decode base64 stream fields at capture, search JSON as
+  pretty-printed lines, add the `json` view, and fix the misuse patterns that
+  return nothing (see "Generic search fixes"). These cover most of the
+  search volume and need no tool detection.
 - **First tool-specific parser:** the `disassembly` view, starting with the
   `llvm-objdump --macho` and `otool -tV` dialects, with a `symbols` view for
   `nm`/`llvm-nm` alongside.
@@ -73,9 +84,11 @@ repository. The reasons below are stated as properties of the output.
 
 | Rank | View | Why |
 |-----:|------|-----|
-| 1 | `json` (generic, by content) | Oversized JSON results carry the most search and read volume. Single-line storage makes both line search and paged reads return mostly unwanted bytes. Needs no tool detection. |
-| 2 | `disassembly` (`llvm-objdump`, `otool`, `rizin` text) | Highest cost per search: repeated searches, budget exhaustion, very large artifacts, schema-limit errors. Agents query by address, symbol, mnemonic and call target, which map directly to fields. |
-| 3 | `symbols` (`nm`, `llvm-nm`, `rz-bin -s`) | Repeated symbol-name searches over large artifacts. Cheap to build on rank 2's parsing. |
+| 1 | Base64 stream decoding (capture-time, not a view) | MCP shell output in `*_base64` fields is the most-searched output that cannot be searched at all. Agents search the envelope's keys and get nothing. |
+| 2 | `json` (generic, by content) plus pretty-printed line search | Butler and MCP JSON results are the largest share of searches. Single-line storage makes line search and paged reads return mostly unwanted bytes, and JSON keys and field names are a large share of queries. |
+| 3 | Query-misuse fixes (generic) | A literal query containing `|` almost always returns zero matches, because the model expected alternation. Agents also hit schema-limit errors, and read-cursor errors (an invalid cursor, or a cursor combined with `starting_line`) cost a turn each. |
+| 4 | `disassembly` (`llvm-objdump`, `otool`, `rizin` text) | Binary-analysis tools are a small share of searches but have the highest cost per search: repeated searches, budget exhaustion, very large artifacts, schema-limit errors. Agents query by address, symbol, mnemonic and call target, which map directly to fields. |
+| 5 | `symbols` (`nm`, `llvm-nm`, `rz-bin -s`) | Repeated symbol-name searches over large artifacts. Cheap to build on the `disassembly` parsing. |
 | — | everything else | Generic search plus the fixes below. This covers `python3`, `cat`/`sed`, `grep`/`rg`, `git`, `strings`, `codesign`, `lldb`, system-state tools and logs: small outputs, about one search each, little budget pressure. |
 
 Not built:
@@ -315,6 +328,18 @@ result fields.
 These are small, apply to every tool that keeps the generic search, and come
 straight from the evidence:
 
+0. **Decode base64 streams at capture.** Extend `_MCP_TEXT_FIELDS` handling so
+   that `stdout_base64`, `stderr_base64` and `output_base64` (strict base64,
+   decoded size within the capture limit) are stored as their own `stdout` and
+   `stderr` text artifacts, exactly as plain `stdout`/`stderr` strings are
+   today. They then get previews, line search and `tool_output.read`.
+   - The JSON envelope stays as its own artifact, for provenance.
+   - Invalid base64 is kept as is, with a warning.
+   - When the envelope says output spilled to a remote file (for example a
+     `stdout.bin` path with an `expires_at`), the receipt says so and names
+     the server's own retrieval tool. Core cannot search bytes it never
+     received.
+
 1. **Out-of-range limits.** Clamp `context_lines` to 5 and `match_limit` to
    100 with a warning, instead of failing validation. These errors were a
    noticeable share of disassembly searches, and each wasted a turn.
@@ -327,6 +352,22 @@ straight from the evidence:
    capped at 32 MB, instead of the single minified line. This alone fixes
    most of the in-line read cursors, even for agents that never pass
    `view`.
+4. **Literal `|` falls back to alternation.** When a `literal` query contains
+   `|` and returns zero matches, run it once more as an alternation of the
+   escaped parts, and say so in `reason`. Literal `|` matches (for example
+   table borders) keep working, because the fallback runs only on zero.
+5. **Cursor errors that teach.**
+   - When a read passes both `starting_line` and `continuation_cursor`, the
+     cursor wins and the result includes a warning, instead of an error.
+   - An invalid or stale cursor error says which call issued valid cursors.
+     Read cursors and search cursors are not interchangeable.
+   - The error also gives the exact call to restart from: `starting_line`
+     taken from the cursor's own line when it can be decoded.
+6. **Inline small structured results.** Many searched artifacts
+   are under 8 KiB, the inline limit. For those, a search costs more than
+   showing the result. Preview small JSON structured content in the receipt
+   (pretty-printed, within the existing preview budget), as text MCP content
+   already is.
 
 ## Phased plan
 
@@ -348,11 +389,15 @@ first, and the baseline is computed once from the stored results before
 Phase 1 ships.
 
 1. **Phase 1: generic fixes and the `json` view.**
-   - Work: generic fixes 1–3, the `output_views` registry, the index-artifact
+   - Work: generic fixes 0–6 (base64 decoding first, since it is the single
+     biggest waste), the `output_views` registry, the index-artifact
      plumbing, `view`/`where` on `tool_output.search`, `json_path` on
      `tool_output.read`, `views` on receipts, and nudges.
    - Success in production, over two weeks against the baseline:
-     - the token metric falls for JSON targets
+     - envelope-key queries (`stdout_base64` and similar) disappear
+     - the token metric falls for MCP shell and JSON targets
+     - literal queries containing `|` stop returning zero
+     - cursor and schema-limit errors drop to near zero
      - in-line read cursors on JSON results become rare (under 10% of reads)
      - the zero-match rate falls
      - no new search errors
