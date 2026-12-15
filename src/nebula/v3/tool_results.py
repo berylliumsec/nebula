@@ -2783,12 +2783,10 @@ __all__ = [
 
 def tool_output_search_description() -> str:
     return (
-        "Search the output of a prior tool call. Text search: query (literal or "
-        "regex) over lines; context_lines 0-5 and match_limit 1-100 (larger values "
-        "are lowered). Structured search returns records instead of lines: pass "
-        "view and where=[{field, op, value}] with ops eq, in, prefix, contains, "
-        "range ([low, high]) or covers (the function containing an address); "
-        "query then filters records. Receipts list each artifact's views. Views: "
+        "Search a prior tool call's output. Text: query over lines (literal or "
+        "regex). Structured: view plus where=[{field, op, value}] (ops eq, in, "
+        "prefix, contains, range [lo, hi], covers address) returns records; a "
+        "receipt's artifact lists its views. Views and fields: "
         + output_views.tool_description_summary()
         + "."
     )
@@ -2803,7 +2801,6 @@ def tool_output_search_schema() -> dict[str, Any]:
                 "type": "string",
                 "minLength": 1,
                 "maxLength": MAX_REGEX_PATTERN,
-                "description": "Text to find; optional when view is given.",
             },
             "mode": {
                 "type": "string",
@@ -2815,19 +2812,16 @@ def tool_output_search_schema() -> dict[str, Any]:
                 "type": "integer",
                 "minimum": 0,
                 "default": 0,
-                "description": f"Lines around each match; values above {MAX_SEARCH_CONTEXT_LINES} are lowered.",
             },
             "match_limit": {
                 "type": "integer",
                 "minimum": 1,
                 "default": 20,
-                "description": f"Results per page; values above {MAX_SEARCH_MATCH_LIMIT} are lowered.",
             },
             "cursor": {"type": ["string", "null"]},
             "view": {
                 "type": "string",
                 "enum": sorted(output_views.views()),
-                "description": "Query the output by structure instead of text.",
             },
             "where": {
                 "type": "array",
@@ -2845,7 +2839,6 @@ def tool_output_search_schema() -> dict[str, Any]:
             },
             "artifact_id": {
                 "type": "string",
-                "description": "Search only this artifact of the call.",
             },
         },
         "required": ["tool_call_id"],
@@ -2855,11 +2848,9 @@ def tool_output_search_schema() -> dict[str, Any]:
 
 def tool_output_read_description() -> str:
     return (
-        f"Read at most {MAX_TOOL_OUTPUT_READ_LINES} lines and 8 KiB from one tool "
-        "artifact. Follow continuation_cursor to resume. json_path reads one JSON "
-        "subtree (for example $.items[3]); function reads one disassembly function "
-        "by name or by an address inside it. Long one-line JSON is shown "
-        "pretty-printed."
+        f"Read up to {MAX_TOOL_OUTPUT_READ_LINES} lines / 8 KiB of one tool artifact; "
+        "resume with continuation_cursor. json_path reads one JSON subtree; "
+        "function reads one disassembly function (name or address inside it)."
     )
 
 

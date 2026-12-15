@@ -209,7 +209,7 @@ def tool_description_summary() -> str:
         fields = sorted(
             {name for record in view.records.values() for name in record.fields}
         )
-        parts.append(f"{view.name} ({view.summary}; fields: {', '.join(fields)})")
+        parts.append(f"{view.name} ({', '.join(fields)})")
     return "; ".join(parts)
 
 
