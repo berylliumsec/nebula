@@ -232,6 +232,40 @@ def test_staged_text_file_limit(repo: tuple[Path, dict[str, str]], size: int, al
         assert "Staged file exceeds 1024000 bytes" in result.stderr
 
 
+def test_size_limits_count_only_new_text_in_large_public_files(
+    repo: tuple[Path, dict[str, str]],
+) -> None:
+    path, env = repo
+    # Both files are public and together exceed both caps; each change is small.
+    public = {name: f"Public line {name} " + "x" * 60 + "\n" for name in ("one.txt", "two.txt")}
+    for name, line in public.items():
+        (path / name).write_text(line * 16_000)
+        git(path, "add", name)
+    git(path, "commit", "-m", "Existing large public files")
+    assert (path / "one.txt").stat().st_size > 1000 * 1024
+    for name, line in public.items():
+        (path / name).write_text("A new safe line.\n" + line * 16_000)
+        git(path, "add", name)
+    result = run_guard(path, env)
+    assert result.returncode == 0, result.stderr
+    calls = reviewer_calls(path)
+    assert sum(len(call["prompt"]) for call in calls) < 64 * 1024
+
+
+def test_new_text_over_the_file_limit_still_blocks_in_a_public_file(
+    repo: tuple[Path, dict[str, str]],
+) -> None:
+    path, env = repo
+    (path / "large.txt").write_text("Public text.\n" * 100)
+    git(path, "add", "large.txt")
+    git(path, "commit", "-m", "Existing public text")
+    (path / "large.txt").write_text("Public text.\n" * 100 + "new " * (260 * 1024))
+    git(path, "add", "large.txt")
+    result = run_guard(path, env)
+    assert result.returncode == 1
+    assert "Staged file exceeds 1024000 bytes of new text: large.txt" in result.stderr
+
+
 def test_later_part_of_large_staged_file_can_block(repo: tuple[Path, dict[str, str]]) -> None:
     path, env = repo
     (path / "large.txt").write_text("Public text.\n" * 10_000 + "PRIVATE_RESEARCH\n")
