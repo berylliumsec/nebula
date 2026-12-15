@@ -1695,6 +1695,17 @@ class StoreToolEvidenceRecorder:
             }
         )
 
+        def unpreviewed_view_actions(preview: list[ToolOutputPreview]) -> list[str]:
+            shown = {item.artifact_id for item in preview}
+            return sorted(
+                {
+                    f"tool_output.search view={name}"
+                    for reference in model_references
+                    if reference.artifact_id not in shown
+                    for name in reference.views
+                }
+            )
+
         def build_receipt(preview: list[ToolOutputPreview]) -> ToolResultReceipt:
             complete = bool(preview) and not any(item.partial for item in preview)
             return ToolResultReceipt(
@@ -1713,7 +1724,9 @@ class StoreToolEvidenceRecorder:
                 artifacts=model_references,
                 output_preview=preview,
                 next_actions=(
-                    []
+                    # A complete preview of one block can sit beside a large
+                    # structured artifact; still point at that artifact's views.
+                    unpreviewed_view_actions(preview)
                     if complete
                     else ["tool_output.search", "tool_output.read", *view_actions]
                 ),

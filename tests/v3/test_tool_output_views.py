@@ -143,11 +143,15 @@ async def test_json_view_finds_nodes_and_reads_one_subtree(tmp_path):
     document["items"][321]["name"] = "target-service"
     receipt, service, engagement, call = await _recorded(
         tmp_path,
-        _mcp({"type": "structured_content", "value": document}),
+        _mcp(
+            {"type": "text", "text": "ok"},
+            {"type": "structured_content", "value": document},
+        ),
         "mcp.inventory.list",
     )
     [ref] = [ref for ref in receipt.artifacts if ref.views]
     assert ref.views == ["json"]
+    assert receipt.next_actions == ["tool_output.search view=json"]
     assert compact_model_receipt(receipt.as_model_result())["artifacts"][0][
         "views"
     ] == ["json"]
@@ -321,3 +325,27 @@ async def test_completed_calls_record_the_result_size(tmp_path):
         running, ToolCallStatus.COMPLETE, result={"text": "x" * 100}
     )
     assert done.metadata["result_bytes"] == model_result_bytes({"text": "x" * 100})
+
+
+def test_retrieval_errors_reach_the_model_with_their_fix():
+    from nebula.v3.tool_failures import tool_failure
+
+    spec = ToolSpec(
+        name="tool_output.read",
+        description="read",
+        input_schema={
+            "type": "object",
+            "properties": {"artifact_id": {}, "continuation_cursor": {}},
+        },
+        output_schema={"type": "object"},
+        risk_class=RiskClass.LOCAL_READ,
+    )
+    failure = tool_failure(
+        spec,
+        {"artifact_id": "a", "continuation_cursor": "x"},
+        ToolOutputQueryError(
+            "this is a tool_output.search cursor; pass it to tool_output.search as cursor"
+        ),
+        phase="execution",
+    )
+    assert "pass it to tool_output.search as cursor" in failure["problem"]
