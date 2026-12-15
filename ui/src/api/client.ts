@@ -1525,6 +1525,7 @@ interface WireHarnessProfile extends WireEntity {
   secret_ref?: string | null;
   default_model?: string | null;
   permission_mode?: HarnessProfile["permissionMode"];
+  tool_routing?: HarnessProfile["toolRouting"];
   enabled: boolean;
   hold?: WireRuntimeHold | null;
   privacy?: {
@@ -3990,6 +3991,7 @@ function mapHarnessProfile(value: WireHarnessProfile): HarnessProfile {
     secretRef: value.secret_ref ?? undefined,
     defaultModel: value.default_model ?? undefined,
     permissionMode: value.permission_mode === "unrestricted" ? "unrestricted" : "managed",
+    toolRouting: value.tool_routing === "nebula" ? "nebula" : "native",
     hold: mapRuntimeHold(value.hold),
     authenticationState: value.capabilities?.authentication_state ?? "unverified",
     sessionState: value.capabilities?.session_state ?? "unverified",
