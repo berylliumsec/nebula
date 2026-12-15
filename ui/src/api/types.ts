@@ -2702,6 +2702,8 @@ export interface HarnessProfile {
   secretRef?: string;
   defaultModel?: string;
   permissionMode: "managed" | "unrestricted";
+  /** Unset reads as "native". */
+  toolRouting?: "native" | "nebula";
   models: string[];
   modelOptions?: HarnessModelOptions[];
   enabled: boolean;

@@ -2903,6 +2903,9 @@ class HarnessProfile(Entity):
     secret_ref: str | None = None
     default_model: str | None = Field(default=None, max_length=500)
     permission_mode: Literal["managed", "unrestricted"] = "managed"
+    # "nebula" turns the vendor's built-in tools off so every tool call goes
+    # through Core's gateway, which stores raw output and returns a receipt.
+    tool_routing: Literal["native", "nebula"] = "native"
     enabled: bool = True
     hold: RuntimeHold | None = None
     privacy: ProviderPrivacy = Field(default_factory=ProviderPrivacy)

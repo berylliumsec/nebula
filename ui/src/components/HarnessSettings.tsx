@@ -65,6 +65,7 @@ export function HarnessSettings() {
   const [endpoint, setEndpoint] = useState("");
   const [model, setModel] = useState("");
   const [permissionMode, setPermissionMode] = useState<HarnessProfile["permissionMode"]>("managed");
+  const [toolRouting, setToolRouting] = useState<HarnessProfile["toolRouting"]>("native");
   const [harnessAuthMode, setHarnessAuthMode] = useState<HarnessProfile["authMode"]>("existing_session");
   const [harnessSecret, setHarnessSecret] = useState("");
   const [harnessSessionCredential, setHarnessSessionCredential] = useState(false);
@@ -220,6 +221,7 @@ export function HarnessSettings() {
     setHomeDirectory(profile?.homeDirectory ?? "");
     setModel(profile?.defaultModel ?? (nextKind === "grok_acp" ? "grok-build" : ""));
     setPermissionMode(profile?.permissionMode ?? "managed");
+    setToolRouting(profile?.toolRouting ?? "native");
     setHarnessAuthMode(profile?.authMode ?? "existing_session");
     setHarnessSecret("");
     setHarnessSessionCredential(false);
@@ -261,6 +263,7 @@ export function HarnessSettings() {
         secret_ref: harnessAuthMode === "existing_session" ? null : secretRef,
         default_model: model.trim() || null,
         permission_mode: permissionMode,
+        tool_routing: toolRouting,
         enabled: editingHarness?.enabled ?? true,
         privacy: {
           local_only: harnessLocalOnly,
@@ -459,7 +462,7 @@ export function HarnessSettings() {
         <p className="integration-card-summary" role="status">Sign-in: {profile.authenticationState ?? "unverified"} · Session: {profile.sessionState ?? "unverified"} · Model turn: {profile.turnState ?? "unverified"}{profile.lastSuccessfulTurnAt ? ` · Last success ${new Date(profile.lastSuccessfulTurnAt).toLocaleString()}` : ""}{profile.lastTurnFailureReason ? ` · ${profile.lastTurnFailureReason.replaceAll("_", " ")}` : ""}</p>
         {!!profile.exercisedCapabilities?.length && <p className="integration-card-summary">Verified in use: {profile.exercisedCapabilities.map(item => item.replaceAll("_", " ")).join(", ")}.</p>}
         {harnessRecovery(profile) && <p role="alert" className="integration-card-summary">{harnessRecovery(profile)}</p>}
-        <dl className="integration-card-facts"><div><dt>Model</dt><dd>{profile.defaultModel ?? "Selected per session"}</dd></div><div><dt>Permissions</dt><dd>{profile.permissionMode === "unrestricted" ? "Unrestricted · Host mode only" : "Managed"}</dd></div><div><dt>Auth</dt><dd>{profile.authMode === "existing_session" ? "Existing local sign-in" : "Secret-backed · configured"}</dd></div><div><dt>Privacy</dt><dd>{profile.localOnly ? "Local runtime" : profile.permitsSensitiveData ? profile.autoShareToolResults ? "Cloud project data · tool results auto-shared" : "Cloud project data allowed" : "Text only"}</dd></div><div><dt>Version</dt><dd title={profile.version}>{profile.version ?? "Not checked"}</dd></div></dl>
+        <dl className="integration-card-facts"><div><dt>Model</dt><dd>{profile.defaultModel ?? "Selected per session"}</dd></div><div><dt>Permissions</dt><dd>{profile.permissionMode === "unrestricted" ? "Unrestricted · Host mode only" : "Managed"}</dd></div><div><dt>Tool calls</dt><dd>{profile.toolRouting === "nebula" ? "Routed through Nebula" : "Vendor tools allowed"}</dd></div><div><dt>Auth</dt><dd>{profile.authMode === "existing_session" ? "Existing local sign-in" : "Secret-backed · configured"}</dd></div><div><dt>Privacy</dt><dd>{profile.localOnly ? "Local runtime" : profile.permitsSensitiveData ? profile.autoShareToolResults ? "Cloud project data · tool results auto-shared" : "Cloud project data allowed" : "Text only"}</dd></div><div><dt>Version</dt><dd title={profile.version}>{profile.version ?? "Not checked"}</dd></div></dl>
         <details className="provider-capability-policy">
           <summary>Vendor-native capabilities</summary>
           <p className="provider-dialog-note"><ShieldAlert size={14} /> Docker-mode projects use the pinned automation container at <code>/workspace</code>. Host-mode projects give enabled native tools the linked project folder.</p>
@@ -518,6 +521,8 @@ export function HarnessSettings() {
         <p className="provider-dialog-note">{harnessModelOptions.length ? "Choose a model reported by the harness, or use its automatic default." : "Saving runs a harness check and discovers available models and modes."}</p>
         <label className="harness-permission-field">Harness permissions<select value={permissionMode} onChange={(event) => setPermissionMode(event.target.value as HarnessProfile["permissionMode"])}><option value="managed">Managed approvals</option><option value="unrestricted">Unrestricted host access</option></select></label>
         <p className="provider-dialog-note">{permissionMode === "unrestricted" ? "Requires Host mode and project authorization Allow all. The vendor agent can access the host filesystem and network without tool approval prompts: Codex uses danger-full-access; Grok uses always-approve with its sandbox off; Claude uses bypass permissions with its sandbox off (Core-planned turns stay managed). Docker-mode sessions stay contained. Operating-system and Mercury controls still apply. Open sessions switch at their next turn." : "Nebula uses the project's approval policy and the vendor sandbox. Docker-mode sessions keep host tools disabled. Open sessions switch at their next turn."}</p>
+        <label className="harness-permission-field">Tool calls<select value={toolRouting} onChange={(event) => setToolRouting(event.target.value as NonNullable<HarnessProfile["toolRouting"]>)}><option value="native">Vendor tools allowed</option><option value="nebula">Route all through Nebula</option></select></label>
+        <p className="provider-dialog-note">{toolRouting === "nebula" ? "The harness's built-in tools are off. Every tool call goes through Nebula, which stores the raw output and gives the model a searchable receipt. Commands and file edits use run_command; vendor file checkpoints and native subagents are unavailable. Open sessions switch at their next turn." : "The harness may use its built-in tools where the project mode allows; their output goes straight to the model."}</p>
         <label className="provider-consent"><input type="checkbox" checked={harnessLocalOnly} onChange={(event) => setHarnessLocalOnly(event.target.checked)} /><span><strong>Model runtime is local</strong><small>Only enable when prompts and outputs do not leave this machine.</small></span></label>
         <label className="provider-consent"><input type="checkbox" checked={harnessSensitiveData} onChange={(event) => { setHarnessSensitiveData(event.target.checked); if (!event.target.checked) setHarnessAutoShareToolResults(false); }} /><span><strong>Permit project/document data</strong><small>Allow bounded excerpts in knowledge-enabled requests. Local-only items remain blocked.</small></span></label>
         {harnessSensitiveData && !harnessLocalOnly && <label className="provider-consent"><input type="checkbox" checked={harnessAutoShareToolResults} onChange={(event) => setHarnessAutoShareToolResults(event.target.checked)} /><span><strong>Share tool results without asking each turn</strong><small>Standing consent for bounded tool inputs and results. Canonical output stays local and risky calls still require approval.</small></span></label>}

@@ -64,7 +64,7 @@ _PROFILE_MODELS: dict[str, type[BaseModel]] = {
 }
 _PROFILE_PRIVATE_FIELDS = {
     "providers": ("secret_ref", "openrouter_management_secret_ref"),
-    "harnesses": ("auth_mode", "secret_ref", "permission_mode"),
+    "harnesses": ("auth_mode", "secret_ref", "permission_mode", "tool_routing"),
     "mcp-servers": (
         "auth_mode",
         "bearer_secret_ref",
