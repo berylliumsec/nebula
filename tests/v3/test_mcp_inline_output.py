@@ -144,7 +144,8 @@ async def test_structured_stdout_is_previewed_as_its_stream(tmp_path):
     assert stdout_preview.text.startswith("file-00000.log\n")
     assert stdout_preview.text.endswith("file-00599.log\n")
     assert stderr_preview.partial is False
-    assert "abcdEFGHijkl" not in stderr_preview.text
+    # A labeled value is not an obvious secret: the model sees it verbatim.
+    assert SECRET in stderr_preview.text
     names = {ref.artifact_id: ref.filename for ref in receipt.artifacts if ref.filename}
     assert names[stdout_preview.artifact_id].endswith("-mcp-stdout.txt")
     assert names[stderr_preview.artifact_id].endswith("-mcp-stderr.txt")
