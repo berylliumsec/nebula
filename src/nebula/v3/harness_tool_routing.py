@@ -25,6 +25,13 @@ ROUTED_INSTRUCTIONS = (
     "Nebula routes every tool call in this session through its tools; your built-in tools are off. "
     "Project operations, including shell commands and file edits, use the supplied Nebula tools (run_command for commands); their project root is cwd '.'. "
     "Results come back as receipts with the raw output stored: search or read it with tool_output.search and tool_output.read instead of re-running a command to see more. "
+    "If a built-in tool is refused, do not retry it or ask the operator to enable it; use the matching Nebula tool. A refusal may not say why. "
+)
+
+# Appended to Claude's refusal of a built-in tool, which the model reads.
+NATIVE_DENIAL_HINT = (
+    "; use the matching Nebula tool instead "
+    "(nebula__run_command for shell commands and file edits)"
 )
 
 

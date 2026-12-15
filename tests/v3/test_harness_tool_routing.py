@@ -147,6 +147,8 @@ def test_routed_instructions_point_at_receipt_retrieval() -> None:
     )
     assert "built-in tools are off" in text
     assert "tool_output.search" in text
+    # Codex and Grok refusals carry no reason, so the instructions say what to do.
+    assert "If a built-in tool is refused" in text
     assert "vendor-native filesystem and shell tools" not in text
 
 
@@ -187,3 +189,50 @@ async def test_connection_reopens_when_profile_tool_routing_changes(
         )
         == HarnessNativeCapabilities()
     )
+
+
+async def test_claude_refusal_names_the_nebula_tool_to_use(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from types import SimpleNamespace
+
+    from tests.v3.test_harness_adapters import (
+        FakeClaudeClient,
+        FakeClaudeOptions,
+        FakeHookMatcher,
+    )
+
+    sdk = SimpleNamespace(
+        ClaudeAgentOptions=FakeClaudeOptions,
+        ClaudeSDKClient=FakeClaudeClient,
+        HookMatcher=FakeHookMatcher,
+    )
+    monkeypatch.setattr(ClaudeAgentSdkAdapter, "_sdk", staticmethod(lambda: sdk))
+    profile = _claude_harness(native_capabilities=HOST_TOOLS)
+    session = HarnessSession(
+        engagement_id="project",
+        harness_profile_id=profile.id,
+        model=CLAUDE_MODEL,
+        metadata={"execution_mode": "host", "harness_tool_routing": "nebula"},
+    )
+
+    async def deny(_request: Any) -> Any:
+        raise AssertionError("no permission request expected")
+
+    connection = await ClaudeAgentSdkAdapter().open(
+        harness_module.AdapterOpenRequest(
+            profile=profile,
+            session=session,
+            workspace=tmp_path,
+            mcp_profiles=(),
+            credential_store=CredentialStore(),
+            permission_handler=deny,
+        )
+    )
+    hook = FakeClaudeClient.latest.options.kwargs["hooks"]["PreToolUse"][0].hooks[0]
+    output = (await hook({"tool_name": "Bash", "tool_input": {}}, None, None))[
+        "hookSpecificOutput"
+    ]
+    await connection.close()
+    assert output["permissionDecision"] == "deny"
+    assert "nebula__run_command" in output["permissionDecisionReason"]

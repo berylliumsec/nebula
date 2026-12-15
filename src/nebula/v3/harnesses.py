@@ -144,6 +144,7 @@ from .chat_agent_messages import AgentMessageService
 from .goal_coordination import coordination_enabled
 from .harness_idle_goals import GOAL_IDLE_READ_TOOLS, status_read_events_only
 from .harness_tool_routing import (
+    NATIVE_DENIAL_HINT,
     ROUTED_INSTRUCTIONS,
     nebula_routed_session,
     sync_tool_routing,
@@ -9693,7 +9694,7 @@ class ClaudeAgentSdkAdapter(HarnessAdapter):
                 )
             else:
                 decision = "deny"
-                reason = f"Claude native capability {tool_name!r} is not enabled"
+                reason = f"Claude native capability {tool_name!r} is not enabled{NATIVE_DENIAL_HINT}"
             return {
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
@@ -22227,7 +22228,7 @@ class HarnessRuntimeService:
                         None,
                         None,
                         required[1] if required else RiskClass.CREDENTIAL_USE,
-                        f"Claude native capability {vendor_name!r} is not enabled",
+                        f"Claude native capability {vendor_name!r} is not enabled{NATIVE_DENIAL_HINT}",
                     )
                 return (
                     McpApprovalMode.ALLOW
