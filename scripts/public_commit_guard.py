@@ -284,19 +284,15 @@ def write_snapshot(
     files = directory / "files"
     files.mkdir()
     manifest = []
-    total = 0
     for number, raw_path in enumerate(paths, start=1):
         try:
             path = raw_path.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise GuardError("A staged filename is not UTF-8 and needs manual review.") from exc
         mode, oid = staged_entry(raw_path)
+        # Size limits apply to the new text sent for review (see review()),
+        # not the whole file: a small change to a large file stays committable.
         size = int(git("cat-file", "-s", oid))
-        if size > config["max_file_bytes"]:
-            raise GuardError(f"Staged file exceeds {config['max_file_bytes']} bytes: {path}")
-        total += size
-        if total > config["max_total_bytes"]:
-            raise GuardError("Staged content exceeds the review limit; use smaller commits.")
         content = git("cat-file", "blob", oid)
         if len(content) != size or b"\0" in content:
             raise GuardError(f"Binary or inconsistent staged content needs manual review: {path}")
@@ -494,10 +490,24 @@ def _command_failure(stderr: str) -> str:
     return reason[:200]
 
 
+def new_text_bytes(content: str, parts: list[dict]) -> int:
+    """Bytes of staged text the parts cover, counting overlapping parts once."""
+    spans = sorted((part.get("start", 0), part.get("end", len(content))) for part in parts)
+    total = 0
+    covered = 0
+    for start, end in spans:
+        start = max(start, covered)
+        if end > start:
+            total += len(content[start:end].encode("utf-8"))
+            covered = end
+    return total
+
+
 def review(directory: Path, expected_ids: list[str], config: dict) -> dict:
     (directory / "schema.json").write_text(json.dumps(SCHEMA), encoding="utf-8")
     manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
     parts = []
+    total = 0
     for item in manifest["files"]:
         content = (directory / "files" / item["id"]).read_text(encoding="utf-8")
         previous = subprocess.run(
@@ -507,8 +517,17 @@ def review(directory: Path, expected_ids: list[str], config: dict) -> dict:
             public_text = previous.stdout.decode("utf-8") if previous.returncode == 0 else None
         except UnicodeDecodeError:
             public_text = None
-        parts.extend(part for part in split_review_parts(item, content)
-                     if public_text is None or part["content"] not in public_text)
+        new_parts = [part for part in split_review_parts(item, content)
+                     if public_text is None or part["content"] not in public_text]
+        size = new_text_bytes(content, new_parts)
+        if size > config["max_file_bytes"]:
+            raise GuardError(
+                f"Staged file exceeds {config['max_file_bytes']} bytes of new text: {item['path']}"
+            )
+        total += size
+        if total > config["max_total_bytes"]:
+            raise GuardError("Staged content exceeds the review limit; use smaller commits.")
+        parts.extend(new_parts)
     if [item["id"] for item in manifest["files"]] != expected_ids:
         raise GuardError("Staged manifest and index do not match.")
     if not parts and not manifest["deleted_paths"] and not manifest["message_included"]:
