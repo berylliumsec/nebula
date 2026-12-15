@@ -1692,6 +1692,15 @@ class StoreToolEvidenceRecorder:
         artifacts_by_id = {artifact.id: artifact for artifact in artifact_entities}
         for reference in model_references:
             artifact = artifacts_by_id.get(reference.artifact_id)
+            if (
+                base64_envelope is not None
+                and artifact is not None
+                and artifact.metadata.get("kind") == "mcp_content"
+                and "decoded_from" not in artifact.metadata
+            ):
+                # The envelope only holds the encoded streams, which are
+                # stored decoded beside it; a view of it would mislead.
+                continue
             if artifact is not None and reference.searchable:
                 reference.views = await asyncio.to_thread(
                     artifact_views, self.artifact_store, artifact

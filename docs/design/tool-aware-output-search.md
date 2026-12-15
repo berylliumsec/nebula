@@ -362,7 +362,7 @@ straight from the evidence:
    - These messages now reach the model. Before this change, the failure
      receipt replaced every `tool_output` query error with "Invalid input in
      <field>", which hid the explanation.
-6. **Inline small structured results.** (Not built yet.) Many searched artifacts
+6. **Inline small structured results.** Many searched artifacts
    are under 8 KiB, the inline limit. For those, a search costs more than
    showing the result. Preview small JSON structured content in the receipt
    (pretty-printed, within the existing preview budget), as text MCP content
@@ -423,8 +423,8 @@ Phase 1 ships.
 
 ## Implementation status
 
-Phases 0–3 are implemented together in one change, except generic fix 6 and
-the remote-spill note in fix 0:
+Phases 0–3 and generic fixes 0–6 are implemented together in one change,
+except the remote-spill note in fix 0:
 
 - `src/nebula/v3/output_views/` holds the registry, the index cache and the
   `json`, `disassembly` (llvm-objdump, otool -tV, rizin pd/pdf) and `symbols`
@@ -433,6 +433,13 @@ the remote-spill note in fix 0:
   fixes. The base64 decoding and the receipt views are in the evidence
   recorder in `tools.py`. Completed calls record `result_bytes` in their
   metadata.
+- Small structured MCP results (pretty-printed within the 4 KiB inline budget,
+  at most two previews per receipt) appear as `mcp_json` previews, and the
+  receipt then suggests no follow-up search. A decoded base64 envelope is
+  neither previewed nor advertised as a `json` view.
+- Harness agents get the same `tool_output.search`/`read` descriptions as
+  provider agents through the gateway catalog. Not yet checked with a live
+  Codex or Claude harness turn.
 - Focused tests are in `tests/v3/test_tool_output_views.py`. They were also
   run end to end on a staging Core with fake data and a fixture MCP server
   (base64 shell envelope, objdump listing, 115 KB JSON).

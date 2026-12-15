@@ -121,6 +121,8 @@ async def test_base64_command_streams_are_decoded_and_searchable(tmp_path):
     kinds = {item.kind for item in receipt.output_preview}
     assert "stdout" in kinds
     assert "the MCP server truncated stdout before returning it" in receipt.warnings
+    # The envelope only holds base64; the hint points at nothing useful.
+    assert not any(ref.views for ref in receipt.artifacts)
     result = await service.search(
         engagement_id=engagement,
         owner_id=OWNER,
