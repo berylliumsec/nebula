@@ -383,3 +383,55 @@ async def test_claude_turn_is_not_billed_for_spend_before_its_prompt(
 
 
 pytestmark = pytest.mark.anyio
+
+
+async def test_claude_turn_usage_is_the_whole_prompt_with_its_own_model_usage(
+    tmp_path: Path,
+) -> None:
+    """The saved turn usage counts cache reads and writes, and keeps the cost.
+
+    Anthropic's ``input_tokens`` excludes the cache, and the CLI's
+    ``modelUsage``, like ``total_cost_usd``, is the session's running total.
+    """
+
+    def cached(text: str, session_cost_usd: float, sonnet_in: int) -> list[Any]:
+        return [
+            *stream_text(text),
+            assistant([{"type": "text", "text": text}]),
+            result(
+                text=text,
+                total_cost_usd=session_cost_usd,
+                usage={
+                    "input_tokens": 6,
+                    "cache_read_input_tokens": 9_000,
+                    "cache_creation_input_tokens": 400,
+                    "output_tokens": 20,
+                },
+                modelUsage={"claude-sonnet": {"inputTokens": sonnet_in}},
+            ),
+        ]
+
+    async def scenario() -> list[list[HarnessEvent]]:
+        cli = ScriptedCli(
+            [cached("first", 0.01, 9_406), cached("second", 0.03, 18_812)]
+        )
+        connection = await _connection(cli, tmp_path)
+        turns = [await _turn(connection, prompt) for prompt in ("one", "two")]
+        await connection.close()
+        return turns
+
+    first, second = await scenario()
+
+    usage = final_usage(second).usage
+    assert usage is not None
+    assert (usage.input_tokens, usage.output_tokens, usage.total_tokens) == (
+        9_406,
+        20,
+        9_426,
+    )
+    assert usage.cached_input_tokens == 9_000
+    assert usage.cache_creation_input_tokens == 400
+    assert usage.cost_usd == pytest.approx(0.02)
+    # Each turn keeps its own per-model counts, not the session's total.
+    assert turn_usage(first).model_usage == {"claude-sonnet": {"inputTokens": 9_406}}
+    assert turn_usage(second).model_usage == {"claude-sonnet": {"inputTokens": 9_406}}

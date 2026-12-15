@@ -3536,10 +3536,16 @@ class HarnessDetailedUsage(NebulaModel):
     rate_limit: dict[str, Any] = Field(default_factory=dict)
 
     def basic(self) -> ChatTokenUsage:
+        # ``input_tokens`` is the whole prompt; the cache and reasoning counts
+        # are parts of it and of the output, and the cost is what they billed.
         return ChatTokenUsage(
             input_tokens=self.input_tokens,
             output_tokens=self.output_tokens,
             total_tokens=self.total_tokens,
+            cached_input_tokens=self.cached_input_tokens,
+            cache_creation_input_tokens=self.cache_creation_input_tokens,
+            reasoning_tokens=self.reasoning_output_tokens,
+            cost_usd=self.cost_usd,
         )
 
 

@@ -692,6 +692,10 @@ def test_codex_usage_is_turn_total_not_last_request():
     assert usage.usage is not None
     assert (usage.usage.input_tokens, usage.usage.output_tokens) == (33_000, 1_200)
     assert usage.usage.total_tokens == 34_200
+    # The saved turn usage keeps the cached part and the estimated cost.
+    assert usage.usage.cached_input_tokens == 20_000
+    assert usage.usage.cost_usd == usage.detailed_usage.cost_usd
+    assert usage.usage.cost_usd is not None
     detailed = usage.detailed_usage
     assert detailed is not None
     assert (detailed.input_tokens, detailed.output_tokens) == (33_000, 1_200)
