@@ -149,6 +149,8 @@ def test_routed_instructions_point_at_receipt_retrieval() -> None:
     assert "tool_output.search" in text
     # Codex and Grok refusals carry no reason, so the instructions say what to do.
     assert "If a built-in tool is refused" in text
+    # Codex reports a read-only sandbox in routed sessions; writes go through Nebula.
+    assert "run_command can write to the project" in text
     assert "vendor-native filesystem and shell tools" not in text
 
 
