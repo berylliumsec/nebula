@@ -97,6 +97,7 @@ from jsonschema import Draft7Validator
 from jsonschema.exceptions import ValidationError
 from packaging.version import InvalidVersion, Version
 from pydantic import Field, StringConstraints, ValidationInfo, field_validator
+from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -4752,11 +4753,10 @@ class _CodexTurnUsage:
             cost_usd=cost_usd,
             model_usage=model_usage,
         )
+        # Codex's input already includes its cached part.
         return (
-            ChatTokenUsage(
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                total_tokens=input_tokens + output_tokens,
+            detailed.basic().model_copy(
+                update={"total_tokens": input_tokens + output_tokens}
             ),
             detailed,
         )
@@ -5855,6 +5855,11 @@ class ClaudeAgentSdkConnection(HarnessConnection):
         # read. A new CLI session starts from zero; a resumed one may carry the
         # spend of earlier CLI processes, so it is unknown until a result.
         self._session_cost_usd: float | None = None if external_session_id else 0.0
+        # The CLI's running per-model totals (``model_usage``), read the same way.
+        self._session_model_usage: dict[str, Any] | None = (
+            None if external_session_id else {}
+        )
+        self._model_usage_growth: dict[str, Any] = {}
         self._consumer_idle = asyncio.Event()
         self._consumer_idle.set()
         self._settle_lock = asyncio.Lock()
@@ -6459,6 +6464,7 @@ class ClaudeAgentSdkConnection(HarnessConnection):
                         raw_usage,
                         result=message,
                         cost_usd=turn_cost,
+                        model_usage=self._model_usage_growth,
                     )
                     if earlier_usage is not None:
                         detailed_usage = _claude_combined_usage(
@@ -6699,8 +6705,17 @@ class ClaudeAgentSdkConnection(HarnessConnection):
         Every result moves the baseline, so a turn is not billed for a stopped
         turn or a turn the CLI ran on its own. The growth is unknown without an
         earlier total; a total below it means the counter restarted from zero.
+        The per-model totals (``model_usage``) move with it; their growth is
+        kept in ``_model_usage_growth`` for the result being read.
         """
 
+        model_usage = getattr(message, "model_usage", None)
+        self._model_usage_growth = _claude_model_usage_growth(
+            self._session_model_usage, model_usage
+        )
+        self._session_model_usage = (
+            dict(model_usage) if isinstance(model_usage, dict) else None
+        )
         total = _acp_amount(getattr(message, "total_cost_usd", None))
         previous = self._session_cost_usd
         self._session_cost_usd = total
@@ -6877,6 +6892,9 @@ def _claude_combined_usage(
             "duration_ms": added(earlier.duration_ms, later.duration_ms),
             "duration_api_ms": added(earlier.duration_api_ms, later.duration_api_ms),
             "num_turns": added(earlier.num_turns, later.num_turns),
+            "model_usage": _claude_added_model_usage(
+                earlier.model_usage, later.model_usage
+            ),
         }
     )
 
@@ -7197,12 +7215,18 @@ def _object_values(value: Any) -> dict[str, Any]:
 
 
 def _claude_detailed_usage(
-    usage: Any, *, result: Any | None = None, cost_usd: float | None = None
+    usage: Any,
+    *,
+    result: Any | None = None,
+    cost_usd: float | None = None,
+    model_usage: dict[str, Any] | None = None,
 ) -> HarnessDetailedUsage:
     """Usage of one CLI turn; ``cost_usd`` is the turn's share of the session.
 
-    The result's own ``total_cost_usd`` is the session's running total, so the
-    connection works out the turn's cost and passes it in.
+    The result's own ``total_cost_usd`` and ``model_usage`` are the session's
+    running totals, so the connection works out the turn's share of each and
+    passes it in. Anthropic counts cache reads and writes apart from
+    ``input_tokens``; the whole prompt is their sum.
     """
 
     values = usage if isinstance(usage, dict) else {}
@@ -7214,10 +7238,10 @@ def _claude_detailed_usage(
                 return max(0, int(value))
         return 0
 
-    input_tokens = count("input_tokens", "inputTokens")
     output_tokens = count("output_tokens", "outputTokens")
     cache_creation = count("cache_creation_input_tokens", "cacheCreationInputTokens")
     cache_read = count("cache_read_input_tokens", "cacheReadInputTokens")
+    input_tokens = count("input_tokens", "inputTokens") + cache_creation + cache_read
     return HarnessDetailedUsage(
         input_tokens=input_tokens,
         output_tokens=output_tokens,
@@ -7244,10 +7268,61 @@ def _claude_detailed_usage(
             and isinstance(getattr(result, "num_turns", None), (int, float))
             else None
         ),
-        model_usage=_bounded(
-            getattr(result, "model_usage", None) or {}, limit=MAX_TOOL_RESULT_TEXT
-        ),
+        model_usage=_bounded(model_usage or {}, limit=MAX_TOOL_RESULT_TEXT),
     )
+
+
+def _claude_model_usage_growth(
+    previous: Mapping[str, Any] | None, current: Any
+) -> dict[str, Any]:
+    """How much the CLI's per-model running totals grew since ``previous``.
+
+    Like ``total_cost_usd``, ``model_usage`` covers the CLI's whole session.
+    Without an earlier total the growth is unknown and stays empty; a count
+    below the earlier one means the counter restarted from zero.
+    """
+
+    if previous is None or not isinstance(current, dict):
+        return {}
+    growth: dict[str, Any] = {}
+    for model, raw in current.items():
+        if not isinstance(raw, dict):
+            continue
+        before = previous.get(model)
+        before = before if isinstance(before, dict) else {}
+        entry: dict[str, Any] = {}
+        for key, value in raw.items():
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            earlier = before.get(key)
+            if isinstance(earlier, (int, float)) and not isinstance(earlier, bool):
+                value = value - earlier if value >= earlier else value
+            if value:
+                entry[key] = value
+        if entry:
+            growth[model] = entry
+    return growth
+
+
+def _claude_added_model_usage(
+    first: Mapping[str, Any], second: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Per-model counts of two consecutive CLI turns added together."""
+
+    combined: dict[str, Any] = {
+        model: dict(entry) for model, entry in first.items() if isinstance(entry, dict)
+    }
+    for model, entry in second.items():
+        if not isinstance(entry, dict):
+            continue
+        merged = combined.setdefault(model, {})
+        for key, value in entry.items():
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                earlier = merged.get(key)
+                merged[key] = (
+                    earlier + value if isinstance(earlier, (int, float)) else value
+                )
+    return combined
 
 
 def _claude_native_tools(
@@ -10497,6 +10572,42 @@ class HarnessRuntimeService:
                         stage="harnesses",
                     )
 
+    async def _streamed_turn_usage(self, turn: HarnessTurn) -> dict[str, Any]:
+        """The usage a turn streamed before its producer died, as turn changes.
+
+        The producer keeps the running total in memory and saves it on the
+        turn when the turn ends. A dead producer never does, but each
+        ``harness.usage`` ledger event carries the turn's total so far, so the
+        newest one is what the turn consumed. Empty when the ledger holds no
+        larger total than the turn already has.
+        """
+
+        if turn.origin not in {HarnessTurnOrigin.CHAT, HarnessTurnOrigin.ANALYSIS}:
+            return {}
+        latest: OperationEvent | None = None
+        after = 0
+        while True:
+            page = await self.store.replay_operation_events(
+                turn.id,
+                after_sequence=after,
+                limit=1_000,
+                event_types=("harness.usage",),
+            )
+            if page:
+                latest = page[-1]
+                after = latest.sequence
+            if len(page) < 1_000:
+                break
+        if latest is None:
+            return {}
+        try:
+            usage = ChatTokenUsage.model_validate(latest.payload.get("usage") or {})
+        except PydanticValidationError:  # diagnostic-expected: an unreadable ledger usage leaves the turn's own usage
+            return {}
+        if usage.total_tokens <= turn.usage.total_tokens:
+            return {}
+        return {"usage": usage}
+
     async def _settle_turn_after_restart(self, turn: HarnessTurn) -> None:
         """Settle one harness turn whose producer died with the previous process.
 
@@ -10524,10 +10635,12 @@ class HarnessRuntimeService:
                     )
                 )
             return
+        streamed_usage = await self._streamed_turn_usage(turn)
         interrupted_turn = await self.store.update(
             HarnessTurn,
             turn.id,
             {
+                **streamed_usage,
                 "status": HarnessTurnStatus.INTERRUPTED,
                 "completed_at": utc_now(),
                 "error": f"{stop.subject} while the harness outcome was uncertain",
@@ -10687,11 +10800,14 @@ class HarnessRuntimeService:
             turn = await self.store.get(HarnessTurn, turn_id)
             if turn.status not in open_statuses:
                 return None
+            # The turn's task may not save its usage before the process exits.
+            streamed_usage = await self._streamed_turn_usage(turn)
             try:
                 return await self.store.update(
                     HarnessTurn,
                     turn.id,
                     {
+                        **streamed_usage,
                         "status": HarnessTurnStatus.INTERRUPTED,
                         "completed_at": utc_now(),
                         "error": "Nebula Core shut down during the turn",

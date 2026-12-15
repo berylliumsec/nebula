@@ -7237,6 +7237,60 @@ async def test_shutdown_keeps_a_turn_its_own_task_settled_mid_interrupt(tmp_path
     (await scenario())
 
 
+async def test_shutdown_keeps_the_usage_a_turn_streamed_before_it_stopped(tmp_path):
+    """An interrupted turn keeps the newest usage total its ledger recorded."""
+
+    async def scenario() -> None:
+        store, engagement, profile, _, _, runtime = await _runtime(tmp_path)
+        _chat, _chat_turn, first = await runtime.prepare_chat(
+            engagement_id=engagement.id,
+            profile_id=profile.id,
+            model=None,
+            prompt="seed",
+            chat_session_id=None,
+            harness_session_id=None,
+            mcp_server_ids=None,
+        )
+        session_id = (await store.get(HarnessTurn, first.id)).harness_session_id
+        running = await store.create(
+            HarnessTurn(
+                id="streamed-usage-then-stopped",
+                engagement_id=engagement.id,
+                harness_session_id=session_id,
+                origin=HarnessTurnOrigin.ANALYSIS,
+                prompt="live",
+                status=HarnessTurnStatus.RUNNING,
+            )
+        )
+        for total in (1_000, 9_000):
+            await store.append_operation_event(
+                running.id,
+                "harness_turn",
+                engagement.id,
+                "harness.usage",
+                {
+                    "type": "usage",
+                    "usage": {
+                        "input_tokens": total,
+                        "output_tokens": 10,
+                        "total_tokens": total + 10,
+                        "cached_input_tokens": total - 100,
+                    },
+                },
+            )
+
+        interrupted = await runtime._interrupt_turn_for_shutdown(running.id)
+
+        assert interrupted is not None
+        assert interrupted.status == HarnessTurnStatus.INTERRUPTED
+        assert interrupted.usage.input_tokens == 9_000
+        assert interrupted.usage.cached_input_tokens == 8_900
+        assert interrupted.usage.total_tokens == 9_010
+        await runtime.shutdown()
+
+    (await scenario())
+
+
 async def test_butler_harness_chat_carries_butler_md_when_configured(
     tmp_path, monkeypatch
 ):
