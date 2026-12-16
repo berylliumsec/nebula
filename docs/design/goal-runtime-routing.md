@@ -36,29 +36,33 @@ between a stage's models by quota and credits without pinning them; a goal on
 none of them moves to the first. A goal moved to a model its stage does not
 list (by Butler for capacity, or by hand) is pinned with
 `release_kind: "hand"`, and Core unpins it once it is back on a listed model.
-A pin placed with the `release` route action stays until it is unpinned. The
-action records who placed it (`released_by`): Butler's is `release_kind:
-"butler"`, and the operator's (Pin in the section's off-model list, or the
-operator route) is `release_kind: "operator"`.
+A pin placed with the `release` route action stays until it is unpinned
+(`auto`). The action records who placed it (`release_kind` and `released_by`:
+`operator` for Pin in Goal models or the operator route, `butler` for Butler's
+route tool, which Butler uses when the operator asks it to pin a goal).
 
-### Operator pins lock the runtime
+### Pinned goals keep their runtime
 
-An operator pin is a lock (`operator_pinned`). Until the operator unpins it,
-nothing else changes the goal's main or subagent runtime or its efforts:
+A pinned goal (`runtime_pinned`) keeps its main and subagent runtime and
+efforts until it is unpinned. Everything else stays automatic: unpinned goals
+still follow their stage's models, and Butler still moves them between those
+models by quota and credits.
 
 - Butler's `set_chat_settings` refuses a change to backend, profile, model,
   efforts, service tier, cyber access or the subagent runtime, model or
   effort, with a message that names the pin. Other settings still change.
-- Butler's `route_goal_runtime` refuses every route action on the goal, so
-  Butler can neither unpin nor re-route it.
+- Butler's `route_goal_runtime` refuses a named route; `auto` unpins and
+  `release` re-pins. Butler pins, unpins or changes a pinned goal only when
+  the operator asks: unpin, change, pin again.
 - Goal models routing leaves it alone, as for any release.
 - Harness failover does not move it to the other harness at a usage limit;
   the goal waits on its own account.
 - `goal/handoff` refuses to hand it to a provider goal.
 
 The operator still changes the runtime in the chat's Assistant settings, and
-the lock stays on the new runtime. A pin saved before `released_by` existed is
-the operator's when the newest `released` event's actor is `operator`.
+the pin stays on the new runtime. A hand move off the stage's models
+(`release_kind: "hand"`) is not a pin. A pin saved before `released_by`
+existed is attributed from the newest `released` event's actor.
 
 A switch the setting makes (an adopting policy) confirms any context
 compaction the target model needs (`accept_compaction`), as the operator would

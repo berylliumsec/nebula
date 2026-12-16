@@ -832,10 +832,10 @@ class ChatGoalService:
             or old_session.backend != ChatBackend.HARNESS
         ):
             raise ConflictError("only a paused harness goal can be handed off")
-        from .goal_runtime_routing import OPERATOR_PIN_REFUSAL, runtime_locked
+        from .goal_runtime_routing import PIN_REFUSAL, runtime_locked
 
         if runtime_locked(old_session):
-            raise ConflictError(OPERATOR_PIN_REFUSAL)
+            raise ConflictError(PIN_REFUSAL)
         if source.execution_claim_id or (await self.has_working_subagents(session_id)):
             raise ConflictError("the source goal still has active work")
         latest = await self.store.list_session_entities(

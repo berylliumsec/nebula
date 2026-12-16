@@ -129,7 +129,8 @@ async def test_default_row_routes_unstaged_goals_and_a_hand_change_pins(tmp_path
             env.store, session.id, route="release", reason="Pin", actor="operator"
         )
         view = await goal_models_snapshot(env.store, tmp_path)
-        assert (view["goals"][0]["when"], view["goals"][0]["locked"]) == ("locked", True)
+        goal = view["goals"][0]
+        assert (goal["when"], goal["locked"], goal["pinned_by"]) == ("locked", True, "operator")
 
         # Unpinning hands it back to the setting.
         result = await routing.route_goal_runtime(
