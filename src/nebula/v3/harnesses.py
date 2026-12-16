@@ -10057,6 +10057,10 @@ class HarnessRuntimeService:
     # turns and missions started while a worker is still activating wait for
     # it, so restored work cannot starve that startup. None: no gate.
     startup_complete: asyncio.Event | None = None
+    # Set by the execution kernel to the provider chat's tool-index accessor,
+    # so harness catalog searches rank with the same local embedding index.
+    # None: keyword ranking only.
+    tool_index: Callable[[], Any] | None = None
 
     def __init__(
         self,

@@ -186,9 +186,11 @@ async def core_components(
         workspace=components.workspace,
     )
     offered = deferred | set(runtime_specs)
+    tool_index = getattr(runtime, "tool_index", None)
     catalog = catalog_components(
         lookup,
         deferred=offered,
+        index=tool_index() if tool_index is not None else None,
         search_note=catalog_directory({name: lookup.specs[name] for name in offered}),
     )
     if catalog is not None:

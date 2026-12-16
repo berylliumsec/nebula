@@ -156,6 +156,25 @@ def test_search_description_names_every_deferred_tool():
     assert all(len(purpose) <= 120 for purpose in entries.values())
 
 
+class _RankingIndex:
+    """A ready embedding index that ranks every tool it is asked about."""
+
+    status = SimpleNamespace(state="ready")
+
+    def __init__(self):
+        self.documents, self.ranked = {}, []
+
+    def index_tools(self, documents):
+        self.documents.update(documents)
+
+    def rank_tools(self, query, fingerprints, *, limit):
+        self.ranked.append(query)
+        named = sorted(
+            fingerprints, key=lambda key: "model.search" not in self.documents[key]
+        )
+        return [(key, 0.9 - 0.1 * rank) for rank, key in enumerate(named[:limit])]
+
+
 class _RecordingBroker:
     """A runtime broker that reserves its ledger row, as real ones do."""
 
@@ -212,6 +231,9 @@ async def test_rare_runtime_tools_are_unlisted_named_and_callable(tmp_path):
         scope=None,
         workspace=tmp_path,
     )
+    # The kernel attaches the index at startup, before any tool listing.
+    index = _RankingIndex()
+    runtime.tool_index = lambda: index
     try:
         listed = {
             item["name"]: item
@@ -227,6 +249,31 @@ async def test_rare_runtime_tools_are_unlisted_named_and_callable(tmp_path):
 
         # The gateway serves calls only for the session's running turn.
         runtime._active[session.id] = SimpleNamespace(turn_id=turn.id)
+
+        # Harness searches rank with the same local embedding index as
+        # provider chats, and find runtime tools as well as core ones.
+        # Core tools run only while the harness and chat turns are live.
+        from nebula.v3.domain import ChatTurn, ChatTurnStatus, HarnessTurnStatus
+        from nebula.v3.harnesses import HarnessTurn
+
+        for kind, ident, status in (
+            (HarnessTurn, turn.id, HarnessTurnStatus.RUNNING),
+            (ChatTurn, turn.chat_turn_id, ChatTurnStatus.ROUTING),
+        ):
+            current = await store.get(kind, ident)
+            await store.update(
+                kind,
+                ident,
+                {"status": status},
+                expected_revision=current.revision,
+            )
+        found = await runtime._gateway_call(
+            session, "tool_catalog.search", {"query": "graph objects"}
+        )
+        found = found["structuredContent"]
+        assert found["search"] == "semantic"
+        assert found["matches"][0]["name"] == "model.search"
+        assert index.ranked == ["graph objects"]
         result = await runtime._gateway_call(
             session,
             "tool_catalog.call",
