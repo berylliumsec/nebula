@@ -28,7 +28,13 @@ from nebula.v3.host_memory_client import (
     HostRunnerError,
     host_group_id,
 )
-from nebula.v3.host_memory_runner import Runner, RunnerError, group_name
+from nebula.v3.host_memory_runner import (
+    CGROUP_MOUNT,
+    Runner,
+    RunnerError,
+    group_name,
+    login_isolation_ruleset,
+)
 from nebula.v3.memory_budget import HostCommandSettingsUpdate, MemoryBudgetService
 from nebula.v3.memory_policy import (
     GIB,
@@ -335,6 +341,26 @@ def test_runner_group_names_match_core_launch_group_identity():
     assert len(host_group_id("session-a")) == 64
 
 
+def test_login_isolation_rejects_job_connections_to_local_sshd():
+    jobs = (
+        CGROUP_MOUNT
+        / "system.slice/system-nebula\\x2dmemory\\x2drunner.slice"
+        / "nebula-memory-runner@sim.service/jobs"
+    )
+    ruleset = login_isolation_ruleset("nebula_memory_runner_1000", jobs, [22, 2222])
+    assert ruleset.startswith(
+        "table inet nebula_memory_runner_1000 {}\n"
+        "delete table inet nebula_memory_runner_1000\n"
+    )
+    assert (
+        'oifname "lo" tcp dport { 22, 2222 } socket cgroupv2 level 4 '
+        '"system.slice/system-nebula\\x2dmemory\\x2drunner.slice/'
+        'nebula-memory-runner@sim.service/jobs" reject with tcp reset'
+    ) in ruleset
+    with pytest.raises(RunnerError):
+        login_isolation_ruleset("t", CGROUP_MOUNT / 'bad"name/jobs', [22])
+
+
 @pytest.mark.parametrize(
     "request_fields",
     [
@@ -381,10 +407,7 @@ async def _run(session, command: str, process_id: str = "p") -> tuple[int, str]:
     return code, (output + error).decode()
 
 
-@real
-async def test_real_host_session_contains_commands_and_releases_after_removal(
-    budgets, tmp_path, monkeypatch
-):
+async def _real_host_session(budgets, tmp_path, monkeypatch):
     monkeypatch.setenv("NEBULA_HOST_MEMORY_RUNNER_SOCKET", REAL_SOCKET)
     store, controller = budgets
     await store.create(
@@ -410,6 +433,17 @@ async def test_real_host_session_contains_commands_and_releases_after_removal(
     )
     session = managed.backend
     assert isinstance(session, ManagedHostRuntimeSession)
+    return manager, managed, session, workspace
+
+
+@real
+async def test_real_host_session_contains_commands_and_releases_after_removal(
+    budgets, tmp_path, monkeypatch
+):
+    _store, controller = budgets
+    manager, managed, session, workspace = await _real_host_session(
+        budgets, tmp_path, monkeypatch
+    )
 
     code, output = await _admitted_run(
         session, "a", "echo hi > made.txt; cat /proc/self/cgroup"
@@ -442,6 +476,46 @@ async def test_real_host_session_contains_commands_and_releases_after_removal(
     job = await controller.service.get_job("command-c")
     assert job.state == "finished" and job.outcome == "completed"
     assert job.reserved_bytes == 0 and job.evidence.group_empty
+
+
+SSH_PROBE = (
+    "python3 -c \"import socket; s = socket.socket(); "
+    "print('ssh-reached' if s.connect_ex(('127.0.0.1', 22)) == 0 else 'ssh-refused')\""
+)
+
+
+@real
+async def test_real_command_cannot_start_work_through_local_sshd_or_outside_tmux(
+    budgets, tmp_path, monkeypatch
+):
+    import shutil
+    import subprocess
+
+    manager, managed, session, _workspace = await _real_host_session(
+        budgets, tmp_path, monkeypatch
+    )
+    outside = subprocess.run(
+        ["sh", "-c", SSH_PROBE], capture_output=True, text=True
+    ).stdout
+    tmux = shutil.which("tmux")
+    server = f"nebula-test-{os.getpid()}"
+    if tmux:
+        subprocess.run([tmux, "-L", server, "new-session", "-d", "sleep 60"], check=True)
+    try:
+        _code, output = await _admitted_run(
+            session,
+            "a",
+            f"{SSH_PROBE}; tmux -L {server} list-sessions >/dev/null 2>&1 "
+            "&& echo tmux-reached || echo tmux-hidden",
+        )
+    finally:
+        if tmux:
+            subprocess.run([tmux, "-L", server, "kill-server"], check=False)
+        await manager.close_session(managed.entity.id)
+    if "ssh-reached" in outside:
+        assert "ssh-refused" in output
+    if tmux:
+        assert "tmux-hidden" in output
 
 
 @real
