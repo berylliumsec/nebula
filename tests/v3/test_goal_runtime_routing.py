@@ -965,7 +965,7 @@ async def test_butler_tool_is_kill_switch_gated_and_audited(tmp_path, monkeypatc
         await env.close()
 
 
-async def test_only_the_operator_pin_locks_and_butler_cannot_reroute(
+async def test_operator_or_butler_pin_keeps_the_runtime_until_unpinned(
     tmp_path, monkeypatch
 ):
     _enable(monkeypatch)
@@ -975,37 +975,39 @@ async def test_only_the_operator_pin_locks_and_butler_cannot_reroute(
     try:
         session = await _provider_goal(env)
         tool = routing.ButlerGoalRuntimeRouting(env.store, "project")
+        # Butler pins when the operator asks.
         await tool.route(
-            {"session_id": session.id, "route": "release", "reason": "credits"}
+            {"session_id": session.id, "route": "release", "reason": "operator asked"}
         )
         state = _state(await env.store.get(ChatSession, session.id))
-        assert (state["release_kind"], state["released_by"]) == ("butler", "butler")
-        assert not routing.operator_pinned(state)
+        assert routing.runtime_pinned(state)
+        assert routing.pinned_by(state) == "butler"
+        with pytest.raises(routing.RoutingRefused, match="pinned to its runtime"):
+            await tool.route(
+                {"session_id": session.id, "route": "validation", "reason": "quota"}
+            )
+        # Butler unpins on request; routing applies again.
+        await tool.route(
+            {"session_id": session.id, "route": "auto", "reason": "operator asked"}
+        )
+        assert not routing.runtime_pinned(
+            _state(await env.store.get(ChatSession, session.id))
+        )
         await routing.route_goal_runtime(
             env.store, session.id, route="release", reason="keep it", actor="operator"
         )
         state = _state(await env.store.get(ChatSession, session.id))
-        assert routing.operator_pinned(state)
-        for route in ("validation", "auto", "release"):
-            with pytest.raises(routing.RoutingRefused, match="operator pinned"):
-                await tool.route(
-                    {"session_id": session.id, "route": route, "reason": "quota"}
-                )
+        assert routing.pinned_by(state) == "operator"
         # A pin saved before released_by: the newest release event decides.
         legacy = {k: v for k, v in state.items() if k != "released_by"}
-        assert routing.operator_pinned(legacy)
+        assert routing.pinned_by(legacy) == "operator"
         legacy["events"] = [
             *legacy["events"],
             {"action": "released", "actor": "butler:check"},
         ]
-        assert not routing.operator_pinned(legacy)
-        # The operator can still unpin.
-        await routing.route_goal_runtime(
-            env.store, session.id, route="auto", reason="follow it", actor="operator"
-        )
-        assert not routing.operator_pinned(
-            _state(await env.store.get(ChatSession, session.id))
-        )
+        assert routing.pinned_by(legacy) == "butler"
+        # A hand move is not a pin.
+        assert not routing.runtime_pinned({**state, "release_kind": "hand"})
     finally:
         await env.close()
 

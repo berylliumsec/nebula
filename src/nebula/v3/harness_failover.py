@@ -49,7 +49,7 @@ from .domain import (
     HarnessTurnStatus,
     utc_now,
 )
-from .goal_runtime_routing import ROUTING_KEY, is_rate_limit_failure, operator_pinned
+from .goal_runtime_routing import ROUTING_KEY, is_rate_limit_failure, runtime_pinned
 from .storage import ConflictError, NebulaStore, NotFoundError, revise_latest
 
 FAILOVER_KEY = "harness_failover"
@@ -366,8 +366,8 @@ async def run_turn_on_other_harness(runtime: Any, harness_turn_id: str) -> bool:
     if isinstance(routing, dict) and routing.get("owned") is True:
         # Goal runtime routing governs this goal's runtime and its fallback.
         return False
-    if operator_pinned(routing):
-        # The operator pinned this goal's runtime; it waits on its own account.
+    if runtime_pinned(routing):
+        # Pinned to its runtime: it waits on its own account.
         return False
     if not session.harness_profile_id:
         return False

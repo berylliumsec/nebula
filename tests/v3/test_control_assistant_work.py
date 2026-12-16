@@ -987,7 +987,7 @@ async def test_butler_goal_on_another_runtime_keeps_it(tmp_path):
     assert (session.provider_profile_id, session.model) == (provider.id, "model-a")
 
 
-async def test_operator_pin_locks_goal_runtime_against_butler(tmp_path):
+async def test_pinned_goal_runtime_refuses_butler_settings_changes(tmp_path):
     store, app, _ = _app(tmp_path)
     project = await store.create(Engagement(name="Selected"))
     provider = await store.create(
@@ -1037,18 +1037,18 @@ async def test_operator_pin_locks_goal_runtime_against_butler(tmp_path):
         )
 
     for locked in ({"model": "model-c"}, {"reasoning_effort": "high"}):
-        with pytest.raises(ValueError, match="operator pinned this goal's runtime"):
+        with pytest.raises(ValueError, match="pinned to its runtime"):
             await change(locked)
     # Other settings, and naming the runtime it already has, still save.
     assert (await change({"planning_enabled": True}))["settings"]["planning_enabled"]
     assert (await change({"model": "model-a"}))["settings"]["model"] == "model-a"
-    # Butler's own release is a pin, not a lock.
+    # A hand move off the stage's models is not a pin.
     current = await store.get(ChatSession, chat.id)
-    butler_pin = {**pin, "release_kind": "butler", "released_by": "butler"}
+    hand_move = {**pin, "release_kind": "hand", "released_by": None}
     await store.update(
         ChatSession,
         chat.id,
-        {"metadata": {**current.metadata, "goal_runtime_routing": butler_pin}},
+        {"metadata": {**current.metadata, "goal_runtime_routing": hand_move}},
         expected_revision=current.revision,
     )
     assert (await change({"reasoning_effort": "high"}))["settings"][

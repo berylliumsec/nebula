@@ -360,8 +360,8 @@ export function ButlerGoalModelsSettings({ api, previewMode = false }: { api?: A
               <strong>{goal.title}</strong>
               <small>{goal.project_name} · {goal.stage ?? "Any stage"} · {goal.from} → {goal.to}</small>
             </div>
-            <span className={styles.when} data-when={goal.when}>{WHEN_LABELS[goal.when]}</span>
-            <button type="button" className="button quiet" disabled={pinning === goal.session_id || !api || previewMode} onClick={() => void pin(goal)} aria-label={goal.locked ? `Unpin ${goal.title}` : `Pin ${goal.title} to its current model`} title={goal.locked ? "Unpin: follow its stage" : "Pin to its current model. Butler, routing and failover won't change its model or effort."}>
+            <span className={styles.when} data-when={goal.when}>{goal.when === "locked" && goal.pinned_by === "butler" ? "Pinned by Butler" : WHEN_LABELS[goal.when]}</span>
+            <button type="button" className="button quiet" disabled={pinning === goal.session_id || !api || previewMode} onClick={() => void pin(goal)} aria-label={goal.locked ? `Unpin ${goal.title}` : `Pin ${goal.title} to its current model`} title={goal.locked ? "Unpin: Butler and routing may move it again" : "Pin to its current model. Butler's quota moves, routing and failover won't change its model or effort."}>
               {goal.locked ? "Unpin" : "Pin"}
             </button>
           </li>)}

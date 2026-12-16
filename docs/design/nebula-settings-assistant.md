@@ -847,12 +847,13 @@ models, first preferred (`alternatives` in the row): a goal on any of them
 stays there, so Butler moves goals between them by quota and credits, and a
 goal on none of them moves to the first. A goal moved to a model its stage
 does not list stays pinned until it is back on a listed model; Pin and Unpin in the section's off-model list do the same through
-`POST /chat/sessions/{id}/goal/runtime-route` (`release`, `auto`). The
-operator's Pin locks the goal's runtime: Butler's settings and route tools,
-routing and harness failover refuse to change its model, effort or subagent
-runtime, so Butler's quota and credit moves skip it. The list labels such a
-goal "Pinned by you" with Unpin; a goal Butler or a hand move pinned reads
-"Pinned" and offers Pin, which locks it.
+`POST /chat/sessions/{id}/goal/runtime-route` (`release`, `auto`). A
+pinned goal keeps its model, effort and subagent runtime: Butler's quota and
+credit moves, routing and harness failover skip it, while unpinned goals stay
+automatic. The operator can also ask Butler to pin or unpin a goal; Butler
+uses its route tool (`release`, `auto`). The list labels a pinned goal
+"Pinned by you" or "Pinned by Butler" with Unpin; a goal moved off its model
+by hand reads "Pinned" and offers Pin.
 Interactive Butler can discover `butler-goal-models`, read
 `GET /api/v1/butler/goal-models`, and save rows with the current revision in
 the `PUT` body; Core readback confirms the saved rows. `{{nebula.goal_models}}`

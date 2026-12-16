@@ -14,10 +14,10 @@ the projects' own Work stage data; Nebula ships none.
   runtime, through the same Assistant settings switch the chat itself uses,
   so a running turn finishes first. A goal whose runtime someone changes by
   hand is pinned; ``POST /chat/sessions/{id}/goal/runtime-route`` with
-  ``release`` pins a goal and ``auto`` unpins it. The operator's own pin
-  (Pin in the section) is a lock: Butler's settings and route tools, routing
-  and harness failover leave that goal's runtime and efforts alone
-  (``goal_runtime_routing.operator_pinned``).
+  ``release`` pins a goal and ``auto`` unpins it. The operator pins with Pin
+  in the section, Butler with its route tool when asked; a pinned goal keeps
+  its runtime and efforts against Butler's settings changes, routing and
+  harness failover (``goal_runtime_routing.runtime_pinned``).
 * ``{{nebula.goal_models}}`` in BUTLER.md is replaced with the applied rows
   whenever Core gives BUTLER.md to Butler (``expand_goal_models``).
 
@@ -394,10 +394,11 @@ def render_rows(
         "of them stays there: move goals between them as quota and credits "
         "require. Core moves an unpinned goal on none of them to the first at "
         "its next turn. A goal moved to a model its stage does not list is "
-        "pinned there until it is moved back to a listed model. A goal the "
-        "operator pinned in Goal models is locked: leave its model, effort and "
-        "subagent runtime as they are, even for quota or credits; Core refuses "
-        "the change and only the operator can unpin it."
+        "pinned there until it is moved back to a listed model. A goal pinned "
+        "to its runtime (the operator's Pin in Goal models, or "
+        "route_goal_runtime release) keeps its model, effort and subagent "
+        "runtime: leave it out of quota and credit moves. Pin, unpin (route "
+        "auto) or change a pinned goal only when the operator asks."
     )
     return "\n".join(lines)
 
@@ -500,7 +501,7 @@ async def _goal_rows(
     from sqlalchemy.orm import aliased
 
     from .chat_work_stage import work_stage_labels_in_projects
-    from .goal_runtime_routing import ROUTING_KEY, operator_pinned
+    from .goal_runtime_routing import ROUTING_KEY, pinned_by, runtime_pinned
 
     goal = aliased(EntityRow, name="goal_models_goal")
     project = aliased(EntityRow, name="goal_models_project")
@@ -558,7 +559,8 @@ async def _goal_rows(
             stage_goals[label.casefold()] = stage_goals.get(label.casefold(), 0) + 1
         state = (payload.get("metadata") or {}).get(ROUTING_KEY) or {}
         pinned = bool(state.get("released"))
-        locked = operator_pinned(state)
+        locked = runtime_pinned(state)
+        by = pinned_by(state)
         counts["pinned"] += pinned
         runtime = _session_runtime(payload)
         route = _target(saved_policy, label)
@@ -600,6 +602,7 @@ async def _goal_rows(
                 "when": when,
                 "pinned": pinned,
                 "locked": locked,
+                "pinned_by": by,
                 "routing_status": state.get("status"),
             }
         )

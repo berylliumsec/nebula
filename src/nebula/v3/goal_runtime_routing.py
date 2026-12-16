@@ -938,37 +938,50 @@ async def _goal_for(store: NebulaStore, session: ChatSession) -> ChatGoal | None
         return None
 
 
-OPERATOR_PIN_REFUSAL = (
-    "The operator pinned this goal's runtime in Settings → Automation → Goal "
-    "models, so only the operator can change its model, effort or subagent "
-    "runtime, or unpin it there."
+PIN_REFUSAL = (
+    "This goal is pinned to its runtime in Settings → Automation → Goal models, "
+    "so quota and credit moves leave its model, effort and subagent runtime "
+    "alone. Only when the operator asks: unpin it with "
+    "nebula.supervisor.route_goal_runtime route auto, change it, then pin it "
+    "again with route release."
 )
 
 
-def operator_pinned(state: Mapping[str, Any] | None) -> bool:
-    """Whether the operator pinned this goal's runtime (Goal models → Pin).
+def runtime_pinned(state: Mapping[str, Any] | None) -> bool:
+    """Whether the goal is pinned to its runtime (Goal models → Pin).
 
-    An operator pin is a lock: Butler, Goal models routing and harness failover
-    leave the goal's main and subagent runtime and efforts as they are. Butler's
-    own release and a hand move are pins, not locks. A pin saved before
-    ``released_by`` existed is the operator's when its newest release event is.
+    The operator pins with Pin in Goal models; Butler pins with the route tool's
+    ``release`` when the operator asks. A pinned goal keeps its main and
+    subagent runtime and efforts: Butler's settings changes, Goal models
+    routing, harness failover and goal handoff leave it alone until it is
+    unpinned (route ``auto``). A hand move off the stage's models
+    (``release_kind: "hand"``) is not a pin: routing waits, Butler may move it.
     """
 
-    if not isinstance(state, Mapping) or state.get("released") is not True:
-        return False
-    if state.get("release_kind") != "operator":
-        return False
+    return (
+        isinstance(state, Mapping)
+        and state.get("released") is True
+        and state.get("release_kind") in {"operator", "butler"}
+    )
+
+
+def pinned_by(state: Mapping[str, Any] | None) -> str | None:
+    """``operator`` or ``butler`` for a pinned goal, else ``None``."""
+
+    if not runtime_pinned(state):
+        return None
+    assert state is not None
     by = state.get("released_by")
-    if by is not None:
-        return by == "operator"
+    if by in {"operator", "butler"}:
+        return by
     for event in reversed(state.get("events") or []):
         if isinstance(event, Mapping) and event.get("action") == "released":
-            return event.get("actor") == "operator"
-    return False
+            return "operator" if event.get("actor") == "operator" else "butler"
+    return "operator"
 
 
 def runtime_locked(session: ChatSession) -> bool:
-    return operator_pinned(session.metadata.get(ROUTING_KEY))
+    return runtime_pinned(session.metadata.get(ROUTING_KEY))
 
 
 def _routable(session: ChatSession) -> bool:
@@ -1360,8 +1373,9 @@ async def route_goal_runtime(
             + ", ".join(item.name for item in policy.routes)
         )
     state = dict(session.metadata.get(ROUTING_KEY) or {})
-    if actor != "operator" and operator_pinned(state):
-        raise RoutingRefused(OPERATOR_PIN_REFUSAL)
+    if route not in {"auto", "release"} and runtime_pinned(state):
+        # Pinned: unpin (auto) first; release just re-pins where it is.
+        raise RoutingRefused(PIN_REFUSAL)
     current, pending = await effective_config(store, session)
     signature = config_signature(current)
     if pending == "needs_review":
@@ -1372,8 +1386,7 @@ async def route_goal_runtime(
         if dry_run:
             return {"dry_run": True, "outcome": "release", "runtime": signature}
 
-        # Only the operator's own pin locks the runtime; Butler's release is
-        # recorded as Butler's, so it neither locks nor reads as the operator's.
+        # The operator pins in Goal models; Butler pins when the operator asks.
         kind = "operator" if actor == "operator" else "butler"
 
         def release(updated: dict[str, Any]) -> dict[str, Any]:
@@ -1670,7 +1683,11 @@ _TOOL_INPUT: dict[str, Any] = {
             "type": "string",
             "minLength": 1,
             "maxLength": 64,
-            "description": "A route name from the policy, auto, or release.",
+            "description": (
+                "A route name from the policy; release pins the goal to its "
+                "current runtime (use when the operator asks to pin it); auto "
+                "unpins it so routing and quota moves apply again."
+            ),
         },
         "reason": {"type": "string", "minLength": 1, "maxLength": 500},
         "dry_run": {"type": "boolean", "default": False},

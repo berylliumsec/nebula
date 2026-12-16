@@ -880,7 +880,7 @@ _RUNTIME_SETTINGS = frozenset(
         "subagent_model",
     }
 )
-# What an operator pin (Settings → Goal models → Pin) locks on a goal chat.
+# What a pin (Goal models → Pin, or Butler's route release) keeps on a goal chat.
 _LOCKED_RUNTIME_SETTINGS = _RUNTIME_SETTINGS | {
     "reasoning_effort",
     "harness_service_tier",
@@ -1627,13 +1627,13 @@ class ControlAssistantWork:
         patch = ChatAssistantConfigPatch.model_validate(arguments.get("settings"))
         current = await chat_assistant_config(self.store, session)
         chosen = patch.model_dump(exclude_unset=True, mode="json")
-        from .goal_runtime_routing import OPERATOR_PIN_REFUSAL, runtime_locked
+        from .goal_runtime_routing import PIN_REFUSAL, runtime_locked
 
         if runtime_locked(session) and any(
             chosen[key] != current.get(key)
             for key in _LOCKED_RUNTIME_SETTINGS & chosen.keys()
         ):
-            raise ValueError(OPERATOR_PIN_REFUSAL)
+            raise ValueError(PIN_REFUSAL)
         from .butler_goal_models import applied_policy
 
         if (
