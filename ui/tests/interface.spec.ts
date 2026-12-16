@@ -2293,6 +2293,36 @@ test("phone shell Butler thread keeps its heading and actions legible", async ({
   await expect(heading).toBeVisible();
 });
 
+test("Butler Needs you request wraps long unbroken text inside its card", async ({page}) => {
+  const longPath = `/srv/lab/research/${"very_long_segment_without_breaks_".repeat(6)}artifacts/hardware/device_attached.json`;
+  const longToken = "adapter_".repeat(24);
+  await page.route("**/api/v1/butler/threads", route => route.fulfill({json: {items: []}}));
+  await page.route("**/api/v1/butler/board*", route => route.fulfill({json: {
+    counts: {active: 0, idle: 0, completed: 0}, items: [], truncated: false,
+    operator_actions: [{
+      id: "w-long", project: {id: "scratch-project", name: `Scratch ${longToken}`}, title: "Needs you: Plug in device", typed: true,
+      action: "plug_in_device", action_label: "Plug in device", device_or_host: `bench host: ${longToken}`,
+      reason: `Validation needs ${longToken} cabled to a bench peer at ${longPath}.`, urgency: "normal", status: "open",
+      goal: {session_id: "scratch-goal", title: `Goal ${longToken}`, status: "blocked"}, evidence: [],
+      check: {kind: "path_exists", params: {path: longPath}},
+      last_check: {passed: false, detail: `${longPath} does not exist`, checked_at: entity.updated_at},
+      created_at: entity.updated_at,
+    }],
+  }}));
+  await page.goto("/butler?project=scratch-project&tab=board");
+  const panel = page.getByRole("region", {name: "Needs you"});
+  await expect(panel.getByText(/Auto-check path_exists: not yet/)).toBeVisible();
+  const card = await panel.boundingBox();
+  expect(card).not.toBeNull();
+  expect(card!.x + card!.width).toBeLessThanOrEqual(page.viewportSize()!.width + 1);
+  const escaped = await panel.evaluate((section) => {
+    const right = section.getBoundingClientRect().right;
+    return [...section.querySelectorAll("li *")].filter((node) => node.getBoundingClientRect().right > right + 1).map((node) => node.textContent?.slice(0, 40));
+  });
+  expect(escaped).toEqual([]);
+  expect(await panel.evaluate(node => node.scrollWidth <= node.clientWidth + 1)).toBe(true);
+});
+
 test("hidden terminal views stop emitting resize frames", async ({ page }, testInfo) => {
   test.skip(testInfo.project.name === "narrow", "The persistent terminal is intentionally unavailable in the mobile companion.");
   await openWorkspace(page, "/", "Workbench");

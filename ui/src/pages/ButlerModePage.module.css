@@ -1061,7 +1061,7 @@
 .muted { color: var(--muted); font-size: var(--type-secondary); }
 .empty { margin: 4px 8px; color: var(--muted); font-size: var(--type-secondary); line-height: var(--leading-ui); }
 .note { margin: 0; color: var(--muted-strong); font-size: var(--type-secondary); }
-.error { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin: 8px 16px; padding: 8px 12px; border-radius: var(--radius-control); background: var(--red-muted); color: var(--text); font-size: var(--type-secondary); }
+.error { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin: 8px 16px; padding: 8px 12px; border-radius: var(--radius-control); background: var(--red-muted); color: var(--text); font-size: var(--type-secondary); overflow-wrap: anywhere; }
 .error > span { flex: 1 1 200px; }
 .errorText { color: var(--red); font-size: var(--type-secondary); }
 
@@ -1376,6 +1376,7 @@ a.sheetRow { text-decoration: none; }
   margin: 0;
   color: var(--text);
   font-size: var(--type-secondary);
+  overflow-wrap: anywhere;
 }
 
 .resumeStatus[data-failed="true"] { color: var(--orange); }
@@ -1424,6 +1425,7 @@ a.sheetRow { text-decoration: none; }
   border-left: 3px solid var(--orange);
   border-radius: var(--radius-control);
   background: var(--surface-raised);
+  min-width: 0;
 }
 
 .operatorActionsHead {
@@ -1440,6 +1442,7 @@ a.sheetRow { text-decoration: none; }
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
   padding: 8px 0;
   border-top: 1px solid var(--border-soft);
 }
@@ -1466,6 +1469,9 @@ a.sheetRow { text-decoration: none; }
   font-size: var(--type-meta);
 }
 
+/* Long unbroken paths, hosts and names wrap inside the card instead of running past its edge. */
+.operatorActionTitle > *,
+.operatorActionMeta > * { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 .operatorActionMeta [data-check="passes"] { color: var(--text); }
 .operatorActionButtons { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 
