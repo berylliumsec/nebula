@@ -2297,6 +2297,7 @@ def create_execution_kernel(
         stream_journal=stream_journal,
     )
     provider_chat.runtime_switcher.harness_runtime = harness_runtime
+    harness_runtime.tool_index = provider_chat._tool_index
     provider_chat.butler_memory = butler_memory_service
     # Set when the lifespan startup below has finished. Restoring a large
     # project starts its queued, goal and subagent turns during startup; those

@@ -47,7 +47,6 @@ from .mcp_gateway import MAX_MCP_MESSAGE_BYTES, MCP_PROTOCOL_VERSION
 from .mcp_scope import mcp_metadata_is_visible
 from .redaction import redact_text_strict
 from .storage import NebulaStore
-from .tool_results import MCP_RESULT_NOTE
 
 # A frozen Core relaunch may need one-file extraction and platform verification.
 GATEWAY_STARTUP_TIMEOUT_SECONDS = 30.0
@@ -1097,8 +1096,8 @@ async def build_mcp_tool_plugins(
                         and profile.capabilities.instructions
                         else ""
                     )
-                    + "\n"
-                    + MCP_RESULT_NOTE
+                    # The chat's tool instructions explain result receipts
+                    # once; repeating them here cost every MCP tool tokens.
                 )[:10_000],
                 input_schema=schema,
                 output_schema={"type": "object", "additionalProperties": True},

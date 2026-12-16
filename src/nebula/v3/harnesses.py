@@ -144,6 +144,13 @@ from .chat_subagents import (
 from .chat_agent_messages import AgentMessageService
 from .goal_coordination import coordination_enabled
 from .harness_idle_goals import GOAL_IDLE_READ_TOOLS, status_read_events_only
+from .harness_tool_deferral import (
+    RECEIPT_GUIDANCE,
+    core_tool_deferred,
+    model_facing_gateway_result,
+    receipt_tool_call_id,
+    runtime_tool_deferred,
+)
 from .harness_tool_routing import (
     NATIVE_DENIAL_HINT,
     ROUTED_INSTRUCTIONS,
@@ -264,7 +271,6 @@ from .mcp import (
     resolve_mcp_profiles,
 )
 from .tool_results import (
-    MCP_RESULT_NOTE,
     ToolOutputService,
     ToolResultReceipt,
     WorkspaceOutputService,
@@ -1309,7 +1315,12 @@ def _harness_developer_instructions(
             if native_workspace
             else "The process cwd is private scratch, not the project workspace. Project operations use the supplied Nebula tools; their project root is cwd '.'. "
         )
-        + (f"Available Nebula tools: {tool_names}. " if tool_names else "")
+        + (
+            f"Available Nebula tools: {tool_names}. "
+            + ("" if nebula_routed_session(session) else RECEIPT_GUIDANCE)
+            if tool_names
+            else ""
+        )
         + (
             "Nebula command tools (run_command, process_io) are not available in this session "
             "because the project's command runtime is unavailable; do not look for or retry them. "
@@ -10046,6 +10057,10 @@ class HarnessRuntimeService:
     # turns and missions started while a worker is still activating wait for
     # it, so restored work cannot starve that startup. None: no gate.
     startup_complete: asyncio.Event | None = None
+    # Set by the execution kernel to the provider chat's tool-index accessor,
+    # so harness catalog searches rank with the same local embedding index.
+    # None: keyword ranking only.
+    tool_index: Callable[[], Any] | None = None
 
     def __init__(
         self,
@@ -18373,8 +18388,13 @@ class HarnessRuntimeService:
             allowed = (
                 await self.store.get(ChatTurn, turn.chat_turn_id)
             ).request_snapshot.get("allowed_tool_names")
+            catalog = "tool_catalog.call" in core.specs
             for name, spec in sorted(core.specs.items()):
-                if name in existing_names or spec.source_id:
+                if (
+                    name in existing_names
+                    or spec.source_id
+                    or (catalog and core_tool_deferred(name))
+                ):
                     continue
                 always = {
                     "tool_catalog.search",
@@ -18435,6 +18455,12 @@ class HarnessRuntimeService:
                 stem = re.sub(r"[^a-zA-Z0-9_.-]+", "_", actual_name).strip("_.-")
                 gateway_name = f"runtime_{digest}_{(stem or 'tool')[:80]}"
                 oci_mapping[gateway_name] = actual_name
+                if (
+                    core is not None
+                    and "tool_catalog.call" in core.specs
+                    and runtime_tool_deferred(actual_name)
+                ):
+                    continue
                 foreground_limit_ms = _foreground_timeout_limit_ms(spec, harness_kind)
                 foreground_note = (
                     f" Foreground runs stop after {foreground_limit_ms // 60_000} "
@@ -18448,14 +18474,7 @@ class HarnessRuntimeService:
                         "name": gateway_name,
                         "description": (
                             f"{spec.description}\n\nNebula command-runtime capability "
-                            f"{actual_name}. "
-                            + "Raw stdout/stderr are captured as immutable artifacts. The "
-                            "result is a nebula.tool-result/v2 receipt. Use its "
-                            "redacted output_preview when present; a partial one shows "
-                            "only the head and tail, so read its omitted lines with "
-                            "tool_output.read. Otherwise inspect with "
-                            "tool_output.search or tool_output.read. Nebula supplies "
-                            "idempotency internally; never add idempotency_key or _meta."
+                            f"{actual_name}. Never add idempotency_key or _meta."
                             + foreground_note
                         )[:10_000],
                         "inputSchema": _gateway_oci_input_schema(spec),
@@ -18506,8 +18525,6 @@ class HarnessRuntimeService:
                                 and profile.capabilities.instructions
                                 else ""
                             )
-                            + "\n\n"
-                            + MCP_RESULT_NOTE
                         )[:10_000],
                         "inputSchema": tool.input_schema,
                         "annotations": {
@@ -19194,6 +19211,28 @@ class HarnessRuntimeService:
                 "structuredContent": value,
                 "isError": False,
             }
+        target = arguments.get("name") if name == "tool_catalog.call" else None
+        runtime_gateway_names = {
+            v: k for k, v in self._gateway_oci_tool_maps.get(session.id, {}).items()
+        }
+        if (
+            target in runtime_gateway_names
+            and runtime_tool_deferred(target)
+            and isinstance(arguments.get("arguments"), dict)
+        ):
+            allowed = (
+                (
+                    await self.store.get(ChatTurn, turn.chat_turn_id)
+                ).request_snapshot.get("allowed_tool_names")
+                if turn.chat_turn_id
+                else None
+            )
+            if allowed is not None and target not in allowed:
+                raise ToolNotPermitted(
+                    "this catalog tool was not assigned to the child",
+                    rule="harness.child_tools",
+                )
+            name, arguments = runtime_gateway_names[target], arguments["arguments"]
         core = await self._core_tool_components(session, turn)
         if (
             core is not None
@@ -21559,7 +21598,9 @@ class HarnessRuntimeService:
                 if len(matches) != 1:
                     raise HarnessConfigurationError("Unknown or ambiguous gateway tool")
                 name = matches[0]
-            return await self._gateway_call(session, name, arguments)
+            return model_facing_gateway_result(
+                await self._gateway_call(session, name, arguments)
+            )
 
         gateway = McpGatewaySession(
             list_tools=gateway_catalog,
@@ -22487,13 +22528,21 @@ class HarnessRuntimeService:
             event = event.model_copy(update={"item_kind": "subagent"})
         if event.server_id == "nebula":
             receipt = _find_tool_receipt(event.payload)
-            if receipt is None:
+            call_id = (
+                receipt.tool_call_id if receipt else receipt_tool_call_id(event.payload)
+            )
+            if call_id is None:
                 return event
             try:
-                gateway_call = await self.store.get(ToolCall, receipt.tool_call_id)
+                gateway_call = await self.store.get(ToolCall, call_id)
+                # A compact echo names the call; its stored receipt is complete.
+                receipt = receipt or ToolResultReceipt.model_validate(
+                    gateway_call.result
+                )
             except (
-                NotFoundError
-            ):  # diagnostic-expected: stale tool receipts are ignored safely
+                NotFoundError,
+                ValueError,
+            ):  # diagnostic-expected: stale or foreign receipts are ignored safely
                 return event
             payload = {
                 **event.payload,
