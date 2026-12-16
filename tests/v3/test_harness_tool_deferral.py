@@ -150,10 +150,54 @@ def test_catalog_search_ranks_the_intended_tool_first(query, expected):
 def test_search_description_names_every_deferred_tool():
     specs = _deferred_specs()
     directory = catalog_directory(specs)
-    entries = dict(json.loads(directory[directory.index("[[") :]))
+    (group,) = json.loads(directory[directory.index("[{") :])
+    entries = dict(group["tools"])
     assert set(entries) == set(specs)
     assert entries["model.transact"].startswith("Submit application-model objects")
     assert all(len(purpose) <= 120 for purpose in entries.values())
+
+
+def test_a_large_source_is_one_line_and_searchable_by_id():
+    from nebula.v3.tool_catalog import (
+        CatalogReceipt,
+        MAX_LISTED_TOOLS_PER_SOURCE,
+        catalog_instructions,
+    )
+
+    big = {
+        f"mcp_gh_{n}": ToolSpec(
+            name=f"mcp_gh_{n}",
+            description=f"GitHub operation number {n}: list repository items.",
+            input_schema={"type": "object"},
+            output_schema={"type": "object"},
+            risk_class=RiskClass.PASSIVE,
+            source_id="mcp:github",
+            display_name=f"GitHub · op {n}",
+        )
+        for n in range(MAX_LISTED_TOOLS_PER_SOURCE + 28)
+    }
+    big["mcp_gh_7"] = big["mcp_gh_7"].model_copy(
+        update={"description": "Create a pull request review comment."}
+    )
+    specs = {**_deferred_specs(), **big}
+    listed = catalog_directory(specs)
+    provider = catalog_instructions(
+        CatalogReceipt(deferred=sorted(specs)).model_dump(), specs
+    )
+    for text in (listed, provider):
+        assert '"source":"GitHub","id":"mcp:github","tool_count":40' in text
+        assert "mcp_gh_3" not in text
+        assert "model.transact" in text  # small sources stay listed
+    # 40 tools cost one line, not 40.
+    assert len(listed) < len(catalog_directory(_deferred_specs())) + 120
+
+    broker = ToolCatalogBroker(specs)
+    found = broker._search(
+        {"query": "pull request review comment", "source": "mcp:github"}
+    )
+    assert found["matches"][0]["name"] == "mcp_gh_7"
+    assert found["total_on_demand_tools"] == 40
+    assert {m["name"] for m in found["matches"]} <= set(big)
 
 
 class _RankingIndex:

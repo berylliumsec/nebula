@@ -25,7 +25,7 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
-from .tool_catalog import DEFERRED_CORE_TOOLS
+from .tool_catalog import DEFERRED_CORE_TOOLS, tool_directory
 from .tool_results import (
     TOOL_RESULT_SCHEMA,
     compact_model_receipt,
@@ -124,22 +124,25 @@ def receipt_tool_call_id(value: Any, *, depth: int = 0) -> str | None:
     return None
 
 
-def catalog_directory(deferred: Mapping[str, Any], *, purpose_chars: int = 120) -> str:
-    """``tool_catalog.search`` description text naming every deferred tool."""
+def catalog_directory(deferred: Mapping[str, Any]) -> str:
+    """``tool_catalog.search`` description text: the shared tool directory.
+
+    It is the same directory provider chats get each turn; a large source is
+    one line with its tool count, searched with its id.
+    """
 
     if not deferred:
         return ""
-    entries = []
-    for name in sorted(deferred):
-        description = " ".join(str(getattr(deferred[name], "description", "")).split())
-        first = description.split(". ")[0].rstrip(".")
-        if len(first) > purpose_chars:
-            first = first[: purpose_chars - 1].rstrip() + "…"
-        entries.append([name, first])
     return (
         " Tools available on demand (load by name with tool_catalog.load, then "
-        "call with tool_catalog.call; no search needed when the name fits): "
-        + json.dumps(entries, ensure_ascii=False, separators=(",", ":"))
+        "call with tool_catalog.call; no search needed when the name fits; a "
+        "source shown with only a tool_count is searched with its id as "
+        "source): "
+        + json.dumps(
+            tool_directory(deferred, deferred),
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
     )
 
 

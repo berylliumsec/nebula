@@ -330,7 +330,7 @@ def test_catalog_directory_uses_source_purpose_and_keeps_missing_purpose_empty()
     assert "input_schema" not in text
 
 
-def test_large_directory_keeps_every_name_without_repeating_full_schemas():
+def test_large_source_is_counted_not_listed_in_the_directory():
     specs = {}
     for index in range(109):
         name = f"mcp.synthetic.tool_{index:03d}"
@@ -358,9 +358,12 @@ def test_large_directory_keeps_every_name_without_repeating_full_schemas():
         ]
     )
 
-    assert all(name in directory for name in specs)
+    # A large source is one line with its tool count; its tools are found
+    # with tool_catalog.search filtered to the source.
+    assert '"tool_count":109' in directory
+    assert not any(name in directory for name in specs)
     assert "input_schema" not in directory
-    assert len(directory) < len(full) / 10
+    assert len(directory) < 600  # about the same for 109 tools as for 13
 
 
 def test_picked_sources_lists_ranked_servers_then_the_owners_of_picks():
