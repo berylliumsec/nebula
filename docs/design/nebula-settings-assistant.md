@@ -1427,6 +1427,27 @@ AGENTS.md templates can be created through `nebula.data.create_starter_files` an
 are verified without overwriting existing entries. Registering a hook program
 remains an explicit choice in the lifecycle-hooks guide.
 
+### Importing scope from a program brief
+
+Settings › Project policy › Network scope has **Import from document**. The
+operator chooses a bug bounty brief, program policy, SOW or rules of engagement
+(PDF, DOCX, XLSX, CSV, text, HTML or JSON, up to 20 MB), picks a local or
+permitted runtime with strict structured output or a Codex harness, and Core
+extracts domains, CIDRs and URLs as untrusted proposals. A Local only project
+offers only local runtimes; a permitted cloud runtime needs a per-import
+confirmation. The review groups proposals: **Add to allowed targets** (checked
+by default, each one can be unticked), **Out of scope** and **Needs your
+decision**. Network scope is an allowlist with no exclusion list, so out-of-scope
+targets are shown as warnings only and are not enforced; an allowed wildcard or
+range that covers one carries a warning that applying it also authorizes that
+target. Apply adds only the checked targets to the saved scope's domains, CIDRs
+and URLs; ports, the time window and other settings stay unchanged. The form then
+shows Core's saved scope. Unsaved Network scope edits are confirmed before the
+import replaces them, and an apply refused because the scope changed elsewhere
+reloads the scope and keeps the review for a second apply. The assistant can open
+this control (`settings.network-scope`) but does not upload, review or apply an
+import; it never reports an import as saved.
+
 ### Fixed runtime setup and observed egress
 
 Use `nebula.data.system` with `setup_status` or `automation_runtime` for bounded

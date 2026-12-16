@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { Save, ShieldCheck, TerminalSquare } from "lucide-react";
+import { FileUp, Save, ShieldCheck, TerminalSquare } from "lucide-react";
 import type { AutomationProjectPolicy, EngagementScopePolicy, NotebookRun, ScopeToolCandidate, TypeSafeIntegration, VpnProfile, WebSearchRuntime } from "../api/types";
 import { ApiError } from "../api/client";
 import { readWhenProjectReady } from "../api/projectRuntime";
@@ -11,6 +11,7 @@ import { useConfirmation } from "./DialogSystem";
 import { TYPESAFE_CHANGED_EVENT } from "./TypeSafeIntegrationSettings";
 import { WEB_SEARCH_CHANGED_EVENT, runtimeHealth } from "./WebSearchRuntimeSettings";
 import {RUNTIME_SETTINGS_CHANGED_EVENT} from "../api/runtimeSettingsEvents";
+import { ScopeImportDialog } from "./ScopeImportDialog";
 
 function lines(value: string): string[] {
   return [...new Set(value.split(/[\n,]+/).map((item) => item.trim()).filter(Boolean))];
@@ -88,7 +89,8 @@ export function typesafeUsable(status: TypeSafeIntegration | undefined): boolean
 
 export function EngagementPolicySettings() {
   const confirm = useConfirmation();
-  const { api, coreState, engagement, previewMode } = useWorkspace();
+  const { api, coreState, engagement, previewMode, providers, harnesses } = useWorkspace();
+  const [scopeImportOpen, setScopeImportOpen] = useState(false);
   const [scope, setScope] = useState<EngagementScopePolicy>();
   const [policy, setPolicy] = useState<AutomationProjectPolicy>();
   const [allowedCidrs, setAllowedCidrs] = useState("");
@@ -167,6 +169,7 @@ export function EngagementPolicySettings() {
     loadAbort.current = controller;
     setPolicy(undefined);
     setScope(undefined);
+    setScopeImportOpen(false);
     setSaving(undefined);
     setError(undefined);
     setConflictingNotebookRuns([]);
@@ -388,6 +391,44 @@ export function EngagementPolicySettings() {
     } finally { if (revision === loadRevision.current) setSaving(undefined); }
   };
 
+  /** Whether the Network scope form holds edits that are not saved in Core. */
+  const scopeFormDirty = () => Boolean(scope) && (
+    allowedCidrs !== scope!.allowedCidrs.join("\n")
+    || allowedDomains !== scope!.allowedDomains.join("\n")
+    || allowedUrls !== scope!.allowedUrls.join("\n")
+    || allowedPorts !== formatAllowedPorts(scope!.allowedPorts)
+    || allowAllTargets !== scope!.allowAllTargets
+    || bypassPermissions !== (scope!.bypassPermissions === true)
+    || notBefore !== inputDate(scope!.notBefore)
+    || notAfter !== inputDate(scope!.notAfter)
+    || prohibitedActions !== scope!.prohibitedActions.join("\n")
+    || localOnly !== scope!.localOnly
+    || toolSuggestions !== scope!.toolSuggestions
+    || webSearch !== scope!.webSearch
+    || webSearchDisclosesScope !== scope!.webSearchDisclosesScope
+    || alwaysLoadedTools.join("\n") !== scope!.alwaysLoadedTools.join("\n")
+    || maxConcurrency !== String(scope!.maxConcurrency)
+  );
+
+  // Import applies to the saved scope and then reloads the form from Core, so
+  // unsaved edits would be replaced; the operator decides before that happens.
+  const openScopeImport = async () => {
+    if (!scope || !policyReady || saving || previewMode) return;
+    if (scopeFormDirty()) {
+      const revision = loadRevision.current;
+      const approved = await confirm({
+        title: "Discard unsaved scope edits?",
+        message: <>Imported targets are added to the saved Network scope, and this form then shows the saved result. Save your edits first to keep them.</>,
+        confirmLabel: "Discard and import",
+        tone: "danger",
+      });
+      if (!approved || revision !== loadRevision.current) return;
+      applyScope(scope);
+    }
+    setValidationError(undefined);
+    setScopeImportOpen(true);
+  };
+
   return <section className="settings-section" id="engagement-policy-settings" data-guide="project-policy">
     <div className="section-heading"><div><h2>Project execution policy</h2><p>Freeze the scope, approval behavior, and whole-project network boundary used by new agent sessions.</p></div><ShieldCheck size={20} /></div>
     {Boolean(error) && <DiagnosticErrorNotice error={error} fallback="The project policy could not be updated." compact />}
@@ -419,6 +460,7 @@ export function EngagementPolicySettings() {
             <label className="provider-consent"><input type="radio" name="project-authorization-mode" checked={bypassPermissions} onChange={() => { setAllowAllTargets(true); setBypassPermissions(true); }} /><span><strong>Allow all</strong><small>Bypass Nebula permission checks for enabled tools. Operating-system and Mercury controls remain.</small></span></label>
           </div>
           {allowAllTargets && <InlineValidationNotice message="Saved destination and port entries return when Bounded mode is selected." />}
+          <button className="button secondary scope-import-trigger" type="button" title="Extract targets from a bug bounty brief, SOW or rules of engagement, then review them before they are added" onClick={() => void openScopeImport()}><FileUp size={14} aria-hidden="true" /> Import from document</button>
           <label>Allowed domains<textarea rows={4} value={allowedDomains} placeholder="example.com\nhttps://www.example.org" disabled={allowAllTargets} onChange={(event) => setAllowedDomains(event.target.value)} /><small>Hostnames and root HTTP(S) URLs are equivalent here. Paths belong in URL-only scope.</small></label>
           <label>Allowed CIDRs<textarea rows={4} value={allowedCidrs} placeholder="203.0.113.0/24" disabled={allowAllTargets} onChange={(event) => setAllowedCidrs(event.target.value)} /></label>
           <label>Allowed TCP ports<input value={allowedPorts} placeholder="80, 443, 8000-8100" disabled={allowAllTargets} onChange={(event) => setAllowedPorts(event.target.value)} /></label>
@@ -445,5 +487,19 @@ export function EngagementPolicySettings() {
         </fieldset>
       </form>
     </div>
+    {scopeImportOpen && api && engagement && scope && <ScopeImportDialog
+      api={api}
+      engagementId={engagement.id}
+      scope={scope}
+      providers={providers}
+      harnesses={harnesses}
+      onApplied={(next, count) => {
+        if (next.engagementId !== engagement.id) return;
+        applyScope(next);
+        announceSettingsSaved(`Added ${count} imported target${count === 1 ? "" : "s"} to Network scope.`);
+      }}
+      onScopeRefreshed={(next) => { if (next.engagementId === engagement.id) applyScope(next); }}
+      onClose={() => setScopeImportOpen(false)}
+    />}
   </section>;
 }
