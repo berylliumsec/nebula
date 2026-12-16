@@ -20,11 +20,13 @@ import pytest
 import nebula.v3.chat as chat_module
 from nebula.v3.chat import ChatCompletionRequest, ChatService
 from nebula.v3.context import (
+    GOAL_CONTEXT_TARGET_TOKENS,
     calibrated_estimate,
     estimate_allowance,
     estimate_messages,
     estimate_model_request,
     estimate_tool_definitions,
+    goal_context_limits,
     resolve_context_limits,
     updated_calibration,
 )
@@ -952,6 +954,98 @@ async def test_general_followup_recovers_source_sentence_omitted_by_compactor(tm
             for excerpt in excerpts
         )
         assert constraint not in request.instructions
+    finally:
+        await service.shutdown()
+
+
+def test_goal_limits_cap_only_the_target_of_a_long_window():
+    """A goal compacts at a fixed size; the window and output stay the model's."""
+
+    long = _profile(local=True)
+    long.metadata["model_descriptors"] = [
+        {"id": "model-a", "context_window": 1_000_000, "max_output_tokens": 32_000}
+    ]
+    limits = resolve_context_limits(long, model="model-a")
+    assert limits.target_input_tokens > GOAL_CONTEXT_TARGET_TOKENS
+    capped = goal_context_limits(limits)
+    assert capped.target_input_tokens == GOAL_CONTEXT_TARGET_TOKENS
+    assert capped.input_capacity == limits.input_capacity
+    assert capped.max_output_tokens == limits.max_output_tokens
+    assert capped.compacted_input_target == limits.compacted_input_target
+
+    short = _profile(local=True)
+    short.metadata["model_descriptors"] = [
+        {"id": "model-a", "context_window": 128_000, "max_output_tokens": 8_000}
+    ]
+    small = resolve_context_limits(short, model="model-a")
+    assert goal_context_limits(small) == small
+
+
+async def test_a_goal_conversation_compacts_at_the_goal_target(tmp_path):
+    """On a long-window model a goal compacts at the goal target, a chat does not.
+
+    The same conversation, well under the model's own target but over the
+    goal's, goes whole as a chat and compacted as a goal, which then sends
+    about the goal target or less.
+    """
+
+    # Check-ins of about 17k tokens each (a message holds at most 100k
+    # characters): about 170k tokens before the current one.
+    bulletin = " ".join(f"bulletin-word-{index}" for index in range(4_000))
+    history: list[str] = []
+    for turn in range(1, 11):
+        history += [f"Check-in {turn}. {bulletin}", f"Step {turn} done."]
+    profile = _profile(local=True)
+    profile.metadata["model_descriptors"] = [
+        {"id": "model-a", "context_window": 1_000_000, "max_output_tokens": 32_000}
+    ]
+    _, service, session, profile, provider = await _chat(
+        tmp_path,
+        lambda provider_id: ReportingProvider(provider_id),
+        history=history,
+        profile=profile,
+    )
+    stored = await service._session_messages(session)
+    messages = [
+        chat_module.ChatRequestMessage(
+            role=ChatRole.USER if index % 2 == 0 else ChatRole.ASSISTANT,
+            content=text,
+        )
+        for index, text in enumerate([*history, "Continue the goal."])
+    ]
+    full = estimate_messages(
+        [ModelMessage(role=item.role, content=item.content) for item in messages],
+        "Be useful.",
+    )
+    assert GOAL_CONTEXT_TARGET_TOKENS < full < 300_000
+
+    async def sent(*, goal_history: bool):
+        result, _, _, snapshot, _ = await service._model_context(
+            requested_output_tokens=None,
+            profile=profile,
+            provider=provider,
+            model="model-a",
+            messages=messages,
+            stored_messages=stored,
+            session=session,
+            instructions="Be useful.",
+            goal_history=goal_history,
+        )
+        return result, snapshot
+
+    try:
+        as_chat, snapshot = await sent(goal_history=False)
+        assert snapshot is None
+        assert [item.content for item in as_chat] == [*history, "Continue the goal."]
+
+        as_goal, snapshot = await sent(goal_history=True)
+        assert snapshot is not None and snapshot.memory is not None
+        assert len(as_goal) < len(messages)
+        sent_tokens = estimate_messages(
+            [ModelMessage(role=item.role, content=item.content) for item in as_goal],
+            "Be useful.",
+        )
+        assert sent_tokens <= GOAL_CONTEXT_TARGET_TOKENS
     finally:
         await service.shutdown()
 
