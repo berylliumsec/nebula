@@ -854,6 +854,23 @@ automatic. The operator can also ask Butler to pin or unpin a goal; Butler
 uses its route tool (`release`, `auto`). The list labels a pinned goal
 "Pinned by you" or "Pinned by Butler" with Unpin; a goal moved off its model
 by hand reads "Pinned" and offers Pin.
+Each row also has two subagent tiers. Bulk (`subagents`, the single
+subagent runtime rows saved before tiers keep) runs routine delegated work;
+deep (`deep_subagents`) runs reasoning-heavy work. A goal's main agent picks
+the tier on `start_subagent` (`tier: bulk | deep`, default bulk) and never a
+model: sweeps, command runs, log and index pulls and mechanical edits go to
+bulk; proofs, root-causing, exploit reasoning, deciding between hypotheses,
+reviews and "resolve every branch" go to deep. Core reads the deep tier from
+the goal's current route when the subagent starts, so changing it moves no
+goal; a pinned goal keeps the deep tier it had when pinned. Without a deep
+tier, deep work runs on bulk and the start result says so. The bulk check-in
+(`bulk_check_in_tool_calls`, default 150, 0 off; it applies when saved,
+without a check-in) is a signal, not a limit: when a bulk-tier subagent has
+made that many tool calls since its round started or it last used
+`message_parent`, Core records `chat.subagent.bulk_check_in` in the project's
+events and monitors watching `quiet_subagent` (or stalls) wake Butler, which
+has the goal ask the subagent for what it has and restart the rest on deep.
+Nothing is stopped, paused or slowed.
 Interactive Butler can discover `butler-goal-models`, read
 `GET /api/v1/butler/goal-models`, and save rows with the current revision in
 the `PUT` body; Core readback confirms the saved rows. `{{nebula.goal_models}}`

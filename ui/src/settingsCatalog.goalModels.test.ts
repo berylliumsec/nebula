@@ -16,6 +16,13 @@ describe("Goal models discovery", () => {
     expect(settingToOpen("take me to the goal models by stage")?.id).toBe("settings.butler-goal-models");
   });
 
+  it("finds the bulk and deep subagent tiers and the bulk check-in", () => {
+    const text = settingCatalogText(settingCatalogEntry("settings.butler-goal-models")).toLowerCase();
+    for (const term of ["bulk", "deep", "subagent tier", "bulk check-in"]) expect(text).toContain(term);
+    expect(settingToOpen("open the subagent tiers setting")?.id).toBe("settings.butler-goal-models");
+    expect(settingToOpen("take me to the bulk check-in")?.id).toBe("settings.butler-goal-models");
+  });
+
   it("finds the runtime lock that stops Butler's capacity moves", () => {
     expect(settingToOpen("open the setting to stop butler moving goal")?.id).toBe("settings.butler-goal-models");
     expect(settingCatalogText(settingCatalogEntry("settings.butler-goal-models")).toLowerCase()).toContain("lock goal runtime");

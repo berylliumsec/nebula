@@ -140,6 +140,8 @@ from .chat_subagents import (
     HARNESS_WAIT_DEFAULT_SECONDS,
     HARNESS_WAIT_MAX_SECONDS,
     SUBAGENT_EFFORT_DESCRIPTION,
+    SUBAGENT_TIER_DESCRIPTION,
+    SUBAGENT_TIERS,
     SubagentService,
     harness_subagent_instructions,
     subagent_capabilities_schema,
@@ -892,9 +894,9 @@ def _gateway_subagent_tools(
             subagent_specs()["list_subagent_capabilities"].input_schema,
         ),
         "subagent.start": (
-            "Delegate one independent, multi-step task to a parallel subagent on the "
-            "runtime and model chosen for this conversation. It uses this "
-            "project's permitted tools and MCP servers, cannot see this "
+            "Delegate one independent, multi-step task to a parallel subagent on "
+            "the runtime tier you choose (bulk or deep; Core picks the model). It "
+            "uses this project's permitted tools and MCP servers, cannot see this "
             "conversation, and returns immediately with its id. Pass "
             "reasoning_effort for this task, or omit it for low where the model "
             "offers it. "
@@ -922,6 +924,11 @@ def _gateway_subagent_tools(
                         "type": "string",
                         "enum": list(REASONING_EFFORTS),
                         "description": SUBAGENT_EFFORT_DESCRIPTION,
+                    },
+                    "tier": {
+                        "type": "string",
+                        "enum": list(SUBAGENT_TIERS),
+                        "description": SUBAGENT_TIER_DESCRIPTION,
                     },
                     "capabilities": subagent_capabilities_schema(),
                 },
@@ -19485,6 +19492,7 @@ class HarnessRuntimeService:
                     context=arguments.get("context"),
                     reasoning_effort=arguments.get("reasoning_effort"),
                     capabilities=arguments.get("capabilities"),
+                    tier=arguments.get("tier"),
                 )
                 result = service.start_output(record, harness=True)
             elif name == "subagent.wait":

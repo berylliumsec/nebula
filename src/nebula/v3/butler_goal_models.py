@@ -36,6 +36,7 @@ from sqlalchemy import func, select
 
 from .database import EntityRow
 from .domain import (
+    BULK_CHECK_IN_DEFAULT,
     ButlerGoalModels,
     ButlerGlobalState,
     ChatGoal,
@@ -71,9 +72,28 @@ CYBER_LABELS = {
 }
 
 
+SUBAGENT_TIER_GUIDANCE = (
+    "Subagent tiers: a goal's main agent starts each subagent on the bulk or "
+    "the deep tier (start_subagent tier), never on a model it names. Bulk is "
+    "for sweeps, command runs, log and index pulls and mechanical edits. Deep "
+    "is for proofs, root-causing, exploit reasoning, deciding between "
+    "hypotheses, reviews and any task that says prove or resolve every "
+    "branch. When you delegate or instruct a goal, send proof, validation "
+    "and resolve-every-branch work to the deep tier. A stage with no deep "
+    "tier runs deep work on bulk: tell the operator instead of pinning a "
+    "reasoning-heavy goal to a bulk-only model. A bulk check-in (Core's "
+    "quiet_subagent event: a bulk subagent made many tool calls without a "
+    "report or message) is a signal, not a stop: have the goal ask that "
+    "subagent with message_subagent to report what it has, then start the "
+    "remaining work on the deep tier."
+)
+
+
 class GoalModelsUpdate(BaseModel):
     default: GoalModelRow | None = None
     stages: list[GoalModelRow] = Field(default_factory=list, max_length=64)
+    # Omitted keeps the saved bulk check-in; 0 turns it off.
+    bulk_check_in_tool_calls: int | None = Field(default=None, ge=0, le=100_000)
     expected_revision: int = Field(ge=0)
 
 
@@ -189,6 +209,11 @@ def policy_from_rows(
 
     def add(name: str, labels: list[str], row: GoalModelRow, main: GoalModelRuntime) -> None:
         fallback = f"{name}.fallback" if row.fallback is not None else None
+        deep = (
+            _route_subagents(row.deep_subagents)
+            if row.deep_subagents is not None
+            else None
+        )
         if fallback is not None:
             routes.append(
                 {
@@ -196,6 +221,7 @@ def policy_from_rows(
                     "stages": [],
                     "main": _route_main(row.fallback),
                     "subagents": _route_subagents(row.fallback),
+                    "deep_subagents": deep,
                 }
             )
 
@@ -205,6 +231,7 @@ def policy_from_rows(
                 "stages": stages,
                 "main": _route_main(runtime),
                 "subagents": _route_subagents(row.subagents or runtime),
+                "deep_subagents": deep,
             }
             if fallback is not None and runtime.backend == "harness":
                 route["fallback"] = fallback
@@ -254,6 +281,12 @@ async def applied_policy(store: NebulaStore) -> Any:
     _POLICY_CACHE.clear()
     _POLICY_CACHE[key] = policy
     return policy
+
+
+def bulk_check_in_threshold(models: ButlerGoalModels | None) -> int:
+    """Tool calls without a report before Core signals a bulk subagent; 0 is off."""
+
+    return models.bulk_check_in_tool_calls if models is not None else BULK_CHECK_IN_DEFAULT
 
 
 async def default_goal_runtime(store: NebulaStore) -> GoalModelRuntime | None:
@@ -324,7 +357,7 @@ async def validate_rows(
     for name, row in [("Any stage", default), *[(r.stage, r) for r in stages]]:
         if row is None:
             continue
-        for part in ("main", "subagents", "fallback"):
+        for part in ("main", "subagents", "deep_subagents", "fallback"):
             runtime = getattr(row, part)
             if runtime is not None:
                 await _validate_runtime(store, runtime, f"{name} {part}")
@@ -336,9 +369,15 @@ async def validate_rows(
             if _runtime_key(runtime) in listed:
                 raise GoalModelsError(f"{name}: {runtime.model} is listed twice")
             listed.add(_runtime_key(runtime))
-        if row.main is None and (row.subagents or row.fallback) and name != "Any stage":
+        if (
+            row.main is None
+            and (row.subagents or row.deep_subagents or row.fallback)
+            and name != "Any stage"
+        ):
             raise GoalModelsError(f"{name}: choose a main runtime before its subagents or fallback")
-    if default is not None and default.main is None and (default.subagents or default.fallback):
+    if default is not None and default.main is None and (
+        default.subagents or default.deep_subagents or default.fallback
+    ):
         raise GoalModelsError("Any stage: choose a main runtime first")
 
 
@@ -377,8 +416,17 @@ def render_rows(
             text += "".join(
                 f", or {describe_runtime(other, names)}" for other in row.alternatives
             )
-        if row.subagents is not None:
-            text += f"; subagents {describe_runtime(row.subagents, names)}"
+        bulk = (
+            describe_runtime(row.subagents, names)
+            if row.subagents is not None
+            else "as main"
+        )
+        text += f"; bulk subagents {bulk}"
+        text += (
+            f"; deep subagents {describe_runtime(row.deep_subagents, names)}"
+            if row.deep_subagents is not None
+            else "; deep subagents as bulk (no deep tier)"
+        )
         if row.fallback is not None and row.main.backend == "harness":
             text += f"; when rate-limited {describe_runtime(row.fallback, names)}"
         return text
@@ -400,6 +448,7 @@ def render_rows(
         "runtime: leave it out of quota and credit moves. Pin, unpin (route "
         "auto) or change a pinned goal only when the operator asks."
     )
+    lines.append(SUBAGENT_TIER_GUIDANCE)
     return "\n".join(lines)
 
 
@@ -667,6 +716,7 @@ async def goal_models_snapshot(
     )
     return {
         **saved,
+        "bulk_check_in_tool_calls": bulk_check_in_threshold(models),
         "revision": models.revision if models else 0,
         "saved_at": models.saved_at if models else None,
         "applied_at": models.applied_at if models else None,
@@ -690,11 +740,14 @@ async def save_goal_models(
         for row in request.stages
     ]
     await validate_rows(store, request.default, stages)
-    changes = {
+    changes: dict[str, Any] = {
         "default": request.default,
         "stages": stages,
         "saved_at": utc_now(),
     }
+    if request.bulk_check_in_tool_calls is not None:
+        # Takes effect at once: it is a signal, not routing.
+        changes["bulk_check_in_tool_calls"] = request.bulk_check_in_tool_calls
     async with store.transaction(immediate=True) as transaction:
         row = await transaction.session.get(EntityRow, GOAL_MODELS_ID)
         current = decode_stored(ButlerGoalModels, row.payload) if row else None
@@ -719,7 +772,9 @@ __all__ = [
     "GoalModelsConflict",
     "GoalModelsError",
     "GoalModelsUpdate",
+    "SUBAGENT_TIER_GUIDANCE",
     "apply_saved_goal_models",
+    "bulk_check_in_threshold",
     "applied_policy",
     "default_goal_runtime",
     "expand_goal_models",

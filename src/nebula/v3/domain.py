@@ -4148,6 +4148,7 @@ MONITOR_EVENTS = (
     "subgoals",
     "stalled",
     "needs_you",
+    "quiet_subagent",
     "replies",
 )
 MONITOR_DEFAULT_EVENTS = tuple(event for event in MONITOR_EVENTS if event != "replies")
@@ -4283,9 +4284,10 @@ class GoalModelRuntime(NebulaModel):
 class GoalModelRow(NebulaModel):
     """A Work stage label and the runtimes its goals run on.
 
-    ``main`` unset follows the default row; ``subagents`` unset runs a goal's
-    subagents on its main runtime; ``fallback`` is used while the main harness
-    is rate-limited. ``alternatives`` are further models the stage's goals may
+    ``main`` unset follows the default row; ``subagents`` is the bulk subagent
+    tier (unset runs a goal's subagents on its main runtime) and
+    ``deep_subagents`` the deep tier (unset uses the bulk tier); ``fallback``
+    is used while the main harness is rate-limited. ``alternatives`` are further models the stage's goals may
     run on: a goal on ``main`` or any alternative stays there (Butler moves
     goals between them by quota and credits), and one on none moves to ``main``.
     """
@@ -4293,8 +4295,14 @@ class GoalModelRow(NebulaModel):
     stage: str = Field(default="", max_length=120)
     main: GoalModelRuntime | None = None
     alternatives: list[GoalModelRuntime] = Field(default_factory=list, max_length=7)
+    # The bulk tier. Rows saved before tiers existed keep it as bulk.
     subagents: GoalModelRuntime | None = None
+    # The deep tier: start_subagent with tier "deep" runs here.
+    deep_subagents: GoalModelRuntime | None = None
     fallback: GoalModelRuntime | None = None
+
+
+BULK_CHECK_IN_DEFAULT = 150
 
 
 class ButlerGoalModels(Entity):
@@ -4312,6 +4320,11 @@ class ButlerGoalModels(Entity):
     applied: dict[str, Any] | None = None
     applied_revision: int | None = None
     applied_at: datetime | None = None
+    # Bulk check-in: Core signals (never stops) a bulk-tier subagent that has
+    # made this many tool calls without a report or message_parent. 0 is off.
+    bulk_check_in_tool_calls: int = Field(
+        default=BULK_CHECK_IN_DEFAULT, ge=0, le=100_000
+    )
 
 
 class ReviewerRuntime(NebulaModel):

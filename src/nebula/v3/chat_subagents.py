@@ -343,7 +343,12 @@ SUBAGENT_ROUTING_INSTRUCTIONS = """
 Subagents: start_subagent delegates one independent, multi-step task to a child
 assistant on the selected child runtime and, by default, the same tools; it returns immediately and runs in
 parallel. Give it a complete, self-contained task. Do not delegate single
-lookups. Choose reasoning_effort on start_subagent for each task: high for
+lookups. Choose tier on start_subagent for each task; Core picks the model.
+bulk (the default) is for sweeps, command runs, log and index pulls and
+mechanical edits. deep is for proofs, root-causing, exploit reasoning,
+deciding between hypotheses, reviews and any task that says prove or resolve
+every branch; split a large job so its bulk parts go to bulk. Choose
+reasoning_effort on start_subagent for each task: high for
 complex or ambiguous work, low for routine work. If omitted, the child runs at
 low where its model offers it. An operator effort setting overrides
 your choice when present. Call list_subagent_capabilities to discover exact tool
@@ -360,6 +365,26 @@ reports that arrive while you work are delivered as list_subagents results. A
 subagent waiting for your reply stays paused until you answer or your response
 ends. Reports name what failed: the error, failed tool steps and unread
 messages."""
+
+SUBAGENT_TIERS = ("bulk", "deep")
+# Where a bulk-tier subagent's check-in signal is kept on its record.
+BULK_CHECK_IN_KEY = "bulk_check_in"
+BULK_CHECK_IN_EVENT = "chat.subagent.bulk_check_in"
+SUBAGENT_TIER_DESCRIPTION = (
+    "Which runtime tier runs the task; Core picks the model, never you. bulk "
+    "(default): sweeps, command runs, log and index pulls, file reads, "
+    "mechanical edits. deep: proofs, root-causing, exploit reasoning, deciding "
+    "between hypotheses, reviews, and any task that says prove or resolve "
+    "every branch. Without a deep tier the task runs on bulk and the result "
+    "says so."
+)
+
+HARNESS_TIER_INSTRUCTION = (
+    "Choose tier on subagent.start for each task; Core picks the model: bulk "
+    "(default) for sweeps, command runs, log and index pulls and mechanical "
+    "edits, deep for proofs, root-causing, exploit reasoning, deciding between "
+    "hypotheses, reviews and anything that says prove or resolve every branch. "
+)
 
 SUBAGENT_EFFORT_DESCRIPTION = (
     "How hard the subagent reasons. Omit for low, Nebula's default where the "
@@ -452,6 +477,7 @@ def harness_subagent_instructions(
                 if forced_effort
                 else ""
             )
+            + HARNESS_TIER_INSTRUCTION
             + f"Call subagent.wait for reports (up to {wait_seconds} seconds), "
             "subagent.message for new instructions or another round, and "
             "subagent.stop to cancel it."
@@ -485,6 +511,7 @@ def harness_subagent_instructions(
         "cannot see this conversation, so give complete, self-contained "
         "instructions and the expected report. Do not delegate single lookups. "
         + effort_instruction
+        + HARNESS_TIER_INSTRUCTION
         + "Call subagent.wait when you need their reports; it waits up to "
         f"{wait_seconds} seconds and returns anything still "
         "running, so call it again if needed. subagent.message sends a subagent "
@@ -2318,6 +2345,7 @@ class SubagentService:
         context: str | None,
         reasoning_effort: str | None = None,
         capabilities: dict[str, Any] | None = None,
+        tier: str | None = None,
     ) -> ChatSubagent:
         if not invocation.chat_turn_id:
             raise ToolNotPermitted(
@@ -2344,6 +2372,7 @@ class SubagentService:
                     reasoning_effort=reasoning_effort,
                     capabilities=capabilities,
                     available_mcp_ids=available_mcp_ids,
+                    tier=tier,
                 )
         finally:
             if not lock.locked() and self._start_locks.get(key) is lock:
@@ -2359,6 +2388,7 @@ class SubagentService:
         reasoning_effort: str | None = None,
         capabilities: dict[str, Any] | None = None,
         available_mcp_ids: list[str],
+        tier: str | None = None,
     ) -> ChatSubagent:
         from .chat import ChatCompletionRequest, ChatRequestMessage
 
@@ -2388,6 +2418,11 @@ class SubagentService:
                 InvalidToolArguments(
                     "reasoning_effort must be one of " + ", ".join(REASONING_EFFORTS)
                 )
+            )
+        tier = tier or "bulk"
+        if tier not in SUBAGENT_TIERS:
+            raise refused_before_execution(
+                InvalidToolArguments("tier must be bulk or deep")
             )
         label = " ".join((name or task).split())[:80] or "Subagent"
         siblings = await self.for_session(parent_session.id)
@@ -2441,6 +2476,21 @@ class SubagentService:
                 "subagents are turned off for this conversation",
                 rule="subagents.turned_off",
             )
+        tier_note: str | None = None
+        if tier == "deep":
+            deep, source = await self._deep_tier(parent_session)
+            if deep is None:
+                tier_note = (
+                    f"No deep tier applies ({source}), so this deep task runs "
+                    "on the bulk tier. If it needs stronger reasoning, say so "
+                    "in your answer so the operator can set a deep tier in "
+                    "Goal models."
+                )
+            else:
+                provider_id = str(deep.get("provider_profile_id") or "")
+                harness_id = str(deep.get("harness_profile_id") or "")
+                model = str(deep.get("model") or "")
+                forced_effort = _known_effort(deep.get("reasoning_effort"))
         tools_enabled = bool(snapshot.get("include_oci_tools"))
         if parent_turn.backend == ChatBackend.HARNESS:
             tools_enabled = (
@@ -2490,6 +2540,8 @@ class SubagentService:
             "max_active_subagents": child_limit,
             "mcp_server_ids": mcp_server_ids,
             **({"capabilities": selection} if selection is not None else {}),
+            "tier": tier,
+            **({"tier_note": tier_note} if tier_note else {}),
         }
         parent_plan = await self.chat.plans.for_turn(parent_turn.id)
         plan_context = parent_session.metadata.get("delegated_plan_context")
@@ -2914,6 +2966,43 @@ class SubagentService:
                 )
             )
 
+    async def _deep_tier(
+        self, parent_session: ChatSession
+    ) -> tuple[dict[str, Any] | None, str]:
+        """The usable deep tier for a delegation, or ``None`` and why not."""
+
+        from .goal_runtime_routing import deep_subagent_runtime
+
+        try:
+            deep, source = await deep_subagent_runtime(self.store, parent_session)
+        except Exception as exc:  # the bulk tier still runs the task
+            record_caught_exception(
+                "chat",
+                "chat.subagent.deep_tier_unavailable",
+                "The deep subagent tier could not be read; the bulk tier runs the task.",
+                exc,
+                stage="subagent-tier",
+            )
+            return None, "the deep tier could not be read"
+        if deep is None or not deep.get("model"):
+            return None, source
+        try:
+            if deep.get("provider_profile_id"):
+                profile: Any = await self.store.get(
+                    ProviderProfile, str(deep["provider_profile_id"])
+                )
+                allowed = not profile.model_allowlist or deep["model"] in profile.model_allowlist
+            else:
+                profile = await self.store.get(
+                    HarnessProfile, str(deep.get("harness_profile_id") or "")
+                )
+                allowed = deep["model"] in profile.capabilities.models
+        except NotFoundError:  # diagnostic-expected: the deep tier's profile was removed
+            return None, "the deep tier's profile no longer exists"
+        if not routable(profile) or not allowed:
+            return None, f"the deep tier's {profile.name} is disabled, held or no longer offers {deep['model']}"
+        return deep, source
+
     def start_output(self, record: ChatSubagent, *, harness: bool) -> dict[str, Any]:
         """The start result for ``record``, in the state it is actually in.
 
@@ -2960,9 +3049,14 @@ class SubagentService:
                 else {}
             ),
             "reasoning_effort": record.reasoning_effort or "model default",
+            "tier": record.parent_request.get("tier") or "bulk",
             "status": record.status.value,
             "note": note,
         }
+        if record.parent_request.get("tier_note"):
+            output["tier_note"] = record.parent_request["tier_note"]
+        if record.parent_request.get("tier") == "deep" and not harness:
+            output["model"] = record.model
         return output
 
     # -- rounds ------------------------------------------------------------
@@ -4719,6 +4813,152 @@ class SubagentService:
         link = await self._child_goal(turn)
         return link[1] if link is not None else None
 
+    async def check_bulk_progress(self, turn: ChatTurn) -> dict[str, Any] | None:
+        """Signal a bulk-tier subagent that works long without reporting.
+
+        Called after each provider response of a child turn. Once a round of
+        a bulk-tier child has made the operator's bulk check-in number of
+        tool calls (Goal models; 0 is off) since it started or last sent
+        message_parent, Core records the signal on the subagent and in the
+        project's events, where goal monitors (``quiet_subagent``) and Butler
+        pick it up. It is a signal, never a limit: nothing is stopped,
+        paused, slowed or refused (.codex/rules/no-throttling.md).
+        """
+
+        from sqlalchemy import func, select
+
+        from .butler_goal_models import bulk_check_in_threshold, read_goal_models
+        from .database import EntityRow
+        from .domain import ToolCall
+
+        link = await self._child_goal(turn)
+        if link is None:
+            return None
+        subagent_id, goal_id = link
+        try:
+            record = await self.get(subagent_id)
+        except NotFoundError:  # diagnostic-expected: removed with its conversation
+            return None
+        if record.status != ChatSubagentStatus.RUNNING:
+            return None
+        if (record.parent_request.get("tier") or "bulk") != "bulk":
+            return None
+        previous = record.parent_request.get(BULK_CHECK_IN_KEY)
+        if isinstance(previous, dict) and previous.get("child_turn_id") == turn.id:
+            return None
+        threshold = bulk_check_in_threshold(await read_goal_models(self.store))
+        if threshold <= 0:
+            return None
+        since = turn.created_at
+        async with self.store.database.session() as database:
+            count = int(
+                await database.scalar(
+                    select(func.count())
+                    .select_from(EntityRow)
+                    .where(
+                        EntityRow.kind == ToolCall.entity_kind,
+                        EntityRow.chat_session_id == record.child_session_id,
+                        EntityRow.created_at > since,
+                    )
+                )
+                or 0
+            )
+        if count < threshold:
+            return None
+        # A message to the parent restarts the count: the child reported.
+        messages = await self.store.find_entities(
+            ChatSubagentMessage,
+            {
+                "subagent_id": record.id,
+                "direction": ChatSubagentMessageDirection.TO_PARENT.value,
+            },
+            engagement_id=record.engagement_id,
+            limit=200,
+        )
+        latest = max((item.created_at for item in messages), default=None)
+        if latest is not None and latest > since:
+            since = latest
+            async with self.store.database.session() as database:
+                count = int(
+                    await database.scalar(
+                        select(func.count())
+                        .select_from(EntityRow)
+                        .where(
+                            EntityRow.kind == ToolCall.entity_kind,
+                            EntityRow.chat_session_id == record.child_session_id,
+                            EntityRow.created_at > since,
+                        )
+                    )
+                    or 0
+                )
+            if count < threshold:
+                return None
+        signal = {
+            "child_turn_id": turn.id,
+            "tool_calls": count,
+            "threshold": threshold,
+            "since": since.isoformat(),
+            "at": utc_now().isoformat(),
+        }
+        try:
+            (
+                await self.store.update(
+                    ChatSubagent,
+                    record.id,
+                    {"parent_request": {**record.parent_request, BULK_CHECK_IN_KEY: signal}},
+                    expected_revision=record.revision,
+                )
+            )
+        except ConflictError:  # diagnostic-expected: a concurrent write; the next step signals
+            return None
+        try:
+            (await self._record_bulk_check_in(record, goal_id, signal))
+        except Exception as exc:
+            record_caught_exception(
+                "chat",
+                "chat.subagent.bulk_check_in_event_failed",
+                "A bulk check-in could not be added to the project events.",
+                exc,
+                stage="subagent-bulk-check-in",
+            )
+        return signal
+
+    async def _record_bulk_check_in(
+        self, record: ChatSubagent, goal_id: str | None, signal: dict[str, Any]
+    ) -> None:
+        from .butler_oversight import ButlerEventPayload, _append_project_event
+
+        async with self.store.transaction() as transaction:
+            await _append_project_event(
+                transaction,
+                engagement_id=record.engagement_id,
+                event_type=BULK_CHECK_IN_EVENT,
+                payload=ButlerEventPayload(
+                    project_id=record.engagement_id,
+                    goal_id=goal_id,
+                    session_id=record.parent_session_id,
+                    source="core",
+                    actor_role="core",
+                    summary=(
+                        f"Bulk subagent {record.name!r} ({record.id}) made "
+                        f"{signal['tool_calls']} tool calls without a report or "
+                        "message. It keeps running. Have the delegating agent ask it "
+                        "to report what it has (message_subagent) and start the "
+                        "remaining work on the deep tier."
+                    )[:500],
+                    metrics={
+                        "subagent_id": record.id,
+                        "child_session_id": record.child_session_id,
+                        "tool_calls": signal["tool_calls"],
+                        "threshold": signal["threshold"],
+                        "model": record.model,
+                    },
+                    verification_state="core_observed",
+                ),
+                idempotency_key=f"subagent-bulk-check-in:{record.id}:{signal['child_turn_id']}",
+                now=utc_now(),
+            )
+
     async def charge_child_usage(self, turn: ChatTurn) -> None:
         """Debit a working child's usage to its parent's goal as it accrues.
 
@@ -6040,6 +6280,9 @@ class SubagentBroker:
                 if isinstance(arguments.get("reasoning_effort"), str)
                 else None,
                 capabilities=arguments.get("capabilities"),
+                tier=arguments.get("tier")
+                if isinstance(arguments.get("tier"), str)
+                else None,
             )
             return ToolExecutionResult(
                 output=self.service.start_output(record, harness=False)
@@ -6158,10 +6401,11 @@ def subagent_specs() -> dict[str, ToolSpec]:
         ),
         _spec(
             "start_subagent",
-            "Delegate one independent multi-step task to a parallel subagent that "
-            "uses the same model and tools. Returns immediately with its id. "
-            "Pass reasoning_effort for this task, or omit it for low where the "
-            "model offers it. An operator effort setting overrides this choice.",
+            "Delegate one independent multi-step task to a parallel subagent with "
+            "the same tools. Returns immediately with its id. Choose tier for "
+            "the task (bulk or deep; Core picks the model) and pass "
+            "reasoning_effort, or omit it for low where the model offers it. "
+            "An operator effort setting overrides this choice.",
             {
                 "task": {
                     "type": "string",
@@ -6180,9 +6424,14 @@ def subagent_specs() -> dict[str, ToolSpec]:
                     "enum": [*REASONING_EFFORTS, None],
                     "description": SUBAGENT_EFFORT_DESCRIPTION,
                 },
+                "tier": {
+                    "type": ["string", "null"],
+                    "enum": [*SUBAGENT_TIERS, None],
+                    "description": SUBAGENT_TIER_DESCRIPTION,
+                },
                 "capabilities": subagent_capabilities_schema(),
             },
-            optional=frozenset({"capabilities"}),
+            optional=frozenset({"capabilities", "tier"}),
         ),
         _spec(
             "wait_subagents",
@@ -6322,6 +6571,10 @@ __all__ = [
     "SUBAGENT_EFFORT_DESCRIPTION",
     "SUBAGENT_LIMIT_CEILING",
     "SUBAGENT_ROUTING_INSTRUCTIONS",
+    "BULK_CHECK_IN_EVENT",
+    "BULK_CHECK_IN_KEY",
+    "SUBAGENT_TIERS",
+    "SUBAGENT_TIER_DESCRIPTION",
     "SUBAGENT_TOOL_NAMES",
     "ParentUpdate",
     "SubagentBroker",

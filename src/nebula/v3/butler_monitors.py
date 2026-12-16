@@ -58,6 +58,7 @@ from .domain import (
     ChatQueue,
     ChatRole,
     ChatSession,
+    ChatSubagent,
     ChatTurn,
     ChatTurnStatus,
     Engagement,
@@ -94,6 +95,10 @@ EVENT_LABELS = {
     "subgoals": "started or ended a sub-goal",
     "stalled": f"no progress for {STALL_TURNS} turns",
     "needs_you": "waiting for the operator's approval",
+    "quiet_subagent": (
+        "a bulk subagent made many tool calls without a report (bulk check-in; "
+        "it keeps running)"
+    ),
     "replies": "new reply",
     "deleted": "goal deleted",
 }
@@ -121,7 +126,11 @@ WAKE_INSTRUCTIONS = (
     "complete, otherwise 'continue', with a one-line note. If there is nothing "
     "new for the operator, reply in one short line. "
     "A monitor stopped after this check was queued is gone from "
-    "nebula.monitors.list: do not act on its instruction."
+    "nebula.monitors.list: do not act on its instruction. A bulk check-in "
+    "means a goal's bulk-tier subagent made many tool calls without a report; "
+    "it keeps running. Unless the instruction says otherwise, have the goal "
+    "ask that subagent to report what it has, then start the remaining work "
+    "on the deep tier."
 )
 
 
@@ -222,10 +231,17 @@ def goal_events(
 
     if old is None:
         return [], dict(new)
+    # A bulk check-in is a kind of stall: monitors saved before it existed
+    # wake for it when they watch stalls.
+    watched = set(wake_on) | ({"quiet_subagent"} if "stalled" in wake_on else set())
     events = [
         event
         for event in MONITOR_EVENTS
-        if event != "replies" and event in wake_on and old.get(event) != new.get(event)
+        if event != "replies"
+        and event in watched
+        and old.get(event, new.get(event) if event == "quiet_subagent" else None)
+        != new.get(event)
+        and not (event == "quiet_subagent" and not new.get(event))
     ]
     if new.get("status") in ENDED_GOAL_STATUSES and old.get("status") != new.get("status"):
         events = events or ["status"]
@@ -950,8 +966,27 @@ class ButlerMonitorService:
             "subgoals": len(goal.child_session_ids),
             "stalled": goal.consecutive_stalls >= STALL_TURNS,
             "needs_you": bool(turns) and turns[0].status == ChatTurnStatus.WAITING_APPROVAL,
+            "quiet_subagent": await self._bulk_check_ins(goal),
             "replies": reply.id if reply is not None else None,
         }
+
+    async def _bulk_check_ins(self, goal: ChatGoal) -> list[str]:
+        """The goal's running subagents Core signalled in a bulk check-in."""
+
+        from .chat_subagents import BULK_CHECK_IN_KEY
+
+        rows = await self.store.find_entities(
+            ChatSubagent,
+            {"parent_session_id": goal.session_id, "status": "running"},
+            engagement_id=goal.engagement_id,
+            limit=100,
+        )
+        found: list[str] = []
+        for row in rows:
+            signal = row.parent_request.get(BULK_CHECK_IN_KEY)
+            if isinstance(signal, dict):
+                found.append(f"{row.id}:{signal.get('child_turn_id')}")
+        return sorted(found)
 
     async def baseline(self, session: ChatSession, monitor: ButlerMonitor) -> dict[str, dict[str, Any]]:
         """Marks for the goals a new monitor watches, so it wakes on changes only."""

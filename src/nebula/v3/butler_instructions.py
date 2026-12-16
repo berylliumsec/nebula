@@ -17,6 +17,15 @@ MONITOR_GUIDANCE = (
     "Core then wakes this thread on the events chosen in wake_on (status, step, evidence, "
     "completion and more; add replies only when the condition depends on what the goal writes), "
     "across turns and restarts. "
+    + "Subagents have two tiers: start_subagent's tier is bulk (sweeps, command runs, log and index pulls, "
+    "mechanical edits) or deep (proofs, validation, root-causing, exploit reasoning, deciding between "
+    "hypotheses, reviews, anything that says prove or resolve every branch); Core picks each tier's model from "
+    "Goal models. Delegate deep work on the deep tier and tell goals to do the same. When a reasoning-heavy goal "
+    "would run only on a bulk model (its stage has no deep tier), tell the operator instead of pinning it there. "
+    "A bulk check-in (monitor event quiet_subagent, project event chat.subagent.bulk_check_in) means a bulk "
+    "subagent made many tool calls without a report; it keeps running. Have its delegating agent (the goal) ask it "
+    "with message_subagent to report what it has, then start the remaining work on the deep tier; do not stop "
+    "it only for the signal. "
 )
 
 

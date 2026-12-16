@@ -35,6 +35,7 @@ function snapshot(overrides: Partial<ButlerGoalModels> = {}): ButlerGoalModels {
     template: "{{nebula.goal_models}}",
     template_in_butler_md: false,
     preview: "## Goal models (from Nebula settings)",
+    bulk_check_in_tool_calls: 150,
     ...overrides,
   };
 }
@@ -61,12 +62,39 @@ it("saves a stage's model with Core's revision and shows Core's result", async (
   await waitFor(() => expect(request).toHaveBeenCalledWith("butler/goal-models", expect.objectContaining({ method: "PUT" })));
   const put = request.mock.calls.find(([, init]) => init?.method === "PUT")!;
   expect(JSON.parse(put[1].body)).toEqual({
-    default: { stage: "", main: { backend: "provider", profile_id: "router", model: "flash", effort: "high" }, alternatives: [], subagents: null, fallback: null },
-    stages: [{ stage: "Build", main: { backend: "harness", profile_id: "claude", model: "opus", effort: "high" }, alternatives: [], subagents: null, fallback: null }],
+    default: { stage: "", main: { backend: "provider", profile_id: "router", model: "flash", effort: "high" }, alternatives: [], subagents: null, deep_subagents: null, fallback: null },
+    stages: [{ stage: "Build", main: { backend: "harness", profile_id: "claude", model: "opus", effort: "high" }, alternatives: [], subagents: null, deep_subagents: null, fallback: null }],
     expected_revision: 3,
   });
   expect(await screen.findByText(/applies at Butler's next check-in/)).toBeVisible();
   expect(screen.getByRole("combobox", { name: "Build main agent" })).toHaveValue("harness|claude|opus");
+});
+
+it("saves a stage's bulk and deep subagent tiers and the bulk check-in", async () => {
+  request.mockImplementation(async (_path: string, init?: { method?: string; body?: string }) => {
+    if (init?.method === "PUT") {
+      const body = JSON.parse(init.body ?? "{}");
+      return snapshot({ stages: body.stages, revision: 4, pending_apply: true, bulk_check_in_tool_calls: body.bulk_check_in_tool_calls });
+    }
+    return snapshot({ stages: [{ stage: "Discovery", main: { backend: "provider", profile_id: "router", model: "flash" } }] });
+  });
+  render(<ButlerGoalModelsSettings api={api} />);
+  const deep = await screen.findByRole("combobox", { name: "Discovery deep subagents" });
+  expect(deep).toHaveDisplayValue("Same as Bulk");
+  expect(screen.getByRole("combobox", { name: "Discovery bulk subagents" })).toHaveDisplayValue("Same as main agent");
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: "Discovery bulk subagents" }), "provider|router|flash");
+  await userEvent.selectOptions(deep, "harness|claude|opus");
+  const checkIn = screen.getByRole("spinbutton", { name: /Bulk check-in/ });
+  await userEvent.clear(checkIn);
+  await userEvent.type(checkIn, "80");
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(request).toHaveBeenCalledWith("butler/goal-models", expect.objectContaining({ method: "PUT" })));
+  const body = JSON.parse(request.mock.calls.find(([, init]) => init?.method === "PUT")![1].body);
+  expect(body.stages[0].subagents).toEqual({ backend: "provider", profile_id: "router", model: "flash", effort: null });
+  expect(body.stages[0].deep_subagents).toEqual({ backend: "harness", profile_id: "claude", model: "opus", effort: "high" });
+  expect(body.bulk_check_in_tool_calls).toBe(80);
+  expect(await screen.findByRole("combobox", { name: "Discovery deep subagents" })).toHaveValue("harness|claude|opus");
+  expect(screen.getByRole("spinbutton", { name: /Bulk check-in/ })).toHaveValue(80);
 });
 
 it("pins an off-model goal through Core's route and reloads", async () => {
@@ -112,6 +140,7 @@ it("lists a second model for a stage, saves both in order and removes one", asyn
     main: { backend: "harness", profile_id: "claude", model: "opus", effort: "high" },
     alternatives: [{ backend: "provider", profile_id: "router", model: "flash", effort: null }],
     subagents: null,
+    deep_subagents: null,
     fallback: null,
   }]);
   expect(await screen.findByRole("combobox", { name: "Discovery model 2" })).toHaveValue("provider|router|flash");
