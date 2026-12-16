@@ -182,7 +182,12 @@ class Route(_Strict):
     name: str = Field(pattern=_ROUTE_NAME)
     stages: list[str] = Field(default_factory=list, max_length=64)
     main: RouteMain
+    # The bulk subagent tier: what start_subagent uses by default.
     subagents: RouteSubagents | None = None
+    # The deep subagent tier for reasoning-heavy delegated work. It is read
+    # when a subagent starts (``deep_subagent_runtime``), never compared or
+    # switched like ``subagents``, so changing it moves no goal.
+    deep_subagents: RouteSubagents | None = None
     fallback: str | None = Field(default=None, pattern=_ROUTE_NAME)
     # Other routes a goal of this route's stages may also run on. A goal on
     # any of them is in policy; one on none moves to this route (the first
@@ -947,6 +952,69 @@ PIN_REFUSAL = (
 )
 
 
+PINNED_DEEP_KEY = "pinned_deep_subagents"
+
+
+def subagent_setting(sub: RouteSubagents | None) -> dict[str, Any] | None:
+    """A route's subagent runtime in the chat's ``provider_subagent`` shape."""
+
+    if sub is None:
+        return None
+    return {
+        **(
+            {"provider_profile_id": sub.provider_id}
+            if sub.provider_id
+            else {"harness_profile_id": sub.harness_profile_id}
+        ),
+        "model": sub.model,
+        **({"reasoning_effort": sub.reasoning_effort} if sub.reasoning_effort else {}),
+    }
+
+
+async def deep_subagent_runtime(
+    store: NebulaStore, session: ChatSession
+) -> tuple[dict[str, Any] | None, str]:
+    """The deep subagent tier for a delegation from ``session``, and its source.
+
+    Subagents of a subagent use the deep tier of the goal at the root. A goal
+    pinned to its runtime keeps the deep tier it had when it was pinned; a
+    goal pinned before tiers existed, and every unpinned goal, uses the deep
+    tier of the route it follows now (its Work stage's Goal models row, or
+    Any stage). ``None`` means no deep tier: the caller uses the bulk tier.
+    """
+
+    root = session
+    for _ in range(8):
+        if not root.parent_session_id or not root.metadata.get("subagent_id"):
+            break
+        try:
+            root = await store.get(ChatSession, root.parent_session_id)
+        except NotFoundError:  # diagnostic-expected: the parent conversation is gone
+            return None, "the delegating goal is gone"
+    goal = await _goal_for(store, root)
+    if goal is None:
+        return None, "this conversation is not a goal"
+    state = root.metadata.get(ROUTING_KEY) or {}
+    if runtime_pinned(state) and PINNED_DEEP_KEY in state:
+        setting = state.get(PINNED_DEEP_KEY)
+        return (setting if isinstance(setting, dict) else None), "kept by the goal's pin"
+    try:
+        policy = await active_policy(store)
+    except RoutingConfigError:  # diagnostic-expected: an invalid env policy routes nothing
+        return None, "the goal routing policy is invalid"
+    if policy is None:
+        return None, "no Goal models are applied"
+    project = await store.get(Engagement, root.engagement_id)
+    if not policy.in_scope(project, root.id, goal.id):
+        return None, "this goal is outside the routing policy"
+    route, _reason = await desired_route(
+        store, policy, root, goal, state, utc_now()
+    )
+    if route is None or route.deep_subagents is None:
+        return None, "the goal's Goal models row has no deep tier"
+    return subagent_setting(route.deep_subagents), f"route {route.name}"
+
+
 def runtime_pinned(state: Mapping[str, Any] | None) -> bool:
     """Whether the goal is pinned to its runtime (Goal models → Pin).
 
@@ -1394,6 +1462,13 @@ async def route_goal_runtime(
 
         # The operator pins in Goal models; Butler pins when the operator asks.
         kind = "operator" if actor == "operator" else "butler"
+        # A pin keeps the deep subagent tier the goal has now, beside the
+        # main and bulk runtime its Assistant settings already hold.
+        deep = (
+            await deep_subagent_runtime(store, session)
+            if not runtime_pinned(state)
+            else (state.get(PINNED_DEEP_KEY), "")
+        )[0]
 
         def release(updated: dict[str, Any]) -> dict[str, Any]:
             updated.update(
@@ -1405,6 +1480,7 @@ async def route_goal_runtime(
                 applied=None,
                 status="released",
             )
+            updated[PINNED_DEEP_KEY] = deep
             return updated
 
         await _record(

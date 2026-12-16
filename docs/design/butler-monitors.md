@@ -181,6 +181,7 @@ below as last offered to Butler, and the pass compares them with the goal now.
 | `subgoals` | number of child goal chats |
 | `stalled` | `consecutive_stalls` reaching 3 |
 | `needs_you` | the goal chat's latest turn waits for approval |
+| `quiet_subagent` | a bulk-tier subagent of the goal reached the Goal models bulk check-in (tool calls without a report or `message_parent`); monitors watching `stalled` wake for it too. The subagent keeps running |
 | `replies` | the latest goal reply (opt-in; at most every `reply_interval_minutes`, 10 to 1440) |
 
 The default is every event except `replies`. Changes to fields not chosen are

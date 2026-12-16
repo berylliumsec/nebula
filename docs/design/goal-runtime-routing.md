@@ -120,7 +120,15 @@ Policy shape:
   harness effort the model advertises.
 - `subagents` names one of `provider_id` or `harness_profile_id`, a `model`
   and an optional `reasoning_effort`. Without it, a harness route turns
-  subagents off and a provider route keeps the goal's subagent choice.
+  subagents off and a provider route keeps the goal's subagent choice. It is
+  the bulk tier.
+- `deep_subagents` (same shape) is the deep tier: `start_subagent` with
+  `tier: deep` runs there. Core reads it from the goal's current route when
+  the subagent starts (`deep_subagent_runtime`); it is never compared or
+  switched, so changing it moves no goal. A pin records the deep tier the goal
+  had (`pinned_deep_subagents` in the routing state) and keeps it; a goal
+  pinned before tiers existed follows its route's deep tier. Without one,
+  deep work runs on bulk and the start result says so.
 - `fallback` names the route a rate-limited harness turn runs on.
   `fallback_cooldown_seconds` (default 900) is how long the goal stays there
   before the harness is tried again.

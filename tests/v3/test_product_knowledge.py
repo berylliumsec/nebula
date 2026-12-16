@@ -113,6 +113,16 @@ def test_product_help_finds_goal_models_by_work_stage(monkeypatch):
     assert "{{nebula.goal_models}}" in text
 
 
+def test_product_help_finds_subagent_tiers_and_the_bulk_check_in(monkeypatch):
+    monkeypatch.setattr("nebula.v3.product_knowledge._dense_query", lambda _: None)
+    matches = search_product_knowledge(
+        "Send proofs to a stronger subagent model and bulk sweeps to a cheap one; deep tier"
+    )
+    text = "\n".join(str(item["text"]) for item in matches).lower()
+    assert "/settings#butler-goal-models-settings" in text
+    assert "bulk check-in" in text
+
+
 def test_product_help_finds_goal_runtime_lock(monkeypatch):
     monkeypatch.setattr("nebula.v3.product_knowledge._dense_query", lambda _: None)
     matches = search_product_knowledge(

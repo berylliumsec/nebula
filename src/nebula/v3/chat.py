@@ -14987,6 +14987,16 @@ class ChatService:
                     exc,
                     stage="subagent-usage",
                 )
+            try:
+                (await self.subagents.check_bulk_progress(updated))
+            except Exception as exc:  # diagnostic-expected: a signal only; the child keeps working
+                record_caught_exception(
+                    "chat",
+                    "chat.subagent.bulk_check_in_failed",
+                    "A bulk subagent's progress could not be checked.",
+                    exc,
+                    stage="subagent-bulk-check-in",
+                )
         # Routing steps can consume credits before a turn reaches its final
         # answer. The observer coalesces this with the final persisted check.
         self._schedule_provider_usage_check(updated.provider_profile_id)
