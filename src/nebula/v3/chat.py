@@ -243,6 +243,7 @@ from .context import (
     estimate_tokens,
     calibrated_request_estimate,
     estimate_tool_definitions,
+    goal_context_limits,
     memory_text,
     replay_wire_form,
     resolve_context_limits,
@@ -19332,6 +19333,10 @@ class ChatService:
             requested_output_tokens=requested_output_tokens,
             required_parameters=required_parameters,
         )
+        if goal_history:
+            # A goal resends this conversation on every request it makes, so
+            # it compacts at a fixed size rather than at a share of the window.
+            limits = goal_context_limits(limits)
         images_supported = profile.capabilities.vision
         # Estimates stay raw byte counts: the limits are converted once into
         # what they allow of them, net of what the request adds beside the
@@ -19941,6 +19946,9 @@ class ChatService:
         calibration = _context_calibration(session.metadata, profile_id, model)
         reserved = _context_reserve(session.metadata)
         limits = resolve_context_limits(profile, model=model)
+        if goal_id is not None:
+            # Prepare the snapshot the goal's own target will ask for.
+            limits = goal_context_limits(limits)
         if (
             calibrated_estimate(
                 estimate_messages(forms, instructions) + reserved, calibration

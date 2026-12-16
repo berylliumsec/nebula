@@ -476,3 +476,57 @@ async def test_a_goal_conversation_is_sized_as_its_trimmed_requests_send_it(tmp_
 
     assert plain != "below_threshold"
     assert goal == "below_threshold"
+
+
+async def test_a_goal_on_a_long_window_is_prepared_for_its_own_target(tmp_path):
+    """A goal compacts at the goal target, so the background prepares for it.
+
+    The conversation is far below a long window's own target, which a chat
+    keeps, but past the threshold of the goal's.
+    """
+
+    store = NebulaStore(tmp_path / "precompaction.db")
+    engagement = await store.create(Engagement(id="eng-pre", name="Precompaction"))
+    profile = _profile(local=True)
+    profile.metadata["model_descriptors"] = [
+        {"id": "model-a", "context_window": 1_000_000, "max_output_tokens": 32_000}
+    ]
+    profile = await store.create(profile)
+    session = await store.create(
+        ChatSession(
+            id="session-pre",
+            engagement_id=engagement.id,
+            title="Precompaction",
+            provider_profile_id=profile.id,
+            model="model-a",
+        )
+    )
+    bulletin = " ".join(f"bulletin-{index}" for index in range(2_500))
+    await store.create_many(
+        [
+            ChatMessage(
+                id=f"history-{sequence:02d}",
+                engagement_id=engagement.id,
+                session_id=session.id,
+                sequence=sequence,
+                role=ChatRole.USER if sequence % 2 else ChatRole.ASSISTANT,
+                content=f"Check-in {sequence}. {bulletin}"
+                if sequence % 2
+                else f"Step {sequence} done.",
+            )
+            for sequence in range(1, 21)
+        ]
+    )
+    service = ChatService(
+        store, provider_factory=lambda _: ReportingProvider(profile.id)
+    )
+
+    _, plain = await service._precompaction_plan(
+        session.id, profile.id, "model-a", None
+    )
+    _, goal = await service._precompaction_plan(
+        session.id, profile.id, "model-a", "goal-pre"
+    )
+
+    assert plain == "below_threshold"
+    assert goal != "below_threshold"

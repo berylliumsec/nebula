@@ -75,6 +75,14 @@ DEFAULT_MAX_OUTPUT_TOKENS = 2_048
 DEFAULT_OUTPUT_WINDOW_DIVISOR = 4
 DEFAULT_OUTPUT_FLOOR_TOKENS = 8_192
 CONTEXT_TARGET_FRACTION = 0.60
+# A goal conversation compacts once its earlier turns pass this many input
+# tokens, however large the model's window. A goal resends its whole
+# conversation on every request of every check-in, so on a long-window model
+# (DeepSeek v4.1 flash: about 398k) that conversation was 82% of all goal input.
+# The 2026-12 retention eval (scripts/context_retention_eval.py, s1 and the s4
+# goal loop) found no lost recall, redone steps or lease mistakes at this cap,
+# with 34-43% less input than the full window.
+GOAL_CONTEXT_TARGET_TOKENS = 100_000
 COMPACTOR_INPUT_FRACTION = 0.60
 COMPACTOR_OUTPUT_FRACTION = 0.05
 # The memory a compactor call may write: 5% of the compacted input target, but
@@ -557,6 +565,19 @@ def known_model_limits(model: str | None) -> tuple[int, int | None] | None:
     """Published context and output limits, using normalized hosted model ids."""
     key = _known_model_key(model)
     return KNOWN_MODEL_LIMITS.get(key) if key is not None else None
+
+
+def goal_context_limits(limits: ContextLimits) -> ContextLimits:
+    """``limits`` for a goal conversation: the target capped, never raised.
+
+    Only the compaction target moves. The input capacity, the output budget and
+    the compactor's own input stay the model's, so a request that must exceed
+    the target still fits whenever it fits the window.
+    """
+
+    if limits.target_input_tokens <= GOAL_CONTEXT_TARGET_TOKENS:
+        return limits
+    return limits.model_copy(update={"target_input_tokens": GOAL_CONTEXT_TARGET_TOKENS})
 
 
 def resolve_context_limits(
@@ -2960,6 +2981,7 @@ __all__ = [
     "COMPACTOR_INPUT_FRACTION",
     "CONTEXT_PROMPT_VERSION",
     "CONTEXT_TARGET_FRACTION",
+    "GOAL_CONTEXT_TARGET_TOKENS",
     "ContextCapacityError",
     "ContextCallBudget",
     "ContextCompactionError",
@@ -2978,6 +3000,7 @@ __all__ = [
     "estimate_model_request_parts",
     "estimate_tokens",
     "EXTRACTIVE_MEMORY_SUMMARY",
+    "goal_context_limits",
     "known_model_limits",
     "lexical_score",
     "compactor_memory_schema",

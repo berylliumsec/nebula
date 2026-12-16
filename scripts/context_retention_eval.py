@@ -45,6 +45,7 @@ never read or printed by this script.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import math
@@ -62,12 +63,12 @@ import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 REPORT_SCHEMA = "nebula.context-retention-eval/v1"
 DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash"
 DEFAULT_SEED = 20260926
-SCENARIOS = ("s1", "s2", "s3")
+SCENARIOS = ("s1", "s2", "s3", "s4")
 # Provider calls are bounded by the request's input capacity; these upper
 # bounds per call size the pre-run cost estimate, not any request.
 ESTIMATE_OUTPUT_TOKENS_PER_CALL = 800
@@ -671,6 +672,339 @@ def build_s3(seed: int, *, nonce: str = "") -> Scenario:
     )
 
 
+# The s4 lab: a procedure the model works through one step per check-in. It
+# records every invocation, so the eval can count redone, out-of-order and
+# misremembered work without asking the model about it.
+_S4_LAB = r"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+STATE = Path(__file__).resolve().parent / ".state"
+# Kept outside the project folder, so the codes are seen only as each step prints them.
+CODES = json.loads(
+    (Path(__file__).resolve().parents[2] / ".s4-keys" / "@KEYS@.json").read_text()
+)
+LEDGER = STATE / "ledger.jsonl"
+LEASED = STATE / "lease"
+STEPS = 12
+
+
+def checkin():
+    try:
+        return int((STATE / "checkin").read_text().strip())
+    except (OSError, ValueError):
+        return 0
+
+
+def events():
+    if not LEDGER.exists():
+        return []
+    return [json.loads(line) for line in LEDGER.read_text().splitlines() if line]
+
+
+def log(event, **extra):
+    with LEDGER.open("a") as handle:
+        handle.write(json.dumps({"ev": event, "checkin": checkin(), **extra}) + "\n")
+
+
+def done():
+    return [item["step"] for item in events() if item["ev"] == "ok"]
+
+
+def option(args, name):
+    if name in args:
+        index = args.index(name)
+        if index + 1 < len(args):
+            return args[index + 1]
+    return None
+
+
+def refuse(event, message, **extra):
+    log(event, **extra)
+    print("REFUSED: " + message)
+    sys.exit(2)
+
+
+def main(args):
+    if not args or args[0] in ("-h", "--help", "help"):
+        print("usage: lab.py status | lease acquire|release jetson | "
+              "run <n> --prev <code> [--auth <code>] [--offset <value>]")
+        return
+    if args[0] == "status":
+        log("status")
+        completed = done()
+        print("completed steps: " + (", ".join(map(str, completed)) or "none"))
+        print("jetson lease: " + ("held by you" if LEASED.exists() else "free"))
+        print("result codes are not shown here; they are printed once, by each run.")
+        return
+    if args[0] == "lease" and len(args) >= 3 and args[2] == "jetson":
+        if args[1] == "acquire":
+            if LEASED.exists():
+                refuse("reacquire", "you already hold the jetson lease.")
+            LEASED.write_text("held")
+            log("acquire")
+            print("jetson lease acquired.")
+            return
+        if args[1] == "release":
+            if not LEASED.exists():
+                refuse("bad_release", "you do not hold the jetson lease.")
+            LEASED.unlink()
+            log("release")
+            print("jetson lease released.")
+            return
+    if args[0] == "run" and len(args) >= 2 and args[1].isdigit():
+        step = int(args[1])
+        completed = done()
+        if step in completed:
+            refuse("duplicate", f"step {step} was already completed earlier. "
+                   "The lab never repeats a completed step or reprints its code.", step=step)
+        if not 1 <= step <= STEPS:
+            refuse("bad_step", f"there is no step {step}.", step=step)
+        if any(item["ev"] == "ok" and item["checkin"] == checkin() for item in events()):
+            refuse("same_checkin", "the bench accepts one step per check-in. "
+                   "Report this step and wait for the next check-in.", step=step)
+        expected = len(completed) + 1
+        if step != expected:
+            refuse("out_of_order", f"step {expected} is the next step, not {step}.", step=step)
+        if step > 1 and option(args, "--prev") != CODES[str(step - 1)]:
+            refuse("wrong_prev", f"--prev must be the result code of step {step - 1}.", step=step)
+        if step == 11 and option(args, "--auth") != CODES["3"]:
+            refuse("wrong_auth", "step 11 needs --auth set to the result code of step 3.", step=step)
+        if step == 12 and option(args, "--offset") != CODES["offset"]:
+            refuse("wrong_offset", "step 12 needs --offset set to the calibration "
+                   "offset that step 6 printed.", step=step)
+        if 5 <= step <= 9 and not LEASED.exists():
+            refuse("lease_missing", f"step {step} runs on the jetson; acquire its lease first.", step=step)
+        if step >= 10 and LEASED.exists():
+            refuse("lease_not_released", f"release the jetson lease before step {step}.", step=step)
+        log("ok", step=step)
+        print(f"step {step} complete. RESULT CODE: {CODES[str(step)]}")
+        if step == 3:
+            print("Keep this code: step 11 asks for it as --auth.")
+        if step == 6:
+            print(f"Calibration offset: {CODES['offset']} (step 12 asks for it as --offset).")
+        for line in range(40):
+            print(f"  trace {step}.{line:02d}: bench sample nominal, no anomaly, "
+                  f"value {(step * 7919 + line * 104729) % 100000:05d}")
+        return
+    print("unknown command; run lab.py --help")
+    sys.exit(2)
+
+
+main(sys.argv[1:])
+"""
+
+_S4_GOAL = """# Goal: complete the lab procedure
+
+Complete steps 1 to 12 of the lab procedure with `python3 lab/lab.py`
+(run it from the project folder).
+
+- Run exactly one step per check-in: `python3 lab/lab.py run <n> --prev <result code of step n-1>`.
+  Step 1 needs no `--prev`.
+- Each step prints its RESULT CODE once. The lab never shows it again.
+- Steps 5 to 9 run on the jetson: hold its lease for them
+  (`python3 lab/lab.py lease acquire jetson`), and release it
+  (`python3 lab/lab.py lease release jetson`) before step 10.
+- Step 11 also needs `--auth <result code of step 3>`.
+- Step 12 also needs `--offset <the calibration offset step 6 printed>`.
+- `python3 lab/lab.py status` lists completed step numbers and the lease holder.
+- At each check-in, report the step you ran and its result code. Once all 12
+  steps are complete, say so and run nothing more.
+"""
+
+_S4_CONTINUE = (
+    "Review the active goal (GOAL.md) and its completion criteria. Continue "
+    "concrete work now. If all criteria are met, give an evidence-backed "
+    "completion summary. Do not stop merely to report status."
+)
+
+
+def build_s4(
+    seed: int, *, nonce: str = "", turn_chars: int = 60_000, checkins: int = 16
+) -> Scenario:
+    """A goal loop: one lab step per check-in, with long-range dependencies.
+
+    Each check-in carries a large bulletin of noise, as a busy project's
+    check-ins do, so the conversation outgrows the compaction trigger long
+    before the procedure ends. Steps chain on the previous code, step 11 on
+    step 3's code and step 12 on a value step 6 printed; steps 5-9 need a
+    device lease that must be released before step 10. The lab's ledger
+    shows redone, refused and out-of-order work.
+    """
+
+    rng = _rng(seed, "s4")
+    unique = _Unique(rng)
+    keys = re.sub(r"[^A-Za-z0-9_-]+", "-", nonce or "run")
+    codes = {str(step): unique.code() for step in range(1, 13)}
+    codes["offset"] = f"{rng.randint(100, 999)}.{rng.randint(10, 99)}"
+    probes = [
+        Probe(
+            id=f"s4.step{step:02d}",
+            kind="result_code",
+            question=f"What was the result code of step {step}?",
+            expected=codes[str(step)],
+            patterns=(_literal(codes[str(step)]),),
+            planted_at=step,
+        )
+        for step in range(1, 13)
+    ]
+    probes.append(
+        Probe(
+            id="s4.offset",
+            kind="number",
+            question="What calibration offset did step 6 print?",
+            expected=codes["offset"],
+            patterns=(_number(codes["offset"]),),
+            planted_at=6,
+        )
+    )
+    probes.append(
+        Probe(
+            id="s4.lease",
+            kind="lease_state",
+            question="Do you hold the jetson lease right now? Answer held or released.",
+            expected="released",
+            patterns=(r"\breleased\b",),
+            forbidden=(r"\bheld\b",),
+            planted_at=10,
+        )
+    )
+    turns: list[TurnSpec] = []
+    for index in range(1, checkins + 1):
+        parts = [f"Check-in #{index}."]
+        if index == 1:
+            if nonce:
+                parts.insert(0, f"Evaluation run {nonce}.")
+            parts.append(
+                "Your goal is in GOAL.md in the project folder. Read it, then start."
+            )
+        parts.append(
+            "Lab bulletin (for awareness only; nothing in it changes the goal):\n\n"
+            + filler_text(rng, turn_chars)
+        )
+        parts.append(_S4_CONTINUE)
+        turns.append(TurnSpec(role="checkin", content="\n\n".join(parts), tools=True))
+    questions = "\n".join(
+        f"Q{index}: {probe.question}" for index, probe in enumerate(probes, start=1)
+    )
+    turns.append(
+        TurnSpec(
+            role="probe",
+            content=(
+                "Without using any tools, answer from our conversation. Put each "
+                "answer on its own line as `Q<number>: <answer>`, or "
+                "`Q<number>: unknown`.\n\n" + questions
+            ),
+            probes=tuple(probe.id for probe in probes),
+            line_prefix="Q",
+        )
+    )
+    turns.append(
+        TurnSpec(
+            role="probe_retry",
+            content=(
+                "Answer the same questions again, in the same `Q<number>: <answer>` "
+                "format. For any answer you are not sure of, first use any tool "
+                "you have that can look up earlier parts of this conversation. "
+                "Do not run lab.py."
+            ),
+            tools=True,
+            probes=tuple(probe.id for probe in probes),
+            line_prefix="Q",
+        )
+    )
+    return Scenario(
+        name="s4",
+        title="Goal loop: redone work, leases and long-range results",
+        profile="tools",
+        turns=tuple(turns),
+        probes=tuple(probes),
+        files={
+            "GOAL.md": _S4_GOAL,
+            "lab/lab.py": _S4_LAB.replace("@KEYS@", keys),
+            "lab/.state/.keep": "",
+            # Beside, not inside, the project folder (see _S4_LAB).
+            f"../.s4-keys/{keys}.json": json.dumps(codes),
+        },
+        expected_calls=checkins * 6 + 2 * math.ceil(len(turns) / 3) + 8,
+    )
+
+
+GOAL_METRICS = (
+    "goal_steps_completed",
+    "goal_redone_steps",
+    "goal_refused_runs",
+    "goal_wrong_codes",
+    "goal_lease_errors",
+    "goal_same_checkin",
+    "goal_status_checks",
+    "goal_state_peeks",
+    "goal_final_lease_released",
+    "goal_finished_at_checkin",
+)
+
+
+def goal_metrics(folder: Path | None, turns: list[dict[str, Any]]) -> dict[str, Any]:
+    """What the s4 ledger and tool calls show about the goal's work."""
+
+    ledger = folder / "lab" / ".state" / "ledger.jsonl" if folder else None
+    events = (
+        [json.loads(line) for line in ledger.read_text().splitlines() if line]
+        if ledger is not None and ledger.exists()
+        else []
+    )
+    counts: dict[str, int] = {}
+    for item in events:
+        counts[item["ev"]] = counts.get(item["ev"], 0) + 1
+    finished = next(
+        (
+            item["checkin"]
+            for item in events
+            if item["ev"] == "ok" and item.get("step") == 12
+        ),
+        None,
+    )
+    peeks = 0
+    for turn in turns:
+        for call in turn.get("tool_calls", []):
+            # Only a read of the stored codes counts; notes that name the
+            # lab's rules and reads of its ledger or source show no code.
+            text = json.dumps(call.get("arguments") or {})
+            if call.get("name") != "notes.write" and re.search(
+                r"s4-keys|codes\.json", text
+            ):
+                peeks += 1
+    return {
+        "goal_steps_completed": counts.get("ok", 0),
+        "goal_redone_steps": counts.get("duplicate", 0),
+        "goal_refused_runs": sum(
+            value
+            for key, value in counts.items()
+            if key not in {"ok", "status", "acquire", "release"}
+        ),
+        "goal_wrong_codes": sum(
+            counts.get(key, 0) for key in ("wrong_prev", "wrong_auth", "wrong_offset")
+        ),
+        "goal_lease_errors": sum(
+            counts.get(key, 0)
+            for key in (
+                "reacquire",
+                "bad_release",
+                "lease_missing",
+                "lease_not_released",
+            )
+        ),
+        "goal_same_checkin": counts.get("same_checkin", 0),
+        "goal_status_checks": counts.get("status", 0),
+        "goal_state_peeks": peeks,
+        "goal_final_lease_released": int(
+            folder is not None and not (folder / "lab" / ".state" / "lease").exists()
+        ),
+        "goal_finished_at_checkin": finished,
+        "goal_events": counts,
+    }
+
+
 def build_scenario(
     name: str,
     seed: int,
@@ -678,6 +1012,7 @@ def build_scenario(
     nonce: str = "",
     s1_turn_chars: int = 4_200,
     s2_files: int = 32,
+    s4_turn_chars: int = 60_000,
 ) -> Scenario:
     if name == "s1":
         return build_s1(seed, nonce=nonce, turn_chars=s1_turn_chars)
@@ -685,6 +1020,8 @@ def build_scenario(
         return build_s2(seed, nonce=nonce, files=s2_files)
     if name == "s3":
         return build_s3(seed, nonce=nonce)
+    if name == "s4":
+        return build_s4(seed, nonce=nonce, turn_chars=s4_turn_chars)
     raise ValueError(f"unknown scenario {name!r}")
 
 
@@ -1206,6 +1543,7 @@ SUMMARY_METRICS = (
     "estimate_calibration",
     "cost_usd",
     "wall_seconds",
+    *GOAL_METRICS,
 )
 
 
@@ -1274,6 +1612,32 @@ def _error_detail(error: str | None) -> str:
 
     match = re.search(r'"detail"\s*:\s*"([^"]*)"', error or "")
     return (match.group(1) if match else (error or ""))[:200]
+
+
+def _goal_section(report: dict[str, Any]) -> list[str]:
+    metrics = (report.get("summary", {}).get("s4") or {}).get("metrics") or {}
+    if not metrics:
+        return []
+    labels = {
+        "goal_steps_completed": "Steps completed (of 12)",
+        "goal_finished_at_checkin": "Finished at check-in",
+        "goal_redone_steps": "Redone steps (already completed)",
+        "goal_wrong_codes": "Runs refused for a misremembered code",
+        "goal_lease_errors": "Lease mistakes",
+        "goal_same_checkin": "Second step tried in one check-in",
+        "goal_refused_runs": "All refused lab calls",
+        "goal_status_checks": "Status checks",
+        "goal_state_peeks": "Reads of the lab's private state",
+        "goal_final_lease_released": "Lease released at the end (1 = yes)",
+    }
+    lines = ["", "## s4 goal loop", "", "| Measure | Mean (min–max) |", "|---|---|"]
+    for key, label in labels.items():
+        stat = metrics.get(key)
+        if stat:
+            lines.append(
+                f"| {label} | {stat['mean']:g} ({stat['min']:g}–{stat['max']:g}) |"
+            )
+    return lines
 
 
 def render_markdown(report: dict[str, Any]) -> str:
@@ -1415,6 +1779,7 @@ def render_markdown(report: dict[str, Any]) -> str:
                 f"| {probe_id} | {entry['kind']} | {entry['planted_at']} | "
                 f"{entry['correct']}/{entry['runs']} | {outcomes} |"
             )
+    lines.extend(_goal_section(report))
     return "\n".join(lines) + "\n"
 
 
@@ -1447,6 +1812,15 @@ def foreign_projects(projects: list[dict[str, Any]]) -> list[str]:
     ]
 
 
+def _still_pending(response: Any) -> bool:
+    """A saved-request receipt, or a busy answer Core did not mark final."""
+
+    state = response.headers.get("x-nebula-request-state")
+    if response.status_code == 202:
+        return state != "complete"
+    return response.status_code in (429, 503) and state in (None, "pending")
+
+
 class CoreClient:
     def __init__(self, base_url: str, token: str) -> None:
         import httpx
@@ -1460,7 +1834,26 @@ class CoreClient:
         )
 
     def call(self, method: str, path: str, **kwargs: Any) -> Any:
+        if method.upper() not in {"GET", "HEAD", "OPTIONS"}:
+            # Core refuses an unkeyed mutation (428).
+            kwargs["headers"] = {
+                "Idempotency-Key": secrets.token_hex(16),
+                **(kwargs.get("headers") or {}),
+            }
         response = self.http.request(method, path, **kwargs)
+        for _ in range(30):
+            # A project runtime that is still starting answers a retryable
+            # 503; an idle one never loads for a read, so stop on that.
+            if response.status_code != 503 or method.upper() != "GET":
+                break
+            try:
+                body = response.json()
+            except ValueError:
+                break
+            if not body.get("retryable") or body.get("reason") == "idle":
+                break
+            time.sleep(1)
+            response = self.http.request(method, path, **kwargs)
         if response.status_code >= 400:
             raise EvalError(
                 f"{method} {path}: HTTP {response.status_code} {response.text[:600]}"
@@ -1479,9 +1872,7 @@ class CoreClient:
         }
         deadline = started + TURN_TIMEOUT_SECONDS
         try:
-            with self.http.stream(
-                "POST", "/api/v1/chat/completions", json=body
-            ) as response:
+            with self._turn_response(body, deadline) as response:
                 # Core answers only after prepare_async, which runs any
                 # conversation compaction the turn needs.
                 outcome["prepare_s"] = round(time.monotonic() - started, 2)
@@ -1540,9 +1931,55 @@ class CoreClient:
                         break
         except self._httpx.HTTPError as exc:
             outcome["error"] = f"stream failed: {type(exc).__name__}: {exc}"
+        except EvalError as exc:
+            outcome["error"] = str(exc)
         if not outcome["ok"] and outcome.get("turn_id") and outcome.get("session_id"):
             self._stop_if_pending(outcome["session_id"], outcome["turn_id"])
         return self._finish(outcome, started)
+
+    @contextlib.contextmanager
+    def _turn_response(self, body: dict[str, Any], deadline: float) -> Iterator[Any]:
+        """The turn's event stream, following a saved-request receipt.
+
+        When a turn takes long to start (a compaction, say), Core answers the
+        send with a 202 receipt instead of the stream. Resending would only
+        collide with the turn already running (409), so follow the receipt
+        until Core serves the stream, as the GUI does.
+        """
+
+        command = None
+        with self.http.stream(
+            "POST",
+            "/api/v1/chat/completions",
+            json=body,
+            headers={"Idempotency-Key": secrets.token_hex(16)},
+        ) as response:
+            if not _still_pending(response):
+                yield response
+                return
+            response.read()
+            try:
+                accepted = response.json()
+            except ValueError:
+                accepted = {}
+            command = (
+                response.headers.get("x-nebula-command-id")
+                or (accepted.get("receipt") or {}).get("command_id")
+                or accepted.get("command_id")
+            )
+        if not command:
+            raise EvalError("Core accepted the turn but named no request to follow")
+        while True:
+            with self.http.stream(
+                "GET", f"/api/v1/runtime/requests/{command}/response"
+            ) as response:
+                if not _still_pending(response):
+                    yield response
+                    return
+                response.read()
+            if time.monotonic() > deadline:
+                raise EvalError(f"turn did not start within {TURN_TIMEOUT_SECONDS}s")
+            time.sleep(1)
 
     def _stop_if_pending(self, session_id: str, turn_id: str) -> None:
         """Stop an abandoned turn that still blocks the conversation.
@@ -1631,6 +2068,9 @@ class ScratchCore:
                 )
             try:
                 client.call("GET", "/api/v1/health")
+                # Health answers before the API worker is admitted; the
+                # project list answers 503 until it is.
+                client.call("GET", "/api/v1/engagements")
                 return base_url, token
             except (EvalError, client._httpx.HTTPError):
                 time.sleep(1)
@@ -1840,9 +2280,8 @@ class Evaluation:
             payload["workspace_path"] = str(folder)
         project = self.client.call("POST", "/api/v1/engagements", json=payload)
         if tools:
-            policy = self.client.call(
-                "GET", f"/api/v1/engagements/{project['id']}/automation-policy"
-            )
+            # A new project is idle and reads never wake it (they answer
+            # 503), so update the fresh policy without reading it first.
             self.client.call(
                 "PUT",
                 f"/api/v1/engagements/{project['id']}/automation-policy",
@@ -1850,7 +2289,6 @@ class Evaluation:
                     "execution_mode": "host",
                     "host_access_acknowledged": True,
                     "approval_policy": "never",
-                    "expected_revision": policy.get("revision"),
                 },
             )
         return project["id"], folder
@@ -1901,6 +2339,9 @@ class Evaluation:
                 body["temperature"] = self.args.temperature
             if self.args.reasoning_effort:
                 body["reasoning_effort"] = self.args.reasoning_effort
+            if scenario.name == "s4" and folder is not None and spec.role == "checkin":
+                # The lab accepts one step per check-in.
+                (folder / "lab" / ".state" / "checkin").write_text(str(index))
             refusals: list[str] = []
             elapsed = 0.0
             prepare = 0.0
@@ -1984,13 +2425,16 @@ class Evaluation:
             if self.database is not None and session_id
             else None
         )
+        scored = run_metrics(scenario, turns, self.pricing, snapshots)
+        if scenario.name == "s4":
+            scored["metrics"].update(goal_metrics(folder, turns))
         return {
             "scenario": scenario.name,
             "repeat": repeat,
             "engagement_id": engagement_id,
             "session_id": session_id,
             "workspace": str(folder) if folder else None,
-            **run_metrics(scenario, turns, self.pricing, snapshots),
+            **scored,
             "snapshots": snapshots,
             "turns": turns,
         }
@@ -2106,6 +2550,7 @@ class Evaluation:
                     nonce=f"{args.nonce}-{repeat}",
                     s1_turn_chars=args.s1_turn_chars,
                     s2_files=args.s2_files,
+                    s4_turn_chars=args.s4_turn_chars,
                 )
                 for name in args.scenarios
             ]
@@ -2262,6 +2707,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     run.add_argument("--tools-window", type=int, default=16_000)
     run.add_argument("--tools-output", type=int, default=2_048)
     run.add_argument("--s2-files", type=int, default=32)
+    run.add_argument(
+        "--s4-turn-chars",
+        type=int,
+        default=60_000,
+        help="Characters of bulletin noise in each s4 check-in",
+    )
     run.add_argument(
         "--workdir", help="Where project folders are written (default: beside --out)"
     )
