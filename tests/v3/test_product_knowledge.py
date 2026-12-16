@@ -113,6 +113,16 @@ def test_product_help_finds_goal_models_by_work_stage(monkeypatch):
     assert "{{nebula.goal_models}}" in text
 
 
+def test_product_help_finds_goal_runtime_lock(monkeypatch):
+    monkeypatch.setattr("nebula.v3.product_knowledge._dense_query", lambda _: None)
+    matches = search_product_knowledge(
+        "Stop Butler moving a goal off its model for quota: pin locks goal runtime"
+    )
+    text = "\n".join(str(item["text"]) for item in matches).lower()
+    assert "/settings#butler-goal-models-settings" in text
+    assert "pinned by you" in text
+
+
 def test_product_help_explains_butler_supervisor_powers(monkeypatch):
     monkeypatch.setattr("nebula.v3.product_knowledge._dense_query", lambda _: None)
     matches = search_product_knowledge(

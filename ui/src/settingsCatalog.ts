@@ -54,11 +54,11 @@ export const settingCatalog: SettingCatalogEntry[] = [
   {
     id: "settings.butler-goal-models",
     label: "Butler goal models by Work stage",
-    description: "Choose the provider or harness models, in order of preference, plus effort and rate-limit fallback, that goals may run on at each Work stage; Butler moves goals between a stage's models by quota, applies changes at its next check-in, and goals switch after their running turn",
+    description: "Choose the provider or harness models, in order of preference, plus effort and rate-limit fallback, that goals may run on at each Work stage; Butler moves goals between a stage's models by quota, applies changes at its next check-in, and goals switch after their running turn; Pin locks a goal's runtime so Butler's quota moves leave it alone",
     category: "Automation",
     scope: "Workspace",
     target: "butler-goal-models-settings",
-    keywords: ["butler", "goal models", "goal model", "stage", "work stage", "stages", "model per stage", "several models", "multiple models", "quota", "credits", "assign model", "route", "routing", "runtime routing", "goal runtime", "harness", "provider", "effort", "fallback", "rate limit", "pin goal", "unpin goal", "butler.md", "template", "nebula.goal_models", "check-in", "switch goals"],
+    keywords: ["butler", "goal models", "goal model", "stage", "work stage", "stages", "model per stage", "several models", "multiple models", "quota", "credits", "assign model", "route", "routing", "runtime routing", "goal runtime", "harness", "provider", "effort", "fallback", "rate limit", "pin goal", "unpin goal", "lock goal runtime", "lock goal model", "stop butler moving goal", "capacity move", "keep goal on model", "butler.md", "template", "nebula.goal_models", "check-in", "switch goals"],
   },
   {
     id: "settings.butler-reviewer-models",

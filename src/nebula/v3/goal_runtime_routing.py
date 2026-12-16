@@ -938,6 +938,39 @@ async def _goal_for(store: NebulaStore, session: ChatSession) -> ChatGoal | None
         return None
 
 
+OPERATOR_PIN_REFUSAL = (
+    "The operator pinned this goal's runtime in Settings → Automation → Goal "
+    "models, so only the operator can change its model, effort or subagent "
+    "runtime, or unpin it there."
+)
+
+
+def operator_pinned(state: Mapping[str, Any] | None) -> bool:
+    """Whether the operator pinned this goal's runtime (Goal models → Pin).
+
+    An operator pin is a lock: Butler, Goal models routing and harness failover
+    leave the goal's main and subagent runtime and efforts as they are. Butler's
+    own release and a hand move are pins, not locks. A pin saved before
+    ``released_by`` existed is the operator's when its newest release event is.
+    """
+
+    if not isinstance(state, Mapping) or state.get("released") is not True:
+        return False
+    if state.get("release_kind") != "operator":
+        return False
+    by = state.get("released_by")
+    if by is not None:
+        return by == "operator"
+    for event in reversed(state.get("events") or []):
+        if isinstance(event, Mapping) and event.get("action") == "released":
+            return event.get("actor") == "operator"
+    return False
+
+
+def runtime_locked(session: ChatSession) -> bool:
+    return operator_pinned(session.metadata.get(ROUTING_KEY))
+
+
 def _routable(session: ChatSession) -> bool:
     metadata = session.metadata
     return not (
@@ -1327,6 +1360,8 @@ async def route_goal_runtime(
             + ", ".join(item.name for item in policy.routes)
         )
     state = dict(session.metadata.get(ROUTING_KEY) or {})
+    if actor != "operator" and operator_pinned(state):
+        raise RoutingRefused(OPERATOR_PIN_REFUSAL)
     current, pending = await effective_config(store, session)
     signature = config_signature(current)
     if pending == "needs_review":
@@ -1337,11 +1372,16 @@ async def route_goal_runtime(
         if dry_run:
             return {"dry_run": True, "outcome": "release", "runtime": signature}
 
+        # Only the operator's own pin locks the runtime; Butler's release is
+        # recorded as Butler's, so it neither locks nor reads as the operator's.
+        kind = "operator" if actor == "operator" else "butler"
+
         def release(updated: dict[str, Any]) -> dict[str, Any]:
             updated.update(
                 owned=False,
                 released=True,
-                release_kind="operator",
+                release_kind=kind,
+                released_by=kind,
                 override=None,
                 applied=None,
                 status="released",

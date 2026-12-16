@@ -73,13 +73,21 @@ it("pins an off-model goal through Core's route and reloads", async () => {
   let pinned = false;
   request.mockImplementation(async (path: string, init?: { method?: string; body?: string }) => {
     if (path.endsWith("/goal/runtime-route")) { pinned = JSON.parse(init?.body ?? "{}").route === "release"; return {}; }
-    return snapshot(pinned ? { goals: [{ ...snapshot().goals[0], when: "pinned", pinned: true }], counts: { goals: 5, pinned: 1, off_model: 1 } } : {});
+    return snapshot(pinned ? { goals: [{ ...snapshot().goals[0], when: "locked", pinned: true, locked: true }], counts: { goals: 5, pinned: 1, off_model: 1 } } : {});
   });
   render(<ButlerGoalModelsSettings api={api} />);
   const list = (await screen.findByText("Goals not on their stage's model")).closest("div")!;
   await userEvent.click(within(list).getByRole("button", { name: "Pin Fuzz harness to its current model" }));
   expect(request).toHaveBeenCalledWith("chat/sessions/chat-1/goal/runtime-route", expect.objectContaining({ method: "POST" }));
   expect(await within(list).findByRole("button", { name: "Unpin Fuzz harness" })).toBeVisible();
+  expect(within(list).getByText("Pinned by you")).toBeVisible();
+});
+
+it("offers Pin, not Unpin, for a goal Butler moved off its model", async () => {
+  request.mockImplementation(async () => snapshot({ goals: [{ ...snapshot().goals[0], when: "pinned", pinned: true, locked: false }], counts: { goals: 5, pinned: 1, off_model: 1 } }));
+  render(<ButlerGoalModelsSettings api={api} />);
+  const list = (await screen.findByText("Goals not on their stage's model")).closest("div")!;
+  expect(await within(list).findByRole("button", { name: "Pin Fuzz harness to its current model" })).toBeVisible();
   expect(within(list).getByText("Pinned")).toBeVisible();
 });
 

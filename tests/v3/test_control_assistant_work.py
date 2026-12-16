@@ -987,6 +987,75 @@ async def test_butler_goal_on_another_runtime_keeps_it(tmp_path):
     assert (session.provider_profile_id, session.model) == (provider.id, "model-a")
 
 
+async def test_operator_pin_locks_goal_runtime_against_butler(tmp_path):
+    store, app, _ = _app(tmp_path)
+    project = await store.create(Engagement(name="Selected"))
+    provider = await store.create(
+        ProviderProfile(
+            name="Local",
+            provider_type="ollama",
+            is_local=True,
+            model_allowlist=["model-a"],
+        )
+    )
+    work = app.state.control_assistant_work
+    created = await dispatch_work_tool(
+        work,
+        project.id,
+        "nebula.work.create_goal_conversation",
+        {
+            "backend": "provider",
+            "profile_id": provider.id,
+            "model": "model-a",
+            "objective": "Map the files",
+            "completion_criteria": ["Report saved"],
+            "tools_enabled": False,
+        },
+    )
+    chat = await store.get(ChatSession, created["session_id"])
+    pin = {
+        "released": True,
+        "release_kind": "operator",
+        "released_by": "operator",
+        "status": "released",
+    }
+    await store.update(
+        ChatSession,
+        chat.id,
+        {"metadata": {**chat.metadata, "goal_runtime_routing": pin}},
+        expected_revision=chat.revision,
+    )
+
+    async def change(settings: dict) -> dict:
+        return await work.set_chat_settings(
+            project.id,
+            {
+                "session_id": chat.id,
+                "expected_revision": (await store.get(ChatSession, chat.id)).revision,
+                "settings": settings,
+            },
+        )
+
+    for locked in ({"model": "model-c"}, {"reasoning_effort": "high"}):
+        with pytest.raises(ValueError, match="operator pinned this goal's runtime"):
+            await change(locked)
+    # Other settings, and naming the runtime it already has, still save.
+    assert (await change({"planning_enabled": True}))["settings"]["planning_enabled"]
+    assert (await change({"model": "model-a"}))["settings"]["model"] == "model-a"
+    # Butler's own release is a pin, not a lock.
+    current = await store.get(ChatSession, chat.id)
+    butler_pin = {**pin, "release_kind": "butler", "released_by": "butler"}
+    await store.update(
+        ChatSession,
+        chat.id,
+        {"metadata": {**current.metadata, "goal_runtime_routing": butler_pin}},
+        expected_revision=current.revision,
+    )
+    assert (await change({"reasoning_effort": "high"}))["settings"][
+        "reasoning_effort"
+    ] == "high"
+
+
 async def test_butler_moving_a_goal_to_codex_pins_the_route(tmp_path):
     store, app, _ = _app(tmp_path)
     project = await store.create(Engagement(name="Selected"))

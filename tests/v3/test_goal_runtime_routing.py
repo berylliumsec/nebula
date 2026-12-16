@@ -965,6 +965,51 @@ async def test_butler_tool_is_kill_switch_gated_and_audited(tmp_path, monkeypatc
         await env.close()
 
 
+async def test_only_the_operator_pin_locks_and_butler_cannot_reroute(
+    tmp_path, monkeypatch
+):
+    _enable(monkeypatch)
+    monkeypatch.setenv("NEBULA_BUTLER_SUPERVISOR_ENABLED", "1")
+    monkeypatch.setenv("NEBULA_BUTLER_SUPERVISOR_AUDIT_LOG", str(tmp_path / "a.jsonl"))
+    env = await _env(tmp_path)
+    try:
+        session = await _provider_goal(env)
+        tool = routing.ButlerGoalRuntimeRouting(env.store, "project")
+        await tool.route(
+            {"session_id": session.id, "route": "release", "reason": "credits"}
+        )
+        state = _state(await env.store.get(ChatSession, session.id))
+        assert (state["release_kind"], state["released_by"]) == ("butler", "butler")
+        assert not routing.operator_pinned(state)
+        await routing.route_goal_runtime(
+            env.store, session.id, route="release", reason="keep it", actor="operator"
+        )
+        state = _state(await env.store.get(ChatSession, session.id))
+        assert routing.operator_pinned(state)
+        for route in ("validation", "auto", "release"):
+            with pytest.raises(routing.RoutingRefused, match="operator pinned"):
+                await tool.route(
+                    {"session_id": session.id, "route": route, "reason": "quota"}
+                )
+        # A pin saved before released_by: the newest release event decides.
+        legacy = {k: v for k, v in state.items() if k != "released_by"}
+        assert routing.operator_pinned(legacy)
+        legacy["events"] = [
+            *legacy["events"],
+            {"action": "released", "actor": "butler:check"},
+        ]
+        assert not routing.operator_pinned(legacy)
+        # The operator can still unpin.
+        await routing.route_goal_runtime(
+            env.store, session.id, route="auto", reason="follow it", actor="operator"
+        )
+        assert not routing.operator_pinned(
+            _state(await env.store.get(ChatSession, session.id))
+        )
+    finally:
+        await env.close()
+
+
 def test_route_tool_is_a_registered_supervisor_action():
     from nebula.v3.butler_capabilities import SUPERVISOR_ACTIONS
 

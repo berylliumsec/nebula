@@ -32,6 +32,7 @@ const CYBER_LABELS: Record<CyberAccessProgram, string> = {
   daybreakRed: "Daybreak Red",
 };
 const WHEN_LABELS: Record<GoalModelsGoal["when"], string> = {
+  locked: "Pinned by you",
   pinned: "Pinned",
   after_running_turn: "After running turn",
   next_check_in: "Next check-in",
@@ -263,7 +264,7 @@ export function ButlerGoalModelsSettings({ api, previewMode = false }: { api?: A
     setPinning(goal.session_id);
     setError(undefined);
     try {
-      await routeGoalRuntime(api, goal.session_id, goal.pinned ? "auto" : "release");
+      await routeGoalRuntime(api, goal.session_id, goal.locked ? "auto" : "release");
       await load();
     } catch (caught) {
       void logCaughtDiagnostic("interface.butler_goal_models.pin_failed", "A goal could not be pinned or unpinned.", caught, "butler");
@@ -360,8 +361,8 @@ export function ButlerGoalModelsSettings({ api, previewMode = false }: { api?: A
               <small>{goal.project_name} · {goal.stage ?? "Any stage"} · {goal.from} → {goal.to}</small>
             </div>
             <span className={styles.when} data-when={goal.when}>{WHEN_LABELS[goal.when]}</span>
-            <button type="button" className="button quiet" disabled={pinning === goal.session_id || !api || previewMode} onClick={() => void pin(goal)} aria-label={goal.pinned ? `Unpin ${goal.title}` : `Pin ${goal.title} to its current model`} title={goal.pinned ? "Unpin: follow its stage" : "Pin to its current model"}>
-              {goal.pinned ? "Unpin" : "Pin"}
+            <button type="button" className="button quiet" disabled={pinning === goal.session_id || !api || previewMode} onClick={() => void pin(goal)} aria-label={goal.locked ? `Unpin ${goal.title}` : `Pin ${goal.title} to its current model`} title={goal.locked ? "Unpin: follow its stage" : "Pin to its current model. Butler, routing and failover won't change its model or effort."}>
+              {goal.locked ? "Unpin" : "Pin"}
             </button>
           </li>)}
         </ul>
