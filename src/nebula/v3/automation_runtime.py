@@ -119,6 +119,10 @@ MAX_CAPTURE_BYTES = 100 * 1024 * 1024
 DRAIN_SETTLE_SECONDS = 5.0
 HOST_EXIT_POLL_SECONDS = 0.25
 HOST_PIPE_RELEASE_SECONDS = 2.0
+# How often a finished managed Host command checks that capture reached EOF.
+# The pipes normally close with the command, so the first few checks pass; a
+# 0.25 s tick here added up to a quarter second to every command's result.
+HOST_PIPE_EOF_POLL_SECONDS = 0.005
 # Marker kind for Host command process trees (process_reaping.OWNER_ENV).
 HOST_COMMAND_MARKER = "host-command"
 # Leftover Host processes (docs/design/host-command-queue.md, "Leftover
@@ -676,7 +680,7 @@ class ManagedHostRuntimeProcess(RuntimeBackendProcess):
         while not (self.stdout.at_eof() and self.stderr.at_eof()):
             if asyncio.get_running_loop().time() >= deadline:
                 break
-            await asyncio.sleep(HOST_EXIT_POLL_SECONDS)
+            await asyncio.sleep(HOST_PIPE_EOF_POLL_SECONDS)
         await self.process.close()
 
     async def wait(self) -> int:
