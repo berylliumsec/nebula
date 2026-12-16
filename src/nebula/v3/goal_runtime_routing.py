@@ -1344,7 +1344,9 @@ async def route_goal_runtime(
         policy = await active_policy(store, environ)
     except RoutingConfigError as exc:
         raise RoutingRefused(str(exc)) from exc
-    if policy is None:
+    # Pinning (release) and unpinning (auto) need no routing policy: a pin
+    # only keeps the goal's runtime. A named route needs one.
+    if policy is None and route not in {"auto", "release"}:
         raise RoutingRefused(
             "goal runtime routing is off; save Settings → Automation → Goal "
             "models and wait for Butler's next check-in, or set "
@@ -1363,11 +1365,15 @@ async def route_goal_runtime(
     }:
         raise RoutingRefused("this chat has no open goal")
     project = await store.get(Engagement, session.engagement_id)
-    if not policy.in_scope(project, session.id, goal.id):
+    if policy is not None and not policy.in_scope(project, session.id, goal.id):
         raise RoutingRefused(
             f"this goal is outside the routing policy's projects/goals scope ({CONFIG_ENV})"
         )
-    if route not in {"auto", "release"} and policy.route(route) is None:
+    if (
+        route not in {"auto", "release"}
+        and policy is not None
+        and policy.route(route) is None
+    ):
         raise RoutingRefused(
             "choose auto, release or one of the routes: "
             + ", ".join(item.name for item in policy.routes)
@@ -1414,6 +1420,29 @@ async def route_goal_runtime(
             },
         )
         return {"outcome": "released", "runtime": signature}
+    if policy is None:
+        # Routing is off: unpinning only clears the pin.
+        if dry_run:
+            return {"dry_run": True, "outcome": "unpinned", "runtime": signature}
+
+        def unpin(updated: dict[str, Any]) -> dict[str, Any]:
+            updated.update(
+                released=False,
+                release_kind=None,
+                released_by=None,
+                override=None,
+                status="unpinned",
+            )
+            return updated
+
+        await _record(
+            store,
+            session,
+            goal,
+            unpin,
+            {"action": "unpinned", "reason": reason, "actor": actor},
+        )
+        return {"outcome": "unpinned", "runtime": signature}
     planned = {
         **state,
         "override": None if route == "auto" else route,

@@ -277,6 +277,29 @@ async def test_operator_and_butler_mark_priority_and_the_board_leads_with_it(
     items = board.json()["items"]
     assert [item["session_id"] for item in items] == [older.id, newer.id]
     assert items[0]["priority"] == "high" and items[1]["priority"] == "normal"
+    assert items[0]["runtime_pin"] is None
+    # A goal pinned to its runtime says who pinned it.
+    current = await store.get(ChatSession, newer.id)
+    await store.update(
+        ChatSession,
+        newer.id,
+        {
+            "metadata": {
+                **current.metadata,
+                "goal_runtime_routing": {
+                    "released": True,
+                    "release_kind": "butler",
+                    "released_by": "butler",
+                },
+            }
+        },
+        expected_revision=current.revision,
+    )
+    pinned = await client.get(
+        "/api/v1/butler/board", params={"section": "idle"}, headers=auth
+    )
+    by_id = {item["session_id"]: item for item in pinned.json()["items"]}
+    assert by_id[newer.id]["runtime_pin"] == "butler"
 
     cleared = await client.patch(
         f"/api/v1/chat-sessions/{older.id}", headers=auth, json={"priority": "normal"}

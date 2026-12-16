@@ -34,6 +34,7 @@ from sqlalchemy import Numeric, and_, case, func, literal, or_, select
 from sqlalchemy.orm import aliased
 
 from .work_priority import marked_high
+from .goal_runtime_routing import ROUTING_KEY, pinned_by
 from .goal_coordination import (
     CoordinationSelection,
     clear_coordination,
@@ -1012,6 +1013,8 @@ async def _item(
         "harness_profile_id": session.harness_profile_id,
         "model": session.model,
         "priority": "high" if marked_high(session.metadata) else "normal",
+        # Who pinned the goal to its runtime (Goal models pin), if anyone.
+        "runtime_pin": pinned_by(session.metadata.get(ROUTING_KEY)),
         "parent_session_id": session.parent_session_id,
         "is_subagent": is_subagent_session(session),
         "turn_id": header.id if header else None,

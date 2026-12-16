@@ -48,6 +48,8 @@ export interface ButlerBoardItem {
   sessionRevision?: number;
   /** Operator-set: this chat (or its project) is taken first wherever work waits. */
   priority?: "high";
+  /** Who pinned this goal to its runtime (Goal models pin); quota moves and routing leave it. */
+  runtimePin?: "operator" | "butler";
   /** Set when a chat hold covers this chat; it shows under Held. */
   hold?: BoardChatHold;
   /** Butler's newest open (or freshly resolved) recovery case about this chat. */
@@ -186,6 +188,7 @@ interface WireItem {
   proposed_by?: string | null;
   session_revision?: number | null;
   priority?: string | null;
+  runtime_pin?: string | null;
   hold?: { id: string; batch_id?: string | null; reason: string; created_at: string } | null;
   butler_case?: { id: string; status: string; session_id?: string | null; updated_at?: string | null } | null;
   work_stage?: unknown;
@@ -328,6 +331,7 @@ function mapItem(item: WireItem): ButlerBoardItem {
     proposedBy: item.proposed_by === "butler" ? "butler" : undefined,
     sessionRevision: item.session_revision ?? undefined,
     priority: item.priority === "high" ? "high" : undefined,
+    runtimePin: item.runtime_pin === "operator" || item.runtime_pin === "butler" ? item.runtime_pin : undefined,
     hold: item.hold ? {
       id: item.hold.id,
       batchId: item.hold.batch_id ?? undefined,

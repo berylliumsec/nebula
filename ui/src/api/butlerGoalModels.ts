@@ -83,12 +83,13 @@ export function saveButlerGoalModels(
 }
 
 /** Pin a goal to its current runtime (release) or hand it back to the setting (auto). */
-export function routeGoalRuntime(api: ApiClient, sessionId: string, route: "release" | "auto"): Promise<unknown> {
+export function routeGoalRuntime(api: ApiClient, sessionId: string, route: "release" | "auto", from = "Settings → Goal models"): Promise<unknown> {
   return api.request(`chat/sessions/${encodeURIComponent(sessionId)}/goal/runtime-route`, {
     method: "POST",
     body: JSON.stringify({
       route,
-      reason: route === "release" ? "Pinned from Settings → Goal models" : "Unpinned from Settings → Goal models",
+      reason: `${route === "release" ? "Pinned" : "Unpinned"} from ${from}`,
     }),
   });
 }
+

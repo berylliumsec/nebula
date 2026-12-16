@@ -1012,6 +1012,32 @@ async def test_operator_or_butler_pin_keeps_the_runtime_until_unpinned(
         await env.close()
 
 
+async def test_pin_and_unpin_work_with_routing_off(tmp_path, monkeypatch):
+    monkeypatch.delenv(routing.ENABLED_ENV, raising=False)
+    env = await _env(tmp_path)
+    try:
+        session = await _provider_goal(env)
+        result = await routing.route_goal_runtime(
+            env.store, session.id, route="release", reason="keep it", actor="operator"
+        )
+        assert result["outcome"] == "released"
+        state = _state(await env.store.get(ChatSession, session.id))
+        assert routing.pinned_by(state) == "operator"
+        with pytest.raises(routing.RoutingRefused, match="routing is off"):
+            await routing.route_goal_runtime(
+                env.store, session.id, route="validation", reason="x", actor="operator"
+            )
+        result = await routing.route_goal_runtime(
+            env.store, session.id, route="auto", reason="follow it", actor="operator"
+        )
+        assert result["outcome"] == "unpinned"
+        saved = await env.store.get(ChatSession, session.id)
+        assert not routing.runtime_pinned(_state(saved))
+        assert saved.model == BULK_MODEL
+    finally:
+        await env.close()
+
+
 def test_route_tool_is_a_registered_supervisor_action():
     from nebula.v3.butler_capabilities import SUPERVISOR_ACTIONS
 
