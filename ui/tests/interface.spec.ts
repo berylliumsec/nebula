@@ -16824,3 +16824,47 @@ reloadTest("iPhone assistant shell stays in desktop Butler mode and registers th
   await notifications.getByRole("button", {name: "Pause"}).click();
   await expect(notifications.getByRole("status").first()).toContainText("paused for this phone", {timeout: 15_000});
 });
+
+test("Butler mode opens each thread at its latest message and keeps a reader's place", async ({ page }) => {
+  await installTruthfulCore(page);
+  const thread = (id: string, title: string) => ({session_id: id, title, project: {id: "scratch-project", name: "Scratch project"}, state: "idle", answered: true, turn_id: null, updated_at: "2026-07-12T11:00:00Z"});
+  const threads = [thread("butler-thread-a", "First long thread"), thread("butler-thread-b", "Second long thread")];
+  const saved = (id: string) => Array.from({length: 40}, (_, index) => ({
+    ...entity, id: `${id}-message-${index + 1}`, engagement_id: "scratch-project", session_id: id, sequence: index + 1,
+    role: index % 2 ? "assistant" : "user", reasoning: "", citations: [], metadata: {},
+    content: index % 2 ? Array.from({length: 6}, (_, p) => `Paragraph ${p + 1} of Butler answer ${index + 1}.`).join("\n\n") : `Question ${index + 1}`,
+  }));
+  const counts = {active: 0, waiting: 0, failed: 0, idle: 0, completed: 0};
+  await page.context().route("**/api/v1/**", async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/butler/threads")) return route.fulfill({json: {items: threads}});
+    if (path.endsWith("/butler/board")) return route.fulfill({json: {counts, items: [], truncated: false}});
+    const match = path.match(/\/chat\/sessions\/(butler-thread-[ab])\/messages$/);
+    if (match) return route.fulfill({json: saved(match[1])});
+    await route.fallback();
+  });
+  const log = page.getByRole("log", {name: "Butler thread messages"});
+  const distanceFromLatest = () => log.evaluate(element => element.scrollHeight - element.scrollTop - element.clientHeight);
+
+  await page.goto("/butler?tab=threads&thread=butler-thread-a");
+  await expect(log.getByText("Paragraph 6 of Butler answer 40.")).toBeInViewport();
+  expect(await log.evaluate(element => element.scrollHeight > element.clientHeight * 2)).toBe(true);
+  expect(await distanceFromLatest()).toBeLessThanOrEqual(2);
+
+  // Reading older messages is never pulled back to the latest one.
+  await log.evaluate(element => element.scrollTo({top: 0}));
+  await expect(page.getByRole("button", {name: "Jump to latest message"})).toBeVisible();
+  await page.evaluate(() => new Promise(requestAnimationFrame));
+  expect(await log.evaluate(element => element.scrollTop)).toBe(0);
+
+  // Opening another thread from there lands on its latest message too.
+  await page.evaluate(() => {
+    const next = new URL(location.href);
+    next.searchParams.set("thread", "butler-thread-b");
+    history.pushState({}, "", `${next.pathname}${next.search}`);
+    dispatchEvent(new PopStateEvent("popstate"));
+  });
+  await expect(page).toHaveURL(/thread=butler-thread-b/);
+  await expect(log.getByText("Paragraph 6 of Butler answer 40.")).toBeInViewport();
+  expect(await distanceFromLatest()).toBeLessThanOrEqual(2);
+});

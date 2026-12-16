@@ -168,13 +168,22 @@ export function ButlerModePage() {
   const railHidden = !compact && hidden.rail;
   const boardHidden = !compact && hidden.board;
   const messagesRef = useRef<HTMLDivElement | null>(null);
+  // An opened thread starts at its latest message and follows Butler's
+  // answer until the reader scrolls up to read; reaching the end resumes it.
+  const followLatest = useRef(true);
   const [awayFromLatest, setAwayFromLatest] = useState(false);
   const measureLatest = useCallback(() => {
     const element = messagesRef.current;
     setAwayFromLatest(Boolean(element && element.scrollHeight - element.scrollTop - element.clientHeight > LATEST_SLACK_PX));
   }, []);
+  const readerScrolled = useCallback(() => {
+    const element = messagesRef.current;
+    if (element) followLatest.current = element.scrollHeight - element.scrollTop - element.clientHeight <= LATEST_SLACK_PX;
+    measureLatest();
+  }, [measureLatest]);
   const jumpToLatest = () => {
     const element = messagesRef.current;
+    followLatest.current = true;
     if (element) element.scrollTo({ top: element.scrollHeight });
   };
   const [params, setParams] = useSearchParams();
@@ -413,6 +422,7 @@ export function ButlerModePage() {
   }, [api]);
 
   useEffect(() => { if (openThreadId) void loadMessages(openThreadId); }, [openThreadId, loadMessages]);
+  useLayoutEffect(() => { followLatest.current = true; }, [openThreadId]);
 
   // A thread working without this device's stream (a reload, another device,
   // or a turn Core resumed after a restart): read its steps from Core.
@@ -2024,8 +2034,13 @@ export function ButlerModePage() {
     readMessages={coreState === "online" && api ? loadMessages : undefined}
     onOpenThread={(threadId) => openThread(threadId, true)} onOpenGoal={openBrief} />;
   const aboutProjects = askTrayProjects(about);
-  // Content grows while Butler answers, so recheck after each render whether the newest message is in view.
-  useLayoutEffect(measureLatest);
+  // Content grows while Butler answers: keep a following reader on the newest
+  // message, and recheck after each render whether it is in view.
+  useLayoutEffect(() => {
+    const element = messagesRef.current;
+    if (element && followLatest.current) element.scrollTop = element.scrollHeight;
+    measureLatest();
+  });
   const railToggle = compact ? null : <button type="button" className={styles.iconButton} aria-label={railHidden ? "Show threads list" : "Hide threads list"} title={railHidden ? "Show threads list" : "Hide threads list"} aria-pressed={railHidden} onClick={() => setHidden((prior) => ({ ...prior, rail: !prior.rail }))}><PanelLeft size={16} aria-hidden="true" /></button>;
   const boardToggle = compact ? null : <button type="button" className={`${styles.iconButton} ${styles.panelToggleEnd}`} aria-label={boardHidden ? "Show board" : "Hide board"} title={boardHidden ? "Show board" : "Hide board"} aria-pressed={boardHidden} onClick={() => setHidden((prior) => ({ ...prior, board: !prior.board }))}><PanelRight size={16} aria-hidden="true" /></button>;
   const conversation = <section className={styles.conversation} aria-label={openThreadSummary ? `Thread: ${openThreadSummary.title}` : "New Butler thread"}>
@@ -2065,7 +2080,7 @@ export function ButlerModePage() {
     {openThreadSummary && rename?.sessionId === openThreadSummary.sessionId && rename.error && <div className={styles.error} role="alert">{rename.error}</div>}
     {openSiblings.length > 0 && !showCombined && <p className={styles.siblings}><button type="button" className={styles.link} onClick={() => openThread(openThreadId)}>Combined answer</button><span className={styles.muted}>Asked together with</span>{openSiblings.map((item) => <button key={item.threadId} type="button" className={styles.link} onClick={() => openThread(item.threadId, true)}>{item.projectName} →</button>)}</p>}
     <div className={styles.messagesWrap}>
-    <div ref={messagesRef} className={styles.messages} role="log" aria-label="Butler thread messages" aria-live="polite" onScroll={measureLatest}>
+    <div ref={messagesRef} className={styles.messages} role="log" aria-label="Butler thread messages" aria-live="polite" onScroll={readerScrolled}>
       {!openThreadId && <p className={styles.empty}>Ask Butler about anything across your projects — what needs you, what's stuck, what to pause. Butler keeps working on each thread while you start the next.</p>}
       {openThreadId && !showCombined && threadError[openThreadId] && <div className={styles.error} role="alert">{threadError[openThreadId]} <button type="button" className={styles.link} onClick={() => void loadMessages(openThreadId)}>Retry</button></div>}
       {showCombined && !firstQuestion && <><div className={styles.question}>{openLive?.prompt}</div>{combinedAnswer}</>}
