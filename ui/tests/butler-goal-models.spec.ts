@@ -13,8 +13,9 @@ import { withOwnedCleanup } from "./fixtures/owned-cleanup";
  * Butler goal models on a production-built LAN Core: Settings lists the Work
  * stage labels projects use, offers the configured providers' models, saves a
  * model for a stage through Core with its revision, shows that it applies at
- * Butler's next check-in, lists a second model for the stage in order, and
- * the saved rows survive a reload.
+ * Butler's next check-in, lists a second model for the stage in order, picks
+ * bulk and deep subagent tiers and the bulk check-in, and the saved rows
+ * survive a reload.
  */
 
 interface TestCore {
@@ -119,7 +120,7 @@ test("Butler goal models save by Work stage on production LAN Core", async ({ pa
       };
       const fast = await provider("Fast fixture", "deepseek/deepseek-v4-reasoner-0925-fast");
       const deep = await provider("Deep fixture", "model-deep");
-      type Read = { revision: number; stages: Array<{ stage: string; main: { profile_id: string; model: string } | null; alternatives?: Array<{ model: string }> }>; stage_catalog: Array<{ label: string }>; pending_apply: boolean };
+      type Read = { revision: number; stages: Array<{ stage: string; main: { profile_id: string; model: string } | null; alternatives?: Array<{ model: string }>; subagents?: { model: string } | null; deep_subagents?: { model: string } | null }>; stage_catalog: Array<{ label: string }>; pending_apply: boolean; bulk_check_in_tool_calls: number };
       const before = await (await api.get("butler/goal-models")).json() as Read;
       expect(before.stage_catalog.map(stage => stage.label)).toEqual(["Discovery", "Build"]);
 
@@ -148,11 +149,21 @@ test("Butler goal models save by Work stage on production LAN Core", async ({ pa
       const anyMain = await section.getByRole("combobox", { name: "Any stage main agent", exact: true }).boundingBox();
       const anyEffort = await section.getByRole("combobox", { name: "Any stage main agent effort", exact: true }).boundingBox();
       const buildMain = await buildPicker.boundingBox();
-      const buildSubagents = await section.getByRole("combobox", { name: "Build subagents", exact: true }).boundingBox();
+      await section.getByRole("combobox", { name: "Build bulk subagents", exact: true }).selectOption(`provider|${fast}|deepseek/deepseek-v4-reasoner-0925-fast`);
+      await section.getByRole("combobox", { name: "Build deep subagents", exact: true }).selectOption(`provider|${deep}|model-deep`);
+      const checkIn = section.getByRole("spinbutton", { name: /Bulk check-in/ });
+      await checkIn.fill("90");
+      const buildSubagents = await section.getByRole("combobox", { name: "Build bulk subagents", exact: true }).boundingBox();
+      const buildDeep = await section.getByRole("combobox", { name: "Build deep subagents", exact: true }).boundingBox();
       const overlaps = (a: typeof anyMain, b: typeof anyMain) => Boolean(a && b && a.x < b.x + b.width - 1 && b.x < a.x + a.width - 1 && a.y < b.y + b.height - 1 && b.y < a.y + a.height - 1);
       expect(anyEffort, "provider effort picker shown").toBeTruthy();
       expect(overlaps(anyMain, anyEffort), "model and effort overlap").toBe(false);
       expect(overlaps(buildMain, buildSubagents), "model and subagents overlap").toBe(false);
+      expect(overlaps(buildSubagents, buildDeep), "bulk and deep tiers overlap").toBe(false);
+      for (const control of [checkIn, section.getByRole("combobox", { name: "Build deep subagents", exact: true })]) {
+        const fit = await control.boundingBox();
+        expect(fit && fit.x >= 0 && fit.x + fit.width <= width + 1, `tier control fits ${width}px`).toBe(true);
+      }
       expect(await section.evaluate((element) => element.scrollWidth <= element.clientWidth + 1), "goal models scroll sideways").toBe(true);
       await section.getByRole("button", { name: "Save" }).click();
       await expect(section.getByText(/applies at Butler's next check-in/)).toBeVisible({ timeout: 30_000 });
@@ -164,6 +175,8 @@ test("Butler goal models save by Work stage on production LAN Core", async ({ pa
       expect(saved.revision).toBeGreaterThan(before.revision);
       expect(saved.pending_apply).toBe(true);
       expect(saved.stages.map(row => [row.stage, row.main?.profile_id, row.main?.model])).toEqual([["Build", deep, "model-deep"]]);
+      expect(saved.stages.map(row => [row.subagents?.model, row.deep_subagents?.model])).toEqual([["deepseek/deepseek-v4-reasoner-0925-fast", "model-deep"]]);
+      expect(saved.bulk_check_in_tool_calls).toBe(90);
 
       // A stage may list a second model, so Butler can move its goals between them.
       await section.getByRole("button", { name: "Add a model to Build" }).click();
@@ -182,6 +195,8 @@ test("Butler goal models save by Work stage on production LAN Core", async ({ pa
       await expect(page.locator("#butler-goal-models-settings").getByRole("combobox", { name: "Build main agent", exact: true })).toHaveValue(`provider|${deep}|model-deep`, { timeout: 30_000 });
       await expect(page.locator("#butler-goal-models-settings").getByRole("combobox", { name: "Build model 2", exact: true })).toHaveValue(`provider|${fast}|deepseek/deepseek-v4-reasoner-0925-fast`);
       await expect(page.locator("#butler-goal-models-settings").getByRole("combobox", { name: "Any stage main agent", exact: true })).toHaveValue(`provider|${fast}|deepseek/deepseek-v4-reasoner-0925-fast`);
+      await expect(page.locator("#butler-goal-models-settings").getByRole("combobox", { name: "Build deep subagents", exact: true })).toHaveValue(`provider|${deep}|model-deep`);
+      await expect(page.locator("#butler-goal-models-settings").getByRole("spinbutton", { name: /Bulk check-in/ })).toHaveValue("90");
     } finally {
       await api.dispose();
     }

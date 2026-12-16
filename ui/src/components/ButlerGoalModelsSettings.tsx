@@ -20,7 +20,7 @@ import { announceSettingsSaved } from "./SettingsSaveFeedback";
 import { Timestamp } from "./Timestamp";
 import styles from "./ButlerGoalModelsSettings.module.css";
 
-type Part = "main" | "subagents" | "fallback";
+type Part = "main" | "subagents" | "deep_subagents" | "fallback";
 /** In the editor a just-added model slot is null until a model is picked. */
 type DraftRow = Omit<GoalModelRow, "alternatives"> & { alternatives?: (GoalModelRuntime | null)[] };
 type Rows = { default: DraftRow; stages: Record<string, DraftRow> };
@@ -39,6 +39,7 @@ const WHEN_LABELS: Record<GoalModelsGoal["when"], string> = {
   next_turn: "Next turn",
 };
 const GOALS_SHOWN = 8;
+const CHECK_IN_DEFAULT = 150;
 
 function key(label: string): string {
   return label.trim().replace(/\s+/g, " ").toLocaleLowerCase();
@@ -58,6 +59,7 @@ function payload(rows: Rows, order: string[]): { default: GoalModelRow | null; s
       main: row.main ?? null,
       alternatives,
       subagents: row.main ? row.subagents ?? null : null,
+      deep_subagents: row.main ? row.deep_subagents ?? null : null,
       fallback: hasHarness(row) ? row.fallback ?? null : null,
     };
   };
@@ -178,6 +180,7 @@ export function ButlerGoalModelsSettings({ api, previewMode = false }: { api?: A
   const [refreshKey, setRefreshKey] = useState(0);
   const [allGoals, setAllGoals] = useState(false);
   const [pinning, setPinning] = useState<string>();
+  const [checkIn, setCheckIn] = useState<string>(String(CHECK_IN_DEFAULT));
 
   const load = useCallback((signal?: AbortSignal) => {
     if (!api || previewMode) return Promise.resolve();
@@ -187,6 +190,7 @@ export function ButlerGoalModelsSettings({ api, previewMode = false }: { api?: A
         if (signal?.aborted) return;
         setData(next);
         setRows(rowsFrom(next));
+        setCheckIn(String(next.bulk_check_in_tool_calls ?? CHECK_IN_DEFAULT));
         setError(undefined);
       })
       .catch((caught) => {
@@ -216,7 +220,9 @@ export function ButlerGoalModelsSettings({ api, previewMode = false }: { api?: A
     return labels;
   }, [data]);
   const catalog = useMemo(() => new Map((data?.stage_catalog ?? []).map((item) => [key(item.label), item])), [data]);
-  const dirty = Boolean(data) && JSON.stringify(payload(rows, order)) !== JSON.stringify(payload(rowsFrom(data!), order));
+  const checkInValue = /^\d{1,6}$/.test(checkIn.trim()) ? Math.min(Number(checkIn.trim()), 100_000) : undefined;
+  const checkInChanged = Boolean(data) && checkInValue !== undefined && checkInValue !== (data!.bulk_check_in_tool_calls ?? CHECK_IN_DEFAULT);
+  const dirty = Boolean(data) && (checkInChanged || JSON.stringify(payload(rows, order)) !== JSON.stringify(payload(rowsFrom(data!), order)));
   const editable = Boolean(api) && !previewMode && !loading && !saving && Boolean(data);
 
   const change = (label: string | null, edit: (row: DraftRow) => DraftRow) => {
@@ -245,11 +251,13 @@ export function ButlerGoalModelsSettings({ api, previewMode = false }: { api?: A
     if (!api || !data) return;
     setSaving(true);
     setError(undefined);
+    const rowsChanged = JSON.stringify(payload(rows, order)) !== JSON.stringify(payload(rowsFrom(data), order));
     try {
-      const next = await saveButlerGoalModels(api, payload(rows, order), data.revision);
+      const next = await saveButlerGoalModels(api, payload(rows, order), data.revision, checkInChanged ? checkInValue : undefined);
       setData(next);
       setRows(rowsFrom(next));
-      setNotice("Saved. Butler applies it at its next check-in.");
+      setCheckIn(String(next.bulk_check_in_tool_calls ?? CHECK_IN_DEFAULT));
+      setNotice(rowsChanged ? "Saved. Butler applies it at its next check-in." : "Saved. The bulk check-in applies now.");
       announceSettingsSaved("Goal models saved");
     } catch (caught) {
       void logCaughtDiagnostic("interface.butler_goal_models.save_failed", "Goal models could not be saved.", caught, "butler");
@@ -310,7 +318,16 @@ export function ButlerGoalModelsSettings({ api, previewMode = false }: { api?: A
       </div>
       <div role="cell" className={styles.cell}>
         <span className={styles.cellLabel}>Subagents</span>
-        {inherits ? <span className={styles.muted}>Use Any stage</span> : <RuntimePicker id={`${idBase}-subagents`} label={`${name} subagents`} value={row?.subagents} empty="Same as main agent" harnesses={harnesses} providers={providers} disabled={!editable || !row?.main} onChange={(runtime) => update(label, "subagents", runtime)} />}
+        {inherits ? <span className={styles.muted}>Use Any stage</span> : <div className={styles.tiers}>
+          <div className={styles.tier}>
+            <span className={styles.tierLabel} title="Sweeps, command runs, log and index pulls, mechanical edits">Bulk</span>
+            <RuntimePicker id={`${idBase}-subagents`} label={`${name} bulk subagents`} value={row?.subagents} empty="Same as main agent" harnesses={harnesses} providers={providers} disabled={!editable || !row?.main} onChange={(runtime) => update(label, "subagents", runtime)} />
+          </div>
+          <div className={styles.tier}>
+            <span className={styles.tierLabel} title="Proofs, root-causing, exploit reasoning, reviews">Deep</span>
+            <RuntimePicker id={`${idBase}-deep-subagents`} label={`${name} deep subagents`} value={row?.deep_subagents} empty="Same as Bulk" harnesses={harnesses} providers={providers} disabled={!editable || !row?.main} onChange={(runtime) => update(label, "deep_subagents", runtime)} />
+          </div>
+        </div>}
       </div>
       <div role="cell" className={styles.cell}>
         <span className={styles.cellLabel}>If rate-limited</span>
@@ -346,12 +363,17 @@ export function ButlerGoalModelsSettings({ api, previewMode = false }: { api?: A
       </p>
       <div className={styles.table} role="table" aria-label="Goal models by Work stage">
         <div className={`${styles.row} ${styles.goalRow} ${styles.header}`} role="row">
-          <span role="columnheader">Stage</span><span role="columnheader">Models · first is preferred</span><span role="columnheader">Subagents</span><span role="columnheader">If rate-limited</span>
+          <span role="columnheader">Stage</span><span role="columnheader">Models · first is preferred</span><span role="columnheader">Subagents · bulk and deep</span><span role="columnheader">If rate-limited</span>
         </div>
         {renderRow(null)}
         {order.map((label) => renderRow(label))}
         {!order.length && <p className={styles.empty}>No project has Work stages yet. Every goal uses Any stage; add stages on the Work page.</p>}
       </div>
+      <label className={styles.checkIn} htmlFor="goal-models-bulk-check-in">
+        <span>Bulk check-in: tell Butler when a bulk subagent has made</span>
+        <input id="goal-models-bulk-check-in" type="number" inputMode="numeric" min={0} max={100000} step={1} value={checkIn} disabled={!editable} aria-invalid={checkInValue === undefined} aria-describedby="goal-models-bulk-check-in-hint" onChange={(event) => { setNotice(undefined); setCheckIn(event.target.value); }} />
+        <span id="goal-models-bulk-check-in-hint">tool calls without a report or message. 0 turns it off; it never stops the subagent.</span>
+      </label>
       {goals.length > 0 && <div className={styles.goals}>
         <h3>Goals not on their stage's model <span className={styles.count}>{goals.length}</span></h3>
         <ul>

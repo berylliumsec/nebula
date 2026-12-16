@@ -79,6 +79,48 @@
   flex: 0 1 136px;
 }
 
+.tiers {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tier {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tier > div {
+  flex: 1;
+  min-width: 0;
+}
+
+.tierLabel {
+  flex: none;
+  width: 34px;
+  line-height: 36px;
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+.checkIn {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin-top: 12px;
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+
+.checkIn input {
+  width: 84px;
+  min-height: 36px;
+}
+
 .models {
   display: flex;
   flex-direction: column;
@@ -255,6 +297,10 @@
   }
 
   .picker select { min-height: var(--touch-target); }
+
+  .checkIn input { min-height: var(--touch-target); }
+
+  .tierLabel { line-height: var(--touch-target); }
 
   .picker select:first-child {
     flex-basis: 100%;

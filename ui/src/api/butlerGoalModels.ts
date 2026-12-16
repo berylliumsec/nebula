@@ -21,7 +21,10 @@ export interface GoalModelRow {
   stage: string;
   main?: GoalModelRuntime | null;
   alternatives?: GoalModelRuntime[];
+  /** The bulk subagent tier; unset runs subagents on the main runtime. */
   subagents?: GoalModelRuntime | null;
+  /** The deep subagent tier for reasoning-heavy work; unset uses bulk. */
+  deep_subagents?: GoalModelRuntime | null;
   fallback?: GoalModelRuntime | null;
 }
 
@@ -65,6 +68,8 @@ export interface ButlerGoalModels {
   template: string;
   template_in_butler_md: boolean | null;
   preview: string;
+  /** Tool calls without a report before Core signals a bulk subagent; 0 is off. */
+  bulk_check_in_tool_calls: number;
 }
 
 export function getButlerGoalModels(api: ApiClient, signal?: AbortSignal): Promise<ButlerGoalModels> {
@@ -75,10 +80,15 @@ export function saveButlerGoalModels(
   api: ApiClient,
   rows: { default: GoalModelRow | null; stages: GoalModelRow[] },
   expectedRevision: number,
+  bulkCheckInToolCalls?: number,
 ): Promise<ButlerGoalModels> {
   return api.request<ButlerGoalModels>("butler/goal-models", {
     method: "PUT",
-    body: JSON.stringify({ ...rows, expected_revision: expectedRevision }),
+    body: JSON.stringify({
+      ...rows,
+      ...(bulkCheckInToolCalls === undefined ? {} : { bulk_check_in_tool_calls: bulkCheckInToolCalls }),
+      expected_revision: expectedRevision,
+    }),
   });
 }
 
