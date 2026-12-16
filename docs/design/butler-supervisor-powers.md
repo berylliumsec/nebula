@@ -51,6 +51,11 @@ All of these are reached through Butler's existing gateway
 **Where the tools are available:**
 - Interactive project Butler.
 - The global periodic check.
+- Other background checks (goal monitors, event check-ins, closure reviews):
+  `github_pr` and `github_issue` only, so a check that needs to open, check or
+  merge a pull request uses the operator's script instead of raw git
+  credentials or `gh`. In unrestricted mode they also get `shell`, `signal`
+  and `core_api`.
 - Not on the home observer, except in unrestricted mode (`shell`, `signal`, `core_api`).
 
 They run only when the switch is on, and each call re-reads the policy. Under the global
