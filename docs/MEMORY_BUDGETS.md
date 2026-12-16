@@ -213,8 +213,17 @@ process exists. Every command then starts inside that group as Core's OS user:
   the `docker` group cannot leave the group. Root owns the group directories,
   so the workload cannot write `cgroup.procs` elsewhere.
 - A private mount namespace hides the runner socket, `/run/user/<uid>` (the
-  user's systemd and D-Bus sockets) and container daemon sockets. The runner
-  also refuses any client process that is inside a job group.
+  user's systemd and D-Bus sockets) and container daemon sockets, and gives
+  the job its own empty `/tmp/tmux-<uid>`, so `tmux` cannot open a window in a
+  server that runs outside the job. The runner also refuses any client process
+  that is inside a job group.
+- An nftables table, `nebula_memory_runner_<uid>`, rejects TCP connections from
+  job groups to this host's own sshd ports (any local address, including the
+  LAN address). `ssh localhost` would otherwise open a login session whose
+  processes start outside the group, with no memory limit or cleanup. The
+  runner loads the table at start and reports `login_isolation` in its info; a
+  host without `nft` keeps running commands, logs
+  `login_isolation_unavailable` and reports `login_isolation: false`.
 - Usage, peak and the kernel `oom_kill` count are sampled from the group.
   A positive `oom_kill` count ends the worker with `memory_limit_exceeded`; the
   next command starts a new worker with the same saved budget.
@@ -226,9 +235,11 @@ process exists. Every command then starts inside that group as Core's OS user:
 
 Remaining boundary: Host commands still run as Core's OS user with its
 filesystem and network access. The runner prevents them from leaving the
-memory group through the kernel, setuid programs or local service sockets. It
-does not stop a command from asking a network service, for example `ssh
-localhost` with the user's own keys, to run work outside Nebula.
+memory group through the kernel, setuid programs, local service sockets, an
+outside tmux server or a login to this host's sshd. It does not stop a command
+from asking another network service to run work outside Nebula, for example
+an SSH login to a second host that then logs back in to this one, or a
+`screen` session that was already running outside the job.
 
 ## Remote runner for SSH commands
 

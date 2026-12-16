@@ -19,9 +19,12 @@ Containment guarantees for every spawned process:
   supplementary groups and ``no_new_privs`` (setuid helpers such as ``sudo``,
   ``at`` or ``crontab`` cannot escalate).
 * A private mount namespace hides the runner socket, the user's systemd/D-Bus
-  runtime directory and container daemon sockets, so the workload cannot ask a
-  daemon outside its group to run work on its behalf. Clients whose process is
-  inside a job group are refused regardless.
+  runtime directory, container daemon sockets and the user's tmux servers, so
+  the workload cannot ask a daemon outside its group to run work on its behalf.
+  Clients whose process is inside a job group are refused regardless.
+* An nftables rule rejects TCP connections from job groups to this host's own
+  sshd ports, so ``ssh localhost`` cannot open a login session (and its
+  processes) outside the group.
 * Cleanup uses ``cgroup.kill`` and only reports an empty group after the kernel
   reports ``populated 0`` and the directory has been removed.
 """
@@ -83,6 +86,15 @@ for target in /run/docker.sock /var/run/docker.sock; do
     /usr/bin/mount --bind /dev/null "$target"
   fi
 done
+# A tmux server started outside the job would run new windows outside it. Give
+# the job its own empty tmux directory; a server it starts there stays inside.
+tmux_dir="/tmp/tmux-$uid"
+if [ ! -e "$tmux_dir" ]; then
+  /usr/bin/install -d -m 0700 -o "$uid" -g "$gid" "$tmux_dir" || true
+fi
+if [ -d "$tmux_dir" ] && [ ! -L "$tmux_dir" ]; then
+  /usr/bin/mount -t tmpfs -o "size=1m,mode=0700,uid=$uid,gid=$gid,nosuid,nodev,noexec" nebula-tmux "$tmux_dir"
+fi
 exec /usr/bin/setpriv --reuid="$uid" --regid="$gid" --clear-groups \
   --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs \
   -- /bin/sh -c '
@@ -97,6 +109,64 @@ exec /usr/bin/env -i "$@"
 # The runner inspects the blocked stage through /proc while it waits at each
 # gate. The gate is a root-owned FIFO opened by stage 1 as root and inherited by
 # stage 2 on descriptor 3, so the workload never needs access to its path.
+
+
+NFT_PATHS = ("/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft")
+SSHD_PATHS = ("/usr/sbin/sshd", "/sbin/sshd", "/usr/bin/sshd")
+DEFAULT_SSH_PORT = 22
+
+
+def sshd_ports() -> list[int]:
+    """The TCP ports this host's sshd listens on (always including 22)."""
+
+    ports = {DEFAULT_SSH_PORT}
+    for path in SSHD_PATHS:
+        if not os.access(path, os.X_OK):
+            continue
+        try:
+            output = subprocess.run(
+                [path, "-T"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                env={"PATH": SAFE_PATH, "LANG": "C"},
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            # diagnostic-expected: the default port is still covered.
+            break
+        for line in output.splitlines():
+            key, _, value = line.strip().partition(" ")
+            if key.lower() == "port" and value.isdecimal() and 0 < int(value) < 65536:
+                ports.add(int(value))
+        break
+    return sorted(ports)
+
+
+def login_isolation_ruleset(table: str, jobs: Path, ports: list[int]) -> str:
+    """An nftables ruleset that keeps job groups from logging in to this host.
+
+    Traffic to any of the host's own addresses leaves through ``lo``, so one
+    rule covers localhost, ::1 and the host's LAN addresses. The first two lines
+    make loading idempotent: they replace a table left by an earlier start.
+    """
+
+    relative = jobs.relative_to(CGROUP_MOUNT)
+    text = str(relative)
+    if not relative.parts or any(character in text for character in '"\n'):
+        raise RunnerError("unsupported", "the job cgroup path cannot be matched")
+    port_list = ", ".join(str(port) for port in ports)
+    return (
+        f"table inet {table} {{}}\n"
+        f"delete table inet {table}\n"
+        f"table inet {table} {{\n"
+        "  chain output {\n"
+        "    type filter hook output priority filter; policy accept;\n"
+        f'    oifname "lo" tcp dport {{ {port_list} }} '
+        f'socket cgroupv2 level {len(relative.parts)} "{text}" '
+        "reject with tcp reset\n"
+        "  }\n"
+        "}\n"
+    )
 
 
 class RunnerError(Exception):
@@ -182,6 +252,7 @@ class Runner:
         self.authority = ""
         self.stage_path = state / "stage.sh"
         self.swap_supported = False
+        self.login_isolation = False
 
     # -- setup -----------------------------------------------------------
     def prepare(self) -> None:
@@ -224,6 +295,46 @@ class Runner:
         for tool in ("/usr/bin/setpriv", "/usr/bin/unshare", "/usr/bin/mount"):
             if not os.access(tool, os.X_OK):
                 raise RunnerError("unsupported", f"{tool} is required")
+        self.isolate_logins()
+
+    def isolate_logins(self) -> None:
+        """Reject job connections to this host's sshd (``ssh localhost``).
+
+        sshd is a daemon outside the job group: a login it opens starts a new
+        session scope, so its processes would escape the memory limit and
+        cleanup. A host without nftables keeps running commands and reports
+        ``login_isolation: false``.
+        """
+
+        nft = next((path for path in NFT_PATHS if os.access(path, os.X_OK)), None)
+        detail = "nft is not installed"
+        if nft is not None:
+            try:
+                ruleset = login_isolation_ruleset(
+                    f"nebula_memory_runner_{self.client_uid}", self.jobs, sshd_ports()
+                )
+                result = subprocess.run(
+                    [nft, "-f", "-"],
+                    input=ruleset,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    env={"PATH": SAFE_PATH, "LANG": "C"},
+                )
+                if result.returncode == 0:
+                    self.login_isolation = True
+                    return
+                detail = (
+                    result.stderr.strip()[:500] or f"nft exited {result.returncode}"
+                )
+            except (OSError, subprocess.SubprocessError, RunnerError) as error:
+                # diagnostic-expected: reported in the service log and runner info.
+                detail = str(error) or type(error).__name__
+        self.login_isolation = False
+        print(
+            json.dumps({"event": "login_isolation_unavailable", "detail": detail}),
+            flush=True,
+        )
 
     # -- operations ------------------------------------------------------
     def info(self) -> dict[str, Any]:
@@ -241,6 +352,7 @@ class Runner:
             "explicit_swap": self.swap_supported,
             "pressure_threshold": True,
             "live_update": True,
+            "login_isolation": self.login_isolation,
             "capacity_bytes": total,
         }
 
