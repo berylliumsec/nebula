@@ -244,6 +244,16 @@ HOST_SUPERVISOR_ACTIONS = frozenset(
         "nebula.supervisor.core_api",
     }
 )
+# The typed GitHub pull request and issue tools run the operator's configured
+# scripts on the host. Background checks (goal monitors, event check-ins) get
+# them while the kill switch is on, so a check that finds a PR to open, check
+# or merge does not fall back to raw git credentials or gh.
+CHECK_GITHUB_ACTIONS = frozenset(
+    {
+        "nebula.supervisor.github_pr",
+        "nebula.supervisor.github_issue",
+    }
+)
 
 
 def _unrestricted() -> bool:
@@ -690,6 +700,15 @@ class ButlerCapabilities:
                         )
                     }
                 )
+            if not observer:
+                self._actions.update(
+                    {
+                        plugin.spec.name: plugin
+                        for plugin in self._check_github_actions(
+                            store, project_id, actor=actor
+                        )
+                    }
+                )
             if not observer and work is not None:
                 # An event check (a goal blocked, a refusal) is often what
                 # needs the operator; without the typed tools it can only
@@ -770,6 +789,33 @@ class ButlerCapabilities:
                 *ButlerCoreApi(project_id=project_id, actor=actor).actions(),
             )
             if plugin.spec.name in HOST_SUPERVISOR_ACTIONS
+        ]
+
+    @staticmethod
+    def _check_github_actions(
+        store: NebulaStore, project_id: str, *, actor: str
+    ) -> list[AnalysisTool]:
+        """The typed GitHub PR and issue tools for a check, while the kill switch is on."""
+
+        from .butler_host_ops import ButlerHostOps
+        from .butler_supervisor_policy import load_policy
+
+        try:
+            if not load_policy().enabled:
+                return []
+        except ValueError:
+            # diagnostic-expected: a malformed host allowlist keeps the tools off.
+            return []
+
+        async def record_event(entry: dict[str, Any]) -> None:
+            await record_supervisor_event(store, project_id, entry)
+
+        return [
+            plugin
+            for plugin in ButlerHostOps(
+                project_id=project_id, actor=actor, event_sink=record_event
+            ).actions()
+            if plugin.spec.name in CHECK_GITHUB_ACTIONS
         ]
 
     @staticmethod

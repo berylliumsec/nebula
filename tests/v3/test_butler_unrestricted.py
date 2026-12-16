@@ -325,6 +325,49 @@ async def test_home_observer_gets_host_tools_and_runs_them_locally(
 
 
 @pytest.mark.anyio
+async def test_event_checks_get_the_github_tools_while_the_kill_switch_is_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nebula.v3.domain import ButlerRecoveryCase
+
+    github = {"nebula.supervisor.github_pr", "nebula.supervisor.github_issue"}
+    store = NebulaStore(tmp_path / "core.db")
+    try:
+        project = await store.create(Engagement(name="Synthetic project"))
+        case = await store.create(
+            ButlerRecoveryCase(
+                engagement_id=project.id,
+                trigger="immediate",
+                signal="goal.blocked",
+                source_event_id="synthetic-event",
+                source_event_sequence=1,
+                authority_revision=1,
+                status="investigating",
+                summary="Goal check-in",
+            )
+        )
+        env = _env(tmp_path, NEBULA_BUTLER_SUPERVISOR_ENABLED="1")
+        del env["NEBULA_BUTLER_SUPERVISOR_UNRESTRICTED"]
+        monkeypatch.delenv("NEBULA_BUTLER_SUPERVISOR_UNRESTRICTED", raising=False)
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
+        check = await ButlerCapabilities.create(
+            store, None, project.id, background_case_id=case.id
+        )
+        assert github <= set(check._actions)
+        assert "nebula.supervisor.shell" not in check._actions
+
+        monkeypatch.delenv("NEBULA_BUTLER_SUPERVISOR_ENABLED")
+        off = await ButlerCapabilities.create(
+            store, None, project.id, background_case_id=case.id
+        )
+        assert not github & set(off._actions)
+    finally:
+        await store.event_history.close()
+        await store.database.dispose()
+
+
+@pytest.mark.anyio
 async def test_routes_come_from_the_served_kernel_in_a_frozen_release(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
