@@ -20,6 +20,7 @@ from .recovery_markers import (
     PROJECT_RUNTIME_STOP_CAUSE,
     PROJECT_RUNTIME_STOPPED,
     TURN_CALLBACK_STALL,
+    TURN_FOLLOW_UP_WAKE,
     TURN_GOAL_AUTO_RETRY,
 )
 from .async_utils import MaybeAsync
@@ -425,6 +426,7 @@ from .project_instructions import (
     project_instructions_text,
 )
 from .chat_subagents import (
+    FOLLOW_UP_WAITING_NOTE,
     GOAL_BUDGET_STOP_NOTE,
     PARENT_STOPPED_NOTE,
     SUBAGENT_CHILD_INSTRUCTIONS,
@@ -4454,6 +4456,67 @@ class ChatService:
             and stall.get("step") == entry.get("step")
             and stall.get("tool_call_id") == entry.get("tool_call_id")
         )
+
+    @staticmethod
+    def _follow_up_wake_due(turn: ChatTurn, entry: Mapping[str, Any]) -> bool:
+        """Whether a queued follow-up ended this parked subagent or reply wait."""
+
+        wake = turn.request_snapshot.get(TURN_FOLLOW_UP_WAKE)
+        return (
+            isinstance(wake, dict)
+            and entry.get("status") == "waiting_callback"
+            and wake.get("step") == entry.get("step")
+            and wake.get("tool_call_id") == entry.get("tool_call_id")
+        )
+
+    async def end_subagent_wait_for_follow_up(self, turn: ChatTurn) -> bool:
+        """End a provider turn's parked subagent wait so a follow-up can follow.
+
+        A follow-up queued for the conversation is dispatched only once its
+        latest response ends, and a subagent wait can last as long as the
+        subagents run. The wait has no effect of its own, so Core ends it
+        the way the stall watchdog does: the tool returns what the subagents
+        have reported so far, they keep running, and their reports reach the
+        conversation through the normal delivery. Approval waits and command
+        callbacks are not touched. Returns whether the wait was ended.
+        """
+
+        try:
+            latest = await self.store.get(ChatTurn, turn.id)
+        except NotFoundError:  # diagnostic-expected: the turn was deleted with its conversation
+            return False
+        if (
+            latest.backend != ChatBackend.PROVIDER
+            or latest.status != ChatTurnStatus.WAITING_CALLBACK
+        ):
+            return False
+        history = await self._turn_history(latest)
+        entry = history[-1] if history else {}
+        if entry.get("status") != "waiting_callback" or not isinstance(
+            entry.get("subagent_wait"), dict
+        ):
+            return False
+        if not self._follow_up_wake_due(latest, entry):
+            try:
+                latest = await self.store.update(
+                    ChatTurn,
+                    latest.id,
+                    {
+                        "request_snapshot": {
+                            **latest.request_snapshot,
+                            TURN_FOLLOW_UP_WAKE: {
+                                "step": entry.get("step"),
+                                "tool_call_id": entry.get("tool_call_id"),
+                                "woken_at": utc_now().isoformat(),
+                            },
+                        }
+                    },
+                    expected_revision=latest.revision,
+                )
+            except ConflictError:  # diagnostic-expected: the wait moved while it was marked; the queue rereads the turn
+                return False
+        await self.subagents._resume_waiting_turn(latest)
+        return True
 
     async def _reconcile_settled_callback_tool_calls(self) -> None:
         """Close callback tool rows even after their owning turn has settled.
@@ -16114,10 +16177,12 @@ class ChatService:
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
         time_reminder_due = await self._goal_time_wait_due(turn, utc_now())
         stall_due = self._callback_stall_wake_due(turn, entry)
+        follow_up_due = self._follow_up_wake_due(turn, entry)
         if (
             not (await self.subagents.wait_ready(wait))
             and not time_reminder_due
             and not stall_due
+            and not follow_up_due
         ):
             yield (
                 "callback_required",
@@ -16143,6 +16208,9 @@ class ChatService:
                 "note"
             ]
             summary += "; wait ended after no progress"
+        if follow_up_due:
+            output["follow_up_waiting"] = FOLLOW_UP_WAITING_NOTE
+            summary += "; wait ended for a queued follow-up"
         entry.update(
             {
                 "status": "complete",
