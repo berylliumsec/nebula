@@ -919,3 +919,38 @@ it("shows Butler's check-ins in their own section with a needs-you badge, and as
   await user.click(within(pane).getByRole("button", { name: "Ask Butler about this" }));
   await waitFor(() => expect(screen.getByRole("textbox", { name: "Message Butler" })).toHaveValue('About the check in Bounty "goal "Install driver" blocked" (needs attention): '));
 });
+
+it("pins a goal's runtime from the card at once and from the selection bar", async () => {
+  const routes: Array<{ path: string; route: string }> = [];
+  const pins: Record<string, string | null> = { "Map services": "butler" };
+  request.mockImplementation(async (path: string, init?: { body?: string }) => {
+    if (path.endsWith("/goal/runtime-route")) {
+      const route = JSON.parse(init?.body ?? "{}").route;
+      routes.push({ path, route });
+      pins[decodeURIComponent(path.split("/")[2])] = route === "release" ? "operator" : null;
+    }
+    return {};
+  });
+  requestIfChanged.mockImplementation(async (path: string) => {
+    if (path.startsWith("butler/threads")) return { value: { items: [] }, etag: '"t"' };
+    return { value: { ...poll, items: [
+      { ...wire("Fuzz parser", research, "active", "working", "running", "Working"), runtime_pin: pins["Fuzz parser"] ?? null },
+      { ...wire("Map services", research, "active", "working", "running", "Working"), runtime_pin: pins["Map services"] ?? null },
+    ] }, etag: `"p${JSON.stringify(pins).length}${routes.length}"` };
+  });
+  mount();
+  const board = screen.getByRole("region", { name: "Status board" });
+  const fuzz = await within(board).findByRole("article", { name: "Fuzz parser: Working, Active" });
+  const lock = within(fuzz).getByRole("button", { name: "Pin runtime: Fuzz parser" });
+  expect(lock).toHaveAttribute("aria-pressed", "false");
+  await userEvent.click(lock);
+  expect(lock).toHaveAttribute("aria-pressed", "true");
+  await waitFor(() => expect(routes).toContainEqual({ path: expect.stringContaining("/goal/runtime-route"), route: "release" }));
+  const mapped = within(board).getByRole("article", { name: "Map services: Working, Active" });
+  const butlerLock = within(mapped).getByRole("button", { name: "Pin runtime: Map services" });
+  expect(butlerLock).toHaveAttribute("aria-pressed", "true");
+  expect(butlerLock.getAttribute("title")).toContain("by Butler");
+  await userEvent.click(within(mapped).getByRole("checkbox", { name: "Select Map services" }));
+  await userEvent.click(screen.getByRole("button", { name: "Unpin 1" }));
+  await waitFor(() => expect(routes.filter((item) => item.route === "auto")).toHaveLength(1));
+});

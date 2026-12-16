@@ -1,4 +1,5 @@
 import { mapPerformanceSnapshot, mapTurnTiming, mapTurnTimingSummary, type PerformanceSnapshot, type TurnTiming, type TurnTimingSummary } from "./turnTiming";
+import { runtimePinOf } from "./runtimePin";
 import { readChatChunk, waitForChatReconnect } from "./chatReconnect";
 import { pairedCsrfToken } from "./pairedCsrf";
 import { ProjectHoldWatch } from "./projectHold";
@@ -3845,6 +3846,7 @@ function mapChatSession(value: WireChatSession): ChatSessionSummary {
     flagColor: ["red", "orange", "yellow", "green", "blue", "purple"].includes(String(value.metadata?.flag_color))
       ? value.metadata?.flag_color as ChatSessionSummary["flagColor"] : undefined,
     priority: value.metadata?.priority === "high" ? "high" : undefined,
+    runtimePin: runtimePinOf(value.metadata),
     createdAt: value.created_at,
     updatedAt: value.updated_at,
     revision: value.revision,

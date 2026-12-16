@@ -1981,6 +1981,20 @@ the selection bar's **High priority N** raises the selected normal chats (or
 asked (`nebula.work.set_priority`) and reviews high-priority chats first; the
 operator does not need to tell Butler which chats matter.
 
+### Pin a goal to its model
+
+A goal can be pinned to the runtime it is on now, so Butler's quota and credit
+moves, Goal models routing and harness failover leave its model, effort and
+subagent runtime alone; unpinned goals stay automatic. Pin it from the lock
+button on its Butler board card (always visible, instant), from the selection
+bar's **Pin runtime N** (or **Unpin N** when every selected goal is pinned),
+from **Keep this goal on this model** in the goal chat's Assistant settings,
+or from Settings → Automation → Goal models. Or ask Butler, which pins and
+unpins with its route tool. The board card's tooltip and the Assistant
+settings switch say who pinned it. Changing the model in Assistant settings
+keeps the pin on the new model. All of these call
+`POST /chat/sessions/{id}/goal/runtime-route` (`release` pins, `auto` unpins).
+
 Priority also focuses Butler's scheduled check-ins. Once any open goal is high
 priority (its chat, the chat it reports to, or its project is marked), each
 scheduled check covers only high-priority goals; the rest are left alone and

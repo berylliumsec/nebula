@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
-import { ArrowDown, ArrowLeft, ArrowUp, Cpu, Check, ChevronDown, ChevronUp, Columns3, Eye, Square, ChevronRight, ExternalLink, Archive, Trash2, ListTodo, MoreHorizontal, PanelLeft, PanelRight, Pause, Pencil, Play, Plus, Search, SlidersHorizontal, Workflow, Send, X } from "lucide-react";
+import { ArrowDown, ArrowLeft, ArrowUp, Cpu, Check, ChevronDown, ChevronUp, Columns3, Eye, Square, ChevronRight, ExternalLink, Archive, Trash2, ListTodo, LockKeyhole, MoreHorizontal, PanelLeft, PanelRight, Pause, Pencil, Play, Plus, Search, SlidersHorizontal, Workflow, Send, X } from "lucide-react";
 import { ButlerMonitorsBar, isMonitorWake, MonitorWakeCard, requestKey as monitorRequestKey, type MonitorEvents } from "../components/ButlerMonitors";
 import { ApiError, type ApiClient } from "../api/client";
 import { butlerCaseStage } from "../butlerStage";
@@ -25,6 +25,7 @@ import { askAboutTarget, askTrayProjects, askTraySummary, butlerQuestionAboutGoa
 import { ButlerCombinedAnswer, ButlerQuestionGoals } from "./ButlerCombinedAnswer";
 import { ButlerProjectPicker } from "./ButlerProjectPicker";
 import { ButlerRuntimePanel } from "./ButlerRuntimePanel";
+import { routeGoalRuntime } from "../api/butlerGoalModels";
 import { applyBulkRuntime, bulkRuntimeTally, runtimeLabel, subagentLabel, undoPlans, type BulkRuntimeOutcome, type BulkRuntimePlan } from "./butlerBulkRuntime";
 import styles from "./ButlerModePage.module.css";
 import { ButlerMarkdown } from "../components/ButlerMarkdown";
@@ -1067,7 +1068,11 @@ export function ButlerModePage() {
       return next;
     });
   }, [board]);
-  const shown = (item: ButlerBoardItem): ButlerBoardItem => item.sessionId in pendingPriority ? { ...item, priority: pendingPriority[item.sessionId] ? "high" : undefined } : item;
+  const shown = (item: ButlerBoardItem): ButlerBoardItem => {
+    let next = item.sessionId in pendingPriority ? { ...item, priority: pendingPriority[item.sessionId] ? "high" as const : undefined } : item;
+    if (item.sessionId in pendingPin) next = { ...next, runtimePin: pendingPin[item.sessionId] ? item.runtimePin ?? "operator" : undefined };
+    return next;
+  };
   const setPriority = async (item: ButlerBoardItem, high: boolean) => {
     if (!api) return;
     showPending([item], high);
@@ -1104,6 +1109,55 @@ export function ButlerModePage() {
         ? { text: `Priority not changed for ${failed.length} of ${items.length}: ${failed.slice(0, 3).join(", ")}${failed.length > 3 ? "…" : ""}. Retry.`, failed: true }
         : { text: `${high ? "Marked" : "Cleared"} high priority for ${items.length.toLocaleString()} ${items.length === 1 ? "chat" : "chats"}.`, failed: false });
     } finally { setPriorityBusy(false); refreshBoard(); }
+  };
+  // Runtime pins the operator just chose, shown at once until the board reports them.
+  const [pendingPin, setPendingPin] = useState<Record<string, boolean>>({});
+  const acceptedPin = useRef(new Set<string>());
+  const showPendingPin = (items: ButlerBoardItem[], pinned: boolean | undefined) => setPendingPin((current) => {
+    const next = { ...current };
+    for (const item of items) { if (pinned === undefined) delete next[item.sessionId]; else next[item.sessionId] = pinned; }
+    return next;
+  });
+  useEffect(() => {
+    if (!board) return;
+    setPendingPin((current) => {
+      const settled = Object.keys(current).filter((id) => acceptedPin.current.has(id) || board.items.some((item) => item.sessionId === id && Boolean(item.runtimePin) === current[id]));
+      if (!settled.length) return current;
+      const next = { ...current };
+      for (const id of settled) { delete next[id]; acceptedPin.current.delete(id); }
+      return next;
+    });
+  }, [board]);
+  const [pinBusy, setPinBusy] = useState(false);
+  const pinOne = async (item: ButlerBoardItem, pinned: boolean) => {
+    if (!api) return false;
+    showPendingPin([item], pinned);
+    acceptedPin.current.delete(item.sessionId);
+    try {
+      await routeGoalRuntime(api, item.sessionId, pinned ? "release" : "auto", "the Butler board");
+      acceptedPin.current.add(item.sessionId);
+      return true;
+    } catch (caught) {
+      void logCaughtDiagnostic("interface.butler_mode.runtime_pin_failed", "Butler mode could not pin or unpin a goal's runtime.", caught, "butler_mode");
+      showPendingPin([item], undefined);
+      setActionNote((current) => ({ ...current, [item.sessionId]: `${caught instanceof Error ? caught.message : `Core could not ${pinned ? "pin" : "unpin"} the runtime.`} Retry.` }));
+      return false;
+    }
+  };
+  const setPin = async (item: ButlerBoardItem, pinned: boolean) => {
+    if (await pinOne(item, pinned)) setActionNote((current) => { const next = { ...current }; delete next[item.sessionId]; return next; });
+    refreshBoard();
+  };
+  const setPinMany = async (items: ButlerBoardItem[], pinned: boolean) => {
+    if (!api || pinBusy) return;
+    setPinBusy(true);
+    try {
+      const results = await Promise.all(items.map((item) => pinOne(item, pinned)));
+      const failed = items.filter((_, index) => !results[index]).map((item) => item.title);
+      setResumeSummary(failed.length
+        ? { text: `Runtime not ${pinned ? "pinned" : "unpinned"} for ${failed.length} of ${items.length}: ${failed.slice(0, 3).join(", ")}${failed.length > 3 ? "…" : ""}. Retry.`, failed: true }
+        : { text: `${pinned ? "Pinned" : "Unpinned"} the runtime of ${items.length.toLocaleString()} ${items.length === 1 ? "goal" : "goals"}.`, failed: false });
+    } finally { setPinBusy(false); refreshBoard(); }
   };
   useEffect(() => {
     if (!selected.size && !selectingActive) return;
@@ -1560,10 +1614,12 @@ export function ButlerModePage() {
   const selectedResumable = selectedItems.filter(isResumableIdle);
   const selectedHoldable = selectedItems.filter(isHoldable);
   const selectedHeld = selectedItems.filter((item) => Boolean(item.hold));
-  const selectionBusy = coordinationBusy || selectingActive || Boolean(resumeRun) || holdBusy || Boolean(removeRun) || Boolean(runtimeRun) || priorityBusy;
+  const selectionBusy = coordinationBusy || selectingActive || Boolean(resumeRun) || holdBusy || Boolean(removeRun) || Boolean(runtimeRun) || priorityBusy || pinBusy;
   const selectedNormal = selectedItems.filter((item) => shown(item).priority !== "high");
+  const selectedPinnable = selectedItems.filter(canPinRuntime);
+  const selectedUnpinned = selectedPinnable.filter((item) => !shown(item).runtimePin);
   const profileName = useCallback((kind: "provider" | "harness", id?: string) => id ? (kind === "harness" ? harnesses : providers).find((profile) => profile.id === id)?.name : undefined, [harnesses, providers]);
-  const card = (item: ButlerBoardItem) => <BoardCard key={item.sessionId} item={shown(item)} clock={clock} expanded={expanded === item.sessionId} approval={approval} deciding={deciding === item.sessionId} note={actionNote[item.sessionId]} onToggle={() => openBrief(item.sessionId)} onDecide={(decision) => void decide(item, decision)} onStop={() => void stopChat(item)} onAsk={() => askAbout(item)} asking={about.some((entry) => entry.sessionId === item.sessionId)} onOpen={() => openPopup(item.sessionId, item.title, item.project.id)} showProject={grouping !== "project"} selectable selected={selected.has(item.sessionId)} selectDisabled={selectionBusy} onSelect={() => toggleSelected(item)} onRelease={() => releaseItems([item])} onPriority={(high) => void setPriority(item, high)} releaseDisabled={holdBusy} profileName={profileName} />;
+  const card = (item: ButlerBoardItem) => <BoardCard key={item.sessionId} item={shown(item)} clock={clock} expanded={expanded === item.sessionId} approval={approval} deciding={deciding === item.sessionId} note={actionNote[item.sessionId]} onToggle={() => openBrief(item.sessionId)} onDecide={(decision) => void decide(item, decision)} onStop={() => void stopChat(item)} onAsk={() => askAbout(item)} asking={about.some((entry) => entry.sessionId === item.sessionId)} onOpen={() => openPopup(item.sessionId, item.title, item.project.id)} showProject={grouping !== "project"} selectable selected={selected.has(item.sessionId)} selectDisabled={selectionBusy} onSelect={() => toggleSelected(item)} onRelease={() => releaseItems([item])} onPriority={(high) => void setPriority(item, high)} onPin={(pinned) => void setPin(item, pinned)} releaseDisabled={holdBusy} profileName={profileName} />;
   const coordinationGroups = board?.coordinationGroups ?? [];
   const coordinated = new Set(coordinationGroups.flatMap((group) => group.members.map((member) => member.session_id)));
   const coordinatedSections = new Map(searchedItems.filter((item) => coordinated.has(item.sessionId))
@@ -1825,6 +1881,9 @@ export function ButlerModePage() {
       <button type="button" className={styles.secondary} disabled={selectionBusy} aria-expanded={runtimeOpen} aria-haspopup="dialog" data-active={runtimeOpen ? "true" : undefined} onClick={() => setRuntimeOpen((open) => !open)}>
         <Cpu size={13} aria-hidden="true" /> Runtime
       </button>
+      {selectedPinnable.length > 0 && <button type="button" className={styles.secondary} disabled={selectionBusy} aria-pressed={selectedUnpinned.length === 0} title={selectedUnpinned.length ? "Pin each goal to the runtime it is on now: Butler's quota moves, routing and failover leave it there" : "Unpin: Butler and routing may move these goals again"} onClick={() => void setPinMany(selectedUnpinned.length ? selectedUnpinned : selectedPinnable, selectedUnpinned.length > 0)}>
+        <LockKeyhole size={13} aria-hidden="true" /> {pinBusy ? "Saving…" : selectedUnpinned.length ? `Pin runtime ${selectedUnpinned.length.toLocaleString()}` : `Unpin ${selectedPinnable.length.toLocaleString()}`}
+      </button>}
       {runtimeOpen && <ButlerRuntimePanel catalog={runtimeCatalog} catalogStatus={runtimeCatalogStatus} onRetryCatalog={retryRuntimeCatalog} items={selectedItems} compact={compact} onClose={() => setRuntimeOpen(false)} onApply={(plans) => void runRuntime(plans)} />}
       <button type="button" className={styles.secondary} disabled={selectionBusy} onClick={() => void removeChats(selectedItems, "archive")}>
         <Archive size={13} aria-hidden="true" /> {removeRun?.removal === "archive" ? `Archiving ${removeRun.done} of ${removeRun.total}…` : `Archive ${selectedItems.length.toLocaleString()}`}
@@ -2352,7 +2411,12 @@ export function cardRuntime(item: ButlerBoardItem, profileName: (kind: "provider
   };
 }
 
-function BoardCard({ item, clock, expanded, approval, deciding, note, onToggle, onDecide, onStop, onAsk, asking, onOpen, showProject, selectable, selected, selectDisabled, onSelect, onRelease, onPriority, releaseDisabled, profileName }: {
+/** A goal can be pinned to its runtime while it is open; Core refuses subagents and closed goals. */
+function canPinRuntime(item: ButlerBoardItem): boolean {
+  return Boolean(item.goal) && !item.isSubagent && !item.proposedBy && item.goal?.status !== "completed" && item.goal?.status !== "cancelled";
+}
+
+function BoardCard({ item, clock, expanded, approval, deciding, note, onToggle, onDecide, onStop, onAsk, asking, onOpen, showProject, selectable, selected, selectDisabled, onSelect, onRelease, onPriority, onPin, releaseDisabled, profileName }: {
   item: ButlerBoardItem;
   /** The provider or harness profile's name, for the runtime tooltip. */
   profileName: (kind: "provider" | "harness", id?: string) => string | undefined;
@@ -2375,6 +2439,7 @@ function BoardCard({ item, clock, expanded, approval, deciding, note, onToggle, 
   onSelect: () => void;
   onRelease: () => void;
   onPriority: (high: boolean) => void;
+  onPin: (pinned: boolean) => void;
   releaseDisabled: boolean;
 }) {
   const elapsed = boardElapsed(item.section !== "active" || item.state === "idle" || item.state === "failed" ? item.updatedAt : item.turnStartedAt ?? item.updatedAt, clock);
@@ -2403,6 +2468,7 @@ function BoardCard({ item, clock, expanded, approval, deciding, note, onToggle, 
       {note && !expanded && <span className={styles.cardNote} role="status" data-failed={note.startsWith("Not resumed") || note.startsWith("Not switched") ? "true" : undefined}>{note}</span>}
     </button>
     {held && <button type="button" className={styles.iconButton} disabled={releaseDisabled} aria-label={`Release ${item.title}`} title="Release" onClick={onRelease}><Play size={14} aria-hidden="true" /></button>}
+    {canPinRuntime(item) && <button type="button" className={styles.iconButton} data-pinned={item.runtimePin ? "true" : undefined} aria-pressed={Boolean(item.runtimePin)} aria-label={`Pin runtime: ${item.title}`} title={item.runtimePin ? `Pinned to ${ran.label} by ${item.runtimePin === "butler" ? "Butler" : "you"}. Butler's quota moves, routing and failover leave it here. Click to unpin.` : `Pin to ${ran.label}: Butler's quota moves, routing and failover won't change its model or effort`} onClick={() => onPin(!item.runtimePin)}><LockKeyhole size={14} aria-hidden="true" /></button>}
     <button type="button" className={styles.iconButton} data-priority={high ? "high" : undefined} aria-pressed={high} aria-label={`High priority: ${item.title}`} title={high ? "Clear high priority" : "High priority: taken first, and Butler's check-ins cover only high-priority goals"} onClick={() => onPriority(!high)}>{high ? <ChevronUp size={14} aria-hidden="true" data-icon="high" /> : <ArrowUp size={14} aria-hidden="true" data-icon="raise" />}</button>
     </div>
     {expanded && <div className={styles.cardDetail}>

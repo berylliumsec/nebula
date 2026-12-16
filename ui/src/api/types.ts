@@ -2542,6 +2542,8 @@ export interface PendingRuntimeSwitch {
 
 export interface ChatSessionSummary {
   id: Identifier;
+  /** Who pinned this goal chat to its runtime (Goal models pin): quota moves and routing leave it. */
+  runtimePin?: "operator" | "butler";
   engagementId: Identifier;
   title: string;
   notebookPath?: string;

@@ -127,6 +127,7 @@ import {
   X,
   ArrowLeft,
 } from "lucide-react";
+import { routeGoalRuntime } from "../api/butlerGoalModels";
 import { ApiError, type ApiClient } from "../api/client";
 import { RequestNotSentError } from "../api/durableRequests";
 import { ChatPreviewCache } from "./chatPreviewCache";
@@ -3657,6 +3658,26 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     }
   };
 
+  const [runtimePinBusy, setRuntimePinBusy] = useState(false);
+  const [runtimePinShown, setRuntimePinShown] = useState<boolean>();
+  const setRuntimePin = async (session: ChatSessionSummary, pinned: boolean) => {
+    if (!api || runtimePinBusy) return;
+    setRuntimePinBusy(true);
+    setRuntimePinShown(pinned);
+    setChatError(undefined);
+    try {
+      await routeGoalRuntime(api, session.id, pinned ? "release" : "auto", "Assistant settings");
+      const updated = await api.getChatSession(session.id);
+      setSessions(current => current.map(item => item.id === updated.id ? updated : item));
+    } catch (error) {
+      void logCaughtDiagnostic("interface.sessions_page.runtime_pin_failed", "A goal's runtime pin could not be saved.", error, "sessions_page");
+      setChatError(error instanceof Error ? error.message : `Could not ${pinned ? "pin" : "unpin"} this goal's model. Try again.`);
+    } finally {
+      setRuntimePinShown(undefined);
+      setRuntimePinBusy(false);
+    }
+  };
+
   const setConversationPriority = async (
     session: ChatSessionSummary,
     changes: { pinned?: boolean; flagColor?: ChatSessionSummary["flagColor"] | null; priority?: "high" | "normal" },
@@ -7132,6 +7153,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
                 {settingsBackend === "harness" && settingsHarness?.kind === "codex_app_server" && (settingsCyberPrograms?.length || settingsCyberAccess !== "automatic") ? <label><span>Cyber access</span><select aria-label="Codex cyber access" value={settingsCyberAccess} disabled={settingsDisabled} onChange={(event) => stageAssistantSettings({harnessCyberAccessProgram: event.target.value as ChatAssistantConfig["harnessCyberAccessProgram"]})}><option value="automatic">Codex automatic</option>{settingsCyberAccess !== "automatic" && !settingsCyberPrograms?.includes(settingsCyberAccess) && <option value={settingsCyberAccess}>{settingsCyberAccess} · saved</option>}{settingsCyberPrograms?.map((program) => <option value={program} key={program}>{program === "standard" ? "Standard" : program === "daybreakBlue" ? "Daybreak Blue" : "Daybreak Red"}</option>)}</select><small>Available choices come from this Codex account and model.</small></label> : null}
                 {settingsBackend === "harness" && settingsHarness?.kind === "codex_app_server" && settingsHarnessModel && !settingsCyberPrograms?.length && settingsCyberAccess === "automatic" && <small role="status">This Codex runtime did not advertise a cyber access choice for this model and account.</small>}
                 {settingsBackend === "harness" && Boolean(settingsHarness?.capabilities?.modes.length) && <label><span>Mode</span><select aria-label="Chat harness mode" value={settingsHarnessMode} disabled={settingsDisabled} onChange={(event) => stageAssistantSettings({harnessMode: event.target.value || null})}><option value="">Harness default</option>{settingsHarness?.capabilities?.modes.map((item) => <option value={item} key={item}>{item === "plan" || item === "planning" ? "Plan only" : item.replaceAll("_", " ")}</option>)}</select></label>}
+                {activeChatSession && !activeChatSession.isSubagent && providerGoal && providerGoal.status !== "completed" && providerGoal.status !== "cancelled" && (() => { const pinnedBy = activeChatSession.runtimePin; const pinned = runtimePinShown ?? Boolean(pinnedBy); return <label className="chat-knowledge-toggle" data-guide="keep-goal-on-model"><input type="checkbox" role="switch" aria-label="Keep this goal on this model" checked={pinned} disabled={runtimePinBusy || !api} onChange={(event) => void setRuntimePin(activeChatSession, event.target.checked)} /><span><strong>Keep this goal on this model</strong><small>{pinned ? `Pinned${pinnedBy === "butler" ? " by Butler" : pinnedBy ? " by you" : ""}. Butler's quota moves, routing and failover won't change its model or effort.` : "Butler may move it between its stage's models by quota and credits."}</small></span></label>; })()}
                 <label className="chat-knowledge-toggle" data-guide="plan-before-acting"><input type="checkbox" checked={settingsPlanning} disabled={settingsDisabled} onChange={(event) => stageAssistantSettings({planningEnabled: event.target.checked})} /><span><strong>Ask for a plan first</strong><small>Ask this agent to share a plan with Core and pass it to subagents. Tools remain available while it plans; the plan does not pause work.</small></span></label>
                 </>}
                 </div>
