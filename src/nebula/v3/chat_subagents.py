@@ -524,6 +524,22 @@ class SubagentRoundSuperseded(Exception):
     """
 
 
+FOLLOW_UP_WAITING_NOTE = (
+    "A follow-up message is queued for this conversation, so the wait ended "
+    "without stopping any subagent. Finish this response now: the follow-up is "
+    "delivered as the next message, and the subagents' reports reach this "
+    "conversation when they finish."
+)
+
+
+async def follow_up_queued(store: Any, session_id: str) -> bool:
+    """Whether a follow-up waits to be dispatched to this conversation."""
+
+    from .chat_queue import follow_up_ready
+
+    return await follow_up_ready(store, session_id)
+
+
 class SubagentWaitPending(Exception):
     """Raised when a turn must pause: a parent until its subagents report, or
     a subagent until its parent replies.
@@ -4088,7 +4104,13 @@ class SubagentService:
             self._harness_waits.get(parent_session_id, 0) + 1
         )
         try:
+            follow_up = False
             while not (await self.wait_satisfied(resolved, mode)) and still_waiting():
+                if await follow_up_queued(self.store, parent_session_id):
+                    # A queued follow-up is dispatched only once this turn
+                    # ends; the subagents keep running.
+                    follow_up = True
+                    break
                 remaining = deadline - loop.time()
                 if remaining <= 0:
                     break
@@ -4101,7 +4123,12 @@ class SubagentService:
                     asyncio.TimeoutError
                 ):  # diagnostic-expected: poll interval elapsed; re-check the children
                     pass
-            return await self.wait_output(resolved, harness=True, mark=still_waiting())
+            output = await self.wait_output(
+                resolved, harness=True, mark=still_waiting()
+            )
+            if follow_up:
+                output["follow_up_waiting"] = FOLLOW_UP_WAITING_NOTE
+            return output
         finally:
             remaining_waits = self._harness_waits.get(parent_session_id, 1) - 1
             if remaining_waits > 0:
@@ -4987,6 +5014,9 @@ class SubagentService:
             (await self.wait_ready(wait))
             or (await self.chat._goal_time_wait_due(latest, utc_now()))
             or self.chat._callback_stall_wake_due(
+                latest, (await self.chat._turn_history(latest))[-1]
+            )
+            or self.chat._follow_up_wake_due(
                 latest, (await self.chat._turn_history(latest))[-1]
             )
         ):
@@ -6063,6 +6093,12 @@ class SubagentBroker:
                 return ToolExecutionResult(
                     output=(await self.service.wait_output(resolved))
                 )
+            if await follow_up_queued(self.service.store, session_id):
+                # Parking now would hold the queued follow-up for as long as
+                # the subagents run; report their current state instead.
+                output = await self.service.wait_output(resolved)
+                output["follow_up_waiting"] = FOLLOW_UP_WAITING_NOTE
+                return ToolExecutionResult(output=output)
             raise SubagentWaitPending(
                 {"ids": resolved, "mode": mode},
                 "Waiting for delegated work.",
@@ -6282,6 +6318,7 @@ __all__ = [
     "SUBAGENT_TOOLS_CONTRACT",
     "SUBAGENT_CHILD_INSTRUCTIONS",
     "SUBAGENT_CHILD_TOOL_NAMES",
+    "FOLLOW_UP_WAITING_NOTE",
     "SUBAGENT_EFFORT_DESCRIPTION",
     "SUBAGENT_LIMIT_CEILING",
     "SUBAGENT_ROUTING_INSTRUCTIONS",

@@ -19,6 +19,7 @@ from nebula.v3.mission_delegation import DelegatedMissionService
 from nebula.v3.domain import (
     ChatBackend,
     ChatMessage,
+    ChatQueue,
     ChatSession,
     ChatSubagent,
     ChatSubagentMessage,
@@ -823,6 +824,60 @@ async def test_wait_is_bounded_and_reports_what_is_still_running(tmp_path):
         assert seen["waited"]["still_running"] == [record.id]
         assert "subagent.wait again" in seen["waited"]["note"]
         assert (await store.get(ChatSubagent, record.id)).reported_at is None
+        child.gate.set()
+        await _until_saved(
+            store,
+            ChatSubagent,
+            record.id,
+            lambda saved: saved.status == ChatSubagentStatus.COMPLETED,
+        )
+        await chat.shutdown()
+
+    (await scenario())
+
+
+async def test_queued_follow_up_ends_a_harness_subagent_wait(tmp_path):
+    async def scenario() -> None:
+        store, project, harness, chat, adapter, runtime = await _setup(tmp_path)
+        child = chat.provider_factory((await store.get(ProviderProfile, "provider")))
+        child.answers = ["Late answer."]
+        child.gate = asyncio.Event()
+        seen: dict = {}
+
+        async def script(connection: ScriptedConnection, prompt: str) -> str:
+            del prompt
+            started = _payload(
+                await connection.call("subagent.start", task="Take a while.")
+            )
+            seen["waited"] = _payload(
+                await connection.call(
+                    "subagent.wait",
+                    subagent_ids=[started["subagent_id"]],
+                    timeout_seconds=600,
+                )
+            )
+            return "Ending for the follow-up."
+
+        adapter.script = script
+        parent_chat, _, turn = await _prepare(
+            runtime, project, harness, "Delegate slowly."
+        )
+        await store.create(
+            ChatQueue(
+                id="chat-queue-" + parent_chat.id,
+                engagement_id=project.id,
+                session_id=parent_chat.id,
+                items=[{"id": "follow-up", "status": "queued"}],
+            )
+        )
+        # Without the follow-up this wait would last its full 600 seconds.
+        await asyncio.wait_for(await runtime.start_chat_turn(turn.id), timeout=10)
+        (record,) = await store.list_entities(ChatSubagent)
+        assert seen["waited"]["still_running"] == [record.id]
+        assert "follow-up message is queued" in seen["waited"]["follow_up_waiting"]
+        assert (await store.get(ChatSubagent, record.id)).status == (
+            ChatSubagentStatus.RUNNING
+        )
         child.gate.set()
         await _until_saved(
             store,

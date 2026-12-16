@@ -47,6 +47,10 @@ GOAL_CALLBACK_STALL = "callback_stall_recovered"
 # ChatTurn.request_snapshot key: Core's stall watchdog interrupted this turn's
 # callback wait. Every stall of the turn is recovered the same way.
 TURN_CALLBACK_STALL = "callback_stall"
+# ChatTurn.request_snapshot key: Core ended this turn's subagent wait because a
+# follow-up was queued for its conversation. The subagents keep running; the
+# follow-up is delivered once the response ends.
+TURN_FOLLOW_UP_WAKE = "follow_up_wake"
 # Recovery cause the stall watchdog records; it resumes by itself. The
 # repeated cause is no longer written; turns that already carry it are left
 # for the operator.

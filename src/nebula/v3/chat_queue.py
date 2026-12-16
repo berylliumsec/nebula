@@ -132,6 +132,25 @@ def queue_is_dormant(queue: ChatQueue, *, reviews_resting: bool = False) -> bool
     return ready is None or ready["status"] == "needs_review"
 
 
+def _ready_item(queue: ChatQueue) -> dict | None:
+    """The next follow-up ``step`` would dispatch once the latest turn ends."""
+
+    if queue.paused:
+        return None
+    ready = next((item for item in queue.items if item["status"] in EDITABLE), None)
+    return ready if ready is not None and ready["status"] == "queued" else None
+
+
+async def follow_up_ready(store, session_id: str) -> bool:
+    """Whether a follow-up waits for this conversation's current response to end."""
+
+    try:
+        queue = await store.get(ChatQueue, "chat-queue-" + session_id)
+    except NotFoundError:  # diagnostic-expected: a conversation without a queue has no follow-up
+        return False
+    return _ready_item(queue) is not None
+
+
 # The runtime fields a queued follow-up was authorized under. A change to any
 # of these parks it for review: the model or provider, its credentials, what
 # it may do (permissions, privacy, native tools) and how it runs. Everything
@@ -779,7 +798,10 @@ class ChatQueueService:
                     )
             elif turn.status in {"waiting_approval", "waiting_callback"}:
                 # Pending input or a background result blocks dispatch; resolving
-                # it allows this same turn to finish.
+                # it allows this same turn to finish. A subagent wait is ended
+                # for the next follow-up instead of holding it.
+                if turn.status == "waiting_callback" and _ready_item(queue):
+                    await self.chat.end_subagent_wait_for_follow_up(turn)
                 return
             elif (
                 turn.backend == ChatBackend.PROVIDER.value
@@ -804,6 +826,11 @@ class ChatQueueService:
             return
         latest = await self.latest_turn(queue.session_id)
         if latest and latest.status not in TERMINAL:
+            if latest.status == "waiting_callback" and item["status"] == "queued":
+                # A subagent wait can last as long as its subagents run; end
+                # it so this follow-up is the next turn. Approvals and command
+                # callbacks keep blocking.
+                await self.chat.end_subagent_wait_for_follow_up(latest)
             return
         if (
             latest
