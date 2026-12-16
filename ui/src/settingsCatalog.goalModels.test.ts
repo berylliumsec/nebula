@@ -15,4 +15,9 @@ describe("Goal models discovery", () => {
     expect(settingToOpen("Open goal models")?.id).toBe("settings.butler-goal-models");
     expect(settingToOpen("take me to the goal models by stage")?.id).toBe("settings.butler-goal-models");
   });
+
+  it("finds the runtime lock that stops Butler's capacity moves", () => {
+    expect(settingToOpen("open the setting to stop butler moving goal")?.id).toBe("settings.butler-goal-models");
+    expect(settingCatalogText(settingCatalogEntry("settings.butler-goal-models")).toLowerCase()).toContain("lock goal runtime");
+  });
 });

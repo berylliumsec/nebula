@@ -42,8 +42,10 @@ export interface GoalModelsGoal {
   stage: string | null;
   from: string;
   to: string;
-  when: "pinned" | "after_running_turn" | "next_check_in" | "next_turn";
+  when: "locked" | "pinned" | "after_running_turn" | "next_check_in" | "next_turn";
   pinned: boolean;
+  /** The operator pinned it: Butler, routing and failover leave its runtime alone. */
+  locked?: boolean;
 }
 
 export interface ButlerGoalModels {
@@ -78,7 +80,7 @@ export function saveButlerGoalModels(
   });
 }
 
-/** Pin a goal to its current runtime (release) or hand it back to the setting (auto). */
+/** Lock a goal on its current runtime (release) or hand it back to the setting (auto). */
 export function routeGoalRuntime(api: ApiClient, sessionId: string, route: "release" | "auto"): Promise<unknown> {
   return api.request(`chat/sessions/${encodeURIComponent(sessionId)}/goal/runtime-route`, {
     method: "POST",

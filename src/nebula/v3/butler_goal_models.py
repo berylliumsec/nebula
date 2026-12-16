@@ -14,7 +14,10 @@ the projects' own Work stage data; Nebula ships none.
   runtime, through the same Assistant settings switch the chat itself uses,
   so a running turn finishes first. A goal whose runtime someone changes by
   hand is pinned; ``POST /chat/sessions/{id}/goal/runtime-route`` with
-  ``release`` pins a goal and ``auto`` unpins it.
+  ``release`` pins a goal and ``auto`` unpins it. The operator's own pin
+  (Pin in the section) is a lock: Butler's settings and route tools, routing
+  and harness failover leave that goal's runtime and efforts alone
+  (``goal_runtime_routing.operator_pinned``).
 * ``{{nebula.goal_models}}`` in BUTLER.md is replaced with the applied rows
   whenever Core gives BUTLER.md to Butler (``expand_goal_models``).
 
@@ -391,7 +394,10 @@ def render_rows(
         "of them stays there: move goals between them as quota and credits "
         "require. Core moves an unpinned goal on none of them to the first at "
         "its next turn. A goal moved to a model its stage does not list is "
-        "pinned there until it is moved back to a listed model."
+        "pinned there until it is moved back to a listed model. A goal the "
+        "operator pinned in Goal models is locked: leave its model, effort and "
+        "subagent runtime as they are, even for quota or credits; Core refuses "
+        "the change and only the operator can unpin it."
     )
     return "\n".join(lines)
 
@@ -494,7 +500,7 @@ async def _goal_rows(
     from sqlalchemy.orm import aliased
 
     from .chat_work_stage import work_stage_labels_in_projects
-    from .goal_runtime_routing import ROUTING_KEY
+    from .goal_runtime_routing import ROUTING_KEY, operator_pinned
 
     goal = aliased(EntityRow, name="goal_models_goal")
     project = aliased(EntityRow, name="goal_models_project")
@@ -552,6 +558,7 @@ async def _goal_rows(
             stage_goals[label.casefold()] = stage_goals.get(label.casefold(), 0) + 1
         state = (payload.get("metadata") or {}).get(ROUTING_KEY) or {}
         pinned = bool(state.get("released"))
+        locked = operator_pinned(state)
         counts["pinned"] += pinned
         runtime = _session_runtime(payload)
         route = _target(saved_policy, label)
@@ -570,7 +577,9 @@ async def _goal_rows(
                 on[key] = on.get(key, 0) + 1
             continue
         counts["off_model"] += 1
-        if pinned:
+        if locked:
+            when = "locked"
+        elif pinned:
             when = "pinned"
         elif runtime["queued"] == wanted:
             when = "after_running_turn"
@@ -590,6 +599,7 @@ async def _goal_rows(
                 "to": _label(wanted, names),
                 "when": when,
                 "pinned": pinned,
+                "locked": locked,
                 "routing_status": state.get("status"),
             }
         )
