@@ -31,6 +31,7 @@ import { readStorage, writeStorage } from "../state/browserStorage";
 import { adoptNotePanelState } from "../components/NotesPanel";
 import { ChatQueuePanel } from "../components/ChatQueuePanel";
 import { isSendNowShortcut, sendNowShortcutLabel } from "../components/composerShortcuts";
+import { useComposerHistory } from "../components/composerHistory";
 import { StorageChatActions } from "../components/StorageActions";
 import { estimateTokensFromBytes, ProviderGoalPanel, utf8Length, type ProviderGoalDraft } from "../components/ProviderGoalPanel";
 import { ProviderGoalChildren } from "../components/ProviderGoalChildren";
@@ -1763,6 +1764,8 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
   const [replacedMessages, setReplacedMessages] = useState<PersistedChatMessage[]>([]);
   const [messageEdit, setMessageEdit] = useState<MessageEdit>();
   const [draft, setDraft] = useState("");
+  const sentMessages = useMemo(() => messages.filter((message) => message.role === "user" && message.content).map((message) => message.content), [messages]);
+  const composerHistoryKey = useComposerHistory({ entries: sentMessages, draft, setDraft, resetKey: sessionId });
   const [queuedFollowUps, setQueuedFollowUps] = useState<ChatFollowUp[]>([]);
   const coreQueue = useChatQueue(api, sessionId, !historyRequestPending);
   const [providerGoal, setProviderGoal] = useState<ChatGoal>();
@@ -6372,27 +6375,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
         return;
       }
     }
-    if (event.key === "ArrowUp" && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && draft.length === 0) {
-      // An empty textarea has no caret movement to consume ArrowUp, so WebKit can
-      // pass the key through to the scrolling workbench. Keep history navigation
-      // owned by the composer even when there is no message to restore.
-      event.preventDefault();
-      let lastUserMessage: ConversationMessage | undefined;
-      for (let index = messages.length - 1; index >= 0; index -= 1) {
-        if (messages[index]?.role === "user") {
-          lastUserMessage = messages[index];
-          break;
-        }
-      }
-      if (lastUserMessage) {
-        setDraft(lastUserMessage.content);
-        globalThis.requestAnimationFrame?.(() => {
-          const composer = composerRef.current;
-          if (composer) composer.setSelectionRange(composer.value.length, composer.value.length);
-        });
-      }
-      return;
-    }
+    if (composerHistoryKey(event)) return;
     if (isSendNowShortcut(event) && canStopAndSend && draft.trim()) {
       event.preventDefault();
       void stopAndSend();

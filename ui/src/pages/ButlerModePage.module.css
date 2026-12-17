@@ -443,6 +443,9 @@
 }
 
 .questionHeader > .iconButton { flex: none; }
+.answerHeader { display: flex; align-items: center; gap: 4px; }
+.answerHeader > .messageTime { margin-bottom: 0; }
+.answerHeader > .iconButton { flex: none; }
 .questionHeader > .iconButton:disabled { opacity: .5; cursor: default; }
 
 .editPanel {

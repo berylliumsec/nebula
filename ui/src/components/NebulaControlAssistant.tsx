@@ -69,6 +69,8 @@ import { useChatQueue } from "../pages/useChatQueue";
 import { ButlerQueue } from "./ButlerQueue";
 import { ButlerMonitorsBar, isMonitorWake, MonitorWakeCard } from "./ButlerMonitors";
 import { isSendNowShortcut, sendNowShortcutLabel } from "./composerShortcuts";
+import { useComposerHistory } from "./composerHistory";
+import { CopyMessageButton } from "./CopyMessageButton";
 import styles from "./NebulaControlAssistant.module.css";
 import { ButlerPanelBridgeContext, butlerModePath, type ButlerPanelEmbed } from "../state/ButlerPanelBridge";
 
@@ -128,7 +130,7 @@ const ButlerTranscript = memo(function ButlerTranscript({ messages, api, project
   if (report) return <div key={`${index}-${message.id ?? ""}`} className={styles.answer}>{stamp}{subagent
     ? <ChatSubagentResultCard subagent={subagent} postedContent={message.content} onOpenConversation={openChat} />
     : <ChatSubagentPostedResult content={message.content} />}</div>;
-  return <div key={`${index}-${message.id ?? ""}`} className={message.role === "user" ? styles.question : styles.answer}>{stamp}{message.role === "assistant" && <ButlerSavedWorkBlock title={`Butler's work for message ${index + 1}`} message={message} api={api} sessionId={sessionId} />}<ReactMarkdown remarkPlugins={[remarkGfm]} components={{ table: ({ children, ...props }) => <div className={styles.tableScroll} role="region" aria-label="Butler response table" tabIndex={0}><table {...props}>{children}</table></div>, a: ({ href, children, ...props }) => {
+  return <div key={`${index}-${message.id ?? ""}`} className={message.role === "user" ? styles.question : styles.answer}><div className={styles.messageHeader}>{stamp}<CopyMessageButton text={message.role === "user" ? message.content : butlerAnswerText(message)} /></div>{message.role === "assistant" && <ButlerSavedWorkBlock title={`Butler's work for message ${index + 1}`} message={message} api={api} sessionId={sessionId} />}<ReactMarkdown remarkPlugins={[remarkGfm]} components={{ table: ({ children, ...props }) => <div className={styles.tableScroll} role="region" aria-label="Butler response table" tabIndex={0}><table {...props}>{children}</table></div>, a: ({ href, children, ...props }) => {
     const setting = settingCatalog.find((entry) => href === `/settings#${entry.target}`);
     const destination = assistantDestinations.find((entry) => href === assistantDestinationPath(entry, projectId));
     const workLink = projectId && href && /^\/projects\/[^/]+\/workbench\?view=(?:chat&session|missions&mission)=/.test(href)
@@ -192,6 +194,8 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
   const [memoryRefreshRevision, setMemoryRefreshRevision] = useState(0);
   const [suggestions, setSuggestions] = useState<SettingCatalogEntry[]>([]);
   const [sessionId, setSessionId] = useState<string>();
+  const sentMessages = useMemo(() => messages.filter((message) => message.role === "user" && message.content && message.metadata?.kind !== "subagent_result" && !isMonitorWake(message)).map((message) => message.content), [messages]);
+  const composerHistoryKey = useComposerHistory({ entries: sentMessages, draft, setDraft, resetKey: sessionId });
   const [sessionRuntime, setSessionRuntime] = useState<{ kind: "provider" | "harness"; id: string; model: string }>();
   const [sessionConfig, setSessionConfig] = useState<ChatAssistantConfig>();
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -3116,7 +3120,7 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
       <input ref={imageInput} type="file" hidden multiple accept="image/png,image/jpeg,image/webp" aria-label="Choose images for Butler" onChange={(event) => { const files = [...(event.target.files ?? [])]; event.target.value = ""; void attachImageFiles(files); }} />
       <button className="icon-button subtle" type="button" aria-label="Attach image to Butler" title="Attach image to Butler" aria-describedby={imageHelp && !imageInputSupported ? "butler-image-help" : undefined} disabled={!api || !engagement || deviceBusy || loadingHistory || uploadingImage || !pendingReady} onClick={() => imageInputSupported ? imageInput.current?.click() : setImageHelp(true)}><Image size={18} /></button>
       <button className="icon-button subtle" type="button" aria-label="Monitor a goal" title="Monitor a goal: Butler checks it as it changes" aria-expanded={creatingMonitor} disabled={!api || !sessionId || loadingHistory} onClick={() => setCreatingMonitor((value) => !value)}><Eye size={18} /></button>
-      <textarea ref={input} aria-label="Ask Butler a question" value={draft} onChange={(event) => setDraft(event.target.value)} onPaste={pasteImages} onKeyDown={(event) => { if (isSendNowShortcut(event) && activeBusy && canStopActive) { event.preventDefault(); void send(event.currentTarget.value, true); } else if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send(event.currentTarget.value); } }} rows={2} maxLength={4000} placeholder={activeBusy ? (canStopActive ? `Queue a message, or ${sendNowShortcutLabel()} to send it now…` : "Queue a message for Butler…") : "Message Butler…"} disabled={deviceBusy || loadingHistory || !pendingReady} />
+      <textarea ref={input} aria-label="Ask Butler a question" value={draft} onChange={(event) => setDraft(event.target.value)} onPaste={pasteImages} onKeyDown={(event) => { if (composerHistoryKey(event)) return; if (isSendNowShortcut(event) && activeBusy && canStopActive) { event.preventDefault(); void send(event.currentTarget.value, true); } else if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send(event.currentTarget.value); } }} rows={2} maxLength={4000} placeholder={activeBusy ? (canStopActive ? `Queue a message, or ${sendNowShortcutLabel()} to send it now…` : "Queue a message for Butler…") : "Message Butler…"} disabled={deviceBusy || loadingHistory || !pendingReady} />
       {activeBusy && canStopActive && (draft.trim() || pendingImages.length > 0) && <button className={`button quiet ${styles.queueButton} ${styles.sendNowButton}`} type="button" aria-label="Send now" aria-keyshortcuts={sendNowShortcutLabel() === "⌘↵" ? "Meta+Enter" : "Control+Enter"} title={`Stop Butler’s response and send this now (${sendNowShortcutLabel()})`} disabled={deviceBusy || loadingHistory || uploadingImage || !pendingReady || !sessionId} onClick={() => void send(input.current?.value ?? draft, true)}><Send size={14} aria-hidden="true" /><span>Send now</span></button>}
       {activeBusy
         ? <button className={`button primary ${styles.queueButton}`} type="submit" aria-label="Queue message for Butler" title="Butler is working; Core sends this next" disabled={(!draft.trim() && !pendingImages.length) || deviceBusy || loadingHistory || uploadingImage || !pendingReady || !sessionId}>Queue</button>
