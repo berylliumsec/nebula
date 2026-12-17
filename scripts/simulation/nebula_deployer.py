@@ -46,6 +46,12 @@ from nebula_deploy_gate import (
     transient_reason,
 )
 from nebula_staged_deployer import StagedDeployer
+from nebula_deploy_cleanup import (
+    CleanupRoots,
+    execute_cleanup,
+    plan_cleanup,
+    versions_in_use,
+)
 from nebula_postgres_backup import (
     BACKUP_FILES,
     configured_postgres,
@@ -65,6 +71,8 @@ CURRENT = ROOT / "current"
 PROC_ROOT = Path("/proc")
 DATA = ROOT / "state/v3"
 BACKUPS = ROOT / "rollback-backups"
+# Core's own copy of every staged release (ReleaseStore under <data>/runtime).
+CORE_RELEASES = DATA / "runtime/releases"
 DEPLOYMENT_RECORDS = ROOT / "deployment-records"
 SQLITE_DATABASES = (
     "nebula.db",
@@ -442,10 +450,64 @@ def prepare(
     as it ends and kept in the receipt.
     """
     with StepTimings("prepare").run() as timings:
-        return _prepare(
-            commit=commit,
-            timings=timings,
+        try:
+            result = _prepare(
+                commit=commit,
+                timings=timings,
+            )
+        except Exception:
+            # The candidate is build scratch; a retry builds it again.
+            remove_candidates()
+            raise
+    removed = remove_candidates()
+    return {**result, "candidate_cleanup": removed} if removed["removed"] else result
+
+
+def remove_candidates() -> dict[str, Any]:
+    """Delete candidate checkouts and their Poetry environments not in use."""
+    try:
+        entries = [
+            entry
+            for entry in plan_cleanup(
+                cleanup_roots(),
+                keep_versions=None,
+                snapshots=False,
+            )
+            if entry.kind
+            in {"candidate", "candidate_venv", "release_staging", "source_archive"}
+        ]
+        result = execute_cleanup(entries, remove_candidate=remove_candidate_worktree)
+    except Exception as error:  # noqa: BLE001 - cleanup never fails a build
+        return {"status": "incomplete", "removed": [], "error": str(error)[:300]}
+    print(
+        f"prepare: removed {len(result['removed'])} build artifact(s), "
+        f"{result['bytes_removed'] // 2**20} MiB",
+        file=sys.stderr,
+        flush=True,
+    )
+    return result
+
+
+def remove_candidate_worktree(directory: Path) -> None:
+    """Detach a candidate from the deployer's Git source, then let it go."""
+    try:
+        run(
+            "git",
+            "-C",
+            str(REPO),
+            "worktree",
+            "remove",
+            "--force",
+            "--force",
+            str(directory),
         )
+    except RuntimeError:
+        # Not a registered worktree (or already detached): the caller removes
+        # the files; prune then drops any stale registration.
+        pass
+    finally:
+        if not directory.exists():
+            run("git", "-C", str(REPO), "worktree", "prune")
 
 
 COMMIT_ARGUMENT = re.compile(r"[0-9a-f]{7,40}\Z")
@@ -578,6 +640,24 @@ def _prepare(
     RELEASES.mkdir(parents=True, exist_ok=True)
     staging = RELEASES / f".{sha}.{os.getpid()}.new"
     staging.mkdir(mode=0o700)
+    try:
+        return _accept_release(sha, previous, directory, staging, timestamp, timings)
+    except BaseException:
+        if staging.exists() and not staging.is_symlink():
+            shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+
+def _accept_release(
+    sha: str,
+    previous: str,
+    directory: Path,
+    staging: Path,
+    timestamp: str,
+    timings: StepTimings,
+) -> dict[str, Any]:
+    """Copy the built candidate into ``staging`` and publish it as the release."""
+    release = RELEASES / sha
     archive = ROOT / f".source-{sha}.{os.getpid()}.tar"
     try:
         run(
@@ -5121,7 +5201,181 @@ def adopt_supervisor() -> dict:
     return {"status": "supervisor_adopted", "commit": status["api_version"]}
 
 
+def poetry_virtualenvs() -> Path | None:
+    """Where Poetry keeps project environments (candidate builds add one each)."""
+    try:
+        value = run(POETRY, "config", "virtualenvs.path", capture=True, timeout=60)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        return None
+    path = Path(value)
+    return path if path.is_absolute() else None
+
+
+def cleanup_roots() -> CleanupRoots:
+    return CleanupRoots(
+        root=ROOT,
+        candidates=CANDIDATES,
+        releases=RELEASES,
+        core_releases=CORE_RELEASES,
+        backups=BACKUPS,
+        poetry_virtualenvs=poetry_virtualenvs(),
+    )
+
+
+def _core_versions(record: dict[str, Any]) -> dict[str, str] | None:
+    """Versions the running Core still uses; None when they cannot be read."""
+    host_version = None
+    if CURRENT.is_symlink():
+        try:
+            host_version = CURRENT.resolve(strict=True).name
+        except OSError:
+            return None
+    status = None
+    if record.get("deployment_mode") == "supervisor":
+        try:
+            status = api().read("deployment/status")
+        except Exception:  # noqa: BLE001 - unknown versions keep every release
+            return None
+        if not isinstance(status, dict) or not isinstance(
+            status.get("resident_versions"), list
+        ):
+            return None
+    return versions_in_use(record, status, host_version)
+
+
+def deployment_cleanup(
+    *,
+    snapshots: bool,
+    keep_snapshots: tuple[str, ...] = (),
+    delete: bool = True,
+    every_candidate_venv: bool = False,
+) -> dict[str, Any]:
+    """Delete what deployments created that the running Core does not use.
+
+    No rollback release or snapshot is kept. A backup the operator asked for
+    in this run (``keep_snapshots``) stays until the next promotion. Nothing
+    is deleted on a path a running process uses, and an unreadable deployment
+    status keeps every release. Failures are reported, never raised: the
+    deployment's own result stands.
+    """
+    try:
+        record = state()
+        keep_versions = _core_versions(record)
+        hold = (
+            "unverified legacy cutover keeps every snapshot"
+            if record.get("post_state") or record.get("promoting")
+            else None
+        )
+        venv_shas: list[str] = []
+        if every_candidate_venv:
+            # Environments of candidates removed before this cleanup existed.
+            venv_shas = run(
+                "git",
+                "-C",
+                str(REPO),
+                "rev-list",
+                "--first-parent",
+                "origin/main",
+                capture=True,
+            ).split()
+        entries = plan_cleanup(
+            cleanup_roots(),
+            keep_versions=keep_versions,
+            snapshots=snapshots,
+            keep_snapshots=tuple(Path(path) for path in keep_snapshots),
+            hold_snapshots=hold,
+            venv_shas=venv_shas,
+        )
+        result = execute_cleanup(
+            entries, remove_candidate=remove_candidate_worktree, delete=delete
+        )
+        if keep_versions is None:
+            result["versions"] = "unknown: every release was kept"
+    except Exception as error:  # noqa: BLE001 - reported, never fails a deploy
+        return {"status": "incomplete", "error": str(error)[:300]}
+    if not delete:
+        return result
+    removed_paths = {item["path"] for item in result["removed"]}
+    record = state()
+    for field in ("rollback_backup", "initial_backup", "post_state"):
+        if record.get(field) in removed_paths:
+            record.pop(field)
+    record["artifact_cleanup"] = {
+        "at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "status": result["status"],
+        "bytes_removed": result["bytes_removed"],
+        "removed": [
+            {"kind": item["kind"], "path": item["path"], "bytes": item["bytes"]}
+            for item in result["removed"]
+        ],
+        "failed": result["failed"],
+    }
+    try:
+        atomic_json(STATE, record)
+        if result["removed"] or result["failed"]:
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            atomic_json(
+                DEPLOYMENT_RECORDS / f"artifact-cleanup-{stamp}-{os.getpid()}.json",
+                result,
+            )
+    except OSError as error:
+        result["status"] = "incomplete"
+        result["record_error"] = f"cleanup could not be recorded: {error}"[:300]
+    return result
+
+
+def prune_artifacts(*, delete: bool) -> dict[str, Any]:
+    """One-time removal of what past deployments left behind.
+
+    A dry run by default: it lists what would go, with sizes. ``--delete``
+    removes it under the same in-use checks as the post-deployment cleanup,
+    snapshots included (except an unverified legacy cutover's).
+    """
+    record = state()
+    keep = (
+        (record.get("rollback_backup"),)
+        if record.get("deployment_mode") != "supervisor"
+        and isinstance(record.get("rollback_backup"), str)
+        else ()
+    )
+    return deployment_cleanup(
+        snapshots=True,
+        keep_snapshots=keep,
+        delete=delete,
+        every_candidate_venv=True,
+    )
+
+
+def _with_cleanup(action, *, snapshots: bool, backup_fields: tuple[str, ...] = ()):
+    """Run a deployment action, then remove what it no longer needs.
+
+    ``snapshots`` says whether rollback snapshots may go: only after a
+    promotion to a new candidate. A partial promotion is a result, so it is
+    cleaned up too. A failed action removes nothing: ``prepare`` already
+    removed its own build scratch, and the next deployment removes the rest.
+    """
+    result = action()
+    kept = tuple(
+        result[field] for field in backup_fields if isinstance(result.get(field), str)
+    )
+    return {
+        **result,
+        "artifact_cleanup": deployment_cleanup(
+            snapshots=snapshots, keep_snapshots=kept
+        ),
+    }
+
+
 def promote(*, backup: bool = False) -> dict[str, Any]:
+    """Promote the pending candidate, then delete what nothing uses any more."""
+    return _with_cleanup(
+        lambda: _promote(backup=backup),
+        snapshots=isinstance(state().get("pending"), str),
+        backup_fields=("operator_backup", "rollback_backup"),
+    )
+
+
+def _promote(*, backup: bool = False) -> dict[str, Any]:
     """Promote the pending candidate; take a backup only when the operator asks."""
     record = state()
     if record.get("deployment_mode") != "supervisor":
@@ -5164,7 +5418,9 @@ def rollback(*, _legacy_attempt: _LegacyAttempt | None = None) -> dict[str, Any]
     )
     if not isinstance(previous, str) or not SHA.fullmatch(previous):
         raise RuntimeError("No retained code rollback target is recorded")
-    return staged_deployer(record).rollback(previous)
+    return _with_cleanup(
+        lambda: staged_deployer(record).rollback(previous), snapshots=False
+    )
 
 
 def bootstrap() -> dict[str, Any]:
@@ -5305,6 +5561,7 @@ def main() -> int:
             "status",
             "hold",
             "release-holds",
+            "prune-artifacts",
         ),
     )
     parser.add_argument(
@@ -5368,6 +5625,11 @@ def main() -> int:
         type=int,
         default=PROJECT_HOLD_GRACE_SECONDS,
         help="hold: seconds running turns may finish before Core stops them",
+    )
+    parser.add_argument(
+        "--delete",
+        action="store_true",
+        help="prune-artifacts: delete what the dry run lists (default: list only)",
     )
     parser.add_argument(
         "--dry-run",
@@ -5437,6 +5699,8 @@ def main() -> int:
         "release-holds",
     }:
         raise RuntimeError("--project and --reason are supported only with hold")
+    if args.delete and args.action != "prune-artifacts":
+        raise RuntimeError("--delete is supported only with prune-artifacts")
     if args.action == "hold" and not args.reason:
         raise RuntimeError("hold requires --reason")
     if not 0 <= args.grace_seconds <= 3600:
@@ -5457,6 +5721,8 @@ def main() -> int:
             if args.action == "hold"
             else release_project_holds(reason=args.reason or "Released by the operator")
             if args.action == "release-holds"
+            else prune_artifacts(delete=args.delete)
+            if args.action == "prune-artifacts"
             else prepare(commit=args.commit)
             if args.action == "prepare"
             else reconcile_runtime_deployment(args.deployment_id)

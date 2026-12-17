@@ -117,23 +117,30 @@ never in a shell profile or session environment. Name the bypass and its cause i
 the pull request description. Do not create guard bypass marker files or edit the
 hooks.
 
-## Core rollback snapshot retention
+## Core deployment artifact cleanup
 
-Deployment backups are operator opt-in. The simulation deployer in
-`scripts/simulation/nebula_deployer.py` takes one only with `--backup` on
-`promote` or `cycle`: a coherent rollback snapshot before a legacy release
-switch, or an online PostgreSQL dump before a supervisor-mode promotion. Never
-add `--backup` unless the operator asked for it. Without a snapshot, a failed
-legacy promotion restores the previous release's code and keeps current data.
-Supervisor-mode rolling promotion and code rollback preserve live data and never
-restore a snapshot. After a healthy legacy promotion that took a snapshot passes
-authenticated health and serves the accepted build, retain its exact snapshot
-and delete older completed snapshots under `rollback-backups`. Verify that
-exactly one completed snapshot remains and that the deployer state points to
-it. Record its path, removed names, and any cleanup failure in the deployment
-receipt. Do not delete backups from other directories or restore a snapshot
-over continuing supervisor-owned work.
+Deployments keep no rollback releases or rollback snapshots. The simulation
+deployer in `scripts/simulation/nebula_deployer.py` deletes its candidate
+checkout after every `prepare`, and after every `promote` or `rollback` it
+deletes each release, Core-retained release (`state/v3/runtime/releases`),
+snapshot and temporary file that the running Core does not use. It keeps the
+foreground release, every version deployment status reports (API, target,
+resident, worker and project versions), the pending candidate and an unfinished
+deployment's target and starting release, and never deletes a path a running
+process uses. An unreadable deployment status keeps every release. The
+selection lives in `scripts/simulation/nebula_deploy_cleanup.py`; each run's
+removed paths and sizes are in `artifact_cleanup` (result and deployer state)
+and in `deployment-records/artifact-cleanup-*.json`.
 
-Keep all state needed for a failed cutover or rollback until recovery is verified.
-A cleanup failure must be reported separately; it must not roll back a healthy
-Core or be described as successful retention.
+Deployment backups are operator opt-in: `--backup` on `promote` or `cycle`
+takes a coherent snapshot before a legacy release switch, or an online
+PostgreSQL dump before a supervisor-mode promotion. Never add `--backup` unless
+the operator asked for it. That run keeps its backup; the next promotion
+removes it. Supervisor-mode rolling promotion and code rollback preserve live
+data and never restore a snapshot. During an unverified legacy cutover every
+snapshot is kept until recovery is verified.
+
+`prune-artifacts` lists what earlier deployments left (a dry run);
+`prune-artifacts --delete` removes it under the same checks. Run the delete
+on the live host only when the operator asks. A cleanup failure is reported
+separately; it never rolls back a healthy Core.
