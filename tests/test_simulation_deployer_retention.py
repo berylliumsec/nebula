@@ -257,7 +257,7 @@ def test_promotion_prunes_only_after_new_core_is_healthy(
         lambda: pytest.fail("cleanup failure must not roll back healthy Core"),
     )
 
-    result = deployer.promote(backup=True)
+    result = deployer._promote(backup=True)
 
     assert result["status"] == (
         "promoted" if cleanup_ok else "promoted_cleanup_incomplete"

@@ -54,6 +54,20 @@ supports retained workers and bounded host-service reconnect, the service uses
 manifests compatible, and both execution versions support project handoff and
 any participant restoration that the project requires.
 
+Deployments keep no rollback releases. After every `prepare` the deployer
+deletes its candidate checkout, and after every `promote` or `rollback` it
+deletes each release, Core-retained release, rollback snapshot and temporary
+file that the running Core does not use: it keeps the foreground release, the
+API, target, resident and project versions in deployment status, the pending
+candidate, and an unfinished deployment's target and starting release, and it
+never deletes a path a running process uses. A partial promotion leaves still
+resident older versions for the next deployment to remove. Code rollback after
+a completed promotion therefore means preparing and promoting a fixed main
+commit. Read the `artifact_cleanup` result and report any `kept` entry that
+needs review or any `failed` removal. To remove what older deployments left,
+run `python3 -m nebula_deployer prune-artifacts` (a dry run) and, only when
+the operator asks, `prune-artifacts --delete`.
+
 A live harness or vendor session, mission, terminal, notebook, debug session,
 unconfirmed effect, or other non-restorable resource can keep a project on its
 old worker during handoff. The operator's goal is that a deployment never stops
@@ -123,9 +137,10 @@ of state change.
 
 Take a deployment backup only when the operator explicitly asks for one
 (`promote --backup` or `cycle --backup`); never take one on your own initiative.
-After a healthy legacy promotion that created a coherent rollback snapshot,
-keep only the current snapshot under `rollback-backups`. Verify the retained
-path matches the deployer state, record the removed snapshots, and report any
-incomplete cleanup. Supervisor-mode code rollback preserves live data; never
-restore a snapshot over continuing work. Never delete the current rollback
-snapshot or prune during an unverified cutover.
+The backup that run took is the only snapshot it keeps under
+`rollback-backups`, and the next promotion deletes it unless that promotion
+asked for its own. No other rollback snapshot is kept. Record the removed
+snapshots from `artifact_cleanup` and report any incomplete cleanup.
+Supervisor-mode code rollback preserves live data; never restore a snapshot
+over continuing work. Never prune snapshots during an unverified legacy
+cutover; the deployer keeps them all while one is recorded.

@@ -13,7 +13,7 @@ stop then detaches the supervisor; use authenticated Core lifecycle controls for
 full worker shutdown. Verify fresh work state and retained process identities at
 the cutover boundary.
 
-`nebula_deployer.py`, `nebula_staged_deployer.py`, and `nebula_deploy_gate.py` are the source for the
+`nebula_deployer.py`, `nebula_staged_deployer.py`, `nebula_deploy_cleanup.py`, and `nebula_deploy_gate.py` are the source for the
 `simulation` user's installed tools in `/home/simulation/.local/bin`. The
 `nebula-deploy.timer` runs `python3 -m nebula_deployer cycle` every 15 minutes.
 The service token stays in the host's private environment file; these source
@@ -104,19 +104,67 @@ legacy promotion without a snapshot then restores the previous release's code
 and keeps the current data, and an older snapshot is dropped from the deployer
 state so it can never be restored over newer data.
 
-After a successful promotion that took a snapshot, the deployer retains the newly verified
+After a successful legacy promotion that took a snapshot, the deployer retains the newly verified
 `rollback_backup` and removes older completed directories directly under
-`/srv/apple-sim/nebula/rollback-backups`. It checks every target's name, type,
-and mount boundary before deletion, and verifies that the retained directory is
-the only completed snapshot left. Retention runs after the new Core passes its
-authenticated health and accepted web-build checks. A cleanup failure returns
-`promoted_cleanup_incomplete` while leaving the healthy Core and new rollback
-snapshot in place; a timer cycle with no pending candidate retries cleanup.
+`/srv/apple-sim/nebula/rollback-backups`. A cleanup failure returns
+`promoted_cleanup_incomplete` while leaving the healthy Core in place.
 
-The legacy offline rollback path preserves failed post-deployment state for investigation.
-Do not delete that state during an unverified recovery just to meet the normal
-one-snapshot count. Record the exception and resolve it after recovery is
-verified.
+The legacy offline rollback path preserves failed post-deployment state for
+investigation. While `post_state` or `promoting` is recorded, the deployer
+keeps every snapshot.
+
+## Deployments clean up after themselves
+
+No rollback release or rollback snapshot is kept. A deployment creates:
+
+| Artifact | Where | Removed |
+| --- | --- | --- |
+| Candidate Git worktree, with its `node_modules`, `ui/dist`, `build/`, `dist/` and any in-project `.venv` | `candidates/<sha>` | after every `prepare`, success or failure |
+| Poetry environment of a candidate (when Poetry keeps it outside the project) | `$(poetry config virtualenvs.path)/nebula-ai-<hash>-pyX.Y` | with its candidate |
+| Half-built release and source archive | `releases/.<sha>.<pid>.new`, `.source-<sha>.<pid>.tar` | on a failed `prepare`, or later once that process is gone |
+| Immutable release | `releases/<sha>` | after `promote`/`rollback`, unless in use |
+| Core's retained copy of each staged release | `state/v3/runtime/releases/<sha>` | after `promote`/`rollback`, unless in use |
+| Rollback snapshot or operator backup | `rollback-backups/<name>` | by the next promotion; a `--backup` run keeps its own |
+| Temporary state and `current` swap files | `.<name>.json.<pid>.tmp`, `.current.<pid>.new` | once that process is gone |
+
+After every `promote` and `rollback`, including a partial promotion
+(`waiting_for_handoffs`, `api_promoted_execution_staged`), the deployer keeps
+only what the running Core uses: the release `current` points to, every
+version authenticated deployment status names (API, execution target,
+resident versions, live workers, project owners and handoff targets), the
+pending candidate, an unfinished deployment's target and starting release, and
+an unfinished host activation's versions. An older version that is still
+resident stays until it retires; the next deployment removes it. If
+deployment status cannot be read, every release is kept. A path that any
+running process has as its executable, working directory, root, mapping or
+open file is kept whatever its version, as is a mount point, a symlink or an
+unfamiliar name (`kept`, with the reason). Read-only release trees are made
+writable just before deletion; a tree that crosses a filesystem boundary is
+not removed. A failed `promote` removes nothing; the next one does.
+
+Each run's `artifact_cleanup` (in the command result and in
+`deployer-state.json`) lists the removed paths with their sizes, what was kept
+and why, and any failed removal; a run that removed anything also writes
+`deployment-records/artifact-cleanup-<time>-<pid>.json`. A cleanup failure is
+reported there and never changes the deployment's own result.
+
+Because the previous release is removed once a promotion completes,
+`rollback` after a completed promotion fails on the missing release. Prepare
+and promote a fixed main commit instead. A promotion that has not finished
+still keeps its starting release, so `rollback` can back it out.
+
+To remove what deployments made before this cleanup existed:
+
+```sh
+python3 -m nebula_deployer prune-artifacts           # dry run: what would go, with sizes
+python3 -m nebula_deployer prune-artifacts --delete  # only when the operator asks
+```
+
+The prune applies the same checks, also matches Poetry environments of
+candidates that are already gone, and removes every snapshot except, in legacy
+mode, the recorded `rollback_backup`. It touches only the paths in the table
+above; logs, manual copies and anything else other tools write beside them are
+left alone.
 
 ## Deploy a release in two steps
 
@@ -226,7 +274,8 @@ release; no database snapshot or file restore is part of activation or
 `rollback-host`. An unverified rollback remains in `needs_attention` for
 operator reconciliation.
 
-Supervisor-mode `rollback` selects compatible retained code and preserves the
+Supervisor-mode `rollback` selects compatible retained code (only an
+unfinished promotion's starting release is still retained) and preserves the
 current database and files. It never restores a snapshot or stops pinned work.
 Projects with unsupported resources keep their current runtime; a third execution
 version stays staged until a resident version retires. Interrupted operation IDs

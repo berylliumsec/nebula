@@ -392,6 +392,18 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Host:
     monkeypatch.setattr(deployer, "RELEASES", releases)
     monkeypatch.setattr(deployer, "CURRENT", tmp_path / "current")
     monkeypatch.setattr(deployer, "STATE", tmp_path / "deployer-state.json")
+    monkeypatch.setattr(deployer, "DEPLOYMENT_RECORDS", tmp_path / "records")
+    monkeypatch.setattr(
+        deployer,
+        "cleanup_roots",
+        lambda: deployer.CleanupRoots(
+            root=tmp_path,
+            candidates=tmp_path / "candidates",
+            releases=releases,
+            core_releases=tmp_path / "core-releases",
+            backups=tmp_path / "rollback-backups",
+        ),
+    )
     monkeypatch.setattr(deployer, "api", lambda: core)
     monkeypatch.setattr(deployer, "wait_quiet_restart_boundary", lambda *_: {})
 
@@ -1313,7 +1325,27 @@ def test_reconciled_manual_identity_does_not_apply_to_other_releases(
         deployer.runtime_release(OTHER)
 
 
-def test_code_rollback_after_completed_promotion_runs_to_completion(host: Host):
+def test_completed_promotion_removes_the_previous_release(host: Host):
+    results = promote_until_converged(host)
+
+    cleanup = results[-1]["artifact_cleanup"]
+    assert cleanup["status"] == "complete"
+    assert [item["version"] for item in cleanup["removed"]] == [OLD]
+    assert sorted(path.name for path in deployer.RELEASES.iterdir()) == [NEW]
+    assert deployer.state()["artifact_cleanup"]["removed"][0]["path"].endswith(OLD)
+
+
+def keep_rollback_releases(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Rollback mechanics need the old release, which a deployment now removes."""
+    monkeypatch.setattr(
+        deployer, "deployment_cleanup", lambda **_: {"status": "complete"}
+    )
+
+
+def test_code_rollback_after_completed_promotion_runs_to_completion(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+):
+    keep_rollback_releases(monkeypatch)
     promote_until_converged(host)
     rollback_until_converged(host)
     assert host.host_version == OLD
@@ -1327,7 +1359,10 @@ def test_code_rollback_after_completed_promotion_runs_to_completion(host: Host):
     assert saved["active"] == OLD
 
 
-def test_rollback_reruns_resume_after_api_promotion(host: Host):
+def test_rollback_reruns_resume_after_api_promotion(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+):
+    keep_rollback_releases(monkeypatch)
     promote_until_converged(host)
     host.verify_handoffs = False
     first = deployer.rollback()
