@@ -6,7 +6,7 @@ records contain only normalized, bounded events and credential-free snapshots.
 
 from __future__ import annotations
 
-from .abb_tree_guard import abb_tree_refusal
+from .command_guard import command_guard_refusal
 from .runtime_holds import held, routable, unavailable_detail
 from .stored_entities import decode_stored
 from .async_utils import MaybeAsync
@@ -9743,7 +9743,7 @@ class ClaudeAgentSdkAdapter(HarnessAdapter):
             server, _ = _parse_claude_mcp_name(tool_name)
             tool_input = hook_input.get("tool_input")
             refusal = (
-                await abb_tree_refusal(
+                await command_guard_refusal(
                     str(tool_input.get("command") or ""),
                     hook_input.get("cwd") or request.workspace,
                 )

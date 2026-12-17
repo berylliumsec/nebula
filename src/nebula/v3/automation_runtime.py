@@ -35,7 +35,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .abb_tree_guard import abb_tree_refusal
+from .command_guard import command_guard_refusal
 from .artifacts import ArtifactStore
 from .diagnostics import (
     create_diagnostic_task,
@@ -1997,7 +1997,7 @@ class AutomationRuntimeManager:
             workspace = getattr(managed.backend, "workspace", None)
             if not directory.is_absolute() and workspace is not None:
                 directory = Path(workspace) / directory
-            refusal = await abb_tree_refusal(request.command, directory)
+            refusal = await command_guard_refusal(request.command, directory)
             if refusal:
                 raise AutomationPolicyDenied(refusal)
         else:
