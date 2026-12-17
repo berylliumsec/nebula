@@ -6,6 +6,7 @@ records contain only normalized, bounded events and credential-free snapshots.
 
 from __future__ import annotations
 
+from .abb_tree_guard import abb_tree_refusal
 from .runtime_holds import held, routable, unavailable_detail
 from .stored_entities import decode_stored
 from .async_utils import MaybeAsync
@@ -9740,7 +9741,21 @@ class ClaudeAgentSdkAdapter(HarnessAdapter):
         ) -> dict[str, Any]:
             tool_name = str(hook_input.get("tool_name") or "")
             server, _ = _parse_claude_mcp_name(tool_name)
-            if server == "nebula":
+            tool_input = hook_input.get("tool_input")
+            refusal = (
+                await abb_tree_refusal(
+                    str(tool_input.get("command") or ""),
+                    hook_input.get("cwd") or request.workspace,
+                )
+                if not server
+                and tool_name == "Bash"
+                and isinstance(tool_input, Mapping)
+                else None
+            )
+            if refusal:
+                decision = "deny"
+                reason = refusal
+            elif server == "nebula":
                 decision = "allow"
                 reason = "Nebula gateway performs the authoritative policy decision"
             elif tool_name == CLAUDE_ASK_USER_TOOL and ask_user is not None:

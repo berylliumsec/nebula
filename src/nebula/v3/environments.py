@@ -21,6 +21,7 @@ from typing import Any
 from pydantic import Field
 
 from . import ssh_environments as ssh
+from .abb_tree_guard import abb_tree_refusal
 from .diagnostics import record_caught_exception
 from .domain import (
     NebulaModel,
@@ -655,6 +656,21 @@ def build_ssh_tool_plugins(
             timeout = int(
                 arguments.get("timeout_seconds") or DEFAULT_COMMAND_TIMEOUT_SECONDS
             )
+            refusal = await abb_tree_refusal(str(arguments["command"]), cwd)
+            if refusal:
+                return ToolExecutionResult(
+                    output={"refused": "abb_tree_guard"},
+                    stdout="",
+                    stderr=refusal,
+                    exit_code=2,
+                    execution={
+                        "runtime": "ssh",
+                        "ssh_environment_id": self.environment.id,
+                        "ssh_alias": self.environment.alias,
+                        "cwd": cwd,
+                        "refused": True,
+                    },
+                )
             started = utc_now()
             failure = ""
             exit_code: int | None = None
