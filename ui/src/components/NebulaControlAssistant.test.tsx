@@ -139,6 +139,45 @@ describe("NebulaControlAssistant", () => {
     expect(releaseProjectView).toHaveBeenCalledWith("project", holdProjectView.mock.calls[0][1]);
   });
 
+  it("recalls earlier questions with the arrow keys and copies a message", async () => {
+    const user = userEvent.setup();
+    const { projectRuntime } = startingProject();
+    const writeText = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    vi.mocked(useWorkspace).mockReturnValue({
+      api: {
+        request: vi.fn().mockResolvedValue({}), projectRuntime,
+        holdProjectView: vi.fn(async (projectId: string, leaseId: string) => ({ leaseId, projectId, expiresAt: "2026-11-15T00:00:00Z", renewAfterSeconds: 30, runtime: { state: "available" as const } })),
+        releaseProjectView: vi.fn(async () => undefined),
+        getControlAssistantSession: vi.fn().mockResolvedValue(savedButler),
+        listChatMessages: vi.fn().mockResolvedValue([
+          { id: "q1", role: "user", content: "First question" }, { id: "a1", role: "assistant", content: "First answer" },
+          { id: "q2", role: "user", content: "Second question" }, { id: "a2", role: "assistant", content: "Second answer" },
+        ]),
+      },
+      coreState: "online", engagement: { id: "project", name: "Project", status: "active" }, providers: [], harnesses: [],
+    } as unknown as ReturnType<typeof useWorkspace>);
+    render(<DialogProvider><ThemeProvider><NebulaControlAssistant onNavigate={vi.fn()} onOpenSetting={vi.fn()} /></ThemeProvider></DialogProvider>);
+    await user.click(screen.getByRole("button", { name: "Open Butler" }));
+    const dialog = screen.getByRole("dialog", { name: "Butler" });
+    expect(await within(dialog).findByText("Second answer", {}, { timeout: 4_000 })).toBeVisible();
+    const composer = within(dialog).getByRole("textbox", { name: "Ask Butler a question" });
+    await waitFor(() => expect(composer).toBeEnabled());
+    expect(fireEvent.keyDown(composer, { key: "ArrowUp" })).toBe(false);
+    expect(composer).toHaveValue("Second question");
+    fireEvent.keyDown(composer, { key: "ArrowUp" });
+    expect(composer).toHaveValue("First question");
+    fireEvent.keyDown(composer, { key: "ArrowDown" });
+    expect(composer).toHaveValue("Second question");
+    fireEvent.keyDown(composer, { key: "ArrowDown" });
+    expect(composer).toHaveValue("");
+    const copyButtons = within(dialog).getAllByRole("button", { name: "Copy message" });
+    expect(copyButtons).toHaveLength(4);
+    await user.click(copyButtons[3]);
+    expect(writeText).toHaveBeenCalledWith("Second answer");
+    expect(copyButtons[3]).toHaveAttribute("title", "Copied");
+  });
+
   it("takes attention from the conversation summary to Work", async () => {
     const user = userEvent.setup();
     const request = vi.fn().mockResolvedValue({

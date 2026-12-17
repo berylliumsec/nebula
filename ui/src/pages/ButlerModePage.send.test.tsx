@@ -433,3 +433,31 @@ it("keeps the message and warns when Butler's picked model is not saved", async 
   expect(getOrCreateControlAssistantSession).not.toHaveBeenCalled();
   expect(streamChat).not.toHaveBeenCalled();
 });
+
+it("recalls the thread's earlier questions with the arrow keys and copies Butler's answer", async () => {
+  requestIfChanged.mockImplementation(async (path: string) => {
+    if (path.startsWith("butler/threads")) return { value: { items: [{ session_id: "thread-1", title: "Earlier", project, state: "idle", updated_at: new Date().toISOString() }] }, etag: '"t"' };
+    return { value: { counts: { active: 0, idle: 0, completed: 0 }, states: { waiting: 0, working: 0, failed: 0 }, projects: [], items: [], next_offset: null, truncated: false }, etag: '"b"' };
+  });
+  listChatMessages.mockResolvedValue([
+    { id: "q1", role: "user", content: "First question", sequence: 1 }, { id: "a1", role: "assistant", content: "First answer", sequence: 2 },
+    { id: "q2", role: "user", content: "Second question", sequence: 3 }, { id: "a2", role: "assistant", content: "Second answer", sequence: 4 },
+  ]);
+  const writeText = vi.fn(async () => undefined);
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  getControlAssistantSession.mockResolvedValue({ id: "butler" });
+  render(<MemoryRouter initialEntries={["/butler?project=p1&thread=thread-1"]}><ButlerModePage /></MemoryRouter>);
+  expect(await screen.findByText("Second answer")).toBeVisible();
+  const composer = screen.getByRole("textbox", { name: "Message Butler" });
+  await userEvent.click(composer);
+  await userEvent.keyboard("{ArrowUp}");
+  expect(composer).toHaveValue("Second question");
+  await userEvent.keyboard("{ArrowUp}");
+  expect(composer).toHaveValue("First question");
+  await userEvent.keyboard("{ArrowDown}{ArrowDown}");
+  expect(composer).toHaveValue("");
+  const copyButtons = screen.getAllByRole("button", { name: "Copy message" });
+  expect(copyButtons).toHaveLength(4);
+  await userEvent.click(copyButtons[3]);
+  expect(writeText).toHaveBeenCalledWith("Second answer");
+});

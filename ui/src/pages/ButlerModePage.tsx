@@ -33,6 +33,8 @@ import { useButlerColumns } from "./useButlerColumns";
 import { useChatQueue } from "./useChatQueue";
 import { QueuedMessages } from "../components/QueuedMessages";
 import { isSendNowShortcut, sendNowShortcutLabel } from "../components/composerShortcuts";
+import { useComposerHistory } from "../components/composerHistory";
+import { CopyMessageButton } from "../components/CopyMessageButton";
 // Already in the main bundle with the Butler panel.
 import { MicrophoneIcon } from "../components/NebulaVoice";
 import { ButlerOversight } from "../components/ButlerOversight";
@@ -1612,7 +1614,12 @@ export function ButlerModePage() {
     }
   };
 
+  const openThreadMessages = openThreadId ? messages[openThreadId] : undefined;
+  const sentQuestions = useMemo(() => (openThreadMessages ?? []).filter((message) => message.role === "user" && !isMonitorWake(message))
+    .map((message) => parseButlerQuestion(message.content).prompt).filter(Boolean), [openThreadMessages]);
+  const composerHistoryKey = useComposerHistory({ entries: sentQuestions, draft, setDraft, resetKey: openThreadId });
   const onComposerKey = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (composerHistoryKey(event)) return;
     // Backspace in an empty box takes the last goal out of the question.
     if (event.key === "Backspace" && !draft && about.length && event.currentTarget.selectionStart === 0) { event.preventDefault(); removeFromTray(about[about.length - 1].sessionId); return; }
     if (isSendNowShortcut(event)) { event.preventDefault(); void send(undefined, replyQueues); return; }
@@ -2092,8 +2099,9 @@ export function ButlerModePage() {
         if (showCombined && index > firstQuestionIndex && (nextQuestionIndex < 0 || index < nextQuestionIndex)) return null;
         if (isMonitorWake(message)) return <div key={message.id ?? index}><MonitorWakeCard message={message} /></div>;
         return <div key={message.id ?? index} className={message.role === "user" ? styles.question : styles.answer}>
-          <div className={message.role === "user" ? styles.questionHeader : undefined}>
+          <div className={message.role === "user" ? styles.questionHeader : styles.answerHeader}>
             <Timestamp className={styles.messageTime} value={message.createdAt} />
+            <CopyMessageButton className={styles.iconButton} text={message.role === "user" ? parseButlerQuestion(message.content).prompt || message.content : butlerAnswerText(message)} />
             {message.role === "user" && <button type="button" className={styles.iconButton}
               aria-label="Edit message" title={openAnswering ? "Wait for Butler to finish before editing" : "Edit message"}
               disabled={!canEditMessage || Boolean(messageEdit)}
