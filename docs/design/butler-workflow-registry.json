@@ -3945,6 +3945,7 @@
         "ui/src/components/reports/useReportButler.ts::getReport",
         "ui/src/components/reports/TemplateReportEditor.tsx::resolveReportEdit",
         "ui/src/components/reports/TemplateReportEditor.tsx::getReport",
+        "ui/src/components/reports/useFollowReport.ts::getReport",
         "ui/src/components/reports/TemplateReportEditor.tsx::listChatSessions"
       ],
       "core_owner": "Core report proposed edits, exact-revision resolve route, linked goal context and limit enforcement",
@@ -5743,6 +5744,10 @@
     },
     {
       "key": "ui/src/components/reports/TemplateReportEditor.tsx::resolveReportEdit",
+      "count": 1
+    },
+    {
+      "key": "ui/src/components/reports/useFollowReport.ts::getReport",
       "count": 1
     },
     {

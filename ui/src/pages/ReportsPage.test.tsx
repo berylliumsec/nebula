@@ -63,14 +63,21 @@ function RouterPath() {
   return <output aria-label="Router path">{useLocation().pathname}</output>;
 }
 
-function renderReports(route: string) {
-  return render(<MemoryRouter initialEntries={[route]}><DialogProvider>
+function reportsTree(route: string) {
+  return <MemoryRouter initialEntries={[route]}><DialogProvider>
     <Routes><Route path="/projects/:projectId/reports/:resourceId?" element={<>
       <ReportsPage />
       <NavigateButton to="/projects/project-1/reports/report-2" />
       <RouterPath />
     </>} /></Routes>
-  </DialogProvider></MemoryRouter>);
+  </DialogProvider></MemoryRouter>;
+}
+
+function renderReports(route: string) {
+  const view = render(reportsTree(route));
+  // Stands in for WorkspaceContext: a new reports list re-renders the page.
+  const showReports = (reports: ReportSummary[]) => { workspace.reports = reports; view.rerender(reportsTree(route)); };
+  return { ...view, showReports };
 }
 
 describe("report editor", () => {
@@ -270,5 +277,32 @@ describe("template report workspace", () => {
     await user.click(within(proposal).getByRole("button", { name: "Accept" }));
     await waitFor(() => expect(resolveReportEdit).toHaveBeenCalledWith("report-1", "edit-1", { accept: true, expectedRevision: 1, proposed: undefined }));
     expect(workspace.adoptConfirmedReport).toHaveBeenCalledWith(accepted);
+  });
+
+  it("shows a proposal an agent wrote in Core without a reload", async () => {
+    const base = workspace.reports[0];
+    const proposed = { ...base, revision: 2, proposedEdits: [...base.proposedEdits, { id: "edit-2", sectionKey: "steps", original: "1. Open the app", proposed: "1. Open the app on iOS 18", request: "", sources: [], createdBy: "goal", createdAt: "2026-12-18T09:00:00Z", baseRevision: 1 }] };
+    const getReport = vi.fn().mockResolvedValue(proposed);
+    workspace.api = { getReport, listChatSessions: vi.fn().mockResolvedValue({ items: [] }) };
+    const view = renderReports("/projects/project-1/reports/report-1");
+    workspace.adoptConfirmedReport.mockImplementation((next: ReportSummary) => view.showReports([next]));
+    expect(screen.getAllByRole("article", { name: "Butler's proposed edit" })).toHaveLength(1);
+    window.dispatchEvent(new Event("focus"));
+    await waitFor(() => expect(getReport).toHaveBeenCalledWith("report-1", expect.any(AbortSignal)));
+    expect(await screen.findByText("1. Open the app on iOS 18")).toBeInTheDocument();
+    expect(screen.getAllByRole("article", { name: "Butler's proposed edit" })).toHaveLength(2);
+  });
+
+  it("keeps unsaved typing over an agent's change and saves against the record it was typed on", async () => {
+    const base = workspace.reports[0];
+    const changed = { ...base, revision: 2, sections: [{ key: "steps", heading: "Steps", body: "1. Agent rewrote this" }] };
+    workspace.api = { getReport: vi.fn().mockResolvedValue(changed), listChatSessions: vi.fn().mockResolvedValue({ items: [] }) };
+    const user = userEvent.setup();
+    const view = renderReports("/projects/project-1/reports/report-1");
+    await user.click(screen.getByRole("radio", { name: "Web" }));
+    view.showReports([changed]);
+    expect(screen.getByRole("radio", { name: "Web" })).toBeChecked();
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(workspace.updateReport).toHaveBeenCalledWith("report-1", expect.objectContaining({ expectedRevision: 1, fieldValues: { surface: "web" } }));
   });
 });

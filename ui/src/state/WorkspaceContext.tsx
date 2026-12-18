@@ -1212,8 +1212,10 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
     if (engagement?.id !== report.engagementId) return;
     setReports((current) => {
       const existing = current.find((item) => item.id === report.id);
-      if (existing && existing.revision > report.revision) return current;
-      return [report, ...current.filter((item) => item.id !== report.id)];
+      if (!existing) return [report, ...current];
+      // A same-revision read changes nothing; keep the list's order and identity.
+      if (existing.revision >= report.revision) return current;
+      return current.map((item) => item.id === report.id ? report : item);
     });
   }, [engagement?.id]);
 
