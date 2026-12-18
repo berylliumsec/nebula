@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Archive, BadgeCheck, Download, Eye, FileText, LoaderCircle, Plus, RotateCcw, Save, ShieldCheck, Sparkles, Trash2, X } from "lucide-react";
-import type { AIWritingProvenance, ReportNoteTransform, ReportTemplate } from "../../api/types";
+import type { AIWritingProvenance, ReportNoteTransform, ReportSummary, ReportTemplate } from "../../api/types";
 import { AIWritingDialog } from "../AIWritingDialog";
 import { aiRuntimeOptions } from "../aiRuntimes";
 import { ModalSurface, useConfirmation } from "../DialogSystem";
@@ -12,6 +12,7 @@ import { useLocation, useNavigate } from "react-router-dom";
 import { ResourceRelationsPanel } from "../ResourceRelationsPanel";
 import { TemplateReportEditor } from "./TemplateReportEditor";
 import { ReportPdfPreview } from "./ReportPdfPreview";
+import { useFollowReport } from "./useFollowReport";
 import { cancelBundleExport, downloadBundleExport, startBundleExport, useBundleExport, type BundleExportState } from "../../state/bundleExports";
 
 const discardPrompt = {
@@ -20,6 +21,11 @@ const discardPrompt = {
   confirmLabel: "Discard changes",
   tone: "danger" as const,
 };
+
+/** The editable content of a findings report, to tell an agent's other changes from a change to it. */
+function contentKey(report: ReportSummary): string {
+  return JSON.stringify([report.title, report.status, report.executiveSummary, report.findingIds, report.observationIds, report.noteTransforms, report.executiveSummaryProvenance ?? null]);
+}
 
 function safeFilename(value: string): string {
   return value.trim().replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "nebula-report";
@@ -55,6 +61,7 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
   const confirm = useConfirmation();
   const {
     activeOperator,
+    adoptConfirmedReport,
     api,
     createOperatorProfile,
     createReport,
@@ -70,6 +77,8 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
   } = useWorkspace();
   const [selectedId, setSelectedId] = useState("");
   const selected = reports.find((report) => report.id === selectedId);
+  // Agents propose edits through Core; read the open report again so they appear without a reload.
+  useFollowReport(api, selected?.id, adoptConfirmedReport);
   const [title, setTitle] = useState("");
   const [status, setStatus] = useState("draft");
   const [summary, setSummary] = useState("");
@@ -81,7 +90,9 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
   const [saving, setSaving] = useState(false);
   // Which persisted record the form currently presents, so a same-report
   // refresh (the save's own response, a poll) does not overwrite the fields.
-  const loadedRef = useRef<{ id: string; revision: number } | undefined>(undefined);
+  // Save sends its revision, so someone else's change to the content is a
+  // conflict rather than silently overwritten.
+  const loadedRef = useRef<{ id: string; revision: number; content: string } | undefined>(undefined);
   const savingRef = useRef(false);
   // Counts edits so a save can tell whether anything was typed while it was in flight.
   const editSequence = useRef(0);
@@ -156,11 +167,18 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
       if (loadedRef.current.revision === selected.revision) return;
       if (savingRef.current) {
         // The save's own refresh: keystrokes typed while it was in flight stay in the form.
-        loadedRef.current = { id: selected.id, revision: selected.revision };
+        loadedRef.current = { id: selected.id, revision: selected.revision, content: contentKey(selected) };
+        return;
+      }
+      if (dirty) {
+        // A newer record while the operator types: the form keeps their
+        // edits. Only a record whose content is unchanged becomes the base.
+        const content = contentKey(selected);
+        if (content === loadedRef.current.content) loadedRef.current = { id: selected.id, revision: selected.revision, content };
         return;
       }
     }
-    loadedRef.current = { id: selected.id, revision: selected.revision };
+    loadedRef.current = { id: selected.id, revision: selected.revision, content: contentKey(selected) };
     setTitle(selected.title);
     setStatus(selected.status);
     setSummary(selected.executiveSummary);
@@ -170,7 +188,7 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
     setSummaryProvenance(selected.executiveSummaryProvenance);
     setDirty(false);
     setError(undefined);
-  }, [selected]);
+  }, [dirty, selected]);
 
   const linkedFindings = useMemo(() => findings.filter((finding) => findingIds.includes(finding.id)), [findingIds, findings]);
   const linkedObservations = useMemo(() => observations.filter((observation) => observationIds.includes(observation.id)), [observationIds, observations]);
@@ -245,9 +263,9 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
         observationIds,
         noteTransforms,
         executiveSummaryProvenance: summaryProvenance ?? null,
-        expectedRevision: selected.revision,
+        expectedRevision: loadedRef.current?.id === selected.id ? loadedRef.current.revision : selected.revision,
       });
-      loadedRef.current = { id: updated.id, revision: updated.revision };
+      loadedRef.current = { id: updated.id, revision: updated.revision, content: contentKey(updated) };
       // Anything typed while the request was in flight is still unsaved.
       setDirty(editSequence.current !== editsAtSave);
     } catch (saveError) {

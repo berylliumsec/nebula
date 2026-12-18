@@ -29,6 +29,9 @@ const draftOf = (report: ReportSummary): Draft => ({
   limitEnforcement: report.limitEnforcement ?? null,
 });
 
+/** The editable content of a record, to tell an agent's proposal from a change to the content itself. */
+const contentKey = (report: ReportSummary): string => JSON.stringify(draftOf(report));
+
 function Meter({ length, min, max }: { length: number; min?: number; max?: number }) {
   const over = max !== undefined && length > max;
   const under = min !== undefined && length > 0 && length < min;
@@ -168,7 +171,9 @@ export function TemplateReportEditor({ report, readOnly, onDirtyChange, onOpenTh
   const [resolving, setResolving] = useState<string>();
   const [chats, setChats] = useState<ChatSessionSummary[]>();
   const [goalPicker, setGoalPicker] = useState(false);
-  const loaded = useRef({ id: report.id, revision: report.revision });
+  // The record the draft was built on. Save sends its revision, so a change
+  // to the content by someone else is a conflict, never silently overwritten.
+  const loaded = useRef({ id: report.id, revision: report.revision, content: contentKey(report) });
   const butler = useReportButler(report);
 
   const setDirty = (value: boolean) => {
@@ -179,8 +184,15 @@ export function TemplateReportEditor({ report, readOnly, onDirtyChange, onOpenTh
   useEffect(() => {
     if (loaded.current.id === report.id && loaded.current.revision === report.revision) return;
     const sameReport = loaded.current.id === report.id;
-    loaded.current = { id: report.id, revision: report.revision };
-    if (sameReport && dirty) return;
+    const content = contentKey(report);
+    if (sameReport && dirty) {
+      // Unsaved typing stays. A newer record that only added proposals (or
+      // other non-content changes) becomes the save's base; a content change
+      // keeps the old base so the save reports the conflict.
+      if (content === loaded.current.content) loaded.current = { id: report.id, revision: report.revision, content };
+      return;
+    }
+    loaded.current = { id: report.id, revision: report.revision, content };
     setDraft(draftOf(report));
     setDirty(false);
     if (!sameReport) {
@@ -240,7 +252,7 @@ export function TemplateReportEditor({ report, readOnly, onDirtyChange, onOpenTh
     setError(undefined);
     try {
       const saved = await updateReport(report.id, {
-        expectedRevision: report.revision,
+        expectedRevision: loaded.current.revision,
         title: draft.title.trim(),
         status: draft.status,
         fieldValues: Object.fromEntries(Object.entries(draft.fieldValues).filter(([key]) => !spec.fields.find((field) => field.key === key)?.locked)),
@@ -248,7 +260,7 @@ export function TemplateReportEditor({ report, readOnly, onDirtyChange, onOpenTh
         goalSessionIds: draft.goalSessionIds,
         limitEnforcement: draft.limitEnforcement,
       });
-      loaded.current = { id: saved.id, revision: saved.revision };
+      loaded.current = { id: saved.id, revision: saved.revision, content: contentKey(saved) };
       setDraft(draftOf(saved));
       setDirty(false);
     } catch (caught) {
