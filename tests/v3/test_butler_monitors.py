@@ -169,6 +169,70 @@ async def test_a_wake_keeps_the_threads_knowledge_choice(tmp_path):
     assert request["allow_cloud_knowledge"] is True
 
 
+def test_promised_steps_are_promises_to_act_not_to_report():
+    from nebula.v3.butler_monitors import promised_steps
+
+    reply = (
+        "The report is attached. **Next:** I'll run the independent review again. "
+        "The monitor is still on. I'll tell you when the rerun lands.\n"
+        "- When the export is committed, I'll request the review."
+    )
+    assert promised_steps(reply) == [
+        "Next: I'll run the independent review again.",
+        "When the export is committed, I'll request the review.",
+    ]
+    assert promised_steps("Nothing new; the monitor is still on.") == []
+
+
+async def test_a_reply_that_promises_a_step_gets_one_core_check(tmp_path):
+    """Core runs nothing a Butler reply only promises, so it asks Butler once."""
+
+    from nebula.v3.butler_monitors import PROMISE_KEY_PREFIX
+    from nebula.v3.domain import ChatMessage, ChatRole
+
+    store, monitors, queue, _goal = await setup_monitors(tmp_path)
+
+    async def say(sequence, role, content, **metadata):
+        return await store.create(
+            ChatMessage(
+                engagement_id="p",
+                session_id="butler",
+                sequence=sequence,
+                role=role,
+                content=content,
+                metadata=metadata,
+            )
+        )
+
+    await say(1, ChatRole.USER, "Attach the sales summary.")
+    quiet = await say(2, ChatRole.ASSISTANT, "Attached. I'll tell you when it is reviewed.")
+    assert await monitors.follow_through("butler", quiet.id) is False
+
+    await say(3, ChatRole.USER, "And the review?")
+    reply = await say(4, ChatRole.ASSISTANT, "Next: I'll run the independent review.")
+    assert await monitors.follow_through("butler", reply.id) is True
+    # Saved once: a second call for the same reply queues nothing more.
+    assert await monitors.follow_through("butler", reply.id) is False
+    item = (await queue.get("butler")).items[0]
+    assert item["key"] == PROMISE_KEY_PREFIX + reply.id
+    attachment = item["request"]["context_attachments"][0]
+    assert attachment["source_kind"] == MONITOR_CONTEXT_KIND
+    assert json.loads(attachment["text"])["promises"] == [
+        "Next: I'll run the independent review."
+    ]
+
+    # The reply to that check is never checked again.
+    await say(5, ChatRole.USER, item["request"]["messages"][0]["content"],
+              context_attachments=[attachment])
+    answer = await say(6, ChatRole.ASSISTANT, "Ran it; I'll mark it ready next.")
+    assert await monitors.follow_through("butler", answer.id) is False
+
+    # Nor is a reply the operator has already answered.
+    older = await say(7, ChatRole.ASSISTANT, "I'll merge the branch.")
+    await say(8, ChatRole.USER, "Wait, don't.")
+    assert await monitors.follow_through("butler", older.id) is False
+
+
 async def test_ended_goal_closes_monitor_without_verdict(tmp_path):
     store, monitors, queue, goal = await setup_monitors(tmp_path)
     monitor = await monitors.create(
@@ -486,13 +550,48 @@ async def test_butler_threads_are_told_to_hold_promised_steps_in_monitors(tmp_pa
         engagement_id=project.id,
         profile_id=harness.id,
         model=None,
-        prompt="Attach the PoC files to the report.",
+        prompt="Attach the sales summary to the report.",
         chat_session_id=None,
         harness_session_id=None,
         mcp_server_ids=[],
         control_assistant=True,
     )
     assert FOLLOW_THROUGH_GUIDANCE in turn.metadata["standing_instructions"]["text"]
+    await runtime.shutdown()
+
+
+async def test_a_saved_harness_butler_reply_reaches_the_promise_check(tmp_path):
+    from tests.v3.test_harness_provider_subagents import _setup
+    from nebula.v3.domain import ChatMessage, ChatRole
+
+    store, project, harness, _chat, _adapter, runtime = await _setup(tmp_path)
+    heard: list[tuple[str, str]] = []
+
+    async def listener(session_id: str, message_id: str) -> None:
+        heard.append((session_id, message_id))
+
+    runtime.butler_turn_listener = listener
+    thread, _, turn = await runtime.prepare_chat(
+        engagement_id=project.id,
+        profile_id=harness.id,
+        model=None,
+        prompt="Attach the sales summary to the report.",
+        chat_session_id=None,
+        harness_session_id=None,
+        mcp_server_ids=[],
+        control_assistant=True,
+    )
+    await (await runtime.start_chat_turn(turn.id))
+    for _ in range(100):
+        if heard:
+            break
+        await asyncio.sleep(0.02)
+    reply = next(
+        item
+        for item in await store.list_session_entities(ChatMessage, thread.id)
+        if item.role == ChatRole.ASSISTANT
+    )
+    assert heard == [(thread.id, reply.id)]
     await runtime.shutdown()
 
 

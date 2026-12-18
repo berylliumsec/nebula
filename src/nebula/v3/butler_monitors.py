@@ -33,8 +33,10 @@ Rules:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import re
 from contextlib import nullcontext
 from datetime import datetime
 from typing import Any, Literal
@@ -134,6 +136,71 @@ WAKE_INSTRUCTIONS = (
     "ask that subagent to report what it has, then start the remaining work "
     "on the deep tier."
 )
+
+
+# Butler's own promises. A Butler reply ends its turn, and Core runs nothing a
+# reply only promises: live replies ended "Next: I'll run the review" and
+# nothing ran it. After a thread reply that promises a step, Core queues one
+# check that has Butler take the step or hold it in a monitor.
+PROMISE_KEY_PREFIX = WAKE_KEY_PREFIX + "promise:"
+PROMISE_INSTRUCTIONS = (
+    "Core sent this because your last reply in this thread promised the steps "
+    "below, and Core runs nothing a reply only promises. It is not an operator "
+    "message. For each step: if you can take it now, take it now. If it must "
+    "wait for a goal event, hold it in this thread's monitor on that goal "
+    "(nebula.monitors.update adds it to the instruction; nebula.monitors.create "
+    "with until 'done' starts one). If you already took or held it, or it waits "
+    "on the operator, leave it. Then reply in one short line: what you did, and "
+    "which monitor holds each waiting step. Do not promise new steps."
+)
+PROMISE_STEP_LIMIT = 6
+_FIRST_PERSON_FUTURE = re.compile(
+    r"\b(?:I(?:'|\u2019)ll|I will|I(?:'|\u2019)m going to|I am going to)\s+(\w+)",
+    re.IGNORECASE,
+)
+_NEXT_HEADING = re.compile(r"^\W*next(?: steps?)?\W*:", re.IGNORECASE)
+# Reporting back is what the monitor itself does; it is not a held step.
+_REPORT_VERBS = frozenset(
+    {"tell", "update", "let", "keep", "report", "notify", "say", "flag", "ping", "share", "post"}
+)
+_SENTENCE = re.compile(r"(?<=[.!?])\s+|\n+")
+
+
+def _is_promise_check(message: ChatMessage) -> bool:
+    attachments = message.metadata.get("context_attachments")
+    for item in attachments if isinstance(attachments, list) else []:
+        if not isinstance(item, dict) or item.get("source_kind") != MONITOR_CONTEXT_KIND:
+            continue
+        try:
+            packet = json.loads(str(item.get("text") or ""))
+        except ValueError:  # diagnostic-expected: a clipped monitor packet is a monitor check
+            continue
+        if isinstance(packet, dict) and "promises" in packet:
+            return True
+    return False
+
+
+def promised_steps(reply: str) -> list[str]:
+    """The sentences of a Butler reply that promise a step Butler will take.
+
+    A first-person future ("I'll", "I will", "I'm going to") or a "Next:" line
+    is a promise, unless it only promises to report back.
+    """
+
+    steps: list[str] = []
+    for raw in _SENTENCE.split(reply or ""):
+        sentence = raw.replace("**", "").strip(" -*\t")
+        if not sentence:
+            continue
+        verbs = [match.group(1).lower() for match in _FIRST_PERSON_FUTURE.finditer(sentence)]
+        promise = any(verb not in _REPORT_VERBS for verb in verbs) or (
+            not verbs and bool(_NEXT_HEADING.match(sentence))
+        )
+        if promise:
+            steps.append(_clip(sentence, 300))
+            if len(steps) == PROMISE_STEP_LIMIT:
+                break
+    return steps
 
 
 class MonitorError(ValueError):
@@ -705,6 +772,69 @@ class ButlerMonitorService:
         queue = await self.queue.get(session_id)
         return next((item for item in queue.items if item.get("key") == key), None)
 
+    async def follow_through(self, session_id: str, message_id: str) -> bool:
+        """Queue one promise check after a Butler reply that promises a step.
+
+        Called once the reply is saved. Returns whether a check was queued.
+        """
+
+        if self.queue is None:
+            return False
+        message: ChatMessage | None = None
+        for _ in range(40):
+            try:
+                message = await self.store.get(ChatMessage, message_id)
+                break
+            except NotFoundError:  # diagnostic-expected: the reply commits with its turn, just after this starts
+                await asyncio.sleep(0.25)
+        if message is None or message.role != ChatRole.ASSISTANT:
+            return False
+        steps = promised_steps(message.content)
+        if not steps:
+            return False
+        session = await self.store.get(ChatSession, session_id)
+        metadata = session.metadata
+        if (
+            metadata.get("control_assistant") is not True
+            or metadata.get("butler_recovery_case_id")
+            or metadata.get("archived_at")
+            or metadata.get("temporary_assistant")
+        ):
+            return False
+        recent = await self.store.recent_chat_messages(session_id, limit=6)
+        if any(item.sequence > message.sequence for item in recent):
+            # The operator spoke since; their message comes first.
+            return False
+        prompt = next(
+            (
+                item
+                for item in reversed(recent)
+                if item.role == ChatRole.USER and item.sequence < message.sequence
+            ),
+            None,
+        )
+        if prompt is not None and _is_promise_check(prompt):
+            # One check per promising reply: the reply to a check is never checked.
+            return False
+        key = PROMISE_KEY_PREFIX + message.id
+        if await self._queue_item(session_id, key) is not None:
+            return False
+        followed = await self._follow_butler_runtime(session)
+        if followed is None:
+            return False
+        packet = {
+            "instructions": PROMISE_INSTRUCTIONS,
+            "monitors": [],
+            "promises": steps,
+            "reply_id": message.id,
+        }
+        text = json.dumps(packet, ensure_ascii=False, indent=1)
+        content = "Follow-through check: your last reply promised " + (
+            "a step." if len(steps) == 1 else f"{len(steps)} steps."
+        )
+        await self._queue_core_turn(followed, key, content, text, message.id)
+        return True
+
     async def _tick_thread(
         self, session_id: str, monitors: list[ButlerMonitor]
     ) -> bool:
@@ -1188,10 +1318,6 @@ class ButlerMonitorService:
         key: str,
         changed: list[tuple[ButlerMonitor, dict[str, Any]]],
     ) -> None:
-        from .chat import ChatCompletionRequest, ChatContextAttachment, ChatRequestMessage
-        from .chat_queue import QueueWrite
-        from .chat_schedules import ChatScheduleService
-
         packet = {
             "instructions": WAKE_INSTRUCTIONS,
             "monitors": [
@@ -1223,6 +1349,17 @@ class ButlerMonitorService:
             + (f" and {count - 3} more" if count > 3 else "")
             + "."
         )
+        await self._queue_core_turn(session, key, content, text, changed[0][0].id)
+
+    async def _queue_core_turn(
+        self, session: ChatSession, key: str, content: str, text: str, source_id: str
+    ) -> None:
+        """Queue a Core-authored Butler turn with the thread's own settings."""
+
+        from .chat import ChatCompletionRequest, ChatContextAttachment, ChatRequestMessage
+        from .chat_queue import QueueWrite
+        from .chat_schedules import ChatScheduleService
+
         settings = await ChatScheduleService(self.store).turn_settings(session.id)
         harness = session.backend == ChatBackend.HARNESS
         profile_id = session.harness_profile_id if harness else session.provider_profile_id
@@ -1258,7 +1395,7 @@ class ButlerMonitorService:
             context_attachments=[
                 ChatContextAttachment(
                     source_kind=MONITOR_CONTEXT_KIND,
-                    source_id=changed[0][0].id,
+                    source_id=source_id,
                     source_label="Butler monitors",
                     text=text,
                     sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),

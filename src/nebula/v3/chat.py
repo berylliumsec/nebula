@@ -55,6 +55,7 @@ from collections import OrderedDict
 from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
+    Awaitable,
     Callable,
     Collection,
     Iterable,
@@ -3666,6 +3667,10 @@ class ChatService:
         )
         self._active_provider_turns: dict[str, _ActiveProviderTurn] = {}
         self._naming_tasks: set[asyncio.Task[Any]] = set()
+        # Set by the execution kernel: Butler monitors check a saved Butler
+        # reply for promised steps (butler_monitors.follow_through).
+        self.butler_turn_listener: Callable[[str, str], Awaitable[Any]] | None = None
+        self._butler_turn_tasks: set[asyncio.Task[Any]] = set()
         self._naming_sessions: set[str] = set()
         # Background compactions by conversation id (see _schedule_precompaction).
         self._precompactions: dict[str, _Precompaction] = {}
@@ -21623,6 +21628,7 @@ class ChatService:
             # The exchange is committed before an account check starts. This
             # also covers ordinary completions that never create a ChatTurn.
             self._schedule_provider_usage_check(prepared.provider_profile.id)
+            self._after_butler_reply(prepared.session, assistant_message_id, prepared)
             return
         entities.extend(messages)
         if prepared.tool_manifest is not None:
@@ -21632,6 +21638,31 @@ class ChatService:
         else:
             (await self.store.create_many(entities))
         self._schedule_provider_usage_check(prepared.provider_profile.id)
+        if prepared.pending_session is not None:
+            self._after_butler_reply(
+                prepared.pending_session, assistant_message_id, prepared
+            )
+
+    def _after_butler_reply(
+        self, session: ChatSession, message_id: str, prepared: PreparedChat
+    ) -> None:
+        """Let Core check a saved Butler reply for steps it only promised."""
+
+        if (
+            self.butler_turn_listener is None
+            or session.metadata.get("control_assistant") is not True
+            or (prepared.turn is not None and prepared.turn.goal_id)
+        ):
+            return
+        task = create_diagnostic_task(
+            self.butler_turn_listener(session.id, message_id),
+            feature="butler",
+            event_code="butler.follow_through.failed",
+            failure_message="Core could not check a Butler reply for promised steps.",
+            name="nebula-butler-follow-through",
+        )
+        self._butler_turn_tasks.add(task)
+        task.add_done_callback(async_done_callback(self._butler_turn_tasks.discard))
 
     @staticmethod
     def _turn_context_calibration(

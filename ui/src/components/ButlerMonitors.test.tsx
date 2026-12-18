@@ -26,6 +26,16 @@ describe("Butler monitors", () => {
     expect(screen.getByText(packet.monitors[0].instruction)).toBeTruthy();
   });
 
+  it("shows Core's follow-through check as a card listing the promised steps", () => {
+    const check: ChatMessage = { role: "user", content: "Follow-through check: your last reply promised a step.",
+      metadata: { context_attachments: [{ source_kind: "butler_monitor", source_label: "Butler monitors",
+        text: JSON.stringify({ monitors: [], promises: ["I'll run the independent review again."] }) }] } };
+    expect(isMonitorWake(check)).toBe(true);
+    render(<MonitorWakeCard message={check} />);
+    expect(screen.getByLabelText("Follow-through check")).toBeTruthy();
+    expect(screen.getByText("I'll run the independent review again.")).toBeTruthy();
+  });
+
   it("lists active monitors and stops one at its saved revision", async () => {
     let monitors = [monitor()];
     const request = vi.fn(async (path: string, init?: { method?: string; body?: string }) => {
