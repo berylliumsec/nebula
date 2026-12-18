@@ -2335,6 +2335,9 @@ def create_execution_kernel(
     from .butler_monitors import ButlerMonitorService, monitors_router
 
     butler_monitors = ButlerMonitorService(store, chat_queue)
+    # A saved Butler reply that only promises a step gets one Core check.
+    provider_chat.butler_turn_listener = butler_monitors.follow_through
+    harness_runtime.butler_turn_listener = butler_monitors.follow_through
     from .butler_oversight import ButlerOversightService, butler_router
     from .butler_review import ProviderButlerReviewer
 

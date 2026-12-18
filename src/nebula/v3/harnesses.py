@@ -10195,6 +10195,10 @@ class HarnessRuntimeService:
         self._gateway_work: dict[str, set[asyncio.Task[Any]]] = {}
         # Vendor sessions a conversation moved off, closed once they are idle.
         self._superseded_session_closers: dict[str, asyncio.Task[None]] = {}
+        # Set by the execution kernel: Butler monitors check a saved Butler
+        # reply for promised steps (butler_monitors.follow_through).
+        self.butler_turn_listener: Callable[[str, str], Awaitable[Any]] | None = None
+        self._butler_turn_tasks: set[asyncio.Task[Any]] = set()
         self._closed = False
         self._quota_snapshot_observer: (
             MaybeAsync[[str, HarnessQuotaSnapshot], None] | None
@@ -23795,6 +23799,25 @@ class HarnessRuntimeService:
                             ChatGoal, goal.id, changes, expected_revision=goal.revision
                         )
                     )
+            if (
+                not chat_turn.goal_id
+                and self.butler_turn_listener is not None
+                and (
+                    await self.store.get(HarnessSession, turn.harness_session_id)
+                ).metadata.get("control_assistant")
+                is True
+            ):
+                task = create_diagnostic_task(
+                    self.butler_turn_listener(turn.chat_session_id, message.id),
+                    feature="butler",
+                    event_code="butler.follow_through.failed",
+                    failure_message="Core could not check a Butler reply for promised steps.",
+                    name="nebula-butler-follow-through",
+                )
+                self._butler_turn_tasks.add(task)
+                task.add_done_callback(
+                    async_done_callback(self._butler_turn_tasks.discard)
+                )
         elif turn.run_id:
             final_summary = (
                 final_message.strip()

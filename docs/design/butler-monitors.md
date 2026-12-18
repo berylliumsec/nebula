@@ -96,10 +96,25 @@ activity since the cursor, and a fresh goal snapshot. Butler ends with
 Butler also holds its own deferred steps here. A Butler reply ends its turn,
 and Core runs nothing a reply only promises. So Butler does every step it can
 before replying. A step that must wait for a goal event ("request the review
-once R231 is committed") goes into a monitor: Butler adds it to the thread's
+once the export is committed") goes into a monitor: Butler adds it to the thread's
 monitor on that goal, or creates one with `until: done`, and names that monitor.
 The wake then tells Butler to take any such step whose condition is met
 (`FOLLOW_THROUGH_GUIDANCE` in `butler_instructions.py`, `WAKE_INSTRUCTIONS`).
+
+Guidance alone did not hold. On the first live turn after it shipped, Butler
+again ended with a promise to rerun a review once a goal result landed, and
+did not touch its monitor. So Core also checks every saved Butler reply that
+is not a goal's or a recovery case's (`follow_through`, called from the
+provider and harness completion paths). A reply with a sentence that promises
+a step gets one Core-queued **follow-through check**. Such a sentence is a
+first-person future ("I'll", "I will", "I'm going to") or a "Next:" line;
+promises only to report back ("I'll tell you…") are left out, because the
+monitor already does that. The check names the steps. It asks Butler to take
+each step now, or to hold it in a monitor, then to reply in one line. It uses
+the monitor wake's queue key prefix and card (`promises` in the packet), so it
+never pauses the operator's queue and never shows as operator text. Core skips
+the check when the operator has spoken since the reply. A reply to a check is
+never checked again: one check per promising reply, which also prevents loops.
 
 A wake runs with the knowledge choice of the thread's newest turn
 (`ScheduledTurnSettings.include_knowledge`). In a harness thread, the knowledge

@@ -134,6 +134,8 @@ interface MonitorTargets {
 }
 
 interface WakePacket {
+  /** A follow-through check: steps Butler's last reply only promised. */
+  promises?: string[];
   monitors: { monitor_id: string; target: string; project: string; instruction: string; target_ended?: boolean; new_activity?: { title?: string; status?: string; events?: string[] }[]; more_goals_changed?: boolean }[];
 }
 
@@ -162,8 +164,10 @@ function readPacket(text: string): WakePacket | undefined {
 /** The wake as a compact card instead of an operator bubble. */
 export function MonitorWakeCard({ message }: { message: ChatMessage }) {
   const packet = readPacket(monitorAttachment(message)?.text ?? "");
-  return <details className={styles.wake} aria-label="Monitor check">
+  const promises = Array.isArray(packet?.promises) ? packet.promises.filter((step): step is string => typeof step === "string") : [];
+  return <details className={styles.wake} aria-label={promises.length ? "Follow-through check" : "Monitor check"}>
     <summary><Eye size={14} aria-hidden="true" /><span>{message.content}</span></summary>
+    {promises.map((step, index) => <div key={`promise-${index}`} className={styles.wakeRow}><small className={styles.instruction}>{step}</small></div>)}
     {packet?.monitors.map((monitor) => {
       const goals = monitor.new_activity ?? [];
       return <div key={monitor.monitor_id} className={styles.wakeRow}>
