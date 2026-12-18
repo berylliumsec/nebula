@@ -93,6 +93,20 @@ activity since the cursor, and a fresh goal snapshot. Butler ends with
   interrupts settles the same way; per Core's crash-recovery policy Butler may
   repeat an action and sees its own history to avoid that.
 
+Butler also holds its own deferred steps here. A Butler reply ends its turn,
+and Core runs nothing a reply only promises. So Butler does every step it can
+before replying. A step that must wait for a goal event ("request the review
+once R231 is committed") goes into a monitor: Butler adds it to the thread's
+monitor on that goal, or creates one with `until: done`, and names that monitor.
+The wake then tells Butler to take any such step whose condition is met
+(`FOLLOW_THROUGH_GUIDANCE` in `butler_instructions.py`, `WAKE_INSTRUCTIONS`).
+
+A wake runs with the knowledge choice of the thread's newest turn
+(`ScheduledTurnSettings.include_knowledge`). In a harness thread, the knowledge
+tools are part of the native instruction channel. A wake that switched them off
+made Core replace the thread's vendor session at every switch between operator
+turns and wakes. The new session got only a prose handoff of recent messages.
+
 Actions run with Butler's normal authority in that thread. Steering a goal
 needs the project's Steer grant; anything that needs approval still asks.
 

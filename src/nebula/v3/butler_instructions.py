@@ -10,6 +10,20 @@ from pathlib import Path
 from typing import Any
 
 # Butler's standing-watch rule, in both the provider and harness instructions.
+# A Butler turn is over once it replies; nothing in Core runs a step that the
+# reply only promises. Seen live: replies ending "Next: I'll run the review"
+# that nothing ever ran.
+FOLLOW_THROUGH_GUIDANCE = (
+    "Your reply ends this turn, and Core runs nothing your reply only promises. "
+    "Before replying, do every step of the operator's request you can do now; never "
+    "end with a step you could take now (\"Next: I'll ...\") instead of taking it. "
+    "When a step you commit to must wait for a goal event (a commit, a result, a "
+    "report), hold it in a monitor so Core wakes this thread to take it: add the step "
+    "to this thread's monitor on that goal with nebula.monitors.update, or create one "
+    "with the step as its instruction and until 'done'. Then name that monitor in "
+    "your reply. A step that waits on the operator is theirs: say what they must do. "
+)
+
 MONITOR_GUIDANCE = (
     "To watch a Nebula goal or project over time (for example: monitor it until it writes a report, then act), "
     "find it with nebula.monitors.targets and start a Nebula monitor with nebula.monitors.create, passing goal_id when the "
@@ -17,6 +31,7 @@ MONITOR_GUIDANCE = (
     "Core then wakes this thread on the events chosen in wake_on (status, step, evidence, "
     "completion and more; add replies only when the condition depends on what the goal writes), "
     "across turns and restarts. "
+    + FOLLOW_THROUGH_GUIDANCE
     + "Subagents have two tiers: start_subagent's tier is bulk (sweeps, command runs, log and index pulls, "
     "mechanical edits) or deep (proofs, validation, root-causing, exploit reasoning, deciding between "
     "hypotheses, reviews, anything that says prove or resolve every branch); Core picks each tier's model from "

@@ -120,7 +120,9 @@ WAKE_INSTRUCTIONS = (
     "monitor below, judge "
     "the operator's instruction against the new activity; read the goal "
     "further (its chat, Work or reports) when the summary is not enough. When "
-    "the instruction's condition is met, do what it asks. Then resolve every "
+    "the instruction's condition is met, do what it asks, including any step "
+    "you added to it for yourself; a step you promised in an earlier reply in "
+    "this thread whose condition is now met is yours to take too. Then resolve every "
     "monitor listed with nebula.monitors.resolve through "
     "nebula.capabilities.change: verdict 'done' when the instruction is "
     "complete, otherwise 'continue', with a one-line note. If there is nothing "
@@ -1262,7 +1264,11 @@ class ButlerMonitorService:
                     sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),
                 )
             ],
-            include_knowledge=False,
+            # The thread's own knowledge choice: a wake that differs from the
+            # operator's turns changes a harness thread's native tool list,
+            # and every such change replaced its vendor session.
+            include_knowledge=settings.include_knowledge,
+            allow_cloud_knowledge=settings.allow_cloud_knowledge,
             tools_enabled=settings.tools_enabled,
             mcp_server_ids=settings.mcp_server_ids,
             hook_ids=settings.hook_ids,
@@ -1396,7 +1402,7 @@ class ButlerMonitorService:
             ),
             (
                 "nebula.monitors.create",
-                "Start a monitor when the operator asks you to watch or keep an eye on a goal or project over time (until a report exists, until something happens, or to keep them posted). Give goal_id for one goal (its goal id from nebula.monitors.targets, or the goal chat's conversation id), or project_id only when the operator asked to watch every goal in a project: a project monitor wakes this thread on any goal there that no other thread monitors. One of the two is required. instruction is the operator's condition and action in their words. until 'done' ends it when you resolve it done; 'target_ends' keeps it until the goal ends or the operator cancels. Core then wakes this thread when a chosen event happens (wake_on).",
+                "Start a monitor when the operator asks you to watch or keep an eye on a goal or project over time (until a report exists, until something happens, or to keep them posted), or to hold a step you committed to that must wait for that goal's event (instruction: the condition and your step; until 'done'). Give goal_id for one goal (its goal id from nebula.monitors.targets, or the goal chat's conversation id), or project_id only when the operator asked to watch every goal in a project: a project monitor wakes this thread on any goal there that no other thread monitors. One of the two is required. instruction is the operator's condition and action in their words. until 'done' ends it when you resolve it done; 'target_ends' keeps it until the goal ends or the operator cancels. Core then wakes this thread when a chosen event happens (wake_on).",
                 {
                     "instruction": {"type": "string", "minLength": 1, "maxLength": 4000},
                     "goal_id": identifier,
@@ -1418,7 +1424,7 @@ class ButlerMonitorService:
             ),
             (
                 "nebula.monitors.update",
-                "Change one of this thread's monitors when the operator asks: its instruction, until, the events that wake it (wake_on), or reply_interval_minutes.",
+                "Change one of this thread's monitors when the operator asks: its instruction, until, the events that wake it (wake_on), or reply_interval_minutes. Also add to its instruction a step you committed to that waits for its goal's event, keeping the operator's words.",
                 {
                     "monitor_id": identifier,
                     "instruction": {"type": "string", "minLength": 1, "maxLength": 4000},

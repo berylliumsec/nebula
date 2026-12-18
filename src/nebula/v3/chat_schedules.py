@@ -41,6 +41,11 @@ class ScheduledTurnSettings(NamedTuple):
     max_active_subagents: int | None
     subagent_reasoning_effort: ReasoningEffort | None
     allow_cloud_tool_results: bool
+    # The newest turn's knowledge choice. A turn that turns knowledge off in
+    # a harness conversation that had it on changes the native tool list,
+    # which replaces the conversation's vendor session.
+    include_knowledge: bool = False
+    allow_cloud_knowledge: bool = False
 
 
 class ScheduleCreate(BaseModel):
@@ -254,6 +259,8 @@ class ChatScheduleService:
             # The operator already confirmed tool-result transfer for the turn
             # this occurrence continues, as subagent goal continuation does.
             allow_cloud_tool_results=tools_enabled,
+            include_knowledge=snapshot.get("knowledge_enabled") is True,
+            allow_cloud_knowledge=snapshot.get("cloud_knowledge_confirmed") is True,
         )
 
     async def due(self) -> list[ChatSchedule]:
