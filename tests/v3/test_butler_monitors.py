@@ -134,6 +134,41 @@ async def test_goal_activity_wakes_thread_once_until_resolved(tmp_path):
     assert await monitors.tick() == 0
 
 
+async def test_a_wake_keeps_the_threads_knowledge_choice(tmp_path):
+    """A wake must not switch knowledge off in a thread that has it on.
+
+    In a harness thread the knowledge tools are part of the native tool list,
+    so a wake that differed from the operator's turns replaced the thread's
+    vendor session at every switch between the two.
+    """
+
+    from nebula.v3.domain import ChatTurn, ChatTurnStatus
+
+    store, monitors, queue, goal = await setup_monitors(tmp_path)
+    thread = await store.get(ChatSession, "butler")
+    await store.create(
+        ChatTurn(
+            engagement_id="p",
+            session_id="butler",
+            provider_profile_id=thread.provider_profile_id,
+            model="model-a",
+            status=ChatTurnStatus.COMPLETE,
+            request_snapshot={
+                "knowledge_enabled": True,
+                "cloud_knowledge_confirmed": True,
+            },
+        )
+    )
+    await monitors.create(
+        "butler", instruction="Keep me posted.", goal=goal.id, request_key="knowledge"
+    )
+    await bump(store, goal.id, active_plan_index=1)
+    assert await monitors.tick() == 1
+    request = (await queue.get("butler")).items[0]["request"]
+    assert request["include_knowledge"] is True
+    assert request["allow_cloud_knowledge"] is True
+
+
 async def test_ended_goal_closes_monitor_without_verdict(tmp_path):
     store, monitors, queue, goal = await setup_monitors(tmp_path)
     monitor = await monitors.create(
@@ -437,6 +472,27 @@ async def test_harness_butler_thread_wake_dispatches_with_its_saved_child_runtim
     assert item["status"] == "complete", item.get("detail")
     turn = await store.get(HarnessTurn, item["harness_turn_id"])
     assert turn.metadata["provider_subagent"]["harness_profile_id"] == harness.id
+    await runtime.shutdown()
+
+
+async def test_butler_threads_are_told_to_hold_promised_steps_in_monitors(tmp_path):
+    """A reply that only promises a step is never run, so Butler is told so."""
+
+    from tests.v3.test_harness_provider_subagents import _setup
+    from nebula.v3.butler_instructions import FOLLOW_THROUGH_GUIDANCE
+
+    store, project, harness, _chat, _adapter, runtime = await _setup(tmp_path)
+    _thread, _, turn = await runtime.prepare_chat(
+        engagement_id=project.id,
+        profile_id=harness.id,
+        model=None,
+        prompt="Attach the PoC files to the report.",
+        chat_session_id=None,
+        harness_session_id=None,
+        mcp_server_ids=[],
+        control_assistant=True,
+    )
+    assert FOLLOW_THROUGH_GUIDANCE in turn.metadata["standing_instructions"]["text"]
     await runtime.shutdown()
 
 
