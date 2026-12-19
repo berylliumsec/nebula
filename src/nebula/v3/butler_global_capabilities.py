@@ -716,21 +716,25 @@ class ButlerGlobalActions:
             await self._project(project_id)
         operation = arguments["operation"]
         entry = next((item for item in _ALL_WORK_TOOLS if item[0] == operation), None)
-        if entry is None or entry[0] == "nebula.work.catalog":
-            raise ValueError("Choose an Assistant work action from work_catalog")
-        if entry[3] == change:
-            route = "work_read" if entry[3] else "work_change"
-            raise ValueError(f"Use nebula.global.{route} for {operation}")
         payload = arguments["arguments"]
-        if change:
-            await self._refuse_held_target(project_id, payload)
-        try:
-            Draft202012Validator(entry[2]).validate(payload)
-        except ValidationError as exc:
-            raise ValueError(
-                f"Invalid Assistant work arguments for {operation}: {exc.message}; "
-                "read work_catalog for its exact schema"
-            ) from exc
+        # Every refusal up to dispatch happens before the change is sent or
+        # run, so a rejected call is not read as a possible change that ends
+        # Butler's check as uncertain.
+        with _refused_before_change():
+            if entry is None or entry[0] == "nebula.work.catalog":
+                raise ValueError("Choose an Assistant work action from work_catalog")
+            if entry[3] == change:
+                route = "work_read" if entry[3] else "work_change"
+                raise ValueError(f"Use nebula.global.{route} for {operation}")
+            if change:
+                await self._refuse_held_target(project_id, payload)
+            try:
+                Draft202012Validator(entry[2]).validate(payload)
+            except ValidationError as exc:
+                raise ValueError(
+                    f"Invalid Assistant work arguments for {operation}: "
+                    f"{exc.message}; read work_catalog for its exact schema"
+                ) from exc
         if not change:
             with global_check_reads():
                 return await dispatch_work_tool(

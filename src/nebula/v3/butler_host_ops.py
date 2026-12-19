@@ -40,7 +40,7 @@ from .butler_supervisor_policy import (
     write_audit,
 )
 from .domain import RiskClass
-from .tools import AnalysisTool, IdempotencyBehavior, ToolSpec
+from .tools import AnalysisTool, IdempotencyBehavior, ToolSpec, refused_before_execution
 
 
 EventSink = Callable[[dict[str, Any]], Awaitable[None]]
@@ -602,15 +602,19 @@ class ButlerHostOps:
 
         local = next((h for h in policy.hosts.values() if h.local), None)
         if local is None or not script:
-            raise GuardrailViolation("not_configured", f"set {env}")
+            raise refused_before_execution(
+                GuardrailViolation("not_configured", f"set {env}")
+            )
         if (
             not os.path.isabs(script)
             or not os.path.isfile(script)
             or not os.access(script, os.X_OK)
         ):
-            raise GuardrailViolation(
-                "not_configured",
-                f"{env} must be an absolute path to an executable file",
+            raise refused_before_execution(
+                GuardrailViolation(
+                    "not_configured",
+                    f"{env} must be an absolute path to an executable file",
+                )
             )
         action = str(arguments.get("action"))
         try:
@@ -623,7 +627,8 @@ class ButlerHostOps:
                 command=f"{script} {action}",
                 reason=arguments.get("reason"),
             )
-            raise
+            # The script never ran: a refused call is not a possible change.
+            raise refused_before_execution(error)
         body_path: str | None = None
         try:
             if body is not None:

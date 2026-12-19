@@ -1355,3 +1355,26 @@ async def test_global_goal_action_at_a_stale_revision_is_guided_and_changed_noth
     assert (await nebula.store.get(ChatGoal, goal.id)).revision == goal.revision
     case = await nebula.store.get(ButlerRecoveryCase, nebula.case.id)
     assert case.steps[-1]["status"] == "failed"
+
+
+async def test_global_work_change_with_invalid_arguments_changed_nothing(nebula):
+    # A schema rejection happens before the change is sent, so the step is
+    # failed, not "may have taken effect" (which ended the whole check as
+    # uncertain and paused its goal).
+    butler = await nebula.capabilities()
+    with pytest.raises(ValueError, match="Invalid Assistant work arguments") as refused:
+        await butler.invoke(
+            {
+                "operation": "nebula.global.work_change",
+                "arguments": {
+                    "project_id": "steered",
+                    "expected_authority_revision": nebula.policies["steered"].revision,
+                    "operation": "nebula.work.add_goal_note",
+                    "arguments": {"unexpected": True},
+                },
+            },
+            change=True,
+        )
+    assert getattr(refused.value, "_nebula_before_execution", False) is True
+    case = await nebula.store.get(ButlerRecoveryCase, nebula.case.id)
+    assert case.steps[-1]["status"] == "failed"
