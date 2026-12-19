@@ -43,6 +43,7 @@ from nebula.v3.domain import (
     ChatGoalStatus,
 )
 from nebula.v3.known_model_limits import KNOWN_MODEL_LIMITS
+from nebula.v3.storage import NotFoundError
 from nebula.v3.providers import _claude_rejects_sampling
 
 
@@ -624,8 +625,14 @@ class _FakeStore:
             is_local=False,
             privacy=SimpleNamespace(permits_sensitive_data=True),
         )
+        # Other goals of the project, by id.
+        self.goals: dict[str, ChatGoal] = {}
 
     async def get(self, kind: Any, entity_id: str) -> Any:
+        if kind.__name__ == "ChatGoal":
+            if entity_id not in self.goals:
+                raise NotFoundError(entity_id)
+            return self.goals[entity_id]
         return self.session if kind.__name__ == "ChatSession" else self.profile
 
     @asynccontextmanager
@@ -754,6 +761,56 @@ async def test_residuals_launch_a_null_budget_follow_up_goal(tmp_path: Path) -> 
     assert create["completion_requires_review"] is True
     assert "upgrade path untested" in create["objective"]
     assert result["applied"]["follow_up"]["session_id"] == "s2"
+
+
+OWNER_GOAL_ID = "5e1f0c2a-7b44-4c1d-9a65-0d3e2f6b8a91"
+
+
+@pytest.mark.parametrize(
+    "owner_status", [ChatGoalStatus.RUNNING, ChatGoalStatus.CANCELLED]
+)
+@pytest.mark.anyio
+async def test_residuals_another_open_goal_owns_are_not_fed_back(
+    tmp_path: Path, owner_status: ChatGoalStatus
+) -> None:
+    service, work, provider = _review_service(
+        tmp_path,
+        {
+            "verdict": "ACCEPT_WITH_RESIDUALS",
+            "summary": "holds; the live test is the other goal's",
+            "must_do": ["run the live registration test"],
+            "owned_elsewhere": [{"item": 1, "goal_id": OWNER_GOAL_ID}],
+        },
+        session_model="goal-model-1",
+    )
+    work.goals.goal.metadata[GOAL_COMPLETION_PROPOSAL_KEY]["completion_summary"] = (
+        f"Bounded negative; goal {OWNER_GOAL_ID} owns the live test."
+    )
+    service.store.goals[OWNER_GOAL_ID] = ChatGoal(
+        id=OWNER_GOAL_ID,
+        engagement_id="p1",
+        session_id="s-owner",
+        objective="Run the live registration test.",
+        completion_criteria=["Live result recorded."],
+        status=owner_status,
+    )
+    result = await service.review("s1", [])
+    packet = json.loads(provider.requests[0].messages[0].content)
+    [item] = work.goals.goal.metadata["review_must_dos"]
+    actions = [args["action"] for kind, args in work.calls if kind == "action"]
+    if owner_status == ChatGoalStatus.RUNNING:
+        # The owner is open: the goal completes and the item is carried by it.
+        assert packet["referenced_goals"][0]["goal_id"] == OWNER_GOAL_ID
+        assert item["status"] == "waived"
+        assert item["waiver"]["owner_goal_id"] == OWNER_GOAL_ID
+        assert actions == ["complete"]
+        assert result["applied"]["carried_to_goals"] == [OWNER_GOAL_ID]
+        assert not any(kind == "create" for kind, _ in work.calls)
+    else:
+        # An ended owner cannot carry it: the work comes back to this goal.
+        assert packet["referenced_goals"] == []
+        assert item["status"] == "open"
+        assert actions == ["resume"]
 
 
 @pytest.mark.anyio

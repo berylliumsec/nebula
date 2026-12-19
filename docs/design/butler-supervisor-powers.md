@@ -276,9 +276,20 @@ Butler raised an operator action request.
 5. The verdict is applied:
    - ACCEPT completes the goal.
    - REJECT adds the must-dos as a supervisor note and resumes the goal.
-   - ACCEPT_WITH_RESIDUALS completes the goal and starts a follow-up goal with
-     null budgets and `completion_requires_review`, or, with `on_residuals=feed`,
-     feeds the residuals back to the goal instead.
+   - ACCEPT_WITH_RESIDUALS feeds the residuals back to the goal (the default,
+     `on_residuals=feed`), or, with `on_residuals=follow_up`, completes the goal
+     and starts a follow-up goal with null budgets and
+     `completion_requires_review`.
+   - A residual that the reviewer lists in `owned_elsewhere` is never fed back
+     when its named owner is an open goal (not completed or cancelled) of the
+     same project. It is recorded as a waived must-do with
+     `waiver.owner_goal_id`, and the note lists it under "owned by other
+     goals". When the owner goal holds every residual, the goal completes, and
+     no follow-up goal starts. The packet's `referenced_goals` lists the open
+     goals that the proposal or the open must-dos name, so the reviewer can
+     give the owner's exact id. Without this rule, a goal sent back with work
+     another goal owned could only propose the same closure again. One goal
+     did that 61 times in a day.
 
 If Core refuses the review, Butler gets the exact rule as
 `error_code` `independent_review.<rule>`, for example
