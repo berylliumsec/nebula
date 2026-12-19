@@ -406,8 +406,7 @@ test("assistant upgrade Send now interrupts Butler in a Butler mode thread on pr
       await expect.poll(stub.prompts, {timeout: 120_000}).toContainEqual(expect.stringContaining(PROMPTS.threadHeld));
       const thread = new URL(page.url()).searchParams.get("thread");
       expect(thread).toBeTruthy();
-      // A new thread opens with the composer set to start another; reply in this one.
-      await page.getByRole("button", {name: "Reply in this thread"}).click();
+      // The composer replies in the thread it just started.
       await expect(page.getByRole("button", {name: "Stop response"})).toBeVisible({timeout: 30_000});
       await butlerComposer.fill(PROMPTS.threadUrgent);
       await page.getByRole("button", {name: "Queue reply"}).click();

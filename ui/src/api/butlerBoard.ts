@@ -540,11 +540,17 @@ export interface ButlerThread {
   answered?: boolean;
   turnId?: string;
   updatedAt: string;
+  createdAt?: string;
+  /** A side chat: the thread it branches from, where, and how many messages it copied. */
+  sideOf?: string;
+  forkedFromSessionId?: string;
+  forkedFromMessageId?: string;
+  inheritedMessageCount?: number;
 }
 
 /** Butler mode threads in every project, for a poll: undefined on 304. */
 export async function listButlerThreadsIfChanged(api: ApiClient, etag: string | undefined, signal?: AbortSignal): Promise<{ threads: ButlerThread[]; etag?: string } | undefined> {
-  const answer = await api.requestIfChanged<{ items: Array<{ session_id: string; title: string; project: { id: string; name: string }; state: ButlerThread["state"]; answered?: boolean; turn_id?: string | null; updated_at: string }> }>("butler/threads", etag, { signal });
+  const answer = await api.requestIfChanged<{ items: Array<{ session_id: string; title: string; project: { id: string; name: string }; state: ButlerThread["state"]; answered?: boolean; turn_id?: string | null; updated_at: string; created_at?: string; side_of?: string | null; forked_from_session_id?: string | null; forked_from_message_id?: string | null; inherited_message_count?: number | null }> }>("butler/threads", etag, { signal });
   if (!answer) return undefined;
   return {
     threads: answer.value.items.map((item) => ({
@@ -555,6 +561,11 @@ export async function listButlerThreadsIfChanged(api: ApiClient, etag: string | 
       answered: item.answered,
       turnId: item.turn_id ?? undefined,
       updatedAt: item.updated_at,
+      createdAt: item.created_at,
+      sideOf: item.side_of ?? undefined,
+      forkedFromSessionId: item.forked_from_session_id ?? undefined,
+      forkedFromMessageId: item.forked_from_message_id ?? undefined,
+      inheritedMessageCount: item.inherited_message_count ?? undefined,
     })),
     etag: answer.etag,
   };

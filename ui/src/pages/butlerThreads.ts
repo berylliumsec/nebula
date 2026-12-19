@@ -185,11 +185,12 @@ export function writeAskTray(items: readonly ButlerBoardItem[]): void {
 
 /**
  * Where "Ask Butler about this" sends its question: into the open thread when
- * that thread works in the chat's project and has finished answering (a thread
- * acts only inside its own project), otherwise into a new thread there.
+ * that thread works in the chat's project (a reply queues while Butler
+ * answers), otherwise into a new thread there, since a thread acts only inside
+ * its own project.
  */
-export function askAboutTarget(openThread: Pick<ButlerThread, "project" | "state"> | undefined, item: Pick<ButlerBoardItem, "project">, answering = false): "reply" | "new" {
-  return openThread && openThread.project.id === item.project.id && openThread.state !== "working" && !answering ? "reply" : "new";
+export function askAboutTarget(openThread: Pick<ButlerThread, "project"> | undefined, item: Pick<ButlerBoardItem, "project">): "reply" | "new" {
+  return openThread && openThread.project.id === item.project.id ? "reply" : "new";
 }
 
 /**
@@ -265,4 +266,75 @@ export function filterBoardItems<T extends Pick<ButlerBoardItem, "title" | "proj
   const terms = searchTerms(query);
   if (!terms.length) return [...items];
   return items.filter((item) => matchesTerms(`${item.title} ${item.project.name} ${item.model ?? ""}`, terms));
+}
+
+const EXCERPT_FENCE = '"""';
+const NOTE_PREFIX = "Operator's note on this excerpt: ";
+
+/** An excerpt the operator added to a Butler message, with their note on it. */
+export interface ButlerExcerpt { label: string; text: string; truncated?: boolean; note?: string }
+
+/**
+ * Selected text added to Butler, sent ahead of the operator's words. Each
+ * excerpt keeps the operator's note on it right after the excerpt.
+ */
+export function withButlerExcerpts(prompt: string, excerpts: readonly ButlerExcerpt[]): string {
+  if (!excerpts.length) return prompt;
+  const blocks = excerpts.map((item) => {
+    const note = item.note?.trim();
+    return `Context from ${oneLine(item.label)}${item.truncated ? " (shortened)" : ""}:\n${EXCERPT_FENCE}\n${item.text}\n${EXCERPT_FENCE}${note ? `\n${NOTE_PREFIX}${oneLine(note)}` : ""}`;
+  });
+  return `${blocks.join("\n\n")}\n\n${prompt}`;
+}
+
+const EXCERPT_BLOCK = /^Context from (.+?)( \(shortened\))?:\n"""\n([\s\S]*?)\n"""(?:\nOperator's note on this excerpt: ([^\n]*))?\n\n/;
+
+/** A saved Butler question split back into the excerpts sent with it and the operator's words. */
+export function parseButlerExcerpts(content: string): { excerpts: ButlerExcerpt[]; prompt: string } {
+  const excerpts: ButlerExcerpt[] = [];
+  let rest = content;
+  for (let match = EXCERPT_BLOCK.exec(rest); match; match = EXCERPT_BLOCK.exec(rest)) {
+    excerpts.push({ label: match[1], text: match[3], truncated: Boolean(match[2]) || undefined, note: match[4] || undefined });
+    rest = rest.slice(match[0].length);
+  }
+  return { excerpts, prompt: excerpts.length ? rest : content };
+}
+
+/** The thread a Butler thread or side chat belongs to. */
+export function butlerRootThread(thread: Pick<ButlerThread, "sessionId" | "sideOf">): string {
+  return thread.sideOf ?? thread.sessionId;
+}
+
+/**
+ * The threads list in rail order: each side chat follows the thread it
+ * branches from, oldest first. A side chat whose thread is not listed (archived,
+ * or past the list's limit) stands on its own.
+ */
+export function butlerRailOrder(threads: readonly ButlerThread[]): { thread: ButlerThread; side: boolean }[] {
+  const listed = new Set(threads.map((item) => item.sessionId));
+  const sides = new Map<string, ButlerThread[]>();
+  for (const thread of threads) {
+    if (!thread.sideOf || !listed.has(thread.sideOf)) continue;
+    sides.set(thread.sideOf, [...(sides.get(thread.sideOf) ?? []), thread]);
+  }
+  return threads.flatMap((thread) => {
+    if (thread.sideOf && listed.has(thread.sideOf)) return [];
+    return [{ thread, side: false }, ...byCreation(sides.get(thread.sessionId) ?? []).map((item) => ({ thread: item, side: true }))];
+  });
+}
+
+/** The tabs over an open thread: the thread itself, then its side chats oldest first. Empty without side chats. */
+export function butlerSideChatTabs(threads: readonly ButlerThread[], openId: string | undefined): ButlerThread[] {
+  const open = threads.find((item) => item.sessionId === openId);
+  if (!open) return [];
+  const rootId = butlerRootThread(open);
+  const root = threads.find((item) => item.sessionId === rootId);
+  const sides = byCreation(threads.filter((item) => item.sideOf === rootId));
+  if (!sides.length) return [];
+  return root ? [root, ...sides] : sides;
+}
+
+/** Side chats keep the order they were started in, whatever answered last. */
+function byCreation(items: readonly ButlerThread[]): ButlerThread[] {
+  return [...items].sort((left, right) => (left.createdAt ?? "").localeCompare(right.createdAt ?? ""));
 }

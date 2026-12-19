@@ -10505,6 +10505,23 @@ export class ApiClient {
     ).then(mapChatGoal);
   }
 
+  /**
+   * Start a Butler side chat: a full Butler branch of the Butler thread
+   * ``sessionId`` with its tools, after ``throughMessageId`` or, when omitted,
+   * after Butler's latest reply. It may start while the thread still answers.
+   */
+  startButlerSideChat(sessionId: string, throughMessageId?: string): Promise<ChatSessionSummary> {
+    return this.request<WireChatSession>(
+      `chat/sessions/${encodeURIComponent(sessionId)}/fork`,
+      {
+        method: "POST",
+        body: JSON.stringify(throughMessageId
+          ? { through_message_id: throughMessageId, butler_side_chat: true }
+          : { through_latest: true, butler_side_chat: true }),
+      },
+    ).then(mapChatSession);
+  }
+
   forkChatSession(
     sessionId: string,
     throughMessageId: string | undefined,

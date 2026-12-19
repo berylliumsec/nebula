@@ -1209,6 +1209,8 @@ class ChatSessionForkRequest(NebulaModel):
     title: str | None = Field(default=None, min_length=1, max_length=300)
     side_chat: bool = False
     butler_initiated: bool = False
+    # A full Butler branch of a Butler thread, with Butler's tools.
+    butler_side_chat: bool = False
 
 
 class ChatSessionRewindRequest(NebulaModel):
@@ -11529,12 +11531,19 @@ def create_execution_kernel(
                 message = await store.get(ChatMessage, completed_turn.final_message_id)
 
                 async def name_conversation() -> None:
-                    from .chat_naming import should_name, substantive_prompt
+                    from .chat_naming import (
+                        own_messages,
+                        should_name,
+                        substantive_prompt,
+                    )
 
                     naming_prompt = substantive_prompt(
                         [
                             item.content
-                            for item in (await chat_service().session_messages(chat.id))
+                            for item in own_messages(
+                                chat,
+                                await chat_service().session_messages(chat.id),
+                            )
                             if item.role.value == "user"
                         ]
                     )
@@ -13593,19 +13602,62 @@ def create_execution_kernel(
             raise HTTPException(
                 status_code=422, detail="Choose exactly one branch boundary"
             )
-        if request.through_latest and not request.side_chat:
+        if request.through_latest and not (
+            request.side_chat or request.butler_side_chat
+        ):
             raise HTTPException(
                 status_code=422,
                 detail="Latest-message branching is only for side chats",
             )
+        if request.butler_side_chat and (
+            request.side_chat or request.before_message_id
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="A Butler side chat branches after a message, with tools",
+            )
         source = await store.get(ChatSession, session_id)
+        if (
+            request.butler_side_chat
+            and source.metadata.get("butler_thread") is not True
+        ):
+            raise HTTPException(
+                status_code=422, detail="Only a Butler thread has Butler side chats"
+            )
         harness_session_id: str | None = None
         if source.backend == ChatBackend.HARNESS:
             if not source.harness_session_id:
                 raise HarnessStateError(
                     "harness conversation has no vendor session to branch"
                 )
-            if request.side_chat:
+            if request.butler_side_chat:
+                # A Butler side chat runs beside its thread, which may still be
+                # answering: it gets its own Butler vendor session with the
+                # thread's runtime and tools, and the saved transcript through
+                # the handoff path rather than a copy of a busy vendor session.
+                parent_runtime = await store.get(
+                    HarnessSession, source.harness_session_id
+                )
+                options = parent_runtime.metadata.get("runtime_options") or {}
+                harness_session_id = (
+                    await harness_runtime.create_session(
+                        engagement_id=source.engagement_id,
+                        profile_id=source.harness_profile_id or "",
+                        model=source.model,
+                        mcp_server_ids=list(parent_runtime.mcp_server_ids),
+                        reasoning_effort=options.get("reasoning_effort"),
+                        service_tier=options.get("service_tier"),
+                        cyber_access_program=options.get("cyber_access_program"),
+                        tools_enabled=parent_runtime.metadata.get("tools_enabled")
+                        is not False,
+                        control_assistant=True,
+                        core_plan_isolated=parent_runtime.metadata.get(
+                            "core_plan_isolated"
+                        )
+                        is True,
+                    )
+                ).id
+            elif request.side_chat:
                 # A side pane receives the saved chat transcript through the
                 # handoff path, not the parent's vendor settings or runtime.
                 harness_session_id = (
@@ -13634,6 +13686,7 @@ def create_execution_kernel(
                 side_chat=request.side_chat,
                 butler_initiated=request.butler_initiated,
                 harness_session_id=harness_session_id,
+                butler_side_chat=request.butler_side_chat,
             )
         except Exception:  # diagnostic-expected: the failure is re-raised once the vendor branch is discarded
             # The vendor branch was created before the conversation fork was

@@ -18355,17 +18355,47 @@ class ChatService:
         side_chat: bool = False,
         butler_initiated: bool = False,
         harness_session_id: str | None = None,
+        butler_side_chat: bool = False,
     ) -> ChatSession:
-        """Create an independent transcript branch with explicit provenance."""
+        """Create an independent transcript branch with explicit provenance.
+
+        A Butler side chat is a full Butler thread of its own: it keeps the
+        source thread's Butler identity and tools, records the thread it
+        belongs to in ``butler_side_of``, and may start while the source
+        thread is still answering.
+        """
 
         source = await self.store.get(ChatSession, session_id)
-        if not side_chat and (await self.pending_turn(session_id)) is not None:
+        if butler_side_chat and side_chat:
+            raise ChatConfigurationError(
+                "a Butler side chat keeps its tools; it is not a tool-free side chat"
+            )
+        if butler_side_chat and source.metadata.get("butler_thread") is not True:
+            raise ChatConfigurationError("only a Butler thread has Butler side chats")
+        if (
+            not side_chat
+            and not butler_side_chat
+            and (await self.pending_turn(session_id)) is not None
+        ):
             raise ChatHistoryConflict(
                 "conversation cannot be forked while a response is active"
             )
         messages = await self._session_messages(source)
         boundary = (
-            messages[-1]
+            (
+                # A Butler branch starts after Butler's latest reply, never
+                # inside the turn the source thread is still answering.
+                next(
+                    (
+                        message
+                        for message in reversed(messages)
+                        if message.role == ChatRole.ASSISTANT
+                    ),
+                    None,
+                )
+                if butler_side_chat
+                else messages[-1]
+            )
             if through_latest and messages
             else next(
                 (
@@ -18393,7 +18423,9 @@ class ChatService:
         fork = ChatSession(
             id=str(uuid4()),
             engagement_id=source.engagement_id,
-            title=(title or f"{source.title} (fork)")[:300],
+            title=(
+                title or ("Side chat" if butler_side_chat else f"{source.title} (fork)")
+            )[:300],
             backend=source.backend,
             provider_profile_id=source.provider_profile_id,
             harness_profile_id=source.harness_profile_id,
@@ -18411,6 +18443,9 @@ class ChatService:
                         key: value
                         for key, value in source.metadata.items()
                         if key not in _FORK_PRIVATE_METADATA_KEYS
+                        # A Butler side chat may start while its thread waits
+                        # to switch runtime; that switch is the thread's own.
+                        and not (butler_side_chat and key == "pending_runtime_switch")
                     }
                 ),
                 "forked_from_session_id": source.id,
@@ -18420,7 +18455,22 @@ class ChatService:
                 **({"butler_initiated": True} if butler_initiated else {}),
                 **(
                     {"inherited_message_count": len(copied_messages)}
-                    if side_chat
+                    if side_chat or butler_side_chat
+                    else {}
+                ),
+                **(
+                    {
+                        "control_assistant": True,
+                        "butler_thread": True,
+                        # Side chats of a side chat belong to the same thread.
+                        "butler_side_of": str(
+                            source.metadata.get("butler_side_of") or source.id
+                        ),
+                        # Named from its own first exchange unless the
+                        # operator gave it a name.
+                        "initial_title_state": "operator" if title else "pending",
+                    }
+                    if butler_side_chat
                     else {}
                 ),
                 "branch_before_message": bool(before_message_id),
@@ -18475,7 +18525,11 @@ class ChatService:
                     boundary.sequence - (1 if before_message_id else 0),
                 )
             )
-        if source.backend == ChatBackend.PROVIDER and not side_chat:
+        if (
+            source.backend == ChatBackend.PROVIDER
+            and not side_chat
+            and not butler_side_chat
+        ):
             try:
                 goal = await ChatGoalService(self.store).get(source.id)
             except (
@@ -20778,7 +20832,7 @@ class ChatService:
         session_id = self._session_id(prepared)
         if not session_id or not prepared.engagement_id:
             return
-        from .chat_naming import should_name, substantive_prompt
+        from .chat_naming import own_messages, should_name, substantive_prompt
 
         database = self.store.database
         with database.read_only():
@@ -20787,7 +20841,11 @@ class ChatService:
                 return
             messages = await self.session_messages(session_id)
         first_prompt = substantive_prompt(
-            [message.content for message in messages if message.role == ChatRole.USER]
+            [
+                message.content
+                for message in own_messages(session, messages)
+                if message.role == ChatRole.USER
+            ]
         )
         if not first_prompt:
             return

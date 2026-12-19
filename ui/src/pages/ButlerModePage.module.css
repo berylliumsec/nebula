@@ -215,6 +215,8 @@
 
 .threadRow { display: flex; align-items: flex-start; min-width: 0; border-radius: var(--radius-control); }
 .threadRow[data-picked="true"] { background: var(--surface-hover); }
+/* A side chat sits under the thread it branches from. */
+.threadRow[data-side="true"] { margin-left: 22px; border-left: 1px solid var(--border); border-radius: 0 var(--radius-control) var(--radius-control) 0; }
 .threadRow > .thread { flex: 1; min-width: 0; padding-left: 4px; }
 
 .threadPick {
@@ -338,6 +340,8 @@
 .threadBar > .iconButton { flex: none; }
 
 .threadActions { display: inline-flex; flex: none; gap: 8px; margin-left: auto; }
+/* Four header actions beside the title: keep the title room to read. */
+.threadBar .threadActions { gap: 0; }
 .panelToggleEnd { flex: none; margin-left: auto; }
 .threadActions + .panelToggleEnd { margin-left: 0; }
 
@@ -1230,6 +1234,60 @@
   font-size: var(--type-secondary);
 }
 
+/* An excerpt added to Butler, with the operator's note on it. */
+.excerpt {
+  display: flex;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  padding: 6px 4px 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+}
+
+.excerptBody,
+.sentExcerpt {
+  display: grid;
+  flex: 1;
+  gap: 3px;
+  min-width: 0;
+}
+
+.sentExcerpt {
+  margin-bottom: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  font-size: var(--type-secondary);
+  white-space: normal;
+}
+
+.excerptQuote {
+  padding-left: 8px;
+  border-left: 2px solid var(--accent);
+  color: var(--muted);
+  overflow-wrap: anywhere;
+  quotes: none;
+}
+
+.excerptNote {
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.excerptNoteInput {
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  /* 16px keeps iOS from zooming into the box. */
+  font-size: max(16px, var(--type-secondary));
+  resize: vertical;
+}
+
 .sheetLayer {
   position: fixed;
   inset: 0;
@@ -1608,3 +1666,77 @@ a.sheetRow { text-decoration: none; }
 }
 .renameForm .iconButton { flex: none; }
 .mode[data-compact="true"] .renameForm input { min-height: var(--touch-target); }
+
+/* Tabs over a thread with side chats: the main thread, then each side chat. */
+.sideTabs {
+  display: flex;
+  gap: 2px;
+  padding: 0 20px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--border);
+  scrollbar-width: thin;
+}
+
+.sideTab {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  max-width: 14rem;
+  border-bottom: 2px solid transparent;
+}
+
+.sideTab[data-selected="true"] { border-bottom-color: var(--blue); }
+
+.sideTab > button[role="tab"] {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: var(--touch-target);
+  padding: 0 8px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: var(--type-secondary);
+  cursor: pointer;
+}
+
+.sideTab[data-selected="true"] > button[role="tab"] { color: var(--text); }
+
+.sideTabTitle {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sideOrigin {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 8px 20px 0;
+  color: var(--muted);
+  font-size: var(--type-secondary);
+}
+
+/* Messages a side chat copied from the thread it branched from. */
+.copiedMessage { opacity: 0.6; }
+
+.sideSeparator {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  color: var(--muted);
+  font-size: var(--type-secondary);
+  white-space: nowrap;
+}
+
+.sideSeparator::before,
+.sideSeparator::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}

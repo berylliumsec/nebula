@@ -773,6 +773,25 @@ def butler_board_router(store: NebulaStore) -> APIRouter:
                     "answered": session.id in answered,
                     "turn_id": thread_turn.id if thread_turn else None,
                     "updated_at": session.updated_at,
+                    "created_at": session.created_at,
+                    # A Butler side chat: the thread it branches from, and
+                    # where it branched.
+                    "side_of": session.metadata.get("butler_side_of"),
+                    "forked_from_session_id": (
+                        session.metadata.get("forked_from_session_id")
+                        if session.metadata.get("butler_side_of")
+                        else None
+                    ),
+                    "forked_from_message_id": (
+                        session.metadata.get("forked_from_message_id")
+                        if session.metadata.get("butler_side_of")
+                        else None
+                    ),
+                    "inherited_message_count": (
+                        session.metadata.get("inherited_message_count")
+                        if session.metadata.get("butler_side_of")
+                        else None
+                    ),
                 }
             )
         body = {"items": items}

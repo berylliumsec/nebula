@@ -55,6 +55,58 @@
   outline: none;
 }
 
+.noteForm {
+  display: grid;
+  gap: 0.4rem;
+  width: min(22rem, calc(100vw - 1.5rem));
+  padding: 0.25rem;
+}
+
+.noteQuote {
+  display: block;
+  padding-left: 0.5rem;
+  color: var(--text-secondary, #a9bbc2);
+  font-size: 0.75rem;
+  border-left: 2px solid var(--accent, #54d6a3);
+  overflow-wrap: anywhere;
+  quotes: none;
+}
+
+.noteForm textarea {
+  width: 100%;
+  min-height: 3.2rem;
+  padding: 0.45rem 0.5rem;
+  color: inherit;
+  /* 16px keeps iOS from zooming into the box. */
+  font: inherit;
+  font-size: max(16px, 0.85rem);
+  resize: vertical;
+  background: var(--surface-muted, rgba(255, 255, 255, 0.04));
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.18));
+  border-radius: 0.4rem;
+}
+
+.noteForm textarea:focus-visible {
+  border-color: var(--accent, #54d6a3);
+  outline: none;
+}
+
+.noteActions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.15rem;
+}
+
+.notePrimary:not(:disabled) {
+  color: var(--accent, #54d6a3);
+}
+
+.action:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
 .notice {
   padding: 0 0.4rem;
   color: var(--text-secondary, #a9bbc2);
