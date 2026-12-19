@@ -83,6 +83,11 @@ export function butlerThreadRequest(
 }
 
 /** A short thread title from the operator's question. */
+/** Words to name a thread by: the operator's own, else their first note or excerpt. */
+export function butlerTitleSeed(prompt: string, excerpts: readonly { note?: string; text: string }[]): string {
+  return prompt || excerpts.find((item) => item.note?.trim())?.note?.trim() || excerpts[0]?.text || "";
+}
+
 export function butlerThreadTitle(prompt: string): string {
   const line = prompt.replace(/\s+/g, " ").trim();
   return line.length <= 80 ? line || "Butler thread" : `${line.slice(0, 79).trimEnd()}…`;
@@ -284,10 +289,11 @@ export function withButlerExcerpts(prompt: string, excerpts: readonly ButlerExce
     const note = item.note?.trim();
     return `Context from ${oneLine(item.label)}${item.truncated ? " (shortened)" : ""}:\n${EXCERPT_FENCE}\n${item.text}\n${EXCERPT_FENCE}${note ? `\n${NOTE_PREFIX}${oneLine(note)}` : ""}`;
   });
-  return `${blocks.join("\n\n")}\n\n${prompt}`;
+  // Excerpts with notes may go without typed words.
+  return prompt ? `${blocks.join("\n\n")}\n\n${prompt}` : blocks.join("\n\n");
 }
 
-const EXCERPT_BLOCK = /^Context from (.+?)( \(shortened\))?:\n"""\n([\s\S]*?)\n"""(?:\nOperator's note on this excerpt: ([^\n]*))?\n\n/;
+const EXCERPT_BLOCK = /^Context from (.+?)( \(shortened\))?:\n"""\n([\s\S]*?)\n"""(?:\nOperator's note on this excerpt: ([^\n]*))?(?:\n\n|\n?$)/;
 
 /** A saved Butler question split back into the excerpts sent with it and the operator's words. */
 export function parseButlerExcerpts(content: string): { excerpts: ButlerExcerpt[]; prompt: string } {

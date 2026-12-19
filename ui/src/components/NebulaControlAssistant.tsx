@@ -22,7 +22,7 @@ import type { ToolSharingRuntime } from "../api/toolSharingConsent";
 import { startBundleExport } from "../state/bundleExports";
 import { useWorkspace } from "../state/WorkspaceContext";
 import { useOptionalWorkbenchDrafts } from "../state/WorkbenchDraftContext";
-import { createHashedSelectionAttachment } from "./selection/selectionActions";
+import { createHashedSelectionAttachment, EXCERPT_ONLY_PROMPT } from "./selection/selectionActions";
 import { THEME_OPTIONS, useTheme, type ThemePreference } from "../state/ThemeContext";
 import { readStorage, writeStorage } from "../state/browserStorage";
 import { settingCatalog, settingOpensInButler, type SettingCatalogEntry } from "../settingsCatalog";
@@ -2510,18 +2510,22 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
   }, [api, engagement?.id, sessionId, butlerQueue.queue, busy]);
 
   const send = async (currentText = draft, interrupt = false) => {
-    const prompt = currentText.trim() || (pendingImages.length ? "Attached image" : "");
+    // Excerpts added with notes can go to Butler without typed words.
+    const excerptOnly = !currentText.trim() && !pendingImages.length && butlerDrafts.some((item) => !claimedDrafts.current.has(item));
+    const prompt = currentText.trim() || (pendingImages.length ? "Attached image" : "") || (excerptOnly ? EXCERPT_ONLY_PROMPT : "");
     if (!prompt || deviceBusy || loadingHistory || uploadingImage || !pendingReady) return;
     // Butler would answer with the saved model: show the unsaved change instead.
     if (settingsUnsaved) { setView("more"); setUnsavedSendBlocked(true); return; }
     setView("chat");
     const hasImages = pendingImages.length > 0;
+    // Device and project commands come only from typed words.
+    const typedCommand = !hasImages && !excerptOnly;
     if (hasImages && !imageInputSupported) { setImageHelp(true); return; }
     setSuggestions([]);
     // Finished subagents leave the strip when the operator asks something new.
     setShownSubagentIds(new Set(butlerSubagents.active.map((item) => item.id)));
     const requestedTheme = themeChange(prompt);
-    if (!hasImages && requestedTheme) {
+    if (typedCommand && requestedTheme) {
       setDraft("");
       // A running Butler turn keeps its own error until it settles.
       if (!activeBusyRef.current) setError("");
@@ -2541,12 +2545,12 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
       }
       return;
     }
-    if (!hasImages && isThemeChangeCommand(prompt)) {
+    if (typedCommand && isThemeChangeCommand(prompt)) {
       setError("I couldn't identify that theme. Choose one in Settings → Appearance.");
       return;
     }
     const modeChange = projectModeChange(prompt);
-    if (!hasImages && modeChange) {
+    if (typedCommand && modeChange) {
       if (!api || !engagement) { setError("Choose a project to change its execution mode."); return; }
       setDraft("");
       // A running Butler turn keeps its own error until it settles.
@@ -2569,7 +2573,7 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
     }
     const scopeChange = projectScopeChange(prompt);
     const headlessChange = headlessSessionChange(prompt);
-    if (!hasImages && (scopeChange || headlessChange)) {
+    if (typedCommand && (scopeChange || headlessChange)) {
       if (!api || !engagement) { setError("Choose a project before changing its policy or browser session."); return; }
       setDraft("");
       // A running Butler turn keeps its own error until it settles.
@@ -2597,19 +2601,19 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
       return;
     }
     const destination = destinationToOpen(prompt);
-    if (!hasImages && destination) {
+    if (typedCommand && destination) {
       setDraft("");
       const confirmation = openDestination(destination);
       setMessages((current) => [...current, { role: "user", content: prompt }, { role: "assistant", content: confirmation }]);
       return;
     }
     const setting = settingToOpen(prompt);
-    if (!hasImages && setting) {
+    if (typedCommand && setting) {
       setDraft("");
       openSelectedSetting(setting);
       return;
     }
-    if (!hasImages && isSettingNavigationRequest(prompt) && (!api || !engagement || !runtime || settingNavigationCandidates(prompt).length > 0)) {
+    if (typedCommand && isSettingNavigationRequest(prompt) && (!api || !engagement || !runtime || settingNavigationCandidates(prompt).length > 0)) {
       const candidates = settingNavigationCandidates(prompt);
       setDraft("");
       setError("");
@@ -3126,8 +3130,8 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
       <textarea ref={input} aria-label="Ask Butler a question" value={draft} onChange={(event) => setDraft(event.target.value)} onPaste={pasteImages} onKeyDown={(event) => { if (composerHistoryKey(event)) return; if (isSendNowShortcut(event) && activeBusy && canStopActive) { event.preventDefault(); void send(event.currentTarget.value, true); } else if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send(event.currentTarget.value); } }} rows={2} maxLength={4000} placeholder={activeBusy ? (canStopActive ? `Queue a message, or ${sendNowShortcutLabel()} to send it now…` : "Queue a message for Butler…") : "Message Butler…"} disabled={deviceBusy || loadingHistory || !pendingReady} />
       {activeBusy && canStopActive && (draft.trim() || pendingImages.length > 0) && <button className={`button quiet ${styles.queueButton} ${styles.sendNowButton}`} type="button" aria-label="Send now" aria-keyshortcuts={sendNowShortcutLabel() === "⌘↵" ? "Meta+Enter" : "Control+Enter"} title={`Stop Butler’s response and send this now (${sendNowShortcutLabel()})`} disabled={deviceBusy || loadingHistory || uploadingImage || !pendingReady || !sessionId} onClick={() => void send(input.current?.value ?? draft, true)}><Send size={14} aria-hidden="true" /><span>Send now</span></button>}
       {activeBusy
-        ? <button className={`button primary ${styles.queueButton}`} type="submit" aria-label="Queue message for Butler" title="Butler is working; Core sends this next" disabled={(!draft.trim() && !pendingImages.length) || deviceBusy || loadingHistory || uploadingImage || !pendingReady || !sessionId}>Queue</button>
-        : <button className="icon-button subtle" type="submit" aria-label="Send to Butler" disabled={(!draft.trim() && !pendingImages.length) || (pendingImages.length > 0 && (!api || !engagement || !runtime || !imageInputSupported)) || (!pendingImages.length && !isSettingNavigationRequest(draft) && !projectModeChange(draft) && !themeChange(draft) && !destinationToOpen(draft) && (!engagement || !runtime)) || loadingHistory || uploadingImage || !pendingReady}><Send size={18} /></button>}
+        ? <button className={`button primary ${styles.queueButton}`} type="submit" aria-label="Queue message for Butler" title="Butler is working; Core sends this next" disabled={(!draft.trim() && !pendingImages.length && !butlerDrafts.length) || deviceBusy || loadingHistory || uploadingImage || !pendingReady || !sessionId}>Queue</button>
+        : <button className="icon-button subtle" type="submit" aria-label="Send to Butler" disabled={(!draft.trim() && !pendingImages.length && !butlerDrafts.length) || (pendingImages.length > 0 && (!api || !engagement || !runtime || !imageInputSupported)) || (!pendingImages.length && !isSettingNavigationRequest(draft) && !projectModeChange(draft) && !themeChange(draft) && !destinationToOpen(draft) && (!engagement || !runtime)) || loadingHistory || uploadingImage || !pendingReady}><Send size={18} /></button>}
     </form>
     </div>
   </> : null;

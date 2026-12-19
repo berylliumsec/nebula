@@ -126,11 +126,11 @@ export const settingCatalog: SettingCatalogEntry[] = [
   {
     id: "settings.butler-excerpt-notes",
     label: "Add text to Butler with a note",
-    description: "In Butler mode, select text in a thread or side chat and choose Add to Butler…, write a note on what Butler should notice, then send it with your next message. Edit or remove each excerpt's note above the composer",
+    description: "In Butler mode, select text in a thread or side chat and choose Add to Butler…, write a note on what Butler should notice, then send it with your next message, or on its own with nothing typed. Edit or remove each excerpt's note above the composer",
     category: "Automation",
     scope: "Workspace",
     target: "butler-threads",
-    keywords: ["butler", "add to butler", "highlight", "selected text", "annotate", "annotation", "note on excerpt", "quote to butler", "context with note"],
+    keywords: ["butler", "add to butler", "highlight", "selected text", "annotate", "annotation", "note on excerpt", "quote to butler", "context with note", "send only notes", "send excerpt without message"],
   },
   {
     id: "settings.butler-edit-message",

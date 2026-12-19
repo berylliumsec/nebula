@@ -1700,10 +1700,12 @@ name until Butler's runtime names it from that message, as any chat is named;
 name in Core (Enter saves, Esc cancels) and Butler never renames it after that.
 Selecting text in Butler mode (a thread, a side chat or a brief) offers **Add
 to Butler…**, which opens a note box under the selection: Enter adds the
-excerpt with the operator's note, **Add without note** adds it bare, Esc
-cancels. Each excerpt joins the composer's **selected context** as a card with
+excerpt with the operator's note (or bare when the note is empty), and
+**Back** or Esc returns to the menu. Each excerpt joins the composer's **selected context** as a card with
 its note and where it came from; the pencil writes or edits the note and ×
-removes it until the next message sends them. Butler receives each excerpt
+removes it until the next message sends them. Noted excerpts are a message on
+their own: with nothing typed, the send button still sends them (the side
+panel adds "See the selected context and my notes on it."). Butler receives each excerpt
 followed by "Operator's note on this excerpt: …", and the sent message shows
 the excerpts and notes as cards above the operator's words.
 

@@ -365,16 +365,16 @@ describe("Add to Butler with a note", () => {
     fireEvent.keyDown(note, { key: "Enter" });
     expect(onAddContext).toHaveBeenCalledWith(expect.objectContaining({ text: "412 ms gap", note: "compare with the 90 ms runs" }));
   });
-  it("adds without a note, or cancels back to the menu", () => {
+  it("adds without a note, or goes back to the menu", () => {
     const onAddContext = vi.fn();
     render(<SelectionActionsProvider onAsk={vi.fn()} onAddContext={onAddContext} resolveSource={toButler}><p>excerpt</p></SelectionActionsProvider>);
     const text = screen.getByText("excerpt");
     selectNodeText(text.firstChild as Text); fireEvent.pointerUp(text);
     fireEvent.click(screen.getByRole("button", { name: "Add to Butler…" }));
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
     expect(screen.getByRole("button", { name: "Add to Butler…" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Add to Butler…" }));
-    fireEvent.click(screen.getByRole("button", { name: "Add without note" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
     expect(onAddContext).toHaveBeenCalledWith(expect.objectContaining({ text: "excerpt", note: undefined }));
   });
   it("Escape in the note box goes back to the menu", () => {
