@@ -480,6 +480,8 @@ async def run_butler_action(
         reason = core_refusal_text(error)
         if reason is not None:
             outcome["model_reason"] = reason
+        if getattr(error, "_nebula_before_execution", False):
+            outcome["before_execution"] = True
     await coordination.finish_command(lease, command_id, state=state, result=outcome)
 
 
@@ -527,7 +529,13 @@ def raise_failed_change(project_name: str, result: dict[str, Any]) -> None:
         )
     reason = result.get("model_reason")
     if isinstance(reason, str) and reason:
-        raise ValueError(f"{project_name} refused the change: {reason}")
+        refused = ValueError(f"{project_name} refused the change: {reason}")
+        if result.get("before_execution") is True:
+            # Keep the target's "nothing ran" mark for the calling Butler step.
+            from .tools import refused_before_execution
+
+            refused_before_execution(refused)
+        raise refused
 
     class OpaqueChangeFailure(ValueError):
         _nebula_opaque = True

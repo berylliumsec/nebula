@@ -276,6 +276,12 @@ Butler raised an operator action request.
 5. The verdict is applied:
    - ACCEPT completes the goal.
    - REJECT adds the must-dos as a supervisor note and resumes the goal.
+   - REJECT and NOT_READY replace the open must-dos the packet showed the
+     reviewer. Those items are waived as superseded by this review, and the
+     reviewer restates in its own list any that are still owed. An item added
+     after the packet was built stays open. Before this rule, each round
+     stacked another copy of every item: one goal had 33 open must-dos that
+     were about 8 tasks.
    - ACCEPT_WITH_RESIDUALS feeds the residuals back to the goal (the default,
      `on_residuals=feed`), or, with `on_residuals=follow_up`, completes the goal
      and starts a follow-up goal with null budgets and

@@ -745,6 +745,34 @@ async def test_reject_feeds_must_dos_back_and_resumes(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
+async def test_not_ready_replaces_the_open_must_dos_it_was_shown(
+    tmp_path: Path,
+) -> None:
+    service, work, provider = _review_service(
+        tmp_path,
+        {
+            "verdict": "NOT_READY",
+            "summary": "control still missing",
+            "must_do": ["run the positive control"],
+        },
+        session_model="goal-model-1",
+    )
+    work.goals.goal.metadata["review_must_dos"] = [
+        {"id": "md-earlier-1", "text": "run the positive control", "status": "open"}
+    ]
+    await service.review("s1", [])
+    [request] = provider.requests
+    shown = json.loads(request.messages[0].content)["open_must_dos"]
+    assert [item["id"] for item in shown] == ["md-earlier-1"]
+    items = {item["id"]: item for item in work.goals.goal.metadata["review_must_dos"]}
+    assert items["md-earlier-1"]["status"] == "waived"
+    assert "superseded" in items["md-earlier-1"]["waiver"]["reason"]
+    assert [i["text"] for i in items.values() if i["status"] == "open"] == [
+        "run the positive control"
+    ]
+
+
+@pytest.mark.anyio
 async def test_residuals_launch_a_null_budget_follow_up_goal(tmp_path: Path) -> None:
     service, work, _ = _review_service(
         tmp_path,

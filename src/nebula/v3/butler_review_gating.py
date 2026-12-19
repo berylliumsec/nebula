@@ -39,7 +39,7 @@ from typing import Any
 
 from .domain import ChatGoal, RiskClass, utc_now
 from .storage import REVISE_ATTEMPTS, RevisionConflict
-from .tools import AnalysisTool, IdempotencyBehavior, ToolSpec
+from .tools import AnalysisTool, IdempotencyBehavior, ToolSpec, refused_before_execution
 
 
 MUST_DOS_KEY = "review_must_dos"
@@ -422,6 +422,35 @@ def waive_open_must_dos(
     return dict(metadata)
 
 
+def supersede_must_dos(
+    metadata: Mapping[str, Any],
+    item_ids: list[str],
+    *,
+    review_id: str,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """A later review's must-do list replaces the open items it was shown.
+
+    Only the given ids are touched: an item added after the reviewer's packet
+    was built stays open for the next review.
+    """
+
+    shown = set(item_ids)
+    for item in open_must_dos(metadata):
+        if item.get("id") in shown:
+            metadata = waive_must_do(
+                metadata,
+                str(item["id"]),
+                waived_by=f"independent_review:{review_id}",
+                reason=(
+                    f"superseded by independent review {review_id}, which "
+                    "restated what is still owed"
+                ),
+                now=now,
+            )
+    return dict(metadata)
+
+
 def _resolve_item(
     metadata: Mapping[str, Any],
     item_id: str,
@@ -778,6 +807,14 @@ class ButlerMustDoResolver:
         return load_policy()
 
     async def resolve(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await self._resolve(arguments)
+        except (ValueError, PermissionError) as error:
+            # The goal update is the only write and it returns at once, so a
+            # refusal here (including MustDoError) changed nothing.
+            raise refused_before_execution(error)
+
+    async def _resolve(self, arguments: dict[str, Any]) -> dict[str, Any]:
         policy = self._policy()
         policy.require_enabled()
         session_id = arguments.get("session_id")
