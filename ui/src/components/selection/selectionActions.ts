@@ -3,6 +3,8 @@ import { sha256Hex } from "../../sha256";
 export const SELECTION_TEXT_LIMIT = 20_000;
 /** Most an operator's note on one excerpt can hold. */
 export const SELECTION_NOTE_LIMIT = 2_000;
+/** What the Butler side panel shows and sends when only excerpts go to Butler. */
+export const EXCERPT_ONLY_PROMPT = "See the selected context and my notes on it.";
 
 export interface SelectionSource {
   /** Stable source category persisted with a chat or note attachment. */

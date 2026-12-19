@@ -21,7 +21,7 @@ import { ShellPushSettings } from "../components/ShellPushNotifications";
 import { isNebulaShell, useCompactLayout } from "../hooks/useCompactLayout";
 import { readStorage, writeStorage } from "../state/browserStorage";
 import { useWorkspace } from "../state/WorkspaceContext";
-import { askAboutTarget, askTrayProjects, askTraySummary, butlerQuestionAboutGoals, butlerThreadRequest, parseButlerExcerpts, parseButlerQuestion, readAskTray, withButlerExcerpts, butlerSideChatTabs, butlerRailOrder, writeAskTray, butlerThreadReservation, butlerThreadRuntime, butlerThreadTitle, filterBoardItems, projectPickerGroups } from "./butlerThreads";
+import { askAboutTarget, askTrayProjects, askTraySummary, butlerQuestionAboutGoals, butlerThreadRequest, parseButlerExcerpts, parseButlerQuestion, readAskTray, withButlerExcerpts, butlerSideChatTabs, butlerRailOrder, writeAskTray, butlerThreadReservation, butlerThreadRuntime, butlerThreadTitle, butlerTitleSeed, filterBoardItems, projectPickerGroups } from "./butlerThreads";
 import { ButlerCombinedAnswer, ButlerQuestionGoals } from "./ButlerCombinedAnswer";
 import { ButlerProjectPicker } from "./ButlerProjectPicker";
 import { ButlerRuntimePanel } from "./ButlerRuntimePanel";
@@ -1470,7 +1470,7 @@ export function ButlerModePage() {
     setTrayUndo(undefined);
     const restore = (message: string) => {
       setComposerError(message);
-      setDraft((typed) => typed.trim() ? `${prompt}\n\n${typed}` : prompt);
+      setDraft((typed) => typed.trim() ? (prompt ? `${prompt}\n\n${typed}` : typed) : prompt);
       setAbout((current) => current.length ? current : sentAbout);
     };
     try {
@@ -1495,7 +1495,8 @@ export function ButlerModePage() {
   const send = async (event?: FormEvent, interrupt = false) => {
     event?.preventDefault();
     const prompt = draft.trim();
-    if (!api || !prompt || starting) return;
+    // Excerpts with notes are a message on their own.
+    if (!api || (!prompt && !butlerDrafts.length) || starting) return;
     setComposerError("");
     // Goals from several projects always start one thread in each.
     if (askTrayProjects(about).length > 1) { await sendAcrossProjects(prompt); return; }
@@ -1515,11 +1516,11 @@ export function ButlerModePage() {
     setAbout([]);
     setTrayUndo(undefined);
     if (!replyThread && openThreadId) openThread(undefined);
-    setPendingSend({ prompt, threadId: replyThread?.sessionId });
+    setPendingSend({ prompt: butlerTitleSeed(prompt, butlerDrafts.map((item) => ({ note: item.note, text: item.text }))), threadId: replyThread?.sessionId });
     const restore = (message: string) => {
       setComposerError(message);
       // Anything typed meanwhile stays after the returned message.
-      setDraft((typed) => typed.trim() ? `${prompt}\n\n${typed}` : prompt);
+      setDraft((typed) => typed.trim() ? (prompt ? `${prompt}\n\n${typed}` : typed) : prompt);
       setAbout((current) => current.length ? current : sentAbout);
     };
     try {
@@ -1529,7 +1530,7 @@ export function ButlerModePage() {
       const sentDrafts = [...butlerDrafts];
       // The quoted chat goes with the question whether it starts a thread or replies in one.
       const content = butlerQuestionAboutGoals(sentAbout.filter((item) => item.project.id === projectId), withSelectedContext(prompt, sentDrafts));
-      const sessionId = replyThread?.sessionId ?? (await api.getOrCreateControlAssistantSession(butlerThreadReservation(projectId, runtime, butlerThreadTitle(prompt)))).id;
+      const sessionId = replyThread?.sessionId ?? (await api.getOrCreateControlAssistantSession(butlerThreadReservation(projectId, runtime, butlerThreadTitle(butlerTitleSeed(prompt, sentDrafts.map((item) => ({ note: item.note, text: item.text }))))))).id;
       sent = true;
       if (sentDrafts.length) drafts?.consumeButlerDrafts(sentDrafts);
       if (!replyThread) {
@@ -1559,12 +1560,12 @@ export function ButlerModePage() {
     setStarting(true);
     const sentAbout = about;
     const sentDrafts = [...butlerDrafts];
-    const title = butlerThreadTitle(prompt);
+    const title = butlerThreadTitle(butlerTitleSeed(prompt, sentDrafts.map((item) => ({ note: item.note, text: item.text }))));
     setDraft("");
     setAbout([]);
     setTrayUndo(undefined);
     if (openThreadId) openThread(undefined);
-    setPendingSend({ prompt });
+    setPendingSend({ prompt: title });
     try {
       // Reserve independently, then link the successful threads in selection order.
       const reservations = await Promise.all(askTrayProjects(sentAbout).map(async ({ project, items: goals }) => {
@@ -1599,7 +1600,7 @@ export function ButlerModePage() {
         // Their goals are in other projects than the thread just opened.
         if (started.length) setTarget("new");
         setAbout((current) => [...failed.flatMap((entry) => entry.goals), ...current.filter((item) => !failed.some((entry) => entry.goals.some((goal) => goal.sessionId === item.sessionId)))]);
-        setDraft((typed) => typed.trim() ? `${prompt}\n\n${typed}` : prompt);
+        setDraft((typed) => typed.trim() ? (prompt ? `${prompt}\n\n${typed}` : typed) : prompt);
         const names = failed.map((entry) => entry.project.name).join(", ");
         setComposerError(started.length
           ? `Butler started threads in ${started.map((entry) => entry.project.name).join(", ")} but not in ${names}: ${failed[0].error} Those goals and your message are back in the box.`
@@ -1973,7 +1974,8 @@ export function ButlerModePage() {
   // queues, or Send now interrupts, and a typed new question starts a thread.
   const openAnswering = Boolean(openThreadSummary && (openThreadSummary.state === "working" || streams.current.has(openThreadSummary.sessionId) || (openLive && !openLive.error)));
   const replyQueues = target === "reply" && openAnswering;
-  const showStop = openAnswering && !draft.trim();
+  const hasMessage = Boolean(draft.trim()) || butlerDrafts.length > 0;
+  const showStop = openAnswering && !hasMessage;
   const stopOpenThread = async () => {
     if (!api || !openThreadSummary || stopping) return;
     const sessionId = openThreadSummary.sessionId;
@@ -2196,11 +2198,11 @@ export function ButlerModePage() {
       {composerError && <div className={styles.error} role="alert">{composerError}</div>}
       <div className={styles.inputRow}>
         <textarea ref={composerRef} rows={2} value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={onComposerKey} aria-label="Message Butler" placeholder={replyQueues ? `Queue a reply, or ${sendNowShortcutLabel()} to send it now` : about.length > 1 ? "Ask Butler about these goals" : target === "reply" && openThreadSummary ? "Reply in this thread" : "Ask Butler anything — each question runs as its own thread"} />
-        {replyQueues && draft.trim() && <button type="button" className={styles.sendNow} aria-label="Send now" aria-keyshortcuts={sendNowShortcutLabel() === "⌘↵" ? "Meta+Enter" : "Control+Enter"} title={`Stop Butler's answer and send this now (${sendNowShortcutLabel()})`} disabled={starting || stopping || !api || replyEditBusy} onClick={() => void send(undefined, true)}><Send size={14} aria-hidden="true" /><span>Send now</span></button>}
+        {replyQueues && hasMessage && <button type="button" className={styles.sendNow} aria-label="Send now" aria-keyshortcuts={sendNowShortcutLabel() === "⌘↵" ? "Meta+Enter" : "Control+Enter"} title={`Stop Butler's answer and send this now (${sendNowShortcutLabel()})`} disabled={starting || stopping || !api || replyEditBusy} onClick={() => void send(undefined, true)}><Send size={14} aria-hidden="true" /><span>Send now</span></button>}
         {showStop
           ? <button type="button" className={`${styles.send} ${styles.stop}`} aria-label="Stop response" title="Stop Butler's response in this thread" disabled={stopping || !api} onClick={() => void stopOpenThread()}><Square size={14} aria-hidden="true" /></button>
-          : replyQueues ? <button type="submit" className={styles.send} aria-label="Queue reply" title="Send after Butler's current answer (↵)" disabled={!draft.trim() || starting || !api || replyEditBusy}><ListTodo size={16} aria-hidden="true" /></button>
-          : <button type="submit" className={styles.send} aria-label={aboutProjects.length > 1 ? "Start threads" : target === "reply" && openThreadSummary ? "Send reply" : "Start thread"} title={aboutProjects.length > 1 ? "Start one thread in each project" : target === "reply" && openThreadSummary ? "Send reply" : "Start thread"} disabled={!draft.trim() || starting || !api || replyEditBusy}><ArrowUp size={16} aria-hidden="true" /></button>}
+          : replyQueues ? <button type="submit" className={styles.send} aria-label="Queue reply" title="Send after Butler's current answer (↵)" disabled={!hasMessage || starting || !api || replyEditBusy}><ListTodo size={16} aria-hidden="true" /></button>
+          : <button type="submit" className={styles.send} aria-label={aboutProjects.length > 1 ? "Start threads" : target === "reply" && openThreadSummary ? "Send reply" : "Start thread"} title={aboutProjects.length > 1 ? "Start one thread in each project" : target === "reply" && openThreadSummary ? "Send reply" : "Start thread"} disabled={!hasMessage || starting || !api || replyEditBusy}><ArrowUp size={16} aria-hidden="true" /></button>}
       </div>
       {aboutProjects.length > 1 ? <div className={styles.targets}>
         <button type="button" className={styles.target} aria-pressed="true">New threads</button>

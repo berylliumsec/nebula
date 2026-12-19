@@ -1594,7 +1594,7 @@ test("Butler side chats branch a thread and carry noted excerpts on production L
 
       // Highlight part of the copied answer and add it to Butler with a note.
       const answer = log.getByText(finding);
-      await answer.evaluate((element, text) => {
+      const highlight = () => answer.evaluate((element, text) => {
         const node = [...element.querySelectorAll("*"), element].flatMap(item => [...item.childNodes]).find(child => child.nodeType === Node.TEXT_NODE && child.textContent?.includes(text))!;
         const start = node.textContent!.indexOf(text);
         const range = document.createRange();
@@ -1605,10 +1605,14 @@ test("Butler side chats branch a thread and carry noted excerpts on production L
         selection.addRange(range);
         element.dispatchEvent(new PointerEvent("pointerup", {bubbles: true}));
       }, "412 ms after spawn");
+      await highlight();
       await page.getByRole("toolbar", {name: "Selected text actions"}).getByRole("button", {name: "Add to Butler…"}).click();
       const noteBox = page.getByRole("textbox", {name: "Your note on this excerpt"});
       await expect(noteBox).toBeFocused();
+      const noteCard = page.getByRole("form", {name: "Add to Butler with a note"});
+      await noteCard.screenshot({path: testInfo.outputPath("butler-note-empty.png")});
       await noteBox.fill(note);
+      await noteCard.screenshot({path: testInfo.outputPath("butler-note-filled.png")});
       await noteBox.press("Enter");
       const pack = page.getByRole("group", {name: "Selected context for Butler"});
       await expect(pack.getByText(note)).toBeVisible();
@@ -1634,6 +1638,21 @@ test("Butler side chats branch a thread and carry noted excerpts on production L
       const pane = page.getByRole("region", {name: /^Thread: /});
       expect(await pane.evaluate(element => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
       await page.screenshot({path: testInfo.outputPath("butler-side-chat.png")});
+
+      // A noted excerpt is a message on its own: no typed words needed.
+      const loneNote = "The helper is already running here";
+      await highlight();
+      await page.getByRole("toolbar", {name: "Selected text actions"}).getByRole("button", {name: "Add to Butler…"}).click();
+      await noteBox.fill(loneNote);
+      await noteBox.press("Enter");
+      await expect(pack.getByText(loneNote)).toBeVisible();
+      await expect(composer).toHaveValue("");
+      await page.getByRole("button", {name: "Send reply"}).click();
+      await expect.poll(() => stub.prompts().find(prompt => prompt.includes(loneNote)) ?? "", {timeout: 60_000})
+        .toMatch(new RegExp(`412 ms after spawn\\n"""\\nOperator's note on this excerpt: ${loneNote}\\s*$`));
+      await expect(log.getByText(loneNote)).toBeVisible({timeout: 30_000});
+      await expect(pack).toHaveCount(0);
+      await expect.poll(async () => (await read(side.session_id)).length, {timeout: 60_000}).toBe(6);
 
       // × archives the side chat and returns to the main thread.
       await tabs.getByRole("button", {name: /^Archive side chat /}).click();

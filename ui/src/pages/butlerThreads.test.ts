@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ButlerThread } from "../api/butlerBoard";
 import type { ChatAssistantConfig, HarnessProfile, ProviderHealth } from "../api/types";
-import { askAboutTarget, askTraySummary, butlerRailOrder, butlerSideChatTabs, parseButlerExcerpts, withButlerExcerpts, butlerQuestionAbout, butlerQuestionAboutGoals, parseButlerQuestion, butlerThreadRequest, butlerThreadReservation, butlerThreadRuntime, butlerThreadTitle, filterBoardItems, filterProjectPicker, projectPickerGroups } from "./butlerThreads";
+import { askAboutTarget, askTraySummary, butlerRailOrder, butlerSideChatTabs, parseButlerExcerpts, butlerTitleSeed, withButlerExcerpts, butlerQuestionAbout, butlerQuestionAboutGoals, parseButlerQuestion, butlerThreadRequest, butlerThreadReservation, butlerThreadRuntime, butlerThreadTitle, filterBoardItems, filterProjectPicker, projectPickerGroups } from "./butlerThreads";
 
 const config: ChatAssistantConfig = {
   backend: "provider",
@@ -207,5 +207,16 @@ describe("excerpts with notes", () => {
       prompt: "Why the gap?",
     });
     expect(parseButlerExcerpts("No excerpts here")).toEqual({ excerpts: [], prompt: "No excerpts here" });
+  });
+  it("sends noted excerpts on their own, and names the thread from the first note", () => {
+    const excerpts = [{ label: "Butler thread: Host", text: "went offline again", note: "this host is already on" }];
+    const content = withButlerExcerpts("", excerpts);
+    expect(content).toBe('Context from Butler thread: Host:\n"""\nwent offline again\n"""\nOperator\'s note on this excerpt: this host is already on');
+    expect(parseButlerExcerpts(content)).toEqual({ excerpts: [{ ...excerpts[0], truncated: undefined }], prompt: "" });
+    // Core may keep or drop a trailing newline.
+    expect(parseButlerExcerpts(`${content}\n`).excerpts).toHaveLength(1);
+    expect(butlerTitleSeed("", excerpts)).toBe("this host is already on");
+    expect(butlerTitleSeed("", [{ text: "went offline again" }])).toBe("went offline again");
+    expect(butlerTitleSeed("Why?", excerpts)).toBe("Why?");
   });
 });

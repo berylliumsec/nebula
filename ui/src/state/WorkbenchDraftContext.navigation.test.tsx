@@ -53,7 +53,9 @@ it("routes Butler selections into Butler context without changing the page or An
   document.getSelection()?.removeAllRanges();
   document.getSelection()?.addRange(range);
   fireEvent.pointerUp(answer);
-  await userEvent.click(screen.getByRole("button", { name: "Add context to chat" }));
+  // A Butler selection opens the note box first; Add with no note adds it bare.
+  await userEvent.click(screen.getByRole("button", { name: "Add to Butler…" }));
+  await userEvent.click(screen.getByRole("button", { name: "Add" }));
   expect(screen.getByTestId("butler-context-count")).toHaveTextContent("1");
   expect(screen.getByTestId("assistant-context-count")).toHaveTextContent("0");
   expect(screen.getByTestId("location")).toHaveTextContent("/projects/project-1/findings");

@@ -199,6 +199,8 @@ export function SelectionActionsProvider({
   // The note box takes focus and typing; the menu's buttons keep the selection.
   const preserveSelection = (event: ReactPointerEvent) => { if (!(event.target instanceof HTMLTextAreaElement)) event.preventDefault(); };
   const toButler = draft?.source.metadata?.recipient === "butler";
+  // The note field grows with what the operator writes, up to its CSS cap.
+  const growNote = (field: HTMLTextAreaElement) => { field.style.height = "auto"; field.style.height = `${field.scrollHeight}px`; };
   const addNoted = (note: string | undefined) => {
     if (!draft) return;
     // The note box stays until the exit ends, so the menu does not flash back.
@@ -221,17 +223,16 @@ export function SelectionActionsProvider({
       }}
     >
       {notingOpen && noting ? <form className={styles.noteForm} aria-label="Add to Butler with a note" onSubmit={(event) => { event.preventDefault(); addNoted(noting.text); }}>
-        <q className={styles.noteQuote}>{draft.text.length > 160 ? `${draft.text.slice(0, 159).trimEnd()}…` : draft.text}</q>
-        <textarea autoFocus rows={2} maxLength={SELECTION_NOTE_LIMIT} aria-label="Your note on this excerpt" placeholder="What should Butler notice here? (optional)" value={noting.text}
-          onChange={(event) => setNoting({ draft, text: event.target.value })}
+        <q className={styles.noteQuote}>{draft.text}</q>
+        <textarea className={styles.noteField} autoFocus rows={1} maxLength={SELECTION_NOTE_LIMIT} aria-label="Your note on this excerpt" placeholder="Add a note for Butler (optional)" value={noting.text}
+          onChange={(event) => { setNoting({ draft, text: event.target.value }); growNote(event.currentTarget); }}
           onKeyDown={(event) => {
             if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); addNoted(noting.text); }
             if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setNoting(undefined); }
           }} />
         <span className={styles.noteActions}>
-          <button className={styles.action} type="button" onClick={() => setNoting(undefined)}>Cancel</button>
-          <button className={styles.action} type="button" onClick={() => addNoted(undefined)}>Add without note</button>
-          <button className={`${styles.action} ${styles.notePrimary}`} type="submit" disabled={!noting.text.trim()}>Add</button>
+          <button className={styles.noteBack} type="button" onClick={() => setNoting(undefined)}>Back</button>
+          <button className={styles.noteAdd} type="submit">Add</button>
         </span>
       </form> : <>
       {draft.truncated && <span className={styles.notice} title={`${draft.originalLength.toLocaleString()} characters selected`}>
