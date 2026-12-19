@@ -323,14 +323,15 @@ def with_review_must_dos(
     status: str = "open",
     waiver: dict[str, Any] | None = None,
     now: datetime | None = None,
+    start: int = 1,
 ) -> dict[str, Any]:
-    """Add a review's must-dos to the goal's list."""
+    """Add a review's must-dos to the goal's list, numbered from ``start``."""
 
     if status not in MUST_DO_STATUSES:
         raise MustDoError(f"unknown must-do status {status!r}")
     stamp = (now or utc_now()).isoformat()
     items = must_dos(metadata)
-    for index, text in enumerate(texts, start=1):
+    for index, text in enumerate(texts, start=start):
         item: dict[str, Any] = {
             "id": f"md-{review_id[:8]}-{index}",
             "text": str(text)[:2_000],
