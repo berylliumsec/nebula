@@ -1274,6 +1274,9 @@ class ChatGoalService:
                 GOAL_RESUME_DISPATCH,
                 GOAL_COMPLETION_PROPOSAL_KEY,
                 GOAL_RUNTIME_STOP_CONTINUES,
+                # operator_action_requests.GOAL_METADATA_KEY: the request a
+                # blocked goal waited on belongs to that block only.
+                "operator_action_request_id",
             }
             if not allow_pending_recovery:
                 # The operator's resume clears the callback-stall record;

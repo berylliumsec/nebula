@@ -34,6 +34,7 @@ from nebula.v3.operator_action_requests import (
     DENY_SUMMARY_PREFIX,
     CLOSE_TOOL,
     CREATE_TOOL,
+    GOAL_METADATA_KEY,
     GOAL_WAIT_MARKER,
     LIST_TOOL,
     ButlerOperatorActions,
@@ -350,6 +351,39 @@ async def test_sweep_auto_closes_and_resumes_blocked_goal(tmp_path):
     third = await sweep_operator_actions(store, work, notifier=notifier)
     assert third["counts"] == {} and third["errors"] == []
     assert len(work.calls) == 2
+
+
+async def test_request_for_an_already_blocked_goal_resumes_it_on_close(tmp_path):
+    """Butler raised the request for a goal that had blocked earlier; the
+    goal could not be blocked on it, so closing it never resumed the goal."""
+
+    store = NebulaStore(tmp_path / "core.db")
+    project, profile = await _project(store)
+    goal = await _goal(
+        store,
+        project,
+        profile,
+        status=ChatGoalStatus.BLOCKED,
+        reason="Needs a console consent click (an earlier request)",
+    )
+    work = FakeWork(store)
+    created = await create_request(
+        store,
+        _arguments(project.id, goal_session_id=goal.session_id, block_goal=True),
+        work=work,
+        evaluator=FixedEvaluator(False),
+    )
+    request_id = created["request"]["id"]
+    assert created["goal_block"] == "waiting"
+    result = await sweep_operator_actions(store, work, evaluator=FixedEvaluator(True))
+    assert result["actions"][0]["resume"] == "resumed"
+    resumed = await store.get(ChatGoal, goal.id)
+    assert resumed.status == ChatGoalStatus.RUNNING
+    # The wait belonged to that block only.
+    assert GOAL_METADATA_KEY not in resumed.metadata
+    assert [call["action"] for call in work.calls] == ["resume"]
+    record = parse_record((await store.get(WorkItem, request_id)).description)
+    assert record is not None and record.resume_outcome == "resumed"
 
 
 async def test_sweep_leaves_unrelated_paused_goal_alone(tmp_path):

@@ -2752,17 +2752,20 @@ async def test_closure_review_case_gets_review_tools_for_its_own_goal(
         )
 
     async def scenario():
-        held = await case_for(CLOSURE_REVIEW_SIGNAL)
-        for operation in (
-            "nebula.supervisor.independent_review",
-            "nebula.supervisor.must_do_resolve",
-        ):
-            assert (await held.describe({"operation": operation}))[
-                "invoke_with"
-            ] == "nebula.capabilities.change"
-        blocked = await case_for("goal.blocked")
+        # A goal blocked on Butler's review needs it as much as a held
+        # completion: without it the goal blocks again on the same item.
+        for signal in (CLOSURE_REVIEW_SIGNAL, "goal.blocked"):
+            held = await case_for(signal)
+            for operation in (
+                "nebula.supervisor.independent_review",
+                "nebula.supervisor.must_do_resolve",
+            ):
+                assert (await held.describe({"operation": operation}))[
+                    "invoke_with"
+                ] == "nebula.capabilities.change"
+        other = await case_for("goal.runtime_stop_review_requested")
         with pytest.raises(CapabilityInputError, match="listed operation"):
-            await blocked.describe(
+            await other.describe(
                 {"operation": "nebula.supervisor.independent_review"}
             )
         [review, _] = _closure_review_actions(

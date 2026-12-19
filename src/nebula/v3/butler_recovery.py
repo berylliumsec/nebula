@@ -189,6 +189,20 @@ _OPERATOR_DONE_INSTRUCTIONS = (
     "the goal must take another path, not wait. Do not ask the operator to do "
     "the same thing again."
 )
+_BLOCKED_REVIEW_INSTRUCTIONS = (
+    " When the goal is blocked waiting for an independent review on another "
+    "model, run it in this check with nebula.supervisor.independent_review "
+    "for this goal's chat and its evidence paths; Core records the verdict "
+    "and sends any must-dos to the goal. Then resume the goal."
+)
+_RECHECK_INSTRUCTIONS = (
+    " An earlier Butler check of this same event stopped before it finished "
+    "(a deployment handoff or an unreachable runtime), and the goal is still "
+    "waiting. The packet's unfinished_earlier_checks lists what those checks "
+    "started. A step marked running or uncertain may have taken effect: read "
+    "Core for its result before acting, and do not repeat an action that "
+    "already applied. Then finish the check."
+)
 _RECOVERABLE_REFUSAL_INSTRUCTIONS = (
     " This case is a recoverable refusal: a tool or project hook refused the "
     "goal's work and said the refusal is recoverable, and Core kept the goal "
@@ -303,6 +317,11 @@ _DEDUPE_GUIDANCE = (
 
 # A check whose runtime stopped under it runs again, this many times in all.
 INTERRUPTED_RUN_LIMIT = 3
+# A goal check that stopped unfinished runs again while its goal still waits:
+# not at once (a deployment's runtime is coming back) and not for old checks.
+UNFINISHED_RECHECK_DELAY = timedelta(minutes=2)
+UNFINISHED_RECHECK_WINDOW = timedelta(hours=12)
+_GOAL_STATE_SIGNALS = frozenset({"goal.blocked", CLOSURE_REVIEW_SIGNAL})
 
 
 _INSTRUCTIONS = (
@@ -1162,9 +1181,34 @@ class ButlerRecoveryAgent:
             if self.memory is not None and case.signal != "butler.global_periodic_check"
             else None
         )
+        earlier = (
+            [
+                {
+                    "case_id": other.id,
+                    "outcome": other.outcome[:300],
+                    "steps": [
+                        {
+                            "operation": step.get("operation"),
+                            "status": step.get("status"),
+                        }
+                        for step in other.steps[-12:]
+                    ],
+                }
+                for other in await self.store.find_entities(
+                    ButlerRecoveryCase,
+                    {"source_event_id": case.source_event_id},
+                    engagement_id=case.engagement_id,
+                    limit=INTERRUPTED_RUN_LIMIT + 1,
+                )
+                if other.id != case.id and other.created_at < case.created_at
+            ]
+            if case.id != recovery_case_id(case.engagement_id, case.source_event_id)
+            else []
+        )
         packet = {
             "project_id": case.engagement_id,
             "case_id": case.id,
+            "unfinished_earlier_checks": earlier,
             "trigger": case.trigger,
             "signal": case.signal,
             "event_id": event.id,
@@ -1620,6 +1664,17 @@ class ButlerRecoveryAgent:
             + (
                 _CLOSURE_REVIEW_INSTRUCTIONS
                 if case.signal == CLOSURE_REVIEW_SIGNAL
+                else ""
+            )
+            + (
+                _BLOCKED_REVIEW_INSTRUCTIONS
+                if case.signal == "goal.blocked"
+                else ""
+            )
+            + (
+                _RECHECK_INSTRUCTIONS
+                if case.id
+                != recovery_case_id(case.engagement_id, case.source_event_id)
                 else ""
             )
             + (
@@ -3204,6 +3259,119 @@ class ButlerRecoveryService:
             recovered += 1
         return recovered
 
+    async def recheck_unfinished_goal_cases(
+        self, project_id: str, worker_id: str
+    ) -> int:
+        """Look again at a goal whose Butler check stopped before it finished.
+
+        A goal event opens one case per status change, so a check killed by a
+        deployment handoff or an unreachable runtime left a goal blocked, or
+        its completion held for review, with nobody looking at it. While the
+        goal is still in the state that opened the check, a new check runs,
+        up to INTERRUPTED_RUN_LIMIT checks per event. It is a fresh
+        investigation, not a replay: it is told the earlier check stopped and
+        reads Core before acting, so a step that may have applied is never
+        repeated blindly.
+        """
+
+        policy = await self._current_act(project_id, worker_id)
+        if policy is None or self.agent is None:
+            return 0
+        now = utc_now()
+        stopped = await self.store.find_entities(
+            ButlerRecoveryCase,
+            {"status": ["uncertain", "needs_attention"]},
+            engagement_id=project_id,
+            limit=50,
+            newest_first=True,
+        )
+        opened = 0
+        seen: set[str] = set()
+        for case in stopped:
+            if (
+                case.signal not in _GOAL_STATE_SIGNALS
+                or not case.goal_id
+                or case.check_summary
+                or case.finished_at is None
+                or now - case.finished_at > UNFINISHED_RECHECK_WINDOW
+                or now - case.finished_at < UNFINISHED_RECHECK_DELAY
+                or case.source_event_id in seen
+            ):
+                continue
+            seen.add(case.source_event_id)
+            goal = await self.store.find_entity(ChatGoal, "id", case.goal_id)
+            if goal is None or not (
+                goal.awaiting_completion_review
+                if case.signal == CLOSURE_REVIEW_SIGNAL
+                else goal.status == ChatGoalStatus.BLOCKED
+            ):
+                continue
+            newer = await self.store.find_entities(
+                ButlerRecoveryCase,
+                {"goal_id": case.goal_id},
+                engagement_id=project_id,
+                limit=INTERRUPTED_RUN_LIMIT + 1,
+                newest_first=True,
+            )
+            if any(other.created_at > case.created_at for other in newer):
+                # A newer event's check, or a recheck, already took over.
+                continue
+            attempts = sum(
+                other.source_event_id == case.source_event_id for other in newer
+            )
+            if attempts >= INTERRUPTED_RUN_LIMIT:
+                continue
+            recheck = ButlerRecoveryCase(
+                id=recovery_case_id(
+                    project_id, f"{case.source_event_id}:recheck:{attempts}"
+                ),
+                engagement_id=project_id,
+                trigger=case.trigger,
+                signal=case.signal,
+                source_event_id=case.source_event_id,
+                source_event_sequence=case.source_event_sequence,
+                source_session_id=case.source_session_id,
+                source_turn_id=case.source_turn_id,
+                source_tool_call_id=case.source_tool_call_id,
+                goal_id=case.goal_id,
+                authority_revision=policy.revision,
+                summary=case.summary,
+            )
+            async with self.store.transaction(immediate=True) as transaction:
+                current_policy = await _entity_in_transaction(
+                    transaction, ButlerAuthorityPolicy, policy.id
+                )
+                if (
+                    current_policy is None
+                    or current_policy.authority != "act"
+                    or current_policy.revision != policy.revision
+                    or (
+                        await _entity_in_transaction(
+                            transaction, ButlerRecoveryCase, recheck.id
+                        )
+                    )
+                    is not None
+                ):
+                    continue
+                await transaction.add(recheck)
+            record_diagnostic(
+                "warning",
+                "butler",
+                "butler.recovery.unfinished_recheck",
+                "A Butler check stopped before it finished; the goal is still "
+                "waiting, so Butler checks it again.",
+                outcome="degraded",
+                stage="recovery",
+                metadata={
+                    "entity_id": project_id,
+                    "kind": "project",
+                    "case_id": recheck.id,
+                    "signal": case.signal,
+                },
+            )
+            opened += 1
+        return opened
+
     async def retry_overloaded_cases(self, project_id: str, worker_id: str) -> int:
         """Reopen recent legacy load failures once, preserving their case and turn."""
 
@@ -3570,6 +3738,7 @@ class ButlerRecoveryService:
                     self._start_case(case, worker_id, resume=True)
         (await self.recover_interrupted_cases(project_id))
         (await self.retry_overloaded_cases(project_id, worker_id))
+        (await self.recheck_unfinished_goal_cases(project_id, worker_id))
         try:
             (await self.fire_global_periodic_check(project_id, worker_id))
         except ButlerInstructionsError as exc:

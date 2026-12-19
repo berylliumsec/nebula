@@ -231,6 +231,22 @@ resolves the check only when the goal has left review, completed or sent back;
 a goal still held leaves the check uncertain, or needing the operator when
 Butler raised an operator action request.
 
+A `goal.blocked` check gets the same two tools, pinned to its own goal, so a
+goal blocked waiting for Butler's independent review gets one instead of
+blocking again on the same item each time Butler resumes it. On a goal with
+no held completion the review records its verdict and sends any must-dos to
+the goal; it never completes the goal, and Butler resumes it.
+
+A goal event opens one check per status change, so a `goal.blocked` or
+`goal.completion_review_requested` check that stopped before it finished (a
+deployment handoff or an unreachable runtime; it has no summary and ended
+uncertain or needing the operator) used to leave the goal waiting with nobody
+looking. While the goal is still blocked, or still held for review, Core
+opens a new check for the same event two minutes later, up to three checks
+per event. The new check lists what the stopped ones started
+(`unfinished_earlier_checks`) and is told to read Core before acting, so a
+step that may have applied is not repeated blindly.
+
 1. Butler calls `nebula.supervisor.independent_review` with the goal's session
    and its evidence paths. Evidence cited in the held proposal is added automatically.
    A relative path resolves in the goal's project workspace, the same paths the
@@ -406,7 +422,10 @@ got when it tried (`agent_can_do_it`); an `other` request whose auto-check is
 (`unverified_check`; omit the check and the operator closes it); and a
 fourth open request for one goal. `block_goal: true` blocks the goal on
 `operator-action:<id>`, and the periodic sweep resumes it when the request
-closes.
+closes. When the goal is already blocked, Core records the request in the
+goal's `operator_action_request_id` metadata instead (`goal_block:
+"waiting"`), so closing it still resumes the goal; any resume clears that
+mark, so it never outlives the block it was recorded for.
 
 The request tools are offered to every Butler conversation and check while the
 kill switch is on, including event-started checks (a blocked goal, a refusal)

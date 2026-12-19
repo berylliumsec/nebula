@@ -1878,3 +1878,72 @@ async def test_held_completion_case_reads_the_goal_outcome_from_core(tmp_path, s
     else:
         assert result.status == "uncertain"
         assert "still awaits closure review" in result.outcome
+
+
+async def test_goal_check_stopped_unfinished_is_checked_again_while_it_waits(
+    tmp_path,
+):
+    """A deploy killed the check of a blocked goal mid-action; the goal stayed
+    blocked and no new event could open another check."""
+
+    store, project, parent, _, policy, worker_id = await _setup(tmp_path)
+    goal = await store.create(
+        ChatGoal(
+            engagement_id=project.id,
+            session_id=parent.id,
+            objective="Finish the lab run",
+            completion_criteria=["Done"],
+            status=ChatGoalStatus.BLOCKED,
+            blocked_reason="Needs Butler's decision",
+        )
+    )
+    stopped = await store.create(
+        ButlerRecoveryCase(
+            engagement_id=project.id,
+            trigger="immediate",
+            signal="goal.blocked",
+            source_event_id="blocked-event",
+            source_event_sequence=1,
+            source_session_id=parent.id,
+            goal_id=goal.id,
+            authority_revision=policy.revision,
+            status="uncertain",
+            summary="Goal blocked",
+            outcome=f"{HANDOFF_STOP}. An action may have taken effect; inspect Core before retry.",
+            steps=[{"operation": "nebula.work.add_goal_note", "status": "running"}],
+            finished_at=utc_now() - timedelta(minutes=5),
+        )
+    )
+
+    class Agent:
+        async def run(self, claimed):  # pragma: no cover - not claimed here
+            raise AssertionError("only opens the check")
+
+    recovery = ButlerRecoveryService(store, Agent())
+    assert await recovery.recheck_unfinished_goal_cases(project.id, worker_id) == 1
+    [recheck] = [
+        case
+        for case in await store.find_entities(
+            ButlerRecoveryCase, {"source_event_id": "blocked-event"}
+        )
+        if case.id != stopped.id
+    ]
+    assert recheck.status == "observed" and recheck.goal_id == goal.id
+    # The new check now owns the goal; nothing more opens.
+    assert await recovery.recheck_unfinished_goal_cases(project.id, worker_id) == 0
+
+    # Once the goal is no longer blocked, a stopped check is left alone.
+    await store.update(
+        ButlerRecoveryCase,
+        recheck.id,
+        {"status": "uncertain", "finished_at": utc_now() - timedelta(minutes=5)},
+        expected_revision=recheck.revision,
+    )
+    current = await store.get(ChatGoal, goal.id)
+    await store.update(
+        ChatGoal,
+        goal.id,
+        {"status": ChatGoalStatus.RUNNING, "blocked_reason": None},
+        expected_revision=current.revision,
+    )
+    assert await recovery.recheck_unfinished_goal_cases(project.id, worker_id) == 0
