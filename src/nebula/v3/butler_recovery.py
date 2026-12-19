@@ -73,6 +73,7 @@ from .butler_instructions import ButlerInstructionsError, read_butler_instructio
 from .butler_precedent import read_precedents
 from .chat_assistant_config import chat_assistant_config
 from .recoverable_refusal import EVENT_TYPE as RECOVERABLE_REFUSAL_EVENT
+from .operator_action_requests import OPERATOR_DONE_EVENT
 from .storage import REVISE_ATTEMPTS, NebulaStore, NotFoundError, RevisionConflict
 from .tools import BudgetExhausted, CapacityReached, InvalidToolArguments, PolicyDenied
 from .harnesses import HarnessConfigurationError
@@ -172,7 +173,21 @@ IMMEDIATE_EVENTS = frozenset(
         # A tool called its refusal recoverable and Core kept the goal
         # running; Butler can open the remedy on the goal's behalf.
         RECOVERABLE_REFUSAL_EVENT,
+        # The operator answered a Needs-you request (Done, Approve, Deny or
+        # Cancel); Butler follows through now, not at the next scheduled check.
+        OPERATOR_DONE_EVENT,
     }
+)
+_OPERATOR_DONE_INSTRUCTIONS = (
+    " This case is the operator's answer to a Needs-you request: they marked "
+    "it done, approved, denied or cancelled it on the Butler board, and Core "
+    "has already closed the request. The packet summary says whether Core "
+    "resumed the goal that waited on it. Act on the answer now: confirm the "
+    "resumed goal is running and picks up the work the request unblocked; if "
+    "no goal was resumed, resume or unblock the work that waited on it, or "
+    "tell the goal what the operator decided. A denial or cancellation means "
+    "the goal must take another path, not wait. Do not ask the operator to do "
+    "the same thing again."
 )
 _RECOVERABLE_REFUSAL_INSTRUCTIONS = (
     " This case is a recoverable refusal: a tool or project hook refused the "
@@ -1595,6 +1610,11 @@ class ButlerRecoveryAgent:
             + (
                 _RECOVERABLE_REFUSAL_INSTRUCTIONS
                 if case.signal == RECOVERABLE_REFUSAL_EVENT
+                else ""
+            )
+            + (
+                _OPERATOR_DONE_INSTRUCTIONS
+                if case.signal == OPERATOR_DONE_EVENT
                 else ""
             )
             + (

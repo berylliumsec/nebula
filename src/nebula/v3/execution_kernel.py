@@ -8906,13 +8906,35 @@ def create_execution_kernel(
         engagement_id: str, item_id: str, body: WorkCheckIn, request: Request
     ) -> WorkUpdate:
         actor_kind, actor_id = await work_actor(request)
-        return await work_service.check_in(
+        update = await work_service.check_in(
             engagement_id,
             item_id,
             body,
             actor_kind=actor_kind,
             actor_id=actor_id,
         )
+        if body.status == "done":
+            # The board's Done, Approve, Deny and Cancel post this check-in:
+            # close the request, resume its goal and tell Butler now. A
+            # failure leaves it to the sweep and never undoes the check-in.
+            from .operator_action_requests import finish_operator_check_in
+
+            try:
+                await finish_operator_check_in(
+                    store,
+                    engagement_id,
+                    item_id,
+                    work=getattr(request.app.state, "control_assistant_work", None),
+                )
+            except Exception as exc:
+                record_caught_exception(
+                    "butler",
+                    "butler.operator_action.finish_failed",
+                    "The operator's answer was saved; the next sweep closes the request.",
+                    exc,
+                    stage="operator-action-finish",
+                )
+        return update
 
     @app.patch(
         f"{API_PREFIX}/engagements/{{engagement_id}}/assistant-defaults",
