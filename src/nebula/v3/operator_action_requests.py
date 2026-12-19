@@ -1247,6 +1247,90 @@ async def _finish_resume(
     return outcome
 
 
+OPERATOR_DONE_EVENT = "operator_action.done"
+
+
+async def _signal_butler(
+    store: NebulaStore,
+    request_id: str,
+    record: OperatorActionRecord,
+    resumed: Any,
+) -> None:
+    """Open an immediate Butler case for the operator's answer.
+
+    A failure is recorded and never undoes the close: the goal resume above
+    does not depend on it.
+    """
+
+    from .butler_oversight import (
+        ButlerEventPayload,
+        ButlerEvidenceRef,
+        _append_project_event,
+        incident_id,
+        project_stream_id,
+    )
+
+    try:
+        goal = (
+            await _goal_of_session(store, record.goal_session_id)
+            if record.goal_session_id
+            else None
+        )
+        answer = record.decision or (
+            "cancelled" if record.status == "cancelled" else "done"
+        )
+        resumed_goal = resumed == "resumed"
+        summary = (
+            f"The operator answered {ACTION_LABEL[record.action]} on "
+            f"{record.device_or_host}: {answer}. "
+            + (
+                "Core resumed the goal that was waiting on it."
+                if resumed_goal
+                else "No goal was resumed by it."
+            )
+        )
+        async with store.transaction(immediate=True) as transaction:
+            await transaction.lock_operation_stream(project_stream_id(record.project_id))
+            await _append_project_event(
+                transaction,
+                engagement_id=record.project_id,
+                event_type=OPERATOR_DONE_EVENT,
+                payload=ButlerEventPayload(
+                    project_id=record.project_id,
+                    session_id=record.goal_session_id,
+                    goal_id=goal.id if goal else None,
+                    source="core",
+                    actor_role="core",
+                    summary=summary[:500],
+                    metrics={
+                        "operator_action": record.action,
+                        "answer": answer,
+                        "goal_resumed": resumed_goal,
+                    },
+                    verification_state="core_observed",
+                    evidence_refs=[
+                        ButlerEvidenceRef(
+                            kind="incident",
+                            id=incident_id(
+                                record.project_id, f"{INCIDENT_SOURCE}:{request_id}"
+                            ),
+                            project_id=record.project_id,
+                        )
+                    ],
+                ),
+                idempotency_key=f"{OPERATOR_DONE_EVENT}:{request_id}",
+                now=utc_now(),
+            )
+    except Exception as exc:
+        record_caught_exception(
+            "butler",
+            "butler.operator_action.signal_failed",
+            "Butler could not be told at once that the operator answered a request.",
+            exc,
+            stage="operator-action-signal",
+        )
+
+
 async def close_request(
     store: NebulaStore,
     project_id: str,
@@ -1324,6 +1408,8 @@ async def close_request(
         resumed = await _finish_resume(
             store, service, work, project_id, request_id, record
         )
+        if closed_by == "operator":
+            await _signal_butler(store, request_id, record, resumed)
     await settle_needs_you_checks_safely(store)
     view = view_of(await service.get(project_id, request_id))
     return {"closed": True, "notified": notified, "resume": resumed, **view.summary()}
@@ -1623,6 +1709,62 @@ async def _closing_check_in(
     return "closed", None
 
 
+async def _finish_marked_done(
+    store: NebulaStore,
+    item: WorkItem,
+    record: OperatorActionRecord,
+    work: Any,
+    notifier: OperatorActionNotifier | None,
+) -> dict[str, Any]:
+    """Close a request whose Work item the operator marked done."""
+
+    outcome, decision = await _closing_check_in(store, item)
+    if decision is not None and not record.approval:
+        decision = None
+    return await close_request(
+        store,
+        item.engagement_id,
+        item.id,
+        outcome=outcome,
+        evidence=[
+            f"The operator {decision} it on the Butler board."
+            if decision
+            else "The operator marked the Work item done."
+        ],
+        closed_by="operator",
+        work=work,
+        notifier=notifier,
+        decision=decision,
+    )
+
+
+async def finish_operator_check_in(
+    store: NebulaStore,
+    project_id: str,
+    item_id: str,
+    *,
+    work: Any = None,
+    notifier: OperatorActionNotifier | None = DEFAULT_NOTIFIER,
+) -> dict[str, Any] | None:
+    """Act on the operator's Done, Approve, Deny or Cancel as it is saved.
+
+    The board answers a request by marking its Work item done. Without this
+    the request closed, its goal resumed and Butler heard of it only at the
+    next sweep, which runs before a scheduled check: up to an hour later.
+    Returns None when the item is not an open request marked done.
+    """
+
+    item = await WorkService(store).get(project_id, item_id)
+    if item.status != "done" or not is_request_title(item.title):
+        return None
+    record = parse_record(item.description)
+    if record is None or record.status != "open":
+        return None
+    return await _finish_marked_done(
+        store, item, record, work, _notifier_for(store, notifier)
+    )
+
+
 async def sweep_operator_actions(
     store: NebulaStore,
     work: Any = None,
@@ -1718,25 +1860,8 @@ async def sweep_operator_actions(
         if record is None or record.status != "open":
             continue
         try:
-            outcome, decision = await _closing_check_in(store, item)
-            if decision is not None and not record.approval:
-                decision = None
-            closed = await close_request(
-                store,
-                item.engagement_id,
-                item.id,
-                outcome=outcome,
-                evidence=[
-                    f"The operator {decision} it on the Butler board."
-                    if decision
-                    else "The operator marked the Work item done."
-                ],
-                closed_by="operator",
-                work=work,
-                notifier=notifier,
-                decision=decision,
-            )
-            note(item, "finish", outcome, resume=closed.get("resume"))
+            closed = await _finish_marked_done(store, item, record, work, notifier)
+            note(item, "finish", closed["status"], resume=closed.get("resume"))
         except Exception as exc:
             record_caught_exception(
                 "butler",

@@ -368,6 +368,15 @@ and an open request for the same action and device is returned instead of a
 duplicate. The periodic check closes requests whose check passes and resumes
 the waiting goal. Open requests appear at the top of the Butler board.
 
+The board's **Done**, **Approve**, **Deny** and **Cancel** take effect in the
+same request: when the Work check-in is saved, Core closes the record, resumes
+the goal that waited on it and appends `operator_action.done`, an immediate
+Butler signal whose case follows through on the answer (confirm the resumed
+goal runs, or unblock or redirect the work when no goal was resumed). Before
+this, the answer waited for the sweep that runs before a scheduled check: 1 to
+60 minutes in practice. If finishing fails, the check-in is kept and the sweep
+closes the request as before.
+
 A request raised as an approval (action `approve_change`, or `approval: true`
 on another action; set when it is raised, never inferred from its text) is
 answered on the board with **Approve** or **Deny**. The board posts a Work

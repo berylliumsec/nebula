@@ -682,6 +682,62 @@ async def test_probe_checks_use_butler_host_probes(tmp_path, monkeypatch):
 # Board and notifications ------------------------------------------------------
 
 
+async def test_done_closes_resumes_and_signals_butler_without_a_sweep(tmp_path):
+    # The board's Done used to wait for the next sweep (before a scheduled
+    # Butler check, up to an hour); saving it now finishes the request.
+    from nebula.v3.operator_action_requests import (
+        OPERATOR_DONE_EVENT,
+        finish_operator_check_in,
+    )
+
+    store = NebulaStore(tmp_path / "core.db")
+    project, profile = await _project(store)
+    work = FakeWork(store)
+    goal = await _goal(store, project, profile)
+    created = await create_request(
+        store,
+        _arguments(project.id, goal_session_id=goal.session_id),
+        evaluator=FixedEvaluator(False),
+        work=work,
+    )
+    await work.goal_action(
+        project.id,
+        {
+            "session_id": goal.session_id,
+            "expected_revision": goal.revision,
+            "action": "block",
+            "reason": created["goal_wait_reason"],
+        },
+    )
+    request_id = created["request"]["id"]
+    # An unanswered request is left alone.
+    assert await finish_operator_check_in(store, project.id, request_id, work=work) is None
+    await WorkService(store).check_in(
+        project.id,
+        request_id,
+        WorkCheckIn(summary="Operator marked this request done.", status="done"),
+        actor_kind="operator",
+        actor_id="operator",
+    )
+    closed = await finish_operator_check_in(
+        store, project.id, request_id, work=work, notifier=RecordingNotifier()
+    )
+    assert closed is not None and closed["resume"] == "resumed"
+    assert (await store.get(ChatGoal, goal.id)).status == ChatGoalStatus.RUNNING
+    record = parse_record((await store.get(WorkItem, request_id)).description)
+    assert record is not None and record.status == "closed"
+    signals = [
+        event
+        for event in await store.list_operation_events(project.id)
+        if event.event_type == OPERATOR_DONE_EVENT
+    ]
+    assert len(signals) == 1
+    assert signals[0].payload["metrics"]["goal_resumed"] is True
+    assert signals[0].payload["metrics"]["answer"] == "done"
+    # A repeat is a no-op: the request is already closed.
+    assert await finish_operator_check_in(store, project.id, request_id, work=work) is None
+
+
 async def test_board_lists_open_requests_first_by_urgency(tmp_path):
     store = NebulaStore(tmp_path / "core.db")
     project, profile = await _project(store)
@@ -944,3 +1000,36 @@ async def test_older_needs_you_checks_follow_their_scope(tmp_path):
     assert (await store.get(ButlerRecoveryCase, global_check.id)).status == "resolved"
     # A check that raised no request is never changed here.
     assert (await store.get(ButlerRecoveryCase, unrelated.id)).status == "needs_attention"
+
+
+async def test_board_done_through_the_api_closes_the_request_at_once(tmp_path):
+    # The real route the board's Done button posts to finishes the request in
+    # the same call and opens Butler's immediate signal.
+    from nebula.v3.api import create_app
+    from nebula.v3.operator_action_requests import OPERATOR_DONE_EVENT
+
+    store = NebulaStore(tmp_path / "core.db")
+    project, _profile = await _project(store)
+    created = await create_request(
+        store, _arguments(project.id), evaluator=FixedEvaluator(False)
+    )
+    request_id = created["request"]["id"]
+    client = AsyncTestClient(create_app(store, auth_token="test-token"))
+    response = await client.post(
+        f"/api/v1/engagements/{project.id}/work/{request_id}/updates",
+        headers={"Authorization": "Bearer test-token"},
+        json={
+            "summary": "Operator marked this request done.",
+            "status": "done",
+            "request_id": f"board-operator-action:{request_id}",
+        },
+    )
+    assert response.status_code == 200, response.text
+    record = parse_record((await store.get(WorkItem, request_id)).description)
+    assert record is not None and record.status == "closed"
+    assert record.closed_by == "operator"
+    assert [
+        event.event_type
+        for event in await store.list_operation_events(project.id)
+        if event.event_type == OPERATOR_DONE_EVENT
+    ] == [OPERATOR_DONE_EVENT]
