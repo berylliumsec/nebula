@@ -521,8 +521,8 @@ test("assistant upgrade Butler mode runs parallel threads beside every project's
       expect(tableLayout.statusText).toBe("in progress");
       expect(tableLayout.statusLines).toBe(1);
       await resultsTable.screenshot({path: testInfo.outputPath("butler-mode-table.png")});
-      // Once Butler has answered the thread a question started, the composer replies in it.
-      await expect(page.getByRole("button", {name: "Reply in this thread"})).toHaveAttribute("aria-pressed", "true", {timeout: 30_000});
+      // The thread a question started is open, and the composer replies in it.
+      await expect(page.getByRole("textbox", {name: "Message Butler"})).toHaveAttribute("placeholder", "Reply in this thread", {timeout: 30_000});
       await page.screenshot({path: testInfo.outputPath("butler-mode-threads.png")});
       // Threads are Core's: the open thread (in the URL) and its answer survive a reload.
       expect(new URL(page.url()).searchParams.get("thread")).toBeTruthy();
@@ -530,7 +530,7 @@ test("assistant upgrade Butler mode runs parallel threads beside every project's
       await expect(page.getByRole("log", {name: "Butler thread messages"}).getByText(ANSWERS.quick)).toBeVisible({timeout: 60_000});
       // A thread reopened from its URL also replies in place: the follow-up stays in that thread.
       const quickThread = new URL(page.url()).searchParams.get("thread");
-      await expect(page.getByRole("button", {name: "Reply in this thread"})).toHaveAttribute("aria-pressed", "true", {timeout: 30_000});
+      await expect(page.getByRole("textbox", {name: "Message Butler"})).toHaveAttribute("placeholder", "Reply in this thread", {timeout: 30_000});
       const followUp = page.getByRole("textbox", {name: "Message Butler"});
       await followUp.fill("THREAD-B-FOLLOW-UP And last week?");
       await followUp.press("End");
@@ -665,13 +665,11 @@ test("assistant upgrade Butler mode runs parallel threads beside every project's
       const aboutThread = (await (await api.get("butler/threads")).json() as Threads).items.find(item => item.title === PROMPTS.about);
       expect(aboutThread?.project.id).toBe(bounty);
       // Asking about the same chat again quotes it into the open thread (same project).
-      // Asked right after the answer appears, the thread may still be
-      // settling: the composer starts a new thread, then switches to Reply
-      // once Core reports the thread idle.
+      // Asking about a goal in the open thread's project quotes into that thread.
       await showBoard(page);
       if (!await brief.isVisible()) await card.getByRole("button", {name: new RegExp(titlePattern)}).click();
       await brief.getByRole("button", {name: "Ask Butler about this"}).click();
-      await expect(page.getByRole("button", {name: "Reply in this thread"})).toHaveAttribute("aria-pressed", "true", {timeout: 30_000});
+      await expect(composer).toHaveAttribute("placeholder", "Reply in this thread", {timeout: 30_000});
       await composer.fill("QUOTE-FOLLOW-UP Is it still running?");
       await page.getByRole("button", {name: "Send reply"}).click();
       await expect.poll(() => stub.prompts().find(prompt => prompt.endsWith("QUOTE-FOLLOW-UP Is it still running?")) ?? "", {timeout: 60_000})
@@ -1530,6 +1528,127 @@ test("Butler edits a previous message and resends it on production LAN Core", as
     {name: "release edited Butler answer", dispose: async () => releaseAnswer()},
     {name: "model stub", dispose: () => stopModelStub(stub)},
     {name: "Butler message edit Core", dispose: async () => { if (core) await stopCore(core); }},
+  ]);
+});
+
+test("Butler side chats branch a thread and carry noted excerpts on production LAN Core", async ({page, isMobile}, testInfo) => {
+  test.setTimeout(240_000);
+  const seed = "SIDE-SEED Why did the parser goal stall?";
+  const finding = "The helper exits 412 ms after spawn, before the harness attaches.";
+  const sideQuestion = "SIDE-QUESTION How would we prove the race?";
+  const note = "Compare this with the 90 ms runs";
+  const stub = await startModelStub(Promise.resolve(), Promise.resolve(), async prompt => prompt.includes(seed) ? finding : undefined);
+  let core: TestCore | undefined;
+  await withOwnedCleanup(async () => {
+    core = await startCore();
+    const api = await playwrightRequest.newContext({baseURL: `${core.origin}/api/v1/`, extraHTTPHeaders: {Authorization: `Bearer ${core.token}`}});
+    try {
+      await waitForCoreApi(api, 90_000);
+      const create = async (route: string, data: object) => {
+        const result = await coreMutation(api, "post", route, data);
+        expect(result.ok(), await result.text()).toBe(true);
+        return await result.json();
+      };
+      const project = await create("engagements", {name: "Side chat fixture", status: "active", metadata: {}});
+      const provider = await create("providers", {name: "Side chat fixture model", provider_type: "vllm", endpoint: `${stub.origin}/v1`,
+        enabled: true, is_local: true, model_allowlist: ["security-model"],
+        privacy: {local_only: true, residency: [], permits_sensitive_data: false}, metadata: {default_model: "security-model", options: {context_window: 131072}}});
+      await create(`providers/${provider.id}/capabilities/verify`, {model: "security-model", expected_revision: provider.revision});
+      const runtime = {engagement_id: project.id, backend: "provider", provider_id: provider.id, model: "security-model"};
+      await create("chat/control-assistant/session", runtime);
+      const title = "Parser stall";
+      const thread = await create("chat/control-assistant/session", {...runtime, title, thread: true});
+      await create("chat/completions", {...runtime, control_assistant: true, session_id: thread.id, stream: false,
+        tools_enabled: false, include_knowledge: false, messages: [{role: "user", content: seed}]});
+      type Saved = {role: string; content: string};
+      const read = async (sessionId: string) => {
+        const response = await api.get(`chat/sessions/${sessionId}/messages`);
+        expect(response.ok(), await response.text()).toBe(true);
+        return (await response.json() as Saved[]).filter(item => item.role === "user" || item.role === "assistant");
+      };
+      type Listed = {session_id: string; title: string; side_of: string | null; inherited_message_count: number | null};
+      const listed = async () => (await (await api.get("butler/threads")).json() as {items: Listed[]}).items;
+
+      const build = await (await page.request.get(`${core.origin}/web-build.json`)).json() as {assets: Record<string, string>};
+      const entry = Object.keys(build.assets).find(asset => /^assets\/index-.+\.js$/.test(asset))!;
+      expect(createHash("sha256").update(await (await page.request.get(`${core.origin}/${entry}`)).body()).digest("hex")).toBe(build.assets[entry]);
+
+      await page.addInitScript(id => localStorage.setItem("nebula.engagement", id), project.id);
+      await pairBrowser(page, core, "Butler side chat LAN browser");
+      await page.goto(`${core.origin}/butler?tab=threads&project=${project.id}&thread=${thread.id}`);
+      const log = page.getByRole("log", {name: "Butler thread messages"});
+      await expect(log.getByText(finding)).toBeVisible({timeout: 30_000});
+
+      // Start a side chat from the thread header: Core copies the thread and opens it as a tab.
+      const branch = page.getByRole("button", {name: "Start a side chat"});
+      expect((await branch.boundingBox())?.height).toBeGreaterThanOrEqual(isMobile ? 44 : 32);
+      await branch.click();
+      const tabs = page.getByRole("tablist", {name: "Thread and side chats"});
+      await expect(tabs.getByRole("tab", {selected: true})).not.toHaveText("Main thread", {timeout: 30_000});
+      await expect(tabs.getByRole("tab", {name: "Main thread"})).toBeVisible();
+      await expect(page.getByText("2 earlier messages copied")).toBeVisible({timeout: 30_000});
+      await expect.poll(async () => (await listed()).filter(item => item.side_of === thread.id).length, {timeout: 30_000}).toBe(1);
+      const side = (await listed()).find(item => item.side_of === thread.id)!;
+      expect(side.inherited_message_count).toBe(2);
+      await expect.poll(() => new URL(page.url()).searchParams.get("thread")).toBe(side.session_id);
+
+      // Highlight part of the copied answer and add it to Butler with a note.
+      const answer = log.getByText(finding);
+      await answer.evaluate((element, text) => {
+        const node = [...element.querySelectorAll("*"), element].flatMap(item => [...item.childNodes]).find(child => child.nodeType === Node.TEXT_NODE && child.textContent?.includes(text))!;
+        const start = node.textContent!.indexOf(text);
+        const range = document.createRange();
+        range.setStart(node, start);
+        range.setEnd(node, start + text.length);
+        const selection = document.getSelection()!;
+        selection.removeAllRanges();
+        selection.addRange(range);
+        element.dispatchEvent(new PointerEvent("pointerup", {bubbles: true}));
+      }, "412 ms after spawn");
+      await page.getByRole("toolbar", {name: "Selected text actions"}).getByRole("button", {name: "Add to Butler…"}).click();
+      const noteBox = page.getByRole("textbox", {name: "Your note on this excerpt"});
+      await expect(noteBox).toBeFocused();
+      await noteBox.fill(note);
+      await noteBox.press("Enter");
+      const pack = page.getByRole("group", {name: "Selected context for Butler"});
+      await expect(pack.getByText(note)).toBeVisible();
+      await expect(pack.getByText("412 ms after spawn")).toBeVisible();
+      expect((await new AxeBuilder({page}).include('[aria-label="Selected context for Butler"]').analyze()).violations).toEqual([]);
+
+      const composer = page.getByRole("textbox", {name: "Message Butler"});
+      await expect(composer).toHaveAttribute("placeholder", "Reply in this thread");
+      await composer.fill(sideQuestion);
+      await page.getByRole("button", {name: "Send reply"}).click();
+      await expect.poll(() => stub.prompts().find(prompt => prompt.includes(sideQuestion)) ?? "", {timeout: 60_000})
+        .toContain(`412 ms after spawn\n"""\nOperator's note on this excerpt: ${note}`);
+      await expect(log.getByText(note)).toBeVisible({timeout: 30_000});
+      await expect(log.getByRole("separator")).toHaveText("This side chat");
+      // The side chat ran on its own: the thread keeps its two messages.
+      await expect.poll(async () => (await read(side.session_id)).length, {timeout: 60_000}).toBe(4);
+      expect((await read(thread.id)).map(item => item.content)).toEqual([seed, finding]);
+
+      // The side chat and its tab survive a reload.
+      await page.reload();
+      await expect(tabs.getByRole("tab", {selected: true})).not.toHaveText("Main thread", {timeout: 30_000});
+      await expect(log.getByText(note)).toBeVisible({timeout: 30_000});
+      const pane = page.getByRole("region", {name: /^Thread: /});
+      expect(await pane.evaluate(element => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
+      await page.screenshot({path: testInfo.outputPath("butler-side-chat.png")});
+
+      // × archives the side chat and returns to the main thread.
+      await tabs.getByRole("button", {name: /^Archive side chat /}).click();
+      await expect.poll(() => new URL(page.url()).searchParams.get("thread"), {timeout: 30_000}).toBe(thread.id);
+      await expect(tabs).toHaveCount(0, {timeout: 30_000});
+      await expect.poll(async () => (await listed()).some(item => item.session_id === side.session_id), {timeout: 30_000}).toBe(false);
+      await testInfo.attach("butler-side-chat-lan", {contentType: "application/json", body: JSON.stringify({
+        origin: core.origin, build: "production", asset: entry, assetSha256: build.assets[entry], profile: testInfo.project.name, viewport: page.viewportSize(),
+      })});
+    } finally {
+      await api.dispose();
+    }
+  }, [
+    {name: "model stub", dispose: () => stopModelStub(stub)},
+    {name: "Butler side chat Core", dispose: async () => { if (core) await stopCore(core); }},
   ]);
 });
 

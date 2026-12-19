@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
+import type { ButlerThread } from "../api/butlerBoard";
 import type { ChatAssistantConfig, HarnessProfile, ProviderHealth } from "../api/types";
-import { askAboutTarget, askTraySummary, butlerQuestionAbout, butlerQuestionAboutGoals, parseButlerQuestion, butlerThreadRequest, butlerThreadReservation, butlerThreadRuntime, butlerThreadTitle, filterBoardItems, filterProjectPicker, projectPickerGroups } from "./butlerThreads";
+import { askAboutTarget, askTraySummary, butlerRailOrder, butlerSideChatTabs, parseButlerExcerpts, withButlerExcerpts, butlerQuestionAbout, butlerQuestionAboutGoals, parseButlerQuestion, butlerThreadRequest, butlerThreadReservation, butlerThreadRuntime, butlerThreadTitle, filterBoardItems, filterProjectPicker, projectPickerGroups } from "./butlerThreads";
 
 const config: ChatAssistantConfig = {
   backend: "provider",
@@ -137,15 +138,12 @@ describe("Butler mode search", () => {
 
 describe("askAboutTarget", () => {
   const research = { project: { id: "research", name: "Research" } };
-  it("quotes into the open thread when it works in the chat's project and is not answering", () => {
-    expect(askAboutTarget({ ...research, state: "idle" }, research)).toBe("reply");
-    expect(askAboutTarget({ ...research, state: "waiting" }, research)).toBe("reply");
+  it("quotes into the open thread when it works in the chat's project, even while it answers", () => {
+    expect(askAboutTarget(research, research)).toBe("reply");
   });
-  it("starts a new thread otherwise", () => {
+  it("starts a new thread when no thread is open or it works in another project", () => {
     expect(askAboutTarget(undefined, research)).toBe("new");
-    expect(askAboutTarget({ project: { id: "other", name: "Other" }, state: "idle" }, research)).toBe("new");
-    expect(askAboutTarget({ ...research, state: "working" }, research)).toBe("new");
-    expect(askAboutTarget({ ...research, state: "idle" }, research, true)).toBe("new");
+    expect(askAboutTarget({ project: { id: "other", name: "Other" } }, research)).toBe("new");
   });
 });
 
@@ -169,5 +167,45 @@ describe("questions about several goals", () => {
     const a = { id: "a", name: "Docs" };
     const r = { id: "r", name: "Research" };
     expect(askTraySummary([{ project: a }, { project: r }, { project: a }])).toBe("Docs (2 goals), Research (1 goal)");
+  });
+});
+
+describe("Butler side chats", () => {
+  const thread = (sessionId: string, extra: Partial<ButlerThread> = {}): ButlerThread => ({ sessionId, title: sessionId, project: { id: "p", name: "P" }, state: "idle", updatedAt: "2026-12-19T10:00:00Z", ...extra });
+  // Newest activity first, as Core lists them.
+  const threads = [
+    thread("side-2", { sideOf: "main", createdAt: "2026-12-19T09:02:00Z" }),
+    thread("other"),
+    thread("main", { createdAt: "2026-12-19T08:00:00Z" }),
+    thread("side-1", { sideOf: "main", createdAt: "2026-12-19T09:01:00Z" }),
+    thread("orphan", { sideOf: "archived-thread" }),
+  ];
+  it("lists side chats under their thread in the order they started", () => {
+    expect(butlerRailOrder(threads).map(({ thread: item, side }) => `${item.sessionId}${side ? " (side)" : ""}`)).toEqual([
+      "other", "main", "side-1 (side)", "side-2 (side)", "orphan",
+    ]);
+  });
+  it("shows the thread and its side chats as tabs from any of them", () => {
+    expect(butlerSideChatTabs(threads, "side-2").map((item) => item.sessionId)).toEqual(["main", "side-1", "side-2"]);
+    expect(butlerSideChatTabs(threads, "main").map((item) => item.sessionId)).toEqual(["main", "side-1", "side-2"]);
+    expect(butlerSideChatTabs(threads, "other")).toEqual([]);
+  });
+});
+
+describe("excerpts with notes", () => {
+  it("sends each excerpt with its note and reads them back from the saved message", () => {
+    const content = withButlerExcerpts("Why the gap?", [
+      { label: "Side chat: Race", text: "412 ms\nafter spawn", note: "compare with\n90 ms" },
+      { label: "Butler thread: Stall", text: "plain", truncated: true },
+    ]);
+    expect(content).toBe('Context from Side chat: Race:\n"""\n412 ms\nafter spawn\n"""\nOperator\'s note on this excerpt: compare with 90 ms\n\nContext from Butler thread: Stall (shortened):\n"""\nplain\n"""\n\nWhy the gap?');
+    expect(parseButlerExcerpts(content)).toEqual({
+      excerpts: [
+        { label: "Side chat: Race", text: "412 ms\nafter spawn", note: "compare with 90 ms", truncated: undefined },
+        { label: "Butler thread: Stall", text: "plain", truncated: true, note: undefined },
+      ],
+      prompt: "Why the gap?",
+    });
+    expect(parseButlerExcerpts("No excerpts here")).toEqual({ excerpts: [], prompt: "No excerpts here" });
   });
 });

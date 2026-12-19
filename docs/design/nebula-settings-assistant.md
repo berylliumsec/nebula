@@ -1698,9 +1698,14 @@ more. Parallel
 name until Butler's runtime names it from that message, as any chat is named;
 **Rename thread** (pencil) in the open thread's header saves the operator's own
 name in Core (Enter saves, Esc cancels) and Butler never renames it after that.
-Text added to Butler from the selection menu while in
-Butler mode joins the composer's **selected context** and is sent with the next
-message; remove an item with its ×.
+Selecting text in Butler mode (a thread, a side chat or a brief) offers **Add
+to Butler…**, which opens a note box under the selection: Enter adds the
+excerpt with the operator's note, **Add without note** adds it bare, Esc
+cancels. Each excerpt joins the composer's **selected context** as a card with
+its note and where it came from; the pencil writes or edits the note and ×
+removes it until the next message sends them. Butler receives each excerpt
+followed by "Operator's note on this excerpt: …", and the sent message shows
+the excerpts and notes as cards above the operator's words.
 
 The **status board** reads one Core-owned list of goal chats across all
 projects that are not archived; chats without a goal are not listed. Each
@@ -1767,9 +1772,9 @@ thread's message lists that project's chats (title, conversation and current
 status), asks Butler to answer with one section per chat, and names the other
 projects' threads. A project whose thread cannot start puts its goals and the
 message back in the composer with the error; the others still start. Goals in
-one project reply into the open idle thread of that project, or start a new
-thread there (if that thread is still answering, the composer switches to
-**Reply in this thread** when Butler finishes, unless you chose). The sent
+one project reply into the open thread of that project (queued while Butler
+answers), or start a new thread there when the open thread is in another
+project; the composer then says "Starts a new thread in" that project. The sent
 message shows its goals as chips that open each chat's brief. For a question
 sent to several projects, **Combined answer** opens automatically and shows
 each project's reply as it arrives. It also shows projects still answering
@@ -1798,11 +1803,25 @@ takes an optional 0-based `plan_index`, and the goal's
 counts turns. A turn's plan step is the last one reported in it, else the one
 in effect when it started.
 
-**Threads** run Butler conversations in parallel. Each message starts a new
-thread by default, in the project chosen beside the composer, and Butler
-answers each one at once, so the operator never waits for one answer to ask
-the next. **Reply in this thread** continues the open thread once Butler has
-answered it. Threads use the project's saved Butler settings (runtime, model,
+**Threads** run Butler conversations in parallel. With no thread open, a
+message starts a new thread in the project chosen beside the composer, and
+Butler answers each one at once; **New** in the Threads list starts another.
+With a thread open, the composer always replies to it (a reply queues while
+Butler answers).
+
+**Side chats** follow a different line of reasoning without disturbing the
+thread. **Start a side chat** (branch icon) in the thread header branches from
+Butler's latest finished reply; **Branch from here** on any Butler reply
+branches from that reply. A side chat is a full Butler thread with the same
+runtime, tools and project: Core copies the thread up to that reply
+(`POST /api/v1/chat/sessions/{id}/fork` with `butler_side_chat`) and the side
+chat then runs on its own, even while the thread is still answering, and
+several can run at once. Side chats sit under their thread in the Threads list
+and as tabs (**Main thread**, then each side chat) over the transcript; a side
+chat says which thread or side chat it branched from and how many messages it
+copied, with the copied messages dimmed. Butler names a side chat from its own
+first exchange. × on a side chat's tab archives it; archiving or deleting a
+thread does the same to its side chats. Threads use the project's saved Butler settings (runtime, model,
 tools and subagents); a project with no Butler conversation yet asks the
 operator to open the Butler panel once to choose them. Threads are separate
 Butler conversations, so the Butler panel keeps its own conversation. Butler in
@@ -1815,7 +1834,8 @@ in the Butler panel. The open thread and the phone tab are in the URL
 To archive or delete a Butler thread, open it and use **Archive** or
 **Delete** in its header. Archive hides the thread from Butler mode at once and
 Core keeps it in the project's archived chats, where it can be restored. Delete
-first asks "Delete this thread and its messages? This can't be undone." and
+first asks "Delete this thread and its messages? This can't be undone." (naming
+its side chats when it has any) and
 then removes it from Core. Both wait until Butler has finished answering.
 
 While Butler works on a thread, the thread shows the same **Activity** card as
@@ -1824,7 +1844,7 @@ queue position when the turn waits for capacity (for example a turn Core
 resumed after a restart). The card comes back from Core after a reload or on
 another device. A finished answer keeps a collapsed card of its steps. While
 Butler answers the open thread, the send button becomes **Stop response**,
-which stops that answer like Stop in a normal chat; **New thread** still sends.
+which stops that answer like Stop in a normal chat.
 
 ### Butler-proposed goal chats
 

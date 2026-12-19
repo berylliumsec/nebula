@@ -18,6 +18,7 @@ import {
   isSelectableTextControl,
   readDomSelection,
   readTextControlSelection,
+  SELECTION_NOTE_LIMIT,
   SELECTION_TEXT_LIMIT,
   type DomSelectionOptions,
   type PresentSelectionInput,
@@ -69,6 +70,8 @@ export function SelectionActionsProvider({
   resolveSource,
 }: SelectionActionsProviderProps) {
   const [draft, setDraft] = useState<SelectionActionDraft>();
+  // The note being written for a selection added to Butler; undefined while the menu shows.
+  const [noting, setNoting] = useState<{ draft: SelectionActionDraft; text: string }>();
   const [isExiting, setIsExiting] = useState(false);
   const popoverRef = useRef<HTMLDivElement>(null);
   const exitTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -138,6 +141,8 @@ export function SelectionActionsProvider({
       if (!popoverRef.current?.contains(event.target as Node | null)) setDraft(undefined);
     };
     const dismissForEscape = (event: KeyboardEvent) => {
+      // Escape in the note box goes back to the menu; its own handler does that.
+      if (event.target instanceof HTMLTextAreaElement && popoverRef.current?.contains(event.target)) return;
       if (event.key === "Escape") dismissSelection();
     };
     document.addEventListener("pointerdown", dismissForPointer, true);
@@ -150,6 +155,8 @@ export function SelectionActionsProvider({
     // caret, and WebKit drops every keystroke once that is cleared.
     const dismissForResize = () => {
       const focused = document.activeElement;
+      // Writing a note opens a phone's keyboard; the note box stays open.
+      if (focused && popoverRef.current?.contains(focused)) return;
       if (isSelectableTextControl(focused) || (focused instanceof HTMLElement && focused.isContentEditable)) closeActions();
       else dismissSelection();
     };
@@ -165,6 +172,7 @@ export function SelectionActionsProvider({
   }, [closeActions, dismissSelection, domOptions]);
 
   const context = useMemo(() => ({ presentSelection, dismissSelection }), [presentSelection, dismissSelection]);
+  const notingOpen = Boolean(draft && noting?.draft === draft);
   // The toolbar renders hidden first so its real size, including wrapping on
   // a phone, decides where it fits. A placement belongs to one draft only.
   const [placed, setPlaced] = useState<{ draft: SelectionActionDraft; placement: ToolbarPlacement | null }>();
@@ -181,14 +189,22 @@ export function SelectionActionsProvider({
         ...dialogObstacles(draft.anchor, node),
       }),
     });
-  }, [draft]);
+  }, [draft, notingOpen]);
   const placement = draft && placed?.draft === draft ? placed.placement : undefined;
   const showAbove = placement?.side === "above";
   const position = placement
     ? { left: placement.left, top: placement.top }
     : { left: 0, top: 0, visibility: "hidden" as const, pointerEvents: "none" as const };
 
-  const preserveSelection = (event: ReactPointerEvent) => event.preventDefault();
+  // The note box takes focus and typing; the menu's buttons keep the selection.
+  const preserveSelection = (event: ReactPointerEvent) => { if (!(event.target instanceof HTMLTextAreaElement)) event.preventDefault(); };
+  const toButler = draft?.source.metadata?.recipient === "butler";
+  const addNoted = (note: string | undefined) => {
+    if (!draft) return;
+    // The note box stays until the exit ends, so the menu does not flash back.
+    dismissSelectionElegantly();
+    onAddContext?.({ ...draft, note: note?.trim() || undefined });
+  };
 
   return <SelectionActionsContext.Provider value={context}>
     {children}
@@ -204,6 +220,20 @@ export function SelectionActionsProvider({
         if (isExiting && event.target === event.currentTarget) finishExit();
       }}
     >
+      {notingOpen && noting ? <form className={styles.noteForm} aria-label="Add to Butler with a note" onSubmit={(event) => { event.preventDefault(); addNoted(noting.text); }}>
+        <q className={styles.noteQuote}>{draft.text.length > 160 ? `${draft.text.slice(0, 159).trimEnd()}…` : draft.text}</q>
+        <textarea autoFocus rows={2} maxLength={SELECTION_NOTE_LIMIT} aria-label="Your note on this excerpt" placeholder="What should Butler notice here? (optional)" value={noting.text}
+          onChange={(event) => setNoting({ draft, text: event.target.value })}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); addNoted(noting.text); }
+            if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setNoting(undefined); }
+          }} />
+        <span className={styles.noteActions}>
+          <button className={styles.action} type="button" onClick={() => setNoting(undefined)}>Cancel</button>
+          <button className={styles.action} type="button" onClick={() => addNoted(undefined)}>Add without note</button>
+          <button className={`${styles.action} ${styles.notePrimary}`} type="submit" disabled={!noting.text.trim()}>Add</button>
+        </span>
+      </form> : <>
       {draft.truncated && <span className={styles.notice} title={`${draft.originalLength.toLocaleString()} characters selected`}>
         First {draft.text.length.toLocaleString()} characters
       </span>}
@@ -214,10 +244,12 @@ export function SelectionActionsProvider({
           onCopyError?.(reason instanceof Error ? reason : new Error("The selected text could not be copied."));
         });
       }}><Clipboard size={14} /> Copy</button>
-      {onAddContext && <button className={styles.action} type="button" onClick={() => {
-        dismissSelectionElegantly();
-        onAddContext(draft);
-      }}><MessageSquarePlus size={14} /> Add context to chat</button>}
+      {onAddContext && (toButler
+        ? <button className={styles.action} type="button" onClick={() => setNoting({ draft, text: "" })}><MessageSquarePlus size={14} /> Add to Butler…</button>
+        : <button className={styles.action} type="button" onClick={() => {
+          dismissSelectionElegantly();
+          onAddContext(draft);
+        }}><MessageSquarePlus size={14} /> Add context to chat</button>)}
       {onAddNote && <button className={styles.action} type="button" onClick={() => {
         dismissSelectionElegantly();
         onAddNote(draft);
@@ -236,6 +268,7 @@ export function SelectionActionsProvider({
         dismissSelectionElegantly();
         onAsk(draft);
       }}><MessageSquareText size={14} /> Ask Nebula</button>
+      </>}
     </div>}
   </SelectionActionsContext.Provider>;
 }

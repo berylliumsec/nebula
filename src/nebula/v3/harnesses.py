@@ -11939,6 +11939,8 @@ class HarnessRuntimeService:
             through_message_id is None
             or source.backend != ChatBackend.HARNESS
             or fork.metadata.get("side_chat") is True
+            # A Butler side chat has its own session; its thread may be busy.
+            or bool(fork.metadata.get("butler_side_of"))
             or not source.harness_profile_id
             or not source.harness_session_id
             or not fork.harness_session_id

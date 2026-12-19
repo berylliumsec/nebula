@@ -2191,10 +2191,13 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
   };
 
   /** Butler's next-turn request for one operator message, without touching turn state. */
-  const prepareButlerRequest = async (prompt: string, hasImages: boolean, drafts: typeof butlerDrafts, aborted: () => boolean): Promise<
+  const prepareButlerRequest = async (typedPrompt: string, hasImages: boolean, drafts: typeof butlerDrafts, aborted: () => boolean): Promise<
     { request: ChatCompletionRequest; outgoingUser: ChatMessage; contextAttachments: Awaited<ReturnType<typeof createHashedSelectionAttachment>>[] }
     | { error: string; imageHelp?: boolean } | undefined> => {
     if (!api || !engagement || !runtime) return undefined;
+    // Notes written on excerpts in Butler mode travel with the operator's words.
+    const notes = drafts.filter((item) => item.note).map((item) => `- On "${item.source.label}": ${item.note}`);
+    const prompt = notes.length ? `${typedPrompt}\n\nOperator's notes on the selected context:\n${notes.join("\n")}` : typedPrompt;
     let effectiveSessionId: string;
     let effectiveConfig: ChatAssistantConfig | undefined;
     try {

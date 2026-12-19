@@ -350,3 +350,40 @@ it("keeps a new selection usable while the previous context action exits", () =>
   fireEvent.click(screen.getByRole("button", { name: "Ask Nebula" }));
   expect(onAsk).toHaveBeenCalledWith(expect.objectContaining({ text: "next selection" }));
 });
+
+describe("Add to Butler with a note", () => {
+  const toButler = () => ({ kind: "conversation", label: "Butler thread: Stall", metadata: { recipient: "butler" } });
+  it("adds the selection with the operator's note", () => {
+    const onAddContext = vi.fn();
+    render(<SelectionActionsProvider onAsk={vi.fn()} onAddContext={onAddContext} resolveSource={toButler}><p>412 ms gap</p></SelectionActionsProvider>);
+    const text = screen.getByText("412 ms gap");
+    selectNodeText(text.firstChild as Text); fireEvent.pointerUp(text);
+    fireEvent.click(screen.getByRole("button", { name: "Add to Butler…" }));
+    expect(onAddContext).not.toHaveBeenCalled();
+    const note = screen.getByRole("textbox", { name: "Your note on this excerpt" });
+    fireEvent.change(note, { target: { value: "  compare with the 90 ms runs " } });
+    fireEvent.keyDown(note, { key: "Enter" });
+    expect(onAddContext).toHaveBeenCalledWith(expect.objectContaining({ text: "412 ms gap", note: "compare with the 90 ms runs" }));
+  });
+  it("adds without a note, or cancels back to the menu", () => {
+    const onAddContext = vi.fn();
+    render(<SelectionActionsProvider onAsk={vi.fn()} onAddContext={onAddContext} resolveSource={toButler}><p>excerpt</p></SelectionActionsProvider>);
+    const text = screen.getByText("excerpt");
+    selectNodeText(text.firstChild as Text); fireEvent.pointerUp(text);
+    fireEvent.click(screen.getByRole("button", { name: "Add to Butler…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByRole("button", { name: "Add to Butler…" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Add to Butler…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add without note" }));
+    expect(onAddContext).toHaveBeenCalledWith(expect.objectContaining({ text: "excerpt", note: undefined }));
+  });
+  it("Escape in the note box goes back to the menu", () => {
+    render(<SelectionActionsProvider onAsk={vi.fn()} onAddContext={vi.fn()} resolveSource={toButler}><p>excerpt</p></SelectionActionsProvider>);
+    const text = screen.getByText("excerpt");
+    selectNodeText(text.firstChild as Text); fireEvent.pointerUp(text);
+    fireEvent.click(screen.getByRole("button", { name: "Add to Butler…" }));
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Your note on this excerpt" }), { key: "Escape" });
+    expect(screen.queryByRole("textbox", { name: "Your note on this excerpt" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Add to Butler…" })).toBeTruthy();
+  });
+});

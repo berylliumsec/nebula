@@ -1,6 +1,8 @@
 import { sha256Hex } from "../../sha256";
 
 export const SELECTION_TEXT_LIMIT = 20_000;
+/** Most an operator's note on one excerpt can hold. */
+export const SELECTION_NOTE_LIMIT = 2_000;
 
 export interface SelectionSource {
   /** Stable source category persisted with a chat or note attachment. */
@@ -25,6 +27,8 @@ export interface SelectionActionDraft {
   truncated: boolean;
   source: SelectionSource;
   anchor: SelectionAnchor;
+  /** The operator's own note on this excerpt, when they wrote one. */
+  note?: string;
 }
 
 /** Wire-compatible with api/types.ChatContextAttachment without coupling UI primitives to the API client. */

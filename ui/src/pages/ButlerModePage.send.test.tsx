@@ -30,7 +30,9 @@ const listChatMessages = vi.fn();
 const cancelChatTurn = vi.fn();
 const getPendingChatTurn = vi.fn();
 const request = vi.fn();
-const api = { requestIfChanged, request, getControlAssistantSession, getChatAssistantConfig, getOrCreateControlAssistantSession, streamChat, listChatMessages, cancelChatTurn, getPendingChatTurn };
+const startButlerSideChat = vi.fn();
+const setChatSessionArchived = vi.fn();
+const api = { requestIfChanged, request, startButlerSideChat, setChatSessionArchived, getControlAssistantSession, getChatAssistantConfig, getOrCreateControlAssistantSession, streamChat, listChatMessages, cancelChatTurn, getPendingChatTurn };
 
 // Core's follow-up queue for the open thread, as the page reads and writes it.
 let threadQueue: { revision: number; paused: boolean; items: Array<Record<string, unknown>> };
@@ -248,13 +250,12 @@ it("replies in the thread a question just started once Butler has answered it", 
   await userEvent.type(composer, "What needs me today?{Enter}");
   await waitFor(() => expect(streamChat).toHaveBeenCalledTimes(1));
 
-  // While Butler answers, the next question can still start its own thread.
-  expect(screen.getByRole("button", { name: "New thread" })).toHaveAttribute("aria-pressed", "true");
+  // The composer replies to the thread it just started; New in the list starts another.
+  expect(screen.queryByRole("button", { name: "New thread" })).toBeNull();
 
   threadState = "idle";
   answer.resolve();
-  // Once the answer settles, the composer continues the open thread.
-  await waitFor(() => expect(screen.getByRole("button", { name: "Reply in this thread" })).toHaveAttribute("aria-pressed", "true"), { timeout: 3000 });
+  await waitFor(() => expect(composer).toHaveAttribute("placeholder", "Reply in this thread"), { timeout: 3000 });
   await userEvent.type(composer, "And tomorrow?{Enter}");
   await waitFor(() => expect(streamChat).toHaveBeenCalledTimes(2));
   expect(getOrCreateControlAssistantSession).toHaveBeenCalledTimes(1);
@@ -268,7 +269,7 @@ it("replies in a thread opened from the address, such as after a reload", async 
   });
   getControlAssistantSession.mockResolvedValue({ id: "butler" });
   render(<MemoryRouter initialEntries={["/butler?project=p1&thread=thread-1"]}><ButlerModePage /></MemoryRouter>);
-  await waitFor(() => expect(screen.getByRole("button", { name: "Reply in this thread" })).toHaveAttribute("aria-pressed", "true"));
+  await waitFor(() => expect(screen.getByRole("textbox", { name: "Message Butler" })).toHaveAttribute("placeholder", "Reply in this thread"));
   await userEvent.type(screen.getByRole("textbox", { name: "Message Butler" }), "Still there?{Enter}");
   await waitFor(() => expect(streamChat).toHaveBeenCalledTimes(1));
   expect(getOrCreateControlAssistantSession).not.toHaveBeenCalled();
@@ -295,7 +296,6 @@ it("stops a harness-backed thread by its chat turn after a tool step ran", async
   mount();
   await userEvent.type(screen.getByRole("textbox", { name: "Message Butler" }), "Check the fuzzers{Enter}");
   await waitFor(() => expect(streamChat).toHaveBeenCalledTimes(1));
-  await userEvent.click(await screen.findByRole("button", { name: "Reply in this thread" }));
   await userEvent.click(await screen.findByRole("button", { name: "Stop response" }));
 
   await waitFor(() => expect(cancelChatTurn).toHaveBeenCalledWith("chat-turn"));
@@ -303,7 +303,7 @@ it("stops a harness-backed thread by its chat turn after a tool step ran", async
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 });
 
-it("stops a just-started thread without switching the composer to Reply", async () => {
+it("stops a just-started thread from the composer", async () => {
   getControlAssistantSession.mockResolvedValue({ id: "butler" });
   getOrCreateControlAssistantSession.mockResolvedValue({ id: "thread-1" });
   cancelChatTurn.mockResolvedValue({ id: "chat-turn", status: "cancelled" });
@@ -322,14 +322,8 @@ it("stops a just-started thread without switching the composer to Reply", async 
   const composer = screen.getByRole("textbox", { name: "Message Butler" });
   await userEvent.type(composer, "Which kernel binary handles wifi?{Enter}");
   await waitFor(() => expect(streamChat).toHaveBeenCalledTimes(1));
-  // The composer stays on New thread so another question can go out in parallel.
-  expect(screen.getByRole("button", { name: "New thread" })).toHaveAttribute("aria-pressed", "true");
   await userEvent.click(await screen.findByRole("button", { name: "Stop response" }));
   await waitFor(() => expect(cancelChatTurn).toHaveBeenCalledWith("chat-turn"));
-  // Typing a question still starts a new thread rather than queueing a reply.
-  await userEvent.type(composer, "Another question");
-  expect(screen.getByRole("button", { name: "Start thread" })).toBeEnabled();
-  expect(screen.queryByRole("button", { name: "Stop response" })).not.toBeInTheDocument();
 });
 
 let finishStream: () => void = () => undefined;
@@ -352,7 +346,6 @@ async function answeringThread() {
   mount();
   await userEvent.type(screen.getByRole("textbox", { name: "Message Butler" }), "Check the fuzzers{Enter}");
   await waitFor(() => expect(streamChat).toHaveBeenCalledTimes(1));
-  await userEvent.click(await screen.findByRole("button", { name: "Reply in this thread" }));
   return screen.getByRole("textbox", { name: "Message Butler" });
 }
 
@@ -460,4 +453,46 @@ it("recalls the thread's earlier questions with the arrow keys and copies Butler
   expect(copyButtons).toHaveLength(4);
   await userEvent.click(copyButtons[3]);
   expect(writeText).toHaveBeenCalledWith("Second answer");
+});
+
+it("branches a thread into a side chat and shows the thread and side chats as tabs", async () => {
+  const thread = { session_id: "thread-1", title: "Why did the goal stall?", project, state: "working", updated_at: "2026-12-19T10:00:00Z", created_at: "2026-12-19T09:00:00Z" };
+  const side = { session_id: "side-1", title: "Race theory", project, state: "idle", updated_at: "2026-12-19T10:01:00Z", created_at: "2026-12-19T10:01:00Z", side_of: "thread-1", forked_from_session_id: "thread-1", forked_from_message_id: "a1", inherited_message_count: 2 };
+  let threads = [thread];
+  requestIfChanged.mockImplementation(async (path: string) => {
+    const queued = queueAnswer(path);
+    if (queued) return queued;
+    if (path.startsWith("butler/threads")) return { value: { items: threads }, etag: `"t${threads.length}"` };
+    return { value: { counts: { active: 0, idle: 0, completed: 0 }, states: { waiting: 0, working: 0, failed: 0 }, projects: [], items: [], next_offset: null, truncated: false }, etag: '"b"' };
+  });
+  startButlerSideChat.mockImplementation(async () => { threads = [side, thread]; return { id: "side-1", title: "Side chat" }; });
+  listChatMessages.mockImplementation(async (sessionId: string) => [
+    { id: sessionId === "side-1" ? "c1" : "q1", role: "user", content: "Why did it stall?", createdAt: "2026-12-19T09:00:00Z" },
+    { id: sessionId === "side-1" ? "c2" : "a1", role: "assistant", content: "The helper exits early.", createdAt: "2026-12-19T09:01:00Z" },
+  ]);
+  render(<MemoryRouter initialEntries={["/butler?project=p1&thread=thread-1"]}><ButlerModePage /></MemoryRouter>);
+
+  // The thread is still answering; a side chat may start anyway.
+  await userEvent.click(await screen.findByRole("button", { name: "Start a side chat" }));
+  await waitFor(() => expect(startButlerSideChat).toHaveBeenCalledWith("thread-1", undefined));
+
+  const tabs = await screen.findByRole("tablist", { name: "Thread and side chats" });
+  await waitFor(() => expect(within(tabs).getByRole("tab", { name: "Race theory" })).toHaveAttribute("aria-selected", "true"));
+  expect(within(tabs).getByRole("tab", { name: "Main thread" })).toHaveAttribute("aria-selected", "false");
+  expect(await screen.findByText("2 earlier messages copied", { exact: false })).toBeVisible();
+  // Both messages were copied from the thread; the side chat has none of its own yet.
+  expect(within(log()).queryByText("This side chat")).toBeNull();
+  expect(within(screen.getByRole("navigation", { name: "Butler threads" })).getByText("Side chat")).toBeVisible();
+
+  // × on the open side chat archives it and returns to the main thread.
+  setChatSessionArchived.mockImplementation(async () => { threads = [thread]; });
+  await userEvent.click(within(tabs).getByRole("button", { name: "Archive side chat Race theory" }));
+  await waitFor(() => expect(setChatSessionArchived).toHaveBeenCalledWith("side-1", true));
+  expect(await screen.findByRole("region", { name: "Thread: Why did the goal stall?" })).toBeVisible();
+  await waitFor(() => expect(screen.queryByRole("tablist", { name: "Thread and side chats" })).toBeNull());
+
+  // Branch from here on a reply branches after that message.
+  await waitFor(() => expect(within(log()).getAllByRole("button", { name: "Branch from here" }).length).toBe(1));
+  await userEvent.click(within(log()).getByRole("button", { name: "Branch from here" }));
+  await waitFor(() => expect(startButlerSideChat).toHaveBeenLastCalledWith("thread-1", "a1"));
 });

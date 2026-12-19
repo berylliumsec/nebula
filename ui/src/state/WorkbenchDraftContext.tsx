@@ -65,6 +65,8 @@ interface WorkbenchDraftContextValue {
   clearAssistantDrafts(): void;
   clearAssistantDraftNotice(): void;
   removeButlerDraft(index: number): void;
+  /** Sets or clears the operator's note on an excerpt in Butler's pack. */
+  noteButlerDraft(index: number, note: string | undefined): void;
   clearButlerDrafts(): void;
   consumeButlerDrafts(sent: SelectionActionDraft[]): void;
   clearButlerDraftNotice(): void;
@@ -411,6 +413,9 @@ export function WorkbenchDraftProvider({ children }: PropsWithChildren) {
   const removeButlerDraft = useCallback((index: number) => {
     setButlerContext((current) => ({ ...current, drafts: current.drafts.filter((_, position) => position !== index), notice: undefined }));
   }, []);
+  const noteButlerDraft = useCallback((index: number, note: string | undefined) => {
+    setButlerContext((current) => ({ ...current, drafts: current.drafts.map((draft, position) => position === index ? { ...draft, note: note?.trim() || undefined } : draft) }));
+  }, []);
   const clearButlerDrafts = useCallback(() => setButlerContext({ drafts: [] }), []);
   const consumeButlerDrafts = useCallback((sent: SelectionActionDraft[]) => {
     setButlerContext((current) => ({
@@ -481,6 +486,7 @@ export function WorkbenchDraftProvider({ children }: PropsWithChildren) {
     clearAssistantDrafts,
     clearAssistantDraftNotice,
     removeButlerDraft,
+    noteButlerDraft,
     clearButlerDrafts,
     consumeButlerDrafts,
     clearButlerDraftNotice,
@@ -494,6 +500,7 @@ export function WorkbenchDraftProvider({ children }: PropsWithChildren) {
     butlerDrafts,
     butlerDraftNotice,
     removeButlerDraft,
+    noteButlerDraft,
     clearButlerDrafts,
     consumeButlerDrafts,
     clearButlerDraftNotice,

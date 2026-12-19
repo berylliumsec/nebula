@@ -339,27 +339,14 @@ describe("asking about a chat while the open thread is answering", () => {
   };
   const mountOnThread = () => render(<MemoryRouter initialEntries={["/butler?thread=t1&chat=Install%20driver"]}><ButlerModePage /></MemoryRouter>);
 
-  it("starts as a new thread, then quotes into the thread once it settles", async () => {
-    serveThreads(["working", "idle"]);
+  it("quotes into the open thread and queues behind Butler's answer", async () => {
+    serveThreads(["working"]);
     mountOnThread();
-    const reply = await screen.findByRole("button", { name: "Reply in this thread" });
     await userEvent.click(await screen.findByRole("button", { name: "Ask Butler about this" }));
-    expect(screen.getByRole("button", { name: "New thread" })).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByText("Install driver", { selector: "span" })).toBeVisible();
-    await waitFor(() => expect(reply).toHaveAttribute("aria-pressed", "true"), { timeout: 8000 });
-    expect(screen.getByRole("button", { name: "New thread" })).toHaveAttribute("aria-pressed", "false");
-  }, 15_000);
-
-  it("keeps the operator's own choice of a new thread", async () => {
-    serveThreads(["working", "idle"]);
-    mountOnThread();
-    const reply = await screen.findByRole("button", { name: "Reply in this thread" });
-    await userEvent.click(await screen.findByRole("button", { name: "Ask Butler about this" }));
-    await userEvent.click(screen.getByRole("button", { name: "New thread" }));
-    await waitFor(() => expect(requestIfChanged.mock.calls.filter(([path]) => String(path).startsWith("butler/threads")).length).toBeGreaterThan(1), { timeout: 8000 });
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(reply).toHaveAttribute("aria-pressed", "false");
-    expect(screen.getByRole("button", { name: "New thread" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByText("Starts a new thread in")).toBeNull();
+    expect(screen.queryByRole("button", { name: "New thread" })).toBeNull();
+    expect(screen.getByRole("textbox", { name: "Message Butler" })).toHaveAttribute("placeholder", expect.stringContaining("Queue a reply"));
   }, 15_000);
 });
 
@@ -383,7 +370,7 @@ it("collects goals from several projects into one question, removes one, and cle
   expect(JSON.parse(sessionStorage.getItem("nebula.butler.askAbout.v1") ?? "[]").map((item: { sessionId: string }) => item.sessionId)).toEqual(["Install driver", "Fuzz parser"]);
 
   await user.click(within(tray).getByRole("button", { name: "Remove Install driver from the question" }));
-  expect(screen.getByRole("button", { name: "New thread" })).toBeVisible();
+  expect(screen.getByText("New thread in")).toBeVisible();
   expect(within(screen.getByRole("group", { name: "Goals in your question" })).getByText("About")).toBeVisible();
 
   await user.click(screen.getByRole("button", { name: "Added to question" }));
