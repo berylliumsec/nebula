@@ -678,7 +678,10 @@ class ButlerCapabilities:
         if background_case_id is not None:
             background_case = await store.get(ButlerRecoveryCase, background_case_id)
             supervisor_case = background_case.signal == "butler.global_periodic_check"
-            if background_case.signal == CLOSURE_REVIEW_SIGNAL:
+            # A goal blocked on Butler's independent review needs the review
+            # as much as a held completion does; without it the goal blocks
+            # again on the same item every time Butler resumes it.
+            if background_case.signal in {CLOSURE_REVIEW_SIGNAL, "goal.blocked"}:
                 closure_goal_session = background_case.source_session_id
         actor = background_case_id or operator_turn_id or "butler"
         if not observer and (background_case_id is None or supervisor_case):
@@ -2039,7 +2042,9 @@ def _closure_review_actions(
     """Independent review and must-do resolution, pinned to one goal chat.
 
     A ``goal.completion_review_requested`` case needs these to settle the
-    held completion. They stay off unless the operator's supervisor kill
+    held completion, and a ``goal.blocked`` case to give a goal the review it
+    blocked on. On a goal with no held completion the verdict is recorded and
+    its must-dos are sent to the goal; nothing completes it. They stay off unless the operator's supervisor kill
     switch is on, and each refuses any goal but the case's own.
     """
 

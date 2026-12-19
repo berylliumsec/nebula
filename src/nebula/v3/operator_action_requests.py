@@ -1506,6 +1506,39 @@ async def create_request(
     }
 
 
+async def _adopt_block(
+    store: NebulaStore, request_id: str, record: OperatorActionRecord
+) -> bool:
+    """Mark an already blocked goal as waiting on this request.
+
+    The goal's resume clears the mark, so it never outlives this block. A
+    goal held for closure review is left alone: a closed request must not
+    send its completion back.
+    """
+
+    assert record.goal_session_id
+    for _ in range(4):
+        goal = await _goal_of_session(store, record.goal_session_id)
+        if (
+            goal is None
+            or goal.status != ChatGoalStatus.BLOCKED
+            or goal.awaiting_completion_review
+        ):
+            return False
+        try:
+            await store.update(
+                ChatGoal,
+                goal.id,
+                {"metadata": {**goal.metadata, GOAL_METADATA_KEY: request_id}},
+                expected_revision=goal.revision,
+            )
+        except ConflictError:
+            # diagnostic-expected: the goal changed under the write; read again.
+            continue
+        return True
+    return False
+
+
 async def _block_goal(
     store: NebulaStore, work: Any, request_id: str, record: OperatorActionRecord
 ) -> str:
@@ -1515,6 +1548,11 @@ async def _block_goal(
     goal = await _goal_of_session(store, record.goal_session_id)
     if goal is None:
         return "goal_not_found"
+    if goal.status == ChatGoalStatus.BLOCKED:
+        # Already blocked, so it cannot be blocked on the request; without
+        # the recorded wait, closing the request would never resume it.
+        if await _adopt_block(store, request_id, record):
+            return "waiting"
     if goal.status != ChatGoalStatus.RUNNING:
         return f"goal_{goal.status.value}"
     if work is None or not hasattr(work, "goal_action"):
@@ -1971,7 +2009,12 @@ _CREATE_INPUT = {
         "block_goal": {
             "type": "boolean",
             "default": False,
-            "description": "Block the running goal on this request; it resumes when the request closes.",
+            "description": (
+                "The goal waits on this request and resumes when it closes: a "
+                "running goal is blocked on it, and a goal that is already "
+                "blocked is marked as waiting on it. Pass it whenever the goal "
+                "needs this action to continue."
+            ),
         },
         "approval": {
             "type": "boolean",
