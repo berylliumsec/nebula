@@ -1372,6 +1372,8 @@ async def test_claude_adapter_asks_the_cli_to_acknowledge_each_user_message(
     }
     # The connection then expects the echoes even before one arrives.
     assert opened[0]._cli_acknowledges is True
+    # Compact well before the model's full window (about 367k on 400k models).
+    assert captured["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "160000"
 
 
 pytestmark = pytest.mark.anyio

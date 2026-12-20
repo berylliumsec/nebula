@@ -705,6 +705,14 @@ unless the harness supplies authoritative limits. A harness subagent launched
 inside a provider turn likewise has its own context boundary; its full output
 does not automatically become a verbatim future conversation message.
 
+Claude Code compacts its own conversation, by default only near the model's
+full window (about 367k tokens on 400k models), so a long goal, subagent or
+Butler check re-sent up to that much on every request. Core starts each Claude
+harness turn with `CLAUDE_CODE_AUTO_COMPACT_WINDOW=160000`, so the CLI compacts
+within 160k tokens instead. In a replay of a day of prod usage that cut Claude
+input by about 40%. The Core host's `NEBULA_CLAUDE_AUTO_COMPACT_WINDOW`
+changes it (tokens, at least 100000; `0` leaves the CLI's own window).
+
 Cancellation, reconnection, and restart do not promote a summary over durable
 state. A provider turn with unresolved approval/callback or uncertain command
 outcome remains governed by its pending/recovery record; a new turn is blocked

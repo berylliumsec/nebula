@@ -2421,6 +2421,38 @@ def _harness_environment(
     return env
 
 
+# Claude Code compacts a conversation only near the model's full window
+# (about 367k tokens on the 400k models), so long goals, subagents and Butler
+# checks re-sent 150-370k tokens on every request. Compacting in a smaller
+# window cut a day of prod input by about 40% in replay. The Core host can
+# change it with NEBULA_CLAUDE_AUTO_COMPACT_WINDOW (tokens; 0 keeps the CLI's
+# own window).
+DEFAULT_CLAUDE_AUTO_COMPACT_WINDOW = 160_000
+# Claude Code refuses a window under 100k tokens.
+_MIN_CLAUDE_AUTO_COMPACT_WINDOW = 100_000
+
+
+def claude_auto_compact_window() -> int:
+    """The context window Claude Code compacts within, in tokens; 0 is its own."""
+
+    raw = os.environ.get("NEBULA_CLAUDE_AUTO_COMPACT_WINDOW", "").strip()
+    if not raw:
+        return DEFAULT_CLAUDE_AUTO_COMPACT_WINDOW
+    try:
+        value = int(raw)
+    except ValueError:
+        # diagnostic-expected: an unreadable override keeps the default.
+        return DEFAULT_CLAUDE_AUTO_COMPACT_WINDOW
+    if value <= 0:
+        return 0
+    return max(value, _MIN_CLAUDE_AUTO_COMPACT_WINDOW)
+
+
+def _claude_compaction_environment() -> dict[str, str]:
+    window = claude_auto_compact_window()
+    return {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": str(window)} if window else {}
+
+
 def _scrubbed_claude_environment(
     extra: Mapping[str, str] | None = None,
     *,
@@ -9826,7 +9858,9 @@ class ClaudeAgentSdkAdapter(HarnessAdapter):
             # hook still answers AskUserQuestion and denies disabled tools.
             "can_use_tool": None if unrestricted else can_use_tool,
             "hooks": hooks,
-            "env": _scrubbed_claude_environment(profile=request.profile),
+            "env": _scrubbed_claude_environment(
+                _claude_compaction_environment(), profile=request.profile
+            ),
             "include_partial_messages": True,
             "include_hook_events": True,
             # Echo each stdin message when a turn takes it, so steer guidance
