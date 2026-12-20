@@ -1274,3 +1274,18 @@ def test_recorded_approval_holds_whatever_the_goal_ran_on():
     # its exact model, keeps the approval.
     assert independent_review_approves(goal, moved.model, session=moved)[0] is True
     assert independent_review_approves(goal, "claude-sonnet-5")[0] is True
+
+
+def test_model_only_switch_guidance_keeps_the_stage_subagent_tier():
+    """A request to change only goals' main model also moved their bulk
+    subagents off the stage's cheaper tier, because the tool said to save
+    the subagent with every harness switch."""
+
+    from nebula.v3.control_assistant_work import _ALL_WORK_TOOLS
+
+    [description] = [
+        item[1] for item in _ALL_WORK_TOOLS if item[0] == "nebula.work.set_chat_settings"
+    ]
+    assert "leave the subagent fields out unless the operator named the subagents" in (
+        description
+    )
