@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ButlerBoardItem } from "../api/butlerBoard";
 import type { ChatGoal } from "../api/types";
+vi.mock("../diagnostics", () => ({ logCaughtDiagnostic: vi.fn() }));
 import { clearGoalPeekCache, GOAL_PEEK_DELAY_MS, GoalPeekPanel, goalBudgets, peekGoal, useGoalPeek } from "./ButlerGoalPeek";
 
 const item: ButlerBoardItem = {

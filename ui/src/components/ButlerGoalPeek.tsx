@@ -4,6 +4,7 @@ import type { ApiClient } from "../api/client";
 import type { ChatGoal } from "../api/types";
 import { boardElapsed, type ButlerBoardItem } from "../api/butlerBoard";
 import { activeSeconds } from "./ProviderGoalPanel";
+import { logCaughtDiagnostic } from "../diagnostics";
 import styles from "./ButlerGoalPeek.module.css";
 
 /** How long the pointer rests on a goal card before its details open. */
@@ -24,7 +25,10 @@ export function peekGoal(api: Pick<ApiClient, "getChatGoal">, item: Pick<ButlerB
   const goal = api.getChatGoal(item.sessionId);
   cache.delete(item.sessionId);
   cache.set(item.sessionId, { revision, goal });
-  goal.catch(() => { if (cache.get(item.sessionId)?.goal === goal) cache.delete(item.sessionId); });
+  goal.catch(() => {
+    // diagnostic-expected: only drops the failed read from the cache; the panel logs and shows the failure.
+    if (cache.get(item.sessionId)?.goal === goal) cache.delete(item.sessionId);
+  });
   while (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value as string);
   return goal;
 }
@@ -126,7 +130,9 @@ export function GoalPeekPanel({ api, item, clock, panel }: {
     let live = true;
     peekGoal(api, item).then(
       (goal) => { if (live) setState({ goal }); },
-      (caught: unknown) => { if (live) setState((current) => ({ goal: current.goal, error: caught instanceof Error ? caught.message : "Core could not read this goal." })); },
+      (caught: unknown) => {
+        void logCaughtDiagnostic("interface.butler_mode.goal_peek_failed", "Butler mode could not read a goal for its hover details.", caught, "butler_mode");
+        if (live) setState((current) => ({ goal: current.goal, error: caught instanceof Error ? caught.message : "Core could not read this goal." })); },
     );
     return () => { live = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- re-read only when the goal changes
