@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { SelectionActionsProvider } from "./SelectionActionsProvider";
@@ -376,6 +376,49 @@ describe("Add to Butler with a note", () => {
     fireEvent.click(screen.getByRole("button", { name: "Add to Butler…" }));
     fireEvent.click(screen.getByRole("button", { name: "Add" }));
     expect(onAddContext).toHaveBeenCalledWith(expect.objectContaining({ text: "excerpt", note: undefined }));
+  });
+  it("opens after an iPhone long-press selection, which sends no pointerup", () => {
+    vi.useFakeTimers();
+    try {
+      const onAddContext = vi.fn();
+      render(<SelectionActionsProvider onAsk={vi.fn()} onAddContext={onAddContext} resolveSource={toButler}><p>412 ms gap</p><textarea aria-label="Composer" defaultValue="Draft" /></SelectionActionsProvider>);
+      const text = screen.getByText("412 ms gap");
+      fireEvent.pointerDown(text, { pointerType: "touch" });
+      fireEvent.pointerCancel(text, { pointerType: "touch" });
+      selectNodeText(text.firstChild as Text, 0, 3);
+      fireEvent(document, new Event("selectionchange"));
+      // Dragging a handle keeps changing the selection; the actions wait for it to settle.
+      selectNodeText(text.firstChild as Text);
+      fireEvent(document, new Event("selectionchange"));
+      act(() => { vi.advanceTimersByTime(300); });
+      fireEvent.click(screen.getByRole("button", { name: "Add to Butler…" }));
+      fireEvent.click(screen.getByRole("button", { name: "Add" }));
+      expect(onAddContext).toHaveBeenCalledWith(expect.objectContaining({ text: "412 ms gap" }));
+      // A caret moving in a text box is typing, not a selection to act on.
+      const composer = screen.getByRole("textbox", { name: "Composer" }) as HTMLTextAreaElement;
+      fireEvent.pointerDown(composer, { pointerType: "touch" });
+      composer.focus();
+      composer.setSelectionRange(2, 2);
+      fireEvent(document, new Event("selectionchange"));
+      act(() => { vi.advanceTimersByTime(300); });
+      expect(screen.queryByRole("button", { name: "Add to Butler…" })).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("leaves a mouse selection to pointerup", () => {
+    vi.useFakeTimers();
+    try {
+      render(<SelectionActionsProvider onAsk={vi.fn()} onAddContext={vi.fn()} resolveSource={toButler}><p>excerpt</p></SelectionActionsProvider>);
+      const text = screen.getByText("excerpt");
+      fireEvent.pointerDown(text, { pointerType: "mouse" });
+      selectNodeText(text.firstChild as Text);
+      fireEvent(document, new Event("selectionchange"));
+      act(() => { vi.advanceTimersByTime(300); });
+      expect(screen.queryByRole("button", { name: "Add to Butler…" })).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
   it("Escape in the note box goes back to the menu", () => {
     render(<SelectionActionsProvider onAsk={vi.fn()} onAddContext={vi.fn()} resolveSource={toButler}><p>excerpt</p></SelectionActionsProvider>);

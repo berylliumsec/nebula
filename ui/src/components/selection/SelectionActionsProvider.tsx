@@ -33,6 +33,9 @@ interface SelectionActionsContextValue {
   dismissSelection(): void;
 }
 
+/** How long a touch selection must stay still before its actions open. */
+const TOUCH_SELECTION_SETTLE_MS = 250;
+
 const SelectionActionsContext = createContext<SelectionActionsContextValue | undefined>(undefined);
 
 export interface SelectionActionsProviderProps extends DomSelectionOptions {
@@ -116,18 +119,17 @@ export function SelectionActionsProvider({
   }, []);
 
   useEffect(() => {
-    const read = (event: Event) => {
-      if (event instanceof KeyboardEvent && event.key === "Escape") return;
-      if (popoverRef.current?.contains(event.target as Node | null)) return;
+    const readFrom = (target: EventTarget | null) => {
+      if (popoverRef.current?.contains(target as Node | null)) return;
       if (
-        event.target instanceof Element
-        && event.target.closest("[data-selection-actions-disabled]")
+        target instanceof Element
+        && target.closest("[data-selection-actions-disabled]")
       ) {
         setDraft(undefined);
         return;
       }
-      const next = isSelectableTextControl(event.target)
-        ? readTextControlSelection(event.target, domOptions)
+      const next = isSelectableTextControl(target)
+        ? readTextControlSelection(target, domOptions)
         : readDomSelection(document.getSelection(), domOptions);
       if (next) {
         // A new selection supersedes an earlier action's exit animation.
@@ -137,7 +139,30 @@ export function SelectionActionsProvider({
       }
       setDraft(next);
     };
+    const read = (event: Event) => {
+      if (event instanceof KeyboardEvent && event.key === "Escape") return;
+      readFrom(event.target);
+    };
+    // iOS hands a long-press selection to its own text interaction: the page
+    // gets pointercancel instead of pointerup, and dragging the handles sends
+    // no pointer events at all. After a touch, the selection itself opens the
+    // actions once the operator stops adjusting it.
+    let touched = false;
+    let settle: ReturnType<typeof setTimeout> | undefined;
+    const readTouchSelection = () => {
+      if (!touched) return;
+      clearTimeout(settle);
+      settle = setTimeout(() => {
+        const selection = document.getSelection();
+        const focused = document.activeElement;
+        // A text box's caret moves are typing, not a selection to act on.
+        if (!selection || selection.isCollapsed || isSelectableTextControl(focused) || (focused instanceof HTMLElement && focused.isContentEditable)) return;
+        const anchor = selection.anchorNode;
+        readFrom(anchor instanceof Element ? anchor : anchor?.parentElement ?? null);
+      }, TOUCH_SELECTION_SETTLE_MS);
+    };
     const dismissForPointer = (event: PointerEvent) => {
+      touched = event.pointerType === "touch" || event.pointerType === "pen";
       if (!popoverRef.current?.contains(event.target as Node | null)) setDraft(undefined);
     };
     const dismissForEscape = (event: KeyboardEvent) => {
@@ -150,6 +175,7 @@ export function SelectionActionsProvider({
     document.addEventListener("keyup", read, true);
     document.addEventListener("select", read, true);
     document.addEventListener("keydown", dismissForEscape, true);
+    document.addEventListener("selectionchange", readTouchSelection);
     // A resize (on a phone, often the software keyboard opening) only moves
     // the popover. While a text box has focus the document selection is its
     // caret, and WebKit drops every keystroke once that is cleared.
@@ -167,6 +193,8 @@ export function SelectionActionsProvider({
       document.removeEventListener("keyup", read, true);
       document.removeEventListener("select", read, true);
       document.removeEventListener("keydown", dismissForEscape, true);
+      document.removeEventListener("selectionchange", readTouchSelection);
+      clearTimeout(settle);
       globalThis.removeEventListener("resize", dismissForResize);
     };
   }, [closeActions, dismissSelection, domOptions]);

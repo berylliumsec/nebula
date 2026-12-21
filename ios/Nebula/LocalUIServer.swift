@@ -16,9 +16,16 @@ final class LocalUIServer {
     private var listener: NWListener?
     private var target: URL?
 
-    init?(bundle: Bundle = .main) {
-        guard let root = bundle.url(forResource: "WebUI", withExtension: nil),
-              FileManager.default.fileExists(atPath: root.appendingPathComponent("index.html").path) else { return nil }
+    /// Counts listeners opened; a state change from an older one is ignored.
+    private var generation = 0
+
+    convenience init?(bundle: Bundle = .main) {
+        guard let root = bundle.url(forResource: "WebUI", withExtension: nil) else { return nil }
+        self.init(root: root)
+    }
+
+    init?(root: URL) {
+        guard FileManager.default.fileExists(atPath: root.appendingPathComponent("index.html").path) else { return nil }
         self.root = root.standardizedFileURL
     }
 
@@ -34,36 +41,61 @@ final class LocalUIServer {
         return false
     }
 
-    /// Starts (or restarts after iOS suspended it) the listener; reports readiness on the main queue.
-    func start(_ completion: @escaping (Bool) -> Void) {
+    /// Starts the listener and reports readiness on the main queue. With
+    /// `restart`, a listener that still looks ready is replaced anyway: iOS
+    /// reclaims the listening socket of a suspended app, and its state can still
+    /// read `.ready` when the app comes back. Accepted connections are unaffected.
+    func start(restart: Bool = false, _ completion: @escaping (Bool) -> Void) {
         queue.async {
-            if self.listenerReady { DispatchQueue.main.async { completion(true) }; return }
-            self.listener?.cancel()
-            let parameters = NWParameters.tcp
-            parameters.acceptLocalOnly = true
-            parameters.allowLocalEndpointReuse = true
-            parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: Self.port)!)
-            guard let listener = try? NWListener(using: parameters) else {
-                DispatchQueue.main.async { completion(false) }
-                return
-            }
-            var reported = false
-            let report: (Bool) -> Void = { ready in
-                guard !reported else { return }
-                reported = true
-                DispatchQueue.main.async { completion(ready) }
-            }
-            listener.stateUpdateHandler = { state in
-                switch state {
-                case .ready: report(true)
-                case .failed, .cancelled: report(false)
-                default: break
-                }
-            }
-            listener.newConnectionHandler = { [weak self] connection in self?.accept(connection) }
-            self.listener = listener
-            listener.start(queue: self.queue)
+            if !restart, self.listenerReady { DispatchQueue.main.async { completion(true) }; return }
+            self.open(completion)
         }
+    }
+
+    /// Binds a new listener on the loopback port. A listener that was ready and
+    /// then fails or is closed (iOS reclaimed it) binds again by itself, so the
+    /// page's own retry reaches Core without the app having to notice.
+    private func open(_ completion: ((Bool) -> Void)?) {
+        generation += 1
+        let current = generation
+        listener?.stateUpdateHandler = nil
+        listener?.cancel()
+        listener = nil
+        let parameters = NWParameters.tcp
+        parameters.acceptLocalOnly = true
+        parameters.allowLocalEndpointReuse = true
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: Self.port)!)
+        guard let listener = try? NWListener(using: parameters) else {
+            if let completion { DispatchQueue.main.async { completion(false) } }
+            return
+        }
+        var reported = false
+        var wasReady = false
+        let report: (Bool) -> Void = { ready in
+            guard !reported else { return }
+            reported = true
+            if let completion { DispatchQueue.main.async { completion(ready) } }
+        }
+        listener.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .ready:
+                wasReady = true
+                report(true)
+            case .failed, .cancelled:
+                report(false)
+                guard let self, wasReady, current == self.generation else { return }
+                self.open(nil)
+            default: break
+            }
+        }
+        listener.newConnectionHandler = { [weak self] connection in self?.accept(connection) }
+        self.listener = listener
+        listener.start(queue: queue)
+    }
+
+    /// Closes the listening socket the way iOS does for a suspended app (checks only).
+    func dropListenerForChecks() {
+        queue.sync { listener?.cancel() }
     }
 
     // MARK: Connections
