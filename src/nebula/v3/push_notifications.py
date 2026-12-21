@@ -499,6 +499,12 @@ class ButlerPushDispatcher:
         settings = await read_settings(self.store)
         if missing_settings(settings) or not settings.enabled:
             return False
+        from .butler_night_mode import alerts_held
+
+        if await alerts_held(self.store):
+            # Night mode holds alerts: nothing is recorded as sent, so
+            # incidents still open at wake time alert then.
+            return True
         open_incidents = await self.store.find_entities(
             ButlerIncident, {"status": "open"}, bulk=True
         )

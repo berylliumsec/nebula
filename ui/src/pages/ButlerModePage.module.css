@@ -110,6 +110,25 @@
 
 .projectsLink:hover { background: var(--surface-hover); color: var(--text); }
 
+.nightToggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: var(--touch-target);
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-weight: var(--weight-medium);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.nightToggle:hover { background: var(--surface-hover); color: var(--text); }
+.nightToggle[data-asleep="true"] { border-color: var(--border); background: var(--surface-raised); color: var(--text); }
+
 .mode button:focus-visible,
 .mode a:focus-visible,
 .mode select:focus-visible,

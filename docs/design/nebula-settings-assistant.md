@@ -835,6 +835,23 @@ to"), and Butler can read and change the same choice with
 `butler-check-interval` PUT body with the current revision. A chosen chat that
 is deleted or archived falls back to the next default, and Settings shows the
 last fallback and its reason.
+Settings → Automation → Butler night mode tells Butler when the operator is
+asleep. It changes no work: goals, checks and the check interval keep running.
+While asleep, every Butler chat, harness chat, scheduled check and event turn
+carries a per-turn note (beside recalled memory, so instructions stay
+cache-stable) that the operator cannot answer until the wake time, that Butler
+must not wait on them, should keep work moving, record reversible choices,
+leave operator-only decisions pending and collect questions for one morning
+summary, plus the operator's optional night instructions. The operator sets a
+nightly window (start, end, IANA time zone), or uses Go to sleep now (asleep
+until the next end time) and I'm awake (inside the window, awake until it
+ends); the moon button in Butler mode's header does the same in one tap. With
+"Hold iPhone alerts until morning" the push dispatcher sends nothing while
+asleep; incidents still open at wake time alert then. Butler and the settings
+assistant discover `butler-night-mode`, read `GET /api/v1/butler/night-mode`,
+save with `PUT` and the current `expected_revision`, or switch with
+`POST /api/v1/butler/night-mode/toggle` `{state: "asleep" | "awake"}`; Core
+readback must confirm `status.asleep`.
 Settings → Automation → Goal models assigns the runtime goals run on by Work
 stage: one row per stage label the projects define, plus Any stage for goals
 whose stage has no row, goals without a stage, and new goals Butler starts.

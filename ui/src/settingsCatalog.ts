@@ -52,6 +52,15 @@ export const settingCatalog: SettingCatalogEntry[] = [
     keywords: ["butler", "check", "interval", "frequency", "schedule", "scheduled", "5 minutes", "five minutes", "idle projects", "periodic", "check goal", "goal mode", "no overlap", "check summary", "summary chat", "main butler chat", "no change"],
   },
   {
+    id: "settings.butler-night-mode",
+    label: "Butler night mode",
+    description: "Tell Butler when you are asleep: a nightly schedule in your time zone, Go to sleep now / I'm awake (also the moon in Butler mode's header), optional instructions for the night, and holding iPhone alerts until morning; work keeps running and Butler stops waiting on you",
+    category: "Automation",
+    scope: "Workspace",
+    target: "butler-night-mode-settings",
+    keywords: ["butler", "night mode", "night", "sleep", "sleeping", "asleep", "going to bed", "bedtime", "away", "do not disturb", "quiet hours", "overnight", "morning", "wake", "awake", "can't respond", "hold alerts", "iphone alerts", "push", "time zone", "schedule"],
+  },
+  {
     id: "settings.butler-goal-models",
     label: "Butler goal models by Work stage",
     description: "Choose the provider or harness models, in order of preference, plus effort and rate-limit fallback, that goals may run on at each Work stage; Butler moves goals between a stage's models by quota, applies changes at its next check-in, and goals switch after their running turn; Pin (here, on a Butler board card, in the selection bar, in a goal chat's Assistant settings, or by asking Butler) keeps a goal on its model so Butler's quota moves leave it alone; each row has bulk and deep subagent tiers (the main agent sends sweeps and command runs to bulk and proofs, root-causing and reviews to deep), and the bulk check-in tells Butler when a bulk subagent makes many tool calls without reporting, without stopping it",

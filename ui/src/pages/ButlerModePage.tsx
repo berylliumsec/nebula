@@ -16,6 +16,7 @@ import { activityFromEvent, activityFromPendingTurn, type ThreadActivity } from 
 import { startVisiblePoll } from "../api/visiblePoll";
 import { useConfirmation } from "../components/DialogSystem";
 import { logCaughtDiagnostic } from "../diagnostics";
+import { ButlerNightToggle } from "../components/ButlerNightToggle";
 import { listButlerCheckInsIfChanged, type ButlerCheckIn } from "../api/butlerCheckIns";
 import { ShellPushSettings } from "../components/ShellPushNotifications";
 import { isNebulaShell, useCompactLayout } from "../hooks/useCompactLayout";
@@ -2361,6 +2362,7 @@ export function ButlerModePage() {
         <span><i className={styles.dot} data-state="working" aria-hidden="true" />{states.working} working</span>
         {states.failed > 0 && <span><i className={styles.dot} data-state="failed" aria-hidden="true" />{states.failed} failed</span>}
       </div>}
+      {api && <ButlerNightToggle api={api} compact={compact} className={styles.nightToggle} />}
       {!compact && !nativeShell && <Link className={styles.projectsLink} to="/projects" title="Every project's stages and work"><Columns3 size={15} aria-hidden="true" />All projects</Link>}
       {bridge && <button type="button" className={styles.iconButton} aria-label="Start Butler Voice" title="Start Butler Voice" disabled={!bridge.voiceAvailable} onClick={bridge.startVoice}><MicrophoneIcon size={17} /></button>}
       {!nativeShell && <button type="button" className={styles.iconButton} aria-label="Exit Butler mode" title="Exit Butler mode (Esc)" onClick={exit}><X size={17} aria-hidden="true" /></button>}

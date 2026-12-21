@@ -27,6 +27,7 @@ import { ButlerInstructionsSettings } from "../components/ButlerInstructionsSett
 import { ButlerGoalModelsSettings } from "../components/ButlerGoalModelsSettings";
 import { ButlerReviewerSettings } from "../components/ButlerReviewerSettings";
 import { ButlerCheckIntervalSettings } from "../components/ButlerCheckIntervalSettings";
+import { ButlerNightModeSettings } from "../components/ButlerNightModeSettings";
 import {HostPressureSettings} from "../components/HostPressureSettings";
 import { HostCpuBudgetSettings } from "../components/HostCpuBudgetSettings";
 import { MemoryBudgetSettings } from "../components/MemoryBudgetSettings";
@@ -1007,6 +1008,7 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
       </SettingsGroup>
       <SettingsGroup id="automation-settings" title="Automation" summary="Harnesses, follow-up, and isolated runtimes" open={openAdvancedGroup === "automation-settings"} onOpen={openSettingsGroup} hidden={embedded && embeddedAdvancedGroup !== "automation-settings"}>
       <ButlerCheckIntervalSettings api={api} previewMode={previewMode} />
+      <ButlerNightModeSettings api={api} previewMode={previewMode} />
       <ButlerInstructionsSettings api={api} previewMode={previewMode} openEditorOnLoad={embeddedTarget === "butler-instructions-settings"} />
       <ButlerGoalModelsSettings api={api} previewMode={previewMode} />
       <ButlerReviewerSettings api={api} previewMode={previewMode} />

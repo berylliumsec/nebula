@@ -510,3 +510,23 @@ def test_product_help_explains_butler_push_notifications(monkeypatch):
         assert any(expected in str(item.get("source", "")) for item in results), (
             question
         )
+
+
+async def test_night_mode_holds_alerts_until_wake_time(tmp_path):
+    from nebula.v3.butler_night_mode import set_asleep
+
+    store = NebulaStore(tmp_path / "core.db")
+    project = await store.create(Engagement(name="Research Lab"))
+    await _phone(store, await _paired(store))
+    sender = RecordingSender()
+    dispatcher = await _ready(store, sender)
+
+    await set_asleep(store, "asleep")
+    await _incident(store, project, "overnight")
+    assert await dispatcher.run_pass()
+    assert sender.sent == []
+
+    # Still open at wake time: it alerts then.
+    await set_asleep(store, "awake")
+    await dispatcher.run_pass()
+    assert len(sender.sent) == 1
