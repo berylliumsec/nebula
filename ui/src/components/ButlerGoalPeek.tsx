@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type FocusEvent, type PointerEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type FocusEvent, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { ApiClient } from "../api/client";
 import type { ChatGoal } from "../api/types";
@@ -58,9 +58,12 @@ export function useGoalPeek(enabled: boolean) {
     const key = (event: KeyboardEvent) => { if (event.key === "Escape") hide(); };
     document.addEventListener("keydown", key);
     window.addEventListener("resize", hide);
-    document.addEventListener("scroll", hide, true);
-    return () => { document.removeEventListener("keydown", key); window.removeEventListener("resize", hide); document.removeEventListener("scroll", hide, true); };
-  }, [open, hide]);
+    // The page scrolling moves the card away; the panel scrolling its own text keeps it open.
+    const scroll = (event: Event) => { if (!(event.target instanceof Node && document.getElementById(id)?.contains(event.target))) hide(); };
+    document.addEventListener("scroll", scroll, true);
+    return () => { document.removeEventListener("keydown", key); window.removeEventListener("resize", hide); document.removeEventListener("scroll", scroll, true); };
+  }, [open, hide, id]);
+  const inPanel = (node: EventTarget | null) => node instanceof Node && Boolean(document.getElementById(id)?.contains(node));
   const anchorProps = {
     "aria-describedby": open ? id : undefined,
     onPointerEnter: (event: PointerEvent<HTMLElement>) => {
@@ -77,9 +80,18 @@ export function useGoalPeek(enabled: boolean) {
       clear();
       setOpen(true);
     },
-    onBlur: hide,
+    onBlur: (event: FocusEvent<HTMLElement>) => { if (!inPanel(event.relatedTarget)) hide(); },
+    // Keyboard users scroll a long goal from the card: Page Down / Page Up.
+    onKeyDown: (event: ReactKeyboardEvent<HTMLElement>) => {
+      if (!open || (event.key !== "PageDown" && event.key !== "PageUp")) return;
+      const panel = document.getElementById(id);
+      if (!panel) return;
+      event.preventDefault();
+      panel.scrollBy({ top: (event.key === "PageDown" ? 1 : -1) * panel.clientHeight * 0.8 });
+    },
   };
-  const panelProps = { id, anchor, onPointerEnter: clear, onPointerLeave: scheduleHide };
+  // Focus can move into the panel (a click to select text); leaving both closes it.
+  const panelProps = { id, anchor, onPointerEnter: clear, onPointerLeave: scheduleHide, onBlur: (event: FocusEvent<HTMLElement>) => { if (!inPanel(event.relatedTarget) && event.relatedTarget !== anchor.current) hide(); } };
   return { open: open && enabled, anchorProps, panelProps };
 }
 
@@ -116,24 +128,10 @@ function Section({ label, children }: { label: string; children: ReactNode }) {
   return <section className={styles.section}><h3 className={styles.label}>{label}</h3>{children}</section>;
 }
 
-/** Shown criteria before "+N more"; the brief has the rest. */
-export const PEEK_CRITERIA = 4;
-
-/**
- * Long goal text keeps its paragraphs and line breaks, cut to ``lines`` with
- * a fade when it runs longer; the card's brief shows all of it.
- */
-function Prose({ text, lines, tone }: { text: string; lines: number; tone?: "muted" }) {
-  const box = useRef<HTMLDivElement>(null);
-  const [cut, setCut] = useState(false);
-  useLayoutEffect(() => {
-    const node = box.current;
-    if (node) setCut(node.scrollHeight > node.clientHeight + 1);
-  }, [text, lines]);
+/** Goal text keeps its paragraphs and line breaks; the panel scrolls to show all of it. */
+function Prose({ text, tone }: { text: string; tone?: "muted" }) {
   const paragraphs = text.trim().split(/\n\s*\n/).map((part) => part.trim()).filter(Boolean);
-  return <div ref={box} className={styles.prose} data-tone={tone} data-cut={cut ? "true" : undefined} style={{ maxHeight: `calc(${lines} * 1.5em)` }}>
-    {paragraphs.map((part, index) => <p key={index}>{part}</p>)}
-  </div>;
+  return <div className={styles.prose} data-tone={tone}>{paragraphs.map((part, index) => <p key={index}>{part}</p>)}</div>;
 }
 
 /** The goal's details, shown beside its board card. */
@@ -181,18 +179,17 @@ export function GoalPeekPanel({ api, item, clock, panel }: {
   const waiting = goal?.executionWaiting?.detail;
   const finished = goal && (goal.status === "completed" || goal.status === "cancelled");
   const updated = boardElapsed(item.updatedAt, clock);
-  return createPortal(<div ref={box} id={panel.id} role="tooltip" className={styles.panel} data-testid="goal-peek" onPointerEnter={panel.onPointerEnter} onPointerLeave={panel.onPointerLeave}>
-    {blocked && <div className={styles.alert}><strong>Blocked</strong><Prose text={blocked} lines={4} /></div>}
-    {!blocked && waiting && <div className={styles.alert}><strong>Waiting</strong><Prose text={waiting} lines={3} /></div>}
+  return createPortal(<div ref={box} id={panel.id} role="tooltip" tabIndex={0} className={styles.panel} data-testid="goal-peek" onPointerEnter={panel.onPointerEnter} onPointerLeave={panel.onPointerLeave} onBlur={panel.onBlur}>
+    {blocked && <div className={styles.alert}><strong>Blocked</strong><Prose text={blocked} /></div>}
+    {!blocked && waiting && <div className={styles.alert}><strong>Waiting</strong><Prose text={waiting} /></div>}
     {goal?.completionProposal && <div className={styles.alert}><strong>Completion waiting for review</strong></div>}
-    <Section label="Goal"><Prose text={goal?.objective ?? item.goal?.objective ?? ""} lines={8} /></Section>
-    {finished && goal.completionSummary && <Section label={goal.status === "completed" ? "Completed" : "Cancelled"}><Prose text={goal.completionSummary} lines={6} tone="muted" /></Section>}
+    <Section label="Goal"><Prose text={goal?.objective ?? item.goal?.objective ?? ""} /></Section>
+    {finished && goal.completionSummary && <Section label={goal.status === "completed" ? "Completed" : "Cancelled"}><Prose text={goal.completionSummary} tone="muted" /></Section>}
     {!finished && plan.length > 0 && <Section label={step === undefined ? "Plan" : `Plan · step ${step + 1} of ${plan.length}`}>
-      <ol className={styles.plan}>{plan.map((entry, index) => <li key={index} data-step={step === undefined ? undefined : index < step ? "done" : index === step ? "current" : undefined} aria-current={index === step ? "step" : undefined}><span className={styles.clip}>{entry}</span></li>)}</ol>
+      <ol className={styles.plan}>{plan.map((entry, index) => <li key={index} data-step={step === undefined ? undefined : index < step ? "done" : index === step ? "current" : undefined} aria-current={index === step ? "step" : undefined}>{entry}</li>)}</ol>
     </Section>}
     {goal && goal.completionCriteria.length > 0 && <Section label={`Done when · ${goal.completionCriteria.length}`}>
-      <ul className={styles.criteria}>{goal.completionCriteria.slice(0, PEEK_CRITERIA).map((entry, index) => <li key={index}><span className={styles.clip}>{entry}</span></li>)}</ul>
-      {goal.completionCriteria.length > PEEK_CRITERIA && <p className={styles.more}>+{goal.completionCriteria.length - PEEK_CRITERIA} more in the brief</p>}
+      <ul className={styles.criteria}>{goal.completionCriteria.map((entry, index) => <li key={index}>{entry}</li>)}</ul>
     </Section>}
     {budgets.length > 0 && <div className={styles.budgets}>{budgets.map((row) => {
       const ratio = Math.min(1, row.limit ? row.used / row.limit : 0);
@@ -202,7 +199,7 @@ export function GoalPeekPanel({ api, item, clock, panel }: {
         <span>{row.text}</span>
       </div>;
     })}</div>}
-    {note && <Section label={`Latest guidance · ${note.author}${boardElapsed(note.createdAt, clock) ? `, ${boardElapsed(note.createdAt, clock)} ago` : ""}`}><Prose text={note.text} lines={5} tone="muted" /></Section>}
+    {note && <Section label={`Latest guidance · ${note.author}${boardElapsed(note.createdAt, clock) ? `, ${boardElapsed(note.createdAt, clock)} ago` : ""}`}><Prose text={note.text} tone="muted" /></Section>}
     {!goal && !state.error && <p className={styles.muted}>Reading the goal…</p>}
     {state.error && <p className={styles.error}>{state.error}</p>}
     {goal && <div className={styles.foot}>

@@ -1941,17 +1941,15 @@ test("Butler goal card hover shows the goal's plan, criteria and budget on produ
       const panel = page.getByRole("tooltip").filter({hasText: "Done when"});
       await expect(panel).toBeVisible();
       await expect(summary).toHaveAttribute("aria-describedby", await panel.getAttribute("id") ?? "");
-      // Paragraphs stay apart; the long objective is cut with a fade, criteria past four are counted.
-      const prose = panel.locator("section").first().locator("div[data-cut]");
-      await expect(prose.locator("p")).toHaveCount(4);
-      await expect(prose).toHaveAttribute("data-cut", "true");
-      await expect(prose.locator("p").first()).toHaveText(paragraph);
+      // Paragraphs stay apart, nothing is cut, and every criterion is listed.
+      const prose = panel.locator("section").first().locator("p");
+      await expect(prose).toHaveCount(4);
+      await expect(prose.first()).toHaveText(paragraph);
       await expect(panel.getByRole("heading", {name: "Done when · 6"})).toBeVisible();
-      await expect(panel.locator("ul > li")).toHaveCount(4);
-      await expect(panel).toContainText("+2 more in the brief");
+      await expect(panel.locator("ul > li")).toHaveCount(6);
       await expect(panel.locator('[aria-current="step"]')).toHaveText(plan[1]);
       await expect(panel).toContainText("Plan · step 2 of 3");
-      for (const entry of completion_criteria.slice(0, 4)) await expect(panel).toContainText(entry);
+      for (const entry of completion_criteria) await expect(panel).toContainText(entry);
       await expect(panel).toContainText("0 / 500k");
       // Beside the card, inside the viewport, without covering the card.
       const viewport = page.viewportSize()!;
@@ -1972,8 +1970,16 @@ test("Butler goal card hover shows the goal's plan, criteria and budget on produ
       const screenshot = testInfo.outputPath("goal-hover.png");
       await page.screenshot({path: screenshot});
       await testInfo.attach("goal-hover", {path: screenshot, contentType: "image/png"});
-      // The pointer can move onto the panel; leaving both closes it, and Escape closes it too.
+      // The pointer can move onto the panel and scroll the whole goal; leaving both closes it, and Escape closes it too.
       await panel.hover();
+      await expect(panel).toBeVisible();
+      expect(await panel.evaluate(node => node.scrollHeight > node.clientHeight)).toBe(true);
+      await page.mouse.wheel(0, 2_000);
+      await expect.poll(() => panel.evaluate(node => Math.ceil(node.scrollTop + node.clientHeight) >= node.scrollHeight)).toBe(true);
+      await expect(panel).toBeVisible();
+      await expect(panel.getByText("Updated", {exact: false})).toBeInViewport();
+      // A click inside (to select text) keeps it open.
+      await panel.getByRole("heading", {name: "Done when · 6"}).click();
       await expect(panel).toBeVisible();
       await page.mouse.move(2, viewport.height - 2);
       await expect(panel).toBeHidden();
@@ -1981,6 +1987,9 @@ test("Butler goal card hover shows the goal's plan, criteria and budget on produ
       await page.keyboard.press("Shift+Tab");
       await page.keyboard.press("Tab");
       await expect(panel).toBeVisible();
+      await panel.evaluate(node => { node.scrollTop = 0; });
+      await page.keyboard.press("PageDown");
+      await expect.poll(() => panel.evaluate(node => node.scrollTop)).toBeGreaterThan(0);
       await page.keyboard.press("Escape");
       await expect(panel).toBeHidden();
     } finally {
