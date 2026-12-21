@@ -99,3 +99,29 @@ it("lists the plan without a current step until the agent names one", async () =
   expect(await screen.findByText("Plan")).toBeInTheDocument();
   expect(screen.getByRole("tooltip").querySelector("[aria-current]")).toBeNull();
 });
+
+it("stays open while its own text scrolls and closes when the page scrolls", async () => {
+  const api = { getChatGoal: vi.fn(async () => goal()) };
+  render(<Card api={api} />);
+  const button = screen.getByRole("button");
+  vi.spyOn(button, "matches").mockReturnValue(true);
+  fireEvent.focus(button);
+  const panel = screen.getByRole("tooltip");
+  fireEvent.scroll(panel);
+  expect(screen.getByRole("tooltip")).toBeInTheDocument();
+  fireEvent.scroll(document);
+  expect(screen.queryByRole("tooltip")).toBeNull();
+});
+
+it("stays open when focus moves into the panel and closes when it leaves both", () => {
+  const api = { getChatGoal: vi.fn(async () => goal()) };
+  render(<><Card api={api} /><button type="button">Elsewhere</button></>);
+  const button = screen.getByRole("button", { name: "Triage" });
+  vi.spyOn(button, "matches").mockReturnValue(true);
+  fireEvent.focus(button);
+  const panel = screen.getByRole("tooltip");
+  fireEvent.blur(button, { relatedTarget: panel });
+  expect(screen.getByRole("tooltip")).toBeInTheDocument();
+  fireEvent.blur(panel, { relatedTarget: screen.getByRole("button", { name: "Elsewhere" }) });
+  expect(screen.queryByRole("tooltip")).toBeNull();
+});

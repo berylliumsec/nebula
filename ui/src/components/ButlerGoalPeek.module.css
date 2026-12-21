@@ -6,8 +6,10 @@
   display: flex;
   flex-direction: column;
   width: min(440px, calc(100vw - 16px));
-  max-height: calc(100vh - 16px);
+  /* Long goals scroll inside the panel; the board behind it stays put. */
+  max-height: min(640px, calc(100vh - 16px));
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 4px 18px;
   border: 1px solid var(--border);
   border-radius: var(--radius-panel);
@@ -40,24 +42,17 @@
   text-transform: uppercase;
 }
 
-/* Goal text keeps its paragraphs and line breaks; past its height it fades out. */
+/* Goal text keeps its paragraphs and line breaks. */
 .prose {
-  position: relative;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  overflow: hidden;
   overflow-wrap: anywhere;
   white-space: pre-line;
 }
 
 .prose p { margin: 0; }
 .prose[data-tone="muted"] { color: var(--muted-strong); }
-
-.prose[data-cut="true"] {
-  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 2.5em), transparent);
-  mask-image: linear-gradient(to bottom, #000 calc(100% - 2.5em), transparent);
-}
 
 .plan, .criteria {
   display: flex;
@@ -73,16 +68,6 @@
 .plan li[data-step="done"] { text-decoration: line-through; }
 .plan li[data-step="current"] { color: var(--text); font-weight: var(--weight-medium); }
 .plan li[data-step="current"]::marker { color: var(--blue); }
-
-/* One criterion or plan entry is at most three lines. */
-.clip {
-  display: -webkit-box;
-  overflow: hidden;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 3;
-}
-
-.more { margin: 0; color: var(--muted); font-size: var(--type-meta); }
 
 .alert {
   display: flex;
