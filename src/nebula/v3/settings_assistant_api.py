@@ -42,7 +42,7 @@ _GLOBAL_SETTINGS = re.compile(
     r"^/api/v1/(?:"
     r"providers|provider-catalog|harnesses|mcp-servers|ssh-environments|"
     r"runner-profiles|vpn-profiles|operator-profiles|credentials/(?:vault|[A-Za-z0-9_.~:-]+/status)|saved-credentials|skills|"
-    r"integrations|automation/runtime|diagnostics/(?:settings|performance)|voice/settings|butler/(?:instructions|check-interval|goal-models|reviewer-models)|"
+    r"integrations|automation/runtime|diagnostics/(?:settings|performance)|voice/settings|butler/(?:instructions|check-interval|goal-models|reviewer-models|night-mode(?:/toggle)?)|"
     r"hooks|project-instructions|runtime-usage|host-load|host-pressure|host-cpu-budget|memory-budgets|setup|release"
     r")(?:/[A-Za-z0-9_.~%:-]+)*$"
 )
@@ -585,6 +585,8 @@ def _action_readback(method: str, path: str) -> str | None:
             return "/api/v1/setup/status"
         if path == "/api/v1/automation/runtime/prepare":
             return "/api/v1/automation/runtime"
+        if path == "/api/v1/butler/night-mode/toggle":
+            return "/api/v1/butler/night-mode"
         profile = re.fullmatch(
             r"(/api/v1/(?:providers|harnesses)/[^/]+)/(?:health|capabilities/verify)",
             path,
@@ -1069,6 +1071,19 @@ async def execute_settings_api(
                 state="core_settings_saved",
                 client_action={
                     "kind": "butler_interval_refresh",
+                    "project_id": project_id,
+                },
+            )
+        if (
+            selected != "GET"
+            and observed is not None
+            and candidate
+            in {"/api/v1/butler/night-mode", "/api/v1/butler/night-mode/toggle"}
+        ):
+            outcome.update(
+                state="core_settings_saved",
+                client_action={
+                    "kind": "butler_night_mode_refresh",
                     "project_id": project_id,
                 },
             )

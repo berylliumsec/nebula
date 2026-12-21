@@ -8045,6 +8045,20 @@ class ChatService:
         if request._butler_recovery_instructions:
             instructions = request._butler_recovery_instructions
             butler_recall = ""
+        if (
+            request.control_assistant
+            or request._butler_recovery_case_id
+            or (session and session.metadata.get("control_assistant") is True)
+        ):
+            from .butler_night_mode import night_note
+
+            # Per turn, beside recalled memory: it flips at the night's edges
+            # and must not change the instructions' bytes.
+            sleeping = await night_note(self.store)
+            if sleeping:
+                butler_recall = "\n\n".join(
+                    item for item in (butler_recall, sleeping) if item
+                )
         if request._butler_recovery_case_id:
             work_enabled = False
             work_roster_enabled = False

@@ -1,0 +1,140 @@
+import {useEffect, useMemo, useState, type FormEvent} from "react";
+import type {ApiClient} from "../api/client";
+import {BUTLER_NIGHT_MODE_CHANGED_EVENT, deviceTimeZone, getButlerNightMode, nightClock, saveButlerNightMode, setButlerAsleep, type ButlerNightMode, type ButlerNightModeDraft} from "../api/butlerNightMode";
+import {logCaughtDiagnostic} from "../diagnostics/logger";
+import {announceSettingsSaved} from "./SettingsSaveFeedback";
+
+function draftOf(value: ButlerNightMode): ButlerNightModeDraft {
+  const {schedule_enabled, start, end, timezone, hold_alerts, instructions} = value;
+  return {schedule_enabled, start, end, timezone, hold_alerts, instructions};
+}
+
+function zones(current: string): string[] {
+  const supported = (Intl as unknown as {supportedValuesOf?: (key: string) => string[]}).supportedValuesOf?.("timeZone") ?? [];
+  return Array.from(new Set([current, deviceTimeZone(), "UTC", ...supported]));
+}
+
+/** Settings → Automation → Butler night mode. */
+export function ButlerNightModeSettings({api, previewMode = false}: {api?: ApiClient; previewMode?: boolean}) {
+  const [saved, setSaved] = useState<ButlerNightMode>();
+  const [draft, setDraft] = useState<ButlerNightModeDraft>();
+  const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState<"save" | "toggle">();
+  const [error, setError] = useState<string>();
+  const [notice, setNotice] = useState<string>();
+  const [refreshKey, setRefreshKey] = useState(0);
+
+  useEffect(() => {
+    if (!api || previewMode) return;
+    const controller = new AbortController();
+    setLoading(true);
+    void getButlerNightMode(api, controller.signal)
+      .then((next) => {
+        if (controller.signal.aborted) return;
+        setSaved(next);
+        // A first save defaults to this device's time zone.
+        setDraft({...draftOf(next), timezone: next.revision === 0 ? deviceTimeZone() : next.timezone});
+        setError(undefined);
+      })
+      .catch((caught) => {
+        if (controller.signal.aborted) return;
+        void logCaughtDiagnostic("interface.butler_night_mode.load_failed", "Butler night mode could not be loaded.", caught, "butler");
+        setError(caught instanceof Error ? caught.message : "Could not load Butler night mode.");
+      })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [api, previewMode, refreshKey]);
+
+  useEffect(() => {
+    const refresh = () => setRefreshKey((current) => current + 1);
+    window.addEventListener(BUTLER_NIGHT_MODE_CHANGED_EVENT, refresh);
+    return () => window.removeEventListener(BUTLER_NIGHT_MODE_CHANGED_EVENT, refresh);
+  }, []);
+
+  const zoneOptions = useMemo(() => zones(draft?.timezone ?? "UTC"), [draft?.timezone]);
+  const dirty = !!saved && !!draft && JSON.stringify(draftOf(saved)) !== JSON.stringify(draft);
+  const valid = !!draft && draft.start !== draft.end;
+  const disabled = !api || previewMode || loading || !!busy;
+  const update = (change: Partial<ButlerNightModeDraft>) => setDraft((current) => current && {...current, ...change});
+
+  const save = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!api || !saved || !draft || !dirty || !valid) return;
+    setBusy("save");
+    setError(undefined);
+    setNotice(undefined);
+    try {
+      await saveButlerNightMode(api, draft, saved.revision);
+      const observed = await getButlerNightMode(api);
+      if (JSON.stringify(draftOf(observed)) !== JSON.stringify({...draft, instructions: draft.instructions.trim()})) {
+        throw new Error("Core did not confirm night mode. Reload before editing again.");
+      }
+      setSaved(observed);
+      setDraft(draftOf(observed));
+      announceSettingsSaved("Butler night mode saved on Core.");
+      setNotice(observed.schedule_enabled ? `Saved. Night runs ${observed.start}–${observed.end} (${observed.timezone}).` : "Saved. No sleep schedule; use Go to sleep now.");
+    } catch (caught) {
+      void logCaughtDiagnostic("interface.butler_night_mode.save_failed", "Butler night mode could not be confirmed on Core.", caught, "butler");
+      const message = caught instanceof Error ? caught.message : "Could not save night mode.";
+      setError(message.includes("changed") || message.includes("409") ? "Night mode changed elsewhere. Reload before saving." : message);
+    } finally {
+      setBusy(undefined);
+    }
+  };
+
+  const toggle = async (state: "asleep" | "awake") => {
+    if (!api) return;
+    setBusy("toggle");
+    setError(undefined);
+    setNotice(undefined);
+    try {
+      // Before the first save, sleep by this device's clock, not Core's UTC default.
+      if (state === "asleep" && saved?.revision === 0 && draft && valid) await saveButlerNightMode(api, draft, 0);
+      const observed = await setButlerAsleep(api, state);
+      if (observed.status.asleep !== (state === "asleep")) throw new Error("Core did not confirm the change. Reload and try again.");
+      setSaved(observed);
+    } catch (caught) {
+      void logCaughtDiagnostic("interface.butler_night_mode.toggle_failed", "Butler night mode could not be switched.", caught, "butler");
+      setError(caught instanceof Error ? caught.message : "Could not switch night mode.");
+    } finally {
+      setBusy(undefined);
+    }
+  };
+
+  const status = saved?.status;
+  return <section className="settings-section" id="butler-night-mode-settings" aria-labelledby="butler-night-mode-title">
+    <div className="section-heading"><div><h2 id="butler-night-mode-title">Butler night mode</h2><p>While you sleep, Butler keeps working without waiting on you, and saves questions for the morning</p></div></div>
+    {status && saved && <p role="status" className="butler-night-status" data-asleep={status.asleep}>
+      {status.asleep
+        ? <>{`Asleep until ${nightClock(status.until, saved.timezone)} (${saved.timezone}) · ${status.source === "manual" ? "by hand" : "scheduled"}`}{" "}
+          <button className="button secondary" type="button" disabled={disabled} onClick={() => void toggle("awake")}>{busy === "toggle" ? "Waking…" : "I'm awake"}</button></>
+        : <>{status.next_start ? `Awake. Next night starts ${nightClock(status.next_start, saved.timezone)}.` : "Awake."}{" "}
+          <button className="button secondary" type="button" disabled={disabled} onClick={() => void toggle("asleep")}>{busy === "toggle" ? "Saving…" : "Go to sleep now"}</button></>}
+    </p>}
+    {draft && <form onSubmit={(event) => void save(event)}>
+      <p><label><input type="checkbox" checked={draft.schedule_enabled} disabled={disabled} onChange={(event) => update({schedule_enabled: event.target.checked})} /> Sleep on a schedule</label></p>
+      <p>
+        <label htmlFor="butler-night-start">From</label>{" "}
+        <input id="butler-night-start" type="time" value={draft.start} disabled={disabled} onChange={(event) => update({start: event.target.value})} style={{minHeight: 44}} />{" "}
+        <label htmlFor="butler-night-end">to</label>{" "}
+        <input id="butler-night-end" type="time" value={draft.end} disabled={disabled} onChange={(event) => update({end: event.target.value})} style={{minHeight: 44}} />{" "}
+        <select aria-label="Time zone" value={draft.timezone} disabled={disabled} onChange={(event) => update({timezone: event.target.value})} style={{minHeight: 44, maxWidth: "100%"}}>
+          {zoneOptions.map((zone) => <option key={zone} value={zone}>{zone === deviceTimeZone() ? `${zone} (this device)` : zone}</option>)}
+        </select>
+      </p>
+      <p><label><input type="checkbox" checked={draft.hold_alerts} disabled={disabled} onChange={(event) => update({hold_alerts: event.target.checked})} /> Hold iPhone alerts until morning</label></p>
+      <label htmlFor="butler-night-instructions">Instructions for Butler while you sleep (optional)</label>
+      <textarea id="butler-night-instructions" rows={3} maxLength={2000} value={draft.instructions} disabled={disabled} placeholder="For example: keep high-priority goals moving; don't start new projects." onChange={(event) => update({instructions: event.target.value})} style={{width: "100%"}} />
+      <p>
+        <button className="button primary" type="submit" disabled={disabled || !dirty || !valid}>{busy === "save" ? "Saving…" : "Save night mode"}</button>{" "}
+        <button className="button quiet" type="button" disabled={disabled} onClick={() => setRefreshKey((current) => current + 1)}>Reload</button>
+      </p>
+      <p>Alerts that open overnight and are still open at wake time arrive together in the morning. "Go to sleep now" lasts until the next {draft.end}.</p>
+    </form>}
+    {previewMode && <p role="status">Connect to Core to change night mode.</p>}
+    {loading && !saved && <p role="status">Loading night mode…</p>}
+    {!valid && draft && <p role="alert">Start and end must differ.</p>}
+    {error && <p role="alert">{error}</p>}
+    {notice && <p role="status">{notice}</p>}
+  </section>;
+}

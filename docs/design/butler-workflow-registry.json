@@ -1601,6 +1601,25 @@
       "status": "supported"
     },
     {
+      "id": "butler.night_mode",
+      "entry_point": "Settings, Butler mode's header moon, or Butler: tell Butler the operator is asleep (schedule, Go to sleep now, I'm awake, night instructions, hold iPhone alerts)",
+      "ui_calls": [
+        "ui/src/api/butlerNightMode.ts::request::GET \"butler/night-mode\"",
+        "ui/src/api/butlerNightMode.ts::request::\"PUT\" \"butler/night-mode\"",
+        "ui/src/api/butlerNightMode.ts::request::\"POST\" \"butler/night-mode/toggle\""
+      ],
+      "core_owner": "Core Butler night mode record (revision-checked), read on every Butler turn and by the push dispatcher",
+      "butler": {
+        "discover": "nebula.settings.catalog and nebula.settings.api_schema",
+        "read": "nebula.settings.api_request GET butler/night-mode",
+        "change": "nebula.settings.api_request PUT butler/night-mode or POST butler/night-mode/toggle"
+      },
+      "authority": "Explicit operator setting; Core validates the time zone and window, rejects stale revisions on PUT, and reports status.asleep on readback; changes no work, only what Butler is told and whether phone alerts wait",
+      "observed_result_test": "ui/src/components/ButlerNightModeSettings.test.tsx::goes to sleep now and wakes, from Core's answer",
+      "result": "Core's status.asleep and wake time read back in Settings and the Butler mode header",
+      "status": "supported"
+    },
+    {
       "id": "browser.interactive_page",
       "entry_point": "Interactive page, private login identity, capture and operator browser approvals",
       "ui_calls": [
@@ -4069,6 +4088,18 @@
     },
     {
       "key": "ui/src/api/butlerMemory.ts::request::GET `butler/memory?engagement_id=${encodeURIComponent(projectId)}&limit=50`",
+      "count": 1
+    },
+    {
+      "key": "ui/src/api/butlerNightMode.ts::request::\"POST\" \"butler/night-mode/toggle\"",
+      "count": 1
+    },
+    {
+      "key": "ui/src/api/butlerNightMode.ts::request::\"PUT\" \"butler/night-mode\"",
+      "count": 1
+    },
+    {
+      "key": "ui/src/api/butlerNightMode.ts::request::GET \"butler/night-mode\"",
       "count": 1
     },
     {

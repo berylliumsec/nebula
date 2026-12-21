@@ -784,6 +784,8 @@ CUSTOM_RESOURCES = {
     # The Independent reviewer setting changes only through
     # PUT /butler/reviewer-models (butler_reviewer_models.py).
     "butler_reviewer_models",
+    # Night mode changes only through /butler/night-mode (butler_night_mode.py).
+    "butler_night_modes",
     # Butler phone alerts: settings, phones and sent incidents change only
     # through push_notifications.py.
     "push_notification_settings",

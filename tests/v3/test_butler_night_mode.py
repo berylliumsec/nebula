@@ -1,0 +1,209 @@
+"""Butler night mode: Butler knows the operator is asleep; work keeps running."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+from tests.v3.async_test_support import (
+    anyio_backend as anyio_backend,
+    close_database_handles as close_database_handles,
+)
+from tests.v3.async_test_support import AsyncTestClient as TestClient
+
+from nebula.v3.api import create_app
+from nebula.v3.butler_night_mode import (
+    NIGHT_MODE_ID,
+    night_note,
+    night_note_for,
+    night_status,
+)
+from nebula.v3.domain import ButlerNightMode
+from nebula.v3.settings_assistant_api import _GLOBAL_SETTINGS
+from nebula.v3.storage import NebulaStore
+
+HEADERS = {"Authorization": "Bearer fixture-token"}
+
+
+def _mode(**changes) -> ButlerNightMode:
+    values = {
+        "schedule_enabled": True,
+        "start": "23:00",
+        "end": "07:00",
+        "timezone": "America/New_York",
+    }
+    values.update(changes)
+    return ButlerNightMode(id=NIGHT_MODE_ID, **values)
+
+
+def test_schedule_crosses_midnight_in_the_operator_time_zone():
+    mode = _mode()
+    # 05:00 UTC = 00:00 New York (December, UTC-5): asleep until 07:00 local.
+    late = night_status(mode, datetime(2026, 12, 21, 5, 0, tzinfo=UTC))
+    assert late["asleep"] and late["source"] == "schedule"
+    assert late["until"] == datetime(2026, 12, 21, 12, 0, tzinfo=UTC)
+    # 17:00 UTC = 12:00 New York: awake, next night starts 23:00 local.
+    noon = night_status(mode, datetime(2026, 12, 21, 17, 0, tzinfo=UTC))
+    assert not noon["asleep"]
+    assert noon["next_start"] == datetime(2026, 12, 22, 4, 0, tzinfo=UTC)
+    # The schedule off: never asleep by schedule.
+    assert not night_status(
+        _mode(schedule_enabled=False), datetime(2026, 12, 21, 5, 0, tzinfo=UTC)
+    )["asleep"]
+
+
+def test_manual_choice_overrides_the_schedule_until_it_expires():
+    now = datetime(2026, 12, 21, 5, 0, tzinfo=UTC)
+    awake = _mode(manual="awake", manual_until=datetime(2026, 12, 21, 12, 0, tzinfo=UTC))
+    assert not night_status(awake, now)["asleep"]
+    # After the manual choice expires, the schedule decides again.
+    expired = _mode(manual="asleep", manual_until=datetime(2026, 12, 20, 12, 0, tzinfo=UTC))
+    assert night_status(expired, datetime(2026, 12, 21, 17, 0, tzinfo=UTC))["asleep"] is False
+
+
+def test_note_keeps_work_running_and_carries_night_instructions():
+    mode = _mode(instructions="Keep high-priority goals moving.")
+    note = night_note_for(mode, datetime(2026, 12, 21, 5, 0, tzinfo=UTC))
+    assert "asleep until 07:00 America/New_York" in note
+    assert "not a reason to pause, stop or slow any work" in note
+    assert "morning summary" in note
+    assert note.endswith("Keep high-priority goals moving.")
+    assert night_note_for(mode, datetime(2026, 12, 21, 17, 0, tzinfo=UTC)) == ""
+    assert night_note_for(None) == ""
+
+
+async def test_operator_saves_sleeps_and_wakes_through_core(tmp_path):
+    store = NebulaStore(tmp_path / "core.db")
+    app = create_app(store, auth_token="fixture-token", execution_data_root=tmp_path)
+    async with TestClient(app) as client:
+        assert (await client.get("/api/v1/butler/night-mode")).status_code == 401
+        initial = (await client.get("/api/v1/butler/night-mode", headers=HEADERS)).json()
+        assert initial["revision"] == 0 and initial["status"]["asleep"] is False
+        body = {
+            "schedule_enabled": False,
+            "start": "22:30",
+            "end": "06:30",
+            "timezone": "Europe/London",
+            "hold_alerts": False,
+            "instructions": "  Don't start new projects.  ",
+            "expected_revision": 0,
+        }
+        saved = await client.put("/api/v1/butler/night-mode", json=body, headers=HEADERS)
+        assert saved.status_code == 200, saved.text
+        assert saved.json()["instructions"] == "Don't start new projects."
+        assert saved.json()["timezone"] == "Europe/London"
+        stale = await client.put("/api/v1/butler/night-mode", json=body, headers=HEADERS)
+        assert stale.status_code == 409
+        bad = await client.put(
+            "/api/v1/butler/night-mode",
+            json={**body, "timezone": "Mars/Olympus", "expected_revision": 1},
+            headers=HEADERS,
+        )
+        assert bad.status_code == 422
+        same = await client.put(
+            "/api/v1/butler/night-mode",
+            json={**body, "end": "22:30", "expected_revision": 1},
+            headers=HEADERS,
+        )
+        assert same.status_code == 422
+
+        asleep = await client.post(
+            "/api/v1/butler/night-mode/toggle", json={"state": "asleep"}, headers=HEADERS
+        )
+        status = asleep.json()["status"]
+        assert status["asleep"] and status["source"] == "manual" and status["until"]
+        assert "Don't start new projects." in await night_note(store)
+
+        awake = await client.post(
+            "/api/v1/butler/night-mode/toggle", json={"state": "awake"}, headers=HEADERS
+        )
+        assert awake.json()["status"]["asleep"] is False
+        assert await night_note(store) == ""
+
+
+def test_butler_settings_gateway_reaches_night_mode():
+    assert _GLOBAL_SETTINGS.fullmatch("/api/v1/butler/night-mode")
+    assert _GLOBAL_SETTINGS.fullmatch("/api/v1/butler/night-mode/toggle")
+
+
+async def test_provider_butler_turn_is_told_the_operator_sleeps(tmp_path, monkeypatch):
+    import json
+
+    import nebula.v3.chat as chat_module
+    from nebula.v3.artifacts import ArtifactStore
+    from nebula.v3.butler_night_mode import set_asleep
+    from nebula.v3.domain import Engagement, ProviderProfile
+    from nebula.v3.runtime_platform import RuntimePlatform
+    from tests.v3.test_butler_memory import ResponseProvider
+
+    store = NebulaStore(tmp_path / "core.sqlite3")
+    project = await store.create(Engagement(name="Project A"))
+    profile = await store.create(
+        ProviderProfile(
+            name="Local",
+            provider_type="ollama",
+            is_local=True,
+            model_allowlist=["model-a"],
+            capability_verifications={"model-a": {"model": "model-a", "status": "verified"}},
+            metadata={
+                "model_descriptors": [
+                    {"id": "model-a", "context_window": 1_000_000, "max_output_tokens": 32_000}
+                ]
+            },
+        )
+    )
+    provider = ResponseProvider(profile.id)
+    monkeypatch.setattr(chat_module, "provider_from_profile", lambda _: provider)
+    artifacts = ArtifactStore(tmp_path / "artifacts")
+    runtime = RuntimePlatform(store=store, artifact_store=artifacts, data_root=tmp_path / "runtime")
+    client = TestClient(
+        create_app(store, auth_token="fixture-token", artifact_store=artifacts, tool_platform=runtime)
+    )
+
+    async def ask():
+        response = await client.post(
+            "/api/v1/chat/completions",
+            headers=HEADERS,
+            json={
+                "engagement_id": project.id,
+                "provider_id": profile.id,
+                "model": "model-a",
+                "control_assistant": True,
+                "messages": [{"role": "user", "content": "Status?"}],
+            },
+        )
+        assert response.status_code == 200, response.text
+        return provider.requests[-1]
+
+    awake = await ask()
+    await set_asleep(store, "asleep")
+    asleep = await ask()
+    marker = "Operator availability (night mode)"
+    assert marker not in json.dumps([m.model_dump(mode="json") for m in awake.messages])
+    assert marker in json.dumps([m.model_dump(mode="json") for m in asleep.messages])
+    # On the message, not in the instructions: the prompt cache holds.
+    assert marker not in asleep.instructions
+    assert asleep.instructions == awake.instructions
+
+
+async def test_harness_butler_turn_is_told_the_operator_sleeps(tmp_path):
+    import json
+
+    from nebula.v3.butler_night_mode import set_asleep
+    from tests.v3.test_harnesses import _runtime
+
+    store, project, profile, _, _, runtime = await _runtime(tmp_path)
+    await set_asleep(store, "asleep")
+    _, _, turn = await runtime.prepare_chat(
+        engagement_id=project.id,
+        profile_id=profile.id,
+        model=None,
+        prompt="Status?",
+        chat_session_id=None,
+        harness_session_id=None,
+        mcp_server_ids=[],
+        control_assistant=True,
+    )
+    marker = "Operator availability (night mode)"
+    assert marker in turn.prompt
+    assert marker not in json.dumps(turn.metadata["standing_instructions"])
+    await runtime.shutdown()

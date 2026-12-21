@@ -4360,6 +4360,26 @@ class ButlerReviewerModels(Entity):
     saved_at: datetime | None = None
 
 
+class ButlerNightMode(Entity):
+    """When the operator sleeps (one row, ``NIGHT_MODE_ID``).
+
+    While asleep, every Butler turn is told the operator cannot answer until
+    morning, and phone alerts can wait for the wake time. ``manual`` with
+    ``manual_until`` overrides the schedule until that time. See
+    butler_night_mode.py.
+    """
+
+    entity_kind: ClassVar[str] = "butler_night_modes"
+    schedule_enabled: bool = False
+    start: str = Field(default="23:00", pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    end: str = Field(default="07:00", pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    timezone: str = Field(default="UTC", min_length=1, max_length=100)
+    hold_alerts: bool = True
+    instructions: str = Field(default="", max_length=2000)
+    manual: Literal["asleep", "awake"] | None = None
+    manual_until: datetime | None = None
+
+
 class PushNotificationSettings(Entity):
     """How Core reaches Apple's push service (one row, ``PUSH_SETTINGS_ID``).
 
@@ -6379,6 +6399,7 @@ ENTITY_MODELS: tuple[type[Entity], ...] = (
     ButlerGlobalState,
     ButlerGoalModels,
     ButlerReviewerModels,
+    ButlerNightMode,
     PushNotificationSettings,
     PushDevice,
     PushIncidentDelivery,

@@ -69,6 +69,17 @@ describe("CompactSettingsList", () => {
     );
   });
 
+  it("finds Butler night mode when the operator is going to bed", () => {
+    const openSetting = vi.fn();
+    render(<ChromeProvider value={chrome(openSetting)}><CompactSettingsList /></ChromeProvider>);
+    fireEvent.change(screen.getByRole("searchbox", { name: "Search settings" }), { target: { value: "going to bed" } });
+    fireEvent.click(screen.getByRole("button", { name: /Butler night mode/ }));
+    expect(openSetting).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "settings.butler-night-mode", target: "butler-night-mode-settings" }),
+      expect.any(HTMLElement),
+    );
+  });
+
   it("finds scheduled Butler oversight for idle goal budgets", () => {
     const openSetting = vi.fn();
     render(<ChromeProvider value={chrome(openSetting)}><CompactSettingsList /></ChromeProvider>);

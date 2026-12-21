@@ -13658,6 +13658,13 @@ class HarnessRuntimeService:
             runtime_context += await self.butler_memory.turn_context(
                 butler_focus or engagement_id, clean_prompt
             )
+        if control_assistant:
+            from .butler_night_mode import night_note
+
+            # Per turn: the note flips at the night's edges.
+            sleeping = await night_note(self.store)
+            if sleeping:
+                runtime_context += "\n\n" + sleeping
         standing_context += assistant_scope
         if (
             control_assistant

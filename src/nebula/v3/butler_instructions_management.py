@@ -18,6 +18,7 @@ from .stored_entities import decode_stored
 from .butler_check_summary import summary_target_snapshot, validate_summary_target
 from .butler_goal_models import GoalModelsUpdate
 from .butler_reviewer_models import ReviewerModelsUpdate
+from .butler_night_mode import NightModeToggle, NightModeUpdate
 from .butler_instructions import (
     LIMIT_DETAIL,
     MAX_INSTRUCTIONS_BYTES,
@@ -295,6 +296,33 @@ def butler_instructions_router(data_root: Path, store: NebulaStore) -> APIRouter
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ReviewerModelsError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/butler/night-mode")
+    async def read_night_mode() -> dict[str, Any]:
+        from .butler_night_mode import night_mode_snapshot
+
+        return await night_mode_snapshot(store)
+
+    @router.put("/butler/night-mode")
+    async def update_night_mode(request: NightModeUpdate) -> dict[str, Any]:
+        from .butler_night_mode import (
+            NightModeConflict,
+            NightModeError,
+            save_night_mode,
+        )
+
+        try:
+            return await save_night_mode(store, request)
+        except NightModeConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except NightModeError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/butler/night-mode/toggle")
+    async def toggle_night_mode(request: NightModeToggle) -> dict[str, Any]:
+        from .butler_night_mode import set_asleep
+
+        return await set_asleep(store, request.state)
 
     @router.get("/butler/check-interval")
     async def read_check_interval() -> dict[str, Any]:
