@@ -1888,3 +1888,93 @@ test("Butler stage notes show Butler-written summaries and refresh in a project 
     {name: "stage notes model", dispose: () => stopModelStub(stub)},
   ]);
 });
+
+test("Butler goal card hover shows the goal's plan, criteria and budget on production LAN Core", async ({page, isMobile}, testInfo) => {
+  test.skip(isMobile, "Touch screens keep tap-to-expand; the hover panel is desktop-only.");
+  test.setTimeout(150_000);
+  const stub = await startModelStub(Promise.resolve(), Promise.resolve());
+  let core: TestCore | undefined;
+  await withOwnedCleanup(async () => {
+    core = await startCore();
+    const api = await playwrightRequest.newContext({baseURL: `${core.origin}/api/v1/`, extraHTTPHeaders: {Authorization: `Bearer ${core.token}`}});
+    try {
+      await waitForCoreApi(api, 60_000);
+      const create = async <T,>(route: string, data: object): Promise<T> => {
+        const response = await coreMutation(api, "post", route, data);
+        expect(response.ok(), await response.text()).toBe(true);
+        return await response.json() as T;
+      };
+      const project = await create<{id: string}>("engagements", {name: "Goal hover fixture", status: "active", metadata: {}});
+      const provider = await create<{id: string; revision: number}>("providers", {name: "Goal hover fixture model", provider_type: "vllm",
+        endpoint: `${stub.origin}/v1`, enabled: true, is_local: true, model_allowlist: ["security-model"],
+        privacy: {local_only: true, residency: [], permits_sensitive_data: false},
+        metadata: {default_model: "security-model", options: {context_window: 32768}}});
+      await create(`providers/${provider.id}/capabilities/verify`, {model: "security-model", expected_revision: provider.revision});
+      const title = "Triage the parser crashes";
+      const objective = "Triage the parser crashes from last night's fuzz run and rank them by exploitability.";
+      const completion_criteria = ["Every unique crash is classified", "A ranked summary is written"];
+      const plan = ["Deduplicate crashes by stack", "Reproduce each unique crash", "Rank and summarise"];
+      const {session} = await create<{session: {id: string}}>("chat/goal-conversations", {backend: "provider", provider_id: provider.id, model: "security-model",
+        engagement_id: project.id, title, objective, completion_criteria, proposed_by_butler: true});
+      const route = `chat/sessions/${session.id}/goal`;
+      const goal = await (await api.get(route)).json() as {revision: number};
+      const changed = await coreMutation(api, "patch", route, {expected_revision: goal.revision, objective, completion_criteria, plan, active_plan_index: 1, token_budget: 500_000});
+      expect(changed.ok(), await changed.text()).toBe(true);
+
+      await page.addInitScript(id => localStorage.setItem("nebula.engagement", id), project.id);
+      await pairBrowser(page, core, "Goal hover LAN browser");
+      await page.goto(`${core.origin}/butler?project=${project.id}`);
+      await showBoard(page);
+      const board = page.getByRole("region", {name: "Status board"});
+      const card = board.getByRole("article", {name: new RegExp(`^${title}:`)});
+      const summary = card.locator("button[aria-expanded]");
+      await summary.hover();
+      const panel = page.getByRole("tooltip").filter({hasText: "Done when"});
+      await expect(panel).toBeVisible();
+      await expect(summary).toHaveAttribute("aria-describedby", await panel.getAttribute("id") ?? "");
+      await expect(panel).toContainText(objective);
+      await expect(panel.locator('[aria-current="step"]')).toHaveText(plan[1]);
+      await expect(panel).toContainText("Plan · step 2 of 3");
+      for (const entry of completion_criteria) await expect(panel).toContainText(entry);
+      await expect(panel).toContainText("0 / 500k");
+      // Beside the card, inside the viewport, without covering the card.
+      const viewport = page.viewportSize()!;
+      const own = (await panel.boundingBox())!;
+      const box = (await card.boundingBox())!;
+      expect(own.x).toBeGreaterThanOrEqual(0);
+      expect(own.y).toBeGreaterThanOrEqual(0);
+      expect(own.x + own.width).toBeLessThanOrEqual(viewport.width);
+      expect(own.y + own.height).toBeLessThanOrEqual(viewport.height);
+      expect(own.x >= box.x + box.width || own.x + own.width <= box.x || own.y >= box.y + box.height).toBe(true);
+      // Visible means on top: nothing in Butler mode covers the panel's centre.
+      expect(await panel.evaluate(node => {
+        const rect = node.getBoundingClientRect();
+        return node.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+      })).toBe(true);
+      const accessibility = await new AxeBuilder({page}).include('[data-testid="goal-peek"]').withTags(["wcag2a", "wcag2aa"]).analyze();
+      expect(accessibility.violations).toEqual([]);
+      const screenshot = testInfo.outputPath("goal-hover.png");
+      await page.screenshot({path: screenshot});
+      await testInfo.attach("goal-hover", {path: screenshot, contentType: "image/png"});
+      // The pointer can move onto the panel; leaving both closes it, and Escape closes it too.
+      await panel.hover();
+      await expect(panel).toBeVisible();
+      await page.mouse.move(2, viewport.height - 2);
+      await expect(panel).toBeHidden();
+      await summary.focus();
+      await page.keyboard.press("Shift+Tab");
+      await page.keyboard.press("Tab");
+      await expect(panel).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(panel).toBeHidden();
+    } finally {
+      await api.dispose();
+    }
+  }, [
+    {name: "goal hover fixture Core", dispose: () => core ? stopCore(core) : Promise.resolve()},
+    {name: "goal hover fixture model", dispose: () => new Promise<void>((resolve, reject) => {
+      stub.server.close(error => error ? reject(error) : resolve());
+      stub.server.closeAllConnections();
+    })},
+  ]);
+});

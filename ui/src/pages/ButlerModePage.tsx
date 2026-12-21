@@ -8,6 +8,7 @@ import { chatStageName } from "./workStages";
 import { Timestamp } from "../components/Timestamp";
 import { ButlerStageLabel } from "../components/ButlerStageLabel";
 import { WorkStageLabel } from "../components/WorkStageLabel";
+import { GoalPeekPanel, useGoalPeek } from "../components/ButlerGoalPeek";
 import { ALL_PROJECTS, NO_STAGE_FILTER, parseStageFilter, stageFilterActive, stageFilterOptions, stageFilterSummary, toggleStageFilter, type BoardStageFilter, SECTION_LABEL, VIEW_SECTION_LABEL, holdAllActive, holdBoardChats, isHoldable, releaseBoardHolds, releaseSummary, type BoardViewSection, type PlacedHold, boardElapsed, boardSectionOpen, boardStatusLabel, cancelProposedGoalChat, removeBoardChats, type BoardChatRemoval, isResumableIdle, listActiveGoals, listResumableIdle, resumeIdleGoals, goalChatProposalFromReceipt, parseBoardSectionState, sectionOfGoalStatus, startProposedGoalChat, toggleBoardSection, type BoardSectionOpenState, type GoalChatProposal, getButlerBoardIfChanged, groupButlerBoard, operatorActionCheckLabel, resolveOperatorAction, type OperatorActionOutcome, type OperatorActionRequest, listButlerThreadsIfChanged, type ButlerBoard, type ButlerBoardGroup, type ButlerBoardGrouping, type ButlerBoardItem, type ButlerBoardSectionGroup, type ButlerThread } from "../api/butlerBoard";
 import { startBoardCoordination, stopBoardCoordination, type BoardCoordinationGroup } from "../api/butlerBoard";
 import type { ChatSessionSummary, ChatStreamEvent, PersistedChatMessage } from "../api/types";
@@ -1635,7 +1636,7 @@ export function ButlerModePage() {
   const selectedPinnable = selectedItems.filter(canPinRuntime);
   const selectedUnpinned = selectedPinnable.filter((item) => !shown(item).runtimePin);
   const profileName = useCallback((kind: "provider" | "harness", id?: string) => id ? (kind === "harness" ? harnesses : providers).find((profile) => profile.id === id)?.name : undefined, [harnesses, providers]);
-  const card = (item: ButlerBoardItem) => <BoardCard key={item.sessionId} item={shown(item)} clock={clock} expanded={expanded === item.sessionId} approval={approval} deciding={deciding === item.sessionId} note={actionNote[item.sessionId]} onToggle={() => openBrief(item.sessionId)} onDecide={(decision) => void decide(item, decision)} onStop={() => void stopChat(item)} onAsk={() => askAbout(item)} asking={about.some((entry) => entry.sessionId === item.sessionId)} onOpen={() => openPopup(item.sessionId, item.title, item.project.id)} showProject={grouping !== "project"} selectable selected={selected.has(item.sessionId)} selectDisabled={selectionBusy} onSelect={() => toggleSelected(item)} onRelease={() => releaseItems([item])} onPriority={(high) => void setPriority(item, high)} onPin={(pinned) => void setPin(item, pinned)} releaseDisabled={holdBusy} profileName={profileName} />;
+  const card = (item: ButlerBoardItem) => <BoardCard key={item.sessionId} item={shown(item)} clock={clock} expanded={expanded === item.sessionId} approval={approval} deciding={deciding === item.sessionId} note={actionNote[item.sessionId]} onToggle={() => openBrief(item.sessionId)} onDecide={(decision) => void decide(item, decision)} onStop={() => void stopChat(item)} onAsk={() => askAbout(item)} asking={about.some((entry) => entry.sessionId === item.sessionId)} onOpen={() => openPopup(item.sessionId, item.title, item.project.id)} showProject={grouping !== "project"} selectable selected={selected.has(item.sessionId)} selectDisabled={selectionBusy} onSelect={() => toggleSelected(item)} onRelease={() => releaseItems([item])} onPriority={(high) => void setPriority(item, high)} onPin={(pinned) => void setPin(item, pinned)} releaseDisabled={holdBusy} profileName={profileName} api={api} />;
   const coordinationGroups = board?.coordinationGroups ?? [];
   const coordinated = new Set(coordinationGroups.flatMap((group) => group.members.map((member) => member.session_id)));
   const coordinatedSections = new Map(searchedItems.filter((item) => coordinated.has(item.sessionId))
@@ -2477,8 +2478,10 @@ function canPinRuntime(item: ButlerBoardItem): boolean {
   return Boolean(item.goal) && !item.isSubagent && !item.proposedBy && item.goal?.status !== "completed" && item.goal?.status !== "cancelled";
 }
 
-function BoardCard({ item, clock, expanded, approval, deciding, note, onToggle, onDecide, onStop, onAsk, asking, onOpen, showProject, selectable, selected, selectDisabled, onSelect, onRelease, onPriority, onPin, releaseDisabled, profileName }: {
+function BoardCard({ item, clock, expanded, approval, deciding, note, onToggle, onDecide, onStop, onAsk, asking, onOpen, showProject, selectable, selected, selectDisabled, onSelect, onRelease, onPriority, onPin, releaseDisabled, profileName, api }: {
   item: ButlerBoardItem;
+  /** Reads the goal's full record for the hover details; none while Core is unpaired. */
+  api?: Pick<ApiClient, "getChatGoal">;
   /** The provider or harness profile's name, for the runtime tooltip. */
   profileName: (kind: "provider" | "harness", id?: string) => string | undefined;
   clock: number;
@@ -2513,12 +2516,14 @@ function BoardCard({ item, clock, expanded, approval, deciding, note, onToggle, 
   const held = Boolean(item.hold);
   const butlerStage = item.butlerCase ? butlerCaseStage(item.butlerCase.status) : undefined;
   const refusal = item.goal?.modelRefusal;
+  // Hover or keyboard focus shows the goal's plan, criteria and budgets beside the card.
+  const peek = useGoalPeek(Boolean(api && item.goal) && !expanded);
   return <article className={styles.card} data-section={held ? "held" : item.section} data-state={item.state} data-expanded={expanded ? "true" : "false"} data-selected={selected ? "true" : undefined} data-priority={high ? "high" : undefined} aria-label={`${item.title}: ${held ? "Held" : boardStatusLabel(item)}, ${held ? "Held" : SECTION_LABEL[item.section]}${high ? ", high priority" : ""}${item.workStage ? `, ${chatStageName(item.workStage)}` : ""}${butlerStage ? `, Butler ${butlerStage.label.toLowerCase()}` : ""}${asking ? ", in your question to Butler" : ""}`}>
     <div className={styles.cardRow}>
     {selectable && <label className={styles.cardSelect} title={selected ? "Deselect" : "Select"}>
       <input type="checkbox" checked={selected} disabled={selectDisabled} onChange={onSelect} aria-label={`Select ${item.title}`} />
     </label>}
-    <button type="button" className={styles.cardSummary} aria-expanded={expanded} onClick={onToggle}>
+    <button type="button" className={styles.cardSummary} aria-expanded={expanded} onClick={onToggle} {...peek.anchorProps}>
       <span className={styles.cardHead}><i className={styles.sectionDot} data-section={held ? "held" : item.section} data-goal={item.goal?.status} aria-hidden="true" />{high && <ChevronUp className={styles.priorityMark} size={14} aria-hidden="true" />}<span className={styles.cardTitle}>{item.title}</span>{asking && <span className={styles.askingTag}><Check size={11} aria-hidden="true" />In question</span>}{elapsed && <span className={styles.muted}>{elapsed}</span>}</span>
       <span className={styles.cardMeta} title={ran.title}><span className={styles.kindChip}>{ran.kind === "harness" ? "Harness" : "Provider"}</span>{runtime}</span>
       {item.now && <span className={styles.cardNow} data-state={item.state}>{item.now}</span>}
@@ -2532,6 +2537,7 @@ function BoardCard({ item, clock, expanded, approval, deciding, note, onToggle, 
     {canPinRuntime(item) && <button type="button" className={styles.iconButton} data-pinned={item.runtimePin ? "true" : undefined} aria-pressed={Boolean(item.runtimePin)} aria-label={`Pin runtime: ${item.title}`} title={item.runtimePin ? `Pinned to ${ran.label} by ${item.runtimePin === "butler" ? "Butler" : "you"}. Butler's quota moves, routing and failover leave it here. Click to unpin.` : `Pin to ${ran.label}: Butler's quota moves, routing and failover won't change its model or effort`} onClick={() => onPin(!item.runtimePin)}><LockKeyhole size={14} aria-hidden="true" /></button>}
     <button type="button" className={styles.iconButton} data-priority={high ? "high" : undefined} aria-pressed={high} aria-label={`High priority: ${item.title}`} title={high ? "Clear high priority" : "High priority: taken first, and Butler's check-ins cover only high-priority goals"} onClick={() => onPriority(!high)}>{high ? <ChevronUp size={14} aria-hidden="true" data-icon="high" /> : <ArrowUp size={14} aria-hidden="true" data-icon="raise" />}</button>
     </div>
+    {peek.open && api && <GoalPeekPanel api={api} item={item} clock={clock} panel={peek.panelProps} />}
     {expanded && <div className={styles.cardDetail}>
       <p className={styles.cardMeta}><Timestamp value={item.updatedAt} prefix="Updated " /></p>
       {item.goal && <p className={styles.cardMeta}>{goal} · {item.goal.objective}</p>}

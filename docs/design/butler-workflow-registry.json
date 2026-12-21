@@ -4387,6 +4387,10 @@
       "count": 1
     },
     {
+      "key": "ui/src/components/ButlerGoalPeek.tsx::getChatGoal",
+      "count": 1
+    },
+    {
       "key": "ui/src/components/ButlerIssues.tsx::createCredential",
       "count": 1
     },

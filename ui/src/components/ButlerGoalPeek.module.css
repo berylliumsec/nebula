@@ -1,0 +1,80 @@
+/* A goal's details beside its Butler board card, on hover or keyboard focus. */
+.panel {
+  position: fixed;
+  /* Above Butler mode's own overlay layer, below action tooltips (10000). */
+  z-index: 9000;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: min(380px, calc(100vw - 16px));
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--surface-raised);
+  box-shadow: 0 12px 32px rgb(0 0 0 / 35%);
+  color: var(--text);
+  font-size: var(--type-secondary);
+  line-height: var(--leading-ui);
+}
+
+.section { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+
+.label {
+  color: var(--muted);
+  font-size: var(--type-meta);
+  font-weight: var(--weight-medium);
+}
+
+.objective, .text { margin: 0; overflow-wrap: anywhere; }
+.text { color: var(--muted-strong); }
+
+.plan, .criteria {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding-left: 20px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.criteria { color: var(--muted-strong); }
+.plan li[data-step="done"] { text-decoration: line-through; }
+.plan li[data-step="current"] { color: var(--text); }
+.plan li[data-step="current"]::marker { color: var(--blue); }
+
+.alert {
+  margin: 0;
+  padding: 4px 0 4px 10px;
+  border-left: 2px solid var(--orange);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.budgets { display: flex; flex-direction: column; gap: 6px; font-size: var(--type-meta); }
+
+.budget {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+}
+
+.bar { height: 4px; overflow: hidden; border-radius: 2px; background: var(--border-soft); }
+.bar i { display: block; height: 100%; background: var(--blue); }
+.bar i[data-high="true"] { background: var(--orange); }
+
+.muted { margin: 0; color: var(--muted); }
+.error { margin: 0; color: var(--red); }
+
+.foot {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-soft);
+  color: var(--muted);
+  font-size: var(--type-meta);
+}

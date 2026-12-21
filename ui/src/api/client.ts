@@ -3917,6 +3917,7 @@ function mapChatGoal(value: Record<string, any>): ChatGoal {
     plan: Array.isArray(value.plan) ? value.plan.map(String) : [],
     resumeInstruction: typeof value.resume_instruction === "string" ? value.resume_instruction : undefined,
     currentStep: Number(value.current_step ?? 0),
+    activePlanIndex: typeof value.active_plan_index === "number" ? value.active_plan_index : undefined,
     status: value.status as ChatGoal["status"],
     tokenBudget: typeof value.token_budget === "number" ? value.token_budget : undefined,
     timeBudgetSeconds: typeof value.time_budget_seconds === "number" ? value.time_budget_seconds : undefined,
