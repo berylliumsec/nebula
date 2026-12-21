@@ -962,7 +962,7 @@ it("shows Core's full goal beside a card on hover and hides it when the pointer 
   await waitFor(() => expect(panel).toHaveTextContent("Fuzz the parser until it stops crashing"));
   expect(getChatGoal).toHaveBeenCalledWith("Fuzz parser");
   expect(within(panel).getByText("Plan · step 2 of 2")).toBeInTheDocument();
-  expect(within(panel).getByText("Run the corpus")).toHaveAttribute("aria-current", "step");
+  expect(within(panel).getByText("Run the corpus").closest("li")).toHaveAttribute("aria-current", "step");
   expect(panel).toHaveTextContent("No new crashes for an hour");
   expect(panel).toHaveTextContent("810k / 1M");
   expect(panel).toHaveTextContent("Use the second corpus first");

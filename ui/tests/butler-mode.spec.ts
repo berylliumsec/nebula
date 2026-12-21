@@ -1911,8 +1911,17 @@ test("Butler goal card hover shows the goal's plan, criteria and budget on produ
         metadata: {default_model: "security-model", options: {context_window: 32768}}});
       await create(`providers/${provider.id}/capabilities/verify`, {model: "security-model", expected_revision: provider.revision});
       const title = "Triage the parser crashes";
-      const objective = "Triage the parser crashes from last night's fuzz run and rank them by exploitability.";
-      const completion_criteria = ["Every unique crash is classified", "A ranked summary is written"];
+      // Shaped like live goals: several long paragraphs and many long criteria.
+      const paragraph = "Triage the parser crashes from last night's fuzz run and rank them by exploitability. Bind the exact binary by path, SHA-256 and UUID in a committed artifact before any result, and label every result with that build.";
+      const objective = [paragraph, `TARGET: ${paragraph}`, `WHY: ${paragraph}`, `STANDING NOTES: ${paragraph}`].join("\n\n");
+      const completion_criteria = [
+        "Every unique crash is classified with its stack, the input that triggers it and the exact build it was reproduced on, recorded in the coverage ledger",
+        "A ranked summary is written",
+        "Each memory-safety crash has a minimised reproducer committed under the project with its sha256",
+        "Non-reproducing crashes are listed with the attempts made and the reason they were dropped",
+        "A second model reviews the ranking",
+        "The summary is posted to Butler",
+      ];
       const plan = ["Deduplicate crashes by stack", "Reproduce each unique crash", "Rank and summarise"];
       const {session} = await create<{session: {id: string}}>("chat/goal-conversations", {backend: "provider", provider_id: provider.id, model: "security-model",
         engagement_id: project.id, title, objective, completion_criteria, proposed_by_butler: true});
@@ -1932,10 +1941,17 @@ test("Butler goal card hover shows the goal's plan, criteria and budget on produ
       const panel = page.getByRole("tooltip").filter({hasText: "Done when"});
       await expect(panel).toBeVisible();
       await expect(summary).toHaveAttribute("aria-describedby", await panel.getAttribute("id") ?? "");
-      await expect(panel).toContainText(objective);
+      // Paragraphs stay apart; the long objective is cut with a fade, criteria past four are counted.
+      const prose = panel.locator("section").first().locator("div[data-cut]");
+      await expect(prose.locator("p")).toHaveCount(4);
+      await expect(prose).toHaveAttribute("data-cut", "true");
+      await expect(prose.locator("p").first()).toHaveText(paragraph);
+      await expect(panel.getByRole("heading", {name: "Done when · 6"})).toBeVisible();
+      await expect(panel.locator("ul > li")).toHaveCount(4);
+      await expect(panel).toContainText("+2 more in the brief");
       await expect(panel.locator('[aria-current="step"]')).toHaveText(plan[1]);
       await expect(panel).toContainText("Plan · step 2 of 3");
-      for (const entry of completion_criteria) await expect(panel).toContainText(entry);
+      for (const entry of completion_criteria.slice(0, 4)) await expect(panel).toContainText(entry);
       await expect(panel).toContainText("0 / 500k");
       // Beside the card, inside the viewport, without covering the card.
       const viewport = page.viewportSize()!;
