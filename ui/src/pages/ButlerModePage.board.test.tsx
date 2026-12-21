@@ -172,7 +172,7 @@ it("marks a thread Butler never answered as not answered, and says so when opene
     : { value: poll, etag: '"board"' });
   mount();
   const rail = await screen.findByRole("navigation", { name: "Butler threads" });
-  const refused = within(rail).getByRole("button", { name: /what is the status of this goal\?/ });
+  const refused = await within(rail).findByRole("button", { name: /what is the status of this goal\?/ });
   expect(refused).toHaveTextContent("Not answered");
   expect(within(rail).getByRole("button", { name: /Which chats need me\?/ })).toHaveTextContent("Answered");
   await userEvent.click(refused);
