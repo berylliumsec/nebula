@@ -73,3 +73,38 @@ check(pushScript.hasPrefix("window.__nebulaShellPush = {") && pushScript.contain
 check(pushScript.contains(#"com.example\""#), "Page script escapes quotes")
 check(PushPolicy.pageScript(token: nil, environment: "production", authorization: "denied", bundleId: "x").contains("\"token\":null"), "No token is null")
 print("17 Butler notification checks passed")
+
+/// Runs the main run loop until `done` or the deadline; the server reports on the main queue.
+func wait(_ seconds: TimeInterval = 5, until done: () -> Bool) -> Bool {
+    let deadline = Date().addingTimeInterval(seconds)
+    while !done() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+    return done()
+}
+func fetchStatus(_ url: URL) -> Int? {
+    var status: Int?
+    var finished = false
+    let session = URLSession(configuration: .ephemeral)
+    session.dataTask(with: URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2)) { _, response, _ in
+        status = (response as? HTTPURLResponse)?.statusCode
+        finished = true
+    }.resume()
+    _ = wait { finished }
+    session.invalidateAndCancel()
+    return status
+}
+let webRoot = FileManager.default.temporaryDirectory.appendingPathComponent("nebula-webui-\(UUID().uuidString)")
+try! FileManager.default.createDirectory(at: webRoot, withIntermediateDirectories: true)
+try! Data("<!doctype html><title>Nebula</title>".utf8).write(to: webRoot.appendingPathComponent("index.html"))
+let localServer = LocalUIServer(root: webRoot)!
+var started: Bool?
+localServer.start { started = $0 }
+check(wait { started != nil } && started == true, "Loopback listener starts")
+check(fetchStatus(LocalUIServer.origin) == 200, "Bundled UI is served")
+localServer.dropListenerForChecks()
+check(wait { localServer.isRunning } && fetchStatus(LocalUIServer.origin) == 200, "A reclaimed listener binds again by itself")
+var restarted: Bool?
+localServer.start(restart: true) { restarted = $0 }
+check(wait { restarted != nil } && restarted == true, "Returning to the app rebinds a listener that still looks ready")
+check(fetchStatus(LocalUIServer.origin) == 200, "Bundled UI is served after the rebind")
+try? FileManager.default.removeItem(at: webRoot)
+print("5 loopback listener recovery checks passed")

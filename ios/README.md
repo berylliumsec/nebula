@@ -44,6 +44,16 @@ from the Core commit the phone talks to, then bundle it before `xcodegen`:
 If the bundle is missing or the port cannot be opened, the app loads the server's
 own UI as before.
 
+In the background (build 12+) the app keeps its Core stream for the short grace
+period iOS allows, then iOS suspends it and reclaims the loopback port; Butler
+alerts still arrive as notifications. On return the app always binds the port
+again, and a port that fails while open binds again by itself, so the page
+reconnects on its own and Retry works. The page is not reloaded, so unsent input
+stays.
+
+The app's UI is the bundle built into it: Core deploys do not update it. Rebuild
+and reinstall the app after Butler UI changes, or the phone keeps the old features.
+
 The installed app is Butler mode: it opens Butler mode (`/butler?project=<id>`, the
 same page desktop shows, laid out for the phone) and every link other than a goal
 chat, including `/projects`, lands back there. Everything desktop Butler mode does
@@ -86,7 +96,7 @@ script bridge: the page cannot send messages to native code.
 ## Verification
 
 ```sh
-xcrun swiftc Nebula/ServerAddress.swift Nebula/ProxyRewrite.swift Nebula/PushPolicy.swift Tests/main.swift -o /tmp/nebula-address-tests
+xcrun swiftc Nebula/ServerAddress.swift Nebula/ProxyRewrite.swift Nebula/PushPolicy.swift Nebula/LocalUIServer.swift Tests/main.swift -o /tmp/nebula-address-tests
 /tmp/nebula-address-tests
 xcodebuild -project Nebula.xcodeproj -scheme Nebula -configuration Release \
   -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO build

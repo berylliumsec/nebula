@@ -114,6 +114,11 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         browser.resume()
         ButlerPush.shared.refresh()
     }
+    /// Asks iOS for the usual short grace period, so a quick app switch keeps
+    /// the page's Core stream open. iOS suspends the app when it runs out.
+    func sceneDidEnterBackground(_ scene: UIScene) {
+        browser.enteredBackground()
+    }
 }
 
 /// Native colors for the few screens the shell draws itself (Nebula dark tokens).
@@ -318,7 +323,7 @@ final class BrowserController: UIViewController, WKNavigationDelegate, WKUIDeleg
         guard let localUI else { load(landing(url)); return }
         localUI.upstream = url
         connecting = true
-        localUI.start { [weak self] ready in
+        localUI.start(restart: true) { [weak self] ready in
             guard let self, self.server == url else { return }
             self.localReady = ready
             guard ready else { self.connecting = false; self.load(self.landing(url)); return }
@@ -343,12 +348,32 @@ final class BrowserController: UIViewController, WKNavigationDelegate, WKUIDeleg
         webView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20))
     }
 
-    /// iOS may close the loopback listener while the app is suspended.
+    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+
+    func enteredBackground() {
+        guard backgroundTask == .invalid else { return }
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Nebula Core stream") { [weak self] in
+            self?.endBackgroundTask()
+        }
+    }
+
+    private func endBackgroundTask() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
+    }
+
+    /// iOS reclaims the loopback listener while the app is suspended, and its
+    /// state can still read ready when the app returns, so it is always rebound.
+    /// The page is not reloaded: its connection monitor sees Core answer again
+    /// and re-reads saved state, keeping the operator's view and unsent input.
     func resume() {
-        guard let localUI, localReady, !localUI.isRunning else { return }
-        localUI.start { [weak self] ready in
-            guard let self else { return }
-            if ready { self.webView.reload() } else if let server = self.server { self.localReady = false; self.load(server) }
+        endBackgroundTask()
+        guard let localUI, localReady else { return }
+        localUI.start(restart: true) { [weak self] ready in
+            guard let self, !ready, let server = self.server else { return }
+            self.localReady = false
+            self.load(server)
         }
     }
 
@@ -380,9 +405,16 @@ final class BrowserController: UIViewController, WKNavigationDelegate, WKUIDeleg
     private func reloadPage() {
         guard let server else { showConnect(firstRun: true); return }
         offline.isHidden = true
-        if let current = webView.url, let origin = pageOrigin, ServerAddress.sameOrigin(current, origin) {
-            webView.reloadFromOrigin()
-        } else { connect(server) }
+        guard let current = webView.url, let origin = pageOrigin, ServerAddress.sameOrigin(current, origin) else {
+            connect(server)
+            return
+        }
+        // The loopback listener may be the part that failed: bind it again first.
+        guard let localUI, localReady else { webView.reloadFromOrigin(); return }
+        localUI.start(restart: true) { [weak self] ready in
+            guard let self, self.server == server else { return }
+            if ready { self.webView.reloadFromOrigin() } else { self.connect(server) }
+        }
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
