@@ -113,7 +113,27 @@ export function goalBudgets(goal: ChatGoal, now: number): Array<{ label: string;
 }
 
 function Section({ label, children }: { label: string; children: ReactNode }) {
-  return <div className={styles.section}><div className={styles.label}>{label}</div>{children}</div>;
+  return <section className={styles.section}><h3 className={styles.label}>{label}</h3>{children}</section>;
+}
+
+/** Shown criteria before "+N more"; the brief has the rest. */
+export const PEEK_CRITERIA = 4;
+
+/**
+ * Long goal text keeps its paragraphs and line breaks, cut to ``lines`` with
+ * a fade when it runs longer; the card's brief shows all of it.
+ */
+function Prose({ text, lines, tone }: { text: string; lines: number; tone?: "muted" }) {
+  const box = useRef<HTMLDivElement>(null);
+  const [cut, setCut] = useState(false);
+  useLayoutEffect(() => {
+    const node = box.current;
+    if (node) setCut(node.scrollHeight > node.clientHeight + 1);
+  }, [text, lines]);
+  const paragraphs = text.trim().split(/\n\s*\n/).map((part) => part.trim()).filter(Boolean);
+  return <div ref={box} className={styles.prose} data-tone={tone} data-cut={cut ? "true" : undefined} style={{ maxHeight: `calc(${lines} * 1.5em)` }}>
+    {paragraphs.map((part, index) => <p key={index}>{part}</p>)}
+  </div>;
 }
 
 /** The goal's details, shown beside its board card. */
@@ -162,15 +182,18 @@ export function GoalPeekPanel({ api, item, clock, panel }: {
   const finished = goal && (goal.status === "completed" || goal.status === "cancelled");
   const updated = boardElapsed(item.updatedAt, clock);
   return createPortal(<div ref={box} id={panel.id} role="tooltip" className={styles.panel} data-testid="goal-peek" onPointerEnter={panel.onPointerEnter} onPointerLeave={panel.onPointerLeave}>
-    {blocked && <p className={styles.alert}>Blocked · {blocked}</p>}
-    {!blocked && waiting && <p className={styles.alert}>Waiting · {waiting}</p>}
-    {goal?.completionProposal && <p className={styles.alert}>Completion waiting for review</p>}
-    <Section label="Goal"><p className={styles.objective}>{goal?.objective ?? item.goal?.objective}</p></Section>
-    {finished && goal.completionSummary && <Section label={goal.status === "completed" ? "Completed" : "Cancelled"}><p className={styles.text}>{goal.completionSummary}</p></Section>}
+    {blocked && <div className={styles.alert}><strong>Blocked</strong><Prose text={blocked} lines={4} /></div>}
+    {!blocked && waiting && <div className={styles.alert}><strong>Waiting</strong><Prose text={waiting} lines={3} /></div>}
+    {goal?.completionProposal && <div className={styles.alert}><strong>Completion waiting for review</strong></div>}
+    <Section label="Goal"><Prose text={goal?.objective ?? item.goal?.objective ?? ""} lines={8} /></Section>
+    {finished && goal.completionSummary && <Section label={goal.status === "completed" ? "Completed" : "Cancelled"}><Prose text={goal.completionSummary} lines={6} tone="muted" /></Section>}
     {!finished && plan.length > 0 && <Section label={step === undefined ? "Plan" : `Plan · step ${step + 1} of ${plan.length}`}>
-      <ol className={styles.plan}>{plan.map((entry, index) => <li key={index} data-step={step === undefined ? undefined : index < step ? "done" : index === step ? "current" : undefined} aria-current={index === step ? "step" : undefined}>{entry}</li>)}</ol>
+      <ol className={styles.plan}>{plan.map((entry, index) => <li key={index} data-step={step === undefined ? undefined : index < step ? "done" : index === step ? "current" : undefined} aria-current={index === step ? "step" : undefined}><span className={styles.clip}>{entry}</span></li>)}</ol>
     </Section>}
-    {goal && goal.completionCriteria.length > 0 && <Section label="Done when"><ul className={styles.criteria}>{goal.completionCriteria.map((entry, index) => <li key={index}>{entry}</li>)}</ul></Section>}
+    {goal && goal.completionCriteria.length > 0 && <Section label={`Done when · ${goal.completionCriteria.length}`}>
+      <ul className={styles.criteria}>{goal.completionCriteria.slice(0, PEEK_CRITERIA).map((entry, index) => <li key={index}><span className={styles.clip}>{entry}</span></li>)}</ul>
+      {goal.completionCriteria.length > PEEK_CRITERIA && <p className={styles.more}>+{goal.completionCriteria.length - PEEK_CRITERIA} more in the brief</p>}
+    </Section>}
     {budgets.length > 0 && <div className={styles.budgets}>{budgets.map((row) => {
       const ratio = Math.min(1, row.limit ? row.used / row.limit : 0);
       return <div key={row.label} className={styles.budget}>
@@ -179,7 +202,7 @@ export function GoalPeekPanel({ api, item, clock, panel }: {
         <span>{row.text}</span>
       </div>;
     })}</div>}
-    {note && <Section label={`Latest guidance · ${note.author}${boardElapsed(note.createdAt, clock) ? `, ${boardElapsed(note.createdAt, clock)} ago` : ""}`}><p className={styles.text}>{note.text}</p></Section>}
+    {note && <Section label={`Latest guidance · ${note.author}${boardElapsed(note.createdAt, clock) ? `, ${boardElapsed(note.createdAt, clock)} ago` : ""}`}><Prose text={note.text} lines={5} tone="muted" /></Section>}
     {!goal && !state.error && <p className={styles.muted}>Reading the goal…</p>}
     {state.error && <p className={styles.error}>{state.error}</p>}
     {goal && <div className={styles.foot}>

@@ -38,7 +38,7 @@ describe("goal peek", () => {
     expect(screen.queryByRole("tooltip")).toBeNull();
     await act(async () => { vi.advanceTimersByTime(1); });
     const panel = screen.getByRole("tooltip");
-    expect(panel.firstElementChild).toHaveTextContent("Blocked · The fuzzer host is unreachable");
+    expect(panel.firstElementChild).toHaveTextContent(/^Blocked\s*The fuzzer host is unreachable$/);
     expect(panel).toHaveTextContent("Plan · step 2 of 3");
     expect(panel).toHaveTextContent("No budget set");
     expect(panel).toHaveTextContent("Updated 5m ago");

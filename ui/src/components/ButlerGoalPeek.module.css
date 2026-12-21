@@ -5,60 +5,104 @@
   z-index: 9000;
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  width: min(380px, calc(100vw - 16px));
+  width: min(440px, calc(100vw - 16px));
   max-height: calc(100vh - 16px);
   overflow-y: auto;
-  padding: 14px 16px;
+  padding: 4px 18px;
   border: 1px solid var(--border);
   border-radius: var(--radius-panel);
   background: var(--surface-raised);
   box-shadow: 0 12px 32px rgb(0 0 0 / 35%);
   color: var(--text);
   font-size: var(--type-secondary);
-  line-height: var(--leading-ui);
+  line-height: 1.5;
 }
 
-.section { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+/* Each part of the goal is its own block, set apart by a hairline. */
+.section, .alert, .budgets, .foot {
+  min-width: 0;
+  padding: 12px 0;
+}
+
+.section + .section, .section + .budgets, .budgets + .section, .alert + .alert, .section + .foot, .budgets + .foot {
+  border-top: 1px solid var(--border-soft);
+}
+
+.section { display: flex; flex-direction: column; gap: 6px; }
 
 .label {
+  margin: 0;
   color: var(--muted);
-  font-size: var(--type-meta);
-  font-weight: var(--weight-medium);
+  font-size: 11px;
+  font-weight: var(--weight-semibold);
+  letter-spacing: 0.06em;
+  line-height: 1.3;
+  text-transform: uppercase;
 }
 
-.objective, .text { margin: 0; overflow-wrap: anywhere; }
-.text { color: var(--muted-strong); }
+/* Goal text keeps its paragraphs and line breaks; past its height it fades out. */
+.prose {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+
+.prose p { margin: 0; }
+.prose[data-tone="muted"] { color: var(--muted-strong); }
+
+.prose[data-cut="true"] {
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 2.5em), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 2.5em), transparent);
+}
 
 .plan, .criteria {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 6px;
   margin: 0;
   padding-left: 20px;
-  color: var(--muted);
   overflow-wrap: anywhere;
 }
 
+.plan { color: var(--muted); }
 .criteria { color: var(--muted-strong); }
 .plan li[data-step="done"] { text-decoration: line-through; }
-.plan li[data-step="current"] { color: var(--text); }
+.plan li[data-step="current"] { color: var(--text); font-weight: var(--weight-medium); }
 .plan li[data-step="current"]::marker { color: var(--blue); }
 
-.alert {
-  margin: 0;
-  padding: 4px 0 4px 10px;
-  border-left: 2px solid var(--orange);
-  color: var(--text);
-  overflow-wrap: anywhere;
+/* One criterion or plan entry is at most three lines. */
+.clip {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
 }
 
-.budgets { display: flex; flex-direction: column; gap: 6px; font-size: var(--type-meta); }
+.more { margin: 0; color: var(--muted); font-size: var(--type-meta); }
+
+.alert {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 12px 0 0;
+  padding: 8px 12px;
+  border-left: 3px solid var(--orange);
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--orange) 10%, transparent);
+}
+
+.alert strong { color: var(--orange); font-size: var(--type-meta); font-weight: var(--weight-semibold); }
+
+.budgets { display: flex; flex-direction: column; gap: 8px; font-size: var(--type-meta); }
 
 .budget {
   display: grid;
-  grid-template-columns: 64px minmax(0, 1fr) auto;
-  gap: 10px;
+  grid-template-columns: 72px minmax(0, 1fr) auto;
+  gap: 12px;
   align-items: center;
 }
 
@@ -66,15 +110,13 @@
 .bar i { display: block; height: 100%; background: var(--blue); }
 .bar i[data-high="true"] { background: var(--orange); }
 
-.muted { margin: 0; color: var(--muted); }
-.error { margin: 0; color: var(--red); }
+.muted { margin: 0; padding: 12px 0; color: var(--muted); }
+.error { margin: 0; padding: 12px 0; color: var(--red); }
 
 .foot {
   display: flex;
   justify-content: space-between;
   gap: 12px;
-  padding-top: 8px;
-  border-top: 1px solid var(--border-soft);
   color: var(--muted);
   font-size: var(--type-meta);
 }
