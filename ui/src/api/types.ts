@@ -2110,7 +2110,10 @@ export interface ChatGoal {
   completionCriteria: string[];
   plan: string[];
   resumeInstruction?: string;
+  /** Steps the goal has taken, counted against stepBudget. */
   currentStep: number;
+  /** The plan entry the agent is working on, when it has named one. */
+  activePlanIndex?: number;
   status: "draft" | "running" | "paused" | "blocked" | "completed" | "cancelled";
   tokenBudget?: number;
   timeBudgetSeconds?: number;

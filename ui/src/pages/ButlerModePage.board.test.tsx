@@ -30,6 +30,7 @@ vi.mock("../hooks/useCompactLayout", () => ({ useCompactLayout: () => layout.com
 vi.mock("../components/NebulaVoice", () => ({ MicrophoneIcon: () => null }));
 vi.mock("../components/ButlerOversight", () => ({ ButlerOversight: () => null }));
 vi.mock("../components/ButlerMemory", () => ({ ButlerMemory: () => null }));
+vi.mock("../components/ButlerNightToggle", () => ({ ButlerNightToggle: () => null }));
 vi.mock("../diagnostics", () => ({ logCaughtDiagnostic: vi.fn() }));
 vi.mock("../components/structured-result/ProjectSnapshotPanel", () => ({ ProjectSnapshotPanel: ({ projectId, projectName, sessionId, layerClassName, minimized, onClose }: { projectId: string; projectName?: string; sessionId?: string; layerClassName?: string; minimized: boolean; onClose: () => void }) => <div role="dialog" aria-label="Project Snapshot" data-layer={layerClassName}>
   {`${projectName} ${projectId} ${sessionId} ${minimized ? "minimized" : "open"}`}<button type="button" onClick={onClose}>Close Project Snapshot</button>
@@ -940,4 +941,32 @@ it("pins a goal's runtime from the card at once and from the selection bar", asy
   await userEvent.click(within(mapped).getByRole("checkbox", { name: "Select Map services" }));
   await userEvent.click(screen.getByRole("button", { name: "Unpin 1" }));
   await waitFor(() => expect(routes.filter((item) => item.route === "auto")).toHaveLength(1));
+});
+
+it("shows Core's full goal beside a card on hover and hides it when the pointer leaves", async () => {
+  const matchMedia = vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({ matches: query.includes("hover: hover"), media: query, onchange: null, addListener: vi.fn(), removeListener: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn(), dispatchEvent: vi.fn() }) as MediaQueryList);
+  getChatGoal.mockResolvedValue({
+    id: "g1", engagementId: "p1", sessionId: "Fuzz parser", objective: "Fuzz the parser until it stops crashing", status: "running",
+    plan: ["Build the harness", "Run the corpus"], completionCriteria: ["No new crashes for an hour"], currentStep: 7, activePlanIndex: 1,
+    tokenBudget: 1_000_000, usage: { inputTokens: 0, outputTokens: 0, totalTokens: 810_000 }, elapsedSeconds: 0, childrenStarted: 0,
+    linkedTurnIds: [], completionEvidence: [], skillSnapshots: [], revision: 1,
+    supervisorNotes: [{ id: "n1", text: "Use the second corpus first", author: "operator", createdAt: "2026-11-20T10:00:00Z" }],
+  });
+  const { fireEvent } = await import("@testing-library/react");
+  mount();
+  const card = await screen.findByRole("article", { name: /^Fuzz parser:/ });
+  const summary = card.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+  fireEvent.pointerEnter(summary, { pointerType: "mouse" });
+  const panel = await screen.findByRole("tooltip");
+  expect(summary).toHaveAttribute("aria-describedby", panel.id);
+  await waitFor(() => expect(panel).toHaveTextContent("Fuzz the parser until it stops crashing"));
+  expect(getChatGoal).toHaveBeenCalledWith("Fuzz parser");
+  expect(within(panel).getByText("Plan · step 2 of 2")).toBeInTheDocument();
+  expect(within(panel).getByText("Run the corpus")).toHaveAttribute("aria-current", "step");
+  expect(panel).toHaveTextContent("No new crashes for an hour");
+  expect(panel).toHaveTextContent("810k / 1M");
+  expect(panel).toHaveTextContent("Use the second corpus first");
+  fireEvent.pointerLeave(summary);
+  await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
+  matchMedia.mockRestore();
 });
