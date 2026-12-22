@@ -224,17 +224,18 @@ export function NewMissionButton({ className = "button primary", children, showS
     setError(undefined);
     setValidationError(undefined);
     setMaxToolCalls(null);
-    setMaxConcurrency(automaticTools.length ? 2 : 1);
+    setMaxConcurrency(1);
     setMaxConcurrencyTouched(false);
     setOpen(true);
   };
 
-  // The concurrency default follows the runtime and tool selection only until
-  // the operator types a value; a typed limit never reverts under them.
+  // A new project's scope allows one task at a time, and Core refuses a mission
+  // that asks for more. Only a supervisor with child tasks starts higher, and a
+  // limit the operator typed never reverts under them.
   useEffect(() => {
     if (!open || maxConcurrencyTouched) return;
-    setMaxConcurrency(allowSubagents || runtimeKind === "native" && (automaticTools.length || selectedMcpIds.length) ? 2 : 1);
-  }, [allowSubagents, automaticTools, maxConcurrencyTouched, open, runtimeKind, selectedMcpIds.length]);
+    setMaxConcurrency(allowSubagents ? 2 : 1);
+  }, [allowSubagents, maxConcurrencyTouched, open]);
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
