@@ -33,7 +33,6 @@ export interface ButlerSummaryTarget {
   unavailable: {source: string; project_id: string; reason: string}[];
   last_fallback: {case_id: string; fallbacks: {source: string; project_id: string; reason: string}[]; at: string} | null;
   pending: number;
-  options: ButlerSummaryTargetChoice[];
 }
 
 export interface ButlerCheckInterval {
@@ -47,6 +46,11 @@ export interface ButlerCheckInterval {
 
 export function getButlerCheckInterval(api: ApiClient, signal?: AbortSignal): Promise<ButlerCheckInterval> {
   return api.request<ButlerCheckInterval>("butler/check-interval", {signal});
+}
+
+/** The Butler chats that can receive check summaries; read only when the operator changes the target. */
+export async function getButlerSummaryChats(api: ApiClient, signal?: AbortSignal): Promise<ButlerSummaryTargetChoice[]> {
+  return (await api.request<{options: ButlerSummaryTargetChoice[]}>("butler/check-interval/summary-chats", {signal})).options;
 }
 
 export function updateButlerCheckInterval(api: ApiClient, minutes: number, expectedRevision: number): Promise<ButlerCheckInterval> {

@@ -1587,12 +1587,13 @@
       "entry_point": "Settings or Butler: read and change the Butler check interval",
       "ui_calls": [
         "ui/src/api/butlerInstructions.ts::request::GET \"butler/check-interval\"",
+        "ui/src/api/butlerInstructions.ts::request::GET \"butler/check-interval/summary-chats\"",
         "ui/src/api/butlerInstructions.ts::request::\"PUT\" \"butler/check-interval\""
       ],
       "core_owner": "Core Butler instructions management and persisted global clock",
       "butler": {
         "discover": "nebula.settings.catalog and nebula.settings.api_schema",
-        "read": "nebula.settings.api_request GET butler/check-interval",
+        "read": "nebula.settings.api_request GET butler/check-interval; GET butler/check-interval/summary-chats lists the chats a summary can post to",
         "change": "nebula.settings.api_request PUT butler/check-interval"
       },
       "authority": "Explicit global interval request; 1..1440 minutes and observed revision in PUT body, including the initial revision zero; Core readback and stale-write rejection",
@@ -4068,6 +4069,10 @@
     },
     {
       "key": "ui/src/api/butlerInstructions.ts::request::GET \"butler/check-interval\"",
+      "count": 1
+    },
+    {
+      "key": "ui/src/api/butlerInstructions.ts::request::GET \"butler/check-interval/summary-chats\"",
       "count": 1
     },
     {

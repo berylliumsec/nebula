@@ -830,7 +830,10 @@ dialogue, the check resolved, and the first line of Butler's reply begins with
 hosts the Nebula-wide check, then the most recently used Butler chat, then the
 check's own project Butler chat. The operator can choose another project Butler
 chat in Settings → Automation → Butler check interval ("Post check summaries
-to"), and Butler can read and change the same choice with
+to", then Change). Settings loads the list of chats only when the operator
+chooses Change; Butler reads it with
+`GET /api/v1/butler/check-interval/summary-chats`. Butler can read and change
+the same choice with
 `summary_target: {project_id, session_id}` (or `null` for the default) in the
 `butler-check-interval` PUT body with the current revision. A chosen chat that
 is deleted or archived falls back to the next default, and Settings shows the

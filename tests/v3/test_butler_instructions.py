@@ -933,6 +933,7 @@ async def test_check_interval_is_authenticated_revision_guarded_and_durable(tmp_
                 "last_fallback": None,
                 "pending": 0,
                 "options": [],
+                "options_path": "butler/check-interval/summary-chats",
             },
         }
         assert (

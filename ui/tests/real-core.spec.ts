@@ -10812,6 +10812,9 @@ test("assistant upgrade Butler check interval persists and resolves conflicts on
     await expect(section.getByRole("alert")).toContainText("changed elsewhere");
     await section.getByRole("button", {name: "Reload"}).click();
     await expect(input).toHaveValue("4");
+    // The chat list is a separate read, made only when the operator asks for it.
+    await section.getByRole("button", {name: "Change where check summaries post"}).click();
+    await expect(section.getByRole("combobox", {name: "Post check summaries to"})).toBeEnabled();
     expect((await new AxeBuilder({page}).include("#butler-check-interval-settings").analyze()).violations).toEqual([]);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);
     await testInfo.attach("butler-interval-lan", {body: JSON.stringify({origin: core.origin, buildCommit: build.commit, asset: entry, assetSha256: build.assets[entry!], project: testInfo.project.name, viewport: page.viewportSize(), savedMinutes: saved.check_interval_minutes, conflictResolvedMinutes: 4}), contentType: "application/json"});

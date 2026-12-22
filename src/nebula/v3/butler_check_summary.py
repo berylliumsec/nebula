@@ -80,6 +80,7 @@ from .storage import REVISE_ATTEMPTS, NebulaStore, RevisionConflict
 from .stored_entities import decode_stored
 
 SUMMARY_KIND = "butler_check_summary"
+SUMMARY_CHATS_PATH = "butler/check-interval/summary-chats"
 GLOBAL_SIGNAL = "butler.global_periodic_check"
 TERMINAL_STATUSES = ("resolved", "needs_attention", "uncertain", "cancelled")
 # A finished case older than this when first seen is history, not news.
@@ -701,33 +702,43 @@ async def publish_recent_check_summaries(
     return published
 
 
+async def summary_chat_options(store: NebulaStore) -> list[dict[str, Any]]:
+    """The project Butler chats the operator can choose for check summaries."""
+
+    sessions = [
+        session
+        async for session in store.iter_root_butler_chats()
+        if _is_root_butler_chat(session)
+    ]
+    projects = {
+        project.id: project
+        async for project in store.iter_readable_entities(
+            Engagement, {"id": sorted({item.engagement_id for item in sessions})}
+        )
+        if project.id not in RESERVED_PROJECT_IDS
+        and project.status != EngagementStatus.ARCHIVED
+    }
+    # Oldest project first; within a project, newest chat first.
+    sessions.sort(key=lambda item: (item.created_at, item.id), reverse=True)
+    sessions = [item for item in sessions if item.engagement_id in projects]
+    sessions.sort(
+        key=lambda item: (projects[item.engagement_id].created_at, item.engagement_id)
+    )
+    return [
+        {
+            "project_id": item.engagement_id,
+            "project_name": projects[item.engagement_id].name,
+            "session_id": item.id,
+            "title": item.title,
+        }
+        for item in sessions[:200]
+    ]
+
+
 async def summary_target_snapshot(store: NebulaStore) -> dict[str, Any]:
-    """The configured and effective target, its choices, and the last fallback."""
+    """The configured and effective target and the last fallback."""
 
     state = await _global_state(store)
-    options: list[dict[str, Any]] = []
-    async for project in store.iter_readable_entities(Engagement):
-        if (
-            project.id in RESERVED_PROJECT_IDS
-            or project.status == EngagementStatus.ARCHIVED
-        ):
-            continue
-        for session in await store.find_entities(
-            ChatSession,
-            {"parent_session_id": None, "metadata.archived_at": None},
-            engagement_id=project.id,
-            newest_first=True,
-            limit=500,
-        ):
-            if _is_root_butler_chat(session):
-                options.append(
-                    {
-                        "project_id": project.id,
-                        "project_name": project.name,
-                        "session_id": session.id,
-                        "title": session.title,
-                    }
-                )
     configured = (
         {
             "project_id": state.check_summary_target_project_id,
@@ -776,7 +787,10 @@ async def summary_target_snapshot(store: NebulaStore) -> dict[str, Any]:
         "unavailable": problems,
         "last_fallback": state.check_summary_last_fallback if state else None,
         "pending": len(state.check_summary_outbox) if state else 0,
-        "options": options[:200],
+        # The choices are a separate read, so the interval never waits for them.
+        # Interfaces loaded before that split still expect a list here.
+        "options": [],
+        "options_path": SUMMARY_CHATS_PATH,
     }
 
 

@@ -46,6 +46,7 @@ HOST_OBSERVATION_ROUTES = {
     ("GET", "/api/v1/butler/instructions"),
     ("PUT", "/api/v1/butler/instructions"),
     ("GET", "/api/v1/butler/check-interval"),
+    ("GET", "/api/v1/butler/check-interval/summary-chats"),
     # Butler memory is one host store. Reads need no project worker or fence.
     ("GET", "/api/v1/butler/memory"),
     ("POST", "/api/v1/butler/memory/search"),

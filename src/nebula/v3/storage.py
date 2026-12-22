@@ -2983,6 +2983,29 @@ class NebulaStore:
             ):
                 yield _entity
 
+    async def iter_root_butler_chats(
+        self, *, engagement_id: str | None = None
+    ) -> AsyncIterator[ChatSession]:
+        """Yield unarchived root Butler chats oldest first, filtered in SQL.
+
+        A project can hold thousands of chats and Core thousands of projects,
+        but only a handful of these; reading them any other way loads the rest.
+        """
+
+        statement = self._entity_statement(
+            ChatSession,
+            {"parent_session_id": None, "metadata.archived_at": None},
+            engagement_id=engagement_id,
+        )
+        assert statement is not None
+        statement = statement.where(
+            EntityRow.payload["metadata"]["control_assistant"].as_boolean().is_(True)
+        )
+        async for session in self._iter_readable_statement(
+            ChatSession, statement, 1000
+        ):
+            yield session
+
     async def _iter_readable_statement(
         self, model: type[EntityT], statement: Select[tuple[EntityRow]], page_size: int
     ) -> AsyncIterator[EntityT]:

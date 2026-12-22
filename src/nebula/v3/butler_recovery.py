@@ -677,15 +677,7 @@ _CYBER_PROGRAMS = frozenset({"automatic", "standard", "daybreakBlue", "daybreakR
 def _root_butler_sessions(store: NebulaStore, project_id: str):
     """The project's own Butler chats that can parent a background check."""
 
-    return (
-        session
-        async for session in store.iter_readable_entities(
-            ChatSession, engagement_id=project_id
-        )
-        if session.metadata.get("control_assistant") is True
-        and not session.metadata.get("archived_at")
-        and not session.parent_session_id
-    )
+    return store.iter_root_butler_chats(engagement_id=project_id)
 
 
 def _main_butler_sessions(store: NebulaStore, project_id: str):
