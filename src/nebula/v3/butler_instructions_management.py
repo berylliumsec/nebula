@@ -15,7 +15,11 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from .stored_entities import decode_stored
-from .butler_check_summary import summary_target_snapshot, validate_summary_target
+from .butler_check_summary import (
+    summary_chat_options,
+    summary_target_snapshot,
+    validate_summary_target,
+)
 from .butler_goal_models import GoalModelsUpdate
 from .butler_reviewer_models import ReviewerModelsUpdate
 from .butler_night_mode import NightModeToggle, NightModeUpdate
@@ -327,6 +331,10 @@ def butler_instructions_router(data_root: Path, store: NebulaStore) -> APIRouter
     @router.get("/butler/check-interval")
     async def read_check_interval() -> dict[str, Any]:
         return await butler_check_interval_snapshot(store)
+
+    @router.get("/butler/check-interval/summary-chats")
+    async def read_summary_chats() -> dict[str, Any]:
+        return {"options": await summary_chat_options(store)}
 
     @router.put("/butler/check-interval")
     async def update_check_interval(

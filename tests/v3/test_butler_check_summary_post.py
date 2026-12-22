@@ -19,7 +19,9 @@ from nebula.v3.butler_check_summary import (
     publish_check_summary,
     publish_recent_check_summaries,
     says_no_change,
+    summary_chat_options,
 )
+from nebula.v3.butler_instructions_management import butler_check_interval_snapshot
 from nebula.v3.butler_oversight import project_state_id
 from nebula.v3.butler_sessions import record_focus_runtime
 from nebula.v3.butler_recovery import (
@@ -38,6 +40,7 @@ from nebula.v3.domain import (
     ChatSession,
     ChatTurn,
     Engagement,
+    EngagementStatus,
     ProviderProfile,
     utc_now,
 )
@@ -366,7 +369,8 @@ async def test_configured_target_is_honoured_and_validated(tmp_path):
         target = current["summary_target"]
         assert target["effective"]["session_id"] == anchor_butler.id
         assert target["effective"]["source"] == "global_anchor"
-        assert {item["session_id"] for item in target["options"]} == {
+        chats = await client.get(f"{route}/summary-chats", headers=auth)
+        assert {item["session_id"] for item in chats.json()["options"]} == {
             anchor_butler.id,
             chosen_butler.id,
         }
@@ -409,6 +413,66 @@ async def test_configured_target_is_honoured_and_validated(tmp_path):
     [message] = await _summaries(store, chosen_butler.id)
     assert message.metadata["target_source"] == "configured"
     assert message.engagement_id == chosen.id
+
+
+async def test_check_interval_reads_do_not_grow_with_projects_or_chats(
+    tmp_path, monkeypatch
+):
+    store = NebulaStore(tmp_path / "core.db")
+    project, butler = await _project(store, "Anchor")
+    await _anchor(store, project.id)
+    archived, _ = await _project(store, "Archived")
+    await store.update(
+        Engagement,
+        archived.id,
+        {"status": EngagementStatus.ARCHIVED},
+        expected_revision=archived.revision,
+    )
+    for metadata, parent in (
+        ({}, None),
+        ({"control_assistant": True}, butler.id),
+        ({"control_assistant": True, "butler_thread": True}, None),
+        ({"control_assistant": True, "archived_at": "2026-12-01T00:00:00Z"}, None),
+    ):
+        await store.create(
+            butler.model_copy(
+                update={
+                    "id": f"other-{len(metadata)}-{parent}-{sorted(metadata)}",
+                    "parent_session_id": parent,
+                    "metadata": metadata,
+                }
+            )
+        )
+
+    reads: list[bool] = []
+    session = store.database.session
+
+    def counted(*args, **kwargs):
+        reads.append(True)
+        return session(*args, **kwargs)
+
+    monkeypatch.setattr(store.database, "session", counted)
+
+    async def measure():
+        reads.clear()
+        snapshot = await butler_check_interval_snapshot(store)
+        first = len(reads)
+        reads.clear()
+        return snapshot, await summary_chat_options(store), (first, len(reads))
+
+    snapshot, options, before = await measure()
+    assert snapshot["summary_target"]["effective"]["session_id"] == butler.id
+    assert options == [
+        {
+            "project_id": project.id,
+            "project_name": "Anchor",
+            "session_id": butler.id,
+            "title": "Anchor Butler",
+        }
+    ]
+    for index in range(20):
+        await store.create(Engagement(name=f"Idle {index}"))
+    assert (await measure())[2] == before
 
 
 @pytest.mark.parametrize("loss", ["archived", "deleted"])

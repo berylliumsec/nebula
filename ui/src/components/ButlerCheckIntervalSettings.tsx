@@ -1,13 +1,14 @@
-import {useEffect, useState, type FormEvent} from "react";
+import {useEffect, useRef, useState, type FormEvent} from "react";
 import type {ApiClient} from "../api/client";
-import {BUTLER_INTERVAL_CHANGED_EVENT, getButlerCheckInterval, updateButlerCheckInterval, updateButlerSummaryTarget, type ButlerCheckInterval} from "../api/butlerInstructions";
+import {BUTLER_INTERVAL_CHANGED_EVENT, getButlerCheckInterval, getButlerSummaryChats, updateButlerCheckInterval, updateButlerSummaryTarget, type ButlerCheckInterval, type ButlerSummaryTargetChoice} from "../api/butlerInstructions";
 import {logCaughtDiagnostic} from "../diagnostics/logger";
 import {announceSettingsSaved} from "./SettingsSaveFeedback";
 import { Timestamp } from "./Timestamp";
 
 export function ButlerCheckIntervalSettings({api, previewMode = false}: {api?: ApiClient; previewMode?: boolean}) {
   const [saved, setSaved] = useState<ButlerCheckInterval>();
-  const [draft, setDraft] = useState("5");
+  // Blank until Core answers, so the box never shows a value nobody saved.
+  const [draft, setDraft] = useState("");
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
@@ -16,6 +17,35 @@ export function ButlerCheckIntervalSettings({api, previewMode = false}: {api?: A
   const [changedElsewhere, setChangedElsewhere] = useState(false);
   const [targetDraft, setTargetDraft] = useState("");
   const [savingTarget, setSavingTarget] = useState(false);
+  const [choosing, setChoosing] = useState(false);
+  const [chats, setChats] = useState<ButlerSummaryTargetChoice[]>();
+  const [chatsError, setChatsError] = useState<string>();
+  const chatsRequest = useRef<AbortController | undefined>(undefined);
+
+  useEffect(() => () => chatsRequest.current?.abort(), [api]);
+
+  const loadChats = () => {
+    if (!api) return;
+    chatsRequest.current?.abort();
+    const controller = new AbortController();
+    chatsRequest.current = controller;
+    setChoosing(true);
+    setChats(undefined);
+    setChatsError(undefined);
+    void getButlerSummaryChats(api, controller.signal)
+      .then((next) => { if (!controller.signal.aborted) setChats(next); })
+      .catch((caught) => {
+        if (controller.signal.aborted) return;
+        void logCaughtDiagnostic("interface.butler_interval.summary_chats_failed", "Butler chats for check summaries could not be loaded.", caught, "butler");
+        setChatsError(caught instanceof Error ? caught.message : "Could not load the Butler chats.");
+      });
+  };
+
+  const stopChoosing = () => {
+    chatsRequest.current?.abort();
+    setChoosing(false);
+    if (saved) setTargetDraft(targetKey(saved));
+  };
 
   useEffect(() => {
     if (!api || previewMode) return;
@@ -59,11 +89,11 @@ export function ButlerCheckIntervalSettings({api, previewMode = false}: {api?: A
   const canSave = !!api && !previewMode && !loading && !saving && !changedElsewhere && !!saved && valid && minutes !== saved.check_interval_minutes;
 
   const summaryTarget = saved?.summary_target;
-  const canSaveTarget = !!api && !previewMode && !loading && !saving && !savingTarget && !!saved && !!summaryTarget && targetDraft !== targetKey(saved);
+  const canSaveTarget = !!api && !previewMode && !loading && !saving && !savingTarget && !!saved && !!summaryTarget && !!chats && targetDraft !== targetKey(saved);
 
   const saveTarget = async () => {
     if (!api || !saved || !canSaveTarget || !summaryTarget) return;
-    const choice = summaryTarget.options.find((item) => `${item.project_id}/${item.session_id}` === targetDraft);
+    const choice = chats?.find((item) => `${item.project_id}/${item.session_id}` === targetDraft);
     const target = choice ? {project_id: choice.project_id, session_id: choice.session_id} : null;
     setSavingTarget(true);
     setError(undefined);
@@ -76,6 +106,7 @@ export function ButlerCheckIntervalSettings({api, previewMode = false}: {api?: A
       }
       setSaved(observed);
       setDraft(String(observed.check_interval_minutes));
+      setChoosing(false);
       announceSettingsSaved("Butler check summary chat saved on Core.");
       setNotice(choice ? `Saved. Check summaries post to ${choice.title} in ${choice.project_name}.` : "Saved. Check summaries post to Core's default Butler chat.");
     } catch (caught) {
@@ -121,6 +152,8 @@ export function ButlerCheckIntervalSettings({api, previewMode = false}: {api?: A
     }
   };
 
+  const change = !choosing && <>{" "}<button className="button quiet" type="button" aria-label="Change where check summaries post" onClick={loadChats} disabled={!api || previewMode || loading || saving}>Change</button></>;
+
   return <section className="settings-section" id="butler-check-interval-settings" aria-labelledby="butler-check-interval-title">
     <div className="section-heading"><div><h2 id="butler-check-interval-title">Butler check interval</h2><p>Nebula-wide scheduled checks, including idle projects, and where their summaries post</p></div></div>
     <form onSubmit={(event) => void save(event)}>
@@ -134,20 +167,26 @@ export function ButlerCheckIntervalSettings({api, previewMode = false}: {api?: A
     {loading && <p role="status">Loading Butler's interval…</p>}
     {saved?.next_check_at && <p>Next due: <Timestamp value={saved.next_check_at} /></p>}
     {summaryTarget && <div className="butler-summary-target">
-      <label htmlFor="butler-check-summary-target">Post check summaries to</label>{" "}
-      <select id="butler-check-summary-target" value={targetDraft} onChange={(event) => setTargetDraft(event.target.value)} disabled={!api || previewMode || loading || saving || savingTarget} style={{minHeight: 44}}>
-        <option value="">Default: chat of the project hosting Nebula-wide checks</option>
-        {summaryTarget.options.map((item) => <option key={`${item.project_id}/${item.session_id}`} value={`${item.project_id}/${item.session_id}`}>{`${item.project_name} · ${item.title}`}</option>)}
-      </select>{" "}
-      <button className="button secondary" type="button" onClick={() => void saveTarget()} disabled={!canSaveTarget}>{savingTarget ? "Saving…" : "Save summary chat"}</button>
-      <p>Each finished Butler check posts one summary with a link to its check chat. Checks whose result is "No change" post nothing.</p>
       {summaryTarget.effective
-        ? <p>Summaries now post to <a href={summaryTarget.effective.url}>{summaryTarget.effective.title}</a>{summaryTarget.effective.source === "configured" ? "." : " (default)."}</p>
-        : <p>No Butler chat can receive summaries yet; each check posts to its own project's Butler chat.</p>}
+        ? <p>Check summaries post to <a href={summaryTarget.effective.url}>{summaryTarget.effective.title}</a>{summaryTarget.effective.source === "configured" ? "." : " (default)."}{change}</p>
+        : <p>No Butler chat can receive summaries yet; each check posts to its own project's Butler chat.{change}</p>}
+      {choosing && !chats && !chatsError && <p role="status">Loading Butler chats…</p>}
+      {choosing && chatsError && <p role="alert">{chatsError} <button className="button secondary" type="button" onClick={loadChats}>Retry</button>{" "}<button className="button quiet" type="button" onClick={stopChoosing}>Cancel</button></p>}
+      {choosing && chats && <div>
+        <label htmlFor="butler-check-summary-target">Post check summaries to</label>{" "}
+        <select id="butler-check-summary-target" value={targetDraft} onChange={(event) => setTargetDraft(event.target.value)} disabled={!api || previewMode || loading || saving || savingTarget} style={{minHeight: 44, maxWidth: "100%"}}>
+          <option value="">Default: chat of the project hosting Nebula-wide checks</option>
+          {targetDraft && !chats.some((item) => `${item.project_id}/${item.session_id}` === targetDraft) && <option value={targetDraft} disabled>Current choice (unavailable)</option>}
+          {chats.map((item) => <option key={`${item.project_id}/${item.session_id}`} value={`${item.project_id}/${item.session_id}`}>{`${item.project_name} · ${item.title}`}</option>)}
+        </select>{" "}
+        <button className="button secondary" type="button" onClick={() => void saveTarget()} disabled={!canSaveTarget}>{savingTarget ? "Saving…" : "Save summary chat"}</button>{" "}
+        <button className="button quiet" type="button" onClick={stopChoosing} disabled={savingTarget}>Cancel</button>
+      </div>}
+      <p>Each finished Butler check posts one summary with a link to its check chat. Checks whose result is "No change" post nothing.</p>
       {summaryTarget.unavailable.length > 0 && <p role="status">{`Unavailable: ${summaryTarget.unavailable.map((item) => item.reason).join("; ")}.`}</p>}
       {summaryTarget.last_fallback && <p>Last fallback: <Timestamp value={summaryTarget.last_fallback.at} />{` · ${summaryTarget.last_fallback.fallbacks.map((item) => item.reason).join("; ")}`}</p>}
     </div>}
-    {!valid && <p role="alert">Choose a whole number from 1 to 1440 minutes.</p>}
+    {saved && !valid && <p role="alert">Choose a whole number from 1 to 1440 minutes.</p>}
     {error && <p role="alert">{error}</p>}
     {notice && <p role="status">{notice}</p>}
   </section>;

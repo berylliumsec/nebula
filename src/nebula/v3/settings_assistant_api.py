@@ -42,7 +42,7 @@ _GLOBAL_SETTINGS = re.compile(
     r"^/api/v1/(?:"
     r"providers|provider-catalog|harnesses|mcp-servers|ssh-environments|"
     r"runner-profiles|vpn-profiles|operator-profiles|credentials/(?:vault|[A-Za-z0-9_.~:-]+/status)|saved-credentials|skills|"
-    r"integrations|automation/runtime|diagnostics/(?:settings|performance)|voice/settings|butler/(?:instructions|check-interval|goal-models|reviewer-models|night-mode(?:/toggle)?)|"
+    r"integrations|automation/runtime|diagnostics/(?:settings|performance)|voice/settings|butler/(?:instructions|check-interval(?:/summary-chats)?|goal-models|reviewer-models|night-mode(?:/toggle)?)|"
     r"hooks|project-instructions|runtime-usage|host-load|host-pressure|host-cpu-budget|memory-budgets|setup|release"
     r")(?:/[A-Za-z0-9_.~%:-]+)*$"
 )
