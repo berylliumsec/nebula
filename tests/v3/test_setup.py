@@ -30,6 +30,7 @@ from nebula.v3.domain import (
     ScopePolicy,
 )
 from nebula.v3.sandbox import (
+    ContainerImagePreparer,
     ContainerSandboxRunner,
     PreparedContainerImage,
     SandboxError,
@@ -566,7 +567,9 @@ async def test_prepared_runtime_survives_health_refresh_but_not_runner_config_ch
     assert changed.revision > profile.revision
 
 
-async def test_human_terminal_runner_admits_only_the_exact_linked_workspace(tmp_path):
+async def test_human_terminal_runner_admits_only_the_exact_linked_workspace(
+    tmp_path, monkeypatch
+):
     store = NebulaStore(tmp_path / "linked-workspace.db")
     linked_workspace = tmp_path / "linked" / "project"
     linked_workspace.mkdir(parents=True)
@@ -601,6 +604,13 @@ async def test_human_terminal_runner_admits_only_the_exact_linked_workspace(tmp_
     )
     platform._prepared_images[(profile.id, profile.revision)] = image
 
+    present = True
+
+    async def image_present(_runner, reference):
+        assert reference == image.resolved_reference
+        return present, ""
+
+    monkeypatch.setattr(ContainerSandboxRunner, "image_present", image_present)
     resolution = await platform.resolve_human_terminal_runtime(engagement.id)
 
     assert resolution.workspace == linked_workspace.resolve()
@@ -638,6 +648,18 @@ async def test_human_terminal_runner_admits_only_the_exact_linked_workspace(tmp_
         engagement.id, "bash", network=False
     )
     assert operator.workspace == linked_workspace.resolve()
+
+    # Issue 1700: an image removed since it was verified is prepared again.
+    present = False
+    prepared = []
+
+    async def prepare(preparer):
+        prepared.append(preparer.lock_path)
+        return image
+
+    monkeypatch.setattr(ContainerImagePreparer, "prepare", prepare)
+    await platform.resolve_human_terminal_runtime(engagement.id)
+    assert prepared == [platform.data_root / "kali-image.lock"]
     assert linked_workspace.resolve() in operator.runner.workspace_roots
     assert (tmp_path / "linked").resolve() not in operator.runner.workspace_roots
 

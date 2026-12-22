@@ -154,13 +154,12 @@ project's last request (`NEBULA_IDLE_WORKER_GRACE_SECONDS`), or at once while
 another project waits for a worker Core could not place. Changing saved policy applies on the next service
 start; a running-limit change remains a separate explicit action.
 
-Search startup can use a verified cached official image. An uncached search image
-or workstation image requiring download/build is held: a daemon worker executes
-that work, so restricting its client would not enforce the worker's memory.
-Support requires a runner that owns and verifies the daemon/build-worker groups
-before starting computation. Fixed inspection and fully verified cached-image
-reuse remain available. No provisioning failure falls back to unrestricted
-Docker, BuildKit or a host shell.
+Installing web search downloads its official image when it is missing; starting
+the service uses only that verified image. Preparing the Kali runtime downloads
+the official base and builds the workstation image when either is missing. These
+downloads and builds are not memory-budget jobs. On Podman, build steps are
+limited to 4 GiB; Docker has no per-build memory option, so a Docker build uses
+the daemon's own limits.
 
 Host commands use the protected local memory runner described below. Report
 PDFs use it too: each render is one `report_pdf` job whose helper process

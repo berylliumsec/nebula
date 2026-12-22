@@ -52,7 +52,7 @@ class InertSetupIO:
 
     async def resolve(self, project_id, *, on_progress=None):
         (await self.store.get(Engagement, project_id))
-        profile = self.platform.resolve_human_terminal_profile(project_id)
+        profile = await self.platform.resolve_human_terminal_profile(project_id)
         if on_progress is not None:
             self.attempts += 1
             self.prepared_projects.append(project_id)
@@ -67,7 +67,7 @@ class InertSetupIO:
         return HumanTerminalRuntimeResolution(
             profile=profile,
             runner=self,
-            workspace=self.platform.workspace_for(project_id),
+            workspace=await self.platform.workspace_for(project_id),
             image=self.image,
         )
 
@@ -76,7 +76,9 @@ async def inert_available(_runner):
     return True, "Synthetic fixed-candidate probe; no program ran"
 
 
-async def forbidden_capture(_runner, *_args, **_kwargs):
+async def forbidden_capture(_runner, *args, **_kwargs):
+    if args[:2] == ("image", "inspect"):
+        return "sha256:" + "b" * 64, "", 0
     raise AssertionError("the setup fixture must not execute an OCI program")
 
 

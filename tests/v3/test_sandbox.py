@@ -5,6 +5,7 @@ from tests.v3.async_test_support import (
 import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
@@ -1422,7 +1423,8 @@ async def test_human_terminal_cold_preparation_pulls_builds_and_verifies(
     assert build[0][1] == "--platform=linux/amd64"
     assert build[0][2] == "--pull=false"
     assert build[0][3] == "--quiet"
-    assert build[0][4].startswith("--tag=localhost/nebula-kali-headless:v11-")
+    assert build[0][4:6] == ("--memory=4096m", "--memory-swap=4096m")
+    assert build[0][6].startswith("--tag=localhost/nebula-kali-headless:v11-")
     assert "FROM docker.io/kalilinux/kali-rolling@sha256:" + "e" * 64 in dockerfiles[0]
     assert "apt-get install -y kali-linux-headless iputils-ping" in dockerfiles[0]
     assert "COPY egress_helper.py /usr/local/bin/nebula-egress" in dockerfiles[0]
@@ -1772,3 +1774,116 @@ def test_workspace_path_with_double_quote_is_rejected_as_unsafe_mount(tmp_path):
 
 
 pytestmark = pytest.mark.anyio
+
+
+async def test_image_preparations_never_overlap_across_owners(tmp_path, monkeypatch):
+    """The host, workers and CLI each hold their own preparer (issue 1700)."""
+
+    running = most = 0
+    waiting = []
+
+    def preparer(on_progress=None):
+        value = ContainerImagePreparer(
+            runner=ContainerSandboxRunner(runtime="/usr/bin/podman"),
+            platform="linux/amd64",
+            source_reference="docker.io/kalilinux/kali-rolling:latest",
+            expected_repository="docker.io/kalilinux/kali-rolling",
+            lock_path=tmp_path / "kali-image.lock",
+            on_progress=on_progress,
+        )
+
+        async def prepare():
+            nonlocal running, most
+            running += 1
+            most = max(most, running)
+            await asyncio.sleep(0.05)
+            running -= 1
+
+        monkeypatch.setattr(value, "_prepare", prepare)
+        return value
+
+    async def progress(detail):
+        waiting.append(detail)
+
+    await asyncio.gather(*(preparer(progress).prepare() for _ in range(3)))
+    assert most == 1
+    assert waiting and "already running" in waiting[0]
+
+
+@pytest.mark.parametrize(
+    ("runtime", "expected"),
+    [
+        ("/usr/bin/podman", ["--memory=4096m", "--memory-swap=4096m"]),
+        ("/usr/bin/docker", []),
+    ],
+)
+async def test_image_build_runs_with_the_podman_memory_limit(
+    monkeypatch, notebook_build_resources, runtime, expected
+):
+    runner = ContainerSandboxRunner(runtime=runtime)
+    preparer = ContainerImagePreparer(
+        runner=runner,
+        platform="linux/amd64",
+        source_reference="docker.io/kalilinux/kali-rolling:latest",
+        expected_repository="docker.io/kalilinux/kali-rolling",
+    )
+    spawned = []
+
+    async def spawn(*argv, **_options):
+        spawned.append(argv)
+        output, error = asyncio.StreamReader(), asyncio.StreamReader()
+        output.feed_eof()
+        error.feed_eof()
+
+        async def wait():
+            return 0
+
+        return SimpleNamespace(stdout=output, stderr=error, returncode=0, wait=wait)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    await preparer._build_derived_image("base@sha256:" + "e" * 64, "local:tag")
+    assert spawned[0][:2] == (runtime, "build")
+    assert [item for item in spawned[0] if item.startswith("--memory")] == expected
+
+
+@pytest.mark.parametrize(
+    ("error", "code", "expected"),
+    [
+        ("", 0, True),
+        ("Error: sha256:dd: image not known", 125, False),
+        ("Error response from daemon: No such image: sha256:dd", 1, False),
+        ("Cannot connect to the Docker daemon", 1, None),
+    ],
+)
+async def test_image_presence_separates_missing_from_unreadable(
+    monkeypatch, error, code, expected
+):
+    runner = ContainerSandboxRunner(runtime="/usr/bin/podman")
+
+    async def capture(*_arguments):
+        return "", error, code
+
+    monkeypatch.setattr(runner, "_capture", capture)
+    assert (await runner.image_present("sha256:dd"))[0] is expected
+
+
+async def test_stale_podman_pause_process_is_explained(monkeypatch):
+    """After a Core container restart, Podman's own error names no recovery."""
+
+    runner = ContainerSandboxRunner(runtime="/usr/bin/podman")
+
+    async def spawn(*_argv, **_options):
+        output, error = asyncio.StreamReader(), asyncio.StreamReader()
+        output.feed_eof()
+        error.feed_data(b"cannot set user namespace\n")
+        error.feed_eof()
+
+        async def wait():
+            return 1
+
+        return SimpleNamespace(stdout=output, stderr=error, returncode=1, wait=wait)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    present, detail = await runner.image_present("sha256:dd")
+    assert present is None
+    assert "pause.pid" in detail and "tmpfs" in detail

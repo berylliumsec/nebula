@@ -27,12 +27,14 @@ from nebula.v3.memory_policy import (
 from nebula.v3.memory_runtime import MemoryComputeController
 from nebula.v3.runner_profiles import container_runner_profile
 from nebula.v3.sandbox import (
-    ContainerImagePreparer,
     ContainerSandboxRunner,
-    SandboxUnavailable,
 )
 from nebula.v3.storage import NebulaStore
-from nebula.v3.web_search import EXPECTED_REPOSITORY, SearchRuntimeUnavailable
+from nebula.v3.web_search import (
+    EXPECTED_REPOSITORY,
+    SOURCE_REFERENCE,
+    SearchRuntimeUnavailable,
+)
 from tests.v3.test_memory_enforcement import IsolatedKernelFixtureRunner
 from tests.v3.test_memory_enforcement import kernel as _kernel_fixture
 
@@ -166,21 +168,34 @@ async def test_pressure_threshold_is_rejected_only_when_selected_policy_requires
     assert (await runtime.initialization_capability(action="install"))["supported"]
 
 
-async def test_missing_cached_image_never_falls_back_to_pull(cached, monkeypatch):
+async def test_install_downloads_a_missing_image_and_start_never_does(
+    cached, monkeypatch
+):
     runtime, _budgets, calls, _document = cached
     inspector = runtime._runner(await runtime._profile())
+    inspect = inspector._capture
+    present = False
 
-    async def missing(*arguments, **_kwargs):
-        calls.append(arguments)
-        return "", "no such image", 1
+    async def capture(*arguments, **options):
+        nonlocal present
+        if arguments[0] == "pull":
+            calls.append(arguments)
+            present = True
+            return "pulled", "", 0
+        if arguments[0] == "image" and not present:
+            calls.append(arguments)
+            return "", "no such image", 1
+        return await inspect(*arguments, **options)
 
-    monkeypatch.setattr(inspector, "_capture", missing)
+    monkeypatch.setattr(inspector, "_capture", capture)
     monkeypatch.setattr(runtime, "_runner", lambda *_args, **_kwargs: inspector)
-    capability = await runtime.initialization_capability(action="install")
-    assert not capability["supported"] and "daemon runner" in capability["detail"]
-    with pytest.raises(SearchRuntimeUnavailable, match="provisioning"):
-        await runtime.install()
-    assert all(call[0] == "image" for call in calls)
+    assert (await runtime.initialization_capability(action="install"))["supported"]
+    assert not (await runtime.initialization_capability())["supported"]
+    with pytest.raises(SearchRuntimeUnavailable, match="not installed"):
+        await runtime.ensure_ready()
+    assert all(call[0] != "pull" for call in calls)
+    assert await runtime.install() == "sha256:" + "a" * 64
+    assert [call for call in calls if call[0] == "pull"] == [("pull", SOURCE_REFERENCE)]
 
 
 class IsolatedSearchRunner(SearchContainerRunner):
@@ -318,55 +333,6 @@ async def test_real_service_oom_has_positive_evidence_and_preserves_logs(
         assert "fixture-ready" in log.read_text()
     finally:
         await runtime.close()
-
-
-@pytest.mark.parametrize("action", ["pull", "build"])
-async def test_image_daemon_compute_is_held_before_any_unrestricted_client(
-    cached, monkeypatch, action
-):
-    runtime, budgets, _calls, _document = cached
-    runner = runtime._runner(await runtime._profile())
-    runner.memory_compute = runtime.memory_compute
-    preparer = ContainerImagePreparer(
-        runner=runner,
-        platform="linux/amd64",
-        source_reference="docker.io/kalilinux/kali-rolling:latest",
-        expected_repository="docker.io/kalilinux/kali-rolling",
-    )
-
-    async def forbidden(*_args, **_kwargs):
-        raise AssertionError("unrestricted daemon client started")
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden)
-    with pytest.raises(SandboxUnavailable, match="memory-managed daemon runner"):
-        await preparer._runtime_command(
-            action, preparer.source_reference, timeout_seconds=10
-        )
-    jobs = await budgets.list_jobs()
-    assert len(jobs) == 1 and jobs[0].state == "blocked"
-    assert jobs[0].reserved_bytes == 0
-    assert jobs[0].resource_kind == "container_image_" + action
-
-
-async def test_image_daemon_compute_is_refused_without_a_budget_controller(
-    cached, monkeypatch
-):
-    runtime, budgets, _calls, _document = cached
-    runner = runtime._runner(await runtime._profile())
-    preparer = ContainerImagePreparer(
-        runner=runner,
-        platform="linux/amd64",
-        source_reference="docker.io/kalilinux/kali-rolling:latest",
-        expected_repository="docker.io/kalilinux/kali-rolling",
-    )
-
-    async def forbidden(*_args, **_kwargs):
-        raise AssertionError("unrestricted daemon client started")
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden)
-    with pytest.raises(SandboxUnavailable, match="memory-managed daemon runner"):
-        await preparer._runtime_command("build", "never-used", timeout_seconds=10)
-    assert await budgets.list_jobs() == []
 
 
 async def test_real_service_waits_at_aggregate_ceiling_without_launching(

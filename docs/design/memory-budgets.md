@@ -53,14 +53,14 @@ without that capability. The durable job snapshot, verified group and usage are
 visible through the same Memory budgets API and Butler actions as other jobs.
 The stable host owns the service; project tools query it through that host.
 
-Only a verified cached official image may start. Fixed image inspection and
-cached-image verification remain administrative controls. Image pull/build is
-held before any client starts: Docker/BuildKit does the work in daemon workers,
-so a memory limit on the CLI would not contain it. A provisioning runner must
-atomically reserve capacity, own immutable daemon/build-worker identities, apply
-and read back hard RAM/swap/pressure controls before work, report usage/OOM, and
-prove every descendant stopped before release. No such daemon adapter is
-implemented here; an absent or stale cached image reports that dependency.
+Only a verified official image may start. Image inspection, download and build
+are administrative controls outside the reservation ledger: they create no job
+and charge no capacity. A Kali build on Podman runs its steps under a 4 GiB
+`--memory`/`--memory-swap` limit that Podman applies where the memory controller
+is delegated. Docker's BuildKit has no per-build memory option, so a Docker build
+is bounded only by the daemon's own limits. One file lock per Core data directory
+(`kali-image.lock`) keeps the host, project workers and the CLI from building the
+same image at once.
 
 ## Operator contract
 

@@ -87,8 +87,8 @@ budget, with no per-query or additional runtime-reserve charge. Butler reports
 its frozen effective policy and observed kernel evidence, including failed or
 uncertain cleanup; it does not equate a saved limit with a running worker limit.
 The service request caps RAM at 512 MiB and swap at zero while preserving stricter
-administrator/environment/profile settings. Cached official images can start;
-image download/build needs a daemon-worker memory adapter and is otherwise held.
+administrator/environment/profile settings. Installing web search downloads its
+official image when missing. Image downloads and builds are not budget jobs.
 
 Large memory inventories retain structured job summaries with explicit
 `at_limit` and `summary_only` flags. They are partial observations, not a complete
@@ -1148,9 +1148,8 @@ execution Project or grant an API worker host execution authority.
 Project policy's Web Search opt-in uses one host-managed service and the host's
 saved engines. Queries create no project-owned service or duplicate reservation.
 A memory-admission or readiness refusal remains visible; an explicit retry uses
-the same owner and never falls back to an unrestricted local launch. Image
-download/build remains unavailable without a verified daemon-side memory runner;
-inspect and use only a fully verified cached image in that environment.
+the same owner and never falls back to an unrestricted local launch. A missing
+search image is downloaded by the Web Search install action, not by a query.
 Host-mode commands need the protected local memory runner. When the Memory
 budgets `local` environment reports unsupported, tell the operator to run
 `sudo systemctl enable --now nebula-memory-runner@<user>` on the Core host;
@@ -1488,7 +1487,10 @@ Read `setup/status` before cancellation and pass the current own `operation_id`;
 Core preserves stale-ID, cancellation and idempotency guards. Accepted preparation
 is still pending. Report the actual error, cancelled or ready phase from a later
 Core status read, and retry only the requested operation. A shared automation
-image can separately be prepared through `automation/runtime/prepare`; its global
+image can separately be prepared through `automation/runtime/prepare`, which
+rebuilds the image when container storage no longer has it. Automation runtime
+status is ready only while that image exists. A build can take many minutes:
+report it as pending and read `automation/runtime` for the result. Its global
 image metadata is distinct from the project's execution policy or Host consent.
 
 

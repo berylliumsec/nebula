@@ -13,8 +13,10 @@ from .automation_runtime import AutomationRuntimeInfo
 from .domain import AutomationProjectPolicy, Engagement, RunnerProfile
 from .runner_profiles import container_runner_profile
 from .runtime_prepared_catalog import (
+    KALI_IMAGE_MISSING_DETAIL,
     _runner_profile_fingerprint,
     automation_runtime_metadata,
+    image_preparation_lock,
     persist_runtime_metadata,
 )
 from .sandbox import ContainerImagePreparer, ContainerSandboxRunner
@@ -94,7 +96,13 @@ class HostAutomationRuntime:
                 )[0].id,
                 detail="the existing Kali headless runtime has not been prepared for this runner configuration",
             )
-        healthy, detail = await self.runner_factory(profile).available()
+        runner = self.runner_factory(profile)
+        healthy, detail = await runner.available()
+        if healthy:
+            present, problem = await runner.image_present(metadata["image"])
+            if not present:
+                healthy = False
+                detail = KALI_IMAGE_MISSING_DETAIL if present is False else problem
         return AutomationRuntimeInfo(
             configured=True,
             ready=healthy,
@@ -156,6 +164,7 @@ class HostAutomationRuntime:
                 platform=profile.platform,
                 source_reference=source,
                 expected_repository=KALI_REPOSITORY,
+                lock_path=image_preparation_lock(self.data_root),
             ).prepare()
             # A concurrent trust/configuration change must not advertise this image.
             latest = await self.store.get(RunnerProfile, profile.id)
