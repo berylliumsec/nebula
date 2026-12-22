@@ -34,6 +34,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from .domain import utc_now
 from .kali_tool_inventory import MANIFEST_SCHEMA, TOOL_NAME_PATTERN
+from .podman_memory import group_is_empty
 
 if TYPE_CHECKING:
     from .memory_runtime import MemoryComputeController
@@ -793,6 +794,7 @@ class ContainerEgressController(EgressController):
             "--pids-limit=16",
             "--memory=64m",
             "--memory-swap=64m",
+            *_podman_cgroups(runtime_argv),
             "--cpus=0.1",
             f"--entrypoint={self.helper_executable}",
         ]
@@ -879,6 +881,7 @@ class ContainerEgressController(EgressController):
             "--pids-limit=32",
             "--memory=64m",
             "--memory-swap=64m",
+            *_podman_cgroups(runtime_argv),
             "--cpus=0.25",
             "--tmpfs=/run:rw,noexec,nosuid,nodev,size=4m",
             f"--entrypoint={self.helper_executable}",
@@ -2498,6 +2501,14 @@ class ContainerSandboxRunner(SandboxRunner):
             raise SandboxUnavailable(
                 "terminal container remains after removal was requested"
             ) from cleanup_error
+        if (
+            self.profile.runtime_type == ContainerRuntimeType.PODMAN
+            and re.fullmatch(r"[a-f0-9]{64}", container_name)
+            and not await group_is_empty(container_name)
+        ):
+            raise SandboxUnavailable(
+                "Podman removed the container but its processes are still running"
+            ) from cleanup_error
 
 
 @dataclass(frozen=True)
@@ -3483,6 +3494,11 @@ def _is_local_machine_endpoint(endpoint: str) -> bool:
         "127.0.0.1",
         "::1",
     }
+
+
+def _podman_cgroups(runtime_argv: list[str]) -> list[str]:
+    """Podman can be configured without cgroups, which silently drops limits."""
+    return ["--cgroups=enabled"] if Path(runtime_argv[0]).name == "podman" else []
 
 
 def _runtime_environment() -> dict[str, str]:

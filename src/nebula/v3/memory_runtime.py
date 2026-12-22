@@ -23,6 +23,7 @@ from .memory_budget import (
 )
 from .memory_guard import MemoryLaunchGuard, install_memory_guard
 from .memory_guard import observe_memory_group
+from .podman_memory import is_podman, podman_info
 from .diagnostics import create_diagnostic_task, record_caught_exception
 from .memory_policy import (
     GIB,
@@ -252,19 +253,25 @@ def managed_compute(
 async def probe_memory_runner(
     runner, *, profile_id: str | None = None
 ) -> MemoryRunnerCapabilities:
+    from .memory_recovery import runner_identity
+
     healthy, detail = await runner.available()
     if not healthy:
         return MemoryRunnerCapabilities(
             environment="container", profile_id=profile_id, detail=detail
         )
-    output, error, code = await runner._capture("info", "--format", "{{json .}}")
-    if code:
+    podman = is_podman(runner)
+    if podman:
+        document, error = await podman_info(runner), None
+    else:
+        output, error, code = await runner._capture("info", "--format", "{{json .}}")
+        document = None if code else json.loads(output)
+    if document is None:
         return MemoryRunnerCapabilities(
             environment="container",
             profile_id=profile_id,
             detail=error or "Memory controller capabilities could not be read",
         )
-    document = json.loads(output)
     host = document.get("host", document.get("Host", {}))
     version = str(
         document.get(
@@ -278,13 +285,26 @@ async def probe_memory_runner(
     capacity = document.get("MemTotal", host.get("memTotal", host.get("MemTotal")))
     capacity = capacity if type(capacity) is int and capacity >= 16 * MIB else None
     supported = supported and capacity is not None
-    authority = document.get("ID")
-    supported = supported and (
-        runner.profile is not None
-        and runner.profile.runtime_type.value == "docker"
-        and isinstance(authority, str)
-        and 8 <= len(authority) <= 200
-    )
+    delegated = supported
+    if podman:
+        # Marking the store here lets the launch and every later check agree.
+        supported = supported and (
+            await runner_identity(runner, create=True) is not None
+        )
+    else:
+        authority = document.get("ID")
+        supported = supported and (
+            runner.profile is not None
+            and runner.profile.runtime_type.value == "docker"
+            and isinstance(authority, str)
+            and 8 <= len(authority) <= 200
+        )
+    if podman and not delegated:
+        unsupported = "Podman cannot enforce memory limits here: the cgroup-v2 memory controller is not delegated to the account that runs Core. Delegate it (inside a container, give Core's container a writable cgroup with the memory controller), then try again; work will remain held."
+    elif podman:
+        unsupported = "Podman's container store cannot prove cleanup. Managed work needs rootless Podman running locally on Linux with writable persistent storage, not a remote connection, socket or Podman Machine; work will remain held."
+    else:
+        unsupported = "This OCI runner needs a delegated cgroup-v2 memory controller and a stable Docker daemon identity, or a certified memory-runner agent; work will remain held."
     return MemoryRunnerCapabilities(
         environment="container",
         profile_id=profile_id,
@@ -296,7 +316,7 @@ async def probe_memory_runner(
         capacity_bytes=capacity,
         detail="Dedicated cgroup-v2 job containers verify memory and swap before release. Explicit running-limit changes require kernel readback; memory.high is unavailable on this adapter."
         if supported
-        else "This OCI runner needs a delegated cgroup-v2 memory controller and a stable Docker daemon identity, or a certified memory-runner agent; work will remain held.",
+        else unsupported,
     )
 
 
@@ -383,6 +403,7 @@ class MemoryComputeController:
         claimed = False
         monitor = None
         reservation_owner = None
+        podman = is_podman(runner)
 
         async def sample_usage():
             while True:
@@ -390,7 +411,7 @@ class MemoryComputeController:
                 immutable_group = (
                     guard.container_id if guard and guard.container_id else group
                 )
-                if persistent:
+                if persistent and not podman:
                     oom, _error, code = await runner._capture(
                         "inspect", immutable_group, "--format", "{{.State.OOMKilled}}"
                     )
@@ -399,8 +420,18 @@ class MemoryComputeController:
                         # evidence. Retain the object for final readback.
                         await runner._capture("kill", immutable_group)
                         return
-                sample = await observe_memory_group(runner, job_id, immutable_group)
+                sample = (
+                    await guard.observe(runner, immutable_group)
+                    if guard is not None
+                    else await observe_memory_group(runner, job_id, immutable_group)
+                )
                 if sample is not None:
+                    if podman and sample.oom_kill_count:
+                        if persistent:
+                            guard.last_sample = sample
+                            await runner._capture("kill", immutable_group)
+                            return
+                        await guard.acknowledge_oom(runner, immutable_group)
                     try:
                         await self.service.observe(job_id, sample)
                         if guard is not None:
@@ -435,6 +466,11 @@ class MemoryComputeController:
         async def finished(evidence):
             current = await self.service.get_job(job_id)
             await cleanup_authority(current)
+            if podman and current.evidence is not None:
+                # The last kernel readback, including any live limit change.
+                evidence = evidence.model_copy(
+                    update={"applied": current.evidence.applied}
+                )
             await self.service.finish(job_id, current.revision, evidence)
 
         async def unstarted(group_id, detail):
@@ -496,11 +532,17 @@ class MemoryComputeController:
                 raise MemoryBudgetConflict(
                     "job already has an execution owner or a terminal result; explicit retries need a new job identity"
                 )
+            identity = await runner_identity(runner, create=True)
+            if identity is None:
+                # Without it, nothing could later prove cleanup and free capacity.
+                raise MemoryEnforcementUnavailable(
+                    "the runner's identity is unavailable; the job was not started"
+                )
             job = await self.service.claim_start(
                 job_id,
                 job.revision,
                 owner=reservation_owner.model_copy(
-                    update={"runner_identity": await runner_identity(runner)}
+                    update={"runner_identity": identity}
                 ),
             )
             claimed = True
@@ -513,6 +555,7 @@ class MemoryComputeController:
                 finished,
                 unstarted,
                 on_groups_created=created,
+                podman=podman,
             )
             result = await runner.run_stream(
                 request,

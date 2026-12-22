@@ -49,7 +49,8 @@ volume so replacing the Core container does not discard the image. With rootless
 Podman inside that container, also mount `XDG_RUNTIME_DIR` as tmpfs. Podman keeps
 a process ID there that must not survive a restart; if it does, every Podman
 command fails with `cannot set user namespace` until `libpod/tmp/pause.pid` in
-that directory is deleted.
+that directory is deleted. Container commands also need delegated memory limits;
+see [Rootless Podman](MEMORY_BUDGETS.md#rootless-podman).
 
 Each chat, mission, or harness session receives one container. Only its Project
 workspace is mounted. The root filesystem is read-only; `/tmp` is isolated; the
