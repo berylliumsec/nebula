@@ -816,6 +816,23 @@ def test_rule_refusal_is_not_permitted_and_other_failures_carry_no_limit():
     assert "limit" not in invalid
 
 
+def test_command_boundary_refusal_names_the_argument_to_correct():
+    reason = "cwd must be a folder inside the project workspace"
+    refusal = tool_failure(
+        _spec(),
+        {"cwd": "/"},
+        PolicyDenied(
+            PolicyDecision(
+                effect=PolicyEffect.DENY, reason=reason, rule="automation_boundary"
+            )
+        ),
+        phase="before_execution",
+    )
+    assert refusal["category"] == "permission_denied"
+    assert refusal["problem"] == reason
+    assert "correct it" in refusal["next_action"]
+
+
 def test_policy_refusal_tells_the_model_why_and_what_to_change():
     reason = (
         "this network-capable tool cannot prove its destination under bounded scope; "

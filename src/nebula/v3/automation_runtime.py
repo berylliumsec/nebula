@@ -2010,7 +2010,8 @@ class AutomationRuntimeManager:
             path = Path(request.cwd)
             if path.is_absolute() or ".." in path.parts:
                 raise AutomationPolicyDenied(
-                    "Docker cwd must remain inside the project workspace"
+                    "cwd must be a folder inside the project workspace, written "
+                    "relative to it; use '.' for the workspace itself"
                 )
         timeout_ms = min(
             request.timeout_ms or managed.policy.max_timeout_ms,
@@ -3174,7 +3175,10 @@ class AutomationRuntimeManager:
         if network == AutomationNetworkMode.NONE:
             return
         if not managed.policy.network_enabled:
-            raise AutomationPolicyDenied("project networking is disabled")
+            raise AutomationPolicyDenied(
+                "project networking is disabled; use network 'none' for work that "
+                "needs no network"
+            )
         if managed.scope is None:
             raise AutomationPolicyDenied("project has no scope policy")
         if managed.scope.bypass_permissions:

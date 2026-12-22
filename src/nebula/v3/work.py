@@ -189,7 +189,8 @@ class ButlerStageSummariesWrite(NebulaModel):
 
 
 class WorkListRequest(NebulaModel):
-    project_name: str | None = Field(default=None, min_length=1, max_length=300)
+    # Models often send "" for an unused optional; it means this project.
+    project_name: str | None = Field(default=None, max_length=300)
     offset: int = Field(default=0, ge=0)
     limit: int = Field(default=20, ge=1, le=100)
 
@@ -2272,7 +2273,11 @@ def work_components(
         "work_list": (
             "List Work summaries. Start without offset, then call again with each returned next_offset until it is null; repeat project_name for a linked child. Use work_get for a full description.",
             {
-                "project_name": {"type": "string", "minLength": 1, "maxLength": 300},
+                "project_name": {
+                    "type": "string",
+                    "maxLength": 300,
+                    "description": "A linked child project; omit it for this project.",
+                },
                 "offset": {
                     "type": "integer",
                     "minimum": 0,

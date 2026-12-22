@@ -122,7 +122,15 @@ def command_specs(
                         "minLength": 1,
                         "maxLength": 200_000,
                     },
-                    "cwd": {"type": "string", "default": ".", "maxLength": 4_096},
+                    "cwd": {
+                        "type": "string",
+                        "default": ".",
+                        "maxLength": 4_096,
+                        "description": (
+                            "Folder to run in, relative to the project workspace. "
+                            "Omit it to use the workspace itself."
+                        ),
+                    },
                     "timeout_ms": {
                         "type": ["integer", "null"],
                         "minimum": 1_000,
@@ -133,6 +141,10 @@ def command_specs(
                         "type": "string",
                         "enum": ["none", "project_scope"],
                         "default": "none",
+                        "description": (
+                            "Use project_scope only for a command that must reach "
+                            "the network."
+                        ),
                     },
                 },
                 "required": ["command"],
