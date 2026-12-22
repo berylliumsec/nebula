@@ -1,8 +1,7 @@
 """One aggregate reservation for a kernel-managed, persistent search service.
 
-Image provisioning is deliberately separate: a memory limit on a Docker client
-does not contain the daemon's pull/build work. Only verified cached images are
-usable until that daemon-side runner contract is available.
+Install downloads the official image when it is not cached. Starting the service
+never downloads: only an image whose digest was verified may run.
 """
 
 from __future__ import annotations
@@ -42,6 +41,7 @@ from .sandbox import (
 from .web_search import (
     CONTAINER_PORT,
     EXPECTED_REPOSITORY,
+    PULL_TIMEOUT_SECONDS,
     SOURCE_REFERENCE,
     SearchRuntime,
     SearchRuntimeUnavailable,
@@ -50,6 +50,10 @@ from .web_search import (
     _normalized_repository,
     load_settings,
 )
+
+
+class SearchImageMissing(SearchRuntimeUnavailable):
+    """The search image is not in local container storage."""
 
 
 @dataclass(frozen=True)
@@ -177,18 +181,40 @@ class ManagedSearchRuntime(SearchRuntime):
             configuration=configuration, port=port, image=image, **kwargs
         )
 
-    async def _cached_image(self, runner) -> CachedSearchImage:
+    async def _image_reference(self) -> tuple[str, str | None]:
         settings = await load_settings(self.store)
         accepted = settings.image_digest if settings else None
-        reference = (
-            f"{EXPECTED_REPOSITORY}@{accepted}" if accepted else SOURCE_REFERENCE
+        return (
+            f"{EXPECTED_REPOSITORY}@{accepted}" if accepted else SOURCE_REFERENCE,
+            accepted,
         )
+
+    async def _pull_image(self, runner) -> None:
+        """Download the accepted digest, or the official image on first install."""
+
+        reference, _ = await self._image_reference()
+        try:
+            stdout, stderr, code = await runner.pull_image(
+                reference, timeout_seconds=PULL_TIMEOUT_SECONDS
+            )
+        except asyncio.TimeoutError as error:
+            raise SearchRuntimeUnavailable(
+                "The search image download timed out; try again"
+            ) from error
+        if code:
+            raise SearchRuntimeUnavailable(
+                "The search image could not be downloaded: "
+                + (stderr or stdout or str(code))[-500:]
+            )
+
+    async def _cached_image(self, runner) -> CachedSearchImage:
+        reference, accepted = await self._image_reference()
         output, error, code = await runner._capture(
             "image", "inspect", reference, "--format", "{{json .}}"
         )
         if code:
-            raise SearchRuntimeUnavailable(
-                "No verified cached search image is available. Image download/build needs a memory-managed daemon runner; Nebula will not launch an unrestricted provisioning client. "
+            raise SearchImageMissing(
+                "The search image is not installed. Install web search to download it. "
                 + error[-300:]
             )
         document = json.loads(output)
@@ -252,7 +278,15 @@ class ManagedSearchRuntime(SearchRuntime):
             healthy, detail = await runner.available()
             if not healthy:
                 raise SearchRuntimeUnavailable(detail)
-            await self._cached_image(runner)
+            try:
+                await self._cached_image(runner)
+            except SearchImageMissing:
+                if action != "install":
+                    raise
+                return {
+                    "supported": True,
+                    "detail": "Install downloads the official search image and pins the digest the container runtime proves.",
+                }
             if action != "install":
                 capability = await probe_memory_runner(
                     runner, profile_id=runner.memory_profile_id
@@ -294,7 +328,12 @@ class ManagedSearchRuntime(SearchRuntime):
         healthy, detail = await runner.available()
         if not healthy:
             raise SearchRuntimeUnavailable(detail)
-        image = await self._cached_image(runner)
+        try:
+            image = await self._cached_image(runner)
+        except SearchImageMissing:
+            # diagnostic-expected: a first install, or an image removed since.
+            await self._pull_image(runner)
+            image = await self._cached_image(runner)
         await self.record(image_digest=image.digest)
         return image.digest
 

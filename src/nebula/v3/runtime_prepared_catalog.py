@@ -12,6 +12,16 @@ from .domain import RunnerProfile as StoredRunnerProfile, utc_now
 from .sandbox import PreparedContainerImage
 
 KALI_RUNTIME_METADATA_SCHEMA = "nebula.kali-runtime/v1"
+KALI_IMAGE_MISSING_DETAIL = (
+    "the prepared Kali image is no longer in container storage; prepare the "
+    "runtime again to rebuild it"
+)
+
+
+def image_preparation_lock(data_root: Path) -> Path:
+    """One lock for every process that prepares this Core's Kali image."""
+
+    return data_root / "kali-image.lock"
 
 
 class RuntimeCatalogError(ValueError):

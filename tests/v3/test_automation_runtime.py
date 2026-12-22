@@ -2126,6 +2126,48 @@ async def test_runtime_info_is_not_ready_before_kali_image_preparation(tmp_path)
     assert info.detail == "the existing Kali headless runtime has not been prepared"
 
 
+async def test_a_lost_kali_image_is_not_ready_and_starts_no_session(
+    tmp_path, monkeypatch
+):
+    """The saved record alone must never stand in for the image (issue 1700)."""
+
+    manager, _store, _artifacts, engagement, sessions = await runtime(tmp_path)
+    profile = (await manager.store.list_entities(RunnerProfile, limit=1))[0]
+    digest = "sha256:" + "d" * 64
+    manager.cached_runtime_provider = lambda: {
+        "image": digest,
+        "digest": digest,
+        "inventory": [],
+        "runner_profile_id": profile.id,
+        "runner_profile_revision": profile.revision,
+    }
+    present = False
+
+    async def available(_runner):
+        return True, "healthy"
+
+    async def image_present(_runner, _reference):
+        return present, "image not known"
+
+    monkeypatch.setattr(
+        automation_runtime.ContainerSandboxRunner, "available", available
+    )
+    monkeypatch.setattr(
+        automation_runtime.ContainerSandboxRunner, "image_present", image_present
+    )
+    info = await manager.runtime_info()
+    assert not info.ready and "no longer in container storage" in info.detail
+    owner = dict(engagement_id=engagement.id, owner_kind="mission", owner_id="m")
+    with pytest.raises(
+        automation_runtime.AutomationRuntimeUnavailable,
+        match="prepare the runtime again",
+    ):
+        await manager.session(**owner)
+    present = True
+    assert (await manager.runtime_info()).ready
+    assert (await manager.session(**owner)).runtime_digest == digest
+
+
 async def test_runtime_output_artifacts_are_owner_scoped_searchable_and_bounded(
     tmp_path,
 ):

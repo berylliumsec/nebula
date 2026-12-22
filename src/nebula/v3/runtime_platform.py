@@ -54,6 +54,7 @@ from .sandbox import (
 from .storage import NebulaStore
 from .runtime_prepared_catalog import (
     RuntimeCatalogError,
+    image_preparation_lock,
     persist_runtime_metadata,
     read_runtime_metadata,
     automation_runtime_metadata,
@@ -741,6 +742,15 @@ class RuntimePlatform:
         workspace = await self.workspace_for(engagement_id)
         key = (profile.id, profile.revision)
         image = self._prepared_images.get(key)
+        if image is not None:
+            present, _ = await self._runner(profile).image_present(
+                image.resolved_reference
+            )
+            if present is False:
+                # Removed since it was verified: prepare it again.
+                if self._prepared_images.get(key) is image:
+                    del self._prepared_images[key]
+                image = None
         if image is None:
             lock = self._image_locks.setdefault(key, asyncio.Lock())
             async with lock:
@@ -756,6 +766,7 @@ class RuntimePlatform:
                             source_reference=self.kali_source_image,
                             expected_repository=self.kali_repository,
                             on_progress=on_progress,
+                            lock_path=image_preparation_lock(self.data_root),
                         ).prepare()
                     except (SandboxError, ValueError) as exc:
                         record_caught_exception(

@@ -83,6 +83,7 @@ from .credential_placeholders import (
     to_environment_references,
 )
 from .redaction import redact_text
+from .runtime_prepared_catalog import KALI_IMAGE_MISSING_DETAIL
 from .saved_credentials import saved_credentials_in
 from .sandbox import (
     ContainerEgressController,
@@ -1775,6 +1776,11 @@ class AutomationRuntimeManager:
             )
         runner = self._runner(profile)
         healthy, detail = await runner.available()
+        if healthy and self.cached_runtime_provider is not None:
+            present, problem = await runner.image_present(self.runtime_image)
+            if not present:
+                healthy = False
+                detail = KALI_IMAGE_MISSING_DETAIL if present is False else problem
         return AutomationRuntimeInfo(
             configured=True,
             ready=healthy and prepared,
@@ -2901,6 +2907,9 @@ class AutomationRuntimeManager:
                     )
                 return managed
             async with self._session_lock:
+                if self.cached_runtime_provider is not None:
+                    # Another process may have rebuilt the shared image.
+                    self._refresh_cached_runtime()
                 profile = await self._select_runner(policy)
                 if not self.runtime_image or not self.runtime_digest:
                     raise AutomationRuntimeUnavailable(
@@ -2913,6 +2922,12 @@ class AutomationRuntimeManager:
                     raise AutomationRuntimeUnavailable(
                         "the selected runner does not own the prepared Kali runtime"
                     )
+                if self.cached_runtime_provider is not None:
+                    present, _ = await self._runner(profile).image_present(
+                        self.runtime_image
+                    )
+                    if present is False:
+                        raise AutomationRuntimeUnavailable(KALI_IMAGE_MISSING_DETAIL)
                 workspace = (
                     (await resolve_workspace(self.workspace_resolver, engagement_id))
                     .expanduser()

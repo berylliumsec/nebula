@@ -6,7 +6,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from nebula.v3.database import ButlerMemoryItemRow, ProjectOwnershipRow, RuntimeCommandRow
+from nebula.v3.database import (
+    ButlerMemoryItemRow,
+    ProjectOwnershipRow,
+    RuntimeCommandRow,
+)
 from nebula.v3.diagnostics import DiagnosticManager
 from nebula.v3.domain import (
     Engagement,
@@ -140,7 +144,9 @@ async def test_saved_pressure_reaches_exact_worker_grants_and_cache_expires(sett
         await client.close()
 
 
-async def test_remote_pressure_wait_refreshes_at_the_original_sample_expiry(monkeypatch):
+async def test_remote_pressure_wait_refreshes_at_the_original_sample_expiry(
+    monkeypatch,
+):
     lease = ProjectLease("synthetic-project", "synthetic-runtime", 1)
     now = 10.75
     sample = replace(ManualMonitor(busy=True).value, sampled_at=10.0).evaluate(
@@ -303,7 +309,14 @@ async def test_shared_automation_image_prepare_replay_and_changed_runner(setting
         assert settings.managed.database.task_session() is None
         return True, "Synthetic verified runner"
 
-    runtime.runner_factory = lambda _: SimpleNamespace(available=available)
+    stored = True
+
+    async def image_present(_reference):
+        return stored, "image not known"
+
+    runtime.runner_factory = lambda _: SimpleNamespace(
+        available=available, image_present=image_present
+    )
     digest = "sha256:" + "a" * 64
 
     class Preparer:
@@ -311,6 +324,8 @@ async def test_shared_automation_image_prepare_replay_and_changed_runner(setting
             calls.append(kwargs)
 
         async def prepare(self):
+            nonlocal stored
+            stored = True
             return PreparedContainerImage(
                 source_reference="docker.io/kalilinux/kali-rolling:latest",
                 base_resolved_reference="base@" + digest,
@@ -333,6 +348,12 @@ async def test_shared_automation_image_prepare_replay_and_changed_runner(setting
     ).json() == prepared.json() and len(calls) == 1
     assert automation_runtime_metadata(settings.managed.data)["digest"] == digest
     assert (await settings.client.get("/api/v1/automation/runtime")).json()["ready"]
+    # Issue 1700: a lost image is reported, and preparing again rebuilds it.
+    stored = False
+    lost = (await settings.client.get("/api/v1/automation/runtime")).json()
+    assert not lost["ready"] and "no longer in container storage" in lost["detail"]
+    rebuilt = await settings.mutate("automation/runtime/prepare", key="rebuild")
+    assert rebuilt.json()["ready"] and len(calls) == 2
     await settings.store.update(
         RunnerProfile,
         profile.id,

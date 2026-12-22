@@ -20,12 +20,13 @@ import struct
 import termios
 import tempfile
 from abc import ABC, abstractmethod
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal, cast
+from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Literal, cast
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -1564,6 +1565,36 @@ class ContainerSandboxRunner(SandboxRunner):
         )
         return True, detail
 
+    async def image_present(self, reference: str) -> tuple[bool | None, str]:
+        """Whether local storage still holds an image.
+
+        None means the runtime could not answer, which is never proof that the
+        image is gone.
+        """
+
+        try:
+            _, error, code = await self._capture(
+                "image", "inspect", reference, "--format", "{{.Id}}"
+            )
+        except (OSError, asyncio.TimeoutError, SandboxError) as exc:
+            record_caught_exception(
+                "sandbox",
+                "sandbox.image_presence_unread",
+                "The container runtime could not report whether an image exists.",
+                exc,
+                stage="sandbox",
+            )
+            return None, str(exc)[:1000] or type(exc).__name__
+        if code == 0:
+            return True, ""
+        lowered = error.lower()
+        if any(
+            text in lowered
+            for text in ("no such image", "image not known", "no such object")
+        ):
+            return False, error[:1000]
+        return None, (error or str(code))[:1000]
+
     async def _capture_podman_health(self) -> tuple[str, str, int]:
         """Capture fixed-size Podman admission fields without pipe races."""
 
@@ -1657,8 +1688,16 @@ class ContainerSandboxRunner(SandboxRunner):
             int(process.returncode or 0),
         )
 
+    async def pull_image(
+        self, reference: str, *, timeout_seconds: int
+    ) -> tuple[str, str, int]:
+        return await self._capture("pull", reference, timeout_seconds=timeout_seconds)
+
     async def _capture(
-        self, *arguments: str, include_context: bool = True
+        self,
+        *arguments: str,
+        include_context: bool = True,
+        timeout_seconds: int = 10,
     ) -> tuple[str, str, int]:
         runtime_argv = (
             self._runtime_argv()
@@ -1678,11 +1717,11 @@ class ContainerSandboxRunner(SandboxRunner):
             env=_runtime_environment(),
         )
         stdout, stderr = await _communicate_limited(
-            process, timeout_seconds=10, output_bytes=2_000_000
+            process, timeout_seconds=timeout_seconds, output_bytes=2_000_000
         )
         return (
             stdout.decode("utf-8", errors="replace").strip(),
-            stderr.decode("utf-8", errors="replace").strip(),
+            _explain_runtime_error(stderr.decode("utf-8", errors="replace").strip()),
             int(process.returncode or 0),
         )
 
@@ -2501,6 +2540,7 @@ class ContainerImagePreparer:
     """Verify official Kali and prepare a pinned local headless-tool image."""
 
     _derived_repository = "localhost/nebula-kali-headless"
+    _build_memory_mb = 4096
     _recipe_version = "v11"
     _installed_packages = (
         "kali-linux-headless",
@@ -2531,6 +2571,7 @@ class ContainerImagePreparer:
         expected_repository: str,
         pull_timeout_seconds: int = 900,
         build_timeout_seconds: int = 3600,
+        lock_path: Path | None = None,
         on_progress: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         if platform not in {"linux/amd64", "linux/arm64"}:
@@ -2580,6 +2621,7 @@ class ContainerImagePreparer:
         )
         self.pull_timeout_seconds = pull_timeout_seconds
         self.build_timeout_seconds = build_timeout_seconds
+        self.lock_path = lock_path
         self.on_progress = on_progress
 
     async def _progress(self, detail: str) -> None:
@@ -2587,6 +2629,43 @@ class ContainerImagePreparer:
             await self.on_progress(detail)
 
     async def prepare(self) -> PreparedContainerImage:
+        async with self._exclusive_preparation():
+            return await self._prepare()
+
+    @asynccontextmanager
+    async def _exclusive_preparation(self) -> AsyncIterator[None]:
+        """Let one process at a time build into the shared container storage.
+
+        The host, every project worker and the CLI prepare the same tag. The
+        kernel drops the lock when its holder exits, so a crash cannot leave it
+        held.
+        """
+
+        if self.lock_path is None:
+            yield
+            return
+        descriptor = os.open(
+            self.lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600
+        )
+        try:
+            announced = False
+            while True:
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    # diagnostic-expected: another preparation owns the image.
+                    if not announced:
+                        announced = True
+                        await self._progress(
+                            "Waiting for the Kali image preparation already running."
+                        )
+                    await asyncio.sleep(0.25)
+            yield
+        finally:
+            os.close(descriptor)
+
+    async def _prepare(self) -> PreparedContainerImage:
         await self._progress("Checking Docker and the local Kali image cache.")
         available, detail = await self.runner.available()
         if not available:
@@ -3119,6 +3198,19 @@ class ContainerImagePreparer:
             f"{self._recipe_version}-{digest.removeprefix('sha256:')}"
         )
 
+    def _build_memory_arguments(self) -> tuple[str, ...]:
+        """Cap build steps where the runtime can enforce it.
+
+        Podman applies the limit to each step's cgroup. Docker's BuildKit has no
+        per-build memory option, so Docker builds use the daemon's own limits.
+        """
+
+        profile = self.runner.profile
+        if profile is None or profile.runtime_type != ContainerRuntimeType.PODMAN:
+            return ()
+        limit = f"{self._build_memory_mb}m"
+        return (f"--memory={limit}", f"--memory-swap={limit}")
+
     async def _build_derived_image(
         self,
         base_resolved_reference: str,
@@ -3189,6 +3281,7 @@ CMD ["/bin/bash"]
                 f"--platform={self.platform}",
                 "--pull=false",
                 "--quiet",
+                *self._build_memory_arguments(),
                 f"--tag={derived_tag}",
                 str(context),
                 timeout_seconds=self.build_timeout_seconds,
@@ -3197,32 +3290,6 @@ CMD ["/bin/bash"]
     async def _runtime_command(
         self, *arguments: str, timeout_seconds: int
     ) -> tuple[str, str, int]:
-        if arguments and arguments[0] in {"pull", "build"}:
-            # Docker/BuildKit performs this work in the daemon, outside any
-            # cgroup applied to its client. A CLI limit is not containment.
-            detail = (
-                "Image download/build requires a memory-managed daemon runner "
-                "that reserves capacity and verifies limits on its build/transfer "
-                "workers. This runner has no such contract; use a fully verified "
-                "cached image. No unrestricted image provisioning was started."
-            )
-            controller = getattr(self.runner, "memory_compute", None)
-            if controller is not None:
-                from .memory_policy import MemoryEnforcementUnavailable
-                from .memory_runtime import compute_context
-
-                context = compute_context.get()
-                try:
-                    await controller.reject_unsupported(
-                        "container",
-                        project_id=context.project_id if context else None,
-                        resource_kind="container_image_" + arguments[0],
-                        resource_id=self.source_reference,
-                        detail=detail,
-                    )
-                except MemoryEnforcementUnavailable as error:
-                    raise SandboxUnavailable(str(error)) from error
-            raise SandboxUnavailable(detail)
         process = await asyncio.create_subprocess_exec(
             *self.runner._runtime_argv(),
             *arguments,
@@ -3246,9 +3313,22 @@ CMD ["/bin/bash"]
             raise SandboxUnavailable("container runtime operation timed out") from exc
         return (
             stdout.decode("utf-8", errors="replace"),
-            stderr.decode("utf-8", errors="replace"),
+            _explain_runtime_error(stderr.decode("utf-8", errors="replace")),
             int(process.returncode or 0),
         )
+
+
+def _explain_runtime_error(stderr: str) -> str:
+    """Say how to recover when rootless Podman outlived a container restart."""
+
+    if "cannot set user namespace" not in stderr:
+        return stderr
+    return (
+        stderr.strip() + ": Podman's saved pause process ID is left over from before a "
+        "restart. Delete libpod/tmp/pause.pid in Core's Podman runtime directory "
+        "(XDG_RUNTIME_DIR), then try again. Mount that directory as tmpfs so a "
+        "restart clears it."
+    )
 
 
 def _normalized_repository(value: str) -> str:

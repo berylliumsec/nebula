@@ -40,6 +40,17 @@ local derivative containing Nebula's egress helper, generates a binary inventory
 and freezes the local image ID and runner revision. Agent sessions always start
 with pulling disabled.
 
+The first build downloads the full Kali tool set and can take many minutes. If
+Core stops during a build, prepare the runtime again; the unfinished image is
+not kept. The runtime is reported ready only while the prepared image is still in
+container storage. If the image was removed, preparing again rebuilds it. When
+Core itself runs in a container, keep its container storage on a persistent
+volume so replacing the Core container does not discard the image. With rootless
+Podman inside that container, also mount `XDG_RUNTIME_DIR` as tmpfs. Podman keeps
+a process ID there that must not survive a restart; if it does, every Podman
+command fails with `cannot set user namespace` until `libpod/tmp/pause.pid` in
+that directory is deleted.
+
 Each chat, mission, or harness session receives one container. Only its Project
 workspace is mounted. The root filesystem is read-only; `/tmp` is isolated; the
 worker is non-root; capabilities are dropped; no host credentials, sockets, or
