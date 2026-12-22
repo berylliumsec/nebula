@@ -11,12 +11,14 @@ from typing import Any
 from .diagnostics import create_diagnostic_task, record_caught_exception
 from .domain import utc_now
 from .memory_budget import MemoryBudgetService, MemoryJob
+from .memory_guard import observe_memory_group
 from .memory_policy import (
     MemoryBudgetConflict,
     MemoryEnforcementEvidence,
     MemoryEnforcementUnavailable,
     MemoryLimits,
 )
+from .podman_memory import is_podman, podman_identity
 from .process_identity import (
     launch_owner_ended,
     origin_boot,
@@ -42,11 +44,16 @@ def runner_fingerprint(runner) -> str:
     ).hexdigest()
 
 
-async def runner_identity(runner) -> str | None:
-    """Docker supplies a persistent daemon ID; other agents must supply one."""
+async def runner_identity(runner, *, create: bool = False) -> str | None:
+    """Docker's persistent daemon ID, or the identity of a local Podman store.
+
+    Only a launch passes ``create``, which marks a new Podman store.
+    """
     custom = getattr(runner, "memory_identity", None)
     if custom is not None:
         return await custom()
+    if is_podman(runner):
+        return await podman_identity(runner, create=create)
     if runner.profile.runtime_type.value != "docker":
         return None
     output, error, code = await runner._capture("info", "--format", "{{json .}}")
@@ -211,7 +218,19 @@ class MemoryReconciler:
         old = job.evidence
         limits = old.applied if old else job.snapshot.limits
         drift = False
-        if document is not None:
+        sample = None
+        if document is not None and is_podman(runner):
+            sample = await observe_memory_group(runner, job.id, groups.group_id)
+        if sample is not None:
+            if sample.applied in (limits, job.pending_limits):
+                limits = sample.applied
+            else:
+                drift = True
+        elif old is not None and is_podman(runner):
+            # An ended Podman group only records its launch limits. The last
+            # kernel readback stands unless a change was still in flight.
+            drift = job.pending_limits is not None
+        elif document is not None:
             config = document.get("HostConfig", {})
             maximum, combined = config.get("Memory"), config.get("MemorySwap")
             if (
@@ -249,7 +268,10 @@ class MemoryReconciler:
                 verified_empty=True,
             )
         else:
-            oom = (
+            kills = max(
+                old.oom_kill_count or 0, (sample and sample.oom_kill_count) or 0
+            )
+            oom = kills > 0 or (
                 document is not None
                 and document.get("State", {}).get("OOMKilled") is True
             )
@@ -265,7 +287,7 @@ class MemoryReconciler:
                     group_empty=True,
                     auxiliary_group_ids=groups.auxiliary_group_ids,
                     auxiliary_groups_empty=True,
-                    oom_kill_count=1 if oom else 0,
+                    oom_kill_count=max(kills, 1) if oom else 0,
                     oom_victim_confirmed=oom,
                     peak_bytes=old.peak_bytes,
                     current_bytes=0,

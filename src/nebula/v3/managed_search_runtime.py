@@ -19,6 +19,7 @@ from sqlalchemy import select
 
 from .database import MemoryJobRow
 from .domain import WebSearchEngine, WebSearchRuntimeState
+from .memory_guard import observe_memory_group
 from .memory_policy import (
     MIB,
     MemoryBudgetError,
@@ -28,6 +29,7 @@ from .memory_policy import (
 )
 from .memory_recovery import runner_fingerprint, runner_identity
 from .memory_runtime import MemoryComputeController, probe_memory_runner
+from .podman_memory import is_podman
 from .runner_profiles import container_runner_profile
 from .sandbox import (
     ContainerSandboxRunner,
@@ -389,6 +391,17 @@ class ManagedSearchRuntime(SearchRuntime):
             .get(f"{CONTAINER_PORT}/tcp")
         )
         config = document.get("HostConfig", {})
+        if is_podman(runner):
+            # Podman keeps the launch values in HostConfig after a live change.
+            sample = await observe_memory_group(runner, job.id, group)
+            limits_match = sample is not None and (
+                sample.applied == job.evidence.applied
+            )
+        else:
+            limits_match = (
+                config.get("Memory") == job.evidence.applied.max_bytes
+                and config.get("MemorySwap") == job.evidence.applied.reservation_bytes
+            )
         if (
             document.get("Id") != group
             or document.get("Config", {}).get("Labels", {}).get("nebula.memory.job")
@@ -396,8 +409,7 @@ class ManagedSearchRuntime(SearchRuntime):
             or document.get("State", {}).get("Running") is not True
             or bindings
             != [{"HostIp": "127.0.0.1", "HostPort": str(self._runner_instance.port)}]
-            or config.get("Memory") != job.evidence.applied.max_bytes
-            or config.get("MemorySwap") != job.evidence.applied.reservation_bytes
+            or not limits_match
             or document.get("Config", {}).get("User") != "65532:65532"
             or config.get("ReadonlyRootfs") is not True
         ):

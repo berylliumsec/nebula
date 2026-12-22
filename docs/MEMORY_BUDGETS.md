@@ -101,11 +101,43 @@ capacity. It does not replay the job. A changed or unreachable runner, or a
 crash before group creation was acknowledged, leaves capacity charged with an
 uncertain outcome until trusted reconciliation can establish cleanup.
 Automatic recovery currently requires a comparable Linux PID namespace and the
-original Docker daemon ID. Foreign or hidden process namespaces and runners
-without a stable authority identity require a trusted runner-agent integration;
-they never become cleanup proof merely because a PID or container is absent.
-The current managed OCI path requires Docker's stable authority ID. Podman
-requires a certified memory-runner agent before it can advertise this support.
+original Docker daemon ID or Podman store. Foreign or hidden process namespaces
+and runners without a stable authority identity require a trusted runner-agent
+integration; they never become cleanup proof merely because a PID or container is
+absent.
+
+### Rootless Podman
+
+Managed container jobs run on Docker and on rootless Podman running locally on
+Linux. Podman has no daemon, so Core identifies the container store instead: it
+writes a small random marker, `.nebula-memory-authority`, into Podman's storage
+directory. If that store is reset or replaced, jobs recorded against it stay
+charged. Do not delete the marker while jobs are running. Podman connections,
+sockets and Podman Machine stay held, because Core cannot check their store.
+
+Podman must be able to use the cgroup-v2 memory controller. Check it as the
+account that runs Core; the output must include `memory`:
+
+```bash
+podman info --format '{{.Host.CgroupControllers}}'
+```
+
+When Core and rootless Podman run inside a container, that container needs a
+writable cgroup of its own, for example with `--cgroupns=private
+--security-opt unmask=/sys/fs/cgroup` on Podman, or `--privileged`. Its
+entrypoint must also delegate the controllers before starting Core, as the
+account that runs Core:
+
+```sh
+mkdir -p /sys/fs/cgroup/core
+for pid in $(cat /sys/fs/cgroup/cgroup.procs); do
+  echo "$pid" > /sys/fs/cgroup/core/cgroup.procs 2>/dev/null || true
+done
+echo "+cpu +memory +pids" > /sys/fs/cgroup/cgroup.subtree_control
+```
+
+Restarting that container gives Core a new process namespace. A job that was
+running at that moment stays charged as uncertain until the host restarts.
 
 ## Butler actions
 

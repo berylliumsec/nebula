@@ -110,9 +110,17 @@ worker job; its authority is a persistent instance ID plus its cgroup root, and
 the job-derived group name lets recovery remove a dead owner's group.
 Automatic orphan recovery also requires the same inspectable PID namespace and
 a stable runner authority. The current implementation uses Linux boot/namespace
-identity and Docker's daemon ID, including checks at normal cleanup. A Podman
-or remote agent must implement the equivalent stable authority contract before
-advertising support; a mutable socket or context name alone is insufficient.
+identity and Docker's daemon ID, including checks at normal cleanup. For local
+rootless Podman (`podman_memory.py`) the authority is the container store: a
+random marker written inside it at launch, its database file, path and owner.
+Recovery only reads the marker, so a reset or replaced store never proves that a
+container is gone. Removal also requires the kernel to hold no populated group for
+the container. Podman keeps launch values in `HostConfig` after a live change and
+does not set `OOMKilled` reliably, so applied limits and memory kills are read from
+the group's cgroup files. Its launch guard stays as the parent process and, after a
+memory kill, waits up to 30 seconds for Core to read the counter before the group
+disappears. A remote agent must implement the equivalent stable authority contract
+before advertising support; a mutable socket or context name alone is insufficient.
 
 Container limits must set an explicit combined memory-plus-swap amount and
 verify the kernel boundary before releasing the workload. Local, persistent

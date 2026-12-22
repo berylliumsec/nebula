@@ -87,6 +87,8 @@ def test_guard_installation_survives_private_umask_and_concurrent_generations(tm
 
 class IsolatedKernelFixtureRunner(ContainerSandboxRunner):
     async def available(self):
+        if self.profile.runtime_type == ContainerRuntimeType.PODMAN:
+            return await super().available()
         output, error, code = await self._capture("info", "--format", "{{json .}}")
         if code:
             return False, error
@@ -122,15 +124,18 @@ async def kernel(tmp_path):
         timeout=30,
     )
     (workspace / "allocator").chmod(0o555)
+    podman = Path(runtime).name == "podman"
     runner = IsolatedKernelFixtureRunner(
         profile=RunnerProfile(
-            runtime_type=ContainerRuntimeType.DOCKER,
+            runtime_type=ContainerRuntimeType.PODMAN
+            if podman
+            else ContainerRuntimeType.DOCKER,
             executable=Path(runtime),
             platform=RunnerPlatform.LINUX,
             isolation_mode=RunnerIsolationMode.LINUX_ROOTLESS,
-            socket=os.getenv(
-                "NEBULA_TEST_MEMORY_SOCKET", "unix:///var/run/docker.sock"
-            ),
+            socket=None
+            if podman
+            else os.getenv("NEBULA_TEST_MEMORY_SOCKET", "unix:///var/run/docker.sock"),
         ),
         allow_unpinned_images=True,
         workspace_roots=[workspace],
@@ -216,6 +221,7 @@ async def test_real_oversized_job_is_contained_and_has_positive_oom_evidence(ker
 async def test_real_children_share_the_job_limit(kernel):
     result = await run(kernel, request(kernel, 24, 2, children=True))
     assert result.exit_code != 0
+    assert result.memory_outcome == "memory_limit_exceeded"
     assert result.memory_enforcement["applied"]["max_bytes"] == 32 * MIB
     assert result.memory_enforcement["group_empty"] is True
     assert (await kernel[1].status()).reserved_bytes == 0
@@ -445,4 +451,30 @@ async def test_real_network_helper_stays_charged_until_verified_removal(kernel):
         and len(job.evidence.auxiliary_group_ids) == 1
     )
     assert lease.closed and job.reserved_bytes == 0
+    assert (await service.status()).reserved_bytes == 0
+
+
+async def test_real_persistent_worker_ends_when_a_command_exceeds_the_limit(kernel):
+    runner, service, controller, _, _ = kernel
+    identity = uuid4().hex
+    worker = await controller.open_persistent(
+        runner,
+        request(kernel, 4).model_copy(
+            update={"command": ["/bin/sh", "-c", "sleep 3600"]}
+        ),
+        job_id=identity,
+        project_id="synthetic",
+        resource_kind="automation_session",
+        resource_id=identity,
+        container_name="nebula-memory-" + identity,
+    )
+    try:
+        await runner._capture(
+            "exec", "nebula-memory-" + identity, "/workspace/allocator", "128", "0"
+        )
+        await asyncio.wait_for(asyncio.wait({worker.task}), timeout=15)
+    finally:
+        await worker.close()
+    result = await service.get_job(identity)
+    assert result.outcome == "memory_limit_exceeded" and result.evidence.group_empty
     assert (await service.status()).reserved_bytes == 0

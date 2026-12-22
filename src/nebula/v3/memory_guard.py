@@ -23,12 +23,14 @@ from .memory_policy import (
     MemoryTerminationReason,
     MemoryLaunchGroups,
 )
+from .diagnostics import record_caught_exception
 from .domain import utc_now
+from .podman_memory import is_podman
 
 _GUARD = r"""#!/bin/sh
 set -eu
-job_id=$1; nonce=$2; expected_max=$3; expected_swap=$4; expected_high=$5
-shift 5
+job_id=$1; nonce=$2; expected_max=$3; expected_swap=$4; expected_high=$5; mode=$6
+shift 6
 IFS= read -r memory_max < /sys/fs/cgroup/memory.max
 IFS= read -r memory_swap < /sys/fs/cgroup/memory.swap.max
 IFS= read -r memory_high < /sys/fs/cgroup/memory.high
@@ -46,12 +48,25 @@ case "$capabilities" in *[!0]*) exit 125;; esac
 printf '{"protocol":"nebula.memory-runner/v1","job_id":"%s","nonce":"%s","max_bytes":%s,"swap_bytes":%s,"protected_process_tree":true}\n' "$job_id" "$nonce" "$memory_max" "$memory_swap"
 IFS= read -r release
 [ "$release" = "$nonce" ] || exit 125
-exec "$@"
+[ "$mode" = "supervise" ] || exec "$@"
+set +e
+( exec "$@" )
+status=$?
+trap 'exit "$status"' USR1
+killed=0
+while read -r key value; do [ "$key" != "oom_kill" ] || killed=$value; done < /sys/fs/cgroup/memory.events
+# The group and its kernel counter vanish with this process. After a memory kill,
+# stay until Core has read the counter; the wait is bounded if Core is gone.
+if [ "$killed" != "0" ]; then sleep 30 & wait $!; fi
+exit "$status"
 """
 
 _READ_USAGE = r"""for name in memory.max memory.swap.max memory.high memory.current memory.peak; do
 if [ -r "/sys/fs/cgroup/$name" ]; then IFS= read -r value < "/sys/fs/cgroup/$name"; printf '%s\n' "$value"; else printf 'unknown\n'; fi
 done"""
+
+_READ_OOM_KILLS = r"""
+while read -r key value; do [ "$key" != "oom_kill" ] || printf '%s\n' "$value"; done < /sys/fs/cgroup/memory.events"""
 
 
 async def observe_memory_group(
@@ -77,14 +92,22 @@ async def observe_memory_group(
         )
     if not identity.get("State", {}).get("Running"):
         return None
+    # Podman does not report memory kills reliably; its kernel counter does.
+    count_kills = is_podman(runner)
     output, _error, code = await runner._capture(
-        "exec", "--user", "65532:65532", group_id, "/bin/sh", "-c", _READ_USAGE
+        "exec",
+        "--user",
+        "65532:65532",
+        group_id,
+        "/bin/sh",
+        "-c",
+        _READ_USAGE + (_READ_OOM_KILLS if count_kills else ""),
     )
     if code:
         return None
     values = output.splitlines()
-    if len(values) != 5 or not all(
-        value.isdecimal() for value in (values[0], values[1], values[3])
+    if len(values) != (6 if count_kills else 5) or not all(
+        value.isdecimal() for value in (values[0], values[1], values[3], *values[5:])
     ):
         raise MemoryEnforcementUnavailable(
             "runner usage readback did not verify kernel limits"
@@ -101,6 +124,7 @@ async def observe_memory_group(
         protected_process_tree=True,
         current_bytes=int(values[3]),
         peak_bytes=int(values[4]) if values[4].isdecimal() else None,
+        oom_kill_count=int(values[5]) if count_kills else None,
         observed_at=utc_now().isoformat(),
         termination_reason="running",
         detail="Kernel memory limits and usage observed on the owned group.",
@@ -155,6 +179,9 @@ class MemoryLaunchGuard:
     last_sample: MemoryEnforcementEvidence | None = None
     egress_lease: Any = None
     container_id: str | None = None
+    # Podman: read limits and memory kills from the kernel, not from the engine.
+    podman: bool = False
+    oom_kill_count: int = 0
     auxiliary_group_ids: list[str] = field(default_factory=list)
 
     async def prepare(self, runner, argv: list[str], group_id: str) -> list[str]:
@@ -185,7 +212,11 @@ class MemoryLaunchGuard:
                 )
             self.auxiliary_group_ids = [identifier]
         self.creation_settled = False
-        output, error, code = await runner._capture("create", *argv[index + 1 :])
+        # Podman's client does the daemon's work, so a cold store takes longer.
+        waits = {"timeout_seconds": 60} if self.podman else {}
+        output, error, code = await runner._capture(
+            "create", *argv[index + 1 :], **waits
+        )
         self.creation_settled = True
         if code:
             raise MemoryEnforcementUnavailable(
@@ -234,6 +265,10 @@ class MemoryLaunchGuard:
                 f"--mount=type=bind,src={self.guard_path.resolve()},dst=/nebula-memory-guard.sh,readonly=true",
             ]
         )
+        if self.podman:
+            # Forced removal otherwise waits ten seconds for the workload. Some
+            # images of Podman disable cgroups by default, which drops limits.
+            prefix.extend(["--stop-timeout=0", "--cgroups=enabled"])
         return [
             *prefix,
             request.image,
@@ -243,6 +278,7 @@ class MemoryLaunchGuard:
             str(limits.max_bytes),
             str(limits.swap_bytes),
             "none",
+            "supervise" if self.podman else "exec",
             *request.command,
         ]
 
@@ -286,6 +322,16 @@ class MemoryLaunchGuard:
         process.stdin.write(self.nonce.encode() + b"\n")
         await process.stdin.drain()
 
+    async def observe(self, runner, group_id: str) -> MemoryEnforcementEvidence | None:
+        sample = await observe_memory_group(runner, self.job_id, group_id)
+        if sample is not None:
+            self.oom_kill_count = max(self.oom_kill_count, sample.oom_kill_count or 0)
+        return sample
+
+    async def acknowledge_oom(self, runner, group_id: str) -> None:
+        """Let a finished workload's guard exit; a running one ignores this."""
+        await runner._capture("kill", "--signal=USR1", group_id)
+
     async def finalize(
         self,
         runner,
@@ -328,7 +374,21 @@ class MemoryLaunchGuard:
             raise MemoryEnforcementUnavailable(
                 "container identity differs from the reserved job"
             )
-        oom = document.get("State", {}).get("OOMKilled") is True
+        state = document.get("State", {})
+        if self.podman and self.ready_evidence and state.get("Running"):
+            try:
+                self.last_sample = (
+                    await self.observe(runner, group_id) or self.last_sample
+                )
+            except (asyncio.TimeoutError, MemoryEnforcementUnavailable) as error:
+                record_caught_exception(
+                    "runtime",
+                    "memory.final_sample_unread",
+                    "Final memory usage could not be read; cleanup continues.",
+                    error,
+                    stage="memory-cleanup",
+                )
+        oom = state.get("OOMKilled") is True or self.oom_kill_count > 0
         await runner._force_remove(group_id, require_removed=True)
         if before_release is not None:
             await before_release()
@@ -343,6 +403,10 @@ class MemoryLaunchGuard:
             int(config.get("Memory", 0)),
             int(config.get("MemorySwap", 0)),
         )
+        if self.podman:
+            # Podman keeps the launch values here after a live limit change.
+            applied = self.ready_evidence.applied
+            memory, combined = applied.max_bytes, applied.reservation_bytes
         if memory < 1 or combined < memory:
             raise MemoryEnforcementUnavailable(
                 "final memory limits could not be verified"
@@ -352,7 +416,7 @@ class MemoryLaunchGuard:
             group_id=group_id,
             applied=MemoryLimits(max_bytes=memory, swap_bytes=combined - memory),
             protected_process_tree=True,
-            oom_kill_count=1 if oom else 0,
+            oom_kill_count=max(self.oom_kill_count, 1) if oom else 0,
             oom_victim_confirmed=oom,
             group_empty=True,
             auxiliary_group_ids=self.auxiliary_group_ids,
