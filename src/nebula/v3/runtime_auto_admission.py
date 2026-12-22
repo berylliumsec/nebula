@@ -279,11 +279,27 @@ class RuntimeAutoAdmission:
                     )
                     .limit(1)
                 )
-                api_version = (
-                    promotion.result.get("version", self.default_version)
-                    if promotion
-                    else self.default_version
-                )
+                # Automatic admission writes this receipt too. Only a version a
+                # deployment chose outlives a restart; otherwise the installed
+                # release serves, so a package upgrade reaches the operator.
+                api_version = self.default_version
+                if (
+                    promotion is not None
+                    and host.api_runtime_id is None
+                    and (
+                        host.target_version is not None
+                        or await session.scalar(
+                            select(DeploymentOperationRow.operation_id)
+                            .where(
+                                DeploymentOperationRow.action == "promote_api",
+                                DeploymentOperationRow.state != "failed",
+                            )
+                            .limit(1)
+                        )
+                        is not None
+                    )
+                ):
+                    api_version = promotion.result.get("version", self.default_version)
                 open_chat = (
                     select(EntityRow.id)
                     .where(
@@ -1865,9 +1881,11 @@ class RuntimeAutoAdmission:
             )
             self._recovering[runtime_id] = task
             task.add_done_callback(
-                lambda done, key=runtime_id: self._recovering.pop(key, None)
-                if self._recovering.get(key) is done
-                else None
+                lambda done, key=runtime_id: (
+                    self._recovering.pop(key, None)
+                    if self._recovering.get(key) is done
+                    else None
+                )
             )
             started.append(task)
         if wait and started:

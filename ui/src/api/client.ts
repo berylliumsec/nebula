@@ -2133,6 +2133,10 @@ export interface ApiClientOptions {
   fetch?: typeof globalThis.fetch;
 }
 
+// Core's own limits for a first Kali build and a web search download.
+const IMAGE_BUILD_WAIT_MS = 5_400_000;
+const IMAGE_DOWNLOAD_WAIT_MS = 1_200_000;
+
 export class ApiError extends Error {
   readonly status: number;
   readonly requestId?: string;
@@ -5733,8 +5737,8 @@ export class ApiClient {
     }).then((value) => value.items);
   }
 
-  async request<T>(path: string, init: RequestInit = {}): Promise<T> {
-    const response = await this.send(path, init);
+  async request<T>(path: string, init: RequestInit = {}, receiptWaitMs?: number): Promise<T> {
+    const response = await this.send(path, init, false, receiptWaitMs);
     const value = response.status === 204 ? undefined as T : await this.parseJson<T>(response, init);
     await this.completeRequest(this.responseAttempts.get(response));
     return value;
@@ -7210,7 +7214,7 @@ export class ApiClient {
   }
 
   prepareAutomationRuntime(): Promise<import("./types").AutomationRuntimeInfo> {
-    return this.request<Record<string, unknown>>("automation/runtime/prepare", { method: "POST" })
+    return this.request<Record<string, unknown>>("automation/runtime/prepare", { method: "POST" }, IMAGE_BUILD_WAIT_MS)
       .then(() => this.getAutomationRuntime());
   }
 
@@ -7219,7 +7223,7 @@ export class ApiClient {
   }
 
   installWebSearchRuntime(): Promise<import("./types").WebSearchRuntime> {
-    return this.request<Record<string, unknown>>("integrations/web-search/install", { method: "POST" }).then(mapWebSearchRuntime);
+    return this.request<Record<string, unknown>>("integrations/web-search/install", { method: "POST" }, IMAGE_DOWNLOAD_WAIT_MS).then(mapWebSearchRuntime);
   }
 
   startWebSearchRuntime(): Promise<import("./types").WebSearchRuntime> {

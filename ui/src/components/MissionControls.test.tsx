@@ -97,6 +97,16 @@ describe("NewMissionButton", () => {
     expect(dialog.getByRole("button", { name: "Cancel" })).toBeEnabled();
   });
 
+  it("asks for one task at a time unless the supervisor may create child tasks", async () => {
+    const user = userEvent.setup();
+    await openDialog(user);
+    await user.click(screen.getByText("Advanced"));
+    await waitFor(() => expect(screen.getByText("Ready")).toBeInTheDocument());
+    expect(screen.getByLabelText("Maximum concurrency")).toHaveValue(1);
+    await user.click(screen.getByRole("checkbox", { name: /Let the supervisor create child tasks/ }));
+    expect(screen.getByLabelText("Maximum concurrency")).toHaveValue(2);
+  });
+
   it("keeps typed execution limits when an MCP server is ticked", async () => {
     const user = userEvent.setup();
     api.listMcpServers.mockResolvedValueOnce([mcpServer]);

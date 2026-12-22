@@ -28,6 +28,10 @@ from nebula.v3.memory_runtime import MemoryComputeController
 from nebula.v3.runner_profiles import container_runner_profile
 from nebula.v3.sandbox import (
     ContainerSandboxRunner,
+    SandboxExecutionKind,
+    SandboxLimits,
+    SandboxNetwork,
+    SandboxRequest,
 )
 from nebula.v3.storage import NebulaStore
 from nebula.v3.web_search import (
@@ -417,3 +421,41 @@ async def test_real_service_refuses_changed_publication_or_daemon_identity(
         if original is not None and runtime._runner_instance is not None:
             runtime._runner_instance._capture = original
         await runtime.close()
+
+
+@pytest.mark.parametrize(
+    ("runtime", "owner"),
+    [("docker", "uid=65532,gid=65532"), ("podman", "mode=0700,U")],
+)
+def test_service_mounts_are_owned_by_its_user_on_each_engine(tmp_path, runtime, owner):
+    settings = tmp_path / "logs" / "one" / "settings.yml"
+    settings.parent.mkdir(parents=True)
+    settings.write_text("fixture")
+    image = CachedSearchImage(
+        EXPECTED_REPOSITORY + "@sha256:" + "a" * 64,
+        "sha256:" + "a" * 64,
+        ["serve"],
+        "/",
+    )
+    runner = SearchContainerRunner(
+        configuration=settings,
+        port=18_888,
+        image=image,
+        profile=container_runner_profile(
+            RunnerProfile.model_validate(
+                profile().model_dump(mode="json")
+                | {"runtime": runtime, "executable": "/usr/bin/" + runtime}
+            )
+        ),
+    )
+    request = SandboxRequest(
+        image=image.reference,
+        workspace=tmp_path,
+        execution_kind=SandboxExecutionKind.NETWORK_TOOL,
+        command=image.command,
+        network=SandboxNetwork.UNRESTRICTED,
+        limits=SandboxLimits(cpu_count=1, memory_mb=512, pids=64),
+    )
+    argv = runner._argv(request, None, interactive=True, container_name="search")
+    mounts = [item for item in argv if item.startswith("--tmpfs=/")]
+    assert [item.endswith("," + owner) for item in mounts] == [False, True, True]
