@@ -11,6 +11,7 @@ import pytest
 from sqlalchemy import update
 from nebula.v3.database import (
     DeploymentHostRow,
+    DeploymentOperationRow,
     ProjectOwnershipRow,
     RuntimeInstanceRow,
     RuntimeProcessRow,
@@ -85,9 +86,19 @@ async def test_missing_control_socket_does_not_retire_live_process(managed):
     assert same_process(identity.pid, identity.process_birth)
 
 
-async def test_dead_promoted_api_restarts_last_api_version_without_moving_project(
-    managed,
+@pytest.mark.parametrize(
+    ("chosen_by", "expected"),
+    [
+        ("promotion", "v2"),
+        ("target", "v2"),
+        ("failed promotion", "v1"),
+        ("automatic admission", "v1"),
+    ],
+)
+async def test_dead_promoted_api_restarts_the_chosen_or_installed_version(
+    managed, chosen_by, expected
 ):
+    """A deployment's choice outlives a restart; otherwise the upgrade serves."""
     await managed.stage("v1")
     await managed.stage("v2")
     execution = await managed.host.spawn("v1", "execution")
@@ -112,8 +123,27 @@ async def test_dead_promoted_api_restarts_last_api_version_without_moving_projec
             lease.fencing_token,
         )
 
+    async with managed.database.session() as session:
+        if chosen_by == "target":
+            (await session.get(DeploymentHostRow, "host")).target_version = "v2"
+        elif "promotion" in chosen_by:
+            session.add(
+                DeploymentOperationRow(
+                    operation_id="deployer-promotion",
+                    actor_id="operator",
+                    action="promote_api",
+                    request_hash="0" * 64,
+                    parameters={},
+                    state="failed" if "failed" in chosen_by else "succeeded",
+                    claim_owner="host",
+                    created_at_ms=1,
+                    updated_at_ms=1,
+                )
+            )
+        await session.commit()
+
     async def prepare(version):
-        assert version == "v2"  # an API restart must not revert to the old desktop
+        assert version == expected
         return await managed.host.spawn(version, "api")
 
     automatic = RuntimeAutoAdmission(
@@ -127,7 +157,7 @@ async def test_dead_promoted_api_restarts_last_api_version_without_moving_projec
         default_version="v1",
     )
     await automatic.reconcile()
-    assert (await coordinator.status()).api_version == "v2"
+    assert (await coordinator.status()).api_version == expected
     assert same_process(execution.pid, execution.process_birth)
 
 
