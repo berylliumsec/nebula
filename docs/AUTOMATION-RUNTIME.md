@@ -52,6 +52,10 @@ command fails with `cannot set user namespace` until `libpod/tmp/pause.pid` in
 that directory is deleted. Container commands also need delegated memory limits;
 see [Rootless Podman](MEMORY_BUDGETS.md#rootless-podman).
 
+A first build often takes several minutes. Core allows 90 minutes for preparation
+and 20 minutes for a web search download; other host requests keep a 150-second
+limit. A build that is stopped also ends its container step.
+
 Each chat, mission, or harness session receives one container. Only its Project
 workspace is mounted. The root filesystem is read-only; `/tmp` is isolated; the
 worker is non-root; capabilities are dropped; no host credentials, sockets, or

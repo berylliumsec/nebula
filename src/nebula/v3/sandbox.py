@@ -35,6 +35,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from .domain import utc_now
 from .kali_tool_inventory import MANIFEST_SCHEMA, TOOL_NAME_PATTERN
 from .podman_memory import group_is_empty
+from .process_identity import _signal_if_same, process_birth
 
 if TYPE_CHECKING:
     from .memory_runtime import MemoryComputeController
@@ -3311,7 +3312,10 @@ CMD ["/bin/bash"]
         )
         try:
             stdout, stderr = await _communicate_limited(
-                process, timeout_seconds=timeout_seconds, output_bytes=5_000_000
+                process,
+                timeout_seconds=timeout_seconds,
+                output_bytes=5_000_000,
+                end_children=True,
             )
         except asyncio.TimeoutError as exc:
             record_caught_exception(
@@ -3412,11 +3416,32 @@ async def _read_limited_stream(
     return b"".join(chunks), truncated, observed
 
 
+def _descendants(root: int) -> list[tuple[int, str]]:
+    """Every live process started under ``root``, with its kernel birth."""
+    children: dict[int, list[int]] = {}
+    for status in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            parent = int(status.read_text().rsplit(")", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):
+            # diagnostic-expected: the process ended while the list was read.
+            continue
+        children.setdefault(parent, []).append(int(status.parent.name))
+    found, pending = [], [root]
+    while pending:
+        for pid in children.get(pending.pop(), []):
+            pending.append(pid)
+            birth = process_birth(pid)
+            if birth is not None:
+                found.append((pid, birth))
+    return found
+
+
 async def _communicate_limited(
     process: asyncio.subprocess.Process,
     *,
     timeout_seconds: int,
     output_bytes: int,
+    end_children: bool = False,
 ) -> tuple[bytes, bytes]:
     assert process.stdout is not None
     assert process.stderr is not None
@@ -3434,7 +3459,16 @@ async def _communicate_limited(
             caught_error,
             stage="sandbox",
         )
+        # Podman leaves a build step running when its client ends, however it is
+        # signalled. Its processes are found while the client still parents them.
+        children = _descendants(process.pid) if end_children else []
         process.kill()
+        for pid, birth in children:
+            try:
+                _signal_if_same(pid, birth, signal.SIGKILL)
+            except PermissionError:
+                # diagnostic-expected: a mapped-user child ends with its container.
+                continue
         await process.wait()
         stdout_task.cancel()
         stderr_task.cancel()

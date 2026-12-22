@@ -28,6 +28,12 @@ from .runtime_delivery import (
 from .runtime_global_delivery import GlobalSqlDelivery
 
 HOST_EFFECT = "global.host/v1"
+EFFECT_SECONDS = 150
+# Image downloads and builds carry their own limits; these leave room for them.
+LONG_EFFECT_SECONDS = {
+    "/api/v1/automation/runtime/prepare": 5_400,
+    "/api/v1/integrations/web-search/install": 1_200,
+}
 
 
 class HostEffectDelivery(GlobalSqlDelivery):
@@ -38,6 +44,9 @@ class HostEffectDelivery(GlobalSqlDelivery):
         self.owner_id = "host-settings:" + str(uuid4())
         self.tasks: dict[str, asyncio.Task] = {}
         self.slots = asyncio.Semaphore(8)
+        # One long effect of each kind, so none of them fills the shared slots.
+        self.long_slots = {path: asyncio.Semaphore(1) for path in LONG_EFFECT_SECONDS}
+        self.long_tasks: set[asyncio.Task] = set()
         self.admission = asyncio.Lock()
         self.closed = False
 
@@ -162,6 +171,9 @@ class HostEffectDelivery(GlobalSqlDelivery):
             name="nebula-host-setting",
         )
         self.tasks[receipt.command_id] = task
+        if intent.path in LONG_EFFECT_SECONDS:
+            self.long_tasks.add(task)
+            task.add_done_callback(self.long_tasks.discard)
 
         def completed(value):
             self.tasks.pop(receipt.command_id, None)
@@ -173,11 +185,12 @@ class HostEffectDelivery(GlobalSqlDelivery):
 
     async def _run(self, command_id, intent, actor, authority=None):
         try:
-            async with self.slots:
+            async with self.long_slots.get(intent.path, self.slots):
                 if authority is not None:
                     async with self.delivery.coordination.fenced(authority):
                         pass
-                async with asyncio.timeout(150):
+                limit = LONG_EFFECT_SECONDS.get(intent.path, EFFECT_SECONDS)
+                async with asyncio.timeout(limit):
                     status, headers, body = await self._response(intent, actor)
             frames = [("head", _json({"status": status, "headers": headers}))]
             frames.extend(
@@ -292,4 +305,7 @@ class HostEffectDelivery(GlobalSqlDelivery):
     async def close(self):
         async with self.admission:
             self.closed = True
+        # A build outlasts any planned stop; end it now and record it as uncertain.
+        for task in tuple(self.long_tasks):
+            task.cancel()
         await asyncio.gather(*self.tasks.values(), return_exceptions=True)

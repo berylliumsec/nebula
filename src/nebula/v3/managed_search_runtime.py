@@ -138,12 +138,14 @@ class SearchContainerRunner(ContainerSandboxRunner):
         argv[argv.index("--workdir=/tmp")] = (
             "--workdir=" + self.search_image.working_directory
         )
+        # Podman rejects uid= and gid= here; U gives the mount to the container user.
+        owner = "mode=0700,U" if is_podman(self) else "uid=65532,gid=65532"
         index = len(argv) - len(request.command) - 1
         argv[index:index] = [
             f"--publish=127.0.0.1:{self.port}:{CONTAINER_PORT}",
             f"--mount=type=bind,src={self.configuration.resolve()},dst=/etc/searxng/settings.yml,readonly=true",
-            "--tmpfs=/run:rw,noexec,nosuid,nodev,size=16m,uid=65532,gid=65532",
-            "--tmpfs=/var/cache/searxng:rw,noexec,nosuid,nodev,size=64m,uid=65532,gid=65532",
+            f"--tmpfs=/run:rw,noexec,nosuid,nodev,size=16m,{owner}",
+            f"--tmpfs=/var/cache/searxng:rw,noexec,nosuid,nodev,size=64m,{owner}",
         ]
         return argv
 

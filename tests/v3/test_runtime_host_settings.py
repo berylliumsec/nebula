@@ -855,3 +855,34 @@ async def test_ssh_host_settings_and_actions_are_served_without_a_project(
     )
     assert forgotten.status_code == 204, forgotten.text
     assert await settings.store.list_entities(SshEnvironment) == []
+
+
+async def test_image_preparation_outlives_the_ordinary_limit_and_ends_on_shutdown(
+    settings, monkeypatch
+):
+    """A Kali build takes minutes; it must not hold other settings or a stop."""
+    monkeypatch.setattr("nebula.v3.runtime_host_delivery.EFFECT_SECONDS", 0.05)
+    effect = settings.host.effect
+    never = asyncio.Event()
+
+    async def response(_intent, _actor):
+        await never.wait()
+
+    monkeypatch.setattr(effect, "_response", response)
+
+    async def start(path):
+        intent = HttpIntent.capture("POST", path, b"", [], b"")
+        return await effect.execute(intent, actor_id="operator", idempotency_key=path)
+
+    build = await start("/api/v1/automation/runtime/prepare")
+    other = await start("/api/v1/providers/provider/health")
+
+    async def state(receipt):
+        path = f"/api/v1/runtime/requests/{receipt.command_id}"
+        return (await settings.client.get(path)).json()["state"]
+
+    await asyncio.wait_for(effect.tasks[other.command_id], 5)
+    assert await state(other) == "uncertain"
+    assert await state(build) == "running"
+    await asyncio.wait_for(effect.close(), 5)
+    assert await state(build) == "uncertain"

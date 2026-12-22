@@ -2,6 +2,7 @@ from tests.v3.async_test_support import (
     anyio_backend as anyio_backend,
     close_database_handles as close_database_handles,
 )
+import sys
 import asyncio
 import json
 from pathlib import Path
@@ -1887,3 +1888,32 @@ async def test_stale_podman_pause_process_is_explained(monkeypatch):
     present, detail = await runner.image_present("sha256:dd")
     assert present is None
     assert "pause.pid" in detail and "tmpfs" in detail
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads Linux process parents")
+@pytest.mark.anyio
+async def test_stopped_image_build_ends_its_detached_step(tmp_path):
+    from nebula.v3.sandbox import _communicate_limited
+
+    pid_file = tmp_path / "step"
+    process = await asyncio.create_subprocess_exec(
+        "/bin/sh",
+        "-c",
+        f"setsid sh -c 'echo $$ > {pid_file}; exec sleep 300' & wait",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    with pytest.raises(asyncio.TimeoutError):
+        await _communicate_limited(
+            process, timeout_seconds=1, output_bytes=10, end_children=True
+        )
+    step = int(pid_file.read_text())
+    for _ in range(50):
+        status = Path(f"/proc/{step}/stat")
+        if (
+            not status.exists()
+            or status.read_text().rsplit(")", 1)[1].split()[0] == "Z"
+        ):
+            return
+        await asyncio.sleep(0.05)
+    pytest.fail("the build step outlived its client")
