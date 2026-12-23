@@ -1712,6 +1712,10 @@ class AutomationRuntimeManager:
                 f"host-v1:{platform.node()}:{platform.system()}:{os.getuid()}:/bin/bash"
             )
             return "sha256:" + hashlib.sha256(identity.encode()).hexdigest()
+        if not self.runtime_digest:
+            # The host process prepares the image; a worker that was already
+            # running learns of it only from the saved record.
+            self._refresh_cached_runtime()
         return self.runtime_digest
 
     async def runtime_info(
