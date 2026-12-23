@@ -79,9 +79,10 @@ wait until the operator records its outcome (`delivered` or `discarded`) with
 audit event records who settled it, and nothing is replayed.
 
 Durable, source-fence-specific deployment operations prepare a replacement of the
-operator-selected execution target (or the source version when no target is
-selected) and transfer ownership through checkpoint restoration and
-verification. Lost operation responses do not authorize another process launch.
+operator-selected execution target and transfer ownership through checkpoint
+restoration and verification. With no target selected, the replacement uses the
+installed release, or the source version when a deployment promoted the API or the
+installed release cannot take a worker. Lost operation responses do not authorize another process launch.
 The host retains recovery receipts across restarts, applies diagnostic backoff,
 and never stops recovering a project: each recovery within 30 minutes of earlier
 ones waits longer (15 s doubling, capped at 5 minutes), and the project reads as

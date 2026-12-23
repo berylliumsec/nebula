@@ -288,15 +288,7 @@ class RuntimeAutoAdmission:
                     and host.api_runtime_id is None
                     and (
                         host.target_version is not None
-                        or await session.scalar(
-                            select(DeploymentOperationRow.operation_id)
-                            .where(
-                                DeploymentOperationRow.action == "promote_api",
-                                DeploymentOperationRow.state != "failed",
-                            )
-                            .limit(1)
-                        )
-                        is not None
+                        or await self._deployment_chose_api(session)
                     )
                 ):
                     api_version = promotion.result.get("version", self.default_version)
@@ -1891,6 +1883,49 @@ class RuntimeAutoAdmission:
         if wait and started:
             await asyncio.gather(*started)
 
+    @staticmethod
+    async def _deployment_chose_api(session) -> bool:
+        """Whether a deployment, not automatic admission, picked the API version."""
+        return (
+            await session.scalar(
+                select(DeploymentOperationRow.operation_id)
+                .where(
+                    DeploymentOperationRow.action == "promote_api",
+                    DeploymentOperationRow.state != "failed",
+                )
+                .limit(1)
+            )
+            is not None
+        )
+
+    async def _undirected_recovery_version(self, source: str) -> str:
+        """The release for a dead project that no deployment gave a target.
+
+        An install upgraded in place, or a replaced container, ends its workers
+        and comes back with a new release; the project must follow it instead of
+        returning to the old one on every restart. The source version stays when
+        a deployment manages versions, or when the installed release cannot take
+        a worker now (not staged, incompatible, or over the version limit).
+        """
+        installed = self.default_version
+        if installed == source:
+            return source
+        coordinator = self.supervisor.coordinator
+        async with coordinator.database.session() as session:
+            release = await session.get(RuntimeReleaseRow, installed)
+            if release is None or await self._deployment_chose_api(session):
+                return source
+            try:
+                fits = await coordinator._compatible(
+                    session,
+                    ReleaseManifest.model_validate(release.manifest),
+                    role="execution",
+                )
+            except CoordinationConflict:
+                # diagnostic-expected: the source release still recovers the project.
+                return source
+        return installed if fits else source
+
     async def _recover_owners(self, group, observed, target_version, now) -> None:
         """Recover the due expired owners of one dead source, in order."""
         supervisor = self.supervisor
@@ -1960,7 +1995,8 @@ class RuntimeAutoAdmission:
                     continue
                 target_runtime_id, claim_stage = await self._recovery_target(
                     expected_owner,
-                    target_version or worker.identity.version,
+                    target_version
+                    or await self._undirected_recovery_version(worker.identity.version),
                     observed,
                 )
                 async with supervisor.coordinator.database.session() as session:

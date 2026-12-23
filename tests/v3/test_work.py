@@ -402,6 +402,8 @@ async def test_provider_work_tools_reach_only_linked_child_project(tmp_path):
             "items"
         ]
     ] == [item.id]
+    # Models send "" for an unused optional; it lists this project.
+    assert "items" in (await call("work_list", {"project_name": ""})).output
     assert (await call("work_get", {"item_id": item.id})).output["item"][
         "id"
     ] == item.id

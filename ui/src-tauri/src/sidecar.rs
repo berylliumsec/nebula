@@ -16,7 +16,9 @@ use tauri::{AppHandle, Manager, State};
 use crate::diagnostics::{DiagnosticLevel, DiagnosticsState, ERROR_MIRROR_PREFIX};
 
 const SIDECAR_PROTOCOL: &str = "nebula-desktop-runtime-v1";
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
+/// Every start checks the 1.3 GB runtime bundle and imports Core, and the first
+/// one also copies it: 50 to 90 seconds on a busy eight-core machine.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(240);
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const HEALTH_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const TERMINATION_GRACE_PERIOD: Duration = Duration::from_secs(5);
@@ -412,7 +414,7 @@ fn read_handshake(
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(
-                "Nebula Core did not complete its loopback handshake within 60 seconds".to_string(),
+                format!("Nebula Core did not complete its loopback handshake within {} seconds", STARTUP_TIMEOUT.as_secs()),
             );
         }
         match receiver.recv_timeout(remaining.min(STARTUP_POLL_INTERVAL)) {

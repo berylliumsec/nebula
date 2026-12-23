@@ -487,6 +487,8 @@ def tool_failure(
             "tool_policy_deny",
             "approval_expired",
             "approval_decision",
+            # Written by Core or the host's command guard for this caller.
+            "automation_boundary",
         }
         problem = (
             sanitize_display_text(redact_text(error.decision.reason))[:500]
@@ -496,6 +498,8 @@ def tool_failure(
         action = (
             "Ask the operator to change Project permissions or use a target-aware capability; do not retry unchanged."
             if rule == "target_required"
+            else "If the reason names an argument, correct it and issue a new call. Otherwise ask the operator to change the policy; do not retry unchanged."
+            if rule == "automation_boundary"
             else "Ask the operator to change the cited policy or choose an authorized action; do not retry unchanged."
         )
     elif denied:

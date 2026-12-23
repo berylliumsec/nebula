@@ -187,7 +187,8 @@ class RunCommandRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     command: str = Field(min_length=1, max_length=MAX_COMMAND_CHARACTERS)
-    cwd: str = Field(default=".", min_length=1, max_length=4_096)
+    # Empty means the workspace, as models often send "" for an unused optional.
+    cwd: str = Field(default=".", max_length=4_096)
     timeout_ms: int | None = Field(default=None, ge=1_000, le=86_400_000)
     background: bool = False
     network: AutomationNetworkMode = AutomationNetworkMode.NONE
@@ -2010,7 +2011,8 @@ class AutomationRuntimeManager:
             path = Path(request.cwd)
             if path.is_absolute() or ".." in path.parts:
                 raise AutomationPolicyDenied(
-                    "Docker cwd must remain inside the project workspace"
+                    "cwd must be a folder inside the project workspace, written "
+                    "relative to it; use '.' for the workspace itself"
                 )
         timeout_ms = min(
             request.timeout_ms or managed.policy.max_timeout_ms,
@@ -3174,7 +3176,10 @@ class AutomationRuntimeManager:
         if network == AutomationNetworkMode.NONE:
             return
         if not managed.policy.network_enabled:
-            raise AutomationPolicyDenied("project networking is disabled")
+            raise AutomationPolicyDenied(
+                "project networking is disabled; use network 'none' for work that "
+                "needs no network"
+            )
         if managed.scope is None:
             raise AutomationPolicyDenied("project has no scope policy")
         if managed.scope.bypass_permissions:

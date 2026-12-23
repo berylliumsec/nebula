@@ -15,6 +15,7 @@ from nebula.v3.database import (
     RuntimeCommandRow,
     RuntimeProcessRow,
     RuntimeRecoveryRow,
+    RuntimeReleaseRow,
     RuntimeResourceRow,
 )
 from nebula.v3.domain import ChatSession, Engagement
@@ -440,15 +441,53 @@ async def test_unsettled_uncertain_command_recovers_instead_of_releasing(recover
     ]
 
 
-async def test_recovery_keeps_source_version_without_a_promoted_target(recovery):
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("installed release", "v2"),
+        ("deployment chose the API", "v1"),
+        ("failed promotion", "v2"),
+        ("not staged", "v1"),
+        ("version limit reached", "v1"),
+        ("incompatible schema", "v1"),
+    ],
+)
+async def test_recovery_without_a_target_follows_the_installed_release(
+    recovery, case, expected
+):
+    """An upgraded install must not return its projects to the old release."""
     async with recovery.coordinator.database.session() as session:
         host = await session.get(DeploymentHostRow, "host")
         host.target_version = None
+        if case in ("deployment chose the API", "failed promotion"):
+            session.add(
+                DeploymentOperationRow(
+                    operation_id="deployer-promotion",
+                    actor_id="operator",
+                    action="promote_api",
+                    request_hash="0" * 64,
+                    parameters={},
+                    state="failed" if case == "failed promotion" else "succeeded",
+                    claim_owner="host",
+                    created_at_ms=1,
+                    updated_at_ms=1,
+                )
+            )
+    if case == "not staged":
+        recovery.automatic.default_version = "v9"
+    elif case == "version limit reached":
+        await recovery.coordinator.coordination.register_runtime("other", "v3")
+        async with recovery.coordinator.database.session() as session:
+            session.add(process("other", version="v3"))
+    elif case == "incompatible schema":
+        async with recovery.coordinator.database.session() as session:
+            release = await session.get(RuntimeReleaseRow, "v2")
+            release.manifest = {**release.manifest, "schema_min": 4, "schema_max": 4}
     await recovery.automatic.reconcile()
     prepared = next(
         call for call in recovery.management.calls if call[0] == "prepare_execution"
     )
-    assert prepared[1] == {"version": "v1"}
+    assert prepared[1] == {"version": expected}
 
 
 @pytest.mark.parametrize("state", ["alive", "unknown", "unspawned", "missing"])
