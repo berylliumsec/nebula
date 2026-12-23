@@ -62,7 +62,7 @@ Restarting or replacing a container that runs Core gives it a new process
 namespace, where recorded PIDs mean nothing. Each worker therefore holds a file
 lock under `runtime/alive` until it exits. Core adopts the new namespace, and
 recovers the projects, only when every recorded worker's lock is released and
-its lease has lapsed. Workers started by releases before 3.0.84 hold no lock;
+its lease has lapsed. Workers started by releases before 3.0.85 hold no lock;
 restart the host once to recover from those.
 
 A retained release is read and checked in full once per host boot. Later checks

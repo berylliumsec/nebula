@@ -75,8 +75,8 @@ PREVIOUS_BOOT_LEASE_WAIT_SECONDS = LEASE_MS / 1000 + 5
 NAMESPACE_CHANGE_ADVICE = (
     "Workers recorded in the previous namespace are still running or cannot be "
     "shown to have ended, so they are retained. If Core runs in a container, "
-    "stop its previous container and start Core again; workers started by a "
-    "release before 3.0.84 need one restart of the host"
+    "stop its previous container and start Core again; workers started by an "
+    "older release without this check need one restart of the host"
 )
 
 
