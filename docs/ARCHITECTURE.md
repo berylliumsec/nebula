@@ -58,6 +58,17 @@ expired lease alone is not proof of process death: recovery requires the exact
 original process incarnation to be absent in its verified launch namespace.
 Live, unreachable or uncomparable processes retain their authority and resources.
 
+Restarting or replacing a container that runs Core gives it a new process
+namespace, where recorded PIDs mean nothing. Each worker therefore holds a file
+lock under `runtime/alive` until it exits. Core adopts the new namespace, and
+recovers the projects, only when every recorded worker's lock is released and
+its lease has lapsed. Workers started by releases before 3.0.84 hold no lock;
+restart the host once to recover from those.
+
+A retained release is read and checked in full once per host boot. Later checks
+compare each file's identity and change time with that result
+(`runtime/releases-verified`), so any changed file is read again.
+
 For a positively dead owner, Core records interrupted provider responses, clears
 their stale claims, parks provider admissions and commits stream-end markers.
 Provider/background capacity is released only for the exact dead incarnation

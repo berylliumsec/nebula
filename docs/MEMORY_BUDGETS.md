@@ -136,8 +136,10 @@ done
 echo "+cpu +memory +pids" > /sys/fs/cgroup/cgroup.subtree_control
 ```
 
-Restarting that container gives Core a new process namespace. A job that was
-running at that moment stays charged as uncertain until the host restarts.
+Restarting that container gives Core a new process namespace. Core settles a job
+that was running at that moment once it has shown that every worker of the old
+container ended; workers started before 3.0.84 cannot show that, so their jobs
+stay charged as uncertain until the host restarts.
 
 ## Butler actions
 

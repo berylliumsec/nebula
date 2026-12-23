@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 import ctypes
 import errno
 import functools
@@ -197,16 +198,38 @@ def origin_from_previous_boot(recorded: str | None, current: str | None) -> bool
     return old is not None and new is not None and old != new
 
 
+# Same-boot namespaces the supervisor proved empty; see RuntimeProcessHost.
+_ended_origins: frozenset[str] = frozenset()
+
+
+def declare_ended_origins(origins: Iterable[str]) -> None:
+    """Replace the launch namespaces whose every Core process has ended."""
+    global _ended_origins
+    _ended_origins = frozenset(origins)
+
+
+def origin_ended(recorded: str | None, current: str | None) -> bool:
+    """Whether every Core process launched under ``recorded`` has ended.
+
+    True for an earlier kernel boot, and for a namespace of this boot that the
+    supervisor declared ended from its workers' released lifetime locks.
+    """
+    return origin_from_previous_boot(recorded, current) or (
+        current is not None and recorded != current and recorded in _ended_origins
+    )
+
+
 def launch_owner_ended(origin: str | None, pid: int, birth: str) -> bool:
     """Kernel-level proof that a recorded launching process has ended.
 
     In its own PID namespace the exact birth is checked; a parseable earlier
     kernel boot proves it ended with that kernel on this host (callers need
-    lease evidence for hosts sharing the database). A foreign namespace or an
+    lease evidence for hosts sharing the database), and so does a namespace
+    the supervisor declared ended. Any other foreign namespace or an
     unreadable origin proves nothing.
     """
     current = process_origin()
-    if origin_from_previous_boot(origin, current):
+    if origin_ended(origin, current):
         return True
     return current is not None and origin == current and not same_process(pid, birth)
 

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from builtins import BaseExceptionGroup
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 import json
 import os
@@ -38,6 +40,7 @@ from .diagnostics import record_caught_exception, record_diagnostic
 from .process_identity import (
     ProcessIdentityUnavailable,
     birth_boot,
+    declare_ended_origins,
     kill_process_session,
     origin_boot,
     origin_from_previous_boot,
@@ -59,8 +62,22 @@ if TYPE_CHECKING:
     from .runtime_host_services import HostSharedServices
 
 ORIGIN_MARKER = "process-origin.json"
+# Each worker and migration holds a shared flock on its own file here until it
+# exits. Unlike a PID, the lock can be checked from another PID namespace, so a
+# restarted or replaced Core container can tell whether old workers still run.
+LIFETIME_DIRECTORY = "alive"
+# Bounds the marker; its reader (also in older releases) accepts 4096 bytes.
+MAX_ENDED_ORIGINS = 24
 # A worker that died with the previous boot stops renewing within one lease.
 PREVIOUS_BOOT_LEASE_WAIT_SECONDS = LEASE_MS / 1000 + 5
+
+
+NAMESPACE_CHANGE_ADVICE = (
+    "Workers recorded in the previous namespace are still running or cannot be "
+    "shown to have ended, so they are retained. If Core runs in a container, "
+    "stop its previous container and start Core again; workers started by a "
+    "release before 3.0.84 need one restart of the host"
+)
 
 
 def _unresponsive_worker_grace_ms() -> int:
@@ -326,6 +343,65 @@ class HostRuntimeLock:
             self.descriptor = None
 
 
+class LifetimeLocks:
+    """Kernel-released evidence that a spawned process is still running."""
+
+    def __init__(self, root: Path):
+        self.root = root / LIFETIME_DIRECTORY
+
+    @contextmanager
+    def held(self, name: str) -> Iterator[int]:
+        """A locked descriptor to pass to one child; only the child keeps it.
+
+        The lock belongs to the open file, so it lasts until the child exits,
+        and needs no cooperation from the (possibly older) release it runs.
+        """
+        import fcntl
+
+        self.root.mkdir(mode=0o700, exist_ok=True)
+        if not _private_directory(os.lstat(self.root)):
+            raise ValueError("the worker lifetime directory is not private")
+        descriptor = os.open(
+            self.root / name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
+        )
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            yield descriptor
+        finally:
+            os.close(descriptor)
+
+    def released(self) -> tuple[set[str], set[str]]:
+        """Names whose process has ended, and names still held by one."""
+        import fcntl
+
+        ended: set[str] = set()
+        running: set[str] = set()
+        if not self.root.exists():
+            return ended, running
+        if not _private_directory(os.lstat(self.root)):
+            raise ValueError("the worker lifetime directory is not private")
+        for path in self.root.iterdir():
+            try:
+                descriptor = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+            except OSError:
+                # diagnostic-expected: an entry that is not a lock file proves nothing, so it counts as running.
+                running.add(path.name)
+                continue
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                ended.add(path.name)
+            except BlockingIOError:
+                # diagnostic-expected: a held lock is the answer; its process is running.
+                running.add(path.name)
+            finally:
+                os.close(descriptor)
+        return ended, running
+
+    def forget(self, names: set[str]) -> None:
+        for name in names:
+            (self.root / name).unlink(missing_ok=True)
+
+
 class RuntimeProcessHost:
     def __init__(
         self,
@@ -340,6 +416,7 @@ class RuntimeProcessHost:
         self.root = self.data_root / "runtime"
         self.lock = HostRuntimeLock(self.root)
         self.credentials = RuntimeCredentials(self.root / "credentials")
+        self.lifetimes = LifetimeLocks(self.root)
         self.pool_settings, self.operator_token = pool_settings, operator_token
         self._launch = asyncio.Lock()
         self.children: dict[str, subprocess.Popen] = {}
@@ -359,6 +436,7 @@ class RuntimeProcessHost:
                 await self.coordinator.database.initialize()
                 await self.coordinator.resume_after_shutdown()
                 self.launch_origin, self.socket_root = await self._adopt_origin()
+                await self._forget_retired_lifetimes()
             except BaseException:
                 self.lock.close()
                 raise
@@ -368,9 +446,10 @@ class RuntimeProcessHost:
 
         The marker names the process namespace in which recorded worker PIDs
         are meaningful and the private directory that holds worker sockets.
-        Only a different kernel boot with no live recorded lease replaces the
-        recorded origin; a missing socket directory alone is replaced without
-        inferring any worker death.
+        A different kernel boot, or a namespace of this boot whose workers all
+        released their lifetime locks (a restarted or replaced container),
+        replaces the recorded origin once no recorded lease is live. A missing
+        socket directory alone is replaced without inferring any worker death.
         """
         marker = self.root / ORIGIN_MARKER
         current = process_origin()
@@ -390,6 +469,10 @@ class RuntimeProcessHost:
                 raise ValueError("the process-origin marker is not private")
             document = json.loads(source.read(4096))
         recorded = document["process_origin"]
+        # A reused namespace number is judged by process birth again.
+        ended = [
+            origin for origin in document.get("ended_origins", ()) if origin != current
+        ]
         sockets = Path(document["socket_root"])
         socket_details: os.stat_result | None
         try:
@@ -403,6 +486,13 @@ class RuntimeProcessHost:
             # boot id is virtualised; a live lease shows either case.
             await self._await_recorded_leases()
             reason = "previous_boot"
+            ended = []
+        elif recorded != current and await self._namespace_ended(recorded, current):
+            await self._await_recorded_leases()
+            reason = "namespace_ended"
+            ended = [*(item for item in ended if item != recorded), recorded][
+                -MAX_ENDED_ORIGINS:
+            ]
         elif not _private_directory(socket_details) and recorded == current:
             # Boot cleanup or /tmp ageing removed it, and another user may have
             # recreated the public path. Never reuse, repair or delete it: live
@@ -416,9 +506,8 @@ class RuntimeProcessHost:
         elif not _private_directory(socket_details):
             raise CoordinationConflict(
                 "Worker sockets are missing or not private and this supervisor "
-                "runs in another process namespace on the same boot; start Core "
-                "in its original namespace. Recorded workers are retained for "
-                "trusted recovery"
+                "runs in another process namespace on the same boot. "
+                + NAMESPACE_CHANGE_ADVICE
             )
         else:
             reason = None
@@ -429,6 +518,7 @@ class RuntimeProcessHost:
                     {
                         "process_origin": current,
                         "socket_root": str(fresh),
+                        "ended_origins": ended,
                         "replaced": {
                             "reason": reason,
                             "process_origin": recorded,
@@ -447,6 +537,7 @@ class RuntimeProcessHost:
                 "The supervisor replaced its worker socket directory after "
                 + {
                     "previous_boot": "a host restart.",
+                    "namespace_ended": "its container was restarted or replaced.",
                     "socket_root_missing": "the previous directory was removed.",
                     "socket_root_untrusted": "the recorded path was not its private directory.",
                 }[reason],
@@ -456,6 +547,9 @@ class RuntimeProcessHost:
                     "Workers recorded under the previous kernel boot are "
                     "recovered after their leases expire."
                     if reason == "previous_boot"
+                    else "Every worker of the previous container has ended; "
+                    "their projects are recovered."
+                    if reason == "namespace_ended"
                     else "Workers that are still running stay retained until "
                     "they are verified."
                 ),
@@ -466,7 +560,37 @@ class RuntimeProcessHost:
             socket_details = os.lstat(sockets)
         if not _private_directory(socket_details):
             raise ValueError("worker sockets require an owner-only directory")
+        declare_ended_origins(ended)
         return recorded, sockets
+
+    async def _unretired_births(self) -> dict[str, str]:
+        async with self.coordinator.database.session() as session:
+            rows = await session.execute(
+                select(RuntimeProcessRow.runtime_id, RuntimeProcessRow.process_birth)
+                .where(RuntimeProcessRow.state != "retired")
+                .where(RuntimeProcessRow.pid > 0)
+            )
+            return {runtime_id: birth for runtime_id, birth in rows}
+
+    async def _namespace_ended(self, recorded: str | None, current: str | None) -> bool:
+        """Whether no worker of a foreign same-boot namespace can still run.
+
+        The supervisor lock is already held, so its previous holder is gone.
+        Every worker recorded on this boot needs a released lifetime lock of
+        its own; one launched by a release without these locks proves nothing.
+        """
+        boot = origin_boot(current)
+        if boot is None or origin_boot(recorded) != boot:
+            return False
+        ended, running = self.lifetimes.released()
+        return not running and all(
+            runtime_id in ended or birth_boot(birth) not in {boot, None}
+            for runtime_id, birth in (await self._unretired_births()).items()
+        )
+
+    async def _forget_retired_lifetimes(self) -> None:
+        ended, _running = self.lifetimes.released()
+        self.lifetimes.forget(ended - set(await self._unretired_births()))
 
     async def _await_recorded_leases(self) -> None:
         """Wait up to one lease period for every recorded worker's lease to lapse."""
@@ -476,8 +600,8 @@ class RuntimeProcessHost:
             if loop.time() >= deadline:
                 raise CoordinationConflict(
                     f"{len(live)} recorded worker(s) still renew their leases "
-                    "although the host boot changed; another host may share "
-                    "this database. Recorded workers are retained"
+                    "although the host or container that ran them ended; "
+                    "another host may share this database. Recorded workers are retained"
                 )
             await asyncio.sleep(1)
 
@@ -561,16 +685,18 @@ class RuntimeProcessHost:
             await operation_checkpoint(
                 phase="migration_spawn_intent", version=version, manifest_sha256=digest
             )
-            child = await asyncio.create_subprocess_exec(
-                str(bundle / manifest.core_executable),
-                "runtime-migrate",
-                "--bootstrap-stdin",
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                start_new_session=True,
-                env=detached_worker_environment(bundle),
-            )
+            with self.lifetimes.held(f"migration-{uuid4()}") as lifetime:
+                child = await asyncio.create_subprocess_exec(
+                    str(bundle / manifest.core_executable),
+                    "runtime-migrate",
+                    "--bootstrap-stdin",
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    start_new_session=True,
+                    pass_fds=(lifetime,),
+                    env=detached_worker_environment(bundle),
+                )
 
             try:
                 birth = process_birth(child.pid)
@@ -586,6 +712,7 @@ class RuntimeProcessHost:
                             "pid": child.pid,
                             "birth": birth,
                             "kind": "migration",
+                            "lifetime_lock": True,
                             "process_origin": process_origin(),
                         }
                     ],
@@ -647,7 +774,7 @@ class RuntimeProcessHost:
                 and self.launch_origin != process_origin()
             ):
                 raise CoordinationConflict(
-                    "process namespace changed; retain resident slots for trusted recovery"
+                    "process namespace changed. " + NAMESPACE_CHANGE_ADVICE
                 )
             async with self.coordinator.database.session() as session:
                 row = await session.get(RuntimeReleaseRow, version)
@@ -688,7 +815,10 @@ class RuntimeProcessHost:
                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
                     0o600,
                 )
-                with os.fdopen(descriptor, "wb") as output:
+                with (
+                    os.fdopen(descriptor, "wb") as output,
+                    self.lifetimes.held(runtime_id) as lifetime,
+                ):
                     child = subprocess.Popen(
                         [
                             str(bundle / manifest.core_executable),
@@ -701,6 +831,7 @@ class RuntimeProcessHost:
                         stderr=subprocess.STDOUT,
                         start_new_session=True,
                         close_fds=True,
+                        pass_fds=(lifetime,),
                         env=detached_worker_environment(bundle),
                     )
                 self.children[runtime_id] = child
