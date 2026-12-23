@@ -2168,6 +2168,23 @@ async def test_a_lost_kali_image_is_not_ready_and_starts_no_session(
     assert (await manager.session(**owner)).runtime_digest == digest
 
 
+async def test_an_open_project_uses_an_image_prepared_after_its_worker_started(
+    tmp_path,
+):
+    """Its worker must not refuse commands until Core restarts (issue 1700)."""
+
+    manager, _store, _artifacts, engagement, _sessions = await runtime(tmp_path)
+    manager.runtime_image = manager.runtime_digest = ""
+    saved = None
+    manager.cached_runtime_provider = lambda: saved
+    assert await manager.project_runtime_digest(engagement.id) == ""
+    digest = "sha256:" + "d" * 64
+    saved = {"image": digest, "digest": digest, "inventory": []}
+    assert await manager.project_runtime_digest(engagement.id) == digest
+    saved = None
+    assert await manager.project_runtime_digest(engagement.id) == digest
+
+
 async def test_runtime_output_artifacts_are_owner_scoped_searchable_and_bounded(
     tmp_path,
 ):
