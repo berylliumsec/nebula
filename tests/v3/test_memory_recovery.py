@@ -26,7 +26,11 @@ from nebula.v3.memory_policy import (
     MemoryEnforcementUnavailable,
     MemoryEnforcementEvidence,
 )
-from nebula.v3.process_identity import process_birth, process_origin
+from nebula.v3.process_identity import (
+    declare_ended_origins,
+    process_birth,
+    process_origin,
+)
 from tests.v3.test_memory_budget import budgets as budgets, capability, evidence
 from tests.v3.test_memory_enforcement import kernel as kernel
 from tests.v3.test_runtime_coordination import location as location
@@ -527,6 +531,30 @@ def _earlier_boot_owner(**changes):
 
 async def _no_runner(_job):
     raise AssertionError("a prelaunch release never contacts a cleanup runner")
+
+
+@pytest.mark.skipif(process_origin() is None, reason="Linux process origins")
+@pytest.mark.parametrize("ended", [True, False])
+async def test_owner_from_a_replaced_container_is_released_only_once_it_ended(
+    budgets, ended
+):
+    service, _ = budgets
+    await create(service)
+    birth = process_birth(os.getpid())  # a PID that means nothing over here
+    origin = process_origin().rsplit(":", 1)[0] + ":4026599999"
+    await service.reserve(
+        "job",
+        capability(),
+        owner=_earlier_boot_owner(
+            process_id=os.getpid(), process_birth=birth, process_origin=origin
+        ),
+    )
+    declare_ended_origins([origin] if ended else [])
+    try:
+        released = await MemoryReconciler(service, _no_runner).once()
+    finally:
+        declare_ended_origins(())
+    assert released == (["job"] if ended else [])
 
 
 @pytest.mark.skipif(process_origin() is None, reason="Linux process origins")

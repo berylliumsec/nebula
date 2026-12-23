@@ -179,7 +179,7 @@ def packaged_bundle() -> tuple[Path, str] | None:
     for candidate in candidates:
         if (candidate / MANIFEST_NAME).is_file():
             digest = (candidate / "nebula-runtime.sha256").read_text().strip()
-            ReleaseStore.verify(candidate, expected_manifest_sha256=digest)
+            # Installing it verifies the retained copy that actually runs.
             return candidate, digest
     return None
 
@@ -223,7 +223,7 @@ def retain_bundle(
 
 
 def desktop_connection(
-    data_root: Path, *, static_dir: Path | None = None, timeout: float = 60
+    data_root: Path, *, static_dir: Path | None = None, timeout: float = 200
 ) -> dict:
     if not sys.platform.startswith("linux"):
         raise ValueError(

@@ -136,8 +136,24 @@ done
 echo "+cpu +memory +pids" > /sys/fs/cgroup/cgroup.subtree_control
 ```
 
-Restarting that container gives Core a new process namespace. A job that was
-running at that moment stays charged as uncertain until the host restarts.
+An image that is not based on Podman's own, such as Ubuntu 24.04, needs more.
+Without `--privileged`, start it with:
+
+```text
+--device /dev/fuse --device /dev/net/tun --cap-add SYS_ADMIN
+--security-opt label=disable --security-opt unmask=ALL --cgroupns=private
+```
+
+Its `newuidmap` and `newgidmap` need file capabilities instead of the setuid
+bit: `chmod u-s /usr/bin/newuidmap /usr/bin/newgidmap`, then
+`setcap cap_setuid+ep /usr/bin/newuidmap` and
+`setcap cap_setgid+ep /usr/bin/newgidmap`. Keep Podman's storage on a volume and
+`XDG_RUNTIME_DIR` on a tmpfs.
+
+Restarting that container gives Core a new process namespace. Core settles a job
+that was running at that moment once it has shown that every worker of the old
+container ended; workers started before 3.0.85 cannot show that, so their jobs
+stay charged as uncertain until the host restarts.
 
 ## Butler actions
 

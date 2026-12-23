@@ -16,7 +16,13 @@ from nebula.v3.database import (
     RuntimeInstanceRow,
     RuntimeProcessRow,
 )
-from nebula.v3.process_identity import process_origin, same_process
+from nebula.v3.process_identity import (
+    declare_ended_origins,
+    launch_owner_ended,
+    process_birth,
+    process_origin,
+    same_process,
+)
 from nebula.v3 import runtime_processes
 from nebula.v3.runtime_auto_admission import RuntimeAutoAdmission
 from nebula.v3.runtime_coordination import CoordinationConflict, LeaseLost
@@ -30,6 +36,12 @@ pytestmark = pytest.mark.anyio
 @pytest.fixture
 def anyio_backend():
     return "asyncio"
+
+
+@pytest.fixture(autouse=True)
+def no_declared_origins():
+    yield
+    declare_ended_origins(())
 
 
 async def test_reconstruction_aborts_only_a_never_spawned_reservation(managed):
@@ -308,6 +320,8 @@ async def test_same_boot_namespace_change_keeps_refusing_recovery(managed, socke
         "synthetic-project", execution.runtime_id
     )
     await _kill(managed, execution)
+    # Started by a release without lifetime locks: its end is not provable.
+    (managed.host.lifetimes.root / execution.runtime_id).unlink()
     await managed.host.close()
     await _expire(managed, execution.runtime_id, project_id=lease.project_id)
     marker, stale = _rewrite_origin(
@@ -334,6 +348,63 @@ async def test_same_boot_namespace_change_keeps_refusing_recovery(managed, socke
             managed.coordinator, lease, launch_origin=replacement.launch_origin
         )
     assert marker.read_bytes() == recorded
+
+
+@pytest.mark.parametrize("sockets", ["present", "missing"])
+async def test_replaced_container_recovers_projects_of_ended_workers(managed, sockets):
+    """`podman restart` keeps /tmp; a new container over the same data does not."""
+    await managed.stage("v1")
+    execution = await managed.host.spawn("v1", "execution")
+    lease = await managed.coordinator.coordination.claim_project(
+        "synthetic-project", execution.runtime_id
+    )
+    await managed.host.close()
+    first = managed.host.socket_root
+    marker, stale = _rewrite_origin(
+        managed, namespace="4026599999", remove_sockets=sockets == "missing"
+    )
+    old_origin = stale["process_origin"]
+    # The previous container still runs: its worker holds its lifetime lock.
+    waiting = managed.new_host()
+    if sockets == "missing":
+        with pytest.raises(CoordinationConflict, match="stop its previous container"):
+            await waiting.start()
+    else:
+        await waiting.start()
+        assert waiting.launch_origin == old_origin
+        with pytest.raises(CoordinationConflict, match="stop its previous container"):
+            await waiting.spawn("v1", "execution")
+        await waiting.close()
+    assert json.loads(marker.read_text()) == stale
+
+    await _kill(managed, execution)
+    await _expire(managed, execution.runtime_id, project_id=lease.project_id)
+    replacement = managed.new_host()
+    await replacement.start()
+    managed.host.socket_root = replacement.socket_root  # fixture cleanup
+    shutil.rmtree(first, ignore_errors=True)
+    current = json.loads(marker.read_text())
+    assert replacement.launch_origin == current["process_origin"] == process_origin()
+    assert current["replaced"]["reason"] == "namespace_ended"
+    assert current["ended_origins"] == [old_origin]
+    # Jobs and operations the old container left can now be settled too.
+    assert launch_owner_ended(old_origin, os.getpid(), process_birth(os.getpid()))
+    unproven = old_origin.replace("4026599999", "4026588888")
+    assert not launch_owner_ended(unproven, os.getpid(), process_birth(os.getpid()))
+    [observed] = await replacement.rediscover()
+    assert observed.process_state == "gone"
+    receipt = await reconcile_dead_project(
+        managed.coordinator, lease, launch_origin=replacement.launch_origin
+    )
+    assert receipt["effects_replayed"] is False
+    worker = await replacement.spawn("v1", "execution")
+    assert same_process(worker.pid, worker.process_birth)
+    await replacement.close()
+    # The knowledge outlives this supervisor, so later cleanup still works.
+    declare_ended_origins(())
+    again = managed.new_host()
+    await again.start()
+    assert launch_owner_ended(old_origin, 1, "linux:x:1")
 
 
 async def test_earlier_boot_worker_with_live_heartbeat_lease_is_retained(managed):
@@ -522,6 +593,7 @@ async def test_untrusted_socket_directory_on_the_same_boot_is_never_reused(
 @pytest.mark.skipif(os.getuid() == 0, reason="root owns every directory")
 async def test_untrusted_socket_directory_in_another_namespace_is_refused(managed):
     await managed.stage("v1")
+    await managed.host.spawn("v1", "execution")  # still running over there
     await managed.host.close()
     marker = _record_socket_root(managed, Path("/"), namespace="4026599999")
     recorded = marker.read_bytes()

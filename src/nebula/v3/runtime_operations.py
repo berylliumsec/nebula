@@ -14,6 +14,7 @@ from .deployment_recovery import _CHECKPOINT
 from .process_identity import (
     process_birth,
     process_origin,
+    origin_ended,
     origin_from_previous_boot,
     same_process,
 )
@@ -421,11 +422,12 @@ class DeploymentOperations:
                 )
             current_origin = process_origin()
             recorded_origin = recovery.get("process_origin")
-            previous_boot = origin_from_previous_boot(recorded_origin, current_origin)
+            # An earlier boot, or a container namespace proven to have ended.
+            ended = origin_ended(recorded_origin, current_origin)
             if (
                 current_origin is None
                 or recorded_origin is None
-                or (recorded_origin != current_origin and not previous_boot)
+                or (recorded_origin != current_origin and not ended)
             ):
                 raise CoordinationConflict(
                     "Operation process namespace is unknown or foreign"
@@ -436,7 +438,7 @@ class DeploymentOperations:
                 if (
                     not isinstance(pid, int)
                     or not isinstance(birth, str)
-                    or (not previous_boot and same_process(pid, birth))
+                    or (not ended and same_process(pid, birth))
                 ):
                     raise CoordinationConflict(
                         "The original operation host is not confirmed gone"
@@ -463,18 +465,22 @@ class DeploymentOperations:
                 ):
                     raise CoordinationConflict("Operation child identity is incomplete")
                 child_origin = child.get("process_origin")
-                child_previous_boot = origin_from_previous_boot(
-                    child_origin, current_origin
+                child_ended = origin_ended(child_origin, current_origin) and (
+                    origin_from_previous_boot(child_origin, current_origin)
+                    or child.get("kind") == "worker"
+                    # Migrations launched without a lifetime lock were not
+                    # part of the proof that their namespace ended.
+                    or child.get("lifetime_lock") is True
                 )
                 if child_origin is None or (
-                    child_origin != current_origin and not child_previous_boot
+                    child_origin != current_origin and not child_ended
                 ):
                     raise CoordinationConflict(
                         "Operation child namespace is unknown or foreign"
                     )
                 # Ready workers are the effect; migrations must have exited.
                 if (
-                    not child_previous_boot
+                    not child_ended
                     and child.get("kind") != "worker"
                     and same_process(child["pid"], child["birth"])
                 ):

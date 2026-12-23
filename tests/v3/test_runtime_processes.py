@@ -543,6 +543,7 @@ async def test_migration_admission_checkpoint_failure_closes_and_joins_child(
     root = RuntimeProcessHost.__new__(RuntimeProcessHost)
     root._launch = asyncio.Lock()
     root.closed = False
+    root.lifetimes = processes.LifetimeLocks(tmp_path)
     root.lock = SimpleNamespace(descriptor=1)
     root.coordinator = SimpleNamespace(
         database=SimpleNamespace(session=Session, url="sqlite:///synthetic"),

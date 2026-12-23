@@ -2,11 +2,13 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import os
 import shutil
 
 import pytest
 
 from nebula.v3.deployment_protocol import ReleaseManifest
+from nebula.v3 import release_store
 from nebula.v3.release_store import MANIFEST_NAME, ReleaseIntegrityError, ReleaseStore
 
 
@@ -108,3 +110,30 @@ def test_retained_store_cannot_be_inside_replaceable_application(tmp_path):
     store = ReleaseStore(source / "retained")
     with pytest.raises(ReleaseIntegrityError, match="outside"):
         store.install(source, expected_manifest_sha256=digest)
+
+
+def test_a_retained_release_is_read_again_only_after_it_changes(
+    store, tmp_path, monkeypatch
+):
+    source = tmp_path / "application"
+    digest = bundle(source)
+    read = []
+    hash_file = release_store._hash_file
+    monkeypatch.setattr(
+        release_store, "_hash_file", lambda path: read.append(path) or hash_file(path)
+    )
+    _, retained = store.install(source, expected_manifest_sha256=digest)
+    assert len(read) == 2  # the retained copy, once
+    store.install(source, expected_manifest_sha256=digest)
+    ReleaseStore.verify(retained, expected_manifest_sha256=digest)
+    assert len(read) == 2
+    # Same size and restored timestamp: only the kernel's change time tells.
+    core = retained / "nebula-core"
+    before = core.stat()
+    core.chmod(0o755)
+    core.write_bytes(b"replaced executable")
+    core.chmod(0o555)
+    os.utime(core, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert core.stat().st_size == before.st_size
+    with pytest.raises(ReleaseIntegrityError, match="checksum"):
+        ReleaseStore.verify(retained, expected_manifest_sha256=digest)
