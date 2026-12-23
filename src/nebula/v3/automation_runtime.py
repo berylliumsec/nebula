@@ -187,7 +187,8 @@ class RunCommandRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     command: str = Field(min_length=1, max_length=MAX_COMMAND_CHARACTERS)
-    cwd: str = Field(default=".", min_length=1, max_length=4_096)
+    # Empty means the workspace, as models often send "" for an unused optional.
+    cwd: str = Field(default=".", max_length=4_096)
     timeout_ms: int | None = Field(default=None, ge=1_000, le=86_400_000)
     background: bool = False
     network: AutomationNetworkMode = AutomationNetworkMode.NONE

@@ -3344,3 +3344,7 @@ async def test_cancelling_a_foreground_command_terminates_it_and_records_cancell
 
 
 pytestmark = pytest.mark.anyio
+
+
+def test_an_empty_command_folder_means_the_workspace():
+    assert RunCommandRequest(command="id", cwd="").cwd == "."
