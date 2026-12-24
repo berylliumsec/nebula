@@ -13,7 +13,7 @@ describe("Butler side chats and excerpt notes discovery", () => {
   it("finds adding highlighted text to Butler with a note", () => {
     const entry = settingCatalogEntry("settings.butler-excerpt-notes");
     const text = settingCatalogText(entry).toLowerCase();
-    for (const term of ["add to butler", "note", "annotate"]) expect(text).toContain(term);
+    for (const term of ["add to butler", "note", "annotate", "folded in one row"]) expect(text).toContain(term);
     expect(settingToOpen("Open add text to Butler with a note")?.id).toBe("settings.butler-excerpt-notes");
   });
 });

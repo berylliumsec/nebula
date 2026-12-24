@@ -1615,6 +1615,15 @@ test("Butler side chats branch a thread and carry noted excerpts on production L
       await noteCard.screenshot({path: testInfo.outputPath("butler-note-filled.png")});
       await noteBox.press("Enter");
       const pack = page.getByRole("group", {name: "Selected context for Butler"});
+      // Annotations wait folded in one row until opened.
+      const fold = pack.getByRole("button", {name: /^1 annotation\b/});
+      await expect(fold).toHaveAttribute("aria-expanded", "false");
+      await expect(pack.getByText(note)).toHaveCount(0);
+      expect((await fold.boundingBox())?.height).toBeGreaterThanOrEqual(isMobile ? 44 : 32);
+      await page.screenshot({path: testInfo.outputPath("butler-annotations-folded.png")});
+      await fold.click();
+      await expect(fold).toHaveAttribute("aria-expanded", "true");
+      await page.screenshot({path: testInfo.outputPath("butler-annotations-open.png")});
       await expect(pack.getByText(note)).toBeVisible();
       await expect(pack.getByText("412 ms after spawn")).toBeVisible();
       expect((await new AxeBuilder({page}).include('[aria-label="Selected context for Butler"]').analyze()).violations).toEqual([]);
@@ -1645,7 +1654,9 @@ test("Butler side chats branch a thread and carry noted excerpts on production L
       await page.getByRole("toolbar", {name: "Selected text actions"}).getByRole("button", {name: "Add to Butler…"}).click();
       await noteBox.fill(loneNote);
       await noteBox.press("Enter");
-      await expect(pack.getByText(loneNote)).toBeVisible();
+      // Sending the last set folded the row again.
+      await expect(fold).toHaveAttribute("aria-expanded", "false");
+      await expect(pack.getByText(loneNote)).toHaveCount(0);
       await expect(composer).toHaveValue("");
       await page.getByRole("button", {name: "Send reply"}).click();
       await expect.poll(() => stub.prompts().find(prompt => prompt.includes(loneNote)) ?? "", {timeout: 60_000})
