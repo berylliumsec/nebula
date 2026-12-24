@@ -627,12 +627,29 @@ class _FakeStore:
         )
         # Other goals of the project, by id.
         self.goals: dict[str, ChatGoal] = {}
+        self.work_items: dict[str, Any] = {}
+        self.work_updates: list[Any] = []
+
+    async def find_entities(self, kind: Any, filters: dict, **_: Any) -> list[Any]:
+        rows = {
+            "WorkItem": list(self.work_items.values()),
+            "WorkUpdate": self.work_updates,
+        }[kind.__name__]
+        return [
+            row
+            for row in rows
+            if all(getattr(row, key) == value for key, value in filters.items())
+        ]
 
     async def get(self, kind: Any, entity_id: str) -> Any:
         if kind.__name__ == "ChatGoal":
             if entity_id not in self.goals:
                 raise NotFoundError(entity_id)
             return self.goals[entity_id]
+        if kind.__name__ == "WorkItem":
+            if entity_id not in self.work_items:
+                raise NotFoundError(entity_id)
+            return self.work_items[entity_id]
         return self.session if kind.__name__ == "ChatSession" else self.profile
 
     @asynccontextmanager
