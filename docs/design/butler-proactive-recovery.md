@@ -186,6 +186,12 @@ Core renews its 60-second lease while the investigation runs and cancels the
 investigation if that lease is lost. No
 background action can be treated as verified solely because a tool returned.
 
+A Nebula-wide scheduled check runs under its own Core goal, and Core prompts it
+again until that goal settles. On a harness the check's session therefore gets
+`goal.complete` and `goal.block`, which other Butler sessions do not have.
+Completing still requires the full roster read and a recorded verdict for every
+eligible goal.
+
 A check, scheduled or event-driven, that only reads live Core state resolves
 when no idle main goals require work. A check needs attention ("Needs you")
 only when it raised an operator action request that is still open; that is

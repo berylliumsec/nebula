@@ -826,6 +826,24 @@ _GATEWAY_GOAL_BLOCK_SCHEMA: dict[str, Any] = {
 }
 
 
+def _gateway_goal_block_tool() -> dict[str, Any]:
+    return {
+        "name": "goal.block",
+        "description": (
+            "Block this turn's Core-owned Nebula goal when a concrete "
+            "blocker prevents further work. Saves the reason and stops "
+            "automatic continuation. The operator can resume it later."
+        ),
+        "inputSchema": _GATEWAY_GOAL_BLOCK_SCHEMA,
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        },
+    }
+
+
 def _subagent_wait_limits(kind: HarnessKind | None) -> tuple[int, int]:
     """Default and longest subagent.wait for a harness, below its tool timeout.
 
@@ -18413,26 +18431,15 @@ class HarnessRuntimeService:
                     and chat_turn.session_id == turn.chat_session_id
                     and chat_turn.engagement_id == turn.engagement_id
                 ):
-                    tools.append(
-                        {
-                            "name": "goal.block",
-                            "description": (
-                                "Block this turn's Core-owned Nebula goal when a concrete "
-                                "blocker prevents further work. Saves the reason and stops "
-                                "automatic continuation. The operator can resume it later."
-                            ),
-                            "inputSchema": _GATEWAY_GOAL_BLOCK_SCHEMA,
-                            "annotations": {
-                                "readOnlyHint": False,
-                                "destructiveHint": False,
-                                "idempotentHint": False,
-                                "openWorldHint": False,
-                            },
-                        }
-                    )
+                    tools.append(_gateway_goal_block_tool())
                     from .goal_operator_requests import gateway_tool
 
                     tools.append(gateway_tool())
+            if turn is not None and turn.chat_turn_id and settings_only:
+                from .chat_goal_tools import scheduled_check_goal
+
+                if await scheduled_check_goal(self.store, await catalog_chat_turn()):
+                    tools.append(_gateway_goal_block_tool())
             work_enabled = await self.work.enabled(current.engagement_id)
             for name, (description, schema) in _GATEWAY_WORK_SCHEMAS.items():
                 if name != "work.agents" and not work_enabled:
@@ -19913,12 +19920,15 @@ class HarnessRuntimeService:
 
         if not turn.chat_turn_id or not turn.chat_session_id:
             raise HarnessConfigurationError("Only a goal chat turn can block its goal")
+        from .chat_goal_tools import scheduled_check_goal
+
         session = await self.store.get(HarnessSession, turn.harness_session_id)
-        if session.metadata.get("control_assistant") or turn.metadata.get(
-            "analysis_only"
+        chat_turn = await self.store.get(ChatTurn, turn.chat_turn_id)
+        if turn.metadata.get("analysis_only") or (
+            session.metadata.get("control_assistant")
+            and not await scheduled_check_goal(self.store, chat_turn)
         ):
             raise HarnessConfigurationError("This turn cannot block a Core goal")
-        chat_turn = await self.store.get(ChatTurn, turn.chat_turn_id)
         goals = ChatGoalService(self.store)
         goal = await goals.get(turn.chat_session_id)
         if (
