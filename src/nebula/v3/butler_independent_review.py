@@ -1314,6 +1314,7 @@ class ButlerIndependentReview:
                     {
                         "id": note.id,
                         "author": note.author,
+                        **({"edited_by": note.edited_by} if note.edited_by else {}),
                         "created_at": note.created_at.isoformat(),
                         "text": redact(policy, note.text),
                     }

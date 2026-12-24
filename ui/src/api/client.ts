@@ -22,6 +22,7 @@ import type {
   ChatGoal,
   GoalNoteResult,
   GoalSupervisorNote,
+  OperatorBlockReason,
   ChatCompletionResponse,
   ChatSessionRenameRequest,
   ChatSessionActivity,
@@ -3895,6 +3896,18 @@ function mapGoalNoteResult(value: Record<string, any>): GoalNoteResult {
   };
 }
 
+/** An entry kept from an earlier block names another original and is ignored, as in Core. */
+function mapOperatorBlockReason(goal: Record<string, any>): OperatorBlockReason | undefined {
+  const entry = goal.metadata?.operator_block_reason;
+  if (goal.status !== "blocked" || !entry || typeof entry.text !== "string" || !entry.text
+    || entry.original !== goal.blocked_reason) return undefined;
+  return {
+    text: entry.text,
+    author: typeof entry.author === "string" ? entry.author : "operator",
+    editedAt: typeof entry.edited_at === "string" ? entry.edited_at : undefined,
+  };
+}
+
 function mapGoalNotes(value: unknown): GoalSupervisorNote[] {
   if (!Array.isArray(value)) return [];
   return value.flatMap((item: unknown) => {
@@ -3907,6 +3920,8 @@ function mapGoalNotes(value: unknown): GoalSupervisorNote[] {
         author: typeof note.author === "string" ? note.author : "operator",
         createdAt: typeof note.created_at === "string" ? note.created_at : "",
         standing: note.standing !== false,
+        ...(typeof note.edited_by === "string" ? { editedBy: note.edited_by } : {}),
+        ...(typeof note.edited_at === "string" ? { editedAt: note.edited_at } : {}),
       }]
       : [];
   });
@@ -3941,6 +3956,7 @@ function mapChatGoal(value: Record<string, any>): ChatGoal {
     usageUnknown: value.metadata?.usage_unknown === true,
     linkedTurnIds: Array.isArray(value.linked_turn_ids) ? value.linked_turn_ids.map(String) : [],
     blockedReason: typeof value.blocked_reason === "string" ? value.blocked_reason : undefined,
+    operatorBlockReason: mapOperatorBlockReason(value),
     completionRequiresReview: value.completion_requires_review === true,
     // Core keeps the proposal only while the goal is blocked awaiting review.
     completionProposal: value.status === "blocked" && value.metadata?.completion_proposal
@@ -10870,6 +10886,26 @@ export class ApiClient {
         body: JSON.stringify({ text, standing }),
       },
     ).then(mapGoalNoteResult);
+  }
+
+  /** Replace an active note's text; the agent hears the new text. */
+  editChatGoalNote(sessionId: string, noteId: string, text: string): Promise<GoalNoteResult> {
+    return this.request<Record<string, any>>(
+      `chat/sessions/${encodeURIComponent(sessionId)}/goal/notes/${encodeURIComponent(noteId)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ text }),
+      },
+    ).then(mapGoalNoteResult);
+  }
+
+  /** Reword a block, or pass null to show the recorded reason again. The goal stays blocked. */
+  editChatGoalBlockReason(sessionId: string, original: string, reason: string | null): Promise<ChatGoal> {
+    return this.request<Record<string, any>>(
+      `chat/sessions/${encodeURIComponent(sessionId)}/goal/blocked-reason`, {
+        method: "PUT",
+        body: JSON.stringify({ original, reason }),
+      },
+    ).then(mapChatGoal);
   }
 
   removeChatGoalNote(sessionId: string, noteId: string): Promise<GoalNoteResult> {

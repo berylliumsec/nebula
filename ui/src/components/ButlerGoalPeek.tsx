@@ -5,6 +5,7 @@ import type { ChatGoal } from "../api/types";
 import { boardElapsed, type ButlerBoardItem } from "../api/butlerBoard";
 import { activeSeconds } from "./ProviderGoalPanel";
 import { logCaughtDiagnostic } from "../diagnostics";
+import { blockReasonByline } from "./BlockReason";
 import styles from "./ButlerGoalPeek.module.css";
 
 /** How long the pointer rests on a goal card before its details open. */
@@ -175,12 +176,12 @@ export function GoalPeekPanel({ api, item, clock, panel }: {
   const step = goal?.activePlanIndex !== undefined && goal.activePlanIndex < plan.length ? goal.activePlanIndex : undefined;
   const budgets = goal ? goalBudgets(goal, clock) : [];
   const note = goal?.supervisorNotes?.at(-1);
-  const blocked = goal?.status === "blocked" ? goal.blockedReason ?? "No reason recorded." : undefined;
+  const blocked = goal?.status === "blocked" ? goal.operatorBlockReason?.text ?? goal.blockedReason ?? "No reason recorded." : undefined;
   const waiting = goal?.executionWaiting?.detail;
   const finished = goal && (goal.status === "completed" || goal.status === "cancelled");
   const updated = boardElapsed(item.updatedAt, clock);
   return createPortal(<div ref={box} id={panel.id} role="tooltip" tabIndex={0} className={styles.panel} data-testid="goal-peek" onPointerEnter={panel.onPointerEnter} onPointerLeave={panel.onPointerLeave} onBlur={panel.onBlur}>
-    {blocked && <div className={styles.alert}><strong>Blocked</strong><Prose text={blocked} /></div>}
+    {blocked && <div className={styles.alert}><strong>Blocked</strong><Prose text={blocked} />{goal?.operatorBlockReason && <small className={styles.muted}>{blockReasonByline(goal.operatorBlockReason)}</small>}</div>}
     {!blocked && waiting && <div className={styles.alert}><strong>Waiting</strong><Prose text={waiting} /></div>}
     {goal?.completionProposal && <div className={styles.alert}><strong>Completion waiting for review</strong></div>}
     <Section label="Goal"><Prose text={goal?.objective ?? item.goal?.objective ?? ""} /></Section>

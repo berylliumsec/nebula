@@ -36,10 +36,14 @@ import os
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Awaitable, Callable, Collection, Mapping, Sequence
+from uuid import uuid4
 
 from .domain import (
     GOAL_GUIDANCE_CHANGE_LIMIT,
     GOAL_PRUNED_NOTE_ARCHIVE_LIMIT,
+    GOAL_SUPERVISOR_NOTE_CHARACTERS,
+    GOAL_SUPERVISOR_NOTE_LIMIT,
+    OPERATOR_BLOCK_REASON_KEY,
     ButlerGoalWatch,
     ChatGoal,
     ChatGoalStatus,
@@ -195,6 +199,14 @@ ARCHIVED_REASON = "archived_reason"
 NOTES_HEARD_KEY = "goal_notes_heard"
 
 
+def unedited_notes(goal: ChatGoal, heard: Mapping[str, str]) -> set[str]:
+    """The heard notes that still say what was heard; an edit is unheard."""
+
+    return {
+        note.id for note in goal.supervisor_notes if heard.get(note.id) == note.text
+    }
+
+
 def mark_notes_delivered(
     goal: ChatGoal, note_ids: Collection[str], turn_id: str
 ) -> dict[str, Any]:
@@ -287,6 +299,59 @@ def archive_retired_notes(
     }
 
 
+def deliver_block_reason(goal: ChatGoal, now: datetime) -> dict[str, Any]:
+    """The goal changes that hand the operator's reworded block to the agent.
+
+    A resume ends the block, so its wording becomes a one-off supervisor note
+    the next turn hears once. A goal whose every note slot is taken keeps it
+    with the earlier notes ``goal.read`` returns, rather than refusing the
+    resume or dropping a standing note.
+    """
+
+    entry = goal.operator_block_reason
+    if entry is None:
+        return {}
+    kept, metadata = archive_retired_notes(goal, now=now)
+    metadata = {
+        key: value
+        for key, value in (metadata or goal.metadata).items()
+        if key != OPERATOR_BLOCK_REASON_KEY
+    }
+    note = GoalSupervisorNote(
+        id=str(uuid4()),
+        text=_clip(
+            f"About the block this goal was just resumed from: {entry['text']}",
+            GOAL_SUPERVISOR_NOTE_CHARACTERS,
+        ),
+        author=str(entry.get("author") or "operator"),
+        created_at=now,
+        standing=False,
+    )
+    fits = len(kept) < GOAL_SUPERVISOR_NOTE_LIMIT
+    if fits:
+        kept = [*kept, note]
+    else:
+        saved = metadata.get(PRUNED_NOTES_KEY)
+        metadata[PRUNED_NOTES_KEY] = [
+            *(saved if isinstance(saved, list) else []),
+            {
+                **note.model_dump(mode="json"),
+                "pruned_at": now.isoformat(),
+                ARCHIVED_REASON: "delivered",
+            },
+        ][-GOAL_PRUNED_NOTE_ARCHIVE_LIMIT:]
+    return {
+        "supervisor_notes": kept,
+        "metadata": metadata,
+        **guidance_change_fields(
+            goal,
+            describe_note(note.text),
+            author=note.author,
+            note_id=note.id if fits else None,
+        ),
+    }
+
+
 def active_supervisor_notes(goal: ChatGoal) -> list[GoalSupervisorNote]:
     """The goal's supervisor notes that are still delivered, oldest first."""
 
@@ -322,6 +387,7 @@ def notes_progress(goal: ChatGoal) -> list[dict[str, Any]] | None:
         {
             "added_at": note.created_at.isoformat(),
             "author": note.author,
+            **({"edited_by": note.edited_by} if note.edited_by else {}),
             "text": note.text,
         }
         for note in progress_notes(goal)
@@ -344,6 +410,11 @@ def notes_progress(goal: ChatGoal) -> list[dict[str, Any]] | None:
     return notes
 
 
+def note_byline(note: GoalSupervisorNote) -> str:
+    edited = f" · edited by {note.edited_by}" if note.edited_by else ""
+    return f"{note.created_at.isoformat()} · {note.author}{edited}"
+
+
 def goal_guidance_text(goal: ChatGoal) -> str:
     """The goal's whole current guidance as one document ``goal.read`` pages."""
 
@@ -361,10 +432,7 @@ def goal_guidance_text(goal: ChatGoal) -> str:
     if active:
         sections.append(
             "Supervisor notes (oldest first):\n"
-            + "\n\n".join(
-                f"[{note.created_at.isoformat()} · {note.author}]\n{note.text}"
-                for note in active
-            )
+            + "\n\n".join(f"[{note_byline(note)}]\n{note.text}" for note in active)
         )
     earlier = delivered_notes(goal)
     if earlier:
@@ -372,8 +440,7 @@ def goal_guidance_text(goal: ChatGoal) -> str:
             "Supervisor notes already delivered in earlier turns (newest first; "
             "newer guidance wins):\n"
             + "\n\n".join(
-                f"[{note.created_at.isoformat()} · {note.author}]\n{note.text}"
-                for note in reversed(earlier)
+                f"[{note_byline(note)}]\n{note.text}" for note in reversed(earlier)
             )
         )
     return "\n\n".join(sections)
@@ -434,7 +501,8 @@ async def guidance_addendum(
     notes = {note.id: note.text for note in active_supervisor_notes(goal)}
     retired = retired_note_ids(goal)
     lines = [
-        f"{NOTE_ADDED}\n{notes[change.note_id]}"
+        f"{NOTE_EDITED if change.summary.startswith(NOTE_EDITED) else NOTE_ADDED}\n"
+        f"{notes[change.note_id]}"
         if change.note_id in notes
         else change.summary
         for change in changes
@@ -866,16 +934,20 @@ class GoalAddenda:
         def sent(note: str) -> bool:
             # The heading keeps a short note from matching unrelated text.
             # Results are sent as JSON, so the text may be escaped in them.
-            text = f"{NOTE_ADDED}\n{note}"
             forms = {
-                text,
-                json.dumps(text)[1:-1],
-                json.dumps(text, ensure_ascii=False)[1:-1],
+                form
+                for heading in (NOTE_ADDED, NOTE_EDITED)
+                for text in (f"{heading}\n{note}",)
+                for form in (
+                    text,
+                    json.dumps(text)[1:-1],
+                    json.dumps(text, ensure_ascii=False)[1:-1],
+                )
             }
             return any(form in content for form in forms for content in contents)
 
         heard = {
-            note.id
+            note.id: note.text
             for note in active_supervisor_notes(goal)
             if not note.standing and sent(note.text)
         }
@@ -884,11 +956,14 @@ class GoalAddenda:
                 self.store,
                 ChatGoal,
                 goal.id,
-                lambda latest: mark_notes_delivered(latest, heard, turn.id),
+                lambda latest: mark_notes_delivered(
+                    latest, unedited_notes(latest, heard), turn.id
+                ),
             )
 
 
 NOTE_ADDED = "Supervisor note added:"
+NOTE_EDITED = "Supervisor note edited; this replaces its earlier text:"
 
 
 def describe_note_release(text: str, reason: str) -> str:
@@ -900,7 +975,8 @@ def describe_note_release(text: str, reason: str) -> str:
     )
 
 
-def describe_note(text: str, *, removed: bool = False) -> str:
+def describe_note(text: str, *, removed: bool = False, edited: bool = False) -> str:
     if removed:
         return "Supervisor note withdrawn:\n" + _clip(text, 1_000)
-    return f"{NOTE_ADDED}\n" + _clip(text, CHANGE_SUMMARY_CHARACTERS - 100)
+    heading = NOTE_EDITED if edited else NOTE_ADDED
+    return f"{heading}\n" + _clip(text, CHANGE_SUMMARY_CHARACTERS - 100)

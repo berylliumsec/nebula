@@ -1,3 +1,4 @@
+import type { OperatorBlockReason } from "./types";
 import type { ApiClient } from "./client";
 import type { ButlerBoardState } from "./butlerBoard";
 
@@ -35,6 +36,8 @@ export interface ButlerBrief {
     activePlanIndex?: number;
     turnsUsed: number;
     blockedReason?: string;
+    operatorBlockReason?: OperatorBlockReason;
+    awaitingCompletionReview?: boolean;
   };
   attention?: { kind: "approval" | "question" | "recovery" | "proposal"; actionId?: string; summary: string; command?: string };
   /** Oldest first. */
@@ -67,6 +70,7 @@ function mapTurn(turn: Wire): ButlerBriefTurn {
 /** Core's wire keys are mapped once here, whichever case the route uses. */
 export function mapButlerBrief(value: Wire): ButlerBrief {
   const goal = value.goal as Wire | null | undefined;
+  const blockEdit = goal && pick(goal, "operator_block_reason", "operatorBlockReason") as Wire | null | undefined;
   const attention = value.attention as Wire | null | undefined;
   const criteria = goal && pick(goal, "completion_criteria", "completionCriteria");
   return {
@@ -90,6 +94,8 @@ export function mapButlerBrief(value: Wire): ButlerBrief {
       activePlanIndex: optional(pick(goal, "active_plan_index", "activePlanIndex")),
       turnsUsed: pick(goal, "turns_used", "turnsUsed") ?? 0,
       blockedReason: optional(pick(goal, "blocked_reason", "blockedReason")),
+      operatorBlockReason: blockEdit ? { text: blockEdit.text, author: blockEdit.author ?? "operator", editedAt: optional(pick(blockEdit, "edited_at", "editedAt")) } : undefined,
+      awaitingCompletionReview: pick(goal, "awaiting_completion_review", "awaitingCompletionReview") === true,
     } : undefined,
     attention: attention ? {
       kind: attention.kind,

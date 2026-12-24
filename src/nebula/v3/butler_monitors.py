@@ -1092,7 +1092,7 @@ class ButlerMonitorService:
         return {
             "status": goal.status.value,
             "step": goal.active_plan_index,
-            "blocked": goal.blocked_reason or "",
+            "blocked": goal.described_block_reason or "",
             "completion": [bool(goal.completion_summary), goal.completion_requires_review],
             "evidence": len(goal.completion_evidence),
             "subgoals": len(goal.child_session_ids),

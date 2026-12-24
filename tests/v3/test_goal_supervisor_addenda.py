@@ -9,7 +9,9 @@ import asyncio
 import json
 from types import SimpleNamespace
 
+import httpx
 import pytest
+from fastapi import FastAPI
 from pydantic import ValidationError
 
 import nebula.v3.chat as chat_module
@@ -29,18 +31,27 @@ from nebula.v3.chat_goal_addenda import (
     goal_guidance_text,
     read_goal_page,
 )
+from nebula.v3.butler_board import (
+    BoardGoal,
+    _goal_status_line,
+    butler_board_router,
+)
 from nebula.v3.butler_note_release import retire_released_notes
 from nebula.v3.butler_review_gating import butler_steered
 from nebula.v3.chat_goals import (
     ChatGoalService,
+    GoalBlockReasonEdit,
     GoalCreate,
     GoalNoteCreate,
+    GoalNoteEdit,
     GoalUpdate,
     GoalWrite,
+    goals_router,
 )
 from nebula.v3.domain import (
     GOAL_SUPERVISOR_NOTE_LIMIT,
     GOAL_SUPERVISOR_NOTE_RESERVE,
+    OPERATOR_BLOCK_REASON_KEY,
     ChatBackend,
     ChatGoal,
     ChatGoalStatus,
@@ -586,4 +597,123 @@ def test_note_routes_travel_on_control_capacity():
         command_lane("/api/v1/chat/sessions/s/goal/notes/n", method="DELETE")
         == "control"
     )
+    assert (
+        command_lane("/api/v1/chat/sessions/s/goal/blocked-reason", method="PUT")
+        == "control"
+    )
     assert command_lane("/api/v1/chat/sessions/s/goal") == "work"
+
+
+async def test_an_edited_note_keeps_its_place_and_is_heard_again(tmp_path):
+    store = await _setup(tmp_path)
+    goals = ChatGoalService(store)
+    await _running(goals)
+    first = await goals.add_note(
+        "session", GoalNoteCreate(text="Use host one.", author="butler")
+    )
+    await goals.add_note("session", GoalNoteCreate(text="Save the logs."))
+    goal = await goals.get("session")
+    await store.update(
+        ChatGoal, goal.id, mark_notes_delivered(goal, {first.note_id}, "turn-1")
+    )
+
+    same = await goals.edit_note(
+        "session", first.note_id, GoalNoteEdit(text="Use host one.")
+    )
+    assert same.goal.supervisor_notes[0].delivered_turn_id == "turn-1"
+
+    edited = (
+        await goals.edit_note(
+            "session", first.note_id, GoalNoteEdit(text=" Use host two. ")
+        )
+    ).goal
+    assert [note.text for note in edited.supervisor_notes] == [
+        "Use host two.",
+        "Save the logs.",
+    ]
+    note = edited.supervisor_notes[0]
+    assert (note.author, note.edited_by, note.delivered_turn_id) == (
+        "butler",
+        "operator",
+        None,
+    )
+    turn = ChatTurn(
+        engagement_id="project",
+        session_id="session",
+        goal_id=edited.id,
+        provider_profile_id="provider",
+        model="model",
+    )
+    heard = await guidance_addendum(
+        edited, turn, {"guidance_revision": edited.guidance_revision - 1}
+    )
+    assert heard is not None
+    assert "note edited" in heard.text and "Use host two." in heard.text
+
+    with pytest.raises(NotFoundError):
+        await goals.edit_note("session", "gone", GoalNoteEdit(text="Anything"))
+    with pytest.raises(ValidationError):
+        GoalNoteEdit(text="  ")
+
+
+async def test_a_reworded_block_keeps_cores_reason_and_reaches_the_agent_once(
+    tmp_path,
+):
+    store = await _setup(tmp_path)
+    goals = ChatGoalService(store)
+    running = await _running(goals)
+    recorded = "Waiting on operator action operator-action:7c21: host is down."
+    with pytest.raises(ConflictError):
+        await goals.edit_block_reason(
+            "session", GoalBlockReasonEdit(original=recorded, reason="Mine")
+        )
+    blocked = await goals.write(
+        "session",
+        GoalWrite(expected_revision=running.revision, action="block", reason=recorded),
+    )
+
+    app = FastAPI()
+    app.include_router(goals_router(store), prefix="/api/v1")
+    app.include_router(butler_board_router(store), prefix="/api/v1")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://core"
+    ) as client:
+        saved = await client.put(
+            "/api/v1/chat/sessions/session/goal/blocked-reason",
+            json={"original": recorded, "reason": "Restarting the host tonight."},
+        )
+        board = await client.get("/api/v1/butler/board")
+    assert saved.status_code == 200, saved.text
+    assert "Blocked: Restarting the host tonight." in board.text
+    goal = await goals.get("session")
+    assert goal.status == ChatGoalStatus.BLOCKED
+    assert goal.blocked_reason == blocked.blocked_reason == recorded
+    assert goal.operator_block_reason["text"] == "Restarting the host tonight."
+    assert "Restarting the host tonight." in _goal_status_line(BoardGoal.of(goal))
+    with pytest.raises(ConflictError):
+        await goals.edit_block_reason(
+            "session", GoalBlockReasonEdit(original="An older block", reason="x")
+        )
+
+    resumed = await goals.write(
+        "session", GoalWrite(expected_revision=goal.revision, action="resume")
+    )
+    assert resumed.operator_block_reason is None
+    assert OPERATOR_BLOCK_REASON_KEY not in resumed.metadata
+    [note] = resumed.supervisor_notes
+    assert "Restarting the host tonight." in note.text and not note.standing
+    assert "Restarting the host tonight." in _goal_progress_block(resumed)
+
+    # The next block starts from Core's own words, and clearing restores them.
+    again = await goals.write(
+        "session",
+        GoalWrite(expected_revision=resumed.revision, action="block", reason=recorded),
+    )
+    assert again.operator_block_reason is None
+    await goals.edit_block_reason(
+        "session", GoalBlockReasonEdit(original=recorded, reason="Mine")
+    )
+    cleared = await goals.edit_block_reason(
+        "session", GoalBlockReasonEdit(original=recorded, reason=None)
+    )
+    assert cleared.operator_block_reason is None

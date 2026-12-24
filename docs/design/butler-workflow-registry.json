@@ -1198,6 +1198,8 @@
         "ui/src/components/ProviderGoalPanel.tsx::updateChatGoal",
         "ui/src/components/ProviderGoalPanel.tsx::writeChatGoal",
         "ui/src/components/ProviderGoalPanel.tsx::addChatGoalNote",
+        "ui/src/components/ProviderGoalPanel.tsx::editChatGoalNote",
+        "ui/src/components/BlockReason.tsx::editChatGoalBlockReason",
         "ui/src/components/ProviderGoalPanel.tsx::removeChatGoalNote",
         "ui/src/components/ProviderGoalChildren.tsx::listGoalChildren",
         "ui/src/components/ProviderGoalChildren.tsx::startGoalChild",
@@ -4264,6 +4266,10 @@
       "count": 1
     },
     {
+      "key": "ui/src/components/BlockReason.tsx::editChatGoalBlockReason",
+      "count": 1
+    },
+    {
       "key": "ui/src/components/BrowserAutomationWorker.tsx::claimSecurityBrowserCommand",
       "count": 1
     },
@@ -5205,6 +5211,10 @@
     },
     {
       "key": "ui/src/components/ProviderGoalPanel.tsx::createChatGoal",
+      "count": 1
+    },
+    {
+      "key": "ui/src/components/ProviderGoalPanel.tsx::editChatGoalNote",
       "count": 1
     },
     {

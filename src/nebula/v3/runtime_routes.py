@@ -16,6 +16,8 @@ _CONTROL = re.compile(
     r"chat/sessions/[^/]+/subagents(?:/[^/]+)?/stop|"
     # A supervisor note steers a running goal, like a harness steer.
     r"chat/sessions/[^/]+/goal/notes(?:/[^/]+)?|"
+    # Rewording a block changes no work; the goal stays blocked.
+    r"chat/sessions/[^/]+/goal/blocked-reason|"
     r"harness-turns/[^/]+(?:/tasks/[^/]+)?/stop|"
     r"runs/[^/]+(?:/browser-automation)?/stop|executions/[^/]+/cancel)$"
 )

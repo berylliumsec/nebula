@@ -1226,7 +1226,7 @@ class ButlerRecoveryAgent:
                     "id": goal.id,
                     "status": goal.status.value,
                     "objective": goal.objective[:1000],
-                    "blocked_reason": (goal.blocked_reason or "")[:500],
+                    "blocked_reason": (goal.described_block_reason or "")[:500],
                     "awaiting_completion_review": goal.awaiting_completion_review,
                 }
                 if goal

@@ -17,6 +17,8 @@ describe("assistant app destinations", () => {
     expect(destinationToOpen("open goal closure review")?.id).toBe("chat");
     expect(destinationToOpen("open add supervisor note")?.id).toBe("chat");
     expect(destinationToOpen("open goal supervisor notes")?.id).toBe("chat");
+    expect(destinationToOpen("open edit blocked reason")?.id).toBe("chat");
+    expect(destinationToOpen("open edit supervisor note")?.id).toBe("chat");
     expect(destinationToOpen("open archived supervisor notes")?.id).toBe("chat");
     expect(destinationToOpen("open switch chat provider")?.id).toBe("chat");
     expect(destinationToOpen("open check-in history")?.id).toBe("project-work");
