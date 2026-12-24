@@ -512,12 +512,29 @@ async def run_managed_remote_command(
     finally:
         if reason != "completed":
             await asyncio.shield(job.close(reason))
-    report = await runner.observe(job_id)
-    if report is not None and report.get("populated"):
-        task = asyncio.create_task(_settle_detached(runner, job))
-        _settling.add(task)
-        task.add_done_callback(_settling.discard)
-    else:
+    report, unread = None, True
+    try:
+        report = await runner.observe(job_id)
+        unread = False
+    except Exception as error:
+        # The command finished; only its group could not be read (the host
+        # rebooted or the connection dropped). Keep its result and let the
+        # settle task release the group once the host answers.
+        record_caught_exception(
+            "runtime",
+            "runtime.ssh.command_unobserved",
+            "An SSH command's group could not be read; its memory stays held.",
+            error,
+            stage="ssh-command-settle",
+        )
+    finally:
+        # Also on cancellation: no exit may leave the job without an owner
+        # that will settle it.
+        if unread or (report is not None and report.get("populated")):
+            task = asyncio.create_task(_settle_detached(runner, job))
+            _settling.add(task)
+            task.add_done_callback(_settling.discard)
+    if not unread and not (report is not None and report.get("populated")):
         await job.close("completed")
     note = ""
     if job.outcome == "memory_limit_exceeded" or (
