@@ -531,6 +531,12 @@ body:has(.settings-lens-backdrop) > .dialog-backdrop { z-index: 120; }
 .scope-import-candidate { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 9px; padding: 9px; border: 1px solid var(--border-soft); border-radius: var(--radius-control); background: var(--surface); }
 .scope-import-candidate.excluded, .scope-import-candidate.ambiguous { background: var(--surface-subtle); }
 .scope-import-candidate strong { overflow-wrap: anywhere; }
+.scope-import-candidates section { display: grid; gap: 7px; }
+.scope-import-candidates h3 { margin: 4px 0 0; color: var(--text); font-size: 12px; font-weight: 600; }
+.scope-import-candidates ul { display: grid; gap: 7px; margin: 0; padding: 0; list-style: none; }
+li.scope-import-candidate { grid-template-columns: minmax(0, 1fr); }
+.scope-import-candidate em.scope-import-candidate-warning { display: flex; align-items: flex-start; gap: 5px; color: var(--text); }
+.scope-import-candidate-warning svg { flex: 0 0 auto; margin-top: 1px; color: var(--yellow); }
 .mcp-import-dialog { width: min(720px, calc(100vw - 32px)); }
 .mcp-import-field-label { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .mcp-import-field-label label { color: var(--text); }

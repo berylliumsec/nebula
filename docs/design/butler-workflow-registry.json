@@ -3601,7 +3601,8 @@
       "ui_calls": [
         "ui/src/components/ScopeImportDialog.tsx::applyScopeImport",
         "ui/src/components/ScopeImportDialog.tsx::createScopeImport",
-        "ui/src/components/ScopeImportDialog.tsx::discardScopeImport"
+        "ui/src/components/ScopeImportDialog.tsx::discardScopeImport",
+        "ui/src/components/ScopeImportDialog.tsx::getEngagementScope"
       ],
       "core_owner": "ScopeImportService, private device file bytes, runtime consent and revision-fenced additive ScopePolicy application",
       "butler": {
@@ -5273,6 +5274,10 @@
     },
     {
       "key": "ui/src/components/ScopeImportDialog.tsx::discardScopeImport",
+      "count": 1
+    },
+    {
+      "key": "ui/src/components/ScopeImportDialog.tsx::getEngagementScope",
       "count": 1
     },
     {
