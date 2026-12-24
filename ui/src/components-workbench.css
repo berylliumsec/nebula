@@ -1132,6 +1132,10 @@ kbd { font-size: 11px; }
 .chat-context-bar { display: flex; align-items: stretch; flex-direction: column; gap: 8px; padding: 10px; background: transparent; }
 .chat-settings-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .chat-settings-fields > label { display: grid; min-width: 0; gap: 4px; color: var(--muted); font-size: 11px; }
+/* Checkbox cards share this grid with the stacked select labels above. */
+.chat-settings-fields > .chat-knowledge-toggle { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; }
+.chat-settings-fields > .chat-knowledge-toggle > span { min-width: 0; white-space: normal; }
+.chat-knowledge-toggle > input { flex: none; }
 .chat-settings-fields > .chat-model-field { display: grid; min-width: 0; align-content: start; gap: 4px; color: var(--muted); font-size: 11px; }
 .chat-model-picker { min-width: 0; }
 .chat-model-picker-trigger { display: flex; width: 100%; min-height: 34px; align-items: center; justify-content: space-between; gap: 8px; padding: 0 9px; border: 1px solid var(--border-soft); border-radius: 8px; color: var(--text); background: color-mix(in srgb, var(--canvas) 72%, transparent); font: inherit; font-size: 12px; text-align: left; cursor: pointer; }

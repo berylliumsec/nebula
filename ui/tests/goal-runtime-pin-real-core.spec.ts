@@ -51,6 +51,21 @@ test("assistant upgrade pins a goal to its model from Assistant settings and it 
     await expect(keep).toBeChecked();
     await expect.poll(pinnedBy).toBe("operator");
     await expect(settings.getByText(/Pinned by you/)).toBeVisible();
+    // The checkbox sits beside its text and long descriptions wrap inside the card.
+    for (const guide of ["keep-goal-on-model", "plan-before-acting"]) {
+      const card = settings.locator(`[data-guide="${guide}"]`);
+      await card.scrollIntoViewIfNeeded();
+      const layout = await card.evaluate(element => {
+        const edges = (target: Element) => target.getBoundingClientRect();
+        const outer = edges(element), box = edges(element.querySelector("input")!), text = edges(element.querySelector("span")!);
+        const parts = [...element.querySelectorAll("input, span, strong, small")].map(edges);
+        return {
+          contained: parts.every(part => part.left >= outer.left && part.right <= outer.right && part.top >= outer.top && part.bottom <= outer.bottom),
+          beside: box.right <= text.left && box.top < text.bottom && box.bottom > text.top,
+        };
+      });
+      expect(layout, guide).toEqual({contained: true, beside: true});
+    }
 
     await page.reload();
     await clickAssistantSettings(page);
