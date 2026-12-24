@@ -34,6 +34,7 @@ from .diagnostic_requests import (
 )
 
 from .diagnostics import create_diagnostic_task, record_caught_exception
+from .harness_idle_connections import IdleConnectionRelease
 from .idle_goal_reconcile import run_idle_goal_reconcile
 from .code_completion import complete as complete_code
 import asyncio
@@ -2857,6 +2858,16 @@ def create_execution_kernel(
                 "runtime",
                 harness_runtime.startup,
                 harness_runtime.shutdown,
+            )
+            # Started after the runtime, so it stops first.
+            idle_connections = IdleConnectionRelease(
+                harness_runtime, started=startup_complete
+            )
+            await start_component(
+                "harnesses",
+                "idle-connections",
+                idle_connections.startup,
+                idle_connections.shutdown,
             )
             await start_component(
                 "chat",

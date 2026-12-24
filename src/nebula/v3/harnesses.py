@@ -151,6 +151,7 @@ from .chat_subagents import (
 )
 from .chat_agent_messages import AgentMessageService
 from .goal_coordination import coordination_enabled
+from .harness_idle_connections import idle_child_releasable
 from .harness_idle_goals import GOAL_IDLE_READ_TOOLS, status_read_events_only
 from .harness_tool_deferral import (
     RECEIPT_GUIDANCE,
@@ -12628,17 +12629,33 @@ class HarnessRuntimeService:
         return found
 
     async def _connection_idle_for_handoff(
-        self, session_id: str, connection: HarnessConnection, *, locked: bool = False
+        self,
+        session_id: str,
+        connection: HarnessConnection,
+        *,
+        locked: bool = False,
+        idle_for: timedelta | None = None,
     ) -> bool:
         lock = self._locks.get(session_id)
         if session_id in self._active or (
             not locked and lock is not None and lock.locked()
         ):
             return False
-        if self._dispatching_goal_sessions or not connection.handoff_detachable():
+        if not connection.handoff_detachable():
+            return False
+        # A handoff moves the whole project, so any goal dispatch holds it. An
+        # idle release concerns one chat and checks only that chat's dispatch.
+        if idle_for is None and self._dispatching_goal_sessions:
             return False
         session = await self.store.get(HarnessSession, session_id)
-        if session.status != HarnessSessionStatus.IDLE:
+        if session.status != HarnessSessionStatus.IDLE and (
+            # A stopped or failed turn leaves the process running too.
+            idle_for is None or session.status != HarnessSessionStatus.INTERRUPTED
+        ):
+            return False
+        if idle_for is not None and not await idle_child_releasable(
+            self, session, idle_for
+        ):
             return False
         return not await self._session_has_reserved_turns(session_id)
 
@@ -12656,14 +12673,49 @@ class HarnessRuntimeService:
         Anything else keeps its connection and pins the project.
         """
 
+        return await self._release_idle_connections(
+            reason="project_handoff",
+            engagement_id=engagement_id,
+            failure_code="harnesses.handoff_connection_release_failed",
+            failure_message="An idle harness connection could not be detached for handoff.",
+            stage="project-handoff",
+        )
+
+    async def release_idle_connections(self, *, idle_for: timedelta) -> list[str]:
+        """Detach finished child chats' connections; see harness_idle_connections."""
+
+        return await self._release_idle_connections(
+            reason="idle",
+            idle_for=idle_for,
+            failure_code="harnesses.idle_connection_release_failed",
+            failure_message="An idle harness connection could not be closed; the next pass retries.",
+            stage="idle-release",
+        )
+
+    async def _release_idle_connections(
+        self,
+        *,
+        reason: str,
+        failure_code: str,
+        failure_message: str,
+        stage: str,
+        engagement_id: str | None = None,
+        idle_for: timedelta | None = None,
+    ) -> list[str]:
         released: list[str] = []
         for session_id, connection in list(self._connections.items()):
             detaching: asyncio.Event | None = None
             try:
-                session = await self.store.get(HarnessSession, session_id)
-                if session.engagement_id != engagement_id:
+                if self._closed or (
+                    idle_for is not None and session_id in self._active
+                ):
                     continue
-                if not await self._connection_idle_for_handoff(session_id, connection):
+                session = await self.store.get(HarnessSession, session_id)
+                if engagement_id is not None and session.engagement_id != engagement_id:
+                    continue
+                if not await self._connection_idle_for_handoff(
+                    session_id, connection, idle_for=idle_for
+                ):
                     continue
                 lock = self._locks.setdefault(session_id, asyncio.Lock())
                 if lock.locked() or session_id in self._handoff_detaching:
@@ -12678,22 +12730,22 @@ class HarnessRuntimeService:
                     if self._connections.get(
                         session_id
                     ) is not connection or not await self._connection_idle_for_handoff(
-                        session_id, connection, locked=True
+                        session_id, connection, locked=True, idle_for=idle_for
                     ):
                         continue
                     # The same path a dropped vendor process takes between
                     # turns: the next turn resumes the saved external thread.
                     await self._discard_connection(
-                        session_id, connection, reason="project_handoff"
+                        session_id, connection, reason=reason
                     )
             except Exception as caught_error:
-                # The connection stays and keeps pinning the project.
+                # The connection stays; at a handoff it keeps pinning the project.
                 record_caught_exception(
                     "harnesses",
-                    "harnesses.handoff_connection_release_failed",
-                    "An idle harness connection could not be detached for handoff.",
+                    failure_code,
+                    failure_message,
                     caught_error,
-                    stage="project-handoff",
+                    stage=stage,
                     metadata={
                         "entity_type": "harness_session",
                         "entity_id": session_id,
