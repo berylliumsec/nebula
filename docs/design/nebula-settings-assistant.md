@@ -256,7 +256,12 @@ managed Claude Agent SDK process; the CLI path is optional because the SDK
 bundles one. It signs in with the host's existing `claude` login (`/login`) or
 an API key credential. An optional account folder runs that profile's Claude
 CLI with `CLAUDE_CONFIG_DIR` set to the folder; sign it in on the host with
-`CLAUDE_CONFIG_DIR=<folder> claude login`. Claude profiles do not offer
+`CLAUDE_CONFIG_DIR=<folder> claude login`. The models and effort levels a
+Claude profile offers come from that account's Claude CLI, as Codex and Grok
+already report theirs: **Check** reads them, and each newly opened Claude
+session refreshes them when its turn completes. A missing model needs Check or
+a newer Claude CLI on the host, not a Nebula update. If the CLI cannot answer,
+the saved list stays. Claude profiles do not offer
 browser, computer-use or image generation capabilities. A Claude profile may use
 **Unrestricted host access** like Codex and Grok: in a Host-mode session of a
 project with authorization Allow all (not Butler), Claude starts in

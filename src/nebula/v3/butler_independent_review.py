@@ -232,10 +232,7 @@ def normalize_model(model: str | None) -> str:
     value = value.split(":", 1)[0].split("@", 1)[0]
     for prefix in ("us.anthropic.", "eu.anthropic.", "anthropic."):
         value = value.removeprefix(prefix)
-    from .claude_catalog import CLAUDE_MODEL_ALIASES
-
-    # An alias is the model it resolves to, for every independence check.
-    return CLAUDE_MODEL_ALIASES.get(value, value).replace(".", "-")
+    return value.replace(".", "-")
 
 
 def proposal_digest(goal: ChatGoal) -> str | None:

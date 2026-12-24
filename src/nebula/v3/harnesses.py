@@ -343,11 +343,7 @@ HarnessOutputStream = Literal[
     "patch",
 ]
 CLAUDE_ACTIVITY_MINIMUM_VERSION = Version("0.2.118")
-# Models a Claude profile offers beside its own default. The SDK has no model
-# catalog call, and Settings and Butler accept only advertised models, so the
-# current exact Claude id is listed here: without it a new profile could pick
-# only the moving ``sonnet``/``opus`` aliases.
-from .claude_catalog import CLAUDE_ADVERTISED_MODELS, CLAUDE_REASONING_EFFORTS  # noqa: E402
+from .claude_catalog import claude_model_fields, claude_model_options  # noqa: E402
 
 CODEX_ACTIVITY_MINIMUM_VERSION = Version("0.144.0")
 # Streamed activity fragments are capped and joined in their own module.
@@ -2100,6 +2096,10 @@ class HarnessConnection(ABC):
     external_session_id: str | None
     adapter_version: str
     _nebula_instruction_channel: tuple[dict[str, str], str] | None = None
+    # Models the vendor reported when this connection opened, until a completed
+    # turn saves them on the profile (once: a long-lived connection must not
+    # overwrite a newer answer).
+    reported_models: list[HarnessModelOptions] | None = None
 
     @property
     def connection_state(self) -> Literal["connected", "disconnected", "unknown"]:
@@ -9555,6 +9555,7 @@ class ClaudeAgentSdkAdapter(HarnessAdapter):
             )
             if logged_in is False:
                 raise HarnessConfigurationError(_claude_not_logged_in_detail(profile))
+            reported = await self._reported_models(sdk, profile)
             return HarnessHealth(
                 profile_id=profile.id,
                 healthy=True,
@@ -9577,39 +9578,11 @@ class ClaudeAgentSdkAdapter(HarnessAdapter):
                     subagent_activity=True,
                     subagent_control=profile.native_capabilities.subagents,
                     checkpoint_rewind=False,
-                    models=list(
-                        dict.fromkeys(
-                            [
-                                *(
-                                    [profile.default_model]
-                                    if profile.default_model
-                                    else []
-                                ),
-                                *CLAUDE_ADVERTISED_MODELS,
-                            ]
-                        )
+                    **claude_model_fields(
+                        reported,
+                        default_model=profile.default_model,
+                        stored=profile.capabilities,
                     ),
-                    model_options=[
-                        HarnessModelOptions(
-                            model=model,
-                            reasoning_efforts=[
-                                HarnessRuntimeOption(
-                                    id=effort, label=label, description=description
-                                )
-                                for effort, label, description in CLAUDE_REASONING_EFFORTS
-                            ],
-                        )
-                        for model in dict.fromkeys(
-                            [
-                                *(
-                                    [profile.default_model]
-                                    if profile.default_model
-                                    else []
-                                ),
-                                *CLAUDE_ADVERTISED_MODELS,
-                            ]
-                        )
-                    ],
                     supported_native_capabilities=_supported_native_capabilities(
                         self.kind
                     ),
@@ -9646,6 +9619,28 @@ class ClaudeAgentSdkAdapter(HarnessAdapter):
         from .claude_account_usage import claude_cli_account_usage
 
         return await claude_cli_account_usage(cli, profile)
+
+    async def _reported_models(
+        self, sdk: Any, profile: HarnessProfile
+    ) -> list[HarnessModelOptions]:
+        """The CLI's model catalog; empty when it cannot say, which keeps the saved one."""
+
+        cli = _claude_cli_path(sdk, profile)
+        if cli is None:
+            return []
+        from .claude_account_usage import claude_cli_initialize
+
+        try:
+            return claude_model_options(await claude_cli_initialize(cli, profile))
+        except (OSError, ValueError, HarnessTransportError) as exc:
+            record_caught_exception(
+                "harnesses",
+                "harnesses.claude.models_unavailable",
+                "The Claude CLI's model list could not be read; the saved list stays.",
+                exc,
+                stage="probe",
+            )
+            return []
 
     async def _cli_logged_in(self, sdk: Any, profile: HarnessProfile) -> bool | None:
         """Whether the existing CLI login is usable; None when unknown."""
@@ -9929,7 +9924,13 @@ class ClaudeAgentSdkAdapter(HarnessAdapter):
             raw_runtime_options if isinstance(raw_runtime_options, dict) else {}
         )
         reasoning_effort = runtime_options.get("reasoning_effort")
-        if reasoning_effort in {item[0] for item in CLAUDE_REASONING_EFFORTS}:
+        # An effort the CLI no longer reports for this model keeps its default.
+        if any(
+            effort.id == reasoning_effort
+            for option in request.profile.capabilities.model_options
+            if option.model == request.session.model
+            for effort in option.reasoning_efforts
+        ):
             options_kwargs["effort"] = reasoning_effort
         if request.profile.executable:
             options_kwargs["cli_path"] = request.profile.executable
@@ -9976,7 +9977,7 @@ class ClaudeAgentSdkAdapter(HarnessAdapter):
                 )
                 await client.disconnect()
                 raise
-        return ClaudeAgentSdkConnection(
+        connection = ClaudeAgentSdkConnection(
             client,
             permission_handler=request.permission_handler,
             sdk=sdk,
@@ -9984,6 +9985,11 @@ class ClaudeAgentSdkAdapter(HarnessAdapter):
             workspace=request.workspace,
             acknowledges_user_messages=True,
         )
+        server_info = getattr(client, "get_server_info", None)
+        if callable(server_info):
+            # The answer connect() already received; no further request is sent.
+            connection.reported_models = claude_model_options(await server_info())
+        return connection
 
 
 async def _wait_for_required_claude_mcp(
@@ -16006,6 +16012,8 @@ class HarnessRuntimeService:
                     profile = await self.store.get(
                         HarnessProfile, session.harness_profile_id
                     )
+                    reported_models = getattr(connection, "reported_models", None)
+                    connection.reported_models = None
                     (
                         await self.store.update(
                             HarnessProfile,
@@ -16013,6 +16021,15 @@ class HarnessRuntimeService:
                             {
                                 "capabilities": profile.capabilities.model_copy(
                                     update={
+                                        **(
+                                            claude_model_fields(
+                                                reported_models,
+                                                default_model=profile.default_model,
+                                                stored=profile.capabilities,
+                                            )
+                                            if reported_models
+                                            else {}
+                                        ),
                                         "session_state": "verified",
                                         "turn_state": "verified",
                                         "last_successful_turn_at": utc_now(),

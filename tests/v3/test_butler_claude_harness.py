@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 from pydantic import SecretStr
 
+from nebula.v3.claude_catalog import claude_model_options
 from nebula.v3.artifacts import ArtifactStore
 from nebula.v3.butler_authority import policy_id
 from nebula.v3.butler_capabilities import ButlerCapabilities
@@ -224,22 +225,6 @@ async def test_claude_harness_profile_is_created_checked_and_turn_verified(
     )
 
 
-async def test_claude_probe_advertises_exact_model_without_a_saved_default(
-    monkeypatch,
-):
-    """Settings offers only probed models, so a new profile must see the id."""
-
-    monkeypatch.setattr(ClaudeAgentSdkAdapter, "_sdk", staticmethod(_fake_sdk))
-    health = await ClaudeAgentSdkAdapter().probe(
-        HarnessProfile(
-            id="claude-new", name="Claude", kind=HarnessKind.CLAUDE_AGENT_SDK
-        ),
-        CredentialStore(),
-    )
-    assert health.healthy is True
-    assert CLAUDE_MODEL in health.capabilities.models
-
-
 async def test_probed_claude_profile_accepts_an_explicit_reasoning_effort(
     tmp_path, monkeypatch
 ):
@@ -250,6 +235,13 @@ async def test_probed_claude_profile_accepts_an_explicit_reasoning_effort(
     """
 
     monkeypatch.setattr(ClaudeAgentSdkAdapter, "_sdk", staticmethod(_fake_sdk))
+
+    async def reported(*_args: Any):
+        return claude_model_options(
+            {"models": [{"value": CLAUDE_MODEL, "supportedEffortLevels": ["high"]}]}
+        )
+
+    monkeypatch.setattr(ClaudeAgentSdkAdapter, "_reported_models", reported)
     store = NebulaStore(tmp_path / "claude-effort.db")
     project = await store.create(Engagement(name="Selected project"))
     health = await ClaudeAgentSdkAdapter().probe(_claude_harness(), CredentialStore())

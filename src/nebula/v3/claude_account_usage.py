@@ -1,4 +1,4 @@
-"""Claude plan limits read on demand through the CLI's ``get_usage`` control."""
+"""Claude CLI control reads: plan limits (``get_usage``) and the model catalog."""
 
 from __future__ import annotations
 
@@ -19,12 +19,41 @@ CLAUDE_ACCOUNT_USAGE_MAX_BYTES = 4_000_000
 async def claude_cli_account_usage(
     cli: str, profile: HarnessProfile | None = None
 ) -> dict[str, Any]:
-    """The CLI's ``get_usage`` control answer under the environment turns use.
+    """The CLI's ``get_usage`` control answer; it uses no plan allowance.
+
+    ``skip_behaviors`` skips the CLI's scan of local transcripts.
+    """
+
+    return await _claude_cli_control(
+        cli,
+        profile,
+        [{"subtype": "initialize"}, {"subtype": "get_usage", "skip_behaviors": True}],
+        subject="plan usage",
+    )
+
+
+async def claude_cli_initialize(
+    cli: str, profile: HarnessProfile | None = None
+) -> dict[str, Any]:
+    """The CLI's ``initialize`` answer, which lists the account's models."""
+
+    return await _claude_cli_control(
+        cli, profile, [{"subtype": "initialize"}], subject="its models"
+    )
+
+
+async def _claude_cli_control(
+    cli: str,
+    profile: HarnessProfile | None,
+    controls: list[dict[str, Any]],
+    *,
+    subject: str,
+) -> dict[str, Any]:
+    """The last control's answer under the environment turns use.
 
     The CLI starts in stream-json control mode with no settings, plugins or
-    MCP servers, answers ``initialize`` and ``get_usage``, and exits without
-    a prompt, so the read starts no model turn and uses no plan allowance.
-    ``skip_behaviors`` skips the CLI's scan of local transcripts.
+    MCP servers, answers the controls, and exits without a prompt, so the read
+    starts no model turn.
     """
 
     environment = {
@@ -34,15 +63,12 @@ async def claude_cli_account_usage(
     requests = [
         {
             "type": "control_request",
-            "request_id": "nebula-usage-initialize",
-            "request": {"subtype": "initialize"},
-        },
-        {
-            "type": "control_request",
-            "request_id": "nebula-usage-read",
-            "request": {"subtype": "get_usage", "skip_behaviors": True},
-        },
+            "request_id": f"nebula-control-{index}",
+            "request": control,
+        }
+        for index, control in enumerate(controls)
     ]
+    answer_id = requests[-1]["request_id"]
     with tempfile.TemporaryDirectory(prefix="nebula-claude-usage-") as cwd:
         process = await asyncio.create_subprocess_exec(
             cli,
@@ -73,12 +99,12 @@ async def claude_cli_account_usage(
                     line = await process.stdout.readline()
                     if not line:
                         raise HarnessTransportError(
-                            "The Claude CLI exited before it reported plan usage"
+                            f"The Claude CLI exited before it reported {subject}"
                         )
                     received += len(line)
                     if received > CLAUDE_ACCOUNT_USAGE_MAX_BYTES:
                         raise HarnessTransportError(
-                            "The Claude CLI usage answer was too large"
+                            f"The Claude CLI answer for {subject} was too large"
                         )
                     try:
                         message = json.loads(line)
@@ -93,22 +119,22 @@ async def claude_cli_account_usage(
                     )
                     if (
                         not isinstance(response, dict)
-                        or response.get("request_id") != "nebula-usage-read"
+                        or response.get("request_id") != answer_id
                     ):
                         continue
                     if response.get("subtype") != "success":
                         raise HarnessTransportError(
-                            "The Claude CLI could not report plan usage"
+                            f"The Claude CLI could not report {subject}"
                         )
                     result = response.get("response")
                     if not isinstance(result, dict):
                         raise HarnessTransportError(
-                            "The Claude CLI returned invalid plan usage"
+                            f"The Claude CLI returned an invalid answer for {subject}"
                         )
                     return result
         except TimeoutError as exc:
             raise HarnessTransportError(
-                "The Claude CLI did not report plan usage within "
+                f"The Claude CLI did not report {subject} within "
                 f"{CLAUDE_ACCOUNT_USAGE_TIMEOUT_SECONDS} s"
             ) from exc
         finally:
