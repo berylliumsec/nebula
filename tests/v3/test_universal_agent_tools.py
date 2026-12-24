@@ -1221,3 +1221,116 @@ async def test_remote_harness_does_not_receive_core_notes_or_skills_without_cons
 
 
 pytestmark = pytest.mark.anyio
+
+
+@pytest.mark.parametrize("ending", ["complete", "block"])
+async def test_scheduled_butler_check_settles_its_own_goal(tmp_path, ending):
+    """Core re-prompts a check until its goal settles, so the harness session
+    must offer the tools that settle it, and only to such a check (#1715)."""
+
+    from nebula.v3.chat_goals import ChatGoalService, GoalCreate, GoalWrite
+    from nebula.v3.domain import ButlerRecoveryCase, ChatBackend, ChatGoal
+
+    store, project, harness, chat, adapter, runtime = await _setup(tmp_path)
+
+    async def butler_chat(identity: str) -> ChatSession:
+        session = await runtime.create_session(
+            engagement_id=project.id,
+            profile_id=harness.id,
+            model="gpt-test",
+            mcp_server_ids=[],
+            tools_enabled=False,
+            control_assistant=True,
+        )
+        return await store.create(
+            ChatSession(
+                id=identity,
+                engagement_id=project.id,
+                title="Butler",
+                backend=ChatBackend.HARNESS,
+                harness_profile_id=harness.id,
+                harness_session_id=session.id,
+                model="gpt-test",
+                metadata={"control_assistant": True},
+            )
+        )
+
+    async def run(session: ChatSession, goal_id: str | None):
+        _, _, turn = await runtime.prepare_chat(
+            engagement_id=project.id,
+            profile_id=harness.id,
+            model="gpt-test",
+            prompt="Check",
+            chat_session_id=session.id,
+            harness_session_id=None,
+            mcp_server_ids=[],
+            goal_id=goal_id,
+            control_assistant=True,
+            include_knowledge=False,
+            allow_mcp_catalog=False,
+        )
+        task = await runtime.start_chat_turn(turn.id)
+        await task
+        saved = await store.get(HarnessTurn, turn.id)
+        assert saved.status == HarnessTurnStatus.COMPLETE, saved.error
+
+    seen: list[set[str]] = []
+
+    async def script(connection, prompt):
+        turn = await runtime._active_gateway_turn(connection.request.session.id)
+        catalog = await runtime._gateway_catalog(connection.request.session, turn=turn)
+        names = {item["name"] for item in catalog["tools"]}
+        seen.append(names)
+        if "goal.complete" not in names:
+            return "Ordinary reply."
+        result = await (
+            connection.call(
+                "goal.complete",
+                completion_summary="Checked the mandate",
+                completion_evidence=["Roster and work read"],
+            )
+            if ending == "complete"
+            else connection.call("goal.block", reason="The roster cannot be read")
+        )
+        assert not result["isError"], result
+        return "Done."
+
+    adapter.script = script
+    await run(await butler_chat("ordinary"), None)
+    assert not {"goal.complete", "goal.block"} & seen[0]
+
+    session = await butler_chat("check")
+    case = await store.create(
+        ButlerRecoveryCase(
+            engagement_id=project.id,
+            trigger="periodic",
+            # The roster gate of the Nebula-wide signal has its own tests.
+            signal="butler.periodic_check",
+            source_event_id="event",
+            source_event_sequence=1,
+            authority_revision=1,
+            summary="Synthetic check",
+        )
+    )
+    goals = ChatGoalService(store)
+    goal = await goals.create(
+        session.id,
+        GoalCreate(objective="Check", completion_criteria=["Work was read"]),
+    )
+    goal = await store.update(
+        ChatGoal,
+        goal.id,
+        {"metadata": {**goal.metadata, "butler_check_case_id": case.id}},
+        expected_revision=goal.revision,
+    )
+    goal = await goals.write(
+        session.id, GoalWrite(expected_revision=goal.revision, action="start")
+    )
+    await run(session, goal.id)
+    assert {"goal.complete", "goal.block"} <= seen[1]
+    # Butler keeps working through its own capabilities, not Core's chat tools.
+    assert "notes.write" not in seen[1]
+    saved = await goals.get(session.id)
+    assert saved.status.value == ("completed" if ending == "complete" else "blocked")
+    await runtime.shutdown()
+    await chat.shutdown()

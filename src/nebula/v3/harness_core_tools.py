@@ -18,7 +18,11 @@ from typing import Any
 from .automation_tools import command_specs
 from .browser_tools import BrowserToolPlatform, combine_tool_components
 from .butler_reporting_tools import report_components
-from .chat_goal_tools import goal_completion_components
+from .chat_goal_tools import (
+    goal_completion_components,
+    scheduled_check_components,
+    scheduled_check_goal,
+)
 from .chat_subagents import (
     SubagentWaitPending,
     is_subagent_session,
@@ -71,13 +75,23 @@ from .tool_results import MAX_EXCERPT_BYTES, serialize_model_result
 async def core_components(
     runtime: Any, session: Any, harness_turn: Any
 ) -> RuntimeToolComponents | None:
-    if (
-        not harness_turn.chat_turn_id
-        or session.metadata.get("analysis_only")
-        or session.metadata.get("control_assistant")
-    ):
+    if not harness_turn.chat_turn_id or session.metadata.get("analysis_only"):
         return None
     store = runtime.store
+    if session.metadata.get("control_assistant"):
+        # Butler works through nebula.capabilities. Completing its own
+        # scheduled check is the one Core tool it needs; the call reads no
+        # project data, so the sharing checks below do not apply.
+        check_turn = await store.get(ChatTurn, harness_turn.chat_turn_id)
+        if not await scheduled_check_goal(store, check_turn):
+            return None
+        return scheduled_check_components(
+            store,
+            engagement_id=check_turn.engagement_id,
+            workspace=await resolve_workspace(
+                runtime.workspace_resolver, check_turn.engagement_id
+            ),
+        )
     profile = await store.get(HarnessProfile, session.harness_profile_id)
     if not profile.privacy.local_only and not profile.privacy.permits_sensitive_data:
         return None

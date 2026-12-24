@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
@@ -399,6 +400,35 @@ def goal_completion_spec() -> ToolSpec:
         budget_class="execution",
         timeout_seconds=30,
         uses_execution_capacity=False,
+    )
+
+
+async def scheduled_check_goal(store: NebulaStore, turn: ChatTurn) -> bool:
+    """Whether this turn works on a scheduled Butler check's own goal.
+
+    Butler sessions get no Core goal tools, except here: Core re-prompts a
+    check until its goal settles, so the check must be able to settle it.
+    """
+
+    if not turn.goal_id:
+        return False
+    goal = await store.get(ChatGoal, turn.goal_id)
+    return goal.session_id == turn.session_id and isinstance(
+        goal.metadata.get("butler_check_case_id"), str
+    )
+
+
+def scheduled_check_components(
+    store: NebulaStore, *, engagement_id: str, workspace: Path
+) -> RuntimeToolComponents:
+    """``goal.complete`` alone, for a scheduled Butler check on a harness."""
+
+    components = goal_completion_components(
+        store, engagement_id=engagement_id, workspace=workspace
+    )
+    return replace(
+        components,
+        specs={GOAL_COMPLETE_TOOL_NAME: components.specs[GOAL_COMPLETE_TOOL_NAME]},
     )
 
 
