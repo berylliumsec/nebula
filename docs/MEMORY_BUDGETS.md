@@ -95,7 +95,11 @@ remain charged after worker loss until trusted cleanup confirms the group gone.
 
 Core records the launch process's kernel birth identity, a fingerprint of the
 owning runner, and immutable workload/helper container IDs before releasing
-computation. Its recovery loop leaves live owners alone. After a verified owner
+computation. Its recovery loop never stops a live owner's work. When a Host or
+SSH job is uncertain because its runner could not be reached (for example, the
+SSH host rebooted), the loop asks that same runner again once it answers, and
+releases the capacity only when the group is gone or empty. A group that still
+has processes stays charged until they exit. After a verified owner
 death it removes the recorded groups, verifies cleanup, and only then releases
 capacity. It does not replay the job. A changed or unreachable runner, or a
 crash before group creation was acknowledged, leaves capacity charged with an

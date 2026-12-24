@@ -82,6 +82,8 @@ class MemoryReconciler:
         self.previous_boot_ended = previous_boot_ended
         self.task: asyncio.Task | None = None
         self.cursor = ""
+        # Runner profiles that did not answer during the current pass.
+        self._unreachable: set[str | None] = set()
 
     async def start(self):
         if self.task is None:
@@ -130,6 +132,7 @@ class MemoryReconciler:
         jobs = await self.service.reconciliation_jobs(after=self.cursor)
         self.cursor = jobs[-1].id if len(jobs) == 64 else ""
         released = []
+        self._unreachable.clear()
         for job in jobs:
             try:
                 if await self._reconcile(job):
@@ -151,10 +154,12 @@ class MemoryReconciler:
 
     async def _reconcile(self, job: MemoryJob) -> bool:
         owner, groups = job.launch_owner, job.launch_groups
-        if owner is None or not launch_owner_ended(
+        if owner is None:
+            return False
+        if not launch_owner_ended(
             owner.process_origin, owner.process_id, owner.process_birth
         ):
-            return False
+            return await self._reconcile_abandoned(job)
         if origin_from_previous_boot(owner.process_origin, process_origin()):
             # Its kernel is gone on this host, but a live lease from that boot
             # means another host sharing this database may still run it.
@@ -305,8 +310,62 @@ class MemoryReconciler:
             )
         return True
 
-    async def _reconcile_host(self, job: MemoryJob, runner, identity: str) -> bool:
-        """Remove a dead owner's protected host group and settle with its proof.
+    async def _reconcile_abandoned(self, job: MemoryJob) -> bool:
+        """Settle a host or SSH job its live owner lost track of.
+
+        When the runner cannot be reached while a command ends (an SSH host
+        reboots or drops off the network), the owner marks the job uncertain
+        and never retries, although the owner itself is Core's long-lived
+        worker. The owner is alive, so nothing is killed here: the runner must
+        report the group gone, or empty with no limit change in flight. A
+        failed live limit change also leaves a job uncertain while its worker
+        still uses the group between commands.
+        """
+        from .host_memory_client import HOST_RUNNER_PROFILE_ID
+        from .ssh_memory_client import alias_for_profile
+
+        owner, profile_id = job.launch_owner, job.snapshot.profile_id
+        if (
+            job.state != "uncertain"
+            or job.launch_groups is None
+            or owner is None
+            or owner.runner_identity is None
+            or profile_id in self._unreachable
+            or (
+                profile_id != HOST_RUNNER_PROFILE_ID
+                and alias_for_profile(profile_id) is None
+            )
+        ):
+            return False
+        runner = await self.resolve_runner(job)
+        if runner_fingerprint(runner) != owner.runner_fingerprint:
+            return False
+        healthy, _detail = await runner.available()
+        if not healthy:
+            # Expected while the host is down. Its other jobs wait for the
+            # next pass too, instead of one connection timeout each.
+            self._unreachable.add(profile_id)
+            return False
+        if await runner_identity(runner) != owner.runner_identity:
+            return False
+        report = await runner.observe(job.id)
+        if report is not None and (
+            report.get("populated") is not False or job.pending_limits is not None
+        ):
+            return False
+        return await self._reconcile_host(
+            job, runner, owner.runner_identity, lost="Runner connection was lost"
+        )
+
+    async def _reconcile_host(
+        self,
+        job: MemoryJob,
+        runner,
+        identity: str,
+        *,
+        lost: str = "Dead launch owner",
+    ) -> bool:
+        """Remove a lost job's protected host group and settle with its proof.
 
         The group name is derived from the job identity. ``remove`` kills every
         process in it and reports empty only after the kernel removed it, so an
@@ -328,7 +387,7 @@ class MemoryReconciler:
                 job.id,
                 current.revision,
                 group_id=report["group_id"],
-                detail="Dead launch owner; host memory group verified removed before release.",
+                detail=f"{lost}; host memory group verified removed before release.",
                 verified_empty=True,
             )
             return True
@@ -355,7 +414,7 @@ class MemoryReconciler:
                 if drift
                 else ""
             )
-            + "Dead launch owner; host memory group and every descendant verified removed. Explicit retry required.",
+            + f"{lost}; host memory group and every descendant verified removed. Explicit retry required.",
             peak_bytes=old.peak_bytes,
         ).model_copy(update={"application_uncertain": drift})
         await self.service.finish(job.id, current.revision, evidence)

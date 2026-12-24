@@ -27,7 +27,9 @@ from nebula.v3.memory_policy import (
     MemoryEnforcementUnavailable,
     MemoryLimits,
     MemoryRunnerCapabilities,
+    MemoryRunningUpdate,
 )
+from nebula.v3.memory_recovery import MemoryReconciler
 from nebula.v3.memory_runtime import MemoryComputeController
 from nebula.v3.ssh_environments import parse_memory_runner
 from nebula.v3.ssh_memory_client import (
@@ -515,3 +517,116 @@ def test_ssh_tool_says_when_its_host_is_the_core_machine(monkeypatch):
         "Run a shell command on the operator's machine"
     )
     assert "same machine as the Nebula host" not in other
+
+
+# -- a host that dropped off while Core's worker lives on (#1707) -------------
+
+
+class LostHostRunner(FakeSshRunner):
+    """An SSH host that can go offline, as a reboot or network drop does."""
+
+    offline = False
+    probes = 0
+
+    async def available(self):
+        self.probes += 1
+        return not self.offline, "fake"
+
+    async def observe(self, job_id: str):
+        if self.offline:
+            raise HostRunnerError("unavailable", "connection failed")
+        return await super().observe(job_id)
+
+    async def remove(self, job_id: str) -> dict:
+        if self.offline:
+            raise HostRunnerError("unavailable", "connection failed")
+        return await super().remove(job_id)
+
+
+async def _lose(controller, runner, job_id: str):
+    handle = await _open(controller, runner, job_id)
+    runner.offline = True
+    with pytest.raises(HostRunnerError):
+        await handle.close("failed")
+    job = await controller.service.get_job(job_id)
+    assert job.state == "uncertain" and job.reserved_bytes == 1 * GIB
+
+
+@pytest.mark.parametrize("after", ["group gone", "group empty", "still running"])
+async def test_lost_ssh_job_is_settled_while_its_owner_lives(budgets, after):
+    _store, controller = budgets
+    runner = LostHostRunner("lab-a")
+    await _lose(controller, runner, "one")
+    runner.offline = False
+    await _lose(controller, runner, "two")
+
+    async def resolve(_job):
+        return runner
+
+    reconciler = MemoryReconciler(controller.service, resolve)
+    # Still down: everything stays charged, after one probe for the host.
+    assert await reconciler.once() == [] and runner.probes == 1
+    runner.offline = False
+    if after == "group gone":
+        runner.groups.clear()
+    elif after == "still running":
+        for group in runner.groups.values():
+            group["populated"] = True
+    released = await reconciler.once()
+    job = await controller.service.get_job("one")
+    if after == "still running":
+        # Nothing is killed under a live owner.
+        assert released == [] and set(runner.groups) == {"one", "two"}
+        assert job.reserved_bytes == 1 * GIB
+    else:
+        assert released == ["one", "two"] and runner.groups == {}
+        assert job.state == "finished" and job.reserved_bytes == 0
+        assert job.outcome == "worker_lost" and job.evidence.group_empty
+
+
+async def test_unverified_limit_change_does_not_end_an_idle_live_job(budgets):
+    """Such a job is uncertain too, but its worker still uses the group."""
+
+    _store, controller = budgets
+    runner = LostHostRunner("lab-a")
+    handle = await _open(controller, runner, "one")
+    service = controller.service
+    job = await service.get_job("one")
+    await service.request_running_update(
+        "one",
+        MemoryRunningUpdate(
+            expected_revision=job.revision,
+            limits=MemoryLimits(max_bytes=GIB // 2),
+            acknowledge_possible_termination=True,
+        ),
+        await runner.capabilities(),
+        actor_id="fixture",
+    )
+    await service.worker_lost("one", (await service.get_job("one")).revision)
+
+    async def resolve(_job):
+        return runner
+
+    assert await MemoryReconciler(service, resolve).once() == []
+    assert "one" in runner.groups
+    handle.monitor.cancel()
+
+
+async def test_finished_ssh_command_survives_a_failed_group_read(budgets, monkeypatch):
+    _store, controller = budgets
+    runner = LostHostRunner("lab-a")
+    monkeypatch.setattr(environments, "DETACHED_CHECK_SECONDS", 0.05)
+    run = runner.run
+
+    async def run_then_drop(*args, **kwargs):
+        result = await run(*args, **kwargs)
+        runner.offline = True
+        return result
+
+    runner.run = run_then_drop
+    result = await _plugin(controller, monkeypatch, runner).execute(_invocation(), None)
+    assert result.exit_code == 0 and result.stdout == "ok\n"
+    job_id = result.execution["memory_job_id"]
+    assert (await controller.service.get_job(job_id)).reserved_bytes == 1 * GIB
+    runner.offline = False
+    await _until_finished(controller, job_id)
