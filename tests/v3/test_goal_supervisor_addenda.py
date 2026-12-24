@@ -19,11 +19,18 @@ from nebula.v3.chat_goal_addenda import (
     NOTE_RELEASES_KEY,
     PRUNED_NOTES_KEY,
     active_supervisor_notes,
+    delivered_notes,
+    guidance_addendum,
+    GoalAddenda,
+    mark_notes_delivered,
+    progress_notes,
     GOAL_READ_TOOL_NAME,
     SEEN_KEY,
     goal_guidance_text,
     read_goal_page,
 )
+from nebula.v3.butler_note_release import retire_released_notes
+from nebula.v3.butler_review_gating import butler_steered
 from nebula.v3.chat_goals import (
     ChatGoalService,
     GoalCreate,
@@ -229,6 +236,94 @@ async def test_add_note_archives_legacy_retired_notes_but_keeps_active_ones(tmp_
     )
 
 
+async def test_one_off_notes_leave_after_a_completed_turn_heard_them(tmp_path):
+    store = await _setup(tmp_path)
+    goals = ChatGoalService(store)
+    await _running(goals)
+    once = await goals.add_note(
+        "session", GoalNoteCreate(text="Try X", author="butler")
+    )
+    kept = await goals.add_note(
+        "session", GoalNoteCreate(text="Never Y", standing=True)
+    )
+
+    async def hear(turn_id: str, status: ChatTurnStatus) -> ChatGoal:
+        goal = await goals.get("session")
+        await store.create(
+            ChatTurn(
+                id=turn_id,
+                engagement_id="project",
+                session_id="session",
+                goal_id=goal.id,
+                provider_profile_id="provider",
+                model="model",
+                status=status,
+            )
+        )
+        ids = {note.id for note in progress_notes(goal)}
+        goal = await store.update(
+            ChatGoal,
+            goal.id,
+            mark_notes_delivered(goal, ids, turn_id),
+            expected_revision=goal.revision,
+        )
+        return await retire_released_notes(store, goal)
+
+    # A stopped turn does not count; the next turn hears the note again.
+    goal = await hear("stopped", ChatTurnStatus.INTERRUPTED)
+    assert [note.id for note in goal.supervisor_notes] == [once.note_id, kept.note_id]
+    revision = goal.guidance_revision
+    goal = await hear("done", ChatTurnStatus.COMPLETE)
+    assert [note.id for note in goal.supervisor_notes] == [kept.note_id]
+    assert goal.guidance_revision == revision
+    assert [note.text for note in delivered_notes(goal)] == ["Try X"]
+    assert "Try X" not in _goal_progress_block(goal)
+    assert "Try X" in goal_guidance_text(goal)
+    assert butler_steered(goal.model_copy(update={"guidance_changes": []}))
+
+    # A full list gives up its oldest given one-off note, never an unheard one.
+    ordinary = GOAL_SUPERVISOR_NOTE_LIMIT - GOAL_SUPERVISOR_NOTE_RESERVE
+    given = await goals.add_note("session", GoalNoteCreate(text="given"))
+    await hear("running", ChatTurnStatus.ROUTING)
+    for index in range(ordinary - 2):
+        await goals.add_note("session", GoalNoteCreate(text=f"note {index}"))
+    result = await goals.add_note("session", GoalNoteCreate(text="fits"))
+    assert result.pruned_note_ids == [given.note_id]
+    with pytest.raises(ConflictError, match="active supervisor"):
+        await goals.add_note("session", GoalNoteCreate(text="one too many"))
+
+
+async def test_a_mid_turn_delivery_marks_the_note_as_heard(tmp_path):
+    store = await _setup(tmp_path)
+    goals = ChatGoalService(store)
+    running = await _running(goals)
+    turn = await store.create(
+        ChatTurn(
+            engagement_id="project",
+            session_id="session",
+            goal_id=running.id,
+            provider_profile_id="provider",
+            model="model",
+            request_snapshot={SEEN_KEY: {"guidance_revision": 0}},
+        )
+    )
+    await goals.add_note("session", GoalNoteCreate(text="Skip the CLI."))
+
+    async def history(_turn: ChatTurn) -> list:
+        return []
+
+    addenda = GoalAddenda(store, history, sources=[guidance_addendum])
+    delivery = await addenda.routing_delivery(turn, {GOAL_READ_TOOL_NAME})
+    assert delivery is not None and "Skip the CLI." in delivery[1]["addendum"]
+    # A full context folded the delivered step away: the model never read it.
+    await addenda.mark_heard(turn, ["checkpoint: goal.read complete"])
+    [note] = (await goals.get("session")).supervisor_notes
+    assert note.delivered_turn_id is None
+    await addenda.mark_heard(turn, [json.dumps(delivery[1])])
+    [note] = (await goals.get("session")).supervisor_notes
+    assert note.delivered_turn_id == turn.id
+
+
 async def test_only_running_goal_edits_record_a_guidance_change(tmp_path):
     store = await _setup(tmp_path)
     goals = ChatGoalService(store)
@@ -347,6 +442,26 @@ async def test_running_provider_turn_hears_a_note_once_before_its_next_step(
                 "capability_verifications": {
                     "model": {"model": "model", "status": "verified"}
                 },
+                # Room for every step: a full context folds delivered steps away.
+                "metadata": {
+                    **profile.metadata,
+                    "model_descriptors": [
+                        {
+                            "id": "model",
+                            "context_window": 100_000,
+                            "route_limits_verified": True,
+                            "route_limits": [
+                                {
+                                    "provider_name": "wide",
+                                    "context_window": 100_000,
+                                    "max_input_tokens": 90_000,
+                                    "max_output_tokens": 2_000,
+                                    "supported_parameters": ["tools", "tool_choice"],
+                                }
+                            ],
+                        }
+                    ],
+                },
             },
         )
         provider = SupervisedProvider("provider", local=True)
@@ -375,6 +490,12 @@ async def test_running_provider_turn_hears_a_note_once_before_its_next_step(
         assert provider.routing_calls == 3
         turn = await store.get(ChatTurn, prepared.turn.id)
         assert turn.status == ChatTurnStatus.COMPLETE
+        # The completed turn heard the one-off note, so Core archives it.
+        goal = await store.get(ChatGoal, running.id)
+        assert goal.supervisor_notes[0].delivered_turn_id == turn.id
+        goal = await retire_released_notes(store, goal)
+        assert goal.supervisor_notes == []
+        assert "focus on the heap" in goal_guidance_text(goal)
         history = await chat.turn_ledger.history(turn)
         delivered = [entry for entry in history if entry.get("delivered_by_core")]
         assert [entry["name"] for entry in delivered] == [GOAL_READ_TOOL_NAME]

@@ -102,6 +102,7 @@ from .butler_supervisor_policy import (
 )
 from .diagnostics import record_caught_exception
 from .redaction import redact_text_strict, sanitize_display_text
+from .chat_goal_addenda import delivered_notes
 from .domain import (
     GOAL_COMPLETION_PROPOSAL_KEY,
     ChatGoal,
@@ -1319,7 +1320,7 @@ class ButlerIndependentReview:
                         "created_at": note.created_at.isoformat(),
                         "text": redact(policy, note.text),
                     }
-                    for note in goal.supervisor_notes
+                    for note in [*delivered_notes(goal), *goal.supervisor_notes]
                     # A fresh reviewer is not shown earlier verdicts; what they
                     # still ask for is in open_must_dos.
                     if not note.text.startswith(_VERDICT_NOTE_PREFIX)
@@ -1337,7 +1338,10 @@ class ButlerIndependentReview:
             [
                 goal.objective,
                 goal.completion_criteria,
-                [note.text for note in goal.supervisor_notes],
+                [
+                    note.text
+                    for note in [*delivered_notes(goal), *goal.supervisor_notes]
+                ],
                 [item.get("text") for item in open_must_dos(goal)],
                 goal.metadata.get(GOAL_COMPLETION_PROPOSAL_KEY),
             ],

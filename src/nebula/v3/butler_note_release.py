@@ -48,6 +48,7 @@ from .chat_goal_addenda import (
     archive_retired_notes,
     describe_note_release,
     guidance_change_fields,
+    heard_note_ids,
     retired_note_ids,
 )
 from .chat_goals import GoalNoteCreate
@@ -406,15 +407,32 @@ async def retire_released_notes(
     now: datetime | None = None,
     roots: list[str] | None = None,
 ) -> ChatGoal:
-    """Retire every note whose release condition holds; return the goal.
+    """Retire every note whose release condition holds, and archive the
+    one-off notes whose turn completed; return the goal.
 
     Never raises: turn preparation calls it, and a failed evaluation leaves
     the note delivered, recorded for diagnosis.
     """
 
     try:
+        if goal.status in _TERMINAL_GOAL:
+            return goal
+        heard = await heard_note_ids(store, goal)
+        if heard:
+            # Not a guidance change: the agent already heard these.
+            def archive(current: ChatGoal) -> dict[str, Any] | None:
+                if current.status in _TERMINAL_GOAL:
+                    return None
+                kept, metadata = archive_retired_notes(
+                    current, delivered=heard, now=now
+                )
+                if metadata is None:
+                    return None
+                return {"supervisor_notes": kept, "metadata": metadata}
+
+            goal = await revise_latest(store, ChatGoal, goal.id, archive)
         releases = goal.metadata.get(NOTE_RELEASES_KEY)
-        if not isinstance(releases, dict) or goal.status in _TERMINAL_GOAL:
+        if not isinstance(releases, dict):
             return goal
         now = now or utc_now()
         satisfied: dict[str, str] = {}
@@ -520,7 +538,10 @@ async def sweep_note_releases(
             },
             engagement_id=project_id,
         ):
-            if not isinstance(goal.metadata.get(NOTE_RELEASES_KEY), dict):
+            if not isinstance(goal.metadata.get(NOTE_RELEASES_KEY), dict) and not any(
+                note.delivered_turn_id and not note.standing
+                for note in goal.supervisor_notes
+            ):
                 continue
             before = retired_note_ids(goal)
             after = retired_note_ids(await retire_released_notes(store, goal, now=now))
@@ -568,6 +589,7 @@ async def post_goal_note(
     *,
     author: str,
     release_condition: Mapping[str, Any] | None = None,
+    standing: bool = False,
 ) -> dict[str, Any]:
     """Validate, append and condition one supervisor note.
 
@@ -577,7 +599,12 @@ async def post_goal_note(
     """
 
     body = GoalNoteCreate.model_validate(
-        {"text": text, "author": author, "release_condition": release_condition}
+        {
+            "text": text,
+            "author": author,
+            "release_condition": release_condition,
+            "standing": standing,
+        }
     )
     # ChatGoalService.add_note enforces the gating rule, validates the
     # condition and attaches it (removing the note again if that fails).
@@ -602,6 +629,7 @@ async def post_note_and_restart(
     *,
     author: str,
     release_condition: Mapping[str, Any] | None = None,
+    standing: bool = False,
     reason: str = "Restarted so a new supervisor note takes effect.",
     policy: SupervisorPolicy | None = None,
 ) -> dict[str, Any]:
@@ -622,6 +650,7 @@ async def post_note_and_restart(
         text,
         author=author,
         release_condition=release_condition,
+        standing=standing,
     )
     goal = await store.get(ChatGoal, posted["goal_id"])
     if goal.status != ChatGoalStatus.RUNNING:
@@ -672,6 +701,7 @@ _POST_INPUT: dict[str, Any] = {
         "session_id": {"type": "string", "minLength": 1, "maxLength": 200},
         "text": {"type": "string", "minLength": 1, "maxLength": 8_000},
         "release_condition": _CONDITION_SCHEMA,
+        "standing": {"type": "boolean", "default": False},
         "restart_turn": {"type": "boolean", "default": False},
     },
     "required": ["session_id", "text"],
@@ -728,6 +758,7 @@ class ButlerNoteRelease:
                     arguments["text"],
                     author="butler",
                     release_condition=condition,
+                    standing=bool(arguments.get("standing")),
                     policy=policy,
                 )
             else:
@@ -738,6 +769,7 @@ class ButlerNoteRelease:
                     arguments["text"],
                     author="butler",
                     release_condition=condition,
+                    standing=bool(arguments.get("standing")),
                 )
         except NoteReleaseError as exc:
             write_audit(policy, {**audit, "allowed": False, "detail": str(exc)})
@@ -764,8 +796,11 @@ class ButlerNoteRelease:
                         "until_path_exists, until_work_item, until_goal_status, "
                         "until_note_superseded). Core retires the note, without "
                         "deleting it, once the condition holds, and stops delivering "
-                        "it. A note that stops or gates work (stop, halt, wait for "
-                        "the operator, make no tool calls) is refused without a "
+                        "it. A note without a condition is one-off: Core archives "
+                        "it once the turn that heard it completes. Set standing for "
+                        "a rule every later turn must follow. A note that stops "
+                        "or gates work (stop, halt, wait for the operator, make "
+                        "no tool calls) is refused without a "
                         "release_condition. restart_turn cancels and resumes the "
                         "goal's running turn so the note applies now."
                     ),

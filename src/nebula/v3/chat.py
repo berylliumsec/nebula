@@ -122,9 +122,12 @@ from .browser_tools import BrowserToolPlatform, combine_tool_components
 from .butler_reporting_tools import REPORT_TOOL_NAMES, report_components
 from .chat_goal_addenda import (
     SEEN_KEY as GOAL_ADDENDA_SEEN_KEY,
+    NOTES_HEARD_KEY,
     GoalAddenda,
     notes_progress,
+    mark_notes_delivered,
     prepared_marker,
+    progress_notes,
 )
 from .chat_goal_tools import (
     GOAL_COMPLETE_TOOL_NAME,
@@ -2877,6 +2880,19 @@ def _goal_instructions(goal: ChatGoal) -> str:
         "the goal while you work, Core delivers the change as a goal.read "
         "result before your next step; follow the newest guidance."
     )
+
+
+def _request_texts(request: ModelRequest) -> list[str]:
+    """The message and tool-result texts one model request sends."""
+
+    values: list[Any] = [
+        *(message.content for message in request.messages),
+        *(result.output for result in request.tool_results),
+    ]
+    return [
+        value if isinstance(value, str) else json.dumps(value, default=str)
+        for value in values
+    ]
 
 
 def _goal_progress_block(goal: ChatGoal) -> str:
@@ -9102,7 +9118,10 @@ class ChatService:
                     "butler_recovery_case_id": request._butler_recovery_case_id,
                     "available_tool_names": sorted(tool_components.specs),
                     **(
-                        {GOAL_ADDENDA_SEEN_KEY: prepared_marker(goal)}
+                        {
+                            GOAL_ADDENDA_SEEN_KEY: prepared_marker(goal),
+                            NOTES_HEARD_KEY: [note.id for note in progress_notes(goal)],
+                        }
                         if goal is not None
                         else {}
                     ),
@@ -9190,6 +9209,11 @@ class ChatService:
                     "plan_behavior": "advisory",
                     "knowledge_enabled": request.include_knowledge,
                     "cloud_knowledge_confirmed": request.allow_cloud_knowledge,
+                    **(
+                        {NOTES_HEARD_KEY: [note.id for note in progress_notes(goal)]}
+                        if goal is not None
+                        else {}
+                    ),
                     **(
                         {MANIFEST_KEY: tool_manifest.reference()}
                         if tool_manifest is not None
@@ -11219,6 +11243,9 @@ class ChatService:
             # Routing responses in a row whose calls Core answered itself.
             deviations = 0
             route_deviated = False
+            # A supervisor change was delivered and no routing call that could
+            # have carried it has been answered yet.
+            addendum_unheard = False
             # Denials per project hook in this turn; they outlast calls that run.
             hook_denials: dict[str, int] = {}
             hook_refused_tools: dict[str, list[str]] = {}
@@ -11349,6 +11376,7 @@ class ChatService:
                         turn, available_names
                     )
                     if addendum is not None:
+                        addendum_unheard = True
                         name, output, summary, marker = addendum
                         turn, events = await self._subagent_delivery_step(
                             turn,
@@ -11473,6 +11501,11 @@ class ChatService:
                     response = await self._complete_routing_step(prepared, routing)
                     responded_at = utc_now()
                     turn = await self._assert_execution_owner(prepared)
+                    if addendum_unheard:
+                        addendum_unheard = False
+                        await self.goal_addenda.mark_heard(
+                            turn, _request_texts(routing)
+                        )
                     thought = _reasoning_step_delta(
                         bool(
                             turn.reasoning
@@ -21268,6 +21301,11 @@ class ChatService:
                             {
                                 "current_step": goal.current_step + 1,
                                 "linked_turn_ids": [*goal.linked_turn_ids, turn.id],
+                                **mark_notes_delivered(
+                                    goal,
+                                    turn.request_snapshot.get(NOTES_HEARD_KEY) or (),
+                                    turn.id,
+                                ),
                                 **(
                                     {
                                         "metadata": {

@@ -41,6 +41,8 @@ from .chat_goal_addenda import (
     describe_note,
     guidance_change_fields,
     archive_retired_notes,
+    heard_note_ids,
+    mark_notes_delivered,
     GoalAddendum,
 )
 from .domain import (
@@ -86,6 +88,7 @@ from .project_hold_gate import (
     held_detail,
 )
 from .storage import (
+    revise_latest,
     REVISE_ATTEMPTS,
     ConflictError,
     NebulaStore,
@@ -204,6 +207,10 @@ class GoalNoteCreate(BaseModel):
     # Machine-checkable condition that retires the note (butler_note_release).
     # Required for a Butler note that stops or gates work.
     release_condition: dict[str, Any] | None = None
+    # Deliver the note with every turn of the goal. A note without this is
+    # archived once the turn that heard it completes. A note with a release
+    # condition always stands until the condition holds.
+    standing: bool = False
     # "independent_review" is a Core-delivered closure-review verdict. It may
     # use the GOAL_SUPERVISOR_NOTE_RESERVE slots ordinary guidance cannot, so
     # a list full of guidance never stops a verdict from reaching the goal.
@@ -228,7 +235,7 @@ class GoalNoteResult(BaseModel):
     goal: ChatGoal
     note_id: str
     delivery: GoalGuidanceDelivery
-    # Retired notes pruned to make room, archived in the goal's metadata.
+    # Retired and delivered notes moved to the archive in the goal's metadata.
     pruned_note_ids: list[str] = Field(default_factory=list)
 
 
@@ -1718,6 +1725,20 @@ class ChatGoalService:
             delivery = await self.deliver_guidance(
                 updated, f"{NOTE_ADDED}\n{notes[-1].text}" if added else summary
             )
+            claim = updated.execution_claim_id
+            if added and delivery == "running_turn" and claim is not None:
+                # The steered turn heard the note. If that turn already ended,
+                # the note stays unmarked and the next turn hears it.
+                updated = await revise_latest(
+                    self.store,
+                    ChatGoal,
+                    updated.id,
+                    lambda latest: (
+                        mark_notes_delivered(latest, {note_id}, claim)
+                        if latest.execution_claim_id == claim
+                        else None
+                    ),
+                )
             return GoalNoteResult(
                 goal=updated,
                 note_id=note_id,
@@ -1731,8 +1752,10 @@ class ChatGoalService:
 
         Ordinary guidance may fill the list up to the limit less
         ``GOAL_SUPERVISOR_NOTE_RESERVE``; an independent-review verdict may
-        use the whole list. Move any remaining retired notes to the archive
-        before checking capacity.
+        use the whole list. Retired notes and one-off notes whose turn
+        completed move to the archive before capacity is checked. A list that
+        is still full gives up its oldest one-off note a turn was already
+        given, so only standing and unheard notes can refuse a new one.
         """
 
         from .butler_note_release import (
@@ -1757,10 +1780,21 @@ class ChatGoalService:
             else GOAL_SUPERVISOR_NOTE_LIMIT - GOAL_SUPERVISOR_NOTE_RESERVE
         )
 
+        heard = await heard_note_ids(self.store, await self.get(session_id))
+
         def append(
             goal: ChatGoal,
         ) -> tuple[list[GoalSupervisorNote], str, str, dict[str, Any] | None]:
-            kept, metadata = archive_retired_notes(goal)
+            kept, metadata = archive_retired_notes(goal, delivered=heard)
+            if len(kept) >= limit:
+                given = [
+                    note.id
+                    for note in kept
+                    if not note.standing and note.delivered_turn_id is not None
+                ]
+                if given:
+                    room = set(given[: len(kept) - limit + 1])
+                    kept, metadata = archive_retired_notes(goal, delivered=heard | room)
             if len(kept) >= limit:
                 raise ConflictError(
                     f"this goal already has {len(kept)} active supervisor "
@@ -1770,7 +1804,11 @@ class ChatGoalService:
                     "into the objective before adding another"
                 )
             note = GoalSupervisorNote(
-                id=note_id, text=body.text, author=body.author, created_at=utc_now()
+                id=note_id,
+                text=body.text,
+                author=body.author,
+                created_at=utc_now(),
+                standing=body.standing or condition is not None,
             )
             return [*kept, note], describe_note(body.text), note_id, metadata
 
