@@ -1443,7 +1443,7 @@ def test_goal_snapshots_are_normalized_only_from_advertised_state():
     assert _harness_goal_snapshot({"status": "running"}) is None
 
 
-async def test_claude_probe_offers_stable_model_aliases(monkeypatch):
+async def test_claude_probe_offers_the_saved_default_without_a_cli(monkeypatch):
     monkeypatch.setattr(
         ClaudeAgentSdkAdapter,
         "_sdk",
@@ -1459,27 +1459,7 @@ async def test_claude_probe_offers_stable_model_aliases(monkeypatch):
     health = await ClaudeAgentSdkAdapter().probe(profile, CredentialStore())
 
     assert health.healthy is True
-    assert health.capabilities.models == [
-        "custom-alias",
-        "claude-opus-5-5",
-        "claude-sonnet-5-5",
-        "sonnet",
-        "opus",
-    ]
-    # Every advertised model lists the SDK's effort levels, so an explicit
-    # effort (Butler's goal creation sends one) passes Core's session check.
-    assert [option.model for option in health.capabilities.model_options] == (
-        health.capabilities.models
-    )
-    for option in health.capabilities.model_options:
-        assert [item.id for item in option.reasoning_efforts] == [
-            "low",
-            "medium",
-            "high",
-            "xhigh",
-            "max",
-        ]
-        assert option.default_reasoning_effort is None
+    assert health.capabilities.models == ["custom-alias"]
 
 
 async def test_claude_sdk_receives_the_session_reasoning_effort(tmp_path, monkeypatch):
@@ -1495,6 +1475,15 @@ async def test_claude_sdk_receives_the_session_reasoning_effort(tmp_path, monkey
         name="Claude",
         kind=HarnessKind.CLAUDE_AGENT_SDK,
         default_model="claude-opus-5-5",
+        capabilities={
+            "models": ["claude-opus-5-5"],
+            "model_options": [
+                {
+                    "model": "claude-opus-5-5",
+                    "reasoning_efforts": [{"id": "high", "label": "High"}],
+                }
+            ],
+        },
     )
 
     async def permission(request):
@@ -1521,7 +1510,7 @@ async def test_claude_sdk_receives_the_session_reasoning_effort(tmp_path, monkey
         )
         observed[effort] = FakeClaudeClient.latest.options.kwargs.get("effort")
 
-    # Only an effort the SDK accepts reaches it; none keeps the CLI default.
+    # Only an effort the CLI reported reaches it; none keeps the CLI default.
     assert observed == {"high": "high", None: None, "unknown-level": None}
 
 
