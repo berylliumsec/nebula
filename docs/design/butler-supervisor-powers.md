@@ -268,9 +268,18 @@ step that may have applied is not repeated blindly.
    - the proposal;
    - the evidence bytes, read only from the project workspace and the evidence
      roots, bounded and redacted;
+   - `core_records`, which Core reads from its own database: the goal's
+     objective, revision and supervisor notes with their authors, and the Work
+     items the goal cites or is assigned, with their latest updates;
    - the reviewer instructions, including the ceiling policy and the MUST-DO prompt.
 
-   Butler's conversation and notes are not included.
+   Supervisor notes are included because completion criteria can rest on a
+   recorded ruling (a scope cutoff, an accepted substitute, who owns residual
+   work). Without the record every review asked for it to be authenticated. An
+   operator note settles such a ruling. A Butler note only shows that Butler
+   made it, and the reviewer judges whether it is reasonable; no note proves a
+   technical claim or waives the ceiling policy. Butler's conversation and
+   earlier verdict notes are not included.
 
    **Full-access review (unrestricted mode).** When
    `NEBULA_BUTLER_SUPERVISOR_UNRESTRICTED=1` and the reviewer is a harness
