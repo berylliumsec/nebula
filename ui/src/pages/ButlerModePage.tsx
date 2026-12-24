@@ -158,6 +158,10 @@ export function ButlerModePage() {
   const butlerDrafts = drafts?.butlerDrafts ?? [];
   // The excerpt whose note is being written in the composer.
   const [noteEdit, setNoteEdit] = useState<{ index: number; text: string }>();
+  // Annotations stay folded above the composer until opened; the next set starts folded again.
+  const [annotationsOpen, setAnnotationsOpen] = useState(false);
+  const hasAnnotations = butlerDrafts.length > 0;
+  useEffect(() => { if (!hasAnnotations) setAnnotationsOpen(false); }, [hasAnnotations]);
   const navigate = useNavigate();
   const confirm = useConfirmation();
   // The iPhone app has no full Nebula behind Butler mode: nothing to exit to, and chats open as popups.
@@ -2164,7 +2168,12 @@ export function ButlerModePage() {
     </div>
     <form className={styles.composer} onSubmit={(event) => void send(event)}>
       {butlerDrafts.length > 0 && <div className={styles.contextPack} role="group" aria-label="Selected context for Butler">
-        {butlerDrafts.map((item, index) => <div key={`${item.source.kind}:${item.source.id ?? ""}:${index}`} className={styles.excerpt}>
+        <button type="button" className={styles.contextToggle} aria-expanded={annotationsOpen} onClick={() => setAnnotationsOpen((open) => !open)}>
+          {annotationsOpen ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
+          <span>{butlerDrafts.length} {butlerDrafts.length === 1 ? "annotation" : "annotations"}</span>
+          <span className={styles.muted}>Sent with your next message</span>
+        </button>
+        {annotationsOpen && butlerDrafts.map((item, index) => <div key={`${item.source.kind}:${item.source.id ?? ""}:${index}`} className={styles.excerpt}>
           <div className={styles.excerptBody}>
             <q className={styles.excerptQuote} title={item.text.slice(0, 400)}>{excerptPreview(item.text)}</q>
             {noteEdit?.index === index
@@ -2181,7 +2190,6 @@ export function ButlerModePage() {
           <button type="button" className={styles.chipClose} aria-label={item.note ? `Edit your note on ${item.source.label}` : `Add a note on ${item.source.label}`} title={item.note ? "Edit note" : "Add note"} onMouseDown={(event) => { if (noteEdit?.index === index) event.preventDefault(); }} onClick={() => setNoteEdit(noteEdit?.index === index ? undefined : { index, text: item.note ?? "" })}><Pencil size={12} aria-hidden="true" /></button>
           <button type="button" className={styles.chipClose} aria-label={`Remove ${item.source.label} from Butler context`} title="Remove" onClick={() => { setNoteEdit(undefined); drafts?.removeButlerDraft(index); }}><X size={12} aria-hidden="true" /></button>
         </div>)}
-        <span className={styles.muted}>Sent with your next message</span>
       </div>}
       {about.length > 0 && <div className={styles.askTray} role="group" aria-label="Goals in your question">
         {about.length > 1 && <div className={styles.askTrayHead}>

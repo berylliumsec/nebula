@@ -1253,6 +1253,23 @@
   font-size: var(--type-secondary);
 }
 
+/* Folds the annotations waiting for the next message into one row. */
+.contextToggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 32px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.mode[data-compact="true"] .contextToggle { min-height: var(--touch-target); }
+
 /* An excerpt added to Butler, with the operator's note on it. */
 .excerpt {
   display: flex;
