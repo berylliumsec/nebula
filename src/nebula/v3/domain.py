@@ -3940,6 +3940,11 @@ GOAL_COMPLETION_REVIEW_REASON = (
 GOAL_COMPLETION_PROPOSAL_KEY = "completion_proposal"
 """Goal metadata holding the agent's completion awaiting closure review."""
 
+OPERATOR_BLOCK_REASON_KEY = "operator_block_reason"
+"""Goal metadata holding the operator's wording of a block: ``text``,
+``author``, ``edited_at`` and ``original``, the recorded reason it rewords.
+Core's recovery reads ``blocked_reason``, so an edit never changes that."""
+
 CORE_GOAL_INSTRUCTIONS = frozenset(
     {
         GOAL_START_INSTRUCTION,
@@ -3977,8 +3982,10 @@ class GoalSupervisorNote(BaseModel):
     # heard it completes. Notes saved before this field existed are standing:
     # Core cannot tell which of them were meant to last.
     standing: bool = True
-    # The latest turn given this note's whole text.
+    # The latest turn given this note's whole text; an edit clears it.
     delivered_turn_id: str | None = Field(default=None, max_length=200)
+    edited_at: datetime | None = None
+    edited_by: str | None = Field(default=None, max_length=200)
 
 
 class GoalGuidanceChange(BaseModel):
@@ -4084,6 +4091,35 @@ class ChatGoal(Entity):
 
         return self.status == ChatGoalStatus.BLOCKED and isinstance(
             self.metadata.get(GOAL_COMPLETION_PROPOSAL_KEY), dict
+        )
+
+    @property
+    def operator_block_reason(self) -> dict[str, Any] | None:
+        """The saved rewording of the current block, or None.
+
+        An entry left from an earlier block, whose reason differs, is ignored.
+        """
+
+        entry = self.metadata.get(OPERATOR_BLOCK_REASON_KEY)
+        if (
+            self.status != ChatGoalStatus.BLOCKED
+            or not isinstance(entry, dict)
+            or not entry.get("text")
+            or entry.get("original") != self.blocked_reason
+        ):
+            return None
+        return entry
+
+    @property
+    def described_block_reason(self) -> str | None:
+        """The block as Butler should read it: any rewording, then the record."""
+
+        entry = self.operator_block_reason
+        if entry is None:
+            return self.blocked_reason
+        return (
+            f"{entry['text']} (edited by {entry.get('author') or 'operator'}; "
+            f"recorded reason: {self.blocked_reason})"
         )
 
     def active_elapsed_seconds(self, now: datetime | None = None) -> float:

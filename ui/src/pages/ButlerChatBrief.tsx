@@ -5,6 +5,7 @@ import { WorkStageLabel } from "../components/WorkStageLabel";
 import type { ChatWorkStage } from "../api/types";
 import { Archive, ArrowLeft, Check, ChevronDown, ChevronRight, Copy, ExternalLink, Eye, LayoutDashboard, MoreHorizontal, Trash2 } from "lucide-react";
 import { GoalMonitoredBadge, GoalMonitorForm, type MonitorEvents } from "../components/ButlerMonitors";
+import { BlockReason } from "../components/BlockReason";
 import { ButlerMarkdown } from "../components/ButlerMarkdown";
 import { copySelectionText } from "../components/selection/selectionActions";
 import type { ApiClient } from "../api/client";
@@ -295,7 +296,9 @@ export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, onMonit
 
     {(attention || goal?.blockedReason) && <div className={styles.now} data-kind={attention?.kind ?? "blocked"}>
       <span className={styles.label}>Right now</span>
-      <p>{attention?.summary ?? goal?.blockedReason}</p>
+      {!attention && goal?.blockedReason
+        ? <BlockReason api={api} sessionId={sessionId} recorded={goal.blockedReason} operator={goal.operatorBlockReason} editable={goal.status === "blocked" && !goal.awaitingCompletionReview} />
+        : <p>{attention?.summary}</p>}
       {attention?.command && <pre className={styles.command}>{attention.command}</pre>}
     </div>}
 

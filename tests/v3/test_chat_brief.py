@@ -217,6 +217,8 @@ async def test_chat_brief_reads_turns_files_goal_and_attention(project_reads):
         "active_plan_index": 1,
         "turns_used": 3,
         "blocked_reason": None,
+        "operator_block_reason": None,
+        "awaiting_completion_review": False,
     }
     turns = body["turns"]
     assert [item["index"] for item in turns] == [1, 2, 3, 4]

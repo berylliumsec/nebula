@@ -478,7 +478,7 @@ async def build_review_packet(
         completion_criteria=[value[:180] for value in goal.completion_criteria[:5]],
         current_plan=[value[:180] for value in goal.plan[:6]],
         goal_status=goal.status.value,
-        blocked_reason=_clip(goal.blocked_reason, 500),
+        blocked_reason=_clip(goal.described_block_reason, 500),
         budget={
             "token_budget": goal.token_budget,
             "tokens_used": goal.usage.total_tokens,

@@ -44,6 +44,7 @@ test("assistant upgrade archives a released supervisor note on production LAN Co
     const goalPath = `chat/sessions/${session.id}/goal`;
     const original = "Use the first fixture value.";
     const replacement = "Use the second fixture value.";
+    const onceDraft = "Check the header.";
     const once = "Check the header first.";
     const later = "Report the result.";
     const first = await coreMutation(api, "post", `${goalPath}/notes`, {
@@ -82,8 +83,13 @@ test("assistant upgrade archives a released supervisor note on production LAN Co
       if (everyTurn) await keep.check();
       await panel.getByRole("button", {name: "Add note", exact: true}).last().click();
     };
-    await addNote(once);
+    await addNote(onceDraft);
     await expect(panel.getByText("Supervisor notes · 2", {exact: true})).toBeVisible();
+    // The turn then hears the edited text, which the archive below proves.
+    await panel.getByRole("button", {name: "Edit note"}).last().click();
+    await panel.getByRole("textbox", {name: "Edit note"}).fill(once);
+    await panel.getByRole("button", {name: "Save note"}).click();
+    await expect(panel.getByText(once, {exact: true})).toBeVisible();
     await addNote(replacement, true);
     await expect(panel.getByText("Supervisor notes · 3", {exact: true})).toBeVisible();
     await panel.getByRole("button", {name: "Start", exact: true}).click();
@@ -119,6 +125,48 @@ test("assistant upgrade archives a released supervisor note on production LAN Co
     await expect(archive.getByText(once)).toBeVisible();
     await expect(archive.getByRole("button", {name: "Remove note"})).toHaveCount(0);
     expect((await new AxeBuilder({page}).include(".chat-goal-notes").analyze()).violations).toEqual([]);
+
+    // A block is reworded beside Core's reason, survives reload and reaches the agent on resume.
+    const second = await coreMutation(api, "post", "chat/goal-conversations", {
+      engagement_id: projectId, backend: "provider", provider_id: provider.id, model: "security-model",
+      objective: "Read a synthetic result", completion_criteria: ["Read the result"],
+    });
+    expect(second.ok(), await second.text()).toBe(true);
+    const blockedId = (await second.json() as {session: {id: string}}).session.id;
+    const blockedPath = `chat/sessions/${blockedId}/goal`;
+    const readBlocked = async () => await (await api.get(blockedPath)).json() as {
+      status: string; revision: number; blocked_reason: string | null;
+      metadata: Record<string, any>; supervisor_notes: Array<{text: string}>;
+      linked_turn_ids: string[];
+    };
+    await coreMutation(api, "post", `${blockedPath}/actions`, {expected_revision: (await readBlocked()).revision, action: "start"});
+    await expect.poll(async () => {
+      const goal = await readBlocked();
+      if (goal.status === "running") await coreMutation(api, "post", `${blockedPath}/actions`, {
+        expected_revision: goal.revision, action: "block", reason: "The synthetic host is unreachable.",
+      });
+      return (await readBlocked()).status;
+    }, {timeout: 45_000}).toBe("blocked");
+    const recorded = (await readBlocked()).blocked_reason!;
+    const reworded = "I am restarting the synthetic host.";
+    await page.goto(`${core.origin}/?view=chat&session=${blockedId}`);
+    await showGoal();
+    await panel.getByRole("button", {name: "Edit blocked reason"}).click();
+    await panel.getByRole("textbox", {name: "Blocked reason"}).fill(reworded);
+    await panel.getByRole("button", {name: "Save reason"}).click();
+    await expect(panel.getByText(reworded)).toBeVisible();
+    await page.reload();
+    await showGoal();
+    await expect(panel.getByText(reworded)).toBeVisible();
+    expect(await readBlocked()).toMatchObject({status: "blocked", blocked_reason: recorded});
+    expect((await new AxeBuilder({page}).include(".chat-goal-panel").analyze()).violations).toEqual([]);
+    if (process.env.NEBULA_EVIDENCE_DIR) await panel.screenshot({path: `${process.env.NEBULA_EVIDENCE_DIR}/${testInfo.project.name}.png`});
+    await panel.getByRole("button", {name: "Resume", exact: true}).click();
+    await expect.poll(async () => {
+      const goal = await readBlocked();
+      return JSON.stringify([goal.supervisor_notes, goal.metadata.pruned_supervisor_notes ?? []]).includes(reworded)
+        && !goal.metadata.operator_block_reason;
+    }, {timeout: 30_000}).toBe(true);
     console.log(`Supervisor note archive: ${core.origin}, production build ${entry}, ${testInfo.project.name}`);
   }, [
     {name: "Core API client", dispose: () => api.dispose()},

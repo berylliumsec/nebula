@@ -2102,6 +2102,13 @@ export interface ChatGoalCompletionProposal {
   proposedAt?: string;
 }
 
+/** The operator's wording of a block; the goal's recorded reason stays as Core wrote it. */
+export interface OperatorBlockReason {
+  text: string;
+  author: string;
+  editedAt?: string;
+}
+
 export interface ChatGoal {
   id: Identifier;
   engagementId: Identifier;
@@ -2128,6 +2135,7 @@ export interface ChatGoal {
   usageUnknown?: boolean;
   linkedTurnIds: Identifier[];
   blockedReason?: string;
+  operatorBlockReason?: OperatorBlockReason;
   /** An agent's goal.complete stops the goal for closure review instead of completing it. */
   completionRequiresReview?: boolean;
   /** The agent's held completion while the goal awaits closure review. */
@@ -2155,6 +2163,9 @@ export interface GoalSupervisorNote {
   text: string;
   author: string;
   createdAt: string;
+  /** Who last changed the text, when it was edited after it was added. */
+  editedBy?: string;
+  editedAt?: string;
   /** Delivered with every turn; a one-off note is archived once a turn that heard it completes. */
   standing?: boolean;
 }

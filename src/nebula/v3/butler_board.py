@@ -58,6 +58,7 @@ from .model_refusal import board_view as refusal_board_view
 from .model_refusal import refusal_count
 from .domain import (
     GOAL_COMPLETION_REVIEW_REASON,
+    OPERATOR_BLOCK_REASON_KEY,
     Approval,
     ApprovalStatus,
     ChatGoal,
@@ -169,6 +170,8 @@ class BoardGoal:
     plan_length: int
     revision: int
     blocked_reason: str | None = None
+    # The operator's wording of the block (OPERATOR_BLOCK_REASON_KEY), if any.
+    operator_block_reason: str | None = None
     # Model refusals recorded on the goal (model_refusal).
     model_refusals: int = 0
 
@@ -183,6 +186,7 @@ class BoardGoal:
             plan_length=len(goal.plan),
             revision=goal.revision,
             blocked_reason=goal.blocked_reason,
+            operator_block_reason=(goal.operator_block_reason or {}).get("text"),
             model_refusals=refusal_count(goal.metadata),
         )
 
@@ -203,7 +207,9 @@ def _goal_status_line(goal: BoardGoal) -> str | None:
     if goal.status == ChatGoalStatus.BLOCKED:
         if goal.blocked_reason == GOAL_COMPLETION_REVIEW_REASON:
             return "Awaiting closure review"
-        reason = " ".join((goal.blocked_reason or "").split())
+        reason = " ".join(
+            (goal.operator_block_reason or goal.blocked_reason or "").split()
+        )
         if reason and len(reason) <= _SHORT_REASON_CHARACTERS:
             return f"Blocked: {reason}"
         return "Blocked"
@@ -315,6 +321,19 @@ class _GoalChats:
                 goal.payload["blocked_reason"].as_string(),
                 self.project.payload["name"].as_string(),
                 goal.payload["metadata"][REFUSAL_KEY]["count"].as_integer(),
+                # Text left from an earlier block with another reason is stale.
+                case(
+                    (
+                        goal.payload["metadata"][OPERATOR_BLOCK_REASON_KEY][
+                            "original"
+                        ].as_string()
+                        == goal.payload["blocked_reason"].as_string(),
+                        goal.payload["metadata"][OPERATOR_BLOCK_REASON_KEY][
+                            "text"
+                        ].as_string(),
+                    ),
+                    else_=None,
+                ),
             )
             .where(self.status.in_(SECTION_STATUSES[section]))
             .order_by(*order)
@@ -503,6 +522,7 @@ def butler_board_router(store: NebulaStore) -> APIRouter:
                             revision=int(revision),
                             blocked_reason=blocked_reason,
                             model_refusals=int(model_refusals or 0),
+                            operator_block_reason=operator_block_reason,
                         ),
                         str(project or ""),
                     )
@@ -516,6 +536,7 @@ def butler_board_router(store: NebulaStore) -> APIRouter:
                         blocked_reason,
                         project,
                         model_refusals,
+                        operator_block_reason,
                     ) in await database.execute(statement)
                 ]
             session_ids = {

@@ -2475,6 +2475,7 @@ class ControlAssistantWork:
             "current_step": goal.current_step,
             "plan_steps": len(goal.plan),
             "blocked_reason": goal.blocked_reason,
+            "operator_block_reason": goal.operator_block_reason,
             "completion_requires_review": goal.completion_requires_review,
             "awaiting_completion_review": goal.awaiting_completion_review,
             "revision": goal.revision,

@@ -579,6 +579,30 @@ it("adds a supervisor note to a running goal and says when the agent hears it", 
   expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ supervisorNotes: [] }));
 });
 
+it("edits a saved supervisor note in place and keeps the draft when Core refuses", async () => {
+  const note = { id: "note-1", text: "Use host one", author: "butler", createdAt: "2026-11-23T10:00:00Z", standing: false };
+  const blocked: ChatGoal = { ...draft, status: "running", supervisorNotes: [note] };
+  const edited: ChatGoal = { ...blocked, supervisorNotes: [{ ...note, text: "Use host two", editedBy: "operator" }] };
+  const editChatGoalNote = vi.fn()
+    .mockRejectedValueOnce(new ApiError("Core is busy", 503))
+    .mockResolvedValueOnce({ goal: edited, noteId: "note-1", delivery: "next_turn" });
+  const onChange = vi.fn();
+  const panel = (goal: ChatGoal) => <DialogProvider><ProviderGoalPanel api={{ editChatGoalNote } as unknown as ApiClient} sessionId="session" goal={goal} onChange={onChange} /></DialogProvider>;
+  const view = render(panel(blocked));
+  fireEvent.click(screen.getByText("Supervisor notes · 1"));
+  fireEvent.click(screen.getByRole("button", { name: "Edit note" }));
+  fireEvent.change(screen.getByLabelText("Edit note"), { target: { value: " Use host two " } });
+  fireEvent.click(screen.getByRole("button", { name: "Save note" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Core is busy");
+  expect(screen.getByLabelText("Edit note")).toHaveValue(" Use host two ");
+  fireEvent.click(screen.getByRole("button", { name: "Save note" }));
+  await waitFor(() => expect(onChange).toHaveBeenCalledWith(edited));
+  expect(editChatGoalNote).toHaveBeenLastCalledWith("session", "note-1", "Use host two");
+  view.rerender(panel(edited));
+  expect(screen.getByText("Use host two")).toBeInTheDocument();
+  expect(screen.getByText(/^Butler.*edited by you$/)).toBeInTheDocument();
+});
+
 it("clones a finished goal into a new chat with its guidance and limits but not its progress", async () => {
   const completed: ChatGoal = {
     ...draft,

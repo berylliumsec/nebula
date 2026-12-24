@@ -427,6 +427,8 @@ def chat_brief_router(store: NebulaStore) -> APIRouter:
                     "active_plan_index": goal.active_plan_index,
                     "turns_used": goal.current_step,
                     "blocked_reason": goal.blocked_reason,
+                    "operator_block_reason": goal.operator_block_reason,
+                    "awaiting_completion_review": goal.awaiting_completion_review,
                 }
                 if goal
                 else None

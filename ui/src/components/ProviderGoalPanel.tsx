@@ -3,6 +3,7 @@ import { Check, ChevronDown, CirclePause, CirclePlay, Copy, Flag, LoaderCircle, 
 import { ApiError, type ApiClient } from "../api/client";
 import type { ChatGoal, GoalGuidanceDelivery, HarnessSkillSummary } from "../api/types";
 import { logCaughtDiagnostic } from "../diagnostics";
+import { BlockReason } from "./BlockReason";
 import { useConfirmation } from "./DialogSystem";
 
 type GoalAction = "start" | "pause" | "resume" | "cancel" | "block" | "complete";
@@ -134,6 +135,7 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
   const [editingSkills, setEditingSkills] = useState(false);
   const [editingGoal, setEditingGoal] = useState(false);
   const [cloningGoal, setCloningGoal] = useState(false);
+  const [noteEdit, setNoteEdit] = useState<{ id: string; text: string }>();
   const [addingNote, setAddingNote] = useState(false);
   const [noteText, setNoteText] = useState("");
   const [noteStanding, setNoteStanding] = useState(false);
@@ -275,6 +277,7 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
     setRequiresReview(goal.completionRequiresReview === true);
     setEditingSkills(false);
     setAddingNote(false);
+    setNoteEdit(undefined);
     setTransition(undefined);
     setError(undefined);
   };
@@ -372,6 +375,21 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
       setNoteStatus(NOTE_DELIVERY_STATUS[result.delivery]);
     } catch (caught) {
       void logCaughtDiagnostic("interface.goal.note_failed", "A supervisor note could not be added to a conversation goal.", caught, "goal");
+      setError(caught instanceof Error ? caught.message : "The note could not be saved. Your text is still here; try again.");
+    } finally { setBusy(false); }
+  };
+
+  const saveNote = async (noteId: string) => {
+    const text = noteEdit?.id === noteId ? noteEdit.text.trim() : "";
+    if (!goal || !sessionId || busy || !text) return;
+    setBusy(true); setError(undefined); setNoteStatus(undefined);
+    try {
+      const result = await api.editChatGoalNote(sessionId, noteId, text);
+      onChange(result.goal);
+      setNoteEdit(undefined);
+      setNoteStatus(NOTE_DELIVERY_STATUS[result.delivery]);
+    } catch (caught) {
+      void logCaughtDiagnostic("interface.goal.note_edit_failed", "A supervisor note could not be edited.", caught, "goal");
       setError(caught instanceof Error ? caught.message : "The note could not be saved. Your text is still here; try again.");
     } finally { setBusy(false); }
   };
@@ -507,7 +525,7 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
             <div><button className="button quiet" type="button" disabled={busy} onClick={() => setTransition(undefined)}>Back</button><button className="button primary" type="button" disabled={busy || settingsBusy} onClick={() => void act("resume")}>{busy ? <LoaderCircle className="spin" size={14} aria-hidden="true" /> : <RotateCcw size={14} aria-hidden="true" />} Send back</button></div>
           </div>}
         </div>
-        : goal.blockedReason && <p role="status">{goal.blockedReason}</p>}
+        : goal.blockedReason && <BlockReason api={api} sessionId={goal.sessionId} recorded={goal.blockedReason} operator={goal.operatorBlockReason} editable={goal.status === "blocked" && !settingsBusy} onSaved={onChange} />}
     {handoffUrl && <p role="status" style={{minWidth: 0, overflowWrap: "anywhere"}}>{goal.handoffTargetSessionId ? "Work continues in a linked provider chat." : "Continued from a paused harness goal."} <a href={handoffUrl}>{goal.handoffTargetSessionId ? "Open continuation" : "Open source chat"}</a>{goal.handoffReason ? ` Reason: ${goal.handoffReason}` : ""}</p>}
     <div id="chat-goal-details" hidden={!detailsOpen} className="chat-goal-details">
     <details className="chat-goal-objective" open={objectiveOpen} onToggle={event => setObjectiveOpen(event.currentTarget.open)}>
@@ -519,9 +537,15 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
     </details>
     {(goal.supervisorNotes?.length ?? 0) > 0 && <details className="chat-goal-notes">
       <summary>Supervisor notes · {goal.supervisorNotes?.length}</summary>
-      <ol>{goal.supervisorNotes?.map(note => <li key={note.id}>
+      <ol>{goal.supervisorNotes?.map(note => noteEdit?.id === note.id && !terminal ? <li key={note.id} className="chat-goal-note-editing">
+        <div className="chat-goal-form" role="group" aria-label="Edit supervisor note" data-selection-actions-disabled onKeyDown={event => { if (event.key === "Escape" && !busy) { event.preventDefault(); event.stopPropagation(); setNoteEdit(undefined); } }}>
+          <label>Edit note<textarea value={noteEdit.text} maxLength={GOAL_NOTE_CHARACTERS} autoFocus onChange={event => setNoteEdit({ id: note.id, text: event.target.value })} /></label>
+          <div><button className="button quiet" type="button" disabled={busy} onClick={() => setNoteEdit(undefined)}>Back</button><button className="button primary" type="button" disabled={busy || !noteEdit.text.trim()} onClick={() => void saveNote(note.id)}>{busy && <LoaderCircle className="spin" size={14} aria-hidden="true" />} Save note</button></div>
+        </div>
+      </li> : <li key={note.id}>
         <p>{note.text}</p>
-        <small>{note.author === "butler" ? "Butler" : "You"}{note.createdAt ? ` · ${new Date(note.createdAt).toLocaleString()}` : ""}{note.standing ? " · Every turn" : ""}</small>
+        <small>{note.author === "butler" ? "Butler" : "You"}{note.createdAt ? ` · ${new Date(note.createdAt).toLocaleString()}` : ""}{note.standing ? " · Every turn" : ""}{note.editedBy ? ` · edited by ${note.editedBy === "butler" ? "Butler" : "you"}` : ""}</small>
+        {!terminal && <button className="icon-button chat-goal-note-edit" type="button" aria-label="Edit note" title="Edit note" disabled={busy} onClick={() => { setNoteEdit({ id: note.id, text: note.text }); setNoteStatus(undefined); setError(undefined); }}><Pencil size={14} aria-hidden="true" /></button>}
         {!terminal && <button className="icon-button chat-goal-note-remove" type="button" aria-label="Remove note" title="Remove note" disabled={busy} onClick={() => void removeNote(note.id)}><X size={14} aria-hidden="true" /></button>}
       </li>)}</ol>
     </details>}

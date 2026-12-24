@@ -36,19 +36,24 @@ from .chat_agent_messages import resolve_agent_messaging_choice
 from .diagnostics import record_caught_exception
 from .chat_goal_addenda import (
     NOTE_ADDED,
+    NOTE_EDITED,
+    active_supervisor_notes,
     addendum_text,
     describe_guidance_change,
     describe_note,
     guidance_change_fields,
     archive_retired_notes,
+    deliver_block_reason,
     heard_note_ids,
     mark_notes_delivered,
+    unedited_notes,
     GoalAddendum,
 )
 from .domain import (
     CHAT_GOAL_CHILD_LIMIT,
     GOAL_COMPLETION_PROPOSAL_KEY,
     GOAL_SUPERVISOR_NOTE_CHARACTERS,
+    OPERATOR_BLOCK_REASON_KEY,
     GOAL_SUPERVISOR_NOTE_LIMIT,
     GOAL_SUPERVISOR_NOTE_RESERVE,
     GoalSupervisorNote,
@@ -229,6 +234,31 @@ GoalGuidanceDelivery = Literal["next_step", "running_turn", "next_turn"]
 """When the working agent hears a guidance change: before its next tool
 step (a running provider turn), now (a steered harness turn), or at the
 goal's next turn (nothing running, or a harness that cannot be steered)."""
+
+
+class GoalNoteEdit(BaseModel):
+    """New text for a supervisor note the goal still holds."""
+
+    text: str = Field(min_length=1, max_length=GOAL_SUPERVISOR_NOTE_CHARACTERS)
+    author: Literal["operator", "butler"] = "operator"
+
+    @field_validator("text")
+    @classmethod
+    def note_has_text(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("a supervisor note cannot be blank")
+        return stripped
+
+
+class GoalBlockReasonEdit(BaseModel):
+    """The operator's wording of a block, or null to use the recorded reason."""
+
+    # The recorded reason being reworded. It guards the edit instead of a
+    # revision, which a blocked goal's subagents may keep bumping.
+    original: str = Field(min_length=1, max_length=2_000)
+    reason: str | None = Field(default=None, max_length=2_000)
+    author: Literal["operator", "butler"] = "operator"
 
 
 class GoalNoteResult(BaseModel):
@@ -1280,6 +1310,7 @@ class ChatGoalService:
                 GOAL_PROVIDER_RETRY,
                 GOAL_RESUME_DISPATCH,
                 GOAL_COMPLETION_PROPOSAL_KEY,
+                OPERATOR_BLOCK_REASON_KEY,
                 GOAL_RUNTIME_STOP_CONTINUES,
                 # operator_action_requests.GOAL_METADATA_KEY: the request a
                 # blocked goal waited on belongs to that block only.
@@ -1289,10 +1320,12 @@ class ChatGoalService:
                 # The operator's resume clears the callback-stall record;
                 # Core's own resume after a stall keeps it.
                 cleared.add(GOAL_CALLBACK_STALL)
+            # The agent hears the operator's wording of the block it leaves.
+            changes.update(deliver_block_reason(goal, now))
             if cleared & goal.metadata.keys():
                 changes["metadata"] = {
                     key: value
-                    for key, value in goal.metadata.items()
+                    for key, value in changes.get("metadata", goal.metadata).items()
                     if key not in cleared
                 }
             if goal.awaiting_completion_review:
@@ -1696,9 +1729,13 @@ class ChatGoalService:
                 )
             notes, summary, note_id, metadata = change(goal)
             before = {note.id for note in goal.supervisor_notes}
+            texts = {note.id: note.text for note in goal.supervisor_notes}
             after = {note.id for note in notes}
             # Pruning can keep the list the same length while a note is added.
             added = note_id in after and note_id not in before
+            written = next((note for note in notes if note.id == note_id), None)
+            # The agent must hear a new note, and an edited one's new text.
+            fresh = written is not None and texts.get(note_id) != written.text
             pruned = [other for other in before - after if other != note_id]
             try:
                 updated = await self.store.update(
@@ -1711,7 +1748,7 @@ class ChatGoalService:
                             goal,
                             summary,
                             author=author,
-                            note_id=note_id if added else None,
+                            note_id=note_id if fresh else None,
                         ),
                     },
                     expected_revision=goal.revision,
@@ -1723,10 +1760,19 @@ class ChatGoalService:
                     raise
                 continue
             delivery = await self.deliver_guidance(
-                updated, f"{NOTE_ADDED}\n{notes[-1].text}" if added else summary
+                updated,
+                f"{NOTE_ADDED if added else NOTE_EDITED}\n{written.text}"
+                if fresh and written is not None
+                else summary,
             )
             claim = updated.execution_claim_id
-            if added and delivery == "running_turn" and claim is not None:
+            if (
+                fresh
+                and written is not None
+                and delivery == "running_turn"
+                and claim is not None
+            ):
+                told = {note_id: written.text}
                 # The steered turn heard the note. If that turn already ended,
                 # the note stays unmarked and the next turn hears it.
                 updated = await revise_latest(
@@ -1734,7 +1780,9 @@ class ChatGoalService:
                     ChatGoal,
                     updated.id,
                     lambda latest: (
-                        mark_notes_delivered(latest, {note_id}, claim)
+                        mark_notes_delivered(
+                            latest, unedited_notes(latest, told), claim
+                        )
                         if latest.execution_claim_id == claim
                         else None
                     ),
@@ -1838,6 +1886,99 @@ class ChatGoalService:
             return kept, describe_note(removed.text, removed=True), note_id, None
 
         return await self._revise_notes(session_id, remove, author=author)
+
+    async def edit_note(
+        self, session_id: str, note_id: str, body: GoalNoteEdit
+    ) -> GoalNoteResult:
+        """Replace a note's text in place; the agent hears the new text.
+
+        The note keeps its author, place, standing choice and any release
+        condition. A note Core already archived is history and is not edited.
+        """
+
+        def edit(
+            goal: ChatGoal,
+        ) -> tuple[list[GoalSupervisorNote], str, str, dict[str, Any] | None]:
+            note = next(
+                (item for item in active_supervisor_notes(goal) if item.id == note_id),
+                None,
+            )
+            if note is None:
+                raise NotFoundError(
+                    "this supervisor note is no longer active, so it cannot be "
+                    "edited; add a new note instead"
+                )
+            edited = note.model_copy(
+                update={
+                    "text": body.text,
+                    "edited_at": utc_now(),
+                    "edited_by": body.author,
+                    "delivered_turn_id": None,
+                }
+            )
+            return (
+                [
+                    edited if item.id == note_id else item
+                    for item in goal.supervisor_notes
+                ],
+                describe_note(body.text, edited=True),
+                note_id,
+                None,
+            )
+
+        goal = await self.get(session_id)
+        if goal.status not in {
+            ChatGoalStatus.COMPLETED,
+            ChatGoalStatus.CANCELLED,
+        } and any(
+            note.id == note_id and note.text == body.text
+            for note in active_supervisor_notes(goal)
+        ):
+            # Saving unchanged text must not make the agent hear it again.
+            return GoalNoteResult(goal=goal, note_id=note_id, delivery="next_turn")
+        return await self._revise_notes(session_id, edit, author=body.author)
+
+    async def edit_block_reason(
+        self, session_id: str, body: GoalBlockReasonEdit
+    ) -> ChatGoal:
+        """Save the operator's wording of a block beside the recorded reason.
+
+        ``blocked_reason`` itself is left alone: recovery, automatic resume
+        and operator-request matching read Core's own text. The goal stays
+        blocked, and a resume hands the wording to the agent once.
+        """
+
+        reason = (body.reason or "").strip()
+
+        def edit(goal: ChatGoal) -> dict[str, Any] | None:
+            if goal.status != ChatGoalStatus.BLOCKED:
+                raise ConflictError("only a blocked goal's reason can be edited")
+            if goal.awaiting_completion_review:
+                raise ConflictError(
+                    "this goal awaits closure review; approve it or send it back"
+                )
+            if goal.blocked_reason != body.original:
+                raise ConflictError(
+                    "the goal is now blocked for another reason; review it "
+                    "before editing"
+                )
+            metadata = {
+                key: value
+                for key, value in goal.metadata.items()
+                if key != OPERATOR_BLOCK_REASON_KEY
+            }
+            if reason and reason != goal.blocked_reason:
+                metadata[OPERATOR_BLOCK_REASON_KEY] = {
+                    "text": reason,
+                    "author": body.author,
+                    "edited_at": utc_now().isoformat(),
+                    "original": goal.blocked_reason,
+                }
+            return {"metadata": metadata} if metadata != goal.metadata else None
+
+        return await revise_latest(
+            self.store, ChatGoal, (await self.get(session_id)).id, edit
+        )
 
     async def reserve_child(self, goal_id: str, *, expected_revision: int) -> ChatGoal:
         """Reserve one cumulative child slot before delegation begins."""
@@ -2172,6 +2313,23 @@ def goals_router(
     )
     async def add_goal_note(session_id: str, body: GoalNoteCreate) -> GoalNoteResult:
         return await service.add_note(session_id, body)
+
+    @router.patch(
+        "/chat/sessions/{session_id}/goal/notes/{note_id}",
+        response_model=GoalNoteResult,
+    )
+    async def edit_goal_note(
+        session_id: str, note_id: str, body: GoalNoteEdit
+    ) -> GoalNoteResult:
+        return await service.edit_note(session_id, note_id, body)
+
+    @router.put(
+        "/chat/sessions/{session_id}/goal/blocked-reason", response_model=ChatGoal
+    )
+    async def edit_goal_block_reason(
+        session_id: str, body: GoalBlockReasonEdit
+    ) -> ChatGoal:
+        return await service.edit_block_reason(session_id, body)
 
     @router.delete(
         "/chat/sessions/{session_id}/goal/notes/{note_id}",

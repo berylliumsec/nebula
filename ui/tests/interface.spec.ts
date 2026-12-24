@@ -15321,6 +15321,95 @@ test("assistant live guidance adds a goal supervisor note and says when the agen
   await expect(notes).toHaveCount(0);
 });
 
+test("assistant live guidance edits a goal's blocked reason and a supervisor note", async ({ page }) => {
+  await installReasoningProvider(page);
+  const goal: Record<string, unknown> = {
+    ...entity,
+    id: "goal-notes",
+    engagement_id: "scratch-project",
+    session_id: "goal-notes-chat",
+    objective: "Audit the parser",
+    completion_criteria: ["Report every crash"],
+    plan: ["Fuzz", "Triage"],
+    current_step: 1,
+    status: "blocked",
+    blocked_reason: "Waiting on operator action operator-action:7c21: the runner host is unreachable.",
+    metadata: {},
+    usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+    elapsed_seconds: 0,
+    children_started: 0,
+    linked_turn_ids: [],
+    completion_evidence: [],
+    skill_snapshots: [],
+    supervisor_notes: [{ id: "note-1", text: "Use host one.", author: "butler", created_at: "2026-11-23T10:00:00Z", standing: false }],
+    revision: 3,
+  };
+  const goalSession = {
+    ...entity,
+    id: "goal-notes-chat",
+    engagement_id: "scratch-project",
+    title: "Supervised goal",
+    backend: "provider",
+    provider_profile_id: reasoningProvider.id,
+    harness_profile_id: null,
+    harness_session_id: null,
+    model: "model-a",
+    metadata: {},
+  };
+  await page.route("**/api/v1/chat/sessions/*/goal", route => route.fulfill({ json: goal }));
+  await page.route("**/api/v1/chat/sessions/*/goal/blocked-reason", async route => {
+    const body = route.request().postDataJSON() as { original: string; reason: string | null };
+    goal.metadata = body.reason ? { operator_block_reason: { text: body.reason, author: "operator", original: body.original } } : {};
+    await route.fulfill({ json: goal });
+  });
+  await page.route("**/api/v1/chat/sessions/*/goal/notes/note-1", async route => {
+    const { text } = route.request().postDataJSON() as { text: string };
+    goal.supervisor_notes = [{ id: "note-1", text, author: "butler", created_at: "2026-11-23T10:00:00Z", standing: false, edited_by: "operator" }];
+    await route.fulfill({ json: { goal, note_id: "note-1", delivery: "next_turn" } });
+  });
+  await page.route("**/api/v1/**", async route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/chat-sessions")) {
+      await route.fulfill({ json: [goalSession] });
+    } else if (path.endsWith("/chat-sessions/goal-notes-chat")) {
+      await route.fulfill({ json: goalSession });
+    } else if (path.endsWith("/chat/sessions/goal-notes-chat/messages")) {
+      await route.fulfill({ json: [] });
+    } else if (path.endsWith("/chat/sessions/goal-notes-chat/pending-turn")) {
+      await route.fulfill({ json: null });
+    } else await route.fallback();
+  });
+  await page.goto("/?view=chat&session=goal-notes-chat");
+
+  const panel = await openConversationGoal(page);
+  await panel.getByRole("button", { name: "Edit blocked reason" }).click();
+  const reason = panel.getByRole("textbox", { name: "Blocked reason" });
+  await expect(reason).toBeFocused();
+  await reason.fill("Runner host is down. I am restarting it tonight.");
+  await panel.getByRole("button", { name: "Save reason" }).click();
+  await expect(panel.getByText("Runner host is down. I am restarting it tonight.")).toBeVisible();
+  await panel.getByText("Original reason").click();
+  await expect(panel.getByText(/operator-action:7c21/)).toBeVisible();
+
+  await panel.getByText("Supervisor notes · 1").click();
+  const edit = panel.getByRole("button", { name: "Edit note" });
+  const viewport = page.viewportSize();
+  if (viewport && viewport.width <= 430) {
+    for (const control of [edit, panel.getByRole("button", { name: "Edit blocked reason" })]) {
+      const box = await control.boundingBox();
+      expect(box?.width ?? 0).toBeGreaterThanOrEqual(44);
+      expect(box?.height ?? 0).toBeGreaterThanOrEqual(44);
+    }
+  }
+  await edit.click();
+  await panel.getByRole("textbox", { name: "Edit note" }).fill("Use host two.");
+  await panel.getByRole("button", { name: "Save note" }).click();
+  await expect(panel.getByText("Use host two.")).toBeVisible();
+  await expect(panel.getByText(/edited by you$/)).toBeVisible();
+  await expect(panel.getByText("blocked", { exact: true })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+});
+
 
 const reasoningProvider = {
   ...entity,
