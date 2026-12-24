@@ -3,11 +3,21 @@ from tests.v3.async_test_support import (
     close_database_handles as close_database_handles,
 )
 
+from pathlib import Path
+
 import pytest
 
 import nebula.v3.chat as chat_module
 from nebula.v3.chat import ChatCompletionRequest, ChatConfigurationError, ChatService
-from nebula.v3.domain import ChatMessage, ChatRole, ChatSession, Engagement
+from nebula.v3.domain import (
+    ChatMessage,
+    ChatRole,
+    ChatSession,
+    Engagement,
+    HarnessKind,
+    HarnessProfile,
+)
+from nebula.v3.harnesses import HarnessConfigurationError, _claude_system_prompt
 from nebula.v3.project_instructions import (
     MAX_PROJECT_INSTRUCTIONS_BYTES,
     ProjectInstructionsError,
@@ -232,6 +242,82 @@ def test_agents_md_may_link_to_a_parent_programs_agents_md(tmp_path):
     (workspace / "AGENTS.md").symlink_to(sibling / "AGENTS.md")
     with pytest.raises(ProjectInstructionsError, match="parent folders"):
         load_project_instructions(workspace)
+
+
+async def _harness_chat(tmp_path, kind):
+    from tests.v3.test_harnesses import _runtime
+
+    store, project, profile, _, _, runtime = await _runtime(tmp_path)
+    if kind != profile.kind:
+        await store.update(
+            HarnessProfile,
+            profile.id,
+            {"kind": kind},
+            expected_revision=profile.revision,
+        )
+
+    async def prepare(chat_id=None):
+        return await runtime.prepare_chat(
+            engagement_id=project.id,
+            profile_id=profile.id,
+            model=None,
+            prompt="Plan the next step.",
+            chat_session_id=chat_id,
+            harness_session_id=None,
+            mcp_server_ids=[],
+        )
+
+    return store, prepare
+
+
+async def test_claude_harness_turns_carry_the_current_agents_md(tmp_path):
+    (tmp_path / "AGENTS.md").write_text(RULES, encoding="utf-8")
+    _store, prepare = await _harness_chat(tmp_path, HarnessKind.CLAUDE_AGENT_SDK)
+
+    _, turn, harness_turn = await prepare()
+
+    assert RULES in harness_turn.metadata["standing_instructions"]["text"]
+    assert RULES not in harness_turn.prompt
+    receipt = turn.request_snapshot["project_instructions"]
+    assert receipt["sha256"] == load_project_instructions(tmp_path).sha256
+
+    (tmp_path / "AGENTS.md").write_text("Use staging only.", encoding="utf-8")
+    _, _, edited = await prepare()
+    text = edited.metadata["standing_instructions"]["text"]
+    assert "Use staging only." in text and RULES not in text
+
+
+async def test_codex_harness_turns_do_not_repeat_agents_md(tmp_path):
+    (tmp_path / "AGENTS.md").write_text(RULES, encoding="utf-8")
+    _store, prepare = await _harness_chat(tmp_path, HarnessKind.CODEX_APP_SERVER)
+
+    _, turn, harness_turn = await prepare()
+
+    assert RULES not in harness_turn.metadata["standing_instructions"]["text"]
+    assert turn.request_snapshot["project_instructions"] is None
+
+
+async def test_unusable_agents_md_refuses_a_claude_turn_before_saving(tmp_path):
+    (tmp_path / "AGENTS.md").mkdir()
+    store, prepare = await _harness_chat(tmp_path, HarnessKind.CLAUDE_AGENT_SDK)
+
+    with pytest.raises(HarnessConfigurationError, match="AGENTS.md could not be used"):
+        await prepare()
+
+    assert await store.list_entities(ChatSession) == []
+
+
+def test_a_large_claude_prompt_goes_through_a_private_temporary_file():
+    with _claude_system_prompt("short") as small:
+        assert small == "short"
+    # Characters under the limit, UTF-8 bytes over Linux's 128 KiB per argument.
+    text = "é" * 70_000
+    with _claude_system_prompt(text) as large:
+        path = Path(large["path"])
+        assert large["type"] == "file"
+        assert path.read_text(encoding="utf-8") == text
+        assert path.parent.stat().st_mode & 0o077 == 0
+    assert not path.exists()
 
 
 pytestmark = pytest.mark.anyio
