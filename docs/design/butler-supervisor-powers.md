@@ -384,6 +384,13 @@ A Butler note that stops or gates work must carry a `release_condition`:
 `until_note_superseded`. Core re-evaluates conditions whenever it assembles a
 goal turn, and retires satisfied notes so they stop outranking later guidance.
 
+Any other note is one-off by default, including a review's must-dos: Core
+records which turn was given its whole text and archives it once that turn
+completes. A turn that failed or was stopped does not count, so the next turn
+hears the note again. `standing: true` keeps a note for every later turn.
+Archived one-off notes stay readable to the agent through `goal.read`, are
+shown to the independent reviewer, and still count as Butler steering.
+
 ## Operator action requests
 
 Butler raises a request for something only the operator can do as a

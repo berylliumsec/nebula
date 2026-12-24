@@ -136,6 +136,7 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
   const [cloningGoal, setCloningGoal] = useState(false);
   const [addingNote, setAddingNote] = useState(false);
   const [noteText, setNoteText] = useState("");
+  const [noteStanding, setNoteStanding] = useState(false);
   const [noteStatus, setNoteStatus] = useState<string>();
   const editFormRef = useRef<HTMLDivElement>(null);
   const [selectedSkillPaths, setSelectedSkillPaths] = useState<string[]>([]);
@@ -365,9 +366,9 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
     if (!goal || !sessionId || busy || !text || text.length > GOAL_NOTE_CHARACTERS) return;
     setBusy(true); setError(undefined); setNoteStatus(undefined);
     try {
-      const result = await api.addChatGoalNote(sessionId, text);
+      const result = await api.addChatGoalNote(sessionId, text, noteStanding);
       onChange(result.goal);
-      setNoteText(""); setAddingNote(false);
+      setNoteText(""); setNoteStanding(false); setAddingNote(false);
       setNoteStatus(NOTE_DELIVERY_STATUS[result.delivery]);
     } catch (caught) {
       void logCaughtDiagnostic("interface.goal.note_failed", "A supervisor note could not be added to a conversation goal.", caught, "goal");
@@ -520,7 +521,7 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
       <summary>Supervisor notes · {goal.supervisorNotes?.length}</summary>
       <ol>{goal.supervisorNotes?.map(note => <li key={note.id}>
         <p>{note.text}</p>
-        <small>{note.author === "butler" ? "Butler" : "You"}{note.createdAt ? ` · ${new Date(note.createdAt).toLocaleString()}` : ""}</small>
+        <small>{note.author === "butler" ? "Butler" : "You"}{note.createdAt ? ` · ${new Date(note.createdAt).toLocaleString()}` : ""}{note.standing ? " · Every turn" : ""}</small>
         {!terminal && <button className="icon-button chat-goal-note-remove" type="button" aria-label="Remove note" title="Remove note" disabled={busy} onClick={() => void removeNote(note.id)}><X size={14} aria-hidden="true" /></button>}
       </li>)}</ol>
     </details>}
@@ -552,6 +553,10 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
     {addingNote && !terminal && <div className="chat-goal-form chat-goal-note-form" data-selection-actions-disabled>
       <label>Supervisor note<textarea value={noteText} maxLength={GOAL_NOTE_CHARACTERS} autoFocus placeholder="Guidance for the agent; it reaches a running turn" onChange={event => setNoteText(event.target.value)} /></label>
       <small>{noteText.trim().length.toLocaleString()} / {GOAL_NOTE_CHARACTERS.toLocaleString()}</small>
+      <label className="chat-goal-review-choice">
+        <input type="checkbox" checked={noteStanding} onChange={event => setNoteStanding(event.target.checked)} />
+        <span>Keep for every turn<small>Otherwise it is archived after the agent hears it.</small></span>
+      </label>
       <div><button className="button quiet" type="button" disabled={busy} onClick={() => setAddingNote(false)}>Back</button><button className="button primary" type="button" disabled={busy || !noteText.trim()} onClick={() => void addNote()}>{busy ? <LoaderCircle className="spin" size={14} aria-hidden="true" /> : <MessageSquarePlus size={14} aria-hidden="true" />} Add note</button></div>
     </div>}
     {editingSkills && !terminal && <div className="chat-goal-form">

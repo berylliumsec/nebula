@@ -32,6 +32,7 @@ from .chat_assistant_config import (
     chat_assistant_config,
     update_chat_assistant_config,
 )
+from .chat_goal_addenda import PRUNED_NOTES_KEY
 from .chat_goals import (
     ChatGoalService,
     GoalConversationCreate,
@@ -979,6 +980,14 @@ ADD_GOAL_NOTE_SCHEMA: dict[str, Any] = {
                 "(statuses, optional goal_id), until_note_superseded."
             ),
         },
+        "standing": {
+            "type": "boolean",
+            "description": (
+                "True for a rule every later turn of the goal must follow. "
+                "Default false: a one-off note, archived once the turn that "
+                "heard it completes."
+            ),
+        },
     },
     "required": ["session_id", "text"],
 }
@@ -1117,6 +1126,10 @@ def _goal_view(goal: ChatGoal) -> dict[str, Any]:
         }
         for note in notes[-_BUTLER_NOTE_VIEW:]
     ]
+    # One-off notes are archived routinely; their texts would swell every read.
+    archive = view["metadata"].pop(PRUNED_NOTES_KEY, None)
+    if isinstance(archive, list):
+        view["archived_supervisor_note_count"] = len(archive)
     return view
 
 
@@ -3100,6 +3113,7 @@ class ControlAssistantWork:
                 "text": arguments.get("text"),
                 "author": "butler",
                 "release_condition": arguments.get("release_condition"),
+                "standing": arguments.get("standing") is True,
                 "purpose": purpose,
             }
         )
@@ -5208,7 +5222,7 @@ _ALL_WORK_TOOLS: tuple[tuple[str, str, dict[str, Any], bool], ...] = (
     ),
     (
         "nebula.work.add_goal_note",
-        "Add a supervisor note to a listed nonterminal Core goal after explicit operator instruction, without rewriting its objective. A note that stops or gates work (stop, halt, wait for the operator, make no tool calls) needs a release_condition. delivery says when the agent hears it: next_step (a running provider turn, before its next tool call), running_turn (a steered harness turn) or next_turn.",
+        "Add a supervisor note to a listed nonterminal Core goal after explicit operator instruction, without rewriting its objective. A note is one-off by default and is archived once the turn that heard it completes; set standing for a rule every later turn must follow. A note that stops or gates work (stop, halt, wait for the operator, make no tool calls) needs a release_condition. delivery says when the agent hears it: next_step (a running provider turn, before its next tool call), running_turn (a steered harness turn) or next_turn.",
         ADD_GOAL_NOTE_SCHEMA,
         False,
     ),

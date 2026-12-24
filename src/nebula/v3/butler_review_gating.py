@@ -37,6 +37,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from .chat_goal_addenda import PRUNED_NOTES_KEY
 from .domain import ChatGoal, RiskClass, utc_now
 from .storage import REVISE_ATTEMPTS, RevisionConflict
 from .tools import AnalysisTool, IdempotencyBehavior, ToolSpec, refused_before_execution
@@ -252,7 +253,12 @@ def butler_steered(goal: ChatGoal) -> list[str]:
     """How a Butler steered this goal; empty when it never did."""
 
     reasons: list[str] = []
-    if any(note.author == "butler" for note in goal.supervisor_notes):
+    # A delivered note leaves the list, but it still steered the goal.
+    archive = goal.metadata.get(PRUNED_NOTES_KEY)
+    if any(note.author == "butler" for note in goal.supervisor_notes) or any(
+        isinstance(entry, dict) and entry.get("author") == "butler"
+        for entry in (archive if isinstance(archive, list) else [])
+    ):
         reasons.append("Butler added supervisor notes")
     if any(change.author == "butler" for change in goal.guidance_changes):
         reasons.append("Butler changed its guidance")

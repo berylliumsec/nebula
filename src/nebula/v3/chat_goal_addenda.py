@@ -31,6 +31,7 @@ removed because it opened a recovery chat for every quiet goal.
 from __future__ import annotations
 
 import difflib
+import json
 import os
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -43,6 +44,7 @@ from .domain import (
     ChatGoal,
     ChatGoalStatus,
     ChatTurn,
+    ChatTurnStatus,
     GoalGuidanceChange,
     GoalSupervisorNote,
     WorkItem,
@@ -182,24 +184,96 @@ def retired_note_ids(goal: ChatGoal) -> set[str]:
     }
 
 
-# Retired notes remain available here for the operator's record.
+# Retired and delivered notes remain available here for the operator's record.
 PRUNED_NOTES_KEY = "pruned_supervisor_notes"
+# On an archived note: "delivered" (a one-off note the agent heard, which may
+# still matter) or "released" (its release condition held; it no longer applies).
+ARCHIVED_REASON = "archived_reason"
+
+# The notes whose whole text a provider turn was prepared with, in its request
+# snapshot until the turn is saved on the goal.
+NOTES_HEARD_KEY = "goal_notes_heard"
+
+
+def mark_notes_delivered(
+    goal: ChatGoal, note_ids: Collection[str], turn_id: str
+) -> dict[str, Any]:
+    """The goal change that records which turn heard these one-off notes."""
+
+    if not any(
+        note.id in note_ids and not note.standing and note.delivered_turn_id != turn_id
+        for note in goal.supervisor_notes
+    ):
+        return {}
+    return {
+        "supervisor_notes": [
+            note.model_copy(update={"delivered_turn_id": turn_id})
+            if note.id in note_ids and not note.standing
+            else note
+            for note in goal.supervisor_notes
+        ]
+    }
+
+
+async def heard_note_ids(store: NebulaStore, goal: ChatGoal) -> set[str]:
+    """One-off notes whose turn completed, so the agent has acted on them.
+
+    A turn that failed, was stopped or is still running does not count: its
+    notes stay and the next turn hears them again.
+    """
+
+    complete: dict[str, bool] = {}
+    heard: set[str] = set()
+    for note in goal.supervisor_notes:
+        turn_id = note.delivered_turn_id
+        if note.standing or turn_id is None:
+            continue
+        if turn_id not in complete:
+            try:
+                turn = await store.get(ChatTurn, turn_id)
+                complete[turn_id] = turn.status == ChatTurnStatus.COMPLETE
+            except NotFoundError:  # diagnostic-expected: turn deleted; deliver again
+                complete[turn_id] = False
+        if complete[turn_id]:
+            heard.add(note.id)
+    return heard
+
+
+def delivered_notes(goal: ChatGoal) -> list[GoalSupervisorNote]:
+    """Archived one-off notes the agent already heard, oldest first."""
+
+    saved = goal.metadata.get(PRUNED_NOTES_KEY)
+    return [
+        GoalSupervisorNote.model_validate(entry)
+        for entry in (saved if isinstance(saved, list) else [])
+        if isinstance(entry, dict) and entry.get(ARCHIVED_REASON) == "delivered"
+    ]
 
 
 def archive_retired_notes(
-    goal: ChatGoal, *, now: datetime | None = None
+    goal: ChatGoal,
+    *,
+    delivered: Collection[str] = (),
+    now: datetime | None = None,
 ) -> tuple[list[GoalSupervisorNote], dict[str, Any] | None]:
-    """Move all retired notes into the bounded archive."""
+    """Move all retired notes, and the given delivered ones, into the bounded
+    archive."""
     retired = retired_note_ids(goal)
-    if not retired:
+    if not retired and not delivered:
         return goal.supervisor_notes, None
 
     stamp = (now or utc_now()).isoformat()
     kept: list[GoalSupervisorNote] = []
     archived: list[dict[str, Any]] = []
     for note in goal.supervisor_notes:
-        if note.id in retired:
-            archived.append({**note.model_dump(mode="json"), "pruned_at": stamp})
+        if note.id in retired or note.id in delivered:
+            archived.append(
+                {
+                    **note.model_dump(mode="json"),
+                    "pruned_at": stamp,
+                    ARCHIVED_REASON: "released" if note.id in retired else "delivered",
+                }
+            )
         else:
             kept.append(note)
     if not archived:
@@ -222,31 +296,48 @@ def active_supervisor_notes(goal: ChatGoal) -> list[GoalSupervisorNote]:
     return [note for note in goal.supervisor_notes if note.id not in retired]
 
 
-def notes_progress(goal: ChatGoal) -> list[dict[str, Any]] | None:
-    """The goal's supervisor notes for a turn's progress block, newest first
-    and bounded; None when there are none."""
+def progress_notes(goal: ChatGoal) -> list[GoalSupervisorNote]:
+    """The notes a turn's progress block carries in full, newest first."""
 
-    active = active_supervisor_notes(goal)
-    if not active:
-        return None
-    notes: list[dict[str, Any]] = []
+    notes: list[GoalSupervisorNote] = []
     used = 0
-    for note in reversed(active):
+    for note in reversed(active_supervisor_notes(goal)):
         if used + len(note.text) > PROGRESS_NOTES_CHARACTERS and notes:
             break
         used += len(note.text)
-        notes.append(
-            {
-                "added_at": note.created_at.isoformat(),
-                "author": note.author,
-                "text": note.text,
-            }
-        )
+        notes.append(note)
+    return notes
+
+
+def notes_progress(goal: ChatGoal) -> list[dict[str, Any]] | None:
+    """The goal's supervisor notes for a turn's progress block, newest first
+    and bounded; None when there are none. Archived one-off notes are only
+    counted, so the agent can read them again after its context is compacted."""
+
+    active = active_supervisor_notes(goal)
+    earlier = len(delivered_notes(goal))
+    if not active and not earlier:
+        return None
+    notes: list[dict[str, Any]] = [
+        {
+            "added_at": note.created_at.isoformat(),
+            "author": note.author,
+            "text": note.text,
+        }
+        for note in progress_notes(goal)
+    ]
     omitted = len(active) - len(notes)
     if omitted:
         notes.append(
             {
                 "omitted_older_notes": omitted,
+                "read_with": GOAL_READ_TOOL_NAME,
+            }
+        )
+    if earlier:
+        notes.append(
+            {
+                "notes_delivered_in_earlier_turns": earlier,
                 "read_with": GOAL_READ_TOOL_NAME,
             }
         )
@@ -273,6 +364,16 @@ def goal_guidance_text(goal: ChatGoal) -> str:
             + "\n\n".join(
                 f"[{note.created_at.isoformat()} · {note.author}]\n{note.text}"
                 for note in active
+            )
+        )
+    earlier = delivered_notes(goal)
+    if earlier:
+        sections.append(
+            "Supervisor notes already delivered in earlier turns (newest first; "
+            "newer guidance wins):\n"
+            + "\n\n".join(
+                f"[{note.created_at.isoformat()} · {note.author}]\n{note.text}"
+                for note in reversed(earlier)
             )
         )
     return "\n\n".join(sections)
@@ -745,6 +846,46 @@ class GoalAddenda:
             summary,
             marker,
         )
+
+    async def mark_heard(self, turn: ChatTurn, contents: Sequence[str]) -> None:
+        """Record the one-off notes a routing call the model answered carried.
+
+        A saved delivery step is not proof: a full context can fold it into a
+        checkpoint before the model reads it. ``contents`` are the message and
+        tool-result texts that were sent; a note whose whole text is not in
+        them stays unmarked and is delivered again with the next turn.
+        """
+
+        if not turn.goal_id:
+            return
+        try:
+            goal = await self.store.get(ChatGoal, turn.goal_id)
+        except NotFoundError:  # diagnostic-expected: goal deleted mid-turn
+            return
+
+        def sent(note: str) -> bool:
+            # The heading keeps a short note from matching unrelated text.
+            # Results are sent as JSON, so the text may be escaped in them.
+            text = f"{NOTE_ADDED}\n{note}"
+            forms = {
+                text,
+                json.dumps(text)[1:-1],
+                json.dumps(text, ensure_ascii=False)[1:-1],
+            }
+            return any(form in content for form in forms for content in contents)
+
+        heard = {
+            note.id
+            for note in active_supervisor_notes(goal)
+            if not note.standing and sent(note.text)
+        }
+        if mark_notes_delivered(goal, heard, turn.id):
+            await revise_latest(
+                self.store,
+                ChatGoal,
+                goal.id,
+                lambda latest: mark_notes_delivered(latest, heard, turn.id),
+            )
 
 
 NOTE_ADDED = "Supervisor note added:"

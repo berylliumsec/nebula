@@ -26,7 +26,8 @@ test("assistant upgrade archives a released supervisor note on production LAN Co
       name: "Goal archive fixture", provider_type: "vllm", endpoint: `${model.origin}/v1`,
       enabled: true, is_local: true, model_allowlist: ["security-model"],
       privacy: {local_only: true, residency: [], permits_sensitive_data: false},
-      metadata: {default_model: "security-model"},
+      // Room for a whole goal turn; the fallback window cannot start one.
+      metadata: {default_model: "security-model", model_descriptors: [{id: "security-model", context_window: 100_000, max_output_tokens: 2_000}]},
     });
     expect(providerResponse.ok(), await providerResponse.text()).toBe(true);
     const provider = await providerResponse.json() as {id: string; revision: number};
@@ -43,6 +44,8 @@ test("assistant upgrade archives a released supervisor note on production LAN Co
     const goalPath = `chat/sessions/${session.id}/goal`;
     const original = "Use the first fixture value.";
     const replacement = "Use the second fixture value.";
+    const once = "Check the header first.";
+    const later = "Report the result.";
     const first = await coreMutation(api, "post", `${goalPath}/notes`, {
       text: original, release_condition: {kind: "until_note_superseded"},
     });
@@ -71,10 +74,18 @@ test("assistant upgrade archives a released supervisor note on production LAN Co
     await expect(panel.getByText(original)).toBeVisible();
     await expect(panel.getByText("Archived supervisor notes", {exact: false})).toHaveCount(0);
 
-    await panel.getByRole("button", {name: "Add note", exact: true}).click();
-    await panel.getByRole("textbox", {name: "Supervisor note"}).fill(replacement);
-    await panel.getByRole("button", {name: "Add note", exact: true}).last().click();
+    const addNote = async (text: string, everyTurn = false) => {
+      await panel.getByRole("button", {name: "Add note", exact: true}).click();
+      await panel.getByRole("textbox", {name: "Supervisor note"}).fill(text);
+      const keep = panel.getByRole("checkbox", {name: /Keep for every turn/});
+      await expect(keep).not.toBeChecked();
+      if (everyTurn) await keep.check();
+      await panel.getByRole("button", {name: "Add note", exact: true}).last().click();
+    };
+    await addNote(once);
     await expect(panel.getByText("Supervisor notes · 2", {exact: true})).toBeVisible();
+    await addNote(replacement, true);
+    await expect(panel.getByText("Supervisor notes · 3", {exact: true})).toBeVisible();
     await panel.getByRole("button", {name: "Start", exact: true}).click();
 
     await expect.poll(async () => {
@@ -84,16 +95,28 @@ test("assistant upgrade archives a released supervisor note on production LAN Co
         active: saved.supervisor_notes.map(note => note.text),
         archiveIds: saved.metadata.pruned_supervisor_notes?.map(note => note.id),
       };
-    }, {timeout: 45_000}).toEqual({active: [replacement], archiveIds: [retiredId]});
+    }, {timeout: 45_000}).toMatchObject({active: expect.arrayContaining([replacement]), archiveIds: expect.arrayContaining([retiredId])});
 
-    await expect(panel.getByText("Archived supervisor notes · 1", {exact: true})).toBeVisible({timeout: 20_000});
+    // The one-step goal's turn heard the one-off note and completed; the next
+    // note finds it archived, and the standing note stays.
+    await expect.poll(async () => {
+      const goal = await (await api.get(goalPath)).json() as {status: string; linked_turn_ids: string[]};
+      return {status: goal.status, turns: goal.linked_turn_ids.length};
+    }, {timeout: 45_000}).toEqual({status: "paused", turns: 1});
     await page.reload();
     await showGoal();
-    const archive = panel.locator("details").filter({has: page.getByText("Archived supervisor notes · 1", {exact: true})});
+    await addNote(later);
+    // The count was already 2, so wait for the saved list.
+    await expect.poll(async () => (await (await api.get(goalPath)).json() as {supervisor_notes: Array<{text: string}>})
+      .supervisor_notes.map(note => note.text)).toEqual([replacement, later]);
+    await page.reload();
+    await showGoal();
+    const archive = panel.locator("details").filter({has: page.getByText("Archived supervisor notes · 2", {exact: true})});
     await expect(archive.getByText(original)).toBeHidden();
     await archive.locator("summary").focus();
     await archive.locator("summary").press("Enter");
     await expect(archive.getByText(original)).toBeVisible();
+    await expect(archive.getByText(once)).toBeVisible();
     await expect(archive.getByRole("button", {name: "Remove note"})).toHaveCount(0);
     expect((await new AxeBuilder({page}).include(".chat-goal-notes").analyze()).violations).toEqual([]);
     console.log(`Supervisor note archive: ${core.origin}, production build ${entry}, ${testInfo.project.name}`);

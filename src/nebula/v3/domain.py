@@ -4008,7 +4008,7 @@ GOAL_SUPERVISOR_NOTE_RESERVE = 2
 may use, so a list filled by ordinary guidance cannot stop a verdict from
 reaching the goal."""
 GOAL_PRUNED_NOTE_ARCHIVE_LIMIT = 50
-"""Retired notes a goal keeps in ``metadata.pruned_supervisor_notes``."""
+"""Retired and delivered notes a goal keeps in ``metadata.pruned_supervisor_notes``."""
 GOAL_SUPERVISOR_NOTE_CHARACTERS = 4_000
 GOAL_GUIDANCE_CHANGE_LIMIT = 20
 """Recent guidance changes a goal keeps for delivery into its running turn."""
@@ -4021,6 +4021,13 @@ class GoalSupervisorNote(BaseModel):
     text: str = Field(min_length=1, max_length=GOAL_SUPERVISOR_NOTE_CHARACTERS)
     author: str = Field(default="operator", min_length=1, max_length=200)
     created_at: datetime = Field(default_factory=utc_now)
+    # A standing note is delivered with every turn until it is removed or its
+    # release condition holds. A one-off note is archived once the turn that
+    # heard it completes. Notes saved before this field existed are standing:
+    # Core cannot tell which of them were meant to last.
+    standing: bool = True
+    # The latest turn given this note's whole text.
+    delivered_turn_id: str | None = Field(default=None, max_length=200)
 
 
 class GoalGuidanceChange(BaseModel):

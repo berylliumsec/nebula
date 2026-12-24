@@ -3906,6 +3906,7 @@ function mapGoalNotes(value: unknown): GoalSupervisorNote[] {
         text: note.text,
         author: typeof note.author === "string" ? note.author : "operator",
         createdAt: typeof note.created_at === "string" ? note.created_at : "",
+        standing: note.standing !== false,
       }]
       : [];
   });
@@ -10861,12 +10862,12 @@ export class ApiClient {
     ).then(mapChatGoal);
   }
 
-  /** Add a supervisor note; a running goal turn hears it mid-turn. */
-  addChatGoalNote(sessionId: string, text: string): Promise<GoalNoteResult> {
+  /** Add a supervisor note; a running goal turn hears it mid-turn. A standing note reaches every later turn too. */
+  addChatGoalNote(sessionId: string, text: string, standing = false): Promise<GoalNoteResult> {
     return this.request<Record<string, any>>(
       `chat/sessions/${encodeURIComponent(sessionId)}/goal/notes`, {
         method: "POST",
-        body: JSON.stringify({ text }),
+        body: JSON.stringify({ text, standing }),
       },
     ).then(mapGoalNoteResult);
   }

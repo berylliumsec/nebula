@@ -2309,3 +2309,7 @@ async def test_dispatch_starts_the_turn_when_a_note_retires_on_the_way(tmp_path)
         turn.id == turn_id
         for turn in await store.list_session_entities(ChatTurn, session_id)
     )
+    # The turn records the one-off note it was given.
+    [note] = (await goals.get(session_id)).supervisor_notes
+    assert note.text == "Try the second approach."
+    assert note.delivered_turn_id == turn_id

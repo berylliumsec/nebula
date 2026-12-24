@@ -13540,6 +13540,7 @@ class HarnessRuntimeService:
                 )
             raise HarnessStateError("goal must be running before a harness turn")
         goal_skills = []
+        goal_notes_heard: set[str] = set()
         if goal is not None:
             if goal.step_budget is not None and goal.current_step >= goal.step_budget:
                 raise HarnessStateError("goal step budget is exhausted")
@@ -13574,7 +13575,7 @@ class HarnessRuntimeService:
                 else None,
             }
             from .butler_note_release import retire_released_notes
-            from .chat_goal_addenda import notes_progress
+            from .chat_goal_addenda import notes_progress, progress_notes
 
             # Supervisor notes change while the goal runs, so they ride with
             # the turn's progress, not the standing context. A note whose
@@ -13585,6 +13586,7 @@ class HarnessRuntimeService:
             supervisor_notes = notes_progress(goal)
             if supervisor_notes is not None:
                 goal_progress["supervisor_notes"] = supervisor_notes
+            goal_notes_heard = {note.id for note in progress_notes(goal)}
             standing_context += (
                 "\n\nCore-owned Nebula goal (separate from any native harness goal):\n"
                 + json.dumps(goal_context, ensure_ascii=False)
@@ -13847,6 +13849,7 @@ class HarnessRuntimeService:
             engagement_id, chat.id, include_replaced=True
         )
         # The turn is rewritten on every step; its MCP snapshots are not.
+        from .chat_goal_addenda import mark_notes_delivered
         from .chat_snapshot_parts import (
             HARNESS_REQUEST_SNAPSHOT_PART_KEYS,
             split_request_snapshot,
@@ -13907,6 +13910,9 @@ class HarnessRuntimeService:
                             "execution_claim_id": chat_turn.id,
                             "execution_claimed_at": utc_now(),
                             "active_since": goal.active_since or utc_now(),
+                            **mark_notes_delivered(
+                                goal, goal_notes_heard, chat_turn.id
+                            ),
                         },
                         expected_revision=goal.revision,
                     )

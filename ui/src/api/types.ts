@@ -2155,6 +2155,8 @@ export interface GoalSupervisorNote {
   text: string;
   author: string;
   createdAt: string;
+  /** Delivered with every turn; a one-off note is archived once a turn that heard it completes. */
+  standing?: boolean;
 }
 
 /**
