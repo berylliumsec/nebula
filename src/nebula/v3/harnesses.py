@@ -81,10 +81,11 @@ from collections.abc import (
     Awaitable,
     Callable,
     Coroutine,
+    Iterator,
     Mapping,
     Sequence,
 )
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -109,6 +110,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .work_priority import is_high
 from .project_hold_gate import active_hold, held_detail, is_held
+from .project_instructions import (
+    ProjectInstructionsError,
+    load_project_instructions,
+    project_instructions_text,
+)
 from .recovery_markers import (
     GOAL_PROVIDER_RETRY,
     GOAL_RUNTIME_STOP_CONTINUES,
@@ -9514,6 +9520,28 @@ class GrokAcpAdapter(HarnessAdapter):
             raise error
 
 
+# Linux refuses to start a process with one argument over 128 KiB, and the SDK
+# passes a string system prompt as one argument.
+_CLAUDE_PROMPT_ARGUMENT_BYTES = 100_000
+
+
+@contextmanager
+def _claude_system_prompt(text: str) -> Iterator[str | dict[str, str]]:
+    """The SDK's system prompt value; a large one goes through a private file.
+
+    The CLI reads the file before it answers connect(), so it can be removed
+    once connect() returns.
+    """
+
+    if len(text.encode("utf-8")) <= _CLAUDE_PROMPT_ARGUMENT_BYTES:
+        yield text
+        return
+    with tempfile.TemporaryDirectory(prefix="nebula-claude-prompt-") as folder:
+        path = Path(folder) / "system-prompt.txt"
+        path.write_text(text, encoding="utf-8")
+        yield {"type": "file", "path": str(path)}
+
+
 class ClaudeAgentSdkAdapter(HarnessAdapter):
     kind = HarnessKind.CLAUDE_AGENT_SDK
 
@@ -9945,12 +9973,19 @@ class ClaudeAgentSdkAdapter(HarnessAdapter):
                 sys.stderr.write(line + "\n")
 
             options_kwargs["stderr"] = keep_resume_stderr
-        options = sdk.ClaudeAgentOptions(
-            **{key: value for key, value in options_kwargs.items() if value is not None}
-        )
-        client = sdk.ClaudeSDKClient(options=options)
         try:
-            await client.connect()
+            with _claude_system_prompt(options_kwargs["system_prompt"]) as prompt:
+                options_kwargs["system_prompt"] = prompt
+                client = sdk.ClaudeSDKClient(
+                    options=sdk.ClaudeAgentOptions(
+                        **{
+                            key: value
+                            for key, value in options_kwargs.items()
+                            if value is not None
+                        }
+                    )
+                )
+                await client.connect()
         except Exception as exc:
             if request.session.external_session_id and any(
                 CLAUDE_NO_CONVERSATION in text for text in (*resume_stderr, str(exc))
@@ -12864,6 +12899,23 @@ class HarnessRuntimeService:
         from .environments import resolve_ssh_environments
 
         workspace = await resolve_workspace(self.workspace_resolver, engagement_id)
+        # Claude starts without project settings, so it never reads AGENTS.md
+        # itself. Codex and Grok keep their own handling: adding it there too
+        # would send it twice.
+        project_instructions = None
+        if (
+            profile.kind == HarnessKind.CLAUDE_AGENT_SDK
+            and butler_recovery_case_id is None
+            and not (saved_chat and saved_chat.metadata.get("side_chat") is True)
+        ):
+            try:
+                project_instructions = await asyncio.to_thread(
+                    load_project_instructions, workspace
+                )
+            except (ProjectInstructionsError, OSError) as exc:
+                raise HarnessConfigurationError(
+                    f"AGENTS.md could not be used: {exc}"
+                ) from exc
         browser_ids = {
             item.get("source_id")
             for item in context_attachments or []
@@ -13575,6 +13627,7 @@ class HarnessRuntimeService:
             if control_assistant
             else (await decision_snapshot(self.store, chat.id, engagement_id))
         )
+        standing_context += project_instructions_text(project_instructions)
         standing_context += decision_instructions(operator_decisions)
         runtime_context = runtime_context or ""
         from .chat_goals import ChatGoalService
@@ -13788,6 +13841,11 @@ class HarnessRuntimeService:
             max_artifact_queries=max_artifact_queries,
             request_snapshot={
                 "standing_instructions_sha256": standing_instructions["sha256"],
+                "project_instructions": (
+                    project_instructions.receipt()
+                    if project_instructions is not None
+                    else None
+                ),
                 "operator_decisions": operator_decisions,
                 "runtime": "harness",
                 "hook_snapshots": [

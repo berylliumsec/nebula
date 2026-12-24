@@ -54,5 +54,10 @@ instruction precedence.
   an `AGENTS.md` in the workspace or a parent folder (a sub-project sharing its
   program's rules); any other target refuses the turn with an explicit error. Each turn records the file's
   path, SHA-256, size and truncation in its request snapshot.
-- Harness sessions keep their runtime-native handling: the harness starts in the
-  project workspace and reads `AGENTS.md` itself.
+- Claude harness chats get the same text in their standing instructions, and each turn
+  records the same file details. Nebula starts Claude without project settings, so it
+  never reads the file itself. An edit applies from the next turn, which continues on a
+  fresh native session with the saved conversation as handoff context. Side chats and
+  Butler recovery cases leave the file out.
+- Codex and Grok keep their runtime-native handling: Nebula does not add `AGENTS.md` for
+  them, which would send it twice when they start in the project workspace.
