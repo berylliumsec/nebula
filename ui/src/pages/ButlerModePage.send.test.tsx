@@ -354,7 +354,7 @@ async function answeringThread() {
 it("queues a reply in Core while Butler is still answering the thread", async () => {
   const composer = await answeringThread();
   // Nothing typed: the only action is Stop.
-  expect(screen.getByRole("button", { name: "Stop response" })).toBeVisible();
+  expect(await screen.findByRole("button", { name: "Stop response" })).toBeVisible();
   await userEvent.type(composer, "Also check the parser goal{Enter}");
 
   await waitFor(() => expect(queueWrites).toHaveLength(1));
