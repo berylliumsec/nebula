@@ -2273,6 +2273,7 @@
         "ui/src/components/BrowserAutomationWorker.tsx::getSecurityBrowserWorkspace",
         "ui/src/components/BrowserAutomationWorker.tsx::recordSecurityBrowserRepeaterResult",
         "ui/src/components/BrowserAutomationWorker.tsx::recordSecurityBrowserSiteNode",
+        "ui/src/components/BrowserAutomationWorker.tsx::request::\"POST\" `engagements/${encodeURIComponent(projectId)}/browser-navigation-check`",
         "ui/src/components/BrowserAutomationWorker.tsx::transitionSecurityBrowserCrawl",
         "ui/src/components/BrowserAutomationWorker.tsx::transitionSecurityBrowserRepeaterTab",
         "ui/src/components/BrowserAutomationWorker.tsx::uploadEvidence",
@@ -4308,12 +4309,16 @@
       "count": 1
     },
     {
+      "key": "ui/src/components/BrowserAutomationWorker.tsx::request::\"POST\" `engagements/${encodeURIComponent(projectId)}/browser-navigation-check`",
+      "count": 1
+    },
+    {
       "key": "ui/src/components/BrowserAutomationWorker.tsx::transitionSecurityBrowserCrawl",
-      "count": 5
+      "count": 7
     },
     {
       "key": "ui/src/components/BrowserAutomationWorker.tsx::transitionSecurityBrowserRepeaterTab",
-      "count": 3
+      "count": 4
     },
     {
       "key": "ui/src/components/BrowserAutomationWorker.tsx::uploadEvidence",
