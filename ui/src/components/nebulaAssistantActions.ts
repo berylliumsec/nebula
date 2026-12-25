@@ -587,6 +587,14 @@ function labelHasToken(label: string, token: string): boolean {
   return label.split(" ").some((word) => word === token || word === `${token}s` || word === `${token}es`);
 }
 
+/** A hyphenated alias word such as "built-in" counts only when the prompt says all of it. */
+function aliasHasToken(alias: string, token: string, text: string): boolean {
+  return alias.toLowerCase().split(/[^a-z0-9-]+/).some((word) => {
+    const whole = normalized(word);
+    return whole === token || (whole.split(" ").includes(token) && ` ${text} `.includes(` ${whole} `));
+  });
+}
+
 const NAVIGATION_WORDS = new Set([
   "a", "about", "all", "an", "and", "are", "bring", "can", "control", "controls",
   "do", "everything", "find", "for", "go", "i", "in", "is", "it", "list", "lists", "locate", "me", "my", "of",
@@ -614,15 +622,15 @@ export function isSettingNavigationRequest(prompt: string): boolean {
 /** Rank the bounded settings catalog locally so a navigation request never waits on a model. */
 export function settingNavigationCandidates(prompt: string): SettingCatalogEntry[] {
   if (!isSettingNavigationRequest(prompt)) return [];
-  const tokens = [...new Set(normalized(prompt).split(" ").filter((word) => word.length > 2 && !NAVIGATION_WORDS.has(word)))];
+  const text = normalized(prompt);
+  const tokens = [...new Set(text.split(" ").filter((word) => word.length > 2 && !NAVIGATION_WORDS.has(word)))];
   if (!tokens.length) return [];
   const scored = settingCatalog.map((entry) => {
     const label = normalized(entry.label);
-    const aliases = entry.keywords.map(normalized);
     const description = normalized(entry.description);
     const score = tokens.reduce((total, token) => {
       if (labelHasToken(label, token)) return total + 5;
-      if (aliases.some((alias) => alias.split(" ").includes(token))) return total + 3;
+      if (entry.keywords.some((alias) => aliasHasToken(alias, token, text))) return total + 3;
       if (description.split(" ").includes(token)) return total + 1;
       return total;
     }, 0);

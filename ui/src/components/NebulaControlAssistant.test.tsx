@@ -417,7 +417,8 @@ describe("NebulaControlAssistant", () => {
     document.getSelection()?.removeAllRanges();
     document.getSelection()?.addRange(range);
     fireEvent.pointerUp(answer);
-    await user.click(screen.getByRole("button", { name: "Add context to chat" }));
+    await user.click(screen.getByRole("button", { name: "Add to Butler…" }));
+    await user.click(screen.getByRole("button", { name: "Add" }));
     expect(screen.getByRole("region", { name: "Butler context pack" })).toHaveTextContent("1 selected context item for Butler");
     await user.type(composer, "Use that detail.{enter}");
     await waitFor(() => expect(streamChat).toHaveBeenCalledTimes(2));

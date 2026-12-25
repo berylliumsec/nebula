@@ -148,7 +148,7 @@ class Connection(HarnessConnection):
     async def run_turn(self, prompt, *, model, **options):
         yield HarnessEvent(type="started", external_session_id=self.external_session_id)
         if "ask fixture question" in prompt:
-            _identity, answer = await self.request.interaction_handler(
+            interaction_id, answer = await self.request.interaction_handler(
                 HarnessInteractionRequest(
                     vendor_request_id=str(uuid4()),
                     kind=HarnessInteractionKind.USER_INPUT,
@@ -161,6 +161,16 @@ class Connection(HarnessConnection):
                         }
                     ],
                 )
+            )
+            # Adapters announce the question on the turn's stream, which is
+            # all a plain terminal reads while it is attached.
+            yield HarnessEvent(
+                type="interaction",
+                item_id=interaction_id,
+                item_kind="tool",
+                item_status="waiting_input",
+                title="Input required",
+                payload={"interaction_id": interaction_id, "kind": "user_input"},
             )
             await answer
         if "request fixture approval" in prompt:

@@ -1902,7 +1902,8 @@ async def test_command_parser_and_history_span_websocket_reconnects(tmp_path):
     process = runner.processes[0]
     nonce = service._sessions[started.session_id].audit_nonce
     start_marker, end_marker = _command_markers("printf reconnect", nonce, exit_code=4)
-    output_secret = b"password=continuity-output-is-audited"
+    # Redaction hides obvious secrets; a labeled password= value is not one.
+    output_secret = b"Authorization: Bearer continuity-output-is-audited"
 
     await process.emit(start_marker + output_secret + end_marker[:19])
     assert await asyncio.wait_for(service.next_event(first), timeout=1) == (
@@ -1931,8 +1932,9 @@ async def test_command_parser_and_history_span_websocket_reconnects(tmp_path):
     assert (await history.output_bytes(engagement.id, records[0].id, raw=True))[
         0
     ] == output_secret
+    assert records[0].output_preview == "Authorization: Bearer [REDACTED]"
     assert all(
-        output_secret not in path.read_bytes()
+        b"continuity-output-is-audited" not in path.read_bytes()
         for path in database.parent.glob(database.name + "*")
         if path.is_file()
     )

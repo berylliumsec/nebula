@@ -311,10 +311,12 @@ asyncio.run(main())
         # PTY writes can split one redraw across reads, especially on macOS.
         # Wait for the navigation state before taking the complete screen snapshot.
         read("● Running", rendered=True)
-        read("○ Idle", rendered=True)
+        read("Idle neighbor", rendered=True)
         rows = read.screen.display
         assert any("● Running" in row for row in rows)
-        assert any("○ Idle" in row for row in rows)
+        # Only the selected chat carries a state; F3 reads the others.
+        assert any("Idle neighbor" in row for row in rows)
+        assert not any("○ Idle" in row or "? State" in row for row in rows)
         assert any("plan:" in row for row in rows)
         assert max(row.count("long content") for row in rows) >= 9
         assert "Simulate open memory lane" in "\n".join(rows)

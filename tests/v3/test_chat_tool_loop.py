@@ -526,7 +526,11 @@ async def test_goal_exhaustion_after_routing_stops_before_tool_effect(tmp_path):
         expected_revision=prepared.turn.revision,
     )
 
-    with pytest.raises(ChatError, match="before tool execution"):
+    with pytest.raises(
+        ChatError,
+        match="Tool execution stopped because the goal is paused. "
+        "Token budget exhausted during provider response",
+    ):
         (await service.complete(prepared))
 
     assert broker.calls == []
