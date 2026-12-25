@@ -36,7 +36,7 @@ from .domain import (
     ScopePolicy,
     utc_now,
 )
-from .policy import PolicyEffect, PolicyEngine, PolicyRequest
+from .policy import PolicyEffect, PolicyEngine, PolicyRequest, url_path_within
 from .storage import ConflictError, NebulaStore, PayloadFilterValue
 
 
@@ -944,7 +944,6 @@ class BrowserAutomationService:
             parsed.hostname.lower(),
             target_port or (443 if parsed.scheme.lower() == "https" else 80),
         )
-        target_path = parsed.path or "/"
         for allowed in targets:
             candidate = urlsplit(allowed)
             if (
@@ -966,12 +965,8 @@ class BrowserAutomationService:
                 candidate.hostname.lower(),
                 candidate_port or (443 if candidate.scheme.lower() == "https" else 80),
             )
-            candidate_path = candidate.path or "/"
-            candidate_path = candidate_path.rstrip("/") or "/"
-            if origin == candidate_origin and (
-                candidate_path == "/"
-                or target_path == candidate_path
-                or target_path.startswith(f"{candidate_path}/")
+            if origin == candidate_origin and url_path_within(
+                parsed.path, candidate.path
             ):
                 return True
         return False
