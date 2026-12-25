@@ -443,6 +443,7 @@ from .chat_subagents import (
     core_resumes_interrupted_turn,
     is_subagent_session,
     recoverable_after_core_restart,
+    restart_recovery_pending,
     subagent_child_components,
     subagent_components,
     subagent_limit,
@@ -1353,6 +1354,30 @@ _FORK_PRIVATE_METADATA_KEYS = frozenset(
 )
 
 
+def _required_tool_names(
+    *,
+    subagent_child: bool,
+    subagents: bool,
+    skill_resources: bool,
+    goal: bool,
+    plan: bool,
+) -> frozenset[str]:
+    """Tools a turn keeps when its ``allowed_tool_names`` restrict the rest."""
+
+    names: frozenset[str] = frozenset()
+    if subagent_child:
+        names |= {"message_parent", "read_parent_messages"}
+    if subagents:
+        names |= SUBAGENT_TOOL_NAMES
+    if skill_resources:
+        names |= {"skill.read_resource"}
+    if goal:
+        names |= REPORT_TOOL_NAMES | GOAL_TOOL_NAMES
+    if plan:
+        names |= {"plan.submit"}
+    return names
+
+
 def _unresumed_goal_turn_reason(goal: ChatGoal) -> str | None:
     """Why restart recovery will never resume a turn of this goal, if it won't.
 
@@ -1376,6 +1401,53 @@ def _unresumed_goal_turn_reason(goal: ChatGoal) -> str | None:
     ):
         return "Core did not resume this interrupted response because its goal's time budget is spent."
     return None
+
+
+def _with_carried_ids(ids: list[str], carried: Any) -> list[str]:
+    """``ids`` followed by the recorded IDs it lacks."""
+
+    recorded = carried if isinstance(carried, list) else []
+    return list(dict.fromkeys([*ids, *(i for i in recorded if isinstance(i, str))]))
+
+
+def _core_will_resume(turn: ChatTurn, goal: ChatGoal | None) -> bool:
+    """Whether this recovery pass is about to resume an interrupted turn.
+
+    False leaves the turn to the operator, or to be settled with its goal.
+    """
+
+    if not restart_recovery_pending(turn) or turn.request_snapshot.get(
+        OPERATOR_RECOVERY_STOP
+    ):
+        return False
+    return goal is None or (
+        goal.status == ChatGoalStatus.PAUSED
+        and not goal.metadata.get(OPERATOR_RECOVERY_PAUSE)
+        and _unresumed_goal_turn_reason(goal) is None
+    )
+
+
+def _paused_for_unstarted_resume(turn: ChatTurn, goal: ChatGoal) -> bool:
+    """Whether only an earlier interruption of this turn still pauses its goal.
+
+    Automatic recovery activates the turn before it resumes the goal. A stop
+    between the two finds the goal paused, but by that interruption: any pause
+    since would be newer than the activation or carry its owner's mark.
+    """
+
+    recovery = turn.request_snapshot.get("recovery")
+    if (
+        turn.status != ChatTurnStatus.ROUTING
+        or goal.status != ChatGoalStatus.PAUSED
+        or goal.paused_at is None
+        or goal.metadata.get(OPERATOR_RECOVERY_PAUSE)
+        or goal.metadata.get(HOLD_MARKER) is not None
+        or not isinstance(recovery, dict)
+        or not recovery.get("auto_resume_attempted_at")
+        or not isinstance(recovery.get("resumed_at"), str)
+    ):
+        return False
+    return goal.paused_at <= datetime.fromisoformat(recovery["resumed_at"])
 
 
 def butler_focus_project(session: ChatSession | None) -> str | None:
@@ -3888,6 +3960,8 @@ class ChatService:
         # Settled turns (id -> revision) already found to hold no callback
         # step left to close, so the periodic pass does not reread them.
         self._settled_callback_scans: dict[str, int] = {}
+        # Interrupted turns a recovery pass of this Core is resuming now.
+        self._recovering_turns: set[str] = set()
         # Running goals seen idle by the previous recovery pass (goal id ->
         # what was observed); a goal is acted on only when a second pass sees
         # the same idle state, so a continuation being prepared wins.
@@ -4919,6 +4993,18 @@ class ChatService:
     ) -> bool:
         """Reconcile and resume one turn the previous Core stopped; True if it resumed."""
 
+        if saved.id in self._recovering_turns:
+            # Another pass is already resuming it.
+            return False
+        self._recovering_turns.add(saved.id)
+        try:
+            return await self._resume_stopped_turn_once(saved, goals)
+        finally:
+            self._recovering_turns.discard(saved.id)
+
+    async def _resume_stopped_turn_once(
+        self, saved: ChatTurn, goals: ChatGoalService
+    ) -> bool:
         if (
             saved.backend != ChatBackend.PROVIDER
             or saved.status != ChatTurnStatus.INTERRUPTED
@@ -4953,13 +5039,17 @@ class ChatService:
         # A result may have reached the ledger after shutdown parked
         # this turn. Adopt it first, then turn any remaining uncertainty
         # into provider-visible history without replaying the effect.
-        pending = await self._auto_reconcile_restart_uncertainty(pending.id)
-        if not recoverable_after_core_restart(pending):
-            return False
-        recovery = pending.request_snapshot["recovery"]
         goal = (
             (await self.store.get(ChatGoal, saved.goal_id)) if saved.goal_id else None
         )
+        pending = await self._auto_reconcile_restart_uncertainty(
+            pending.id, retry_pending=_core_will_resume(pending, goal)
+        )
+        if not recoverable_after_core_restart(pending):
+            return False
+        recovery = pending.request_snapshot["recovery"]
+        if goal is not None:
+            goal = await self.store.get(ChatGoal, goal.id)
         if pending.request_snapshot.get(OPERATOR_RECOVERY_STOP) or (
             goal is not None and goal.metadata.get(OPERATOR_RECOVERY_PAUSE)
         ):
@@ -5217,8 +5307,15 @@ class ChatService:
             (await self.store.get(ChatTurn, turn_id)).session_id
         )
 
-    async def _auto_reconcile_restart_uncertainty(self, turn_id: str) -> ChatTurn:
-        """Materialize unresolved restart effects as non-replayable observations."""
+    async def _auto_reconcile_restart_uncertainty(
+        self, turn_id: str, *, retry_pending: bool = False
+    ) -> ChatTurn:
+        """Materialize unresolved restart effects as non-replayable observations.
+
+        ``retry_pending`` keeps the turn a recovery candidate in the write that
+        settles its effects. Core can stop at any point before the resumed turn
+        activates; a later pass then resumes it from these observations.
+        """
 
         turn = await self.reconcile_recorded_effects(turn_id)
         for _ in range(3):
@@ -5481,6 +5578,7 @@ class ChatService:
                         **recovery,
                         **({"cause": cause} if cause else {}),
                         "required": False,
+                        **({"automatic_retry_pending": True} if retry_pending else {}),
                         "unknown_tool_call_ids": [],
                         "rerunnable_tool_call_ids": [],
                         "unknown_hook_execution_ids": [],
@@ -5594,9 +5692,10 @@ class ChatService:
         # uncertain. A projected step already holds the result committed
         # before the interruption, and a Core read of recorded output or
         # project files changed nothing, so it can simply run again.
+        history = await self._turn_history(turn)
         projected = {
             str(entry["tool_call_id"])
-            for entry in (await self._turn_history(turn))
+            for entry in history
             if entry.get("tool_call_id")
             and entry.get("status") in _PROJECTED_RESULT_STATUSES
         }
@@ -5620,6 +5719,23 @@ class ChatService:
             and execution.status == "running"
             and execution.side_effects != "none"
         ]
+        previous = turn.request_snapshot.get("recovery")
+        if isinstance(previous, dict) and turn.backend == ChatBackend.PROVIDER:
+            # Outcomes an earlier recovery carried forward as unknown still
+            # are. For a hook, or a call without a step in the history, only
+            # that recovery's note says so, and the snapshot below replaces it.
+            recorded = {entry.get("tool_call_id") for entry in history}
+            unknown = [
+                item
+                for item in _with_carried_ids(
+                    unknown, previous.get("auto_continued_unknown_tool_call_ids")
+                )
+                if item in unknown or item not in recorded
+            ]
+            unknown_hooks = _with_carried_ids(
+                unknown_hooks,
+                previous.get("auto_continued_unknown_hook_execution_ids"),
+            )
         rerunnable_hooks = [
             execution.id
             for execution in hook_executions
@@ -5653,7 +5769,10 @@ class ChatService:
         goal = (await self.store.get(ChatGoal, turn.goal_id)) if turn.goal_id else None
         runtime_stop = cause.startswith(PROJECT_RUNTIME_STOPPED)
         preserve_hold = (
-            runtime_stop and goal is not None and goal.status != ChatGoalStatus.RUNNING
+            runtime_stop
+            and goal is not None
+            and goal.status != ChatGoalStatus.RUNNING
+            and not _paused_for_unstarted_resume(turn, goal)
         )
         detail = detail or (
             f"{cause} before this response completed. The existing goal hold "
@@ -8590,134 +8709,17 @@ class ChatService:
                         tool_components = combine_tool_components(
                             tool_components, skill_components
                         )
-                if subagents_enabled:
-                    tool_components = combine_tool_components(
-                        tool_components,
-                        subagent_components(
-                            self.subagents,
-                            engagement_id=engagement_id,
-                            workspace=(
-                                tool_components.workspace
-                                if tool_components is not None
-                                else Path(
-                                    (engagement.workspace_path if engagement else None)
-                                    or "."
-                                ).resolve()
-                            ),
-                            scope=tool_components.scope
-                            if tool_components
-                            else project_scope,
-                        ),
-                    )
-                if child_messaging:
-                    tool_components = combine_tool_components(
-                        tool_components,
-                        subagent_child_components(
-                            self.subagents,
-                            engagement_id=engagement_id,
-                            workspace=(
-                                tool_components.workspace
-                                if tool_components is not None
-                                else Path(
-                                    (engagement.workspace_path if engagement else None)
-                                    or "."
-                                ).resolve()
-                            ),
-                            scope=tool_components.scope
-                            if tool_components
-                            else project_scope,
-                        ),
-                    )
-                if agent_messaging_enabled:
-                    tool_components = combine_tool_components(
-                        tool_components,
-                        agent_message_components(
-                            self.agent_messages,
-                            engagement_id=engagement_id,
-                            workspace=(
-                                tool_components.workspace
-                                if tool_components is not None
-                                else Path(
-                                    (engagement.workspace_path if engagement else None)
-                                    or "."
-                                ).resolve()
-                            ),
-                            scope=tool_components.scope
-                            if tool_components
-                            else project_scope,
-                        ),
-                    )
-                if work_enabled:
-                    tool_components = combine_tool_components(
-                        tool_components,
-                        work_components(
-                            self.work,
-                            engagement_id,
-                            workspace=(
-                                tool_components.workspace
-                                if tool_components is not None
-                                else Path(
-                                    (engagement.workspace_path if engagement else None)
-                                    or "."
-                                ).resolve()
-                            ),
-                            scope=tool_components.scope
-                            if tool_components
-                            else project_scope,
-                        ),
-                    )
-                if work_roster_enabled:
-                    tool_components = combine_tool_components(
-                        tool_components,
-                        work_roster_components(
-                            self.work,
-                            engagement_id,
-                            workspace=(
-                                tool_components.workspace
-                                if tool_components is not None
-                                else Path(
-                                    (engagement.workspace_path if engagement else None)
-                                    or "."
-                                ).resolve()
-                            ),
-                            scope=tool_components.scope
-                            if tool_components
-                            else project_scope,
-                        ),
-                    )
-                if goal is not None:
-                    assert tool_components is not None
-                    tool_components = combine_tool_components(
-                        tool_components,
-                        report_components(
-                            self.store,
-                            engagement_id=goal.engagement_id,
-                            workspace=Path(tool_components.workspace),
-                            scope=tool_components.scope,
-                        ),
-                    )
-                    tool_components = combine_tool_components(
-                        tool_components,
-                        goal_completion_components(
-                            self.store,
-                            engagement_id=goal.engagement_id,
-                            workspace=Path(tool_components.workspace),
-                            scope=tool_components.scope,
-                            include_read=True,
-                        ),
-                    )
-                if tool_components is not None:
-                    # Any turn with tools can outgrow its window, so any can
-                    # keep working notes. They write only this conversation's
-                    # own record and add no runtime digest.
-                    tool_components = combine_tool_components(
-                        tool_components,
-                        notes_components(
-                            self.store,
-                            tool_components.scope,
-                            Path(tool_components.workspace),
-                        ),
-                    )
+                tool_components = await self._with_core_tool_components(
+                    tool_components,
+                    engagement_id=engagement_id,
+                    project_scope=project_scope,
+                    subagents=subagents_enabled,
+                    subagent_child=child_messaging,
+                    agent_messaging=agent_messaging_enabled,
+                    work=work_enabled,
+                    work_roster=work_roster_enabled,
+                    goal=goal is not None,
+                )
                 # Offered whenever the project's knowledge may reach this
                 # model, not per message, so the tool list stays the same from
                 # turn to turn and the provider's prefix cache holds.
@@ -8765,23 +8767,13 @@ class ChatService:
                     tool_components = restrict_tool_components(
                         tool_components,
                         request.allowed_tool_names,
-                        required=(
-                            frozenset({"message_parent", "read_parent_messages"})
-                            if subagent_child
-                            else frozenset()
-                        )
-                        | (SUBAGENT_TOOL_NAMES if subagents_enabled else frozenset())
-                        | (
-                            frozenset({"skill.read_resource"})
-                            if skill_resources_selected
-                            else frozenset()
-                        )
-                        | (
-                            REPORT_TOOL_NAMES | GOAL_TOOL_NAMES
-                            if goal is not None
-                            else frozenset()
-                        )
-                        | frozenset({"plan.submit"}),
+                        required=_required_tool_names(
+                            subagent_child=subagent_child,
+                            subagents=subagents_enabled,
+                            skill_resources=skill_resources_selected,
+                            goal=goal is not None,
+                            plan=True,
+                        ),
                     )
                 except InvalidToolArguments as exc:
                     raise ChatConfigurationError(str(exc)) from exc
@@ -17126,115 +17118,25 @@ class ChatService:
             )
             if skill_components is not None:
                 components = combine_tool_components(components, skill_components)
-            if turn.request_snapshot.get("allow_subagents"):
-                workspace = (
-                    components.workspace
-                    if components is not None
-                    else Path(
-                        (
-                            await self.store.get(Engagement, turn.engagement_id)
-                        ).workspace_path
-                        or "."
-                    ).resolve()
-                )
-                components = combine_tool_components(
-                    components,
-                    subagent_components(
-                        self.subagents,
-                        engagement_id=turn.engagement_id,
-                        workspace=workspace,
-                        scope=components.scope if components else project_scope,
-                    ),
-                )
-            if turn.request_snapshot.get("subagent_child"):
-                components = combine_tool_components(
-                    components,
-                    subagent_child_components(
-                        self.subagents,
-                        engagement_id=turn.engagement_id,
-                        workspace=(
-                            components.workspace
-                            if components is not None
-                            else Path(
-                                (
-                                    await self.store.get(Engagement, turn.engagement_id)
-                                ).workspace_path
-                                or "."
-                            ).resolve()
-                        ),
-                        scope=components.scope if components else project_scope,
-                    ),
-                )
-            if turn.request_snapshot.get("allow_agent_messaging"):
-                components = combine_tool_components(
-                    components,
-                    agent_message_components(
-                        self.agent_messages,
-                        engagement_id=turn.engagement_id,
-                        workspace=(
-                            components.workspace
-                            if components is not None
-                            else Path(
-                                (
-                                    await self.store.get(Engagement, turn.engagement_id)
-                                ).workspace_path
-                                or "."
-                            ).resolve()
-                        ),
-                        scope=components.scope if components else project_scope,
-                    ),
-                )
-            if turn.request_snapshot.get("work_enabled"):
-                components = combine_tool_components(
-                    components,
-                    work_components(
-                        self.work,
-                        turn.engagement_id,
-                        workspace=(
-                            components.workspace
-                            if components is not None
-                            else Path(
-                                (
-                                    await self.store.get(Engagement, turn.engagement_id)
-                                ).workspace_path
-                                or "."
-                            ).resolve()
-                        ),
-                        scope=components.scope if components else project_scope,
-                    ),
-                )
-            if turn.request_snapshot.get("work_roster_enabled"):
-                components = combine_tool_components(
-                    components,
-                    work_roster_components(
-                        self.work,
-                        turn.engagement_id,
-                        workspace=(
-                            components.workspace
-                            if components is not None
-                            else Path(
-                                (
-                                    await self.store.get(Engagement, turn.engagement_id)
-                                ).workspace_path
-                                or "."
-                            ).resolve()
-                        ),
-                        scope=components.scope if components else project_scope,
-                    ),
-                )
+            components = await self._with_core_tool_components(
+                components,
+                engagement_id=turn.engagement_id,
+                project_scope=project_scope,
+                subagents=bool(turn.request_snapshot.get("allow_subagents")),
+                subagent_child=bool(turn.request_snapshot.get("subagent_child")),
+                agent_messaging=bool(
+                    turn.request_snapshot.get("allow_agent_messaging")
+                ),
+                work=bool(turn.request_snapshot.get("work_enabled")),
+                work_roster=bool(turn.request_snapshot.get("work_roster_enabled")),
+                goal=turn.goal_id is not None,
+            )
             if components is not None and turn.request_snapshot.get(
                 "conversation_search"
             ):
                 components = combine_tool_components(
                     components,
                     self._conversation_search_components(components, turn.session_id),
-                )
-            if components is not None:
-                components = combine_tool_components(
-                    components,
-                    notes_components(
-                        self.store, components.scope, Path(components.workspace)
-                    ),
                 )
             if components is not None and turn.request_snapshot.get("knowledge_search"):
                 components = combine_tool_components(
@@ -17257,26 +17159,14 @@ class ChatService:
                 components = restrict_tool_components(
                     components,
                     allowed_names,
-                    required=(
-                        frozenset({"message_parent", "read_parent_messages"})
-                        if turn.request_snapshot.get("subagent_child")
-                        else frozenset()
-                    )
-                    | (
-                        SUBAGENT_TOOL_NAMES
-                        if turn.request_snapshot.get("allow_subagents")
-                        else frozenset()
-                    )
-                    | (
-                        frozenset({"skill.read_resource"})
-                        if skill_snapshots
-                        and any(item.resources for item in skill_snapshots)
-                        else frozenset()
-                    )
-                    | (
-                        frozenset({"plan.submit"})
-                        if turn.request_snapshot.get("plan_behavior") == "advisory"
-                        else frozenset()
+                    required=_required_tool_names(
+                        subagent_child=bool(
+                            turn.request_snapshot.get("subagent_child")
+                        ),
+                        subagents=bool(turn.request_snapshot.get("allow_subagents")),
+                        skill_resources=any(item.resources for item in skill_snapshots),
+                        goal=turn.goal_id is not None,
+                        plan=turn.request_snapshot.get("plan_behavior") == "advisory",
                     ),
                 )
             deferred = catalog_snapshot(turn.request_snapshot).get("deferred")
@@ -18255,55 +18145,64 @@ class ChatService:
         if not note:
             raise ChatConfigurationError("reconciliation requires an operator note")
         execution = await self.store.get(NativeHookExecution, hook_execution_id)
-        if execution.chat_turn_id != turn.id or execution.status != "interrupted":
+        # ``reconciled`` while the turn still lists it: an earlier Core stopped
+        # between the two writes this outcome used to take.
+        if execution.chat_turn_id != turn.id or execution.status not in {
+            "interrupted",
+            "reconciled",
+        }:
             raise ChatHistoryConflict(
                 "hook execution state no longer matches restart recovery"
             )
-        (
-            await self.store.update(
-                NativeHookExecution,
-                execution.id,
-                {
-                    "status": "reconciled",
-                    "reconciliation": {
-                        "schema": "nebula.operator-reconciliation/v1",
-                        "outcome": outcome,
-                        "detail": note,
-                        "verified": False,
-                        "reconciled_by": (await call_async(self.operator_id)),
-                        "reconciled_at": utc_now().isoformat(),
-                    },
-                },
-                expected_revision=execution.revision,
-            )
-        )
+        operator = await call_async(self.operator_id)
         remaining = [item for item in unknown if item != execution.id]
-        return await self.store.update(
-            ChatTurn,
-            turn.id,
-            {
-                "error": (
-                    "Core restarted before this response completed. Hook outcomes "
-                    "were reconciled; review and resume it."
-                    if not remaining
-                    else turn.error
-                ),
-                "request_snapshot": {
-                    **turn.request_snapshot,
-                    "recovery": {
-                        **(recovery or {}),
-                        "unknown_hook_execution_ids": remaining,
-                        "required": bool(
-                            remaining or (recovery or {}).get("unknown_tool_call_ids")
-                        )
-                        if turn.backend == ChatBackend.HARNESS
-                        else (recovery or {}).get("required", True),
-                        "last_reconciled_at": utc_now().isoformat(),
+        # One unit: a hook settled without its turn could never be retried.
+        async with self.store.transaction() as transaction:
+            (
+                await transaction.update(
+                    NativeHookExecution,
+                    execution.id,
+                    {
+                        "status": "reconciled",
+                        "reconciliation": {
+                            "schema": "nebula.operator-reconciliation/v1",
+                            "outcome": outcome,
+                            "detail": note,
+                            "verified": False,
+                            "reconciled_by": operator,
+                            "reconciled_at": utc_now().isoformat(),
+                        },
+                    },
+                    expected_revision=execution.revision,
+                )
+            )
+            return await transaction.update(
+                ChatTurn,
+                turn.id,
+                {
+                    "error": (
+                        "Core restarted before this response completed. Hook outcomes "
+                        "were reconciled; review and resume it."
+                        if not remaining
+                        else turn.error
+                    ),
+                    "request_snapshot": {
+                        **turn.request_snapshot,
+                        "recovery": {
+                            **(recovery or {}),
+                            "unknown_hook_execution_ids": remaining,
+                            "required": bool(
+                                remaining
+                                or (recovery or {}).get("unknown_tool_call_ids")
+                            )
+                            if turn.backend == ChatBackend.HARNESS
+                            else (recovery or {}).get("required", True),
+                            "last_reconciled_at": utc_now().isoformat(),
+                        },
                     },
                 },
-            },
-            expected_revision=turn.revision,
-        )
+                expected_revision=turn.revision,
+            )
 
     async def _arm_goal_provider_retry(self, turn_id: str) -> bool:
         """Keep a goal running after a transient provider failure.
@@ -20712,6 +20611,96 @@ class ChatService:
             return None
         return DenseEncoder(
             encode=encode, model=index.status.model, cache=self._conversation_vectors
+        )
+
+    async def _with_core_tool_components(
+        self,
+        components: RuntimeToolComponents | AutomationToolComponents | None,
+        *,
+        engagement_id: str,
+        project_scope: ScopePolicy | None,
+        subagents: bool,
+        subagent_child: bool,
+        agent_messaging: bool,
+        work: bool,
+        work_roster: bool,
+        goal: bool,
+    ) -> RuntimeToolComponents | None:
+        """Add the Core-owned tool families a turn selected.
+
+        A new turn and a resumed one share this, so a paused turn comes back
+        with the tools it started with.
+        """
+
+        workspace: Path | None = None
+        if components is None and (
+            subagents or subagent_child or agent_messaging or work or work_roster
+        ):
+            engagement = await self.store.get(Engagement, engagement_id)
+            workspace = Path(engagement.workspace_path or ".").resolve()
+
+        def place() -> dict[str, Any]:
+            if components is None:
+                return {"workspace": workspace, "scope": project_scope}
+            return {"workspace": components.workspace, "scope": components.scope}
+
+        if subagents:
+            components = combine_tool_components(
+                components,
+                subagent_components(
+                    self.subagents, engagement_id=engagement_id, **place()
+                ),
+            )
+        if subagent_child:
+            components = combine_tool_components(
+                components,
+                subagent_child_components(
+                    self.subagents, engagement_id=engagement_id, **place()
+                ),
+            )
+        if agent_messaging:
+            components = combine_tool_components(
+                components,
+                agent_message_components(
+                    self.agent_messages, engagement_id=engagement_id, **place()
+                ),
+            )
+        if work:
+            components = combine_tool_components(
+                components, work_components(self.work, engagement_id, **place())
+            )
+        if work_roster:
+            components = combine_tool_components(
+                components, work_roster_components(self.work, engagement_id, **place())
+            )
+        if components is None:
+            return None
+        if goal:
+            components = combine_tool_components(
+                components,
+                report_components(
+                    self.store,
+                    engagement_id=engagement_id,
+                    workspace=Path(components.workspace),
+                    scope=components.scope,
+                ),
+            )
+            components = combine_tool_components(
+                components,
+                goal_completion_components(
+                    self.store,
+                    engagement_id=engagement_id,
+                    workspace=Path(components.workspace),
+                    scope=components.scope,
+                    include_read=True,
+                ),
+            )
+        # Any turn with tools can outgrow its window, so any can keep working
+        # notes. They write only this conversation's own record and add no
+        # runtime digest.
+        return combine_tool_components(
+            components,
+            notes_components(self.store, components.scope, Path(components.workspace)),
         )
 
     def _knowledge_search_components(

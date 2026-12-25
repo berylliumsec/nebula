@@ -892,7 +892,12 @@ def recoverable_after_core_restart(turn: ChatTurn) -> bool:
     if turn.status != ChatTurnStatus.INTERRUPTED:
         return False
     recovery = turn.request_snapshot.get("recovery")
-    if not isinstance(recovery, dict) or recovery.get("auto_resume_attempted_at"):
+    if not isinstance(recovery, dict) or (
+        # An attempt that never activated the turn: Core stopped during it. The
+        # turn reached no provider, so its pending retry still stands.
+        recovery.get("auto_resume_attempted_at")
+        and not recovery.get("automatic_retry_pending")
+    ):
         return False
     if recovery.get("cause") not in _CORE_RESUMED_CAUSES and not (
         recovery.get("cause") is None

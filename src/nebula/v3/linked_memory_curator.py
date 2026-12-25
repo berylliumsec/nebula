@@ -46,7 +46,13 @@ from .domain import (
     ProviderProfile,
 )
 from .linked_memory import GoalRun, LinkedMemoryStore
-from .linked_memory_helper import CurationHelper, HelperUnavailable, evades_refusal
+from .linked_memory_helper import (
+    CurationHelper,
+    HelperRequestRejected,
+    HelperUnavailable,
+    evades_refusal,
+    fit_chunk,
+)
 from .linked_memory_rules import (
     CURATOR_VERSION,
     DEFAULT_COMMON_WORDS,
@@ -1130,14 +1136,17 @@ class LinkedMemoryCurator:
                 project_id, self.config.candidate_cards
             )
         ]
-        chunk = {
-            "goal": {
-                "id": goal.id,
-                "objective": goal.objective,
-                "completion_summary": goal.completion_summary,
+        chunk = fit_chunk(
+            {
+                "goal": {
+                    "id": goal.id,
+                    "objective": goal.objective,
+                    "completion_summary": goal.completion_summary,
+                },
+                "entries": entries,
             },
-            "entries": entries,
-        }
+            candidates,
+        )
         try:
             prompt = await self.helper.call(
                 "prepare",
@@ -1147,6 +1156,24 @@ class LinkedMemoryCurator:
                     "budget_chars": budget_chars,
                 },
             )
+        except HelperRequestRejected as error:
+            record_caught_exception(
+                "knowledge",
+                "linked_memory.chunk_rejected",
+                "The curation helper cannot prepare this chunk; it is skipped.",
+                error,
+                stage="prepare",
+            )
+            run, _ = await self.memory.commit_chunk(
+                run,
+                cards=[],
+                links=[],
+                position=position,
+                usage={},
+                model=model,
+                reason="chunk skipped: the helper could not prepare it",
+            )
+            return "next_chunk", run
         except HelperUnavailable as error:
             record_caught_exception(
                 "knowledge",
@@ -1239,6 +1266,15 @@ class LinkedMemoryCurator:
                     "text": response.text,
                 },
             )
+        except HelperRequestRejected as error:
+            record_caught_exception(
+                "knowledge",
+                "linked_memory.answer_rejected",
+                "A curation model's answer could not be verified; it is not used.",
+                error,
+                stage="verify",
+            )
+            verified = {"error": "unverifiable"}
         except HelperUnavailable as error:
             record_caught_exception(
                 "knowledge",
@@ -1247,10 +1283,25 @@ class LinkedMemoryCurator:
                 error,
                 stage="verify",
             )
+            # The answer is lost and the chunk runs again, but the call was paid.
+            with contextlib.suppress(ConflictError):
+                # diagnostic-expected: another writer moved the run; it continues from its latest record.
+                run, _ = await self.memory.commit_chunk(
+                    run,
+                    cards=[],
+                    links=[],
+                    position=run.position,
+                    usage=usage,
+                    model=model,
+                )
             return "wait", await self._set_state(
                 run, "paused", reason="helper unavailable"
             )
-        reason = "model output was not JSON" if verified.get("error") else None
+        reason = {
+            None: None,
+            "invalid_cards": "model output had no list of cards",
+            "unverifiable": "model output could not be verified",
+        }.get(verified.get("error"), "model output was not JSON")
         try:
             run, counts = await self.memory.commit_chunk(
                 run,
