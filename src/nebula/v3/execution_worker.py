@@ -29,7 +29,11 @@ from .runtime_coordination import (
 )
 from .deployment_protocol import BUTLER_HOME_PROJECT
 from .runtime_butler_actions import RemoteButlerActions
-from .runtime_delivery import DurableHttpRunner, RuntimeDelivery
+from .runtime_delivery import (
+    DurableHttpRunner,
+    MAX_INTENT_PAYLOAD_BYTES,
+    RuntimeDelivery,
+)
 from .runtime_host_services import host_service_client
 from .runtime_ipc import (
     RuntimeIpcError,
@@ -693,7 +697,8 @@ class ProjectExecution:
                         RuntimeVault(
                             Path(self.context.bootstrap.data_root)
                             / "runtime"
-                            / "payloads"
+                            / "payloads",
+                            maximum_bytes=MAX_INTENT_PAYLOAD_BYTES,
                         ),
                     )
                     runner = DurableHttpRunner(

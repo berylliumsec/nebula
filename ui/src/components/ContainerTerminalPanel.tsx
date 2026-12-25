@@ -901,7 +901,7 @@ export function ContainerTerminalPanel({
       });
       if (!approved) return;
       try {
-        await api.closeContainerTerminal(tab.session.sessionId);
+        await api.closeContainerTerminal(engagementId, tab.session.sessionId);
       } catch (reason) {
         void logCaughtDiagnostic("interface.container_terminal_panel.caught_failure_08", "A handled interface operation failed.", reason, "container_terminal_panel");
         setTabs((current) => current.map((item) => item.key === tab.key && item.kind === "live" ? {

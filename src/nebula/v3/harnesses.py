@@ -1345,6 +1345,33 @@ def _planned_grok_gateway_permission(
     return isinstance(target, str) and target in offered_names
 
 
+# Everything Grok's ``use_tool`` wrapper takes. Its ``file`` form names the tool
+# only inside a file, so it is left to the operator.
+_GROK_WRAPPER_KEYS = frozenset(
+    {"tool_name", "tool_input", "tool_input_file", "variant"}
+)
+
+
+def _grok_gateway_target(request: HarnessPermissionRequest) -> str | None:
+    """The Nebula tool a Grok request calls through ``use_tool``, if it is one.
+
+    A native tool's arguments are written by the model, which could add a
+    ``tool_name`` to a shell command. Any other argument (``command``, a path,
+    a URL) therefore means this is not the wrapper.
+    """
+
+    raw_input = request.arguments.get("rawInput")
+    if (
+        request.category != "permission"
+        or request.vendor_name != "session/request_permission"
+        or not isinstance(raw_input, dict)
+        or not raw_input.keys() <= _GROK_WRAPPER_KEYS
+    ):
+        return None
+    target = raw_input.get("tool_name")
+    return target if isinstance(target, str) and target.startswith("nebula__") else None
+
+
 def _harness_developer_instructions(
     session: HarnessSession,
     capabilities: HarnessNativeCapabilities,
@@ -13872,32 +13899,6 @@ class HarnessRuntimeService:
                     reason=settings_rollover_reason,
                 )
             assert session is not None
-            pending_context_message_id = chat.metadata.get("pending_context_message_id")
-            if isinstance(pending_context_message_id, str):
-                pending_context_message = await self.store.get(
-                    ChatMessage, pending_context_message_id
-                )
-                if pending_context_message.session_id != chat.id:
-                    raise HarnessStateError(
-                        "pending chat context belongs to a different conversation"
-                    )
-                runtime_context = (
-                    (runtime_context or "")
-                    + "\n\nNebula-attached conversation context:\n"
-                    + pending_context_message.content
-                )
-                chat = await self.store.update(
-                    ChatSession,
-                    chat.id,
-                    {
-                        "metadata": {
-                            key: value
-                            for key, value in chat.metadata.items()
-                            if key != "pending_context_message_id"
-                        }
-                    },
-                    expected_revision=chat.revision,
-                )
         else:
             if harness_session_id:
                 session = await self._compatible_session(
@@ -14138,6 +14139,22 @@ class HarnessRuntimeService:
             forked_from_session_id = previous_session_id
             session_rollover_reason = "command_runtime_changed"
             oci_components = await self._ensure_oci_components(session)
+        # Marked received with the handoff once the vendor accepts the prompt
+        # (_mark_prompt_context_delivered).
+        attached_context_id = chat.metadata.get("pending_context_message_id")
+        if isinstance(attached_context_id, str):
+            attached_context = await self.store.get(ChatMessage, attached_context_id)
+            if attached_context.session_id != chat.id:
+                raise HarnessStateError(
+                    "pending chat context belongs to a different conversation"
+                )
+            # A handoff that repeats the conversation already carries it.
+            if attached_context.content not in handoff_context:
+                runtime_context = (
+                    (runtime_context or "")
+                    + "\n\nNebula-attached conversation context:\n"
+                    + attached_context.content
+                )
         session = await self._bind_session_provider_subagent(session, subagent_setting)
         session = await self._bind_session_agent_messaging(
             session, allow_agent_messaging
@@ -14495,6 +14512,7 @@ class HarnessRuntimeService:
                     else {}
                 ),
                 "context_handoff": carries_handoff,
+                "attached_context_message_id": attached_context_id,
                 "knowledge_access": knowledge_access,
                 "cloud_knowledge_confirmed": allow_cloud_knowledge,
                 "provider_subagent": subagent_setting,
@@ -14586,11 +14604,12 @@ class HarnessRuntimeService:
                     chat.id, database=transaction.session
                 )
             )
-            if carries_handoff != (
-                (current_chat_row.payload.get("metadata") or {}).get(
-                    "harness_context_handoff_pending"
-                )
-                is True
+            current_metadata = current_chat_row.payload.get("metadata") or {}
+            if (
+                carries_handoff
+                != (current_metadata.get("harness_context_handoff_pending") is True)
+                or current_metadata.get("pending_context_message_id")
+                != attached_context_id
             ):
                 # Another send delivered the saved conversation meanwhile;
                 # this one must not carry the same context a second time.
@@ -14746,9 +14765,27 @@ class HarnessRuntimeService:
 
     async def _mark_prompt_context_delivered(self, turn: HarnessTurn) -> None:
         """The vendor accepted this turn's prompt: record the saved conversation,
-        subagent reports and messages and peer messages it carried as received.
-        Idempotent."""
+        attached execution, subagent reports and messages and peer messages it
+        carried as received. Idempotent."""
 
+        attached_context_id = turn.metadata.get("attached_context_message_id")
+        if attached_context_id and turn.chat_session_id:
+
+            def attached(latest: ChatSession) -> dict[str, Any] | None:
+                if (
+                    latest.metadata.get("pending_context_message_id")
+                    != attached_context_id
+                ):
+                    return None
+                return {
+                    "metadata": {
+                        key: value
+                        for key, value in latest.metadata.items()
+                        if key != "pending_context_message_id"
+                    }
+                }
+
+            await revise_latest(self.store, ChatSession, turn.chat_session_id, attached)
         if turn.metadata.get("context_handoff") is True and turn.chat_session_id:
 
             def handed_over(latest: ChatSession) -> dict[str, Any] | None:
@@ -22913,6 +22950,17 @@ class HarnessRuntimeService:
                     )
                 )
                 return PermissionTicket(None, None, scoped_future)
+        elif await self._grok_gateway_tool_offered(session, turn, request):
+            offered_future: asyncio.Future[HarnessPermissionDecision] = (
+                asyncio.get_running_loop().create_future()
+            )
+            offered_future.set_result(
+                HarnessPermissionDecision(
+                    allowed=True,
+                    reason="Nebula gateway performs the authoritative policy decision",
+                )
+            )
+            return PermissionTicket(None, None, offered_future)
         policy, server, tool, risk, rationale = await self._permission_policy(
             session, request
         )
@@ -23390,6 +23438,38 @@ class HarnessRuntimeService:
         )
         return updated
 
+    async def _grok_gateway_tool_offered(
+        self,
+        session: HarnessSession,
+        turn: HarnessTurn,
+        request: HarnessPermissionRequest,
+    ) -> bool:
+        """Whether Grok asks to call one exact tool Core's gateway offers it.
+
+        The gateway applies Core's own policy when the call arrives, so asking
+        here too would only repeat (or contradict) that decision. Butler
+        sessions keep their narrower list.
+        """
+
+        target = _grok_gateway_target(request)
+        if target is None or session.metadata.get("control_assistant") is True:
+            return False
+        profile = await self.store.get(HarnessProfile, session.harness_profile_id)
+        if profile.kind != HarnessKind.GROK_ACP:
+            return False
+        params: dict[str, Any] = {}
+        while True:
+            catalog = await self._gateway_catalog(session, params, turn=turn)
+            if any(
+                target == f"nebula__{_portable_gateway_tool_name(tool['name'])}"
+                for tool in catalog["tools"]
+            ):
+                return True
+            cursor = catalog.get("nextCursor")
+            if not cursor:
+                return False
+            params = {"cursor": cursor}
+
     async def _permission_policy(
         self, session: HarnessSession, request: HarnessPermissionRequest
     ) -> tuple[
@@ -23503,6 +23583,17 @@ class HarnessRuntimeService:
                         native.subagents,
                     )
                 )
+                if (
+                    profile.kind == HarnessKind.GROK_ACP
+                    and request.category == "permission"
+                ):
+                    # Grok asks for every native tool, its shell and file
+                    # edits included, with this one category.
+                    allowed = (
+                        allowed
+                        or native.shell
+                        or native.workspace_access == HarnessWorkspaceAccess.WRITE
+                    )
                 risk = RiskClass.NETWORK_ACTION
                 capability = "interactive vendor capability"
             return (

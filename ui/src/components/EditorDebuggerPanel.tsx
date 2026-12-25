@@ -352,7 +352,7 @@ export function EditorDebuggerPanel({
   /** Core holds the project for a session until a debugger attaches or it is released. */
   const abandon = async (session: DebugSessionStart) => {
     try {
-      await api.stopDebugSession(session.sessionId, session.websocketTicket);
+      await api.stopDebugSession(engagementId, session.sessionId, session.websocketTicket);
     } catch (caughtError) {
       void logCaughtDiagnostic(
         "interface.code_debugger.release",

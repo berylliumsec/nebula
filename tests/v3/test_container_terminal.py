@@ -1818,7 +1818,7 @@ async def test_container_terminal_websocket_reconnects_to_the_same_process(tmp_p
             f"nebula.ticket.{recovery['session']['websocket_ticket']}",
         ]
         async with client.websocket_connect(
-            session["websocket_path"] + "?after_sequence=0",
+            session["websocket_path"] + "&after_sequence=0",
             subprotocols=reconnect_protocols,
         ) as socket:
             reconnect_ready = await socket.receive_json()

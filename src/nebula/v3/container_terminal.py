@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from time import monotonic
 from typing import AsyncIterator, Callable, Literal
+from urllib.parse import urlencode
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from pydantic import AwareDatetime, Field, field_validator
@@ -441,6 +442,14 @@ class _PublicIpRead:
     address: str | None = None
     observed_at: datetime | None = None
     failure: tuple[str, str, int] | None = None
+
+
+def _websocket_path(project_id: str, session_id: str) -> str:
+    """Where a viewer connects; the API worker routes it by the project."""
+
+    return f"/api/v1/container-terminals/{session_id}/ws?" + urlencode(
+        {"engagement_id": project_id}
+    )
 
 
 def _terminal_container_prefix(project_id: str) -> str:
@@ -1189,7 +1198,7 @@ class ContainerTerminalService:
             created_at=session.created_at,
             websocket_ticket=ticket,
             ticket_expires_at=ticket_expires_at,
-            websocket_path=f"/api/v1/container-terminals/{session.id}/ws",
+            websocket_path=_websocket_path(session.request.engagement_id, session.id),
             reconnect_grace_seconds=max(1, int(self.reconnect_grace_seconds)),
             replay_max_bytes=self.replay_max_bytes,
             # A recovered view owns a new terminal surface. Replaying from zero
@@ -2501,7 +2510,7 @@ class ContainerTerminalService:
             created_at=session.created_at,
             websocket_ticket=session.start_websocket_ticket,
             ticket_expires_at=session.start_ticket_expires_at,
-            websocket_path=f"/api/v1/container-terminals/{session.id}/ws",
+            websocket_path=_websocket_path(session.request.engagement_id, session.id),
             reconnect_grace_seconds=max(1, int(self.reconnect_grace_seconds)),
             replay_max_bytes=self.replay_max_bytes,
             last_sequence=session.next_sequence - 1,

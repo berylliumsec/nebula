@@ -1127,6 +1127,25 @@ async def test_openrouter_discovery_does_not_fall_back_to_public_catalog():
     assert "HTTP 403" in (health.detail or "")
 
 
+@pytest.mark.parametrize("status", [429, 503])
+async def test_openrouter_outage_does_not_judge_the_credential(status):
+    provider = OpenAICompatibleProvider(
+        config_from_catalog(
+            provider_id="openrouter-discovery",
+            flavor=ProviderFlavor.OPENROUTER,
+            api_key_value="test-key",
+        ),
+        transport=httpx.MockTransport(lambda _: httpx.Response(status, json={})),
+    )
+
+    health = await provider.health()
+
+    assert health.healthy is False
+    assert health.credential_verified is None
+    assert "temporarily unavailable" in (health.detail or "")
+    assert f"HTTP {status}" in (health.detail or "")
+
+
 async def test_openrouter_verified_key_does_not_hide_catalog_failure_or_use_public_models():
     observed = []
 

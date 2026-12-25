@@ -231,7 +231,7 @@ describe("EditorDebuggerPanel session", () => {
     await act(async () => started(session));
     await settle();
     expect(transportMocks.instances).toHaveLength(0);
-    expect(stopDebugSession).toHaveBeenCalledWith("debug-session-1", "ticket-1");
+    expect(stopDebugSession).toHaveBeenCalledWith("project-1", "debug-session-1", "ticket-1");
     if (how === "stop") expect(button("Restart debugger")).toBeInTheDocument();
   });
 

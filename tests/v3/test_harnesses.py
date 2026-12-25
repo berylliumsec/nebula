@@ -102,9 +102,11 @@ from nebula.v3.harnesses import (
     HarnessConfigurationError,
     HarnessConnection,
     HarnessEvent,
+    HarnessError,
     HarnessHealth,
     HarnessPermissionRequest,
     HarnessInteractionRequest,
+    HarnessUnavailableError,
     HarnessRuntimeService,
     ExternalHarnessSession,
     HarnessSkillInvocation,
@@ -743,7 +745,8 @@ async def test_attached_chat_context_is_handed_to_first_harness_turn(tmp_path):
     assert "What happened?" in harness_turn.prompt
     assert "BEGIN EXECUTION ATTACHMENT" in harness_turn.prompt
     assert "Nebula-attached conversation context:" in harness_turn.prompt
-    assert "pending_context_message_id" not in updated_chat.metadata
+    # Preparing is not delivering: it stays pending until the vendor accepts it.
+    assert updated_chat.metadata["pending_context_message_id"] == context.id
 
 
 async def test_health_reconciles_a_retired_default_model_with_the_advertised_catalog(
@@ -7432,3 +7435,164 @@ async def test_stop_closes_the_chat_turn_of_an_already_ended_harness_turn(tmp_pa
     assert (
         await store.get(HarnessTurn, turn.id)
     ).status == HarnessTurnStatus.INTERRUPTED
+
+
+def _grok_request(identity, raw_input):
+    return HarnessPermissionRequest(
+        vendor_request_id=identity,
+        category="permission",
+        vendor_name="session/request_permission",
+        tool_name="use_tool",
+        arguments={"rawInput": raw_input},
+    )
+
+
+async def _grok_turn(tmp_path, native, *, bypass=False):
+    store, project, profile, _, _, runtime = await _runtime(tmp_path)
+    profile = await store.update(
+        HarnessProfile,
+        profile.id,
+        {"kind": HarnessKind.GROK_ACP},
+        expected_revision=profile.revision,
+    )
+    scope = await store.create(
+        ScopePolicy(engagement_id=project.id, bypass_permissions=bypass)
+    )
+    await store.update(
+        Engagement,
+        project.id,
+        {"scope_policy_id": scope.id},
+        expected_revision=project.revision,
+    )
+    _, _, turn = await runtime.prepare_chat(
+        engagement_id=project.id,
+        profile_id=profile.id,
+        model=None,
+        prompt="Run ls",
+        chat_session_id=None,
+        harness_session_id=None,
+        mcp_server_ids=[],
+    )
+    session = await store.get(HarnessSession, turn.harness_session_id)
+    session = await store.update(
+        HarnessSession,
+        session.id,
+        {
+            "metadata": {
+                **session.metadata,
+                "execution_mode": "host",
+                "native_capabilities": HarnessNativeCapabilities(**native).model_dump(
+                    mode="json"
+                ),
+            }
+        },
+        expected_revision=session.revision,
+    )
+    return runtime, session, turn
+
+
+@pytest.mark.parametrize(
+    "native,bypass,expected",
+    [
+        ({"shell": True}, False, "card"),
+        ({"workspace_access": "write"}, False, "card"),
+        ({"shell": True}, True, "allowed"),
+        ({}, False, "refused"),
+        ({}, True, "refused"),
+        ({"workspace_access": "read"}, False, "refused"),
+        ({"web_search": True}, False, "refused"),
+    ],
+)
+async def test_grok_native_tools_ask_only_with_shell_or_write(
+    tmp_path, native, bypass, expected
+):
+    runtime, _, turn = await _grok_turn(tmp_path, native, bypass=bypass)
+    ticket = await runtime._request_permission(
+        turn.id, _grok_request("native", {"command": "ls"})
+    )
+    if expected == "card":
+        assert ticket.approval_id and not ticket.decision.done()
+    else:
+        assert ticket.approval_id is None
+        assert ticket.decision.result().allowed is (expected == "allowed")
+
+
+async def test_grok_calls_only_the_exact_nebula_tools_its_gateway_offers(tmp_path):
+    runtime, session, turn = await _grok_turn(tmp_path, {})
+    offered = "nebula__" + harness_module._portable_gateway_tool_name(
+        (await runtime._gateway_catalog(session, turn=turn))["tools"][0]["name"]
+    )
+
+    async def allowed(raw_input):
+        ticket = await runtime._request_permission(
+            turn.id, _grok_request(repr(raw_input), raw_input)
+        )
+        assert ticket.approval_id is None
+        return ticket.decision.result().allowed
+
+    assert await allowed({"tool_name": offered, "tool_input": {}})
+    assert not await allowed({"tool_name": offered + "x", "tool_input": {}})
+    assert not await allowed({"tool_name": "other__tool", "tool_input": {}})
+    # A model can add a tool name to a native tool's own arguments.
+    assert not await allowed({"tool_name": offered, "command": "ls"})
+
+
+async def test_an_attached_execution_survives_a_failed_first_message(tmp_path):
+    store, project, profile, _, adapter, runtime = await _runtime(tmp_path)
+    session = await runtime.create_session(
+        engagement_id=project.id,
+        profile_id=profile.id,
+        model="test-model",
+        mcp_server_ids=[],
+    )
+    chat = ChatSession(
+        engagement_id=project.id,
+        title="Discuss execution",
+        backend=ChatBackend.HARNESS,
+        harness_profile_id=profile.id,
+        harness_session_id=session.id,
+        model="test-model",
+    )
+    message = ChatMessage(
+        engagement_id=project.id,
+        session_id=chat.id,
+        sequence=1,
+        role="user",
+        content="SYNTHETIC EXECUTION ATTACHMENT",
+    )
+    chat = chat.model_copy(
+        update={"metadata": {"pending_context_message_id": message.id}}
+    )
+    await store.create_many([chat, message])
+
+    async def send(prompt):
+        _, _, turn = await runtime.prepare_chat(
+            engagement_id=project.id,
+            profile_id=profile.id,
+            model="test-model",
+            prompt=prompt,
+            chat_session_id=chat.id,
+            harness_session_id=None,
+            mcp_server_ids=[],
+        )
+        with contextlib.suppress(HarnessError):
+            async for _ in runtime.stream_turn(turn.id):
+                pass
+        return await store.get(HarnessTurn, turn.id)
+
+    opened = adapter.open
+
+    async def refused(_request):
+        raise HarnessUnavailableError("synthetic: not signed in")
+
+    adapter.open = refused
+    failed = await send("What happened?")
+    assert failed.status != HarnessTurnStatus.COMPLETE
+    assert failed.prompt.count(message.content) == 1
+    adapter.open = opened
+    retried = await send("Signed in now. What happened?")
+    assert retried.status == HarnessTurnStatus.COMPLETE
+    assert retried.prompt.count(message.content) == 1
+    saved = await store.get(ChatSession, chat.id)
+    assert "pending_context_message_id" not in saved.metadata
+    assert message.content not in (await send("And then?")).prompt

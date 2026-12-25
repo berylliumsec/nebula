@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import PurePosixPath
 from typing import Any, Awaitable, Callable
+from urllib.parse import urlencode
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -258,7 +259,12 @@ class DebugService:
             )
         return DebugStartResponse(
             session_id=session_id,
-            websocket_path=f"/api/v1/debug-sessions/{session_id}/ws",
+            websocket_path=(
+                # A viewer connects through the API worker, which finds the
+                # session's worker by its project.
+                f"/api/v1/debug-sessions/{session_id}/ws?"
+                + urlencode({"engagement_id": engagement_id})
+            ),
             websocket_ticket=ticket,
             path=request.path,
             source_sha256=actual_sha256,

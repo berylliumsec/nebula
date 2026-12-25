@@ -1352,6 +1352,8 @@ _FORK_PRIVATE_METADATA_KEYS = frozenset(
         "control_assistant",
         # A fork starts at normal priority; the operator marks it if wanted.
         "priority",
+        # Names a message of the source; a fork's handoff carries its own copy.
+        "pending_context_message_id",
     }
 )
 

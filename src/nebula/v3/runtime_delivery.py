@@ -80,6 +80,38 @@ MAX_REQUEST_BYTES = 8 * 1024**2
 # Only global Library ingestion carries a base64-encoded 20 MiB document in
 # JSON. Keep a bounded allowance for the filename, media type and JSON syntax.
 MAX_LIBRARY_INGEST_REQUEST_BYTES = 4 * ((20 * 1024**2 + 2) // 3) + 128 * 1024
+# The other routes that advertise 20 or 25 MiB files. Each allowance covers the
+# route's own document limit in base64 plus its bounded text fields; the route
+# still applies that limit when it runs.
+_DOCUMENT_REQUEST_BYTES = MAX_LIBRARY_INGEST_REQUEST_BYTES
+_EVIDENCE_REQUEST_BYTES = 4 * ((25 * 1024**2 + 2) // 3) + 256 * 1024
+# A workspace upload is the file itself, not JSON.
+_WORKSPACE_FILE_REQUEST_BYTES = 25 * 1024**2
+_UPLOAD_LIMITS: tuple[tuple[str, re.Pattern[str], int], ...] = (
+    (
+        "POST",
+        re.compile(r"/api/v1/library/items/ingest"),
+        MAX_LIBRARY_INGEST_REQUEST_BYTES,
+    ),
+    ("POST", re.compile(r"/api/v1/knowledge/ingest"), _DOCUMENT_REQUEST_BYTES),
+    ("POST", re.compile(r"/api/v1/chat/images"), _DOCUMENT_REQUEST_BYTES),
+    (
+        "POST",
+        re.compile(r"/api/v1/engagements/[^/]+/scope-imports"),
+        _DOCUMENT_REQUEST_BYTES,
+    ),
+    ("POST", re.compile(r"/api/v1/evidence/upload"), _EVIDENCE_REQUEST_BYTES),
+    (
+        "PUT",
+        re.compile(r"/api/v1/engagements/[^/]+/workspace/file"),
+        _WORKSPACE_FILE_REQUEST_BYTES,
+    ),
+)
+_MAX_INTENT_BODY_BYTES = max(limit for _, _, limit in _UPLOAD_LIMITS)
+# The vault stores the whole intent, whose body is base64 again. Every process
+# that saves or reads project requests opens the vault with this bound; SQL
+# keeps only the payload's reference.
+MAX_INTENT_PAYLOAD_BYTES = (_MAX_INTENT_BODY_BYTES + 2) // 3 * 4 + 128 * 1024
 MAX_FRAME_BYTES = 256 * 1024
 # A storage report's response is buffered until it commits with its outcome;
 # Core answers a report with a small JSON object.
@@ -171,6 +203,7 @@ _REPLAY_EXCLUDED_HEADERS = {
     "connection",
     REQUEST_STATE_HEADER.lower(),
 }
+DEBUG_TICKET_HEADER = "x-nebula-debug-ticket"
 _INTENT_HEADERS = {
     "content-type",
     "accept",
@@ -180,6 +213,10 @@ _INTENT_HEADERS = {
     "x-nebula-sensitive-data-acknowledged",
     "x-content-sha256",
     "x-parent-identity",
+    # The one-use proof that releases a debug session nothing attached to. It
+    # rests only in the vault's encrypted intent, like the start response that
+    # issued it, and is captured for that one route.
+    DEBUG_TICKET_HEADER,
 }
 
 
@@ -205,18 +242,30 @@ def replayed_headers(
 
 
 def http_intent_body_limit(method: str, path: str) -> int:
-    if method == "POST" and path == "/api/v1/library/items/ingest":
-        return MAX_LIBRARY_INGEST_REQUEST_BYTES
+    for upload_method, route, limit in _UPLOAD_LIMITS:
+        if method == upload_method and route.fullmatch(path):
+            return limit
     return MAX_REQUEST_BYTES
+
+
+def _captured_header(name: str, method: str, path: str) -> bool:
+    if name == DEBUG_TICKET_HEADER:
+        return (
+            method == "DELETE"
+            and re.fullmatch(r"/api/v1/debug-sessions/[^/]+", path) is not None
+        )
+    return name in _INTENT_HEADERS
 
 
 class HttpIntent(NebulaModel):
     method: Literal["POST", "PUT", "PATCH", "DELETE"]
     path: str = Field(min_length=1, max_length=4096)
     query: str = Field(default="", max_length=8192)
-    headers: list[tuple[str, str]] = Field(default_factory=list, max_length=8)
+    headers: list[tuple[str, str]] = Field(
+        default_factory=list, max_length=len(_INTENT_HEADERS)
+    )
     body_base64: str = Field(
-        default="", max_length=(MAX_LIBRARY_INGEST_REQUEST_BYTES + 2) // 3 * 4
+        default="", max_length=(_MAX_INTENT_BODY_BYTES + 2) // 3 * 4
     )
 
     @model_validator(mode="after")
@@ -244,7 +293,7 @@ class HttpIntent(NebulaModel):
         names = []
         for name, value in self.headers:
             if (
-                name not in _INTENT_HEADERS
+                not _captured_header(name, self.method, self.path)
                 or len(value) > 4096
                 or "\r" in value
                 or "\n" in value
@@ -271,7 +320,7 @@ class HttpIntent(NebulaModel):
                 "headers": sorted(
                     (key.decode("ascii").lower(), value.decode("latin-1"))
                     for key, value in headers
-                    if key.decode("ascii").lower() in _INTENT_HEADERS
+                    if _captured_header(key.decode("ascii").lower(), method, path)
                 ),
                 "body_base64": base64.b64encode(body).decode("ascii"),
             }
