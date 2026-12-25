@@ -397,4 +397,40 @@ describe("NotesPanel", () => {
     expect(createObservation).not.toHaveBeenCalled();
     expect(updateObservation).not.toHaveBeenCalled();
   });
+
+  it("reopens a note whose save failed as unsaved, and lets the operator save it", async () => {
+    const user = userEvent.setup();
+    const updateObservation = vi.fn().mockRejectedValueOnce(new Error("Core is unavailable"))
+      .mockImplementation(async (_id, request) => ({ ...note, ...request, revision: 2 }));
+    const notes = [note];
+    const panel = (saved = notes) => <DialogProvider><NotesPanel api={{} as ApiClient} engagementId="eng-1" panelSessionKey="failed-save" initialNotes={saved} initialNotesReady updateObservation={updateObservation} /></DialogProvider>;
+    const first = render(panel());
+    await user.type(await screen.findByRole("textbox", { name: "Note body" }), " more");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByText("Save failed");
+    first.unmount();
+    const second = render(panel());
+    expect(screen.getByRole("textbox", { name: "Note body" })).toHaveValue(`${note.body} more`);
+    expect(screen.getByText("Unsaved changes")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByText("Saved")).toBeVisible();
+    second.unmount();
+    render(panel([{ ...note, body: `${note.body} more`, revision: 2 }]));
+    expect(screen.getByText("Saved")).toBeVisible();
+  });
+
+  it("reopens a note created while the panel was closing as saved, not as a second new note", async () => {
+    const user = userEvent.setup();
+    const createObservation = vi.fn().mockImplementation(async (request) => ({ ...note, ...request, id: "late-note" }));
+    const panel = (saved: ObservationSummary[]) => <DialogProvider><NotesPanel api={{} as ApiClient} engagementId="eng-1" panelSessionKey="late-create" initialNotes={saved} initialNotesReady createObservation={createObservation} /></DialogProvider>;
+    const first = render(panel([]));
+    await user.click(screen.getByRole("button", { name: "New note" }));
+    await user.type(screen.getByRole("textbox", { name: "Note title" }), "Late");
+    await user.type(screen.getByRole("textbox", { name: "Note body" }), "Body");
+    first.unmount();
+    await waitFor(() => expect(createObservation).toHaveBeenCalledTimes(1));
+    render(panel([{ ...note, id: "late-note", title: "Late", body: "Body" }]));
+    expect(await screen.findByRole("region", { name: "Edit Late" })).toBeVisible();
+    expect(screen.getByText("Saved")).toBeVisible();
+  });
 });

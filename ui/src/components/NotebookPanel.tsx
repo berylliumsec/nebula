@@ -12,6 +12,9 @@ import "./notebook.css";
 const cellText = (source: string | string[]) => Array.isArray(source) ? source.join("") : source;
 const activeRun = (run?: NotebookRun) => run?.status === "queued" || run?.status === "running";
 
+// Unsaved cell text outlives the open notebook, so switching notebooks or tabs never drops it.
+const cellDrafts = new Map<string, { text: string; baseline: string | undefined }>();
+
 function logDiagnostic(code: string, message: string, error: unknown): string {
   logCaughtDiagnostic(code, message, error, "notebook");
   return error instanceof Error ? error.message : String(error);
@@ -39,15 +42,31 @@ function Cell({ api, projectId, path, cell, file, run, live, active, onChanged, 
   onChanged: (file: NotebookFile) => void; onStarted: (run: NotebookRun) => void; onError: (message: string) => void;
 }) {
   const source = cellText(cell.source);
-  const [draft, setDraft] = useState(source);
-  const [dirty, setDirty] = useState(false);
+  const draftKey = JSON.stringify([projectId, path, cell.id]);
+  const [kept] = useState(() => cellDrafts.get(draftKey));
+  const [draft, setDraft] = useState(kept?.text ?? source);
+  const [dirty, setDirty] = useState(kept !== undefined);
+  // The text on screen now, for a save that started before it was typed.
+  const latest = useRef(draft);
+  latest.current = draft;
   const [saving, setSaving] = useState(false);
   const [preview, setPreview] = useState(cell.cell_type === "markdown");
-  const [baseline, setBaseline] = useState(file.cell_revisions[cell.id]);
+  const [baseline, setBaseline] = useState(kept ? kept.baseline : file.cell_revisions[cell.id]);
   const changedElsewhere = dirty && baseline !== file.cell_revisions[cell.id];
   useEffect(() => {
-    if (!dirty) { setDraft(source); setBaseline(file.cell_revisions[cell.id]); }
-  }, [source, file.cell_revisions, cell.id, dirty]);
+    if (dirty) {
+      if (latest.current !== source) return;
+      // Core already holds this text, such as a save that finished after the notebook closed.
+      cellDrafts.delete(draftKey);
+      setDirty(false);
+    }
+    setDraft(source); setBaseline(file.cell_revisions[cell.id]);
+  }, [source, file.cell_revisions, cell.id, dirty, draftKey]);
+
+  const edit = (value: string) => {
+    setDraft(value); setDirty(value !== source);
+    if (value !== source) cellDrafts.set(draftKey, { text: value, baseline }); else cellDrafts.delete(draftKey);
+  };
 
   const save = async (): Promise<boolean> => {
     if (!dirty) return true;
@@ -55,8 +74,13 @@ function Cell({ api, projectId, path, cell, file, run, live, active, onChanged, 
     setSaving(true);
     try {
       const next = await api.saveNotebookCell(projectId, {path, cellId: cell.id, source: draft, cellType: cell.cell_type, expectedSourceHash: baseline});
-      setDirty(false);
-      setBaseline(next.cell_revisions[cell.id]);
+      const revision = next.cell_revisions[cell.id];
+      // Text typed while Core saved stays as an unsaved edit of the saved cell.
+      const typedSince = latest.current !== draft;
+      if (typedSince) cellDrafts.set(draftKey, { text: latest.current, baseline: revision });
+      else if (cellDrafts.get(draftKey)?.text === draft) cellDrafts.delete(draftKey);
+      setDirty(typedSince);
+      setBaseline(revision);
       onChanged(next);
       return true;
     } catch (error) { onError(logDiagnostic("interface.notebook.cell_save_failed", "Notebook cell could not be saved.", error)); return false; }
@@ -82,7 +106,7 @@ function Cell({ api, projectId, path, cell, file, run, live, active, onChanged, 
     {changedElsewhere && <p className="notebook-cell-conflict" role="alert">Cell changed elsewhere. Your draft is kept here; copy it before reloading.</p>}
     {cell.cell_type === "markdown" && preview
       ? <div className="notebook-markdown"><ReactMarkdown>{draft}</ReactMarkdown></div>
-      : <CodeMirrorSurface active={active} ariaLabel={`${cell.cell_type} cell editor`} filePath={`${path}.${cell.cell_type === "code" ? "py" : "md"}`} value={draft} onChange={value => {setDraft(value); setDirty(value !== source);}} onCursorChange={() => undefined} onSave={() => void save()} minimap={false} stickyScroll={false} />}
+      : <CodeMirrorSurface active={active} ariaLabel={`${cell.cell_type} cell editor`} filePath={`${path}.${cell.cell_type === "code" ? "py" : "md"}`} value={draft} onChange={edit} onCursorChange={() => undefined} onSave={() => void save()} minimap={false} stickyScroll={false} />}
     {outputs.length > 0 && <div className="notebook-outputs" aria-live="polite">{outputs.map((output, index) => <Output key={index} value={output} />)}</div>}
     {run?.status === "failed" && run.detail && <p className="notebook-cell-conflict" role="alert">{run.detail}</p>}
   </section>;
@@ -249,7 +273,7 @@ export function NotebookPanel({api, projectId, active, path, onPathChange, pinne
     </label>{path && onPin && <button className="icon-button subtle" type="button" aria-label={pinnedPath === path ? "Unpin notebook from chat" : "Pin notebook beside chat"} title={pinnedPath === path ? "Unpin from chat" : "Pin beside chat"} onClick={() => void onPin(pinnedPath === path ? null : path).catch(err => setError(logDiagnostic("interface.notebook.pin_failed", "Notebook could not be pinned beside chat.", err)))}><Bookmark size={16} fill={pinnedPath === path ? "currentColor" : "none"} /></button>}</div>
     <form className="notebook-create" onSubmit={event => {event.preventDefault(); void create();}}><input aria-label="New notebook name" placeholder="New notebook name" value={newPath} onChange={event => setNewPath(event.target.value)} /><button className="icon-button subtle" type="submit" disabled={!newPath.trim() || busy === "create"} aria-label="Create notebook" title="Create notebook"><Plus size={17} /></button></form>
     {file && path && file.path === path ? <div className="notebook-body"><div className="notebook-actions"><button className="button quiet" type="button" disabled={Boolean(busy)} onClick={() => void add("code")}><Plus size={15} /> Code</button><button className="button quiet" type="button" disabled={Boolean(busy)} onClick={() => void add("markdown")}><Plus size={15} /> Markdown</button><button className="button quiet" type="button" disabled={Boolean(busy) || runs.some(activeRun)} onClick={() => void api.restartNotebookKernel(projectId, path).then(result => setNotice(result.restarted ? "Kernel restarted; variables were cleared." : "No active kernel; one will start when you run a cell.")).catch(err => setError(logDiagnostic("interface.notebook.restart_failed", "Notebook kernel could not be restarted.", err)))}><RotateCcw size={15} /> Restart</button></div>
-      {file.document.cells.length ? file.document.cells.map(cell => <Cell key={`${path}:${cell.id}`} api={api} projectId={projectId} path={path} cell={cell} file={file} run={latestRun(cell.id)} live={live[latestRun(cell.id)?.id ?? ""]} active={active} onChanged={setFile} onStarted={run => {setRuns(current => [run, ...current]); void refreshDetails().catch(err => setError(logDiagnostic("interface.notebook.refresh_failed", "Notebook could not be refreshed.", err)));}} onError={setError} />) : <div className="notebook-empty"><strong>Empty notebook</strong><p>Add a code cell to try Python.</p><button className="button primary" type="button" onClick={() => void add("code")}><Plus size={15} /> Add code cell</button></div>}
+      {file.document.cells.length ? file.document.cells.map(cell => <Cell key={`${path}:${cell.id}`} api={api} projectId={projectId} path={path} cell={cell} file={file} run={latestRun(cell.id)} live={live[latestRun(cell.id)?.id ?? ""]} active={active} onChanged={next => {if (currentProject.current === projectId && currentPath.current === path) setFile(next);}} onStarted={run => {setRuns(current => [run, ...current]); void refreshDetails().catch(err => setError(logDiagnostic("interface.notebook.refresh_failed", "Notebook could not be refreshed.", err)));}} onError={setError} />) : <div className="notebook-empty"><strong>Empty notebook</strong><p>Add a code cell to try Python.</p><button className="button primary" type="button" onClick={() => void add("code")}><Plus size={15} /> Add code cell</button></div>}
       <form className="notebook-packages" onSubmit={event => {event.preventDefault(); void searchPackage();}}><label>Project Python packages<input value={packageName} onChange={event => {setPackageName(event.target.value); setPackageLookup(null);}} placeholder="Exact package name, for example numpy" /></label><button className="button quiet" type="submit" disabled={!packageName.trim() || Boolean(busy)}>{busy === "package-search" ? "Finding…" : "Find"}</button><button className="button secondary" type="button" onClick={() => void install()} disabled={!packageName.trim() || Boolean(busy)}><PackageCheck size={15} /> {busy === "package" ? "Installing…" : "Install"}</button>{packageLookup && <p className="notebook-package-result" role="status"><strong>{packageLookup.name} {packageLookup.version}</strong>{packageLookup.summary && <span>{packageLookup.summary}</span>}</p>}</form>
     </div> : <div className="notebook-empty"><strong>No notebook open</strong><p>Create a Python notebook or choose one from this project.</p></div>}
   </section>;

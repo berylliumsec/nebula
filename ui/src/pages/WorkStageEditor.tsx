@@ -28,16 +28,22 @@ const tones: { id: WorkOutcomeTone; label: string }[] = [
 ];
 
 /** Keys for saved rows stay fixed; new rows take a key from their name that no other row uses. */
-function useRowKeys<T extends { saved: boolean; key: string; label: string }>(rows: T[]): string[] {
-  return useMemo(() => {
-    const taken = new Set(rows.filter((row) => row.saved).map((row) => row.key));
-    return rows.map((row) => {
-      if (row.saved) return row.key;
-      const key = stageKeyFor(row.label, taken);
-      taken.add(key);
-      return key;
-    });
-  }, [rows]);
+function rowKeys(rows: { saved: boolean; key: string; label: string }[]): string[] {
+  const taken = new Set(rows.filter((row) => row.saved).map((row) => row.key));
+  return rows.map((row) => {
+    if (row.saved) return row.key;
+    const key = stageKeyFor(row.label, taken);
+    taken.add(key);
+    return key;
+  });
+}
+
+/** Follows keys through a row change: a new row's key moves with its name, and what points at it must move too. */
+function followKeys(before: (Draft | KindDraft)[], after: (Draft | KindDraft)[]) {
+  const afterKeys = rowKeys(after);
+  const byRow = new Map(after.map((row, index) => [row.rowId, afterKeys[index]]));
+  const moved = new Map(rowKeys(before).map((key, index) => [key, byRow.get(before[index].rowId) ?? key]));
+  return (key: string | null | undefined) => key ? moved.get(key) ?? key : key;
 }
 
 /** Edit a project's Work schema: ordered stages, item kinds and outcomes. Saved keys never change, so items keep theirs. */
@@ -52,9 +58,9 @@ export function WorkStageEditor({ project, inherited, itemCounts, save, close }:
   const [baseRevision] = useState(project.revision);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
-  const keys = useRowKeys(rows);
-  const kindKeys = useRowKeys(kinds);
-  const outcomeKeys = useRowKeys(outcomes);
+  const keys = useMemo(() => rowKeys(rows), [rows]);
+  const kindKeys = useMemo(() => rowKeys(kinds), [kinds]);
+  const outcomeKeys = useMemo(() => rowKeys(outcomes), [outcomes]);
   const stageIndex = (key: string | null | undefined) => key ? keys.indexOf(key) : -1;
   const kindProblem = kinds.map((kind) => {
     const first = stageIndex(kind.firstStage), last = stageIndex(kind.lastStage);
@@ -68,14 +74,23 @@ export function WorkStageEditor({ project, inherited, itemCounts, save, close }:
     || kindProblem.some(Boolean) || (!rows.length && (kinds.length > 0 || outcomes.length > 0));
 
   const newRow = () => { const id = nextRow; setNextRow((value) => value + 1); return id; };
-  const update = (rowId: number, change: Partial<Draft>) => setRows((current) => current.map((row) => row.rowId === rowId ? { ...row, ...change } : row));
+  const changeRows = (next: Draft[]) => {
+    const follow = followKeys(rows, next);
+    setRows(next);
+    setKinds((current) => current.map((kind) => ({ ...kind, firstStage: follow(kind.firstStage), lastStage: follow(kind.lastStage) })));
+  };
+  const changeKinds = (next: KindDraft[]) => {
+    const follow = followKeys(kinds, next);
+    setKinds(next.map((kind) => ({ ...kind, parentKind: follow(kind.parentKind) })));
+  };
+  const update = (rowId: number, change: Partial<Draft>) => changeRows(rows.map((row) => row.rowId === rowId ? { ...row, ...change } : row));
   const updateKind = (rowId: number, change: Partial<KindDraft>) => setKinds((current) => current.map((row) => row.rowId === rowId ? { ...row, ...change } : row));
   const updateOutcome = (rowId: number, change: Partial<OutcomeDraft>) => setOutcomes((current) => current.map((row) => row.rowId === rowId ? { ...row, ...change } : row));
-  const move = (index: number, offset: -1 | 1) => setRows((current) => {
-    const next = [...current];
+  const move = (index: number, offset: -1 | 1) => {
+    const next = [...rows];
     [next[index], next[index + offset]] = [next[index + offset], next[index]];
-    return next;
-  });
+    changeRows(next);
+  };
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -117,7 +132,7 @@ export function WorkStageEditor({ project, inherited, itemCounts, save, close }:
             <label className="work-stage-label"><span className="sr-only">Stage {index + 1} name</span><input required maxLength={60} value={row.label} placeholder="Stage name" autoFocus={!row.saved && index === rows.length - 1} onChange={(event) => update(row.rowId, { label: event.target.value })} /></label>
             <label className="work-stage-flag" title="Show this stage as missing on All projects while it has no items"><input type="checkbox" checked={row.flagWhenEmpty} onChange={(event) => update(row.rowId, { flagWhenEmpty: event.target.checked })} /> Flag when empty</label>
             <small className="work-stage-count">{used ? `${used} open` : ""}</small>
-            <button type="button" className="icon-button" aria-label={`Remove ${row.label || "stage"}`} title={used ? `Remove; its ${used} open items move to Other stage` : "Remove"} disabled={busy} onClick={() => setRows((current) => current.filter((candidate) => candidate.rowId !== row.rowId))}><Trash2 size={15} aria-hidden="true" /></button>
+            <button type="button" className="icon-button" aria-label={`Remove ${row.label || "stage"}`} title={used ? `Remove; its ${used} open items move to Other stage` : "Remove"} disabled={busy} onClick={() => changeRows(rows.filter((candidate) => candidate.rowId !== row.rowId))}><Trash2 size={15} aria-hidden="true" /></button>
           </div>
           <label className="work-stage-criteria-input"><span className="sr-only">{row.label || `Stage ${index + 1}`} entry criteria</span><input maxLength={500} value={row.criteria ?? ""} placeholder="Entry criteria (optional): what must be true to be here" onChange={(event) => update(row.rowId, { criteria: event.target.value })} /></label>
         </li>;
@@ -128,9 +143,9 @@ export function WorkStageEditor({ project, inherited, itemCounts, save, close }:
       <p className="work-stage-lede">Optional. A kind can sit under another kind and keep to a range of stages. A parent can't take a final outcome while one of its items is open.</p>
       {kinds.length > 0 && <ul className="work-stage-rows">{kinds.map((kind, index) => <li key={kind.rowId} className="work-stage-row">
         <div className="work-stage-row-main">
-          <label className="work-stage-label"><span className="sr-only">Kind {index + 1} name</span><input required maxLength={60} value={kind.label} placeholder="Kind name" onChange={(event) => updateKind(kind.rowId, { label: event.target.value })} /></label>
+          <label className="work-stage-label"><span className="sr-only">Kind {index + 1} name</span><input required maxLength={60} value={kind.label} placeholder="Kind name" onChange={(event) => changeKinds(kinds.map((other) => other.rowId === kind.rowId ? { ...other, label: event.target.value } : other))} /></label>
           <label><span className="sr-only">{kind.label || "Kind"} parent kind</span><select value={kind.parentKind ?? ""} onChange={(event) => updateKind(kind.rowId, { parentKind: event.target.value || null })}><option value="">Top level</option>{kinds.map((other, otherIndex) => other.rowId === kind.rowId ? null : <option key={other.rowId} value={kindKeys[otherIndex]}>Under {other.label || "unnamed kind"}</option>)}</select></label>
-          <button type="button" className="icon-button" aria-label={`Remove ${kind.label || "kind"}`} title="Remove; items keep their kind key" disabled={busy} onClick={() => setKinds((current) => current.filter((candidate) => candidate.rowId !== kind.rowId))}><Trash2 size={15} aria-hidden="true" /></button>
+          <button type="button" className="icon-button" aria-label={`Remove ${kind.label || "kind"}`} title="Remove; items keep their kind key" disabled={busy} onClick={() => changeKinds(kinds.filter((candidate) => candidate.rowId !== kind.rowId))}><Trash2 size={15} aria-hidden="true" /></button>
         </div>
         <div className="work-kind-range">
           <label>From<select value={kind.firstStage ?? ""} onChange={(event) => updateKind(kind.rowId, { firstStage: event.target.value || null })}><option value="">First stage</option>{stageOptions.map((stage) => <option key={stage.key} value={stage.key}>{stage.label}</option>)}</select></label>

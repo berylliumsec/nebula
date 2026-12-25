@@ -164,7 +164,8 @@ describe("Butler queue", () => {
     document.getSelection()?.removeAllRanges();
     document.getSelection()?.addRange(range);
     fireEvent.pointerUp(answer);
-    await user.click(screen.getByRole("button", { name: "Add context to chat" }));
+    await user.click(screen.getByRole("button", { name: "Add to Butler…" }));
+    await user.click(screen.getByRole("button", { name: "Add" }));
     await user.type(composer, "Use that detail.{enter}");
     await waitFor(() => expect(streamChat).toHaveBeenCalledTimes(2));
     expect(streamChat.mock.calls[1][0].contextAttachments).toHaveLength(1);

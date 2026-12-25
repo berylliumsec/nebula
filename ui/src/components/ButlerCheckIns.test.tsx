@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ApiClient } from "../api/client";
@@ -113,5 +113,27 @@ describe("ButlerCheckIns", () => {
     await user.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByText("No Butler check finished in the last 7 days.")).toBeVisible();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("drops older check-ins that arrive after the project filter changed", async () => {
+    const user = userEvent.setup();
+    const row = (project: string, index: number) => ({ id: `${project}-${index}`, project: { id: project, name: project }, scope: "project", signal: "s", trigger: "periodic", status: "resolved", title: `check ${index}`, result: "", summary: "", outcome: "", finished_at: "2026-12-20T10:00:00Z" });
+    const answer = (items: unknown[], total: number) => ({ value: { items, counts: { all: total, needs_attention: 0, uncertain: 0, resolved: total, cancelled: 0 }, total, days: 7 }, etag: '"e"' });
+    let finish: () => void = () => undefined;
+    const requestIfChanged = vi.fn((path: string) => {
+      const query = new URLSearchParams(path.split("?")[1]);
+      if (query.get("project_id") === "Beta") return Promise.resolve(answer([row("Beta", 1)], 101));
+      if (query.get("offset")) return new Promise((resolve) => { finish = () => resolve(answer([row("Alpha", 100)], 101)); });
+      return Promise.resolve(answer(Array.from({ length: Number(query.get("limit")) }, (_, index) => row("Alpha", index)), 101));
+    });
+    render(<ButlerCheckIns api={{ requestIfChanged } as unknown as ApiClient} projects={[{ id: "Alpha", name: "Alpha" }, { id: "Beta", name: "Beta" }]} onOpenChat={vi.fn()} onAsk={vi.fn()} />);
+    await user.click(await screen.findByRole("button", { name: "Show older check-ins (51)" }));
+    await user.click(await screen.findByRole("button", { name: "Show older check-ins (1)" }));
+    await user.selectOptions(screen.getByRole("combobox", { name: "Check-ins project" }), "Beta");
+    await screen.findByText("Beta · check 1");
+    // The new filter's own button is not held by the dropped read.
+    expect(screen.getByRole("button", { name: "Show older check-ins (100)" })).toBeEnabled();
+    await act(async () => finish());
+    expect(screen.queryByText("Alpha · check 100")).toBeNull();
   });
 });

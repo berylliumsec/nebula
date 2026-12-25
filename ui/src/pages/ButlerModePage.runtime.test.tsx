@@ -34,6 +34,7 @@ vi.mock("../hooks/useCompactLayout", () => ({ useCompactLayout: () => layout.com
 vi.mock("../components/NebulaVoice", () => ({ MicrophoneIcon: () => null }));
 vi.mock("../components/ButlerOversight", () => ({ ButlerOversight: () => null }));
 vi.mock("../components/ButlerMemory", () => ({ ButlerMemory: () => null }));
+vi.mock("../components/ButlerNightToggle", () => ({ ButlerNightToggle: () => null }));
 vi.mock("../diagnostics", () => ({ logCaughtDiagnostic: vi.fn() }));
 vi.mock("../components/structured-result/ProjectSnapshotPanel", () => ({ ProjectSnapshotPanel: ({ projectId, projectName, sessionId, layerClassName, minimized, onClose }: { projectId: string; projectName?: string; sessionId?: string; layerClassName?: string; minimized: boolean; onClose: () => void }) => <div role="dialog" aria-label="Project Snapshot" data-layer={layerClassName}>
   {`${projectName} ${projectId} ${sessionId} ${minimized ? "minimized" : "open"}`}<button type="button" onClick={onClose}>Close Project Snapshot</button>

@@ -197,6 +197,8 @@ export function ButlerModePage() {
   };
   const [params, setParams] = useSearchParams();
   const openThreadId = params.get("thread") ?? undefined;
+  const openThreadIdRef = useRef(openThreadId);
+  openThreadIdRef.current = openThreadId;
   const phoneTab = params.get("tab") === "threads" ? "threads" : "board";
   const sectionParam = params.get("section");
   const section: Section = isSection(sectionParam) ? sectionParam : "board";
@@ -642,7 +644,8 @@ export function ButlerModePage() {
     setThreads((current) => current.filter((item) => item.sessionId !== sessionId));
     setMessages((current) => { const next = { ...current }; delete next[sessionId]; return next; });
     setThreadPicks((current) => { if (!current.has(sessionId)) return current; const next = new Set(current); next.delete(sessionId); return next; });
-    if (openThreadId === sessionId) openThread(then);
+    // The operator may have opened another thread while Core answered; that one stays open.
+    if (openThreadIdRef.current === sessionId) openThread(then);
   };
   const removeThread = async (sessionId: string, action: "archive" | "delete", then?: string) => {
     if (!api) return;
@@ -653,8 +656,8 @@ export function ButlerModePage() {
       // A thread's side chats go with it: they branch from it and are listed under it.
       for (const side of sides) { await applyThreadRemoval(api, side.sessionId, action); removedSides += 1; }
       await applyThreadRemoval(api, sessionId, action, then);
-      setConfirmDelete(undefined);
-      setThreadAction(undefined);
+      setConfirmDelete((current) => current === sessionId ? undefined : current);
+      setThreadAction((current) => current?.sessionId === sessionId ? undefined : current);
       threadsEtag.current = undefined;
       threadsPoll.current?.poke();
     } catch (caught) {
@@ -846,6 +849,11 @@ export function ButlerModePage() {
     return next;
   });
   const clearSelected = () => { setSelected(new Map()); setSelectedAll({}); };
+  /** Records what Core accepted on a ticked chat, for one the board does not list and so never refreshes. */
+  const amendSelected = (sessionId: string, change: Partial<ButlerBoardItem>) => setSelected((current) => {
+    const item = current.get(sessionId);
+    return item ? new Map(current).set(sessionId, { ...item, ...change }) : current;
+  });
   const selectAllActive = async () => {
     if (!api || activeSelectionRequest.current) return;
     const request = new AbortController();
@@ -1143,8 +1151,9 @@ export function ButlerModePage() {
     try {
       await Promise.all(items.map(async (item) => {
         try {
-          await api.setChatSessionPriority(item.sessionId, { priority: high ? "high" : "normal" }, item.sessionRevision);
+          const saved = await api.setChatSessionPriority(item.sessionId, { priority: high ? "high" : "normal" }, item.sessionRevision);
           acceptedPriority.current.add(item.sessionId);
+          amendSelected(item.sessionId, { priority: high ? "high" : undefined, sessionRevision: saved.revision });
         } catch (caught) {
           failed.push(item.title);
           showPending([item], undefined);
@@ -1182,6 +1191,7 @@ export function ButlerModePage() {
     try {
       await routeGoalRuntime(api, item.sessionId, pinned ? "release" : "auto", "the Butler board");
       acceptedPin.current.add(item.sessionId);
+      amendSelected(item.sessionId, { runtimePin: pinned ? "operator" : undefined });
       return true;
     } catch (caught) {
       void logCaughtDiagnostic("interface.butler_mode.runtime_pin_failed", "Butler mode could not pin or unpin a goal's runtime.", caught, "butler_mode");
@@ -1254,7 +1264,9 @@ export function ButlerModePage() {
   const editProposal = (title: string) => {
     if (projectThreadId) updateParams((next) => next.delete("pthread"));
     setTarget(openThreadId ? "reply" : "new");
-    setDraft(`Change the proposed goal chat "${title}": `);
+    const request = `Change the proposed goal chat "${title}": `;
+    // Words already in the composer stay, above the request the operator now completes.
+    setDraft((typed) => typed.includes(request) ? typed : typed.trim() ? `${typed.trimEnd()}\n\n${request}` : request);
     if (compact) setPhoneTab("threads");
     window.setTimeout(() => composerRef.current?.focus(), 0);
   };
@@ -1631,7 +1643,13 @@ export function ButlerModePage() {
   };
 
   const states = board?.states;
-  const selectedItems = [...selected.values()];
+  // A tick remembers the chat as it was then; its actions use what the board reports now.
+  const currentItems = new Map([...Object.values(completed).flatMap((page) => page.items), ...(board?.items ?? [])].map((item) => [item.sessionId, item]));
+  // An accepted write holds until the board reports that revision.
+  const selectedItems = [...selected].map(([id, item]) => {
+    const current = currentItems.get(id);
+    return current && (current.sessionRevision ?? 0) >= (item.sessionRevision ?? 0) ? current : item;
+  });
   const selectedResumable = selectedItems.filter(isResumableIdle);
   const selectedHoldable = selectedItems.filter(isHoldable);
   const selectedHeld = selectedItems.filter((item) => Boolean(item.hold));
@@ -2351,7 +2369,8 @@ export function ButlerModePage() {
   </nav>;
 
   const leftColumn = projectThread ?? conversation;
-  const phoneThreads = projectThread ?? (openThreadId || about.length || draft ? conversation : <>{threadsRail}{conversation}</>);
+  // The conversation keeps its place beside the rail, so hiding the rail on the first typed character never remounts the focused composer.
+  const phoneThreads = projectThread ?? <>{openThreadId || about.length || draft ? null : threadsRail}{conversation}</>;
 
   return <div className={styles.mode} data-compact={compact ? "true" : "false"} data-selection-recipient="butler">
     <header className={styles.topBar}>

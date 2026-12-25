@@ -12,6 +12,12 @@ import { LIMIT_ENFORCEMENT_HELP, LIMIT_ENFORCEMENT_LABELS, parseTemplateFile } f
  * changing or removing one never rewrites existing reports.
  */
 export function ReportTemplateSettings() {
+  const { engagement } = useWorkspace();
+  // Each project gets its own list, so a late answer or status never lands under another project.
+  return <ProjectReportTemplates key={engagement?.id} />;
+}
+
+function ProjectReportTemplates() {
   const { api, engagement } = useWorkspace();
   const confirm = useConfirmation();
   const projectId = engagement?.id;
@@ -52,7 +58,9 @@ export function ReportTemplateSettings() {
     }
     setBusy("import");
     try {
-      const saved = await api.createReportTemplate(projectId, parsed.spec, !(templates ?? []).length);
+      // The first template becomes the default; an unread list may already hold one.
+      const existing = templates ?? await api.listReportTemplates(projectId);
+      const saved = await api.createReportTemplate(projectId, parsed.spec, !existing.length);
       await load();
       setOpen(saved.id);
       setStatus(`Imported ${saved.spec.name}: ${saved.spec.fields.length} fields, ${saved.spec.sections.length} sections.`);

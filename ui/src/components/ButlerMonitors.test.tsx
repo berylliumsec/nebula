@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { ChatMessage } from "../api/types";
 import { ButlerMonitorsBar, isMonitorWake, MonitorWakeCard, type ButlerMonitorView } from "./ButlerMonitors";
@@ -162,5 +162,40 @@ describe("Monitor events", () => {
     const { eventsSummary } = await import("./ButlerMonitors");
     expect(eventsSummary(undefined)).toBe("Wakes on key goal events");
     expect(eventsSummary(["blocked", "needs_you"])).toBe("Wakes on blocked, needs you");
+  });
+
+  it("keeps an edit open on one monitor while another one saves", async () => {
+    let finish: () => void = () => undefined;
+    const request = vi.fn((_path: string, init?: { method?: string }) => init?.method === "PATCH"
+      ? new Promise((resolve) => { finish = () => resolve({}); })
+      : Promise.resolve({ monitors: [monitor({ id: "a", target_label: "Alpha" }), monitor({ id: "b", target_label: "Beta" })] }));
+    const api = { request } as unknown as Parameters<typeof ButlerMonitorsBar>[0]["api"];
+    render(<ButlerMonitorsBar api={api} sessionId="butler" creating={false} onCreatingChange={() => undefined} />);
+    fireEvent.click(await screen.findByRole("button", { name: /2 active monitors/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit monitor on Alpha" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit monitor on Beta" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Monitor instruction" }), { target: { value: "New Beta instruction" } });
+    await act(async () => finish());
+    expect(screen.getByRole("textbox", { name: "Monitor instruction" })).toHaveValue("New Beta instruction");
+    // Its own save still closes it.
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await act(async () => finish());
+    expect(screen.queryByRole("textbox", { name: "Monitor instruction" })).toBeNull();
+  });
+
+  it("does not show one thread's failed monitor change in the next thread", async () => {
+    let fail: () => void = () => undefined;
+    const request = vi.fn((path: string, init?: { method?: string }) => init?.method === "PATCH"
+      ? new Promise((_resolve, reject) => { fail = () => reject(new Error("Monitor change refused")); })
+      : Promise.resolve({ monitors: path.includes("/one/") ? [monitor({ target_label: "Alpha" })] : [] }));
+    const api = { request } as unknown as Parameters<typeof ButlerMonitorsBar>[0]["api"];
+    const bar = (sessionId: string) => <ButlerMonitorsBar api={api} sessionId={sessionId} creating={false} onCreatingChange={() => undefined} />;
+    const view = render(bar("one"));
+    fireEvent.click(await screen.findByRole("button", { name: /1 active monitor/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Stop monitor on Alpha" }));
+    view.rerender(bar("two"));
+    await act(async () => fail());
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });

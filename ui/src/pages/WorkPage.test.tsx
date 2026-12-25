@@ -694,7 +694,7 @@ describe("Work stages", () => {
         expected_revision: 4,
       });
       expect(workspace.retryResource).toHaveBeenCalledWith("projects");
-      expect(screen.queryByRole("dialog", { name: "Work stages" })).toBeNull();
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "Work stages" })).toBeNull());
 
       conflict = true;
       await user.click(screen.getByRole("button", { name: "Stages" }));

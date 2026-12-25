@@ -230,19 +230,21 @@ export function ButlerMonitorsBar({ api, sessionId, creating, onCreatingChange, 
     return () => controller.abort();
   }, [api, path, reload]);
 
-  const change = async (monitor: ButlerMonitorView, body: Record<string, unknown>) => {
+  const change = async (monitor: ButlerMonitorView, body: Record<string, unknown>, submitted?: typeof editing) => {
     if (!api || !path) return;
     setBusyId(monitor.id); setError(undefined);
     try {
       await api.request(`${path}/${encodeURIComponent(monitor.id)}`, { method: "PATCH", body: JSON.stringify({ expected_revision: monitor.revision, ...body }) });
-      setEditing(undefined);
+      // Another monitor's open edit, or words typed here since Save, stay.
+      setEditing((current) => current?.id === monitor.id && (!submitted || current === submitted) ? undefined : current);
       await reload();
     } catch (caught) {
+      if (activePath.current !== path) return; // diagnostic-expected: the operator moved to another thread; this one rereads its monitors when opened
       setError(errorText(caught, "Core did not save the monitor change."));
       await reload().catch(() => {
         // diagnostic-expected: the error above already explains the failed change; the next poll rereads the list
       });
-    } finally { setBusyId(undefined); }
+    } finally { setBusyId((current) => current === monitor.id ? undefined : current); }
   };
 
   if (!sessionId) return null;
@@ -275,7 +277,7 @@ export function ButlerMonitorsBar({ api, sessionId, creating, onCreatingChange, 
           <small>since {since(monitor.created_at, now)}</small>
         </div>}
         {editing?.id === monitor.id
-          ? <form className={styles.edit} onSubmit={(event) => { event.preventDefault(); void change(monitor, { action: "edit", instruction: editing.text, ...editing.events }); }}>
+          ? <form className={styles.edit} onSubmit={(event) => { event.preventDefault(); void change(monitor, { action: "edit", instruction: editing.text, ...editing.events }, editing); }}>
             <textarea aria-label="Monitor instruction" value={editing.text} maxLength={4000} rows={3} onChange={(event) => setEditing({ ...editing, text: event.target.value })} />
             <MonitorEventsPicker name={`edit-${monitor.id}`} value={editing.events} onChange={(events) => setEditing({ ...editing, events })} />
             <div className={styles.actions}><button type="button" className="button quiet" onClick={() => setEditing(undefined)}>Cancel</button><button type="submit" className="button primary" disabled={!editing.text.trim() || busyId === monitor.id}>Save</button></div>

@@ -108,6 +108,8 @@ interface NotePanelState {
   creating: boolean;
   draft: typeof blank;
   syncedNoteKey?: string;
+  /** The draft as Core last held it, so a reopened panel knows whether its draft is saved. */
+  savedSnapshot: string;
 }
 
 // Saved notes live in Core for the project. Draft and selection stay with a chat.
@@ -159,10 +161,10 @@ export function NotesPanel({
   const draftBodyRef = useRef(draft.body);
   const draftRef = useRef(draft);
   draftRef.current = draft;
-  const savedSnapshotRef = useRef(JSON.stringify(draft));
+  const savedSnapshotRef = useRef(restoredPanel?.savedSnapshot ?? JSON.stringify(draft));
   const autosaveTimerRef = useRef<number | undefined>(undefined);
   const saveRef = useRef<() => Promise<boolean>>(async () => false);
-  const [saveStatus, setSaveStatus] = useState<"saved" | "unsaved" | "saving" | "failed">("saved");
+  const [saveStatus, setSaveStatus] = useState<"saved" | "unsaved" | "saving" | "failed">(() => JSON.stringify(draft) === savedSnapshotRef.current ? "saved" : "unsaved");
   const queueAutosave = useCallback(() => {
     window.clearTimeout(autosaveTimerRef.current);
     setSaveStatus("unsaved");
@@ -209,7 +211,7 @@ export function NotesPanel({
   useEffect(() => {
     if (!panelSessionKey) return;
     if (!notePanelStates.has(panelSessionKey) && notePanelStates.size >= 64) notePanelStates.delete(notePanelStates.keys().next().value!);
-    notePanelStates.set(panelSessionKey, { selectedId, creating, draft: { ...draft, body: draftBodyRef.current }, syncedNoteKey: syncedNoteRef.current });
+    notePanelStates.set(panelSessionKey, { selectedId, creating, draft: { ...draft, body: draftBodyRef.current }, syncedNoteKey: syncedNoteRef.current, savedSnapshot: savedSnapshotRef.current });
   }, [panelSessionKey, selectedId, creating, draft]);
   const createNote = useCallback(
     (request: ObservationCreateRequest) => createObservation ? createObservation(request) : api.createObservation(request),
@@ -427,6 +429,12 @@ export function NotesPanel({
     setSaving(true);
     setSaveStatus("saving");
     setError(undefined);
+    // Also runs for a save that finishes after the panel closed.
+    const keepSaved = (saved: ObservationSummary) => {
+      const panel = panelSessionKey ? notePanelStates.get(panelSessionKey) : undefined;
+      if (!panelSessionKey || !panel || panel.creating !== creating || panel.selectedId !== selectedId) return;
+      notePanelStates.set(panelSessionKey, { ...panel, creating: false, selectedId: saved.id, syncedNoteKey: `${saved.id}:${saved.revision}`, savedSnapshot: snapshot });
+    };
     try {
       if (creating || !selected) {
         const created = await createNote({
@@ -440,6 +448,7 @@ export function NotesPanel({
           metadata: current.metadata,
         });
         syncedNoteRef.current = `${created.id}:${created.revision}`;
+        keepSaved(created);
         setDraft((latest) => ({ ...latest, body: draftBodyRef.current }));
         setNotes((current) => [created, ...current]);
         setSelectedId(created.id);
@@ -454,6 +463,7 @@ export function NotesPanel({
           expectedRevision: selected.revision,
         });
         syncedNoteRef.current = `${updated.id}:${updated.revision}`;
+        keepSaved(updated);
         setNotes((current) => current.map((item) => item.id === updated.id ? updated : item));
       }
       savedSnapshotRef.current = snapshot;
