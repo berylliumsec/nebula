@@ -19,6 +19,7 @@ from nebula.v3.chat import (
 from nebula.v3.chat_goals import ChatGoalService, GoalCreate, GoalWrite
 from nebula.v3.chat_planning import PlanSubmission
 from nebula.v3.chat_subagents import (
+    REQUESTED_STOP_NOTE,
     _capability_selection,
     _page_capabilities,
     subagent_specs,
@@ -1622,6 +1623,77 @@ async def test_late_report_is_posted_after_parent_reply(tmp_path: Path) -> None:
         await chat.shutdown()
 
     (await scenario())
+
+
+async def test_subagents_stop_together_and_report_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = RoutedProvider(
+        parent=[
+            *(
+                _call(
+                    f"p{index}",
+                    "start_subagent",
+                    task="Long task.",
+                    name=f"Slow {index}",
+                    context=None,
+                )
+                for index in range(4)
+            ),
+            _finish("finish"),
+            _response(text="Started them."),
+        ],
+        child=[],
+    )
+    store, project, _, chat = await _setup(tmp_path, provider)
+    provider.child_gate = asyncio.Event()
+    prepared = await chat.prepare_async(
+        _request(project, content="Go.", allow_subagents=True)
+    )
+    parent_turn_id = await chat.start_provider_turn(prepared)
+    await _drain(chat, parent_turn_id)
+    session_id = (await store.get(ChatTurn, parent_turn_id)).session_id
+    records = await chat.subagents.for_session(session_id)
+    assert len(records) == 4
+    await _until(lambda: len(provider.child_requests) == 4)
+
+    # Every stop must be under way before any may finish, and one fails.
+    stop_turn, deliver = chat.stop_provider_turn, chat.subagents.deliver_pending
+    stopping: list[str] = []
+    together = asyncio.Event()
+    delivered: list[str] = []
+
+    async def stop_together(turn_id: str):
+        stopping.append(turn_id)
+        if len(stopping) == 4:
+            together.set()
+        await asyncio.wait_for(together.wait(), 5)
+        if turn_id == records[0].child_turn_id:
+            raise RuntimeError("stop refused")
+        return await stop_turn(turn_id)
+
+    async def count_delivery(parent_session_id: str) -> None:
+        delivered.append(parent_session_id)
+        await deliver(parent_session_id)
+
+    monkeypatch.setattr(chat, "stop_provider_turn", stop_together)
+    monkeypatch.setattr(chat.subagents, "deliver_pending", count_delivery)
+    failures = await chat.subagents.stop_many(records, reason=REQUESTED_STOP_NOTE)
+
+    assert [str(item) for item in failures] == ["stop refused"]
+    assert delivered.count(session_id) == 1
+    refused, *stopped = [await store.get(ChatSubagent, item.id) for item in records]
+    assert refused.status == ChatSubagentStatus.RUNNING
+    assert {item.status for item in stopped} == {ChatSubagentStatus.STOPPED}
+    assert {item.error for item in stopped} == {REQUESTED_STOP_NOTE}
+    posted = [
+        item
+        for item in await _messages(store, session_id)
+        if item.metadata.get("subagent_status") == "stopped"
+    ]
+    assert len(posted) == 3
+    monkeypatch.undo()
+    await chat.shutdown()
 
 
 async def test_stopping_parent_stops_its_subagents(tmp_path: Path) -> None:
