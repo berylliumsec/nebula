@@ -8138,6 +8138,18 @@ def create_execution_kernel(
                     await missions.resume_after_approval(
                         approval, actor_id=(await active_operator_id())
                     )
+                if (
+                    approval.origin == ToolCallOrigin.CHAT
+                    and (await approval_harness_turn(store, approval)) is None
+                ):
+                    # The same for a provider chat whose turn still waits on
+                    # this decision; a turn that moved on is left alone.
+                    if request.decision == "stop":
+                        await chat_service().stop_turn_for_approval(
+                            approval, repeated=True
+                        )
+                    else:
+                        chat_service().schedule_approval_resume(approval)
                 return approval
             raise HTTPException(
                 status_code=409,
@@ -8278,8 +8290,6 @@ def create_execution_kernel(
                 actor_id=operator_id,
                 idempotency_key=f"approval:{approval.id}:resolved",
             )
-        if automation_approval and harness_turn is None and approval_run is None:
-            return updated
         if harness_turn is not None:
             await harness_runtime.resolve_approval(updated)
             if request.decision == "stop":
@@ -8295,8 +8305,12 @@ def create_execution_kernel(
                     )
             return await store.get(Approval, updated.id)
         if approval.origin == ToolCallOrigin.CHAT:
+            # Core moves the turn itself: the decision can come from a screen
+            # (or from Butler) that never opens the chat to resume it.
             if request.decision == "stop":
-                (await chat_service().cancel_turn(approval.run_id))
+                await chat_service().stop_turn_for_approval(updated)
+            else:
+                chat_service().schedule_approval_resume(updated)
             return updated
         if (
             approval_run is not None
@@ -12111,25 +12125,32 @@ def create_execution_kernel(
             and getattr(http_request.state, "runtime_chat_resume", False)
             else None
         )
-        prepared = (
-            None
-            if service.has_active_provider_turn(turn_id)
-            else (await service.prepare_resume(turn_id))
-        )
-        if command_id is not None:
-            turn = await store.get(ChatTurn, turn_id)
-            async with store.database.session() as binding_session:
-                await bind_chat_command(
-                    binding_session,
-                    command_id=command_id,
-                    turn_id=turn_id,
-                    session_id=turn.session_id,
-                    name=CHAT_RESUME_COMMAND,
+        # An approval decision resumes its turn on its own, so this request can
+        # find it starting, running or already ended. One lock decides who
+        # starts it; the others follow that run.
+        async with service.turn_resume_lock(turn_id):
+            running = service.has_active_provider_turn(
+                turn_id
+            ) or service.ended_turn_stream_readable(
+                (await store.get(ChatTurn, turn_id))
+            )
+            prepared = None if running else (await service.prepare_resume(turn_id))
+            if command_id is not None:
+                turn = await store.get(ChatTurn, turn_id)
+                async with store.database.session() as binding_session:
+                    await bind_chat_command(
+                        binding_session,
+                        command_id=command_id,
+                        turn_id=turn_id,
+                        session_id=turn.session_id,
+                        name=CHAT_RESUME_COMMAND,
+                    )
+            if prepared is not None:
+                (await service.start_provider_turn(prepared, command_id=command_id))
+            elif command_id is not None:
+                await service.accept_existing_provider_turn(
+                    turn_id, command_id=command_id
                 )
-        if prepared is not None:
-            (await service.start_provider_turn(prepared, command_id=command_id))
-        elif command_id is not None:
-            await service.accept_existing_provider_turn(turn_id, command_id=command_id)
         if command_id is not None:
             return JSONResponse(
                 {

@@ -51,6 +51,7 @@ import logging
 import math
 import re
 import threading
+import weakref
 from collections import OrderedDict
 from collections.abc import (
     AsyncGenerator,
@@ -1377,6 +1378,20 @@ def _required_tool_names(
     if plan:
         names |= {"plan.submit"}
     return names
+
+
+def _final_answer_retryable(turn: ChatTurn) -> bool:
+    """Whether resuming this failed turn asks for its final answer again."""
+
+    recovery = turn.request_snapshot.get("final_answer_recovery")
+    attempts = recovery.get("attempts") if isinstance(recovery, dict) else None
+    return (
+        turn.status == ChatTurnStatus.FAILED
+        and turn.final_message_id is None
+        and isinstance(attempts, int)
+        and not isinstance(attempts, bool)
+        and attempts >= 2
+    )
 
 
 def _unresumed_goal_turn_reason(goal: ChatGoal) -> str | None:
@@ -2854,6 +2869,9 @@ _REFUSED_BUDGET_CLASS = "refused"
 # An approved chat tool call whose turn ended is settled only after this long
 # without a change, so a late start report from its runtime still wins.
 _STALE_APPROVED_CALL_AGE = timedelta(minutes=10)
+# A Stop saves its approval before it cancels the turn. The recovery pass
+# finishes one that never did, and leaves one this recent to its own request.
+_APPROVAL_STOP_SETTLE = timedelta(minutes=1)
 # Turns that own their in-flight calls; the settled-callback scan skips them.
 _CALLBACK_SCAN_ACTIVE_TURN_STATUSES = frozenset(
     {
@@ -3943,6 +3961,12 @@ class ChatService:
             self.provider_scheduler.config.global_tool_limit
         )
         self._active_provider_turns: dict[str, _ActiveProviderTurn] = {}
+        # One resume at a time per turn: an approval decision, the open chat's
+        # own resume request and the recovery pass can all ask for it.
+        self._turn_resume_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
+            weakref.WeakValueDictionary()
+        )
+        self._approval_resume_tasks: set[asyncio.Task[Any]] = set()
         self._naming_tasks: set[asyncio.Task[Any]] = set()
         # Set by the execution kernel: Butler monitors check a saved Butler
         # reply for promised steps (butler_monitors.follow_through).
@@ -4802,7 +4826,9 @@ class ChatService:
 
         try:
             latest = await self.store.get(ChatTurn, turn.id)
-        except NotFoundError:  # diagnostic-expected: the turn was deleted with its conversation
+        except (
+            NotFoundError
+        ):  # diagnostic-expected: the turn was deleted with its conversation
             return False
         if (
             latest.backend != ChatBackend.PROVIDER
@@ -6584,6 +6610,199 @@ class ChatService:
                         name=f"nebula-provider-chat-cleanup-{turn_id}",
                     )
 
+    def turn_resume_lock(self, turn_id: str) -> asyncio.Lock:
+        """Hold this from checking whether a turn runs until its resume started."""
+
+        return self._turn_resume_locks.setdefault(turn_id, asyncio.Lock())
+
+    def ended_turn_stream_readable(self, turn: ChatTurn) -> bool:
+        """Whether a resume request can only show how this turn already ended.
+
+        A decision resumes its turn itself, so the turn can end before the
+        open chat's own resume request arrives. That viewer gets the frames of
+        the finished run. A failed final answer can still be retried, so its
+        request is not answered from the old frames.
+        """
+
+        return self.has_provider_turn_stream(turn.id) and (
+            turn.status in {ChatTurnStatus.COMPLETE, ChatTurnStatus.CANCELLED}
+            or (
+                turn.status == ChatTurnStatus.FAILED
+                and not _final_answer_retryable(turn)
+            )
+        )
+
+    async def approval_provider_turn(self, approval: Approval) -> ChatTurn | None:
+        """The provider turn whose tool call asked for this approval.
+
+        A command card carries its conversation in ``run_id`` and names its
+        turn only through its tool call; other cards name the turn itself.
+        """
+
+        if approval.origin != ToolCallOrigin.CHAT:
+            return None
+        candidates = [approval.chat_turn_id]
+        if approval.tool_call_id is not None:
+            try:
+                call = await self.store.get(ToolCall, approval.tool_call_id)
+            except NotFoundError:  # diagnostic-expected: the card may outlive its call
+                pass
+            else:
+                candidates.append(call.chat_turn_id)
+        candidates.append(approval.run_id)
+        for turn_id in dict.fromkeys(item for item in candidates if item):
+            try:
+                turn = await self.store.get(ChatTurn, turn_id)
+            except NotFoundError:  # diagnostic-expected: run_id can name a conversation
+                continue
+            if (
+                turn.backend == ChatBackend.PROVIDER
+                and turn.engagement_id == approval.engagement_id
+            ):
+                return turn
+        return None
+
+    async def stop_turn_for_approval(
+        self, approval: Approval, *, repeated: bool = False
+    ) -> None:
+        """Cancel the turn whose approval the operator answered with Stop.
+
+        A repeated Stop finishes one whose cancellation was lost, so it only
+        reaches a turn that still waits on this approval.
+        """
+
+        turn = await self.approval_provider_turn(approval)
+        if turn is None or turn.status in {
+            ChatTurnStatus.COMPLETE,
+            ChatTurnStatus.CANCELLED,
+            ChatTurnStatus.FAILED,
+        }:
+            return
+        if repeated and (
+            turn.status != ChatTurnStatus.WAITING_APPROVAL
+            or turn.approval_id != approval.id
+        ):
+            return
+        await self.stop_provider_turn(turn.id)
+
+    def schedule_approval_resume(self, approval: Approval) -> None:
+        """Continue the turn a recorded decision answers, without a viewer.
+
+        The decision is already saved and its response does not wait for the
+        turn to prepare. A resume that cannot start now (its provider is off,
+        Core is stopping) is started by the periodic recovery pass.
+        """
+
+        async def resume() -> None:
+            try:
+                turn = await self.approval_provider_turn(approval)
+                if turn is not None:
+                    await self.resume_decided_approval(turn.id, approval.id)
+            except Exception as exc:
+                record_caught_exception(
+                    "chat",
+                    "chat.approval.resume_failed",
+                    "A response could not continue after its approval was decided; the next recovery pass retries.",
+                    exc,
+                    stage="approval-resume",
+                )
+
+        task = create_diagnostic_task(
+            resume(),
+            feature="chat",
+            event_code="chat.approval.resume",
+            failure_message="A response could not continue after its approval was decided.",
+            name=f"nebula-approval-resume-{approval.id}",
+        )
+        self._approval_resume_tasks.add(task)
+        task.add_done_callback(self._approval_resume_tasks.discard)
+
+    async def resume_decided_approval(self, turn_id: str, approval_id: str) -> bool:
+        """Start a turn parked on this approval once it is decided; True if started.
+
+        The approved call runs at most once. The per-turn lock admits one
+        resume at a time, a turn that is running or claimed is left alone, and
+        the tool ledger refuses to run a call again that already started.
+        """
+
+        async with self.turn_resume_lock(turn_id):
+            if self.shutting_down or self.has_active_provider_turn(turn_id):
+                return False
+            turn = await self.store.get(ChatTurn, turn_id)
+            if (
+                turn.backend != ChatBackend.PROVIDER
+                or turn.status != ChatTurnStatus.WAITING_APPROVAL
+                or turn.approval_id != approval_id
+                or turn.execution_claim_id is not None
+            ):
+                return False
+            approval = await self.store.get(Approval, approval_id)
+            if approval.status in {ApprovalStatus.PENDING, ApprovalStatus.CANCELLED}:
+                return False
+            if await is_held(self.store, turn.engagement_id, turn.session_id):
+                # The decision stays recorded; a pass after release resumes it.
+                return False
+            await self.start_provider_turn(await self.prepare_resume(turn.id))
+            return True
+
+    async def reconcile_decided_approvals(self) -> list[str]:
+        """Move turns still parked on an approval that was already decided.
+
+        Core can stop, or the resume can fail, between saving a decision and
+        starting the turn; a project hold defers it. An approved, edited,
+        rejected or expired approval resumes the turn. A cancelled one is a
+        Stop that did not reach the turn, so the turn is cancelled.
+        """
+
+        parked: list[tuple[str, Approval]] = []
+        with self.store.database.read_only():
+            async for turn in self.store.iter_readable_entities(
+                ChatTurn, {"status": ChatTurnStatus.WAITING_APPROVAL.value}
+            ):
+                if (
+                    turn.backend != ChatBackend.PROVIDER
+                    or turn.approval_id is None
+                    or turn.execution_claim_id is not None
+                    or self.has_active_provider_turn(turn.id)
+                ):
+                    continue
+                try:
+                    approval = await self.store.get(Approval, turn.approval_id)
+                except Exception as exc:
+                    record_caught_exception(
+                        "chat",
+                        "chat.approval.decision_unreadable",
+                        "A waiting response's approval could not be read; the next pass retries.",
+                        exc,
+                        stage="approval-resume",
+                    )
+                    continue
+                if approval.status != ApprovalStatus.PENDING:
+                    parked.append((turn.id, approval))
+        moved: list[str] = []
+        for turn_id, approval in parked:
+            try:
+                if approval.status == ApprovalStatus.CANCELLED:
+                    if (
+                        approval.decided_at is not None
+                        and utc_now() - approval.decided_at < _APPROVAL_STOP_SETTLE
+                    ):
+                        # The Stop that cancelled it may still be running.
+                        continue
+                    await self.stop_turn_for_approval(approval, repeated=True)
+                elif not await self.resume_decided_approval(turn_id, approval.id):
+                    continue
+                moved.append(turn_id)
+            except Exception as exc:
+                record_caught_exception(
+                    "chat",
+                    "chat.approval.reconcile_failed",
+                    "A response could not continue after its approval was decided; the next pass retries.",
+                    exc,
+                    stage="approval-resume",
+                )
+        return moved
+
     async def stop_provider_turn(self, turn_id: str) -> ChatTurn:
         runtime = self._active_provider_turns.get(turn_id)
         if runtime is not None and runtime.task is not None and not runtime.task.done():
@@ -6718,6 +6937,16 @@ class ChatService:
                 "A callback reconciliation pass failed; the next pass retries.",
                 exc,
                 stage="callback-recovery",
+            )
+        try:
+            await self.reconcile_decided_approvals()
+        except Exception as exc:
+            record_caught_exception(
+                "chat",
+                "chat.approval_recovery_tick_failed",
+                "A decided approval pass failed; the next pass retries.",
+                exc,
+                stage="approval-resume",
             )
         try:
             await self.reconcile_stalled_callback_waits()
@@ -7197,6 +7426,8 @@ class ChatService:
         ]
         tasks.extend(self._naming_tasks)
         tasks.extend(self._goal_dispatch_tasks.values())
+        # A decision whose resume had not started is resumed after the restart.
+        tasks.extend(self._approval_resume_tasks)
         # A cancelled background compaction persists nothing; the next turn
         # after a restart compacts for itself.
         tasks.extend(
@@ -8201,7 +8432,10 @@ class ChatService:
         from .goal_coordination import coordination_enabled
 
         agent_messaging_enabled = bool(
-            (request.allow_agent_messaging or await coordination_enabled(self.store, session))
+            (
+                request.allow_agent_messaging
+                or await coordination_enabled(self.store, session)
+            )
             and not subagent_child
             and engagement_id
             and profile.tools_verified_for(selected_model)
@@ -14348,7 +14582,9 @@ class ChatService:
         with self.store.database.read_only():
             async with self.store.database.session() as database_session:
                 manifest = await read_manifest(
-                    database_session, project_id=owner.engagement_id, session_id=owner.id
+                    database_session,
+                    project_id=owner.engagement_id,
+                    session_id=owner.id,
                 )
             if manifest.revision:
                 return manifest
@@ -14365,7 +14601,10 @@ class ChatService:
             for old in await self.store.list_session_entities(ChatTurn, owner.id):
                 if old.backend != ChatBackend.PROVIDER or not old.tools_enabled:
                     continue
-                if old.final_message_id and old.final_message_id not in visible_messages:
+                if (
+                    old.final_message_id
+                    and old.final_message_id not in visible_messages
+                ):
                     continue
                 if old.final_message_id is None and old.id not in visible_turns:
                     continue
@@ -15518,7 +15757,9 @@ class ChatService:
                 )
             try:
                 (await self.subagents.check_bulk_progress(updated))
-            except Exception as exc:  # diagnostic-expected: a signal only; the child keeps working
+            except (
+                Exception
+            ) as exc:  # diagnostic-expected: a signal only; the child keeps working
                 record_caught_exception(
                     "chat",
                     "chat.subagent.bulk_check_in_failed",
@@ -16838,14 +17079,7 @@ class ChatService:
             if isinstance(final_answer_recovery_value, dict)
             else None
         )
-        retrying_final_answer = (
-            turn.status == ChatTurnStatus.FAILED
-            and turn.final_message_id is None
-            and final_answer_recovery is not None
-            and isinstance(final_answer_recovery.get("attempts"), int)
-            and not isinstance(final_answer_recovery.get("attempts"), bool)
-            and final_answer_recovery["attempts"] >= 2
-        )
+        retrying_final_answer = _final_answer_retryable(turn)
         if (
             turn.status
             not in {
@@ -21563,7 +21797,9 @@ class ChatService:
                     or bool(item.request_snapshot.get("recovery", {}).get("required"))
                 ]
                 if active:
-                    raise ChatHistoryConflict("chat session already has an active response")
+                    raise ChatHistoryConflict(
+                        "chat session already has an active response"
+                    )
                 session = prepared.session or prepared.pending_session
                 if session is None:
                     raise ChatError("provider chat is missing its durable session")

@@ -3559,6 +3559,13 @@ class CodexAppServerConnection(HarnessConnection):
         its process or connection ended; the turn loop then reads that failure.
         """
 
+        if not decision.done():
+            # Codex can resolve this request while an earlier card is open, so
+            # its withdrawal is already waiting when this card opens.
+            for index, frame in enumerate(self._backlog):
+                if _codex_withdrew(frame, request_id, self.external_session_id):
+                    del self._backlog[index]
+                    return _RequestWithdrawn()
         bounds = harness_silence_bounds()
         while not decision.done():
             if any(isinstance(frame, BaseException) for frame in self._backlog):

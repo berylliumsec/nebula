@@ -46,6 +46,7 @@ and then pausing them one by one. It did not hold:
 | A scheduled harness Mission that comes due | Waits, still queued, and starts after release. |
 | Delegated Mission synthesis | Waits for release instead of ending the Mission. |
 | Delegated Mission whose supervisor turn a Core restart interrupted | Stays running, watched and within its budgets. The turn resumes after release. |
+| Provider chat resume after an approval decision | The decision stays recorded and the turn stays parked. The recovery pass resumes it after release. |
 | Mission resume after an approval decision | Refused (409). The decision stays recorded; posting it again after release resumes the Mission. |
 
 ## Chat holds
