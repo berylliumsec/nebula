@@ -1739,7 +1739,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
       return;
     }
     // Claimed before Core answers: a second click must not start it again and drop the first run's result.
-    if (actionExecutionRef.current.size > 0) return;
+    if (actionExecutionRef.current.has(action.id)) return;
     actionExecutionRef.current.set(action.id, action);
     setStartingActionId(action.id);
     setResearchError(undefined);
