@@ -354,6 +354,7 @@ class AuthenticationApi:
                         raise HTTPException(
                             409, "Device changed; refresh before revoking it"
                         ) from None
+            authentication.device_revoked(device)
             if current is not None and current.id == device_id:
                 response.delete_cookie("nebula_device", path="/")
                 response.delete_cookie("nebula_csrf", path="/")
