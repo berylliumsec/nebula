@@ -387,6 +387,22 @@ class StagedDeployer:
         return effect
 
     @staticmethod
+    def _retirement_uncertain(journal: dict, runtime_id: str) -> bool:
+        """Whether this deployment's own retirement still lacks an outcome.
+
+        Such a step is settled from Core's receipt or status, never sent again,
+        so a completed deployment does not keep an uncertain step.
+        """
+
+        return any(
+            step.get("action") == "retire"
+            and step.get("parameters") == {"runtime_id": runtime_id}
+            and (step.get("receipt") or {}).get("state") == "uncertain"
+            and "settled" not in step
+            for step in journal.get("steps", {}).values()
+        )
+
+    @staticmethod
     def _unowned_old_workers(status: dict, version: str) -> list[str]:
         """Execution workers of another version that own no project."""
         processes = status.get("processes")
@@ -1344,7 +1360,7 @@ class StagedDeployer:
                 if isinstance(listed, list) and not any(
                     isinstance(row, dict) and row.get("runtime_id") == source_id
                     for row in listed
-                ):
+                ) and not self._retirement_uncertain(journal, source_id):
                     # Core already ended the source: an evicted source whose
                     # project Core recovered onto this deployment's own
                     # prepared target. Nothing is left to retire.
