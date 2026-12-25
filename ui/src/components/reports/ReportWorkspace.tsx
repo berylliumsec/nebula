@@ -117,6 +117,23 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
   const [signing, setSigning] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [writingTarget, setWritingTarget] = useState<{ kind: "summary" } | { kind: "note"; observationId: string }>();
+  // What is on screen now, for a request that finishes after the operator moved on.
+  const shownRef = useRef({ mounted: true, projectId: engagement?.id, selectedId });
+  shownRef.current = { ...shownRef.current, projectId: engagement?.id, selectedId };
+  useEffect(() => {
+    shownRef.current.mounted = true;
+    return () => { shownRef.current.mounted = false; };
+  }, []);
+  const projectIsShown = (projectId: string) => shownRef.current.mounted && shownRef.current.projectId === projectId;
+  // Names the open New report dialog; Cancel retires it without stopping its request.
+  const createDialogRef = useRef(0);
+  const closeCreate = () => {
+    createDialogRef.current += 1;
+    setCreating(false);
+    // The pending request already carries this title; a new report needs its own.
+    if (createSaving) setNewTitle("");
+    setCreateSaving(false);
+  };
   const readOnly = selected?.status === "final";
   const writingRuntimes = useMemo(
     () => aiRuntimeOptions(providers, harnesses),
@@ -221,6 +238,8 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
   const create = async (event: FormEvent) => {
     event.preventDefault();
     if (!engagement) return;
+    const dialog = createDialogRef.current;
+    const dialogIsOpen = () => projectIsShown(engagement.id) && createDialogRef.current === dialog;
     setCreateSaving(true);
     setError(undefined);
     try {
@@ -231,15 +250,17 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
           title: newTitle.trim(),
           findingIds: findings.filter((finding) => ["validated", "confirmed"].includes(finding.status)).map((finding) => finding.id),
         });
+      // The report is saved either way and is in the list.
+      if (!dialogIsOpen()) return;
       setSelectedId(report.id);
       navigate(routeFor(report.id));
       setNewTitle("");
       setCreating(false);
     } catch (createError) {
       void logCaughtDiagnostic("interface.reports_page.caught_failure_01", "A handled interface operation failed.", createError, "reports_page");
-      setError(createError instanceof Error ? createError.message : "Could not create the report.");
+      if (dialogIsOpen()) setError(createError instanceof Error ? createError.message : "Could not create the report.");
     } finally {
-      setCreateSaving(false);
+      if (dialogIsOpen()) setCreateSaving(false);
     }
   };
 
@@ -304,6 +325,7 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
   const openCreate = async () => {
     if (!await allowDiscard()) return;
     setError(undefined);
+    createDialogRef.current += 1;
     setCreating(true);
     setTemplates(undefined);
     if (!api || !engagement) return;
@@ -411,6 +433,7 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
   const remove = async () => {
     if (!selected || !engagement || selected.status === "final" || dirty || deleting) return;
     const target = selected;
+    const targetIsShown = () => projectIsShown(engagement.id) && shownRef.current.selectedId === target.id;
     const approved = await confirm({
       title: `Permanently delete ${target.title}?`,
       message: "This removes the saved draft or review report. Its source findings, notes and evidence remain. A signed final report cannot be deleted.",
@@ -422,11 +445,12 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
     setError(undefined);
     try {
       await deleteReport(target.id, engagement.id, target.revision);
+      if (!targetIsShown()) return;
       setSelectedId("");
       navigate(routeFor(), {replace: true});
     } catch (caught) {
       void logCaughtDiagnostic("interface.reports_page.delete_failed", "A report deletion could not be confirmed.", caught, "reports_page");
-      setError(caught instanceof Error ? caught.message : "Core could not confirm the report deletion. Inspect Reports before retrying.");
+      if (targetIsShown()) setError(caught instanceof Error ? caught.message : "Core could not confirm the report deletion. Inspect Reports before retrying.");
     } finally {
       setDeleting(false);
     }
@@ -521,7 +545,7 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
         </aside>
         </>}
       </div>}
-      {creating && <ModalSurface as="form" className="provider-dialog resource-dialog" labelledBy="report-dialog-title" onClose={() => setCreating(false)} onSubmit={(event) => void create(event)}><header><div><small>Persisted deliverable</small><h2 id="report-dialog-title">New report</h2></div><button className="icon-button subtle" type="button" aria-label="Close report dialog" onClick={() => setCreating(false)}><X size={17} /></button></header><label>Title<input required autoFocus value={newTitle} placeholder={`${engagement?.name ?? "Engagement"} assessment`} onChange={(event) => setNewTitle(event.target.value)} /></label><label>Format<select value={newTemplateId} disabled={!templates} onChange={(event) => setNewTemplateId(event.target.value)}>{!templates && <option value="">Loading templates…</option>}{templates && <option value="">Findings report (no template)</option>}{templates?.map((template) => <option key={template.id} value={template.id}>{template.spec.name}{template.isDefault ? " · default" : ""}</option>)}</select></label><p className="provider-dialog-note">{newTemplateId ? "The report copies this template's fields and sections. Link goals in the editor so Butler can draft from them." : "Validated and confirmed findings are included initially and can be changed in the editor. Import formats under Settings › Report templates."}</p>{error && <DiagnosticErrorNotice error={error} fallback="The operation could not be completed." compact />}<footer><button className="button secondary" type="button" onClick={() => setCreating(false)}>Cancel</button><button className="button primary" type="submit" disabled={createSaving || !newTitle.trim()}>{createSaving ? "Creating…" : "Create report"}</button></footer></ModalSurface>}
+      {creating && <ModalSurface as="form" className="provider-dialog resource-dialog" labelledBy="report-dialog-title" onClose={closeCreate} onSubmit={(event) => void create(event)}><header><div><small>Persisted deliverable</small><h2 id="report-dialog-title">New report</h2></div><button className="icon-button subtle" type="button" aria-label="Close report dialog" onClick={closeCreate}><X size={17} /></button></header><label>Title<input required autoFocus value={newTitle} placeholder={`${engagement?.name ?? "Engagement"} assessment`} onChange={(event) => setNewTitle(event.target.value)} /></label><label>Format<select value={newTemplateId} disabled={!templates} onChange={(event) => setNewTemplateId(event.target.value)}>{!templates && <option value="">Loading templates…</option>}{templates && <option value="">Findings report (no template)</option>}{templates?.map((template) => <option key={template.id} value={template.id}>{template.spec.name}{template.isDefault ? " · default" : ""}</option>)}</select></label><p className="provider-dialog-note">{newTemplateId ? "The report copies this template's fields and sections. Link goals in the editor so Butler can draft from them." : "Validated and confirmed findings are included initially and can be changed in the editor. Import formats under Settings › Report templates."}</p>{error && <DiagnosticErrorNotice error={error} fallback="The operation could not be completed." compact />}<footer><button className="button secondary" type="button" onClick={closeCreate}>Cancel</button><button className="button primary" type="submit" disabled={createSaving || !newTitle.trim()}>{createSaving ? "Creating…" : "Create report"}</button></footer></ModalSurface>}
       {signoffOpen && selected && <ModalSurface as="form" className="provider-dialog resource-dialog" labelledBy="report-signoff-title" onClose={() => setSignoffOpen(false)} onSubmit={(event) => void completeSignoff(event)}><header><div><small>Revision {selected.revision} · permanent attribution</small><h2 id="report-signoff-title">Sign off final report</h2></div><button className="icon-button subtle" type="button" aria-label="Close report sign-off" disabled={signing} onClick={() => setSignoffOpen(false)}><X size={17} /></button></header><p className="provider-dialog-note">Sign-off finalizes this saved revision and makes it read-only. Included findings must already be validated.</p>{!activeOperator && <label>Your display name<input required autoFocus maxLength={200} value={signoffName} placeholder="Name shown in report attribution" onChange={(event) => setSignoffName(event.target.value)} /></label>}{activeOperator && <label>Signing as<input value={activeOperator.displayName} readOnly aria-readonly="true" /></label>}<label>Attestation<textarea required rows={4} maxLength={2000} value={attestation} onChange={(event) => setAttestation(event.target.value)} /></label>{error && <DiagnosticErrorNotice error={error} fallback="The operation could not be completed." compact />}<footer><button className="button secondary" type="button" disabled={signing} onClick={() => setSignoffOpen(false)}>Cancel</button><button className="button primary" type="submit" disabled={signing || !attestation.trim() || (!activeOperator && !signoffName.trim())}>{signing ? <><LoaderCircle className="spin" size={15} /> Signing…</> : <><BadgeCheck size={15} /> Sign off report</>}</button></footer></ModalSurface>}
       {preview && <ReportPdfPreview pdf={preview.pdf} title={preview.title} revision={preview.revision} filename={`${safeFilename(preview.title)}.pdf`} onClose={() => setPreview(undefined)} />}
       {writingTarget && api && engagement && (writingTarget.kind === "summary" || writingObservation) && <AIWritingDialog

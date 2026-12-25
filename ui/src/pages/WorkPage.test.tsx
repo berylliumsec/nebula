@@ -1,6 +1,6 @@
 import { act, render, screen, within, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
+import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "../api/client";
 import { WorkPage } from "./WorkPage";
@@ -761,5 +761,85 @@ describe("Work stages", () => {
     await user.click(within(subprojects).getByRole("button", { name: "Show all subprojects" }));
     expect(within(subprojects).getAllByRole("link")).toHaveLength(2);
     expect(within(rollup).getByRole("link", { name: /^Draft:/ })).not.toHaveAttribute("aria-current");
+  });
+
+  describe("a save that finishes after the operator moved on", () => {
+    const Where = () => <output aria-label="where">{useLocation().pathname}</output>;
+    const openAt = (at: string) => render(<MemoryRouter initialEntries={[at]}>
+      <Link to="/projects/project-1/work/item-1">go item-1</Link><Link to="/projects/project-1/work/item-2">go item-2</Link><Link to="/elsewhere">go elsewhere</Link><Where />
+      <Routes><Route path="/projects/:projectId/work/:itemId?" element={<WorkPage />} /><Route path="*" element={null} /></Routes>
+    </MemoryRouter>);
+    const outcomes = () => {
+      workspace.engagements = [staged({ workOutcomes: [{ key: "won", label: "Won", final: true, tone: "green" }] })] as typeof workspace.engagements;
+      saved.items = [saved.item, { ...saved.item, id: "item-2", title: "Second item" }];
+    };
+    const reason = () => screen.getByRole("textbox", { name: /Reason/ });
+    const typeOutcome = async (user: ReturnType<typeof userEvent.setup>, text: string) => {
+      await user.selectOptions(await screen.findByRole("combobox", { name: "Outcome" }), "won");
+      await user.type(reason(), text);
+    };
+    /** Hold the first matching request; the returned call lets it finish. */
+    const hold = (matches: (path: string, init?: RequestInit) => boolean) => {
+      const original = workspace.api.request.getMockImplementation()!;
+      let open!: () => void;
+      const gate = new Promise<void>((resolve) => { open = resolve; });
+      let held = false;
+      workspace.api.request.mockImplementation(async (path: string, init?: RequestInit) => {
+        if (held || !matches(path, init)) return original(path, init);
+        held = true;
+        await gate;
+        return original(path, init);
+      });
+      return async () => {
+        expect(held).toBe(true);
+        await act(async () => { open(); await new Promise((resolve) => setTimeout(resolve, 100)); });
+        workspace.api.request.mockImplementation(original);
+      };
+    };
+
+    it("keeps the outcome typed on another item", async () => {
+      const user = userEvent.setup();
+      outcomes();
+      openAt("/projects/project-1/work/item-1");
+      await typeOutcome(user, "first");
+      const finish = hold((path, init) => path.endsWith("/work/item-1") && init?.method === "PATCH");
+      await user.click(screen.getByRole("button", { name: "Close as Won" }));
+      await user.click(screen.getByText("go item-2"));
+      await waitFor(() => expect(reason()).toHaveValue(""));
+      await typeOutcome(user, "typed on item two");
+      await finish();
+      expect(saved.item).toMatchObject({ outcome: "won", outcome_reason: "first" });
+      expect(reason()).toHaveValue("typed on item two");
+      expect(screen.getByRole("combobox", { name: "Outcome" })).toHaveValue("won");
+      delete saved.item.outcome; delete saved.item.outcome_reason;
+    });
+
+    it("keeps a conflict message after the reload it causes, on its own item only", async () => {
+      const user = userEvent.setup();
+      outcomes();
+      openAt("/projects/project-1/work/item-1");
+      await typeOutcome(user, "first");
+      saved.beforePatch = (item) => { item.revision = 9; };
+      await user.click(screen.getByRole("button", { name: "Close as Won" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent("This item changed. Its latest version is shown; set the outcome again.");
+      await act(async () => { live.onChange?.("work"); await new Promise((resolve) => setTimeout(resolve, 100)); });
+      expect(screen.getByRole("alert")).toHaveTextContent("This item changed.");
+      await user.click(screen.getByText("go item-2"));
+      await waitFor(() => expect(reason()).toHaveValue(""));
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
+
+    it("creates the item without pulling the operator back", async () => {
+      const user = userEvent.setup();
+      openAt("/projects/project-1/work");
+      await user.click((await screen.findAllByRole("button", { name: /New (work )?item/ }))[0]);
+      await user.type(screen.getByRole("textbox", { name: "Title" }), "Later");
+      const finish = hold((path, init) => path.endsWith("/work") && init?.method === "POST");
+      await user.click(screen.getByRole("button", { name: "Create item" }));
+      await user.click(screen.getByText("go elsewhere"));
+      await finish();
+      expect(saved.items).toContainEqual(expect.objectContaining({ title: "Later" }));
+      expect(screen.getByLabelText("where")).toHaveTextContent("/elsewhere");
+    });
   });
 });

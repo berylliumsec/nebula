@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Plus, RotateCcw, X } from "lucide-react";
-import type { ApiClient } from "../api/client";
+import { ApiError, type ApiClient } from "../api/client";
 import { BUTLER_GOAL_MODELS_CHANGED_EVENT, type GoalModelRuntime } from "../api/butlerGoalModels";
 import {
   getButlerReviewerModels,
@@ -48,6 +48,13 @@ function clean(list: Draft | undefined): ReviewerRuntime[] {
     }));
 }
 
+/** The rows as edited, including a slot whose model is not picked yet. */
+function draftKey(rows: Rows): string {
+  const slots = (list: Draft) => list.map((item) => clean([item])[0] ?? null);
+  return JSON.stringify([slots(rows.default), Object.entries(rows.stages).filter(([, list]) => list.length)
+    .sort(([left], [right]) => left < right ? -1 : 1).map(([stage, list]) => [stage, slots(list)])]);
+}
+
 function payload(rows: Rows, order: string[]): { default: ReviewerRow | null; stages: ReviewerRow[] } {
   const first = clean(rows.default);
   return {
@@ -74,6 +81,11 @@ export function ButlerReviewerSettings({ api, previewMode = false }: { api?: Api
   const [error, setError] = useState<string>();
   const [notice, setNotice] = useState<string>();
   const [refreshKey, setRefreshKey] = useState(0);
+  // Reviewers saved elsewhere while this form holds unsaved rows. The rows
+  // stay; saving them replaces these only after the operator was told.
+  const [newer, setNewer] = useState<ButlerReviewerModels>();
+  const held = useRef({ data, rows });
+  held.current = { data, rows };
 
   const load = useCallback((signal?: AbortSignal) => {
     if (!api || previewMode) return Promise.resolve();
@@ -81,9 +93,20 @@ export function ButlerReviewerSettings({ api, previewMode = false }: { api?: Api
     return getButlerReviewerModels(api, signal)
       .then((next) => {
         if (signal?.aborted) return;
+        setError(undefined);
+        const { data: base, rows: draft } = held.current;
+        // A read that started before a save can answer after it.
+        if (base && next.revision < base.revision) return;
+        if (base && draftKey(draft) !== draftKey(rowsFrom(base))) {
+          if (next.revision !== base.revision) { setNewer(next); return; }
+          // Keep a stage that left the catalog while it has unsaved reviewers.
+          const listed = new Set(next.stage_catalog.map((item) => key(item.label)));
+          setData({ ...next, stage_catalog: [...next.stage_catalog, ...base.stage_catalog.filter((item) => !listed.has(key(item.label)) && draft.stages[key(item.label)]?.length)] });
+          return;
+        }
+        setNewer(undefined);
         setData(next);
         setRows(rowsFrom(next));
-        setError(undefined);
       })
       .catch((caught) => {
         if (signal?.aborted) return;
@@ -122,6 +145,13 @@ export function ButlerReviewerSettings({ api, previewMode = false }: { api?: Api
       ? { ...current, default: edit(current.default) }
       : { ...current, stages: { ...current.stages, [key(label)]: edit(current.stages[key(label)] ?? []) } });
   };
+  const discard = () => {
+    const saved = newer ?? data;
+    if (!saved) return;
+    setNewer(undefined);
+    setData(saved);
+    setRows(rowsFrom(saved));
+  };
   const setReviewer = (label: string | null, index: number, runtime: ReviewerRuntime | null | undefined) => change(label, (list) => {
     const next = [...list];
     if (runtime === undefined) next.splice(index, 1); else next[index] = runtime;
@@ -133,14 +163,17 @@ export function ButlerReviewerSettings({ api, previewMode = false }: { api?: Api
     setSaving(true);
     setError(undefined);
     try {
-      const next = await saveButlerReviewerModels(api, payload(rows, order), data.revision);
+      const next = await saveButlerReviewerModels(api, payload(rows, order), (newer ?? data).revision);
+      setNewer(undefined);
       setData(next);
       setRows(rowsFrom(next));
       setNotice("Saved. The next review uses it.");
       announceSettingsSaved("Independent reviewers saved");
     } catch (caught) {
       void logCaughtDiagnostic("interface.butler_reviewer_models.save_failed", "Independent reviewers could not be saved.", caught, "butler");
-      setError(caught instanceof Error ? caught.message : "Could not save reviewers.");
+      // Someone else saved first: read theirs, so the operator chooses.
+      if (caught instanceof ApiError && caught.status === 409) await load();
+      else setError(caught instanceof Error ? caught.message : "Could not save reviewers.");
     } finally {
       setSaving(false);
     }
@@ -191,11 +224,12 @@ export function ButlerReviewerSettings({ api, previewMode = false }: { api?: Api
         <p>Before Butler closes a goal, a reviewer checks its proposal and evidence. Core tries the goal's stage reviewers in order and skips one that can't run, such as one out of usage. A saved change applies to the next review.</p>
       </div>
       <div className={styles.actions}>
-        <button type="button" className="icon-button subtle" disabled={!dirty || saving} onClick={() => data && setRows(rowsFrom(data))} aria-label="Discard reviewer changes" title="Discard changes"><RotateCcw size={16} aria-hidden="true" /></button>
-        <button type="button" className="button primary" disabled={!dirty || !editable} onClick={() => void save()} aria-label="Save reviewers">{saving ? "Saving…" : "Save"}</button>
+        <button type="button" className="icon-button subtle" disabled={(!dirty && !newer) || saving} onClick={discard} aria-label="Discard reviewer changes" title="Discard changes"><RotateCcw size={16} aria-hidden="true" /></button>
+        <button type="button" className="button primary" disabled={!dirty || !editable} onClick={() => void save()} aria-label={newer ? "Replace saved reviewers" : "Save reviewers"}>{saving ? "Saving…" : newer ? "Replace saved" : "Save"}</button>
       </div>
     </div>
     {error && <p className="form-error" role="alert">{error}</p>}
+    {newer && <p className={styles.warning} role="alert">Reviewers were saved elsewhere since you opened them. Your unsaved rows are kept. Replace saved overwrites the newer reviewers; Discard shows them.</p>}
     {notice && <p className="setup-footnote" role="status">{notice}</p>}
     {loading && !data && <p className="setup-footnote">Reading reviewers…</p>}
     {data && <>

@@ -254,6 +254,8 @@ function LiveContainerTerminal({
       setState(next);
       onSocketState(next);
     };
+    // Output arrives as bytes, and a chunk can end inside a character.
+    const networkOutputDecoder = new TextDecoder();
     const socket = new ContainerTerminalSocket({
       apiBaseUrl,
       token: apiToken,
@@ -261,7 +263,7 @@ function LiveContainerTerminal({
       onState: updateState,
       onOutput: (data) => {
         terminal.write(data);
-        networkOutputRef.current = `${networkOutputRef.current}${data}`.slice(-4_096);
+        networkOutputRef.current = `${networkOutputRef.current}${networkOutputDecoder.decode(data, { stream: true })}`.slice(-4_096);
         if (/ipv[46] forwarding is disabled|bridge forwarding is disabled|network forwarding is disabled/i.test(networkOutputRef.current)) {
           setNetworkWarning("The container runtime reports that host IP forwarding is disabled. Outbound IPv4 or IPv6 connections may fail even though the bridge is permitted. Enable forwarding for Docker or Podman and restart the runtime, or continue with offline work.");
         }

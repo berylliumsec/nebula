@@ -677,6 +677,16 @@ function useShallowStable<T extends object>(value: T): T {
  * One object whose methods never change identity and always call the handlers
  * from the latest committed render. Rows keep it as a prop without re-rendering.
  */
+/** A pending flag for each chat, so an action still running in one never blocks or releases another's. */
+function useBusyInChat(chat: string): [boolean, (busy: boolean) => void] {
+  const [busyChats, setBusyChats] = useState<ReadonlySet<string>>(() => new Set());
+  return [busyChats.has(chat), (busy) => setBusyChats((current) => {
+    const next = new Set(current);
+    if (busy) next.add(chat); else next.delete(chat);
+    return next;
+  })];
+}
+
 function useStableActions<T extends object>(actions: T): T {
   const latest = useRef(actions);
   useLayoutEffect(() => { latest.current = actions; });
@@ -1523,6 +1533,15 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
   // that awaited asks this before it touches the transcript, composer or URL,
   // which may show another chat by then.
   const chatIsOpen = () => activeEngagementIdRef.current === engagement?.id && activeSessionIdRef.current === sessionId;
+  // The chat open now, or none once this page was left: a Workbench opened
+  // again since has its own instance, which owns the URL.
+  const workbenchShownRef = useRef(true);
+  useEffect(() => {
+    workbenchShownRef.current = true;
+    return () => { workbenchShownRef.current = false; };
+  }, []);
+  const openChatId = () => workbenchShownRef.current ? activeSessionIdRef.current : "";
+  const attachedChatRequestRef = useRef(0);
   // A deep link can render the composer before its Core session is selected.
   // Keep it unavailable until the URL and active draft owner agree.
   const requestedSessionPending = Boolean(requestedSessionId && requestedSessionId !== sessionId);
@@ -1627,7 +1646,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
   const [historicalActivityState, setHistoricalActivityState] = useState<Record<string, "loading" | "loaded" | "failed">>({});
   const [historicalActivityErrors, setHistoricalActivityErrors] = useState<Record<string, string>>({});
   const [interactionAnswers, setInteractionAnswers] = useState<Record<string, string>>({});
-  const [harnessControlBusy, setHarnessControlBusy] = useState(false);
+  const [harnessControlBusy, setHarnessControlBusy] = useBusyInChat(sessionId);
   const [artifactInspector, setArtifactInspector] = useState<ToolLifecycleCard>();
   const [artifactQuery, setArtifactQuery] = useState("");
   const [artifactSearch, setArtifactSearch] = useState<ToolOutputSearchResult>();
@@ -1756,7 +1775,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
   const approvalRestorationRef = useRef<string | undefined>(undefined);
   const [messages, setMessages] = useState<ConversationMessage[]>([]);
   const [showInheritedHistory, setShowInheritedHistory] = useState(false);
-  const [sideChatBusy, setSideChatBusy] = useState(false);
+  const [sideChatBusy, setSideChatBusy] = useBusyInChat(sessionId);
   const [sideChatError, setSideChatError] = useState<string>();
   useEffect(() => setShowInheritedHistory(false), [sessionId]);
   const [replacedMessages, setReplacedMessages] = useState<PersistedChatMessage[]>([]);
@@ -2317,7 +2336,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     const current = await api.getChatSession(sessionId);
     const saved = await api.pinChatNotebook(sessionId, next, current.revision);
     setSessions(items => items.map(item => item.id === saved.id ? saved : item));
-    if (next) chooseNotebookPath(next);
+    if (next && workbenchShownRef.current && chatIsOpen()) chooseNotebookPath(next);
   };
   useEffect(() => {
     if (!activeChatSession) return;
@@ -2451,6 +2470,9 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
 
   const detachActiveChatStream = () => {
     setChatReconnecting(false);
+    // A turn can be known without a stream (its viewer ended, or a decision
+    // was only recorded). Kept here, the next chat's Stop would cancel it.
+    activeProviderTurnIdRef.current = undefined;
     const controller = abortRef.current;
     if (!detachChatStream(
       controller,
@@ -2459,7 +2481,6 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     )) return false;
     abortRef.current = undefined;
     streamBackendRef.current = undefined;
-    activeProviderTurnIdRef.current = undefined;
     return true;
   };
   const commandRuntimeReason = !modelVerified
@@ -3506,7 +3527,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
         clearChatFollowUps(scopedChatStorage, chatFollowUpStorageKey(engagement.id, session.id, storageScope?.key));
       }
       setSessions((current) => current.filter((item) => item.id !== session.id));
-      if (sessionId === session.id) {
+      if (openChatId() === session.id) {
         resetConversation(false, { discardDraft: true });
         openUnattachedChatView();
       }
@@ -3571,10 +3592,11 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       setSessions((current) => current.filter((session) => !deletedIds.has(session.id)));
       if (!failures.length) setChatError(error instanceof Error ? error.message : "Conversations were deleted, but the list could not be refreshed.");
     }
-    const selectedConversationStillExists = authoritativeSessions
-      ? authoritativeSessions.some((session) => session.id === sessionId)
-      : !deletedIds.has(sessionId);
-    if (sessionId && !selectedConversationStillExists) {
+    const openId = openChatId();
+    // A chat opened since may be newer than the list just read.
+    const openConversationGone = deletedIds.has(openId)
+      || (openId === sessionId && authoritativeSessions && !authoritativeSessions.some((session) => session.id === openId));
+    if (openId && openConversationGone) {
       resetConversation(false, { discardDraft: true });
       openUnattachedChatView();
     }
@@ -3748,7 +3770,8 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
           imageDrafts.discard(chatDraftStorageKey(projectId, id, storageScope?.key));
           clearChatFollowUps(scopedChatStorage, chatFollowUpStorageKey(projectId, id, storageScope?.key));
         }
-        if (sessionId && result.succeededIds.includes(sessionId)) {
+        const openId = openChatId();
+        if (openId && result.succeededIds.includes(openId)) {
           resetConversation(false, { discardDraft: true });
           openUnattachedChatView();
         }
@@ -3811,6 +3834,8 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     }
   };
 
+  const renamingSessionIdRef = useRef(renamingSessionId);
+  renamingSessionIdRef.current = renamingSessionId;
   const startRenamingConversation = (session: ChatSessionSummary) => {
     setSessionActionsId(undefined);
     setRenamingSessionId(session.id);
@@ -3845,11 +3870,14 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
         expectedRevision: revision,
       }));
       setSessions((current) => current.map((item) => item.id === updated.id ? updated : item));
-      setRenamingSessionId(undefined);
-      setRenameDraft("");
+      // A name field opened since on another conversation keeps its text.
+      if (renamingSessionIdRef.current === session.id) {
+        setRenamingSessionId(undefined);
+        setRenameDraft("");
+      }
     } catch (error) {
       void logCaughtDiagnostic("interface.sessions_page.caught_failure_07", "A handled interface operation failed.", error, "sessions_page");
-      setRenameError(error instanceof Error ? error.message : "Could not rename the conversation.");
+      if (renamingSessionIdRef.current === session.id) setRenameError(error instanceof Error ? error.message : "Could not rename the conversation.");
     } finally {
       setRenamingBusy(false);
     }
@@ -4839,7 +4867,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       }
     } catch (error) {
       void logCaughtDiagnostic("interface.sessions_page.side_chat_discard", "The side chat could not be discarded.", error, "sessions_page");
-      setSideChatError(error instanceof Error ? error.message : "Could not close the side chat. Retry.");
+      if (chatIsOpen()) setSideChatError(error instanceof Error ? error.message : "Could not close the side chat. Retry.");
     } finally {
       setSideChatBusy(false);
     }
@@ -4939,7 +4967,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       }
     } catch (error) {
       void logCaughtDiagnostic("interface.sessions_page.side_chat", "Side chat creation failed.", error, "sessions_page");
-      setChatError(error instanceof Error ? error.message : "Could not open a side chat. Retry from the conversation toolbar.");
+      if (chatIsOpen()) setChatError(error instanceof Error ? error.message : "Could not open a side chat. Retry from the conversation toolbar.");
     } finally {
       setSideChatBusy(false);
     }
@@ -5275,6 +5303,9 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
 
   const openAttachedChat = async (id: string) => {
     if (!api || !engagement) return;
+    const request = ++attachedChatRequestRef.current;
+    // The operator may choose another chat, or another link, during the read.
+    const stillWanted = () => workbenchShownRef.current && chatIsOpen() && attachedChatRequestRef.current === request;
     setChatError(undefined);
     let summary: ChatSessionSummary | undefined;
     try {
@@ -5282,12 +5313,13 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       // the current sidebar page.
       summary = await api.getChatSession(id);
       if (summary.engagementId !== engagement.id || summary.isSideChat) throw new Error("The conversation does not belong to this project.");
-      setSessions((current) => mergeRecentListedSessions(current, [summary!]));
+      if (activeEngagementIdRef.current === engagement.id) setSessions((current) => mergeRecentListedSessions(current, [summary!]));
     } catch (error) {
       void logCaughtDiagnostic("interface.sessions_page.caught_failure_11", "A handled interface operation failed.", error, "sessions_page");
-      setChatError(error instanceof Error ? error.message : "Could not open the execution conversation.");
+      if (stillWanted()) setChatError(error instanceof Error ? error.message : "Could not open the execution conversation.");
       return;
     }
+    if (!stillWanted()) return;
     if (summary) {
       const next = summary.assistantConfig;
       setRuntimeKind(summary.backend);
@@ -5418,11 +5450,12 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
           : message));
       }
       if (streamEvent.type === "interaction" && activityEvent.harnessTurnId && api) {
+        const eventChatId = activeSessionIdRef.current;
         void api.listHarnessInteractions(activityEvent.harnessTurnId)
-          .then((items) => setHarnessInteractions((current) => [
+          .then((items) => { if (activeSessionIdRef.current === eventChatId) setHarnessInteractions((current) => [
             ...current.filter((item) => item.harnessTurnId !== activityEvent.harnessTurnId),
             ...items,
-          ]))
+          ]); })
           .catch((caughtError) => void logCaughtDiagnostic("interface.sessions_page.interaction_refresh", "Could not refresh harness interactions.", caughtError, "sessions_page"));
         if (activityEvent.itemStatus && activityEvent.itemStatus !== "waiting_input") {
           setMessages((current) => current.map((message) => message.id === assistantId ? { ...message, state: "streaming" } : message));
@@ -5568,7 +5601,8 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
         setLiveGoalTokenEstimate(streamEvent.usage.totalTokens + (streamEvent.contextUsage?.totalTokens ?? 0));
       }
       if (streamEvent.turnId && api) {
-        void api.listChatHookExecutions(streamEvent.turnId).then(setHookExecutions).catch(error => {
+        const eventChatId = activeSessionIdRef.current;
+        void api.listChatHookExecutions(streamEvent.turnId).then(items => { if (activeSessionIdRef.current === eventChatId) setHookExecutions(items); }).catch(error => {
           void logCaughtDiagnostic("interface.chat.hook_outcomes_failed", "Hook outcomes could not be loaded.", error, "chat-hooks");
         });
       }
@@ -6532,7 +6566,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       ));
     } catch (error) {
       void logCaughtDiagnostic("interface.sessions_page.interaction_decision", "Could not resolve harness interaction.", error, "sessions_page");
-      setChatError(error instanceof Error ? error.message : "Could not resolve harness input.");
+      if (chatIsOpen()) setChatError(error instanceof Error ? error.message : "Could not resolve harness input.");
     } finally {
       setHarnessControlBusy(false);
     }
@@ -6638,7 +6672,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       await api.steerHarnessTurn(turnId, text);
       if (activeDraftStorageKey) draftStore.clear(activeDraftStorageKey);
       if (chatIsOpen()) setDraft("");
-      setMessageActionStatus("Guidance sent to the active harness turn.");
+      if (chatIsOpen()) setMessageActionStatus("Guidance sent to the active harness turn.");
     } catch (error) {
       void logCaughtDiagnostic("interface.sessions_page.harness_steer", "The active harness turn could not be steered.", error, "sessions_page");
       if (chatIsOpen()) setChatError(error instanceof Error ? error.message : "Could not steer the harness turn.");
@@ -6684,7 +6718,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       await api.rewindHarnessCheckpoint(checkpointSessionId, item.itemId);
     } catch (error) {
       void logCaughtDiagnostic("interface.sessions_page.harness_rewind", "The harness checkpoint could not be rewound.", error, "sessions_page");
-      setChatError(error instanceof Error ? error.message : "Could not rewind the checkpoint.");
+      if (chatIsOpen()) setChatError(error instanceof Error ? error.message : "Could not rewind the checkpoint.");
     } finally {
       setHarnessControlBusy(false);
     }
@@ -6697,7 +6731,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       await api.stopHarnessSubagent(item.turnId, item.itemId);
     } catch (error) {
       void logCaughtDiagnostic("interface.sessions_page.harness_subagent_stop", "The harness subagent could not be stopped.", error, "sessions_page");
-      setChatError(error instanceof Error ? error.message : "Could not stop the subagent.");
+      if (chatIsOpen()) setChatError(error instanceof Error ? error.message : "Could not stop the subagent.");
     } finally {
       setHarnessControlBusy(false);
     }
@@ -6751,10 +6785,10 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
         model: chat.model,
         allowCloudToolResults,
       });
-      setView("missions");
+      if (workbenchShownRef.current && chatIsOpen()) setView("missions");
     } catch (error) {
       void logCaughtDiagnostic("interface.sessions_page.caught_failure_16", "A handled interface operation failed.", error, "sessions_page");
-      setChatError(error instanceof Error ? error.message : "Could not continue this chat as a mission.");
+      if (chatIsOpen()) setChatError(error instanceof Error ? error.message : "Could not continue this chat as a mission.");
     }
   };
 
@@ -7128,6 +7162,8 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     [chatNavigation.bookmarks],
   );
   const openSubagentGroupsRef = useRef(new Set<string>());
+  // An edit left open in another chat replaces nothing here.
+  const openMessageEdit = messageEdit && messages.some(item => item.id === messageEdit.messageId) ? messageEdit : undefined;
   const renderTranscriptMessage = (message: ConversationMessage) => {
     const editing = messageEdit?.messageId === message.id ? messageEdit : undefined;
     const historicalTurnId = historicalHarnessTurnId(message);
@@ -7147,7 +7183,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       replacedByEdit={editing
         ? messages.filter((item) => item.durable && (item.sequence ?? 0) > (editing.sequence ?? 0)).length
         : 0}
-      pendingReplacement={Boolean(messageEdit && !editing && message.durable && (message.sequence ?? 0) > (messageEdit.sequence ?? 0))}
+      pendingReplacement={Boolean(openMessageEdit && !editing && message.durable && (message.sequence ?? 0) > (openMessageEdit.sequence ?? 0))}
       replacements={anchoredReplacements.get(message.id) ?? NO_REPLACEMENTS}
       activityItems={activityItemsByAssistantId.get(message.id) ?? NO_ACTIVITY}
       toolCards={toolCardsByAssistantId.get(message.id) ?? NO_TOOL_CARDS}
@@ -7364,7 +7400,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
                 busy={reloadingConversation || harnessControlBusy}
                 canStop={runtimeKind !== "harness" || selectedHarness?.capabilities?.interruption !== false}
                 onCheck={() => void reloadActiveConversation()}
-                onStop={() => { if (harnessControlBusy) return; setHarnessControlBusy(true); void stopCurrentResponse().then(stopped => { if (stopped) setResolvedApproval(undefined); }).finally(() => setHarnessControlBusy(false)); }} />}
+                onStop={() => { if (harnessControlBusy) return; setHarnessControlBusy(true); void stopCurrentResponse().then(stopped => { if (stopped && chatIsOpen()) setResolvedApproval(undefined); }).finally(() => setHarnessControlBusy(false)); }} />}
               <div className="chat-operator-updates">
               {stateSyncError && <div className="chat-recovery-notice" role="status"><p>{stateSyncError}</p><button className="icon-button subtle" type="button" aria-label="Retry response status" title="Retry response status" onClick={refreshSessionState}><RefreshCw size={16} aria-hidden="true" /></button></div>}
               {hookExecutions.length > 0 && <HookOutcomes executions={hookExecutions} nameOf={hookId => nativeHooks.find(hook => hook.id === hookId)?.manifest.name ?? hookId} open={Boolean(interruptedRecovery)} />}
