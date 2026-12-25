@@ -44,6 +44,13 @@ function Probe() {
   <button onClick={() => void value.resolveApproval(value.approvals[0]?.id ?? "", { decision: "approve" }).catch((error: Error) => fixture.errors.push(error.message))}>Approve first</button></>;
 }
 const state = () => JSON.parse(screen.getByTestId("state").textContent!);
+let workspace: ReturnType<typeof useWorkspace>;
+let missions: ReturnType<typeof useWorkspaceMissions>;
+function ValueProbe() {
+  workspace = useWorkspace();
+  missions = useWorkspaceMissions();
+  return null;
+}
 function CoreOnlyProbe() {
   useWorkspace();
   useLayoutEffect(() => { fixture.coreCommits += 1; });
@@ -230,6 +237,119 @@ describe("workspace resource recovery", () => {
     expect(state().engagement).toBe("project-b");
     expect(state().evidence).toEqual([{ id: "evidence-b" }]);
     expect(state().status.evidence.state).toBe("ready");
+  });
+
+  describe("work that finishes after the operator selected another project", () => {
+    const created = { id: "from-a", engagementId: "project", title: "From A", status: "draft", evidenceIds: [], revision: 2 };
+    const open = async () => {
+      fixture.methods.listEngagements.mockResolvedValue({ items: [
+        { id: "project-c", name: "Project C", status: "active" },
+        { id: "project", name: "Project A", status: "active" },
+        { id: "project-b", name: "Project B", status: "active" },
+      ] });
+      fixture.methods.listRuns.mockImplementation(async (project: string) => ({ items: [{ ...run(`run-${project}`), engagementId: project }] }));
+      fixture.methods.listEvidence.mockImplementation(async (project: string) => ({ items: [{ id: `evidence-${project}`, engagementId: project }], nextCursor: "200" }));
+      render(<WorkspaceProvider><Probe /><ValueProbe /></WorkspaceProvider>);
+      await waitFor(() => expect(state().evidence).toEqual([{ id: "evidence-project", engagementId: "project" }]));
+    };
+    const openB = async () => {
+      act(() => workspace.selectEngagement("project-b"));
+      await waitFor(() => expect(state().evidence).toEqual([{ id: "evidence-project-b", engagementId: "project-b" }]));
+    };
+    const shown = () => ({
+      engagement: workspace.engagement?.id, assets: workspace.assets, findings: workspace.findings, evidence: workspace.evidence,
+      observations: workspace.observations, sources: workspace.knowledgeSources, reports: workspace.reports,
+      runs: missions.runs, run: missions.run, mission: new URLSearchParams(window.location.search).get("mission"),
+    });
+
+    it.each([
+      ["addAsset", "createAsset"], ["createFinding", "createFinding"], ["uploadEvidence", "uploadEvidence"],
+      ["createObservation", "createObservation"], ["createReport", "createReport"], ["ingestKnowledgeSource", "ingestKnowledgeSource"],
+      ["ingestKnowledgeUrlSource", "ingestKnowledgeUrlSource"], ["startMission", "createMission"],
+      ["retryMission", "retryMission"],
+    ] as const)("returns the result of %s without adding it to the new project", async (action, method) => {
+      let finish!: (value: unknown) => void;
+      fixture.methods[method] = vi.fn(() => new Promise((resolve) => { finish = resolve; }));
+      await open();
+      const start = workspace[action] as (request: unknown) => Promise<unknown>;
+      let pending!: Promise<unknown>;
+      act(() => { pending = start(action === "retryMission" ? "run-project" : { engagementId: "project" }); });
+      await openB();
+      const before = shown();
+      await act(async () => { finish(created); await pending; });
+      await expect(pending).resolves.toBe(created);
+      expect(shown()).toEqual(before);
+    });
+
+    it("does not show a stopped mission in a new project without missions", async () => {
+      let finish!: (value: unknown) => void;
+      fixture.methods.stopRun = vi.fn(() => new Promise((resolve) => { finish = resolve; }));
+      await open();
+      fixture.methods.listRuns.mockResolvedValue({ items: [] });
+      let pending!: Promise<unknown>;
+      act(() => { pending = workspace.stopMission("run-project"); });
+      await openB();
+      const stopped = { ...run("run-project"), engagementId: "project", status: "cancelled" };
+      await act(async () => { finish(stopped); await pending; });
+      await expect(pending).resolves.toBe(stopped);
+      expect(missions.run).toBeUndefined();
+    });
+
+    it("adds a finished write to the project it belongs to, and still reports a failure after a switch", async () => {
+      fixture.methods.ingestKnowledgeUrlSource = vi.fn().mockResolvedValue(created);
+      await open();
+      await act(async () => { await workspace.ingestKnowledgeUrlSource({ engagementId: "project" } as never); });
+      expect(workspace.knowledgeSources).toEqual([created]);
+      let fail!: (error: Error) => void;
+      fixture.methods.ingestKnowledgeUrlSource.mockImplementation(() => new Promise((_resolve, reject) => { fail = reject; }));
+      let pending!: Promise<unknown>;
+      act(() => { pending = workspace.ingestKnowledgeUrlSource({ engagementId: "project" } as never).catch((error: Error) => error.message); });
+      await openB();
+      await act(async () => { fail(new Error("Page could not be read")); await pending; });
+      await expect(pending).resolves.toBe("Page could not be read");
+    });
+
+    it("keeps older evidence out of the new project, which can load its own meanwhile", async () => {
+      await open();
+      let finish!: (value: unknown) => void;
+      fixture.methods.listEvidence.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+      let older!: Promise<void>;
+      act(() => { older = workspace.loadMoreEvidence!(); });
+      await openB();
+      fixture.methods.listEvidence.mockResolvedValueOnce({ items: [{ id: "older-b", engagementId: "project-b" }], nextCursor: "200" });
+      await act(async () => { await Promise.race([workspace.loadMoreEvidence!(), new Promise((resolve) => setTimeout(resolve, 100))]); });
+      expect(workspace.evidence.map((item) => item.id)).toEqual(["evidence-project-b", "older-b"]);
+      await act(async () => { finish({ items: [{ id: "older-a", engagementId: "project" }], nextCursor: "400" }); await older; });
+      expect(workspace.evidence.map((item) => item.id)).toEqual(["evidence-project-b", "older-b"]);
+    });
+
+    it("does not adopt the previous project's report", async () => {
+      await open();
+      const adopt = workspace.adoptConfirmedReport;
+      await openB();
+      act(() => adopt(created as never));
+      expect(workspace.reports).toEqual([]);
+    });
+
+    it("stays on the new project when a rename or archive of the previous one finishes", async () => {
+      let finish!: (value: unknown) => void;
+      fixture.methods.renameEngagementAtRevision = vi.fn(() => new Promise((resolve) => { finish = resolve; }));
+      fixture.methods.setEngagementArchived = vi.fn(() => new Promise((resolve) => { finish = resolve; }));
+      await open();
+      let pending!: Promise<unknown>;
+      act(() => { pending = workspace.renameEngagementAtRevision("project", "Renamed", 1); });
+      await openB();
+      await act(async () => { finish({ id: "project", name: "Renamed", status: "active" }); await pending; });
+      expect(workspace.engagement?.id).toBe("project-b");
+
+      act(() => workspace.selectEngagement("project"));
+      await waitFor(() => expect(state().evidence).toEqual([{ id: "evidence-project", engagementId: "project" }]));
+      act(() => { pending = workspace.setEngagementArchived("project", true); });
+      await openB();
+      await act(async () => { finish(undefined); await pending; });
+      await expect(pending).resolves.toBe("project-b");
+      expect(workspace.engagement?.id).toBe("project-b");
+    });
   });
 
   it("shows a selected project before its resources finish and does not reload global catalogs", async () => {

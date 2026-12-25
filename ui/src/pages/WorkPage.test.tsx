@@ -1,6 +1,6 @@
 import { act, render, screen, within, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "../api/client";
 import { WorkPage } from "./WorkPage";
@@ -177,6 +177,57 @@ describe("Work operator journey", () => {
     expect(await screen.findByText("Blocked: Waiting for API keys")).toBeVisible();
     expect(status).toHaveValue("blocked");
     expect(status).toBeEnabled();
+  });
+
+  it("keeps an unsent check-in with the item it was typed on", async () => {
+    const user = userEvent.setup();
+    saved.items = [saved.item, { ...saved.item, id: "item-2", title: "Write the guide", source_kind: "manual", source_id: null, assignee_session_id: null }];
+    openItem();
+    await screen.findByRole("heading", { name: "Build the search page" });
+    const form = () => within(screen.getByRole("heading", { name: "Post an update" }).closest("form")!);
+    await user.type(form().getByRole("textbox", { name: "Progress" }), "Search is broken");
+    await user.type(form().getByRole("textbox", { name: "Next step" }), "Reindex");
+    await user.type(form().getByRole("textbox", { name: "Blocker" }), "Waiting for access");
+    await user.click(screen.getByRole("link", { name: /Write the guide/ }));
+    await screen.findByRole("heading", { name: "Write the guide" });
+    for (const name of ["Progress", "Next step", "Blocker"]) expect(form().getByRole("textbox", { name })).toHaveValue("");
+    expect(form().getByRole("button", { name: "Save update" })).toBeDisabled();
+    await user.click(screen.getAllByRole("link", { name: /Build the search page/ }).find((link) => link.classList.contains("work-card"))!);
+    await screen.findByRole("heading", { name: "Build the search page" });
+    expect(form().getByRole("textbox", { name: "Progress" })).toHaveValue("Search is broken");
+    expect(form().getByRole("textbox", { name: "Blocker" })).toHaveValue("Waiting for access");
+  });
+
+  it.each([["item", "/projects/project-1/work/item-2"], ["project", "/projects/project-2/work/item-2"]])("shows the %s opened while a check-in was saving, not the one it was saved to", async (_kind, target) => {
+    const user = userEvent.setup();
+    const other = { ...saved.item, id: "item-2", engagement_id: target.split("/")[2], title: "Write the guide", source_kind: "manual", source_id: null, assignee_session_id: null };
+    const sameProject = other.engagement_id === "project-1";
+    const update = { id: "update-2", engagement_id: other.engagement_id, item_id: "item-2", summary: "Guide outline is ready", next_step: null, blocker: null, status: "in_progress", actor_kind: "operator", actor_id: "operator", source_session_id: null, source_engagement_id: null, source_turn_id: null, source_run_id: null, created_at: "2026-01-01T13:00:00Z" };
+    const original = workspace.api.request.getMockImplementation()!;
+    let finish!: () => void;
+    const saving = new Promise<void>((resolve) => { finish = resolve; });
+    if (sameProject) saved.items = [saved.item, other];
+    else workspace.engagements = [workspace.engagement, { ...workspace.engagement, id: "project-2", name: "Guides" }];
+    workspace.api.request.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path.endsWith("/item-1/updates") && init?.method === "POST") { await saving; return original(path, init); }
+      if (path.endsWith("/item-2/updates")) return [update];
+      if (path === "engagements/project-2/work") return [other];
+      return original(path, init);
+    });
+    try {
+      render(<MemoryRouter initialEntries={["/projects/project-1/work/item-1"]}><Link to={target}>Open the other item</Link><Routes><Route path="/projects/:projectId/work/:itemId?" element={<WorkPage />} /></Routes></MemoryRouter>);
+      await screen.findByRole("heading", { name: "Build the search page" });
+      await user.type(screen.getByRole("textbox", { name: "Progress" }), "Filters work");
+      await user.click(screen.getByRole("button", { name: "Save update" }));
+      await user.click(screen.getByRole("link", { name: "Open the other item" }));
+      expect(await screen.findByText("Guide outline is ready")).toBeVisible();
+      await user.type(screen.getByRole("textbox", { name: "Progress" }), "Next draft");
+      await act(async () => { finish(); });
+      await waitFor(() => expect(screen.getByRole("button", { name: "Save update" })).toBeEnabled());
+      expect(screen.getByRole("heading", { name: "Write the guide" })).toBeVisible();
+      expect(screen.getByText("Guide outline is ready")).toBeVisible();
+      expect(screen.getByRole("textbox", { name: "Progress" })).toHaveValue("Next draft");
+    } finally { workspace.api.request.mockImplementation(original); }
   });
 
   it("starts with agent tools on and keeps saved Work when they are disabled", async () => {

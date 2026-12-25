@@ -1,8 +1,8 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
 import type { ApiClient } from "../api/client";
-import type { ButlerGoalModels } from "../api/butlerGoalModels";
+import { BUTLER_GOAL_MODELS_CHANGED_EVENT, type ButlerGoalModels } from "../api/butlerGoalModels";
 import { ButlerGoalModelsSettings } from "./ButlerGoalModelsSettings";
 
 const { workspace } = vi.hoisted(() => ({
@@ -166,4 +166,57 @@ it("offers a provider with no allowlist by the models its profile names", async 
   } finally {
     workspace.providers = providers;
   }
+});
+
+it("keeps unsaved edits when a goal is pinned, and saves them at the revision Core moved to", async () => {
+  let pinned = false;
+  request.mockImplementation(async (path: string, init?: { method?: string; body?: string }) => {
+    if (path.endsWith("/goal/runtime-route")) { pinned = true; return {}; }
+    if (init?.method === "PUT") return snapshot({ stages: JSON.parse(init.body ?? "{}").stages, revision: 5 });
+    // Butler's check-in applied the same rows meanwhile, which moves only the revision.
+    return snapshot(pinned ? { revision: 4, goals: [{ ...snapshot().goals[0], when: "locked", pinned: true, locked: true }] } : {});
+  });
+  render(<ButlerGoalModelsSettings api={api} />);
+  await userEvent.selectOptions(await screen.findByRole("combobox", { name: "Build main agent" }), "harness|claude|opus");
+  await userEvent.click(screen.getByRole("button", { name: "Pin Fuzz harness to its current model" }));
+  expect(await screen.findByRole("button", { name: "Unpin Fuzz harness" })).toBeVisible();
+  expect(screen.getByRole("combobox", { name: "Build main agent" })).toHaveValue("harness|claude|opus");
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(request).toHaveBeenCalledWith("butler/goal-models", expect.objectContaining({ method: "PUT" })));
+  expect(JSON.parse(request.mock.calls.find(([, init]) => init?.method === "PUT")![1].body).expected_revision).toBe(4);
+});
+
+it("keeps unsaved edits when the setting changes elsewhere, without overwriting that change, until Discard loads it", async () => {
+  let current = snapshot();
+  request.mockImplementation(async (_path: string, init?: { method?: string }) => {
+    if (init?.method === "PUT") throw new Error("Goal models changed elsewhere; reload before saving");
+    return current;
+  });
+  render(<ButlerGoalModelsSettings api={api} />);
+  await userEvent.selectOptions(await screen.findByRole("combobox", { name: "Build main agent" }), "harness|claude|opus");
+  current = snapshot({ revision: 4, stages: [{ stage: "Discovery", main: { backend: "harness", profile_id: "claude", model: "sonnet" } }] });
+  act(() => { window.dispatchEvent(new Event(BUTLER_GOAL_MODELS_CHANGED_EVENT)); });
+  expect(await screen.findByText(/Goal models changed elsewhere\. Discard/)).toBeVisible();
+  expect(screen.getByRole("combobox", { name: "Build main agent" })).toHaveValue("harness|claude|opus");
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("reload before saving");
+  expect(JSON.parse(request.mock.calls.find(([, init]) => init?.method === "PUT")![1].body).expected_revision).toBe(3);
+  await userEvent.click(screen.getByRole("button", { name: "Discard goal model changes" }));
+  expect(screen.getByRole("combobox", { name: "Build main agent" })).toHaveValue("");
+  expect(screen.getByRole("combobox", { name: "Discovery main agent" })).toHaveValue("harness|claude|sonnet");
+});
+
+it("discards an unsaved bulk check-in, also when it was left empty", async () => {
+  request.mockImplementation(async () => snapshot());
+  render(<ButlerGoalModelsSettings api={api} />);
+  const checkIn = await screen.findByRole("spinbutton", { name: /Bulk check-in/ });
+  const discard = screen.getByRole("button", { name: "Discard goal model changes" });
+  await userEvent.clear(checkIn);
+  await userEvent.type(checkIn, "80");
+  await userEvent.click(discard);
+  expect(checkIn).toHaveValue(150);
+  await userEvent.clear(checkIn);
+  await userEvent.click(discard);
+  expect(checkIn).toHaveValue(150);
+  expect(discard).toBeDisabled();
 });
