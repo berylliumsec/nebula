@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+import pytest
+
 from tests.v3.async_test_support import (
     anyio_backend as anyio_backend,
     close_database_handles as close_database_handles,
@@ -207,3 +209,48 @@ async def test_harness_butler_turn_is_told_the_operator_sleeps(tmp_path):
     assert marker in turn.prompt
     assert marker not in json.dumps(turn.metadata["standing_instructions"])
     await runtime.shutdown()
+
+
+@pytest.mark.parametrize("state", ["asleep", "awake"])
+@pytest.mark.parametrize(
+    ("clock", "zone", "at", "until"),
+    [
+        # 23:30 New York: an earlier or later wake time, and a zone change.
+        ("05:00", "America/New_York", (4, 30), datetime(2026, 12, 21, 10, tzinfo=UTC)),
+        ("08:00", "America/New_York", (4, 30), datetime(2026, 12, 21, 13, tzinfo=UTC)),
+        ("07:00", "Europe/London", (4, 30), datetime(2026, 12, 21, 7, tzinfo=UTC)),
+        # 06:30: the new wake time has passed, so the night is over.
+        ("06:00", "America/New_York", (11, 30), None),
+    ],
+)
+async def test_a_new_wake_time_moves_the_manual_choice(
+    tmp_path, monkeypatch, state, clock, zone, at, until
+):
+    import nebula.v3.butler_night_mode as night
+
+    now = datetime(2026, 12, 21, 4, 30, tzinfo=UTC)
+    monkeypatch.setattr(night, "utc_now", lambda: now)
+    store = NebulaStore(tmp_path / "core.db")
+    body = {
+        "schedule_enabled": True,
+        "start": "23:00",
+        "end": "07:00",
+        "timezone": "America/New_York",
+        "hold_alerts": True,
+    }
+    first = night.NightModeUpdate(**body, expected_revision=0)
+    await night.save_night_mode(store, first)
+    current = await night.set_asleep(store, state)
+    now = datetime(2026, 12, 21, *at, tzinfo=UTC)
+    await night.save_night_mode(
+        store,
+        night.NightModeUpdate(
+            **{**body, "end": clock, "timezone": zone},
+            expected_revision=current["revision"],
+        ),
+    )
+    mode = await night.read_night_mode(store)
+    assert mode is not None
+    assert (mode.manual, mode.manual_until) == (state if until else None, until)
+    if until is None:
+        assert not night_status(mode, now)["asleep"]

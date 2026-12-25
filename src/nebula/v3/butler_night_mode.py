@@ -81,6 +81,24 @@ def _next_at(clock: str, zone: ZoneInfo, now: datetime) -> datetime:
     return candidate.astimezone(UTC)
 
 
+def _moved_wake(
+    clock: str, zone: ZoneInfo, previous: datetime, now: datetime
+) -> datetime | None:
+    """Where a wake time moves when the night's end changes, or None if the
+    new time has already passed: the occurrence nearest the earlier one, so
+    waking earlier never means sleeping until the next day."""
+
+    day = previous.astimezone(zone).date()
+    moved = min(
+        (
+            datetime.combine(day + timedelta(days=offset), _clock(clock), tzinfo=zone)
+            for offset in (-1, 0, 1)
+        ),
+        key=lambda at: abs(at.astimezone(UTC) - previous),
+    ).astimezone(UTC)
+    return moved if moved > now else None
+
+
 def _in_window(mode: ButlerNightMode, zone: ZoneInfo, now: datetime) -> bool:
     current = now.astimezone(zone).time().replace(second=0, microsecond=0)
     start, end = _clock(mode.start), _clock(mode.end)
@@ -162,12 +180,29 @@ async def _write(store: NebulaStore, change: Any, expected: int | None = None) -
 async def save_night_mode(
     store: NebulaStore, request: NightModeUpdate
 ) -> dict[str, Any]:
-    _zone(request.timezone)
+    zone = _zone(request.timezone)
     if request.start == request.end:
         raise NightModeError("Night start and end must differ")
     changes = request.model_dump(exclude={"expected_revision"})
     changes["instructions"] = changes["instructions"].strip()
-    await _write(store, lambda _mode: changes, request.expected_revision)
+    now = utc_now()
+
+    def change(mode: ButlerNightMode) -> dict[str, Any]:
+        if (
+            mode.manual_until is None
+            or mode.manual_until <= now
+            or (mode.end, mode.timezone) == (request.end, request.timezone)
+        ):
+            return changes
+        # "Go to sleep now" and "I'm awake" both last until the night's end.
+        until = _moved_wake(request.end, zone, mode.manual_until, now)
+        return {
+            **changes,
+            "manual": mode.manual if until else None,
+            "manual_until": until,
+        }
+
+    await _write(store, change, request.expected_revision)
     return await night_mode_snapshot(store)
 
 

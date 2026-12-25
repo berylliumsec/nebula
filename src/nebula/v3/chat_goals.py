@@ -1343,7 +1343,7 @@ class ChatGoalService:
                     "instruction": (
                         sent_back_instruction(goal.resume_instruction, body.reason)
                         if goal.awaiting_completion_review
-                        else goal.resume_instruction
+                        else resumed_instruction(goal.resume_instruction, body.reason)
                     ),
                 }
         elif body.action == "cancel":
@@ -1812,7 +1812,16 @@ class ChatGoalService:
             validate_release_condition,
         )
 
-        require_release_for_gating(body.text, body.author, body.release_condition)
+        from .butler_independent_review import is_recorded_verdict
+
+        # A review verdict may quote gating words ("do not run it on ..."). It
+        # is Core's and one-off, so it cannot hold the goal the way a Butler
+        # gate could, and refusing it would hide the must-dos from the goal.
+        # Only the text of the review Core recorded passes, whoever sends it.
+        if body.purpose != "independent_review" or not is_recorded_verdict(
+            await self.get(session_id), body.text
+        ):
+            require_release_for_gating(body.text, body.author, body.release_condition)
         condition = (
             await validate_release_condition(
                 self.store, await self.get(session_id), body.release_condition
@@ -2247,6 +2256,20 @@ def sent_back_instruction(resume_instruction: str, reason: str | None) -> str:
     )
 
 
+def resumed_instruction(resume_instruction: str, reason: str | None) -> str:
+    """The resume turn of a goal, told once why it was resumed.
+
+    The reason carries what the resume answers, such as an operator's denial
+    of the change the goal waited on. It stays out of the goal's own
+    ``resume_instruction``, which later resumes reuse.
+    """
+
+    why = " ".join((reason or "").split())
+    if not why:
+        return resume_instruction
+    return f"Why this goal was resumed: {why}\n\n{resume_instruction}"
+
+
 def saved_goal_dispatch(goal: ChatGoal) -> tuple[float, str] | None:
     """Read the durable start or resume intent written with the goal."""
     saved = goal.metadata.get(GOAL_RESUME_DISPATCH)
@@ -2340,10 +2363,6 @@ def goals_router(
 
     @router.post("/chat/sessions/{session_id}/goal/actions", response_model=ChatGoal)
     async def write_goal(session_id: str, body: GoalWrite) -> ChatGoal:
-        sent_back = (
-            body.action == "resume"
-            and (await service.get(session_id)).awaiting_completion_review
-        )
         defer = False
         if schedule_provider_goal is not None and body.action == "start":
             with store.database.read_only():
@@ -2365,11 +2384,13 @@ def goals_router(
             if defer and schedule_provider_goal is not None:
                 schedule_provider_goal(updated)
                 return updated
+            # The resume saved its instruction, with any reason, on the goal.
+            saved = saved_goal_dispatch(updated)
             instruction = (
                 GOAL_START_INSTRUCTION
                 if body.action == "start"
-                else sent_back_instruction(updated.resume_instruction, body.reason)
-                if sent_back
+                else saved[1]
+                if saved is not None
                 else updated.resume_instruction
             )
             await goal_dispatcher(session_id, instruction)

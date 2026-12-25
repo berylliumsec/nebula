@@ -383,6 +383,8 @@ A Butler note that stops or gates work must carry a `release_condition`:
 `until_time`, `until_path_exists`, `until_work_item`, `until_goal_status` or
 `until_note_superseded`. Core re-evaluates conditions whenever it assembles a
 goal turn, and retires satisfied notes so they stop outranking later guidance.
+Core's own review verdicts are exempt, because their must-dos may quote such
+words; only the exact text of the review Core recorded on the goal passes.
 
 Any other note is one-off by default, including a review's must-dos: Core
 records which turn was given its whole text and archives it once that turn

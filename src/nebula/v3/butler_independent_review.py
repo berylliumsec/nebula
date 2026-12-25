@@ -105,6 +105,7 @@ from .redaction import redact_text_strict, sanitize_display_text
 from .chat_goal_addenda import delivered_notes
 from .domain import (
     GOAL_COMPLETION_PROPOSAL_KEY,
+    GOAL_SUPERVISOR_NOTE_CHARACTERS,
     ChatGoal,
     ChatGoalStatus,
     ChatSession,
@@ -664,6 +665,51 @@ def delivery_error(exc: Exception) -> str:
     return sanitize_display_text(
         redact_text_strict(f"{type(exc).__name__}: {message}")
     )[:400]
+
+
+def _carried_and_own(
+    record: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """The must-dos other goals own, and the ones left for this goal."""
+
+    carried = list(record.get("owned_elsewhere") or [])
+    carried_items = {entry["item"] for entry in carried}
+    return carried, [
+        item
+        for index, item in enumerate(record["must_do"], start=1)
+        if index not in carried_items
+    ]
+
+
+def verdict_note(record: dict[str, Any]) -> str:
+    """The supervisor note that carries one recorded review to its goal."""
+
+    carried, own = _carried_and_own(record)
+    lines = [
+        f"{_VERDICT_NOTE_PREFIX}{record['reviewer_model']}): {record['verdict']}",
+        record["summary"],
+    ]
+    if own:
+        lines += ["MUST-DO:", *(f"- {item}" for item in own)]
+    if carried:
+        lines.append(
+            "OWNED BY OTHER GOALS (recorded as carried; not this goal's work):"
+        )
+        lines += [f"- goal {entry['goal_id']}: {entry['text']}" for entry in carried]
+    if record["residuals"]:
+        lines += ["RESIDUALS:", *(f"- {item}" for item in record["residuals"])]
+    return "\n".join(lines)[:GOAL_SUPERVISOR_NOTE_CHARACTERS]
+
+
+def is_recorded_verdict(goal: ChatGoal, text: str) -> bool:
+    """Whether ``text`` is exactly the note of the review Core recorded.
+
+    A note's ``purpose`` is a request field, which a caller of the goal API
+    can set; the recorded review is not.
+    """
+
+    record = goal.metadata.get(REVIEW_KEY)
+    return isinstance(record, dict) and text.strip() == verdict_note(record).strip()
 
 
 class ButlerIndependentReview:
@@ -1521,31 +1567,8 @@ class ButlerIndependentReview:
         on_residuals: str,
     ) -> dict[str, Any]:
         verdict = record["verdict"]
-        note_lines = [
-            f"{_VERDICT_NOTE_PREFIX}{record['reviewer_model']}): {verdict}"
-        ]
-        note_lines.append(record["summary"])
-        carried = list(record.get("owned_elsewhere") or [])
-        carried_items = {entry["item"] for entry in carried}
-        own = [
-            item
-            for index, item in enumerate(record["must_do"], start=1)
-            if index not in carried_items
-        ]
-        if own:
-            note_lines.append("MUST-DO:")
-            note_lines += [f"- {item}" for item in own]
-        if carried:
-            note_lines.append(
-                "OWNED BY OTHER GOALS (recorded as carried; not this goal's work):"
-            )
-            note_lines += [
-                f"- goal {entry['goal_id']}: {entry['text']}" for entry in carried
-            ]
-        if record["residuals"]:
-            note_lines.append("RESIDUALS:")
-            note_lines += [f"- {item}" for item in record["residuals"]]
-        note = "\n".join(note_lines)
+        carried, own = _carried_and_own(record)
+        note = verdict_note(record)
         actions: dict[str, Any] = {"verdict": verdict}
         if carried:
             actions["carried_to_goals"] = sorted({entry["goal_id"] for entry in carried})
@@ -1575,7 +1598,7 @@ class ButlerIndependentReview:
                 # filling the list does not stop it.
                 await self.work.add_goal_note(
                     self.project_id,
-                    {"session_id": session_id, "text": note[:4_000]},
+                    {"session_id": session_id, "text": note},
                     purpose="independent_review",
                 )
                 actions["note_added"] = True

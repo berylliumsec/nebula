@@ -43,7 +43,7 @@ export function ButlerNightToggle({api, className, compact = false}: {api: ApiCl
     // Instant feedback; Core's answer replaces it.
     setMode((current) => current && {...current, status: {...current.status, asleep: !asleep}});
     try {
-      const observed = await setButlerAsleep(api, asleep ? "awake" : "asleep");
+      const observed = await setButlerAsleep(api, asleep ? "awake" : "asleep", mode);
       setMode(observed);
       if (observed.status.asleep === asleep) setFailed("Core did not confirm the change.");
     } catch (caught) {

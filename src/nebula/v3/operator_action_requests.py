@@ -1171,6 +1171,9 @@ async def resume_waiting_goal(
     )
     if not waiting:
         return "goal_not_waiting_on_request"
+    if goal.metadata.get("handoff_target_session_id"):
+        # Its work continues in another chat; Core never resumes this goal.
+        return "goal_handed_off"
     if work is None or not hasattr(work, "goal_action"):
         return "resume_unavailable"
     await work.goal_action(
@@ -1206,6 +1209,21 @@ def _resume_reason(record: OperatorActionRecord) -> str:
     return f"Operator action done: {subject}."
 
 
+RESUME_PENDING = "resume_pending"
+
+
+def _is_conflict(exc: Exception) -> bool:
+    """Whether Core refused the resume for state that can still change.
+
+    Butler's Work gateway reaches the goal API over HTTP, so a conflict
+    arrives as its 409 rather than as a ``ConflictError``.
+    """
+
+    return (
+        isinstance(exc, ConflictError) or getattr(exc, "core_status_code", None) == 409
+    )
+
+
 async def _finish_resume(
     store: NebulaStore,
     service: WorkService,
@@ -1214,7 +1232,12 @@ async def _finish_resume(
     request_id: str,
     record: OperatorActionRecord,
 ) -> str | None:
-    """Resume the waiting goal and record the outcome once."""
+    """Resume the waiting goal and record the outcome once.
+
+    A conflict (a project hold, a revision that moved, a spent budget) is not
+    an outcome: the request stays unresumed and the next sweep tries again.
+    A goal that ended, moved on or was handed off gets its final outcome.
+    """
 
     if record.status != "closed" or record.resumed_at is not None:
         return None
@@ -1223,6 +1246,9 @@ async def _finish_resume(
     try:
         outcome = await resume_waiting_goal(store, work, request_id, record)
     except Exception as exc:
+        if _is_conflict(exc):
+            # diagnostic-expected: Core refused for now; the sweep retries.
+            return RESUME_PENDING
         record_caught_exception(
             "butler",
             "butler.operator_action.resume_failed",
@@ -1286,6 +1312,9 @@ async def _signal_butler(
             + (
                 "Core resumed the goal that was waiting on it."
                 if resumed_goal
+                else "Core could not resume the waiting goal yet (for example, "
+                "its project is held) and tries again at its next sweep."
+                if resumed == RESUME_PENDING
                 else "No goal was resumed by it."
             )
         )
@@ -1815,7 +1844,7 @@ async def sweep_operator_actions(
 
     Deterministic and idempotent: it also finishes requests whose Work item
     was marked done elsewhere (the board, the Work page) and retries a goal
-    resume a sweep without ``work`` could not do.
+    resume that a sweep without ``work`` could not do or a conflict refused.
     """
 
     evaluator = evaluator or DefaultCheckEvaluator(store)
