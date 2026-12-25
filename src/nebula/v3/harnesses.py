@@ -3189,6 +3189,25 @@ _CODEX_WITHDRAWN_REASON = (
 )
 
 
+@dataclass(frozen=True)
+class _RequestWithdrawn:
+    """No operator answer can reach the harness any more, and why."""
+
+    reason: str = _CODEX_WITHDRAWN_REASON
+
+
+def _connection_lost(vendor: str) -> _RequestWithdrawn:
+    return _RequestWithdrawn(
+        f"The {vendor} process or its connection ended before a decision arrived, "
+        "so this request can no longer be answered."
+    )
+
+
+def _process_exited(rpc: Any) -> bool:
+    process = getattr(rpc, "process", None)
+    return process is not None and process.returncode is not None
+
+
 def _codex_withdrew(frame: Any, request_id: Any, thread_id: str | None) -> bool:
     """Whether ``frame`` is Codex resolving ``request_id`` without the operator.
 
@@ -3263,6 +3282,10 @@ class CodexAppServerConnection(HarnessConnection):
         self._backlog: deque[dict[str, Any] | BaseException] = deque()
         # The turn a turn/interrupt already ended, so a second stop is a no-op.
         self._interrupted_turn_id: str | None = None
+        # The turn/start whose turn id is not known yet, and the turn Codex was
+        # running when it was sent.
+        self._turn_start: asyncio.Future[Any] | None = None
+        self._turn_before_start: str | None = None
         # The thread's cumulative token totals as last counted, or as Codex
         # replayed them when this connection resumed the thread. None until
         # one of them is known.
@@ -3272,6 +3295,7 @@ class CodexAppServerConnection(HarnessConnection):
         return (
             not self.native_shell
             and self.active_turn_id is None
+            and self._turn_start is None
             and not self._awaiting_goal_turn
             and not self._backlog
         )
@@ -3392,14 +3416,18 @@ class CodexAppServerConnection(HarnessConnection):
             raise self._silent_turn_error(verdict, detail, silence, check_timeout)
 
     async def _await_turn_start(self, params: dict[str, Any]) -> Any:
-        """Send turn/start, ending the wait only if the app-server stops answering."""
+        """Send turn/start, ending the wait only if the app-server stops answering.
+
+        A stop leaves the request open: Codex may already run its turn, and only
+        the late answer or ``turn/started`` names it for ``interrupt``.
+        """
 
         bounds = harness_silence_bounds()
-        if bounds is None:
-            return await self.rpc.request("turn/start", params)
-        silence, check_timeout = bounds
-        # diagnostic-expected: the request is awaited here or cancelled in finally.
+        silence, check_timeout = bounds or (None, 0.0)
+        self._turn_before_start = self._running_vendor_turn()
+        # diagnostic-expected: awaited here, or by interrupt after a stop.
         request = asyncio.ensure_future(self.rpc.request("turn/start", params))
+        self._turn_start = request
         try:
             while True:
                 done, _ = await asyncio.wait({request}, timeout=silence)
@@ -3412,12 +3440,51 @@ class CodexAppServerConnection(HarnessConnection):
                 # stopped answering ends the wait.
                 if verdict == "unresponsive":
                     raise self._silent_turn_error(
-                        verdict, detail, silence, check_timeout
+                        verdict, detail, silence or 0.0, check_timeout
                     )
-        finally:
+        except asyncio.CancelledError:
+            # diagnostic-expected: Stop reads the answer; an unread one is dropped.
+            request.add_done_callback(
+                lambda ended: ended.cancelled() or ended.exception()
+            )
+            raise
+        except BaseException:
+            self._turn_start = None
             if not request.done():
                 request.cancel()
                 await asyncio.wait({request})
+            raise
+
+    def _running_vendor_turn(self) -> str | None:
+        running = getattr(self.rpc, "running_turns", {})
+        return running.get(self.external_session_id or "")
+
+    async def _starting_turn_id(self, request: asyncio.Future[Any]) -> str | None:
+        """The turn a stopped turn/start began, or None when it began none.
+
+        The runtime bounds this wait and discards the connection after it.
+        """
+
+        while True:
+            running = self._running_vendor_turn()
+            if running and running != self._turn_before_start:
+                return running
+            if request.done():
+                break
+            await asyncio.wait({request}, timeout=0.05)
+        if request.cancelled():
+            # The connection was closed meanwhile, which ended its turn.
+            return None
+        try:
+            result = request.result()
+        except HarnessProviderError:
+            # diagnostic-expected: Codex refused to start the turn being stopped.
+            return None
+        turn = result.get("turn") if isinstance(result, dict) else None
+        turn_id = turn.get("id") if isinstance(turn, dict) else None
+        if not isinstance(turn_id, str):
+            raise HarnessTransportError("Codex turn/start omitted the turn id")
+        return turn_id
 
     async def _check_running_turn(
         self, timeout: float
@@ -3484,19 +3551,25 @@ class CodexAppServerConnection(HarnessConnection):
 
     async def _await_operator(
         self, request_id: Any, decision: asyncio.Future[Any]
-    ) -> Any | None:
-        """Wait for the operator's answer to a request unless Codex withdraws it.
+    ) -> Any:
+        """Wait for the operator's answer to a request Codex can still read.
 
         Frames that arrive meanwhile keep their order for the turn loop. Returns
-        None when Codex resolved the request itself; it then reads no answer.
+        ``_RequestWithdrawn`` when Codex resolved the request itself, or when
+        its process or connection ended; the turn loop then reads that failure.
         """
 
+        bounds = harness_silence_bounds()
         while not decision.done():
+            if any(isinstance(frame, BaseException) for frame in self._backlog):
+                return _connection_lost("Codex")
             # diagnostic-expected: this getter is consumed here or cancelled below.
             getter = asyncio.ensure_future(self.rpc.events.get())
             try:
-                await asyncio.wait(
-                    {decision, getter}, return_when=asyncio.FIRST_COMPLETED
+                done, _ = await asyncio.wait(
+                    {decision, getter},
+                    timeout=bounds[0] if bounds else None,
+                    return_when=asyncio.FIRST_COMPLETED,
                 )
             finally:
                 if not getter.done():
@@ -3512,7 +3585,10 @@ class CodexAppServerConnection(HarnessConnection):
                 frame, request_id, self.external_session_id
             ):
                 self._backlog.pop()
-                return None
+                return _RequestWithdrawn()
+            if not done and _process_exited(self.rpc):
+                # A tool's child can keep stdout open, so no end of stream comes.
+                return _connection_lost("Codex")
         return decision.result()
 
     async def run_turn(
@@ -3526,6 +3602,8 @@ class CodexAppServerConnection(HarnessConnection):
     ) -> AsyncIterator[HarnessEvent]:
         declined_requests = await self._answer_requests_left_between_turns()
         self._awaiting_goal_turn = False
+        # A stopped turn's id must not stand for the turn about to start.
+        self.active_turn_id = None
         turn_input: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
         for image in images or []:
             turn_input.append(
@@ -3563,6 +3641,7 @@ class CodexAppServerConnection(HarnessConnection):
                 },
             }
         result = await self._await_turn_start(turn_params)
+        self._turn_start = None
         turn = result.get("turn") if isinstance(result, dict) else None
         if not isinstance(turn, dict) or not isinstance(turn.get("id"), str):
             raise HarnessTransportError("Codex turn/start omitted the turn id")
@@ -3689,7 +3768,7 @@ class CodexAppServerConnection(HarnessConnection):
                     },
                 )
                 resolved = await self._await_operator(raw.get("id"), decision)
-                if resolved is None:
+                if isinstance(resolved, _RequestWithdrawn):
                     yield HarnessEvent(
                         type="interaction",
                         vendor=HarnessKind.CODEX_APP_SERVER,
@@ -3698,12 +3777,12 @@ class CodexAppServerConnection(HarnessConnection):
                         item_kind="tool",
                         item_status="cancelled",
                         title="Input request withdrawn",
-                        summary=_CODEX_WITHDRAWN_REASON,
+                        summary=resolved.reason,
                         payload={
                             "interaction_id": interaction_id,
                             "kind": "user_input",
                             "withdrawn": True,
-                            "reason": _CODEX_WITHDRAWN_REASON,
+                            "reason": resolved.reason,
                         },
                     )
                     continue
@@ -3789,7 +3868,7 @@ class CodexAppServerConnection(HarnessConnection):
                     },
                 )
                 resolved = await self._await_operator(raw.get("id"), decision)
-                if resolved is None:
+                if isinstance(resolved, _RequestWithdrawn):
                     yield HarnessEvent(
                         type="interaction",
                         vendor=HarnessKind.CODEX_APP_SERVER,
@@ -3798,12 +3877,12 @@ class CodexAppServerConnection(HarnessConnection):
                         item_kind="tool",
                         item_status="cancelled",
                         title=f"{server_name or 'MCP'} input request withdrawn",
-                        summary=_CODEX_WITHDRAWN_REASON,
+                        summary=resolved.reason,
                         payload={
                             "interaction_id": interaction_id,
                             "kind": "mcp_elicitation",
                             "withdrawn": True,
-                            "reason": _CODEX_WITHDRAWN_REASON,
+                            "reason": resolved.reason,
                         },
                     )
                     continue
@@ -4586,7 +4665,7 @@ class CodexAppServerConnection(HarnessConnection):
                 payload={"category": category, "arguments": request.arguments},
             )
         decision = await self._await_operator(raw.get("id"), ticket.decision)
-        if decision is None:
+        if isinstance(decision, _RequestWithdrawn):
             yield HarnessEvent(
                 type="approval",
                 approval_id=ticket.approval_id,
@@ -4603,11 +4682,11 @@ class CodexAppServerConnection(HarnessConnection):
                 ),
                 item_status="cancelled",
                 title="Approval withdrawn",
-                summary=_CODEX_WITHDRAWN_REASON,
+                summary=decision.reason,
                 payload={
                     "category": category,
                     "withdrawn": True,
-                    "reason": _CODEX_WITHDRAWN_REASON,
+                    "reason": decision.reason,
                 },
             )
             return
@@ -4661,6 +4740,26 @@ class CodexAppServerConnection(HarnessConnection):
             ) from exc
 
     async def interrupt(self) -> None:
+        starting = self._turn_start
+        if starting is not None:
+            try:
+                started_id = await self._starting_turn_id(starting)
+            except (HarnessTransportError, OSError) as exc:
+                record_caught_exception(
+                    "harnesses",
+                    "harnesses.codex.stopped_turn_unknown",
+                    "Codex never named the turn a Stop has to end; its app-server is being closed.",
+                    exc,
+                    stage="turn-cancel",
+                )
+                await self.close()
+                return
+            if started_id is not None and started_id != self._interrupted_turn_id:
+                await self._interrupt_turn(started_id)
+                self._interrupted_turn_id = started_id
+            if self._turn_start is starting:
+                self._turn_start = None
+            return
         if self.active_turn_id:
             turn_id = self.active_turn_id
             if turn_id == self._interrupted_turn_id:
@@ -4680,7 +4779,7 @@ class CodexAppServerConnection(HarnessConnection):
             "thread/goal/set",
             {"threadId": self.external_session_id, "status": "paused"},
         )
-        started = self.rpc.running_turns.get(self.external_session_id or "")
+        started = self._running_vendor_turn()
         if started:
             await self._interrupt_turn(started)
 
@@ -4697,6 +4796,10 @@ class CodexAppServerConnection(HarnessConnection):
                 raise
 
     async def close(self) -> None:
+        starting, self._turn_start = self._turn_start, None
+        if starting is not None and not starting.done():
+            # Its answer can no longer arrive.
+            starting.cancel()
         await self.rpc.close()
 
 
@@ -8828,20 +8931,26 @@ class GrokAcpConnection(HarnessConnection):
                 payload=_bounded(params, limit=8_000),
             )
         try:
-            decision = await ticket.decision
+            withdrawn = await self._await_decision(ticket.decision)
         except asyncio.CancelledError:  # diagnostic-expected: Stop ends the wait; ACP still requires the cancelled answer.
-            if request_id is not None:
-                try:
-                    await self._answer_permission_cancelled(request_id)
-                except (HarnessTransportError, OSError) as write_error:
-                    record_caught_exception(
-                        "harnesses",
-                        "harnesses.grok_acp.permission_cancel_unsent",
-                        "A stopped Grok turn could not answer its permission request.",
-                        write_error,
-                        stage="turn-cancel",
-                    )
+            await self._close_permission(request_id)
             raise
+        if withdrawn is not None:
+            await self._close_permission(request_id)
+            yield HarnessEvent(
+                type="approval",
+                vendor=HarnessKind.GROK_ACP,
+                approval_id=ticket.approval_id,
+                tool_call_id=ticket.tool_call_id,
+                item_id=ticket.tool_call_id or ticket.approval_id,
+                item_kind="tool",
+                item_status="cancelled",
+                title="Approval withdrawn",
+                summary=withdrawn.reason,
+                payload={"withdrawn": True, "reason": withdrawn.reason},
+            )
+            return
+        decision = ticket.decision.result()
         if request_id is not None:
             if request_id not in self._open_permissions:
                 # Stop already answered it with the cancelled outcome.
@@ -8854,6 +8963,54 @@ class GrokAcpConnection(HarnessConnection):
             else _ACP_PERMISSION_CANCELLED
         )
         await _respond_permission(self.rpc, ticket, raw_id, result)
+
+    async def _await_decision(
+        self, decision: asyncio.Future[HarnessPermissionDecision]
+    ) -> _RequestWithdrawn | None:
+        """Wait for the operator while Grok can still read the answer.
+
+        The prompt's request ends with Grok's turn or its transport. The turn
+        loop then reads what Grok sent last, and the failure if there was one.
+        """
+
+        bounds = harness_silence_bounds()
+        prompt = self._prompt
+        waiting = {decision, prompt} if prompt is not None else {decision}
+        while not decision.done():
+            if _process_exited(self.rpc):
+                return _connection_lost("Grok")
+            if prompt is not None and prompt.done():
+                failure = None if prompt.cancelled() else prompt.exception()
+                if isinstance(
+                    failure, (HarnessTransportError, OSError)
+                ) and not isinstance(failure, HarnessProviderError):
+                    return _connection_lost("Grok")
+                return _RequestWithdrawn(
+                    "Grok ended its turn before a decision arrived, so this "
+                    "request can no longer be answered."
+                )
+            await asyncio.wait(
+                waiting,
+                timeout=bounds[0] if bounds else None,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        return None
+
+    async def _close_permission(self, request_id: str | int | None) -> None:
+        """Give a request no decision will reach ACP's cancelled answer."""
+
+        if request_id is None:
+            return
+        try:
+            await self._answer_permission_cancelled(request_id)
+        except (HarnessTransportError, OSError) as write_error:
+            record_caught_exception(
+                "harnesses",
+                "harnesses.grok_acp.permission_cancel_unsent",
+                "A Grok permission request could not be answered as cancelled.",
+                write_error,
+                stage="turn-cancel",
+            )
 
     async def _answer_permission_cancelled(self, request_id: str | int) -> None:
         if request_id in self._open_permissions:
