@@ -946,3 +946,134 @@ async def test_a_message_wake_shows_butler_the_message_past_its_backlog(tmp_path
     )
     assert "The export summary is ready for review." in prompts
     await runtime.shutdown()
+
+
+@pytest.mark.parametrize("last_request", [True, False])
+async def test_a_message_to_a_working_provider_butler_gets_exactly_one_turn(
+    tmp_path, last_request
+):
+    """One sent during the last model request gets a turn; one the turn reads does not."""
+
+    from nebula.v3.chat import ChatCompletionRequest
+    from nebula.v3.domain import (
+        ChatTurn,
+        ProviderCapabilityVerification,
+        ProviderProfile,
+        ProviderVerificationStatus,
+    )
+    from nebula.v3.providers import ModelResponse, ToolCall
+    from tests.v3.test_chat_agent_messages import _invocation, _session
+
+    store = NebulaStore(tmp_path / "busy.db")
+    project = await store.create(Engagement(name="Sales"))
+    profile = await store.create(
+        ProviderProfile(
+            name="Local",
+            provider_type="vllm",
+            is_local=True,
+            model_allowlist=["model-a"],
+            metadata={"default_model": "model-a"},
+            capability_verifications={
+                "model-a": ProviderCapabilityVerification(
+                    model="model-a", status=ProviderVerificationStatus.VERIFIED
+                )
+            },
+            privacy={"local_only": True},
+        )
+    )
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class GatedProvider(FakeProvider):
+        async def complete(self, request):
+            if not request.metadata.get("operation") and not entered.is_set():
+                entered.set()
+                await release.wait()
+                if not last_request:
+                    return ModelResponse(
+                        provider_id=self.config.id,
+                        model="model-a",
+                        text="",
+                        tool_calls=[
+                            ToolCall(id="c1", name="list_agents", arguments={})
+                        ],
+                        finish_reason="tool_calls",
+                    )
+            return await super().complete(request)
+
+    provider = GatedProvider(profile.id, local=True)
+    chat = ChatService(store, provider_factory=lambda _: provider)
+    queue = ChatQueueService(store, chat, None)
+    chat.agent_messages.butler_wake = ButlerMonitorService(
+        store, queue
+    ).wake_for_message
+    prepared = await chat.prepare_async(
+        ChatCompletionRequest(
+            engagement_id=project.id,
+            provider_id=profile.id,
+            model="model-a",
+            messages=[{"role": "user", "content": "How is the export going?"}],
+            include_knowledge=False,
+            control_assistant=True,
+        )
+    )
+    butler = prepared.session
+    goal = await _session(store, project.id, "Goal")
+    reply = asyncio.create_task(chat.complete(prepared))
+    await asyncio.wait_for(entered.wait(), 10)
+    sent = await chat.agent_messages.send(
+        _invocation(goal, tmp_path), butler.id, "May I send the report?"
+    )
+    assert sent["delivery"] == "queued" and "Butler is working" in sent["note"]
+    await queue.step(await queue.get(butler.id))
+    release.set()
+    await asyncio.wait_for(reply, 20)
+    assert bool(await chat.agent_messages.pending(butler.id)) is last_request
+    for _ in range(400):
+        await queue.step(await queue.get(butler.id))
+        (item,) = (await queue.get(butler.id)).items
+        if item["status"] in {"complete", "cancelled", "needs_review"}:
+            break
+        await asyncio.sleep(0.01)
+    turns = await store.list_session_entities(ChatTurn, butler.id)
+    assert (item["status"], len(turns)) == (
+        ("complete", 2) if last_request else ("cancelled", 1)
+    ), item.get("detail")
+    assert await chat.agent_messages.pending(butler.id) == []
+    await chat.shutdown()
+
+
+@pytest.mark.parametrize("blocked_by", ["paused", "held"])
+async def test_a_sender_is_told_why_butler_does_not_start_yet(tmp_path, blocked_by):
+    from nebula.v3.chat_agent_messages import AgentMessageService
+    from nebula.v3.domain import ChatTurn, ProjectHold
+    from tests.v3.test_chat_agent_messages import _invocation
+
+    store, monitors, queue, _goal = await setup_monitors(tmp_path)
+    for session_id in ("butler", "goal-chat"):
+        session = await store.get(ChatSession, session_id)
+        await store.update(
+            ChatSession,
+            session.id,
+            {"metadata": {**session.metadata, "allow_agent_messaging": True}},
+            expected_revision=session.revision,
+        )
+    if blocked_by == "paused":
+        waiting = await queue.get("butler")
+        await store.create(waiting.model_copy(update={"paused": True}))
+    else:
+        await store.create(
+            ProjectHold(engagement_id="p", status="held", reason="Core update")
+        )
+    service = AgentMessageService(store)
+    service.butler_wake = monitors.wake_for_message
+    sent = await service.send(
+        _invocation(await store.get(ChatSession, "goal-chat"), tmp_path),
+        "butler",
+        "May I send the report?",
+    )
+    assert sent["delivery"] == "queued"
+    assert "no turn starts on it yet" in sent["note"]
+    assert ("paused" if blocked_by == "paused" else "Core update") in sent["note"]
+    await queue.step(await queue.get("butler"))
+    assert [item["status"] for item in (await queue.get("butler")).items] == ["queued"]
+    assert await store.list_session_entities(ChatTurn, "butler") == []

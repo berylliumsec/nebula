@@ -144,7 +144,7 @@ WAKE_INSTRUCTIONS = (
 # nothing ran it. After a thread reply that promises a step, Core queues one
 # check that has Butler take the step or hold it in a monitor.
 PROMISE_KEY_PREFIX = WAKE_KEY_PREFIX + "promise:"
-MESSAGE_KEY_PREFIX = WAKE_KEY_PREFIX + "message:"
+MESSAGE_KEY_PREFIX = WAKE_KEY_PREFIX + "message:"  # chat_queue.MESSAGE_WAKE_KEY_PREFIX
 # A context attachment holds at most 20,000 characters.
 MESSAGE_PACKET_CHARACTERS = 19_500
 MESSAGE_INSTRUCTIONS = (
@@ -849,11 +849,12 @@ class ButlerMonitorService:
     async def wake_for_message(
         self, sender: ChatSession, message: ChatAgentMessage
     ) -> bool:
-        """Queue one Butler turn on a peer message its idle conversation got.
+        """Queue one Butler turn on a peer message its conversation got.
 
         The turn carries the message itself: the unread inbox is delivered
         oldest first, so a long backlog would keep this one from Butler. The
-        message also stays unread until an inbox delivery marks it.
+        message also stays unread until an inbox delivery marks it; the queue
+        drops the turn if that happens before it starts.
         """
 
         if self.queue is None:
