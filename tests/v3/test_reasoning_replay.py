@@ -796,6 +796,85 @@ async def test_bedrock_replays_a_batch_as_one_exchange(tmp_path, monkeypatch):
         ] == ["tu-a", "tu-b"]
 
 
+@pytest.mark.parametrize(
+    ("model", "replay_model", "replayed"),
+    [
+        ("us.anthropic.claude-sonnet-4-5-20250929-v1:0", None, True),
+        (
+            "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "us.anthropic.claude-opus-4-6-v1",
+            False,
+        ),
+        ("us.deepseek.r1-v1:0", None, False),
+    ],
+    ids=["same-claude", "other-model", "not-claude"],
+)
+async def test_bedrock_replays_signed_claude_thinking_to_its_own_model(
+    monkeypatch, model, replay_model, replayed
+):
+    thinking = [
+        {
+            "reasoningContent": {
+                "reasoningText": {"text": "I need it.", "signature": "SIG-T"}
+            }
+        },
+        {"reasoningContent": {"redactedContent": b"\x00REDACTED\xff"}},
+    ]
+    use = {"toolUse": {"toolUseId": "tu-a", "name": "safe_read", "input": {}}}
+    seen: list[dict[str, Any]] = []
+
+    class Client:
+        def converse(self, **kwargs):
+            seen.append(copy.deepcopy(kwargs))
+            return {
+                "output": {
+                    "message": {"role": "assistant", "content": thinking + [use]}
+                },
+                "stopReason": "tool_use",
+                "usage": {"inputTokens": 2, "outputTokens": 1, "totalTokens": 3},
+            }
+
+    monkeypatch.setattr(providers.boto3, "client", lambda *args, **kwargs: Client())
+
+    def adapter(name: str) -> BedrockProvider:
+        return BedrockProvider(
+            _config(ProviderKind.BEDROCK, ProviderFlavor.BEDROCK, name)
+        )
+
+    def request(name: str, results: list[ModelToolResult]) -> ModelRequest:
+        return ModelRequest(
+            messages=[ModelMessage(role="user", content="go")],
+            model=name,
+            max_output_tokens=8_000,
+            reasoning_effort="medium",
+            tool_results=results,
+        )
+
+    first = await adapter(model).complete(request(model, []))
+    # The state is saved with the turn's step as JSON.
+    state = json.loads(json.dumps(first.reasoning_state))
+    target = replay_model or model
+    await adapter(target).complete(
+        request(
+            target,
+            [
+                ModelToolResult(
+                    call_id="tu-a",
+                    name="safe_read",
+                    output={"ok": True},
+                    response_group="g",
+                    reasoning_state=state,
+                )
+            ],
+        )
+    )
+
+    assert seen[1]["messages"][1] == {
+        "role": "assistant",
+        "content": [*(thinking if replayed else []), use],
+    }
+
+
 async def test_responses_replays_encrypted_reasoning_items_before_their_calls(tmp_path):
     model = "gpt-5"
     reasoning_item = {

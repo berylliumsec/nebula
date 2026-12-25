@@ -3209,6 +3209,10 @@ class CodexAppServerConnection(HarnessConnection):
         self._backlog: deque[dict[str, Any] | BaseException] = deque()
         # The turn a turn/interrupt already ended, so a second stop is a no-op.
         self._interrupted_turn_id: str | None = None
+        # The thread's cumulative token totals as last counted, or as Codex
+        # replayed them when this connection resumed the thread. None until
+        # one of them is known.
+        self._thread_token_totals: dict[str, int] | None = None
 
     def handoff_detachable(self) -> bool:
         return (
@@ -3247,6 +3251,9 @@ class CodexAppServerConnection(HarnessConnection):
         }
         declined: list[str] = []
         for frame in frames:
+            if self._thread_token_totals is None and isinstance(frame, dict):
+                # Resuming a thread replays its totals: spend already counted.
+                self._thread_token_totals = self._replayed_token_totals(frame)
             if (
                 not isinstance(frame, dict)
                 or frame.get("id") is None
@@ -3269,6 +3276,22 @@ class CodexAppServerConnection(HarnessConnection):
                 )
             declined.append(method)
         return declined
+
+    def _replayed_token_totals(self, frame: dict[str, Any]) -> dict[str, int] | None:
+        """This thread's totals from a usage update that is not the active turn's."""
+
+        params = frame.get("params")
+        if (
+            frame.get("method") != "thread/tokenUsage/updated"
+            or not isinstance(params, dict)
+            or params.get("threadId") != self.external_session_id
+            or not isinstance(params.get("turnId"), str)
+            or params["turnId"] == self.active_turn_id
+        ):
+            return None
+        usage = params.get("tokenUsage")
+        total = usage.get("total") if isinstance(usage, dict) else None
+        return _codex_token_counts(total) if isinstance(total, dict) else None
 
     async def _next_frame(
         self, timeout: float | None = None
@@ -3509,13 +3532,17 @@ class CodexAppServerConnection(HarnessConnection):
             )
         message_parts: list[str] = []
         authoritative_message: str | None = None
+        # Codex marks a final answer's phase, but not every model sets one. A
+        # message without it was only progress once Codex worked on after it.
+        final_phase = False
+        worked_after_message = False
         message_phases: dict[str, str] = {}
         reasoning_items: set[str] = set()
         reasoning_summary_parts: dict[str, dict[int, str]] = {}
         # Plan mode answers with a proposed plan item instead of an agentMessage.
         plan_texts: dict[str, str] = {}
         streamed_item_id: str | None = None
-        turn_usage = _CodexTurnUsage(model)
+        turn_usage = _CodexTurnUsage(model, self._thread_token_totals)
         # While a goal is active Codex keeps working in turns it starts itself.
         # They belong to this Nebula turn, so follow them until the goal stops.
         goal_running = False
@@ -3765,6 +3792,9 @@ class CodexAppServerConnection(HarnessConnection):
                 )
                 continue
             if params.get("turnId") not in {None, self.active_turn_id}:
+                if turn_usage.total is None:
+                    # The resume replay can arrive after the turn started.
+                    turn_usage.total = self._replayed_token_totals(raw)
                 continue
             if method == "item/agentMessage/delta":
                 delta = str(params.get("delta") or "")
@@ -4109,7 +4139,14 @@ class CodexAppServerConnection(HarnessConnection):
                         # after those deltas, so never depend on deltas alone.
                         # Like Codex, a whitespace-only message is not an answer.
                         authoritative_message = str(item["text"])
+                        final_phase = phase == "final_answer"
+                        worked_after_message = False
                     continue
+                if method == "item/started" and item_type not in {
+                    "userMessage",
+                    "contextCompaction",
+                }:
+                    worked_after_message = True
                 if item_type == "userMessage":
                     # The operator message is already a first-class chat message.
                     # Mirroring the vendor's thread item leaks protocol internals
@@ -4225,6 +4262,7 @@ class CodexAppServerConnection(HarnessConnection):
                 continue
             if method == "thread/tokenUsage/updated":
                 usage, detailed_usage = turn_usage.update(params)
+                self._thread_token_totals = turn_usage.total
                 yield HarnessEvent(
                     type="usage",
                     vendor=HarnessKind.CODEX_APP_SERVER,
@@ -4378,7 +4416,12 @@ class CodexAppServerConnection(HarnessConnection):
                     failure = _codex_turn_failure(completed.get("error"), status)
                     answers = [
                         *earlier_messages,
-                        *([authoritative_message] if authoritative_message else []),
+                        *(
+                            [authoritative_message]
+                            if authoritative_message
+                            and (final_phase or not worked_after_message)
+                            else []
+                        ),
                     ]
                     if not answers:
                         raise failure
@@ -4743,21 +4786,23 @@ class _CodexTurnUsage:
 
     ``thread/tokenUsage/updated`` carries the thread's running ``total`` and the
     latest model request's ``last``, and Codex re-sends unchanged totals (for
-    example on a rate-limit refresh). The first update counts its ``last`` (the
-    baseline is ``total - last``); later updates count how much ``total`` grew.
+    example on a rate-limit refresh, also before a new turn's first request).
+    An update counts how much ``total`` grew since ``total`` was last counted on
+    this thread. When that is unknown the first update counts its ``last`` (the
+    baseline is ``total - last``).
     Each increment is priced on its own, so a per-request long-context price
     tier is never applied to the sum of several requests, and with the model
     that served it: after ``model/rerouted`` that is the rerouted model.
     """
 
-    def __init__(self, model: str) -> None:
+    def __init__(self, model: str, total: dict[str, int] | None = None) -> None:
         self.model = model
         self.pricing = codex_model_pricing(model)
         self.counts = _codex_token_counts(None)
         self.cost_usd = 0.0
         # Estimated cost by the priced model that served it.
         self.model_costs: dict[str, float] = {}
-        self.total: dict[str, int] | None = None
+        self.total = total
 
     def reroute(self, model: str) -> None:
         self.model = model
@@ -4790,7 +4835,7 @@ class _CodexTurnUsage:
             total = _codex_token_counts(raw_total)
             previous = self.total
             if previous is None or any(total[key] < previous[key] for key in total):
-                # First update of the turn, or Codex reset the thread total.
+                # No known baseline, or Codex reset the thread total.
                 increment = last
             else:
                 increment = {key: total[key] - previous[key] for key in total}

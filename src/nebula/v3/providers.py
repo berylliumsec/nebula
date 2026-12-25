@@ -6611,6 +6611,9 @@ class GeminiProvider(ModelProvider):
                 )
             )
         usage = data.get("usageMetadata") or {}
+        # Gemini counts thinking beside the candidates and bills it as output;
+        # ``output_tokens`` includes it, as on every other route.
+        thinking_tokens = _token_count(usage.get("thoughtsTokenCount"))
         return _adapter_response(
             request,
             provider_id=self.config.id,
@@ -6629,11 +6632,13 @@ class GeminiProvider(ModelProvider):
             tool_calls=calls,
             usage=ModelUsage(
                 input_tokens=usage.get("promptTokenCount", 0),
-                output_tokens=usage.get("candidatesTokenCount", 0),
+                output_tokens=(
+                    _token_count(usage.get("candidatesTokenCount")) + thinking_tokens
+                ),
                 total_tokens=usage.get("totalTokenCount", 0),
                 # Implicit cache hits, already part of promptTokenCount.
                 cached_input_tokens=_token_count(usage.get("cachedContentTokenCount")),
-                reasoning_tokens=_token_count(usage.get("thoughtsTokenCount")),
+                reasoning_tokens=thinking_tokens,
             ),
             finish_reason=candidate.get("finishReason"),
             provider_request_id=data.get("responseId"),
@@ -6774,6 +6779,50 @@ def _bedrock_alternating(messages: list[dict[str, Any]]) -> list[dict[str, Any]]
     return merged
 
 
+def _bedrock_reasoning_state(
+    provider_id: str, model: str, blocks: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    """A Claude response's signed thinking, kept to go back with its tool calls.
+
+    Claude rejects a tool-use step without the thinking that led to it while
+    thinking is on. Other Bedrock families are not sent theirs. boto3 returns
+    ``redactedContent`` as bytes, kept here as base64 so the state is JSON.
+    """
+
+    if _claude_model(model) is None:
+        return None
+    thinking: list[dict[str, Any]] = []
+    for block in blocks:
+        content = block.get("reasoningContent")
+        if not isinstance(content, dict):
+            continue
+        text = content.get("reasoningText")
+        redacted = content.get("redactedContent")
+        if isinstance(text, dict) and text.get("signature"):
+            thinking.append({"reasoningText": text})
+        elif isinstance(redacted, bytes) and redacted:
+            thinking.append({"redacted_base64": base64.b64encode(redacted).decode()})
+    return _reasoning_state(
+        provider_id, model, {"reasoning_content": thinking} if thinking else {}
+    )
+
+
+def _bedrock_replayed_thinking(state: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """The ``reasoningContent`` blocks ``_bedrock_reasoning_state`` kept."""
+
+    thinking = state.get("reasoning_content") if state else None
+    return [
+        {
+            "reasoningContent": (
+                {"redactedContent": base64.b64decode(item["redacted_base64"])}
+                if "redacted_base64" in item
+                else item
+            )
+        }
+        for item in (thinking if isinstance(thinking, list) else [])
+    ]
+
+
 class BedrockProvider(ModelProvider):
     """AWS Bedrock Converse adapter using boto3 without leaking its types."""
 
@@ -6792,14 +6841,16 @@ class BedrockProvider(ModelProvider):
             ],
         }
         conversation_end = len(kwargs["messages"])
-        for batch, _state in _replayed_batches(request, self.config.id, model):
-            # One assistant message with the batch's calls, then one user
-            # message with all of their results.
+        for batch, state in _replayed_batches(request, self.config.id, model):
+            # One assistant message with the batch's calls, after the signed
+            # thinking that led to them, then one user message with all of
+            # their results.
             kwargs["messages"].extend(
                 [
                     {
                         "role": "assistant",
                         "content": [
+                            *_bedrock_replayed_thinking(state),
                             *(
                                 [{"text": batch[0].response_text}]
                                 if batch[0].response_text
@@ -7041,6 +7092,7 @@ class BedrockProvider(ModelProvider):
             provider_request_id=(data.get("ResponseMetadata") or {}).get("RequestId"),
             http_status=_bedrock_http_status(data),
             raw=data,
+            reasoning_state=_bedrock_reasoning_state(self.config.id, model, blocks),
         )
 
     async def health(self) -> ProviderHealth:
