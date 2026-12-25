@@ -369,6 +369,8 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
     const config = typeof api.getChatAssistantConfig === "function"
       ? (await api.getChatAssistantConfig(session.id)).settings
       : session.assistantConfig;
+    // The caller's request keeps its own project; the panel shows the open one.
+    if (activeImageProject.current !== engagement.id) return { session, config };
     setSessionId(session.id);
     setSessionConfig(config);
     const runtimeId = session.backend === "provider" ? session.providerId : session.harnessProfileId;
@@ -843,6 +845,7 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
 
   const stop = async () => {
     if (!api) return;
+    const projectId = engagement?.id;
     try {
       const { turnId, harnessTurnId } = abort.current ? activeTurn.current : { turnId: undefined, harnessTurnId: undefined };
       if (harnessTurnId) await api.stopHarnessTurn(harnessTurnId);
@@ -854,6 +857,8 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
         if (pending?.harnessTurnId) await api.stopHarnessTurn(pending.harnessTurnId);
         else if (pending) await api.cancelChatTurn(pending.id);
       }
+      // Another project's Butler owns the panel's stream and turn state by now.
+      if (activeImageProject.current !== projectId) return;
       settledTurnId.current = turnId ?? activePendingTurn?.id;
       abort.current?.abort();
       abort.current = undefined;
@@ -864,7 +869,7 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
       pendingPoll.current();
     } catch (caught) {
       void logDiagnostic({ level: "error", eventCode: "interface.nebula_assistant.stop_failed", message: "The assistant response could not be stopped.", outcome: "failure", stage: "stop", retryable: true, exception: caught });
-      setError(caught instanceof Error ? caught.message : "Could not stop the response. Try again.");
+      if (activeImageProject.current === projectId) setError(caught instanceof Error ? caught.message : "Could not stop the response. Try again.");
     }
   };
 
@@ -2405,6 +2410,7 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
    */
   const queueForButler = (prompt: string, hasImages: boolean, interrupt = false) => {
     const images = pendingImages;
+    const projectId = engagement?.id;
     const drafts = butlerDrafts.filter((item) => !claimedDrafts.current.has(item));
     drafts.forEach((item) => claimedDrafts.current.add(item));
     setDraft("");
@@ -2414,7 +2420,8 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
       drafts.forEach((item) => claimedDrafts.current.delete(item));
       setQueueError(message);
       setDraft((current) => current.trim() ? current : prompt);
-      if (hasImages) setPendingImages((current) => current.length ? current : images);
+      // Images belong to the project they were uploaded in.
+      if (hasImages && activeImageProject.current === projectId) setPendingImages((current) => current.length ? current : images);
     };
     const run = async () => {
       const prepared = await prepareButlerRequest(prompt, hasImages, drafts, () => false);

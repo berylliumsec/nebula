@@ -608,6 +608,91 @@ describe("NebulaControlAssistant", () => {
     expect(screen.getByRole("combobox", { name: "Pause Voice after" })).toHaveValue("30");
   });
 
+  describe("when the operator opens another project before a Butler request answers", () => {
+    const sessionOf = (projectId: string) => ({ ...savedButler, id: `control-${projectId}`, engagementId: projectId });
+    const imageHarness = { id: "local", name: "Local", enabled: true, healthy: true, localOnly: true, permitsSensitiveData: true,
+      models: ["model"], modelOptions: [{ model: "model", imageInput: true, reasoningEfforts: [], serviceTiers: [] }], defaultModel: "model" };
+    const setup = (overrides: Record<string, unknown>) => {
+      const signals: Record<string, AbortSignal> = {};
+      const api = {
+        getControlAssistantSession: vi.fn(async (projectId: string) => sessionOf(projectId)),
+        getOrCreateControlAssistantSession: vi.fn(async ({ engagementId }: { engagementId: string }) => sessionOf(engagementId)),
+        listChatMessages: vi.fn().mockResolvedValue([]), getPendingChatTurn: vi.fn(async (_sessionId: string): Promise<unknown> => undefined),
+        streamChat: vi.fn((request: { sessionId: string }, onEvent: (event: ChatStreamEvent) => void, signal: AbortSignal) => {
+          signals[request.sessionId] = signal;
+          onEvent({ type: "started", turnId: `turn-${request.sessionId}`, sessionId: request.sessionId, model: "model" } as ChatStreamEvent);
+          return new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError"))));
+        }),
+        ...overrides,
+      };
+      let engagement = { id: "alpha", name: "Alpha" };
+      vi.mocked(useWorkspace).mockImplementation(() => ({ api, coreState: "online", engagement, providers: [], harnesses: [imageHarness] }) as unknown as ReturnType<typeof useWorkspace>);
+      const assistant = () => <DialogProvider><ThemeProvider><NebulaControlAssistant onNavigate={vi.fn()} onOpenSetting={vi.fn()} /></ThemeProvider></DialogProvider>;
+      const view = render(assistant());
+      const openBeta = async () => {
+        engagement = { id: "beta", name: "Beta" };
+        view.rerender(assistant());
+        await waitFor(() => expect(api.getPendingChatTurn).toHaveBeenLastCalledWith("control-beta", expect.anything()));
+      };
+      const say = async (text: string) => {
+        fireEvent.change(screen.getByRole("textbox", { name: "Ask Butler a question" }), { target: { value: text } });
+        await waitFor(() => expect(screen.getByRole("button", { name: /Send to Butler|Queue message for Butler/ })).toBeEnabled());
+        fireEvent.click(screen.getByRole("button", { name: /Send to Butler|Queue message for Butler/ }));
+      };
+      return { api, signals, openBeta, say };
+    };
+
+    it("a slow Stop leaves the open project's response running", async () => {
+      let stopped!: () => void;
+      const cancelChatTurn = vi.fn(() => new Promise<void>((resolve) => { stopped = resolve; }));
+      const { signals, openBeta, say } = setup({ cancelChatTurn });
+      fireEvent.click(screen.getByRole("button", { name: "Open Butler" }));
+      await say("Question for Alpha");
+      await waitFor(() => expect(signals["control-alpha"]).toBeDefined());
+      fireEvent.click(screen.getByRole("button", { name: "Stop assistant response" }));
+      await openBeta();
+      await say("Question for Beta");
+      await waitFor(() => expect(signals["control-beta"]).toBeDefined());
+      await act(async () => { stopped(); });
+      expect(cancelChatTurn).toHaveBeenCalledWith("turn-control-alpha");
+      expect(signals["control-beta"].aborted).toBe(false);
+    });
+
+    it("a slow send does not put its project's conversation in the open one", async () => {
+      let answer!: () => void;
+      const { api, openBeta, say } = setup({ getOrCreateControlAssistantSession: vi.fn(() => new Promise((resolve) => { answer = () => resolve(sessionOf("alpha")); })) });
+      fireEvent.click(screen.getByRole("button", { name: "Open Butler" }));
+      await say("Question for Alpha");
+      await waitFor(() => expect(api.getOrCreateControlAssistantSession).toHaveBeenCalled());
+      await openBeta();
+      api.getPendingChatTurn.mockClear();
+      await act(async () => { answer(); await new Promise((resolve) => setTimeout(resolve, 50)); });
+      expect(api.getPendingChatTurn).not.toHaveBeenCalledWith("control-alpha", expect.anything());
+      expect(api.streamChat).not.toHaveBeenCalled();
+    });
+
+    it("an image whose message could not be queued does not move to the open project", async () => {
+      let refuse!: () => void;
+      const { api, openBeta, say } = setup({
+        getPendingChatTurn: vi.fn(async (sessionId: string) => sessionId === "control-alpha" ? { id: "turn", sessionId, revision: 1, status: "routing", content: "", toolCallIds: [], toolCalls: [] } : undefined),
+        getOrCreateControlAssistantSession: vi.fn(() => new Promise((_resolve, reject) => { refuse = () => reject(new Error("Core is restarting.")); })),
+        uploadChatImage: vi.fn().mockResolvedValue({ artifactId: "img-1", previewArtifactId: "img-1p", mediaType: "image/png", width: 1, height: 1 }),
+        fetchChatImagePreview: vi.fn().mockResolvedValue(new Blob()),
+        requestIfChanged: vi.fn().mockResolvedValue(undefined),
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Open Butler" }));
+      await screen.findByRole("button", { name: "Stop assistant response" });
+      fireEvent.paste(screen.getByRole("textbox", { name: "Ask Butler a question" }), { clipboardData: { files: [new File(["x"], "alpha.png", { type: "image/png" })] } });
+      await screen.findByRole("list", { name: "Butler image attachments" });
+      await say("Look at this");
+      await waitFor(() => expect(api.getOrCreateControlAssistantSession).toHaveBeenCalled());
+      await openBeta();
+      await act(async () => { refuse(); await new Promise((resolve) => setTimeout(resolve, 50)); });
+      expect(screen.queryByRole("list", { name: "Butler image attachments" })).toBeNull();
+      expect(screen.getByRole("textbox", { name: "Ask Butler a question" })).toHaveValue("Look at this");
+    });
+  });
+
   it("offers project work prompts and sends a status request through the control conversation", async () => {
     const user = userEvent.setup();
     const streamChat = vi.fn().mockResolvedValue({
