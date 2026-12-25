@@ -5978,6 +5978,11 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       if (!sessionId) { setChatError("Send the first message to save this conversation before queueing follow-ups."); return; }
       const accepted = await coreQueue.enqueue(chatRequest, queueOptions);
       if (!accepted) return;
+      if (activeSessionIdRef.current !== sessionId) {
+        // Another chat is open now: keep its composer, and drop only the queued text from this one's saved draft.
+        if (!queuedFollowUp && activeDraftStorageKey && draftStore.read(activeDraftStorageKey).trim() === content) draftStore.clear(activeDraftStorageKey);
+        return;
+      }
       if (!queuedFollowUp) {
         setDraft(current => current.trim() === content ? "" : current);
         pendingImages.forEach(image => URL.revokeObjectURL(image.previewUrl));
@@ -6558,7 +6563,8 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
   const sendQueuedNow = async (item: QueueItem) => {
     if (harnessControlBusy) return;
     if (!await coreQueue.mutate({action: "interrupt", item_id: item.id})) return;
-    if (!canStopAndSend) return;
+    // Stop only the chat the message was sent in, not one opened meanwhile.
+    if (!canStopAndSend || activeSessionIdRef.current !== sessionId) return;
     setHarnessControlBusy(true);
     await stopCurrentResponse();
     setHarnessControlBusy(false);

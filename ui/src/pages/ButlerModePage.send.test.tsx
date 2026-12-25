@@ -42,8 +42,9 @@ function queueAnswer(path: string) {
 }
 
 vi.mock("../state/WorkspaceContext", () => ({
-  useWorkspace: () => ({ api, coreState: "online", engagement: project, engagements: [project], providers: [provider], harnesses: [], resourceStatus: { providers: { state: "ready" }, harnesses: { state: "empty" } }, retryResource: vi.fn(), selectEngagement: vi.fn() }),
+  useWorkspace: () => ({ api, coreState, engagement: project, engagements: [project], providers: [provider], harnesses: [], resourceStatus: { providers: { state: "ready" }, harnesses: { state: "empty" } }, retryResource: vi.fn(), selectEngagement: vi.fn() }),
 }));
+let coreState = "online";
 let bridge: { unsavedSettings?: { projectId: string; savedModel?: string } } | null = null;
 vi.mock("../state/ButlerPanelBridge", () => ({ useButlerPanelBridge: () => bridge }));
 vi.mock("../components/DialogSystem", () => ({ useConfirmation: () => vi.fn() }));
@@ -58,6 +59,7 @@ beforeEach(() => {
   localStorage.clear();
   sessionStorage.clear();
   bridge = null;
+  coreState = "online";
   threadQueue = { revision: 0, paused: false, items: [] };
   queueWrites.length = 0;
   request.mockImplementation(async (path: string, init?: { method?: string; body?: string }) => {
@@ -495,4 +497,41 @@ it("branches a thread into a side chat and shows the thread and side chats as ta
   await waitFor(() => expect(within(log()).getAllByRole("button", { name: "Branch from here" }).length).toBe(1));
   await userEvent.click(within(log()).getByRole("button", { name: "Branch from here" }));
   await waitFor(() => expect(startButlerSideChat).toHaveBeenLastCalledWith("thread-1", "a1"));
+});
+
+it("does not report an accepted queued reply as not queued after switching thread", async () => {
+  const composer = await answeringThread();
+  const other = { session_id: "thread-2", title: "Other thread", project, state: "idle", updated_at: "2026-11-26T00:00:00Z" };
+  const thread = { session_id: "thread-1", title: "Check the fuzzers", project, state: "working", turn_id: "chat-turn", updated_at: "2026-11-26T00:00:00Z" };
+  const normal = requestIfChanged.getMockImplementation()!;
+  requestIfChanged.mockImplementation(async (path: string) => path.startsWith("butler/threads") ? { value: { items: [thread, other] }, etag: '"t2"' } : normal(path));
+  const row = await screen.findByRole("button", { name: /Other thread/ }, { timeout: 8000 });
+  // Core takes a moment to answer the write it accepted.
+  const gate = deferred<void>();
+  const core = request.getMockImplementation()!;
+  request.mockImplementation(async (path: string, init?: { method?: string; body?: string }) => {
+    const answer = await core(path, init);
+    if (init?.method === "POST") await gate.promise;
+    return answer;
+  });
+  await userEvent.type(composer, "Also check the parser goal{Enter}");
+  await waitFor(() => expect(queueWrites).toHaveLength(1));
+  await userEvent.click(row);
+  await act(async () => { gate.resolve(); await new Promise((done) => setTimeout(done, 200)); });
+  expect(queueWrites).toHaveLength(1);
+  // The reply is in its thread's queue, so Enter has nothing to send to the other thread.
+  await userEvent.type(screen.getByRole("textbox", { name: /Butler/ }), "{Enter}");
+  await act(async () => { await new Promise((done) => setTimeout(done, 200)); });
+  expect(screen.queryByText(/not queued/)).not.toBeInTheDocument();
+  expect(streamChat).toHaveBeenCalledTimes(1);
+}, 20000);
+
+it("reports Core unavailable only when it is offline, not while the page connects", () => {
+  coreState = "checking";
+  const page = mount();
+  expect(screen.queryByText(/Core is unavailable/)).not.toBeInTheDocument();
+  page.unmount();
+  coreState = "offline";
+  mount();
+  expect(screen.getByRole("alert")).toHaveTextContent("Core is unavailable");
 });
