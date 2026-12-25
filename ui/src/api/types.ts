@@ -286,6 +286,8 @@ export interface AgentRunSummary {
   remoteMcpConfirmed?: boolean;
   scheduledFor?: string;
   repeatIntervalSeconds?: number;
+  /** Why a repeating mission's next run could not be scheduled. */
+  recurrenceError?: string;
   stages?: Array<{ title: string; objective: string }>;
   restartRecovery?: {
     required: boolean;

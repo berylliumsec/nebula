@@ -1,4 +1,4 @@
-"""Harness turns, analysis and Missions respect a project hold.
+"""Harness turns, analysis and both kinds of Mission respect a project hold.
 
 A hold (#1232) refused chat turns, but harness analysis turns and harness
 Missions started their own turns, and a due scheduled Mission or a delegated
@@ -18,16 +18,22 @@ from datetime import timedelta
 import pytest
 
 import nebula.v3.harnesses as harnesses_module
+import nebula.v3.missions as missions_module
 from nebula.v3.chat import ProjectHeld
 from nebula.v3.domain import (
     AgentRun,
+    Engagement,
     HarnessTurn,
     ProjectHold,
     RunBudget,
     RunStatus,
     utc_now,
 )
+from nebula.v3.missions import MissionService
+from nebula.v3.project_hold_gate import ProjectHoldConflict
+from nebula.v3.storage import NebulaStore
 from tests.v3.test_harnesses import _runtime
+from tests.v3.test_missions import RecordingProvider, _profile
 
 pytestmark = pytest.mark.anyio
 
@@ -155,3 +161,68 @@ async def test_mission_execution_itself_waits_while_held(tmp_path, monkeypatch):
     )
     await asyncio.wait_for(task, 10)
     assert streamed == turn_ids
+
+
+async def test_native_mission_waits_for_the_release_and_none_starts_while_held(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        missions_module, "HELD_MISSION_RECHECK_SECONDS", 0.05, raising=False
+    )
+    store = NebulaStore(tmp_path / "nebula.db")
+    engagement = await store.create(Engagement(name="Held"))
+    profile = await _profile(store)
+    provider = RecordingProvider(profile)
+
+    def native() -> MissionService:
+        return MissionService(
+            store,
+            checkpoint_path=tmp_path / "checkpoints.db",
+            provider_factory=lambda _: provider,
+        )
+
+    async def start(service, **options):
+        return await service.start_mission(
+            engagement_id=engagement.id,
+            objective="Review",
+            provider_id=profile.id,
+            model="security-model",
+            budget=RunBudget(
+                max_duration_seconds=30,
+                max_tokens=2_000,
+                max_tool_calls=0,
+                max_delegation_depth=0,
+            ),
+            **options,
+        )
+
+    hold = await _hold(store, engagement.id)
+    service = native()
+    with pytest.raises(ProjectHoldConflict, match="Core deployment"):
+        await start(service)
+    assert await store.list_entities(AgentRun, engagement_id=engagement.id) == []
+
+    run = await start(service, scheduled_for=utc_now() + timedelta(milliseconds=100))
+    await asyncio.sleep(0.5)
+    waiting = await store.get(AgentRun, run.id)
+    assert waiting.status == RunStatus.QUEUED and waiting.started_at is None
+    assert "Core deployment" in waiting.metadata["host_load_wait"]
+    # It holds no Mission slot, and a new owner restores it from its record.
+    assert service.active_run_ids == frozenset()
+    await service.shutdown()
+    restarted = native()
+    await restarted.startup()
+    await asyncio.sleep(0.3)
+    assert (await store.get(AgentRun, run.id)).status == RunStatus.QUEUED
+    assert provider.requests == []
+
+    await store.update(
+        ProjectHold, hold.id, {"status": "released"}, expected_revision=hold.revision
+    )
+    for _ in range(200):
+        if (await store.get(AgentRun, run.id)).status == RunStatus.COMPLETE:
+            break
+        await asyncio.sleep(0.05)
+    assert (await store.get(AgentRun, run.id)).status == RunStatus.COMPLETE
+    assert provider.requests
+    await restarted.shutdown()

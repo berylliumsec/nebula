@@ -35,6 +35,20 @@ from .deployment_protocol import GLOBAL_EXECUTION_PROJECT
 from .deployments import DeploymentCoordinator
 from .device_session_guard import DeviceSessionGuard
 from .domain import ChatTurn
+from .process_results import (
+    INVALID_RESULTS_KEY,
+    MAX_PROCESS_RESULTS_BODY_BYTES,
+    PROCESS_RESULTS_ACK_WAIT_SECONDS,
+    PROCESS_RESULTS_SLOTS,
+    PROCESS_RESULTS_TOO_LARGE,
+    ProcessResultsRequest,
+    authenticate_process_results,
+    canonical_process_results,
+    process_results_actor,
+    process_results_key,
+    process_results_path,
+    results_key_digest,
+)
 from .project_execution_status import project_execution_waiting
 from .runtime_chat_stream import RuntimeChatJournal
 from .runtime_coordination import CoordinationConflict, ProjectRetiring, REPORT_LANE
@@ -750,6 +764,138 @@ def create_api_worker(
             FileNotFoundError,
         ):  # diagnostic-expected: a finished report pruned while it was read; the resend runs again
             return storage_report_retry()
+
+    # A command's results wait in their own small pool, like sender reports.
+    results_slots = asyncio.Semaphore(min(PROCESS_RESULTS_SLOTS, maximum_waiting_views))
+    results_wait = min(command_start_timeout, PROCESS_RESULTS_ACK_WAIT_SECONDS)
+
+    def process_results_saved(receipt):
+        return JSONResponse(
+            {
+                "accepted": True,
+                "queued": True,
+                "detail": "Saved; Core records the results when the project's worker runs",
+            },
+            status_code=202,
+            headers={"X-Nebula-Command-Id": receipt.command_id},
+        )
+
+    def process_results_retry(_command_id=None):
+        return JSONResponse(
+            {
+                "detail": "Core could not record the results yet; post the same results again"
+            },
+            status_code=503,
+            headers={"Retry-After": "5"},
+        )
+
+    async def process_results_run(actor: str, base_key: str) -> str | None:
+        """The idempotency key for these results, or None to refuse them.
+
+        A saved run answers its own repeat. One that failed or was interrupted
+        is run again under a key chained from it, so parallel repeats share the
+        next run; recording results is idempotent. While one run waits, other
+        results for the same command are refused: only one outcome can be kept.
+        """
+        async with store.database.session() as session:
+            rows = (
+                await session.execute(
+                    select(
+                        RuntimeCommandRow.id,
+                        RuntimeCommandRow.idempotency_key,
+                        RuntimeCommandRow.state,
+                    )
+                    .where(RuntimeCommandRow.actor_id == actor)
+                    .order_by(RuntimeCommandRow.sequence.desc())
+                )
+            ).all()
+        for command_id, key, state in rows:
+            if key.startswith(base_key):
+                if state in {"failed", "uncertain"}:
+                    return f"{base_key}-after-{command_id}"
+                return key
+        if any(state in {"queued", "running"} for _, _, state in rows):
+            return None
+        return base_key
+
+    @app.post("/api/v1/automation-processes/{process_id}/results")
+    async def process_results(process_id: str, request: Request):
+        """A background command posts its results with its own key.
+
+        The key authenticates this one command only. This worker checks it
+        before reading the body, then saves the results for the command's
+        project under a principal that names the process and the key's digest;
+        the key itself is never saved. Like the operator token, the key is
+        accepted over the origin Core gave the command, HTTP or HTTPS.
+        """
+        credentials = await auth.bearer(request)
+        api_key = request.headers.get("X-Nebula-Api-Key") or (
+            credentials.credentials if credentials is not None else None
+        )
+        if not api_key:
+            raise HTTPException(
+                401,
+                "results API key required",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        digest = results_key_digest(api_key)
+        execution = await authenticate_process_results(store, process_id, digest)
+        if execution is None:
+            raise HTTPException(401, INVALID_RESULTS_KEY)
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > MAX_PROCESS_RESULTS_BODY_BYTES:
+                raise HTTPException(413, PROCESS_RESULTS_TOO_LARGE)
+            body.extend(chunk)
+        try:
+            results = canonical_process_results(
+                ProcessResultsRequest.model_validate_json(bytes(body))
+            )
+        except ValidationError as error:
+            # The posted output can hold private data; never echo it.
+            raise HTTPException(
+                422,
+                jsonable_encoder(
+                    error.errors(
+                        include_url=False, include_input=False, include_context=False
+                    )
+                ),
+            ) from None
+        actor = process_results_actor(process_id, digest)
+        key = await process_results_run(actor, process_results_key(results))
+        if key is None:
+            raise HTTPException(
+                409, "other results for this process are already waiting to be recorded"
+            )
+        intent = HttpIntent.capture(
+            "POST",
+            process_results_path(process_id),
+            b"",
+            [(b"content-type", b"application/json")],
+            results,
+        )
+        accept = partial(
+            delivery.accept,
+            intent,
+            project_id=execution.engagement_id,
+            actor_id=actor,
+            idempotency_key=key,
+        )
+        try:
+            receipt = await _accept_after_retirement(accept, wait=retirement_wait)
+        except CoordinationConflict:
+            # diagnostic-expected: a closing owner is temporary, and 409 would
+            # tell the command that its results were refused for good.
+            return process_results_retry()
+        return await response_view(
+            actor,
+            receipt.command_id,
+            receipt=receipt,
+            slots=results_slots,
+            pending=process_results_saved,
+            unsettled=process_results_retry,
+            start_timeout=results_wait,
+        )
 
     @app.api_route(
         "/api/v1/{path:path}",

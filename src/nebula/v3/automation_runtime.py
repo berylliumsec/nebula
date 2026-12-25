@@ -15,7 +15,6 @@ from .async_utils import call_async, resolve_workspace
 
 import asyncio
 import hashlib
-import hmac
 import json
 import os
 import platform
@@ -46,6 +45,16 @@ from .diagnostics import (
 from .memory_budget import HOST_COMMAND_KIND, host_command_labels
 from .memory_policy import MemoryAdmissionTimeout
 from .memory_runtime import HostCommandCancelled
+from .process_results import (
+    INVALID_RESULTS_KEY,
+    MAX_PROCESS_RESULTS_BODY_BYTES as MAX_PROCESS_RESULTS_BODY_BYTES,
+    MAX_RESULTS_OUTPUT_BYTES as MAX_RESULTS_OUTPUT_BYTES,
+    ProcessResultsAccepted as ProcessResultsAccepted,
+    ProcessResultsRequest,
+    command_execution_id,
+    results_key_digest,
+    results_key_matches,
+)
 from .process_reaping import (
     kill_marked,
     marked_processes,
@@ -246,54 +255,6 @@ class CommandResult(BaseModel):
     chat_session_id: str | None = None
     chat_turn_id: str | None = None
     tool_call_id: str | None = None
-
-
-MAX_RESULTS_STDOUT_CHARACTERS = 64 * 1024
-MAX_RESULTS_OUTPUT_BYTES = 64 * 1024
-# The largest JSON body a valid results POST can need: the summary, stdout
-# and output at their limits, with room for JSON escaping.
-MAX_PROCESS_RESULTS_BODY_BYTES = 1024 * 1024
-
-
-class ProcessResultsRequest(BaseModel):
-    """What a background command POSTs to its results URL."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    status: Literal["complete", "failed"] = "complete"
-    summary: str | None = Field(default=None, max_length=1_000)
-    exit_code: int | None = Field(default=None, ge=0, le=255)
-    output: dict[str, Any] = Field(default_factory=dict)
-    stdout: str = Field(default="", max_length=MAX_RESULTS_STDOUT_CHARACTERS)
-
-    @field_validator("output")
-    @classmethod
-    def _bounded_output(cls, value: dict[str, Any]) -> dict[str, Any]:
-        size = len(
-            json.dumps(
-                value, ensure_ascii=False, separators=(",", ":"), default=str
-            ).encode("utf-8")
-        )
-        if size > MAX_RESULTS_OUTPUT_BYTES:
-            raise ValueError(
-                f"output is {size} bytes of JSON; the limit is "
-                f"{MAX_RESULTS_OUTPUT_BYTES}. Write larger results to a file in "
-                "the workspace and name it in output."
-            )
-        return value
-
-
-class ProcessResultsAccepted(BaseModel):
-    """The results webhook's acknowledgement.
-
-    It confirms what Core recorded without echoing the process record back;
-    a command that prints the response then keeps only this in its stdout.
-    """
-
-    accepted: Literal[True] = True
-    process_id: str
-    status: CommandExecutionStatus
-    exit_code: int | None = None
 
 
 class AutomationRuntimeInfo(BaseModel):
@@ -2282,7 +2243,12 @@ class AutomationRuntimeManager:
         )
 
     async def accept_results(
-        self, process_id: str, api_key: str, request: ProcessResultsRequest
+        self,
+        process_id: str,
+        api_key: str,
+        request: ProcessResultsRequest,
+        *,
+        key_sha256: str | None = None,
     ) -> CommandExecution:
         """Complete a background command from a LAN results webhook.
 
@@ -2291,16 +2257,25 @@ class AutomationRuntimeManager:
         the newest record: results are recorded on a still-open process, and
         a process that has meanwhile ended is refused with its outcome, never
         with a raw revision conflict. The posted output is stored once.
+        ``key_sha256`` is the digest of a key an API worker already read; the
+        key itself does not travel to this worker.
         """
 
         posted: list[tuple[Literal["stdout", "output"], Artifact]] | None = None
         for attempt in range(1, REVISE_ATTEMPTS + 1):
-            execution = await self.store.get(
-                CommandExecution, self._execution_id(process_id)
-            )
-            if posted is None:
-                self._check_results_key(execution, api_key)
-            settled = self._settled_results(execution, request)
+            try:
+                execution = await self.store.get(
+                    CommandExecution, self._execution_id(process_id)
+                )
+            except NotFoundError:
+                # diagnostic-expected: refused like a wrong key, so a caller
+                # cannot learn which processes exist.
+                raise AutomationPolicyDenied(INVALID_RESULTS_KEY) from None
+            if posted is None and not results_key_matches(
+                execution, key_sha256 or results_key_digest(api_key)
+            ):
+                raise AutomationPolicyDenied(INVALID_RESULTS_KEY)
+            settled = await self._settled_results(execution, request)
             if settled is not None:
                 return settled
             if posted is None:
@@ -2314,16 +2289,8 @@ class AutomationRuntimeManager:
                     raise
         raise ConflictError("process kept changing while results were recorded")
 
-    @staticmethod
-    def _check_results_key(execution: CommandExecution, api_key: str) -> None:
-        expected = execution.metadata.get("results_key_sha256")
-        provided = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
-        if not isinstance(expected, str) or not hmac.compare_digest(expected, provided):
-            raise AutomationPolicyDenied("invalid results API key")
-
-    @staticmethod
-    def _settled_results(
-        execution: CommandExecution, request: ProcessResultsRequest
+    async def _settled_results(
+        self, execution: CommandExecution, request: ProcessResultsRequest
     ) -> CommandExecution | None:
         """The record if these results are already saved; raise if it cannot take them."""
 
@@ -2342,9 +2309,11 @@ class AutomationRuntimeManager:
                 recorded_status == request.status
                 and execution.exit_code == effective_exit
                 and execution.metadata.get("results_summary") == request.summary
-                and (execution.metadata.get("results_output") or {}) == request.output
-                and (execution.metadata.get("results_stdout") or "")
-                == request.stdout[: 64 * 1024]
+                and await self._recorded_content(execution)
+                == {
+                    kind: hashlib.sha256(data).hexdigest()
+                    for kind, data in request.posted_content().items()
+                }
             ):
                 return execution
             raise ConflictError(
@@ -2358,6 +2327,22 @@ class AutomationRuntimeManager:
                 f"process cannot accept results from {execution.status.value}"
             )
         return None
+
+    async def _recorded_content(self, execution: CommandExecution) -> dict[str, str]:
+        """Digest of each posted part; the content itself lives in its artifact."""
+
+        recorded: dict[str, str] = {}
+        for kind in ("stdout", "output"):
+            artifact_id = execution.metadata.get(f"results_{kind}_artifact_id")
+            if not isinstance(artifact_id, str):
+                continue
+            try:
+                recorded[kind] = (await self.store.get(Artifact, artifact_id)).sha256
+            except NotFoundError:
+                # diagnostic-expected: deleted evidence cannot confirm a retry
+                # is identical, so it is refused as different.
+                recorded[kind] = ""
+        return recorded
 
     async def _record_results(
         self,
@@ -2420,8 +2405,9 @@ class AutomationRuntimeManager:
             "callback": True,
         }
         posted: list[tuple[Literal["stdout", "output"], Artifact]] = []
-        if request.stdout:
-            data = request.stdout.encode("utf-8")
+        content = request.posted_content()
+        if "stdout" in content:
+            data = content["stdout"]
             posted.append(
                 (
                     "stdout",
@@ -2439,18 +2425,12 @@ class AutomationRuntimeManager:
                     ),
                 )
             )
-        if request.output:
+        if "output" in content:
             posted.append(
                 (
                     "output",
                     self.artifact_store.put_bytes(
-                        json.dumps(
-                            request.output,
-                            ensure_ascii=False,
-                            indent=2,
-                            sort_keys=True,
-                            default=str,
-                        ).encode("utf-8"),
+                        content["output"],
                         engagement_id=execution.engagement_id,
                         filename=f"command-{execution.id}.results-output.json",
                         media_type="application/json",
@@ -3537,7 +3517,7 @@ class AutomationRuntimeManager:
 
     @staticmethod
     def _execution_id(process_id: str) -> str:
-        return str(uuid5(NAMESPACE_URL, f"nebula:automation-execution:{process_id}"))
+        return command_execution_id(process_id)
 
 
 async def _communicate(

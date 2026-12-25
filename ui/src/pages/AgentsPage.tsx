@@ -181,6 +181,7 @@ export function AgentsPage({ embedded = false, followUp, onReview }: {
           {!runs.length ? <p>No missions yet.</p> : !filteredRuns.length && <p>No missions match this search.</p>}
         </section>
         {run?.status === "failed" && <div className="callout mission-failure-callout" role="alert"><CircleAlert size={19} /><div><strong>This mission failed</strong><p>Open Diagnostics to review the recorded cause, correlation details, and recovery guidance.</p></div><a className="button secondary" href="/settings#diagnostics-settings">View diagnostics</a></div>}
+        {run?.recurrenceError && <div className="callout mission-failure-callout" role="alert"><CircleAlert size={19} /><div><strong>The next run is not scheduled</strong><p>Fix the cause; Nebula schedules the next run when Core restarts. Reason: {run.recurrenceError}</p></div></div>}
         {run?.restartRecovery?.automatic && ["queued", "running", "retrying"].includes(run.restartRecovery.state ?? "") && <section className="callout mission-recovery-callout" role="status" aria-labelledby="mission-recovery-title">
           <CircleAlert size={19} />
           <div><strong id="mission-recovery-title">Core is recovering this Mission</strong><p>Nebula resumed the last durable checkpoint automatically. Recorded receipts are reused and uncertain effects are not replayed.</p></div>

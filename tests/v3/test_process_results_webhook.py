@@ -50,7 +50,7 @@ from nebula.v3.domain import (
     utc_now,
 )
 from nebula.v3.providers import ModelMessage, ModelRequest, ModelResponse, ToolCall
-from nebula.v3.storage import NebulaStore
+from nebula.v3.storage import ConflictError, NebulaStore
 from nebula.v3.tool_results import (
     MAX_EXCERPT_BYTES,
     ToolArtifactRef,
@@ -1641,6 +1641,46 @@ async def test_process_output_that_ends_after_its_callback_joins_the_record(tmp_
         assert io.stderr_artifact_id == finished.stderr_artifact_id
 
     (await scenario())
+
+
+async def test_identical_results_with_output_are_accepted_again(tmp_path):
+    """Posted output is kept as evidence; a repeat is compared with that."""
+
+    manager, store, _artifacts, engagement, _sessions = await runtime(tmp_path)
+    manager.callback_origin = "http://10.0.0.8:8765"
+    policy = await manager.project_policy(engagement.id)
+    await manager.update_project_policy(
+        engagement.id,
+        approval_policy=AutomationApprovalPolicy.NEVER,
+        network_enabled=True,
+        runner_profile_id="runner",
+        max_timeout_ms=30_000,
+        expected_revision=policy.revision,
+    )
+    started = await manager.run_command(
+        engagement_id=engagement.id,
+        owner_kind="chat",
+        owner_id="session-1",
+        request=RunCommandRequest(command="wait-forever", background=True),
+        tool_call_id="tool-repeat",
+        chat_session_id="session-1",
+        chat_turn_id="turn-1",
+    )
+    posted = {"summary": "done", "stdout": "ports", "output": {"b": 1, "a": 2}}
+
+    async def post(**changes):
+        return await manager.accept_results(
+            started.process_id,
+            started.results_api_key or "",
+            ProcessResultsRequest(**{**posted, **changes}),
+        )
+
+    first = await post()
+    assert await post(output={"a": 2, "b": 1}) == first
+    for changes in ({"stdout": "other"}, {"stdout": ""}, {"output": {"a": 3}}):
+        with pytest.raises(ConflictError, match="different results"):
+            await post(**changes)
+    assert await store.get(CommandExecution, first.id) == first
 
 
 async def test_results_webhook_bounds_what_a_command_posts(tmp_path):

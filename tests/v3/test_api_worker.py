@@ -948,6 +948,128 @@ async def test_storage_sender_reports_reach_their_project_without_operator_crede
     assert len(seen) == 2
 
 
+async def test_a_command_posts_its_results_with_only_its_own_key(boundary, tmp_path):
+    """The key a background command holds reaches Core through the API worker."""
+    from uuid import uuid4
+
+    from nebula.v3.api import create_app
+    from nebula.v3.artifacts import ArtifactStore
+    from nebula.v3.automation_runtime import AutomationRuntimeManager
+    from nebula.v3.domain import CommandExecution, CommandExecutionStatus
+    from nebula.v3.process_results import command_execution_id
+
+    async def command(key):
+        process_id = str(uuid4())
+        await boundary.host.create(
+            CommandExecution(
+                id=command_execution_id(process_id),
+                engagement_id="project",
+                session_id="session",
+                process_id=process_id,
+                command="inert",
+                command_sha256="0" * 64,
+                cwd="/workspace",
+                network="none",
+                background=True,
+                status=CommandExecutionStatus.RUNNING,
+                runtime_digest="sha256:" + "0" * 64,
+                policy_revision=1,
+                metadata={"results_key_sha256": hashlib.sha256(key).hexdigest()},
+            )
+        )
+        return process_id, f"/api/v1/automation-processes/{process_id}/results"
+
+    async def commands():
+        async with boundary.host.database.session() as session:
+            return list(await session.scalars(select(RuntimeCommandRow)))
+
+    process_id, path = await command(b"synthetic-results-key")
+    other_id, other_path = await command(b"another-results-key")
+    key = {"X-Nebula-Api-Key": "synthetic-results-key"}
+    _, client = boundary.api()
+    results = {"summary": "done", "exit_code": 0, "stdout": "ok", "output": {"a": 1}}
+
+    unknown = f"/api/v1/automation-processes/{uuid4()}/results"
+    refusals = [
+        await client.post(target, headers=headers, json=results)
+        for target, headers in (
+            (unknown, key),
+            (other_path, key),
+            (path, {"X-Nebula-Api-Key": "guess"}),
+            (path, _AUTH),
+        )
+    ]
+    assert {(item.status_code, item.text) for item in refusals} == {
+        (401, '{"detail":"invalid results API key"}')
+    }
+    for method, target in (
+        ("GET", path),
+        ("PUT", path),
+        ("POST", f"/api/v1/automation-processes/{process_id}/io"),
+        ("POST", "/api/v1/engagements"),
+    ):
+        for headers in (key, {"Authorization": "Bearer synthetic-results-key"}):
+            refused = await client.request(method, target, headers=headers)
+            assert refused.status_code == 401, (method, target, refused.text)
+    oversized = await client.post(path, headers=key, content=b" " * (1024 * 1024 + 1))
+    assert oversized.status_code == 413
+    invalid = await client.post(path, headers=key, json={"stdout": ["private"]})
+    assert invalid.status_code == 422 and "private" not in invalid.text
+    assert await commands() == []
+
+    saved = await client.post(path, headers=key, json=results)
+    assert saved.status_code == 202, saved.text
+    assert saved.json()["queued"] is True
+    # The same results in another key order are the same request.
+    reordered = dict(reversed(results.items()))
+    await client.post(path, headers=key, json=reordered)
+    waiting = await client.post(path, headers=key, json={"summary": "other"})
+    assert waiting.status_code == 409
+    (row,) = await commands()
+    assert row.project_id == "project" and row.chat_start is False
+    intent = await boundary.delivery.peek_intent(row.payload, row.actor_id)
+    for text in (row.actor_id, json.dumps(row.payload), intent.model_dump_json()):
+        assert "synthetic-results-key" not in text
+
+    artifacts = ArtifactStore(tmp_path / "artifacts")
+    core = create_app(
+        boundary.host,
+        artifact_store=artifacts,
+        auth_token=_TOKEN,
+        automation_runtime=AutomationRuntimeManager(
+            store=boundary.host,
+            artifact_store=artifacts,
+            data_root=tmp_path / "automation",
+            workspace_resolver=lambda _project: tmp_path,
+            runtime_image="registry.test/runtime@sha256:" + "0" * 64,
+        ),
+    )
+    runner = DurableHttpRunner(boundary.delivery, core, operator_token=_TOKEN)
+    assert await runner.run_one(boundary.lease, lane="work")
+    recorded = await client.post(path, headers=key, json=results)
+    assert recorded.status_code == 200, recorded.text
+    assert recorded.json() == {
+        "accepted": True,
+        "process_id": process_id,
+        "status": "completed",
+        "exit_code": 0,
+    }
+    different = await client.post(
+        path, headers=key, json={**results, "stdout": "changed"}
+    )
+    assert different.status_code == 202
+    assert await runner.run_one(boundary.lease, lane="work")
+    async with boundary.host.database.session() as session:
+        refused = await session.get(
+            RuntimeCommandRow, different.headers["X-Nebula-Command-Id"]
+        )
+    assert refused.result == {"http_status": 409}
+    untouched = await boundary.host.get(
+        CommandExecution, command_execution_id(other_id)
+    )
+    assert untouched.status == CommandExecutionStatus.RUNNING
+
+
 async def _storage_source(boundary, *, project="project", secret=b"sender-secret"):
     from nebula.v3.domain import StorageSource
 

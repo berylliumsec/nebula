@@ -109,6 +109,14 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .work_priority import is_high
+from .mission_recurrence import (
+    RECURRENCE_PENDING,
+    active_series_runs,
+    clear_recurrence_failure,
+    next_occurrence_id,
+    record_recurrence_failure,
+    recurrence_stalled,
+)
 from .mission_time import MissionTimeLimit, OpenHarnessWork, stage_seconds
 from .project_hold_gate import active_hold, held_detail, is_held
 from .project_instructions import (
@@ -8425,12 +8433,17 @@ class GrokAcpConnection(HarnessConnection):
         # loaded session), so no per-turn cost is invented from it.
         self._session_cost_usd = session_cost_usd
 
+    def _turn_stopped(self) -> bool:
+        return self._prompt is not None and self._prompt is self._stopped_prompt
+
     def handoff_detachable(self) -> bool:
+        # A stopped prompt stays recorded until the next turn drops its late
+        # updates. Once Grok has answered it, nothing of it is still running,
+        # and closing the connection discards those updates with it.
         return (
             self.load_session
-            and not self.active
+            and (not self.active or self._turn_stopped())
             and (self._prompt is None or self._prompt.done())
-            and self._stopped_prompt is None
             and not self._open_permissions
         )
 
@@ -8534,9 +8547,7 @@ class GrokAcpConnection(HarnessConnection):
             prompt = self.developer_instructions + "\n\n" + prompt
         # A stopped turn's generator can be abandoned at a ``yield`` without
         # running its ``finally``; only a turn that was not stopped is active.
-        if self.active and (
-            self._prompt is None or self._prompt is not self._stopped_prompt
-        ):
+        if self.active and not self._turn_stopped():
             raise HarnessStateError("Grok ACP session already has an active turn")
         await self._finish_stopped_prompt()
         await self._drain_between_turns()
@@ -11093,6 +11104,21 @@ class HarnessRuntimeService:
                     exc,
                     stage="startup-recovery",
                 )
+        async for run in self.store.iter_readable_entities(
+            AgentRun,
+            {"backend": RunBackend.HARNESS.value, "status": RunStatus.COMPLETE.value},
+        ):
+            if not recurrence_stalled(run):
+                continue
+            # The previous Core could not save the next occurrence, or stopped
+            # first. It opens a harness session, so startup does not wait.
+            self._scheduled_mission_tasks[run.id] = create_diagnostic_task(
+                self._retry_harness_recurrence(run),
+                feature="harnesses",
+                event_code="harnesses.recurrence_retry",
+                failure_message="A stalled recurring harness Mission could not be retried at startup.",
+                name=f"harness-recurrence-retry-{run.id}",
+            )
         async for interaction in self.store.iter_readable_entities(
             HarnessInteraction, {"status": HarnessInteractionStatus.PENDING.value}
         ):
@@ -17156,7 +17182,14 @@ class HarnessRuntimeService:
         actor_id: str = "system",
         allow_remote_mcp: bool = False,
         browser_autonomy: BrowserAutonomyRequestModel | None = None,
+        run_id: str | None = None,
     ) -> AgentRun:
+        """Validate and queue one harness Mission.
+
+        ``run_id`` names a run only one caller may create, as the next
+        occurrence of a series is; the others get the run that was saved.
+        """
+
         if scheduled_for is None or scheduled_for <= utc_now():
             # A Mission that would start now is refused; a future occurrence
             # is saved and waits for the release when it comes due.
@@ -17285,7 +17318,7 @@ class HarnessRuntimeService:
         ]
         runtime_options = session.metadata.get("runtime_options")
         run = AgentRun(
-            id=str(uuid4()),
+            id=run_id or str(uuid4()),
             engagement_id=engagement_id,
             objective=objective.strip(),
             status=RunStatus.QUEUED,
@@ -17320,7 +17353,10 @@ class HarnessRuntimeService:
                     else {}
                 ),
                 **(
-                    {"repeat_interval_seconds": repeat_interval_seconds}
+                    {
+                        "repeat_interval_seconds": repeat_interval_seconds,
+                        RECURRENCE_PENDING: True,
+                    }
                     if repeat_interval_seconds
                     else {}
                 ),
@@ -17374,15 +17410,27 @@ class HarnessRuntimeService:
             )
             for index, stage in enumerate(stage_prompts)
         ]
-        async with self.store.transaction(immediate=True) as transaction:
-            (
-                await transaction.assert_project_workspace(
-                    engagement_id, project_workspace_path
+        try:
+            async with self.store.transaction(immediate=True) as transaction:
+                (
+                    await transaction.assert_project_workspace(
+                        engagement_id, project_workspace_path
+                    )
                 )
-            )
-            (await transaction.add(run))
-            for turn in turns:
-                (await transaction.add(turn))
+                (await transaction.add(run))
+                for turn in turns:
+                    (await transaction.add(turn))
+        except ConflictError:
+            if run_id is None:
+                raise
+            try:
+                # diagnostic-expected: another worker saved this occurrence
+                # first and owns its timer.
+                return await self.store.get(AgentRun, run_id)
+            except NotFoundError:
+                # diagnostic-expected: the conflict was not about this run.
+                pass
+            raise
         if browser_autonomy is not None:
             if self.browser_automation_platform is None:
                 latest = await self.store.get(AgentRun, run.id)
@@ -17629,19 +17677,50 @@ class HarnessRuntimeService:
         if limit is not None:
             await limit.update(turn.id, self.open_work(turn.id), recount=recount)
 
+    async def _retry_harness_recurrence(self, prior: AgentRun) -> None:
+        try:
+            if self.startup_complete is not None:
+                await self.startup_complete.wait()
+            if not await active_series_runs(
+                self.store,
+                str(prior.metadata.get("series_id") or prior.id),
+                exclude_run_id=prior.id,
+            ):
+                await self._schedule_harness_recurrence(prior)
+        finally:
+            self._scheduled_mission_tasks.pop(prior.id, None)
+
     async def _schedule_harness_recurrence(self, prior: AgentRun) -> None:
         interval = prior.metadata.get("repeat_interval_seconds")
         if not isinstance(interval, int) or interval < 3_600:
             return
-        await self.start_mission(
-            **harness_mission_request(prior),
-            scheduled_for=utc_now() + timedelta(seconds=interval),
-            repeat_interval_seconds=interval,
-            recurrence_of_run_id=prior.id,
-            series_id=str(prior.metadata.get("series_id") or prior.id),
-            actor_id="system",
-            allow_remote_mcp=prior.runtime_snapshot.get("remote_mcp_confirmed") is True,
-        )
+        try:
+            successor_id, successor = await next_occurrence_id(self.store, prior)
+            if successor is None:
+                successor = await self.start_mission(
+                    **harness_mission_request(prior),
+                    run_id=successor_id,
+                    scheduled_for=utc_now() + timedelta(seconds=interval),
+                    repeat_interval_seconds=interval,
+                    recurrence_of_run_id=prior.id,
+                    series_id=str(prior.metadata.get("series_id") or prior.id),
+                    actor_id="system",
+                    allow_remote_mcp=prior.runtime_snapshot.get("remote_mcp_confirmed")
+                    is True,
+                )
+        except Exception as exc:
+            # This occurrence completed; the failure is shown on its run and
+            # the next Core start tries again.
+            record_caught_exception(
+                "harnesses",
+                "harnesses.recurrence.schedule_failed",
+                "The next occurrence of a recurring harness Mission could not be scheduled.",
+                exc,
+                stage="recurrence",
+            )
+            await record_recurrence_failure(self.store, prior.id, _safe_error(exc))
+            return
+        await clear_recurrence_failure(self.store, prior.id, successor.id)
 
     async def _begin_browser_control(self, run: AgentRun) -> bool:
         """Start the run's approved browser lease; False if the run cannot start."""

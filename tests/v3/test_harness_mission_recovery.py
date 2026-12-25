@@ -359,3 +359,58 @@ async def test_retrying_a_turn_repeats_the_whole_mission_request(
         else (None, ["server-1"], "high", "fast")
     )
     await runtime.shutdown()
+
+
+async def test_a_harness_series_survives_an_occurrence_that_could_not_be_scheduled(
+    tmp_path,
+):
+    store, project, profile, _, adapter, runtime = await _runtime(tmp_path)
+
+    async def enable(value):
+        latest = await store.get(HarnessProfile, profile.id)
+        await store.update(
+            HarnessProfile,
+            profile.id,
+            {"enabled": value},
+            expected_revision=latest.revision,
+        )
+
+    async def successors():
+        return [
+            item
+            for item in await store.list_entities(AgentRun)
+            if item.metadata.get("recurrence_of_run_id") == run.id
+        ]
+
+    run = await _start(runtime, project, profile, repeat_interval_seconds=3_600)
+    # The operator disables the profile while this occurrence runs.
+    await enable(False)
+    await asyncio.wait_for(runtime._mission_tasks[run.id], 30)
+    completed = await store.get(AgentRun, run.id)
+    assert completed.status == RunStatus.COMPLETE
+    assert "disabled" in completed.metadata["recurrence_error"]
+    event = (await store.replay_events(run.id))[-1]
+    assert event.event_type == "run.recurrence_failed"
+    assert "next occurrence was not scheduled" in event.payload["summary"]
+    assert await successors() == []
+    await runtime.shutdown()
+
+    await enable(True)
+    for _ in range(2):
+        # The second start finds the saved occurrence and adds no other.
+        restarted = await _restart(store, tmp_path, adapter)
+
+        async def scheduled():
+            return len(await successors()) == 1
+
+        await _wait(scheduled)
+
+        async def settled():
+            marks = (await store.get(AgentRun, run.id)).metadata
+            return not {"recurrence_error", "recurrence_pending"} & marks.keys()
+
+        await _wait(settled)
+        await restarted._schedule_harness_recurrence(completed)
+        await restarted.shutdown()
+    [successor] = await successors()
+    assert successor.status == RunStatus.QUEUED

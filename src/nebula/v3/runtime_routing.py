@@ -60,6 +60,29 @@ _OPAQUE_FIELDS = (
 )
 
 
+_PROJECT_EDIT = re.compile(r"/api/v1/engagements/[^/]+")
+
+
+def _refuse_parent_change(intent: HttpIntent, payload) -> None:
+    """Send a hierarchy change to the one route that can check it.
+
+    A project's worker sees only its own project, so it can neither find the
+    new parent nor rule out a cycle. The Work batch route checks the whole
+    hierarchy and coordinates with every affected project's worker.
+    """
+    changes = payload.get("changes") if isinstance(payload, dict) else None
+    if (
+        intent.method == "PATCH"
+        and _PROJECT_EDIT.fullmatch(intent.path)
+        and isinstance(changes, dict)
+        and changes.get("parent_engagement_id") is not None
+    ):
+        raise CoordinationConflict(
+            "A project edit cannot change its parent. Send PATCH "
+            "/api/v1/work/projects with project_ids and parent_engagement_id"
+        )
+
+
 def _without_opaque_fields(path: str, payload):
     if isinstance(payload, dict):
         for route, field in _OPAQUE_FIELDS:
@@ -216,6 +239,7 @@ class RuntimeRouting:
                 raise CoordinationConflict(
                     "Invalid JSON cannot be routed to an execution owner"
                 ) from None
+        _refuse_parent_change(intent, payload)
         project = await self._project(
             intent.path, intent.query.encode("ascii"), payload
         )

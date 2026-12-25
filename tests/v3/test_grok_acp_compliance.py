@@ -487,6 +487,29 @@ async def test_next_prompt_waits_for_the_stopped_prompt_and_drops_its_late_updat
     (await scenario())
 
 
+async def test_a_stopped_prompt_holds_its_connection_only_until_grok_answers(tmp_path):
+    adapter = ScriptedGrokAdapter(LATE_UPDATES_AFTER_CANCEL, tmp_path / "agent")
+    store, engagement, profile, service = await _runtime(tmp_path, adapter)
+    _chat, _owner, first = await _chat_turn(service, engagement, profile, "first")
+    task = await service.start_chat_turn(first.id)
+    await adapter.wait_for_log(
+        lambda entry: "turn one starts" in json.dumps(entry.get("out", {}))
+    )
+    session_id = (await store.get(HarnessTurn, first.id)).harness_session_id
+    connection = service._connections[session_id]
+    connection.load_session = True
+    await _stop(service, task, first.id)
+
+    # Grok still streams the stopped turn, so the vendor is not idle yet.
+    assert not connection._prompt.done()
+    assert await service.release_idle_connections_for_handoff(engagement.id) == []
+    await asyncio.wait({connection._prompt}, timeout=10)
+    assert await service.release_idle_connections_for_handoff(engagement.id) == [
+        session_id
+    ]
+    await service.shutdown()
+
+
 async def test_stop_that_abandons_the_turn_at_a_yield_does_not_block_the_next_turn(
     tmp_path,
 ):

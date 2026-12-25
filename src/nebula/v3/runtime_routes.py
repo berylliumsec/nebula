@@ -6,6 +6,8 @@ import json
 import re
 from typing import Literal
 
+from .process_results import is_process_results_request
+
 _CONTROL = re.compile(
     r"^/api/v1/(?:approvals/[^/]+/decision|chat/turns/[^/]+/cancel|"
     r"auth/devices/[^/]+|harness-interactions/[^/]+/decision|"
@@ -139,6 +141,11 @@ def rerunnable_request(method: str, path: str, body: bytes | None) -> bool:
     if method == "POST" and _BUNDLE_EXPORT.fullmatch(path):
         # Starting an export saves the export record; the helper that builds
         # the bundle starts only after that write and only reads the project.
+        return True
+    if is_process_results_request(method, path):
+        # Posted output is first written as content-addressed evidence files,
+        # which a second run writes again unchanged; the command's outcome and
+        # the evidence records then commit in one update.
         return True
     if method == "POST" and path == "/api/v1/chat/control-assistant/session":
         # Reserving Butler's conversation saves it (and, for a harness, its

@@ -116,6 +116,29 @@ async def test_conflicting_or_missing_projects_are_not_sent_to_global_worker(
     )
 
 
+async def test_a_project_edit_names_the_route_that_can_change_its_parent(
+    cluster, tmp_path
+):
+    """A project's worker cannot check another project's place in the hierarchy."""
+    (first, _), _stores, _clock = cluster
+    routing = RuntimeRouting(first, tmp_path / "private")
+
+    def edit(changes):
+        return HttpIntent.capture(
+            "PATCH",
+            "/api/v1/engagements/project",
+            b"",
+            [(b"content-type", b"application/json")],
+            json.dumps({"expected_revision": 1, "changes": changes}).encode(),
+        )
+
+    for parent in ("other", "missing"):
+        with pytest.raises(CoordinationConflict, match="/api/v1/work/projects"):
+            await routing.project_for(edit({"parent_engagement_id": parent}))
+    for changes in ({"name": "Renamed"}, {"parent_engagement_id": None}):
+        assert await routing.project_for(edit(changes)) == "project"
+
+
 async def test_viewer_routes_only_to_live_execution_owner_and_credential(
     cluster, tmp_path
 ):
