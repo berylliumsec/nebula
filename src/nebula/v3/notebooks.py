@@ -35,6 +35,11 @@ from .storage import ConflictError, NebulaStore, revise_latest
 MAX_NOTEBOOK_BYTES = 20_000_000
 MAX_SOURCE_BYTES = 1_000_000
 MAX_WARM_KERNELS = 4
+CELL_OUTCOME_UNKNOWN = (
+    "Nebula lost its connection to the kernel while this cell ran. The cell may "
+    "have finished or had effects; its outcome is unknown. The next cell starts a "
+    "new kernel without earlier variables."
+)
 NOTEBOOK_LIST_CACHE_SECONDS = 10
 PACKAGE_NAME_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]*"
 PACKAGE_REQUIREMENT_PATTERN = (
@@ -68,6 +73,10 @@ class NotebookPermissionRequired(NotebookError):
 
 class NotebookRuntimeUnavailable(NotebookError):
     status_code = 503
+
+
+class NotebookOutcomeUnknown(NotebookRuntimeUnavailable):
+    """The connection to the kernel ended after it was given a cell."""
 
 
 def _digest(data: bytes) -> str:
@@ -402,6 +411,12 @@ class NotebookWorkerConnection:
             name="nebula-notebook-worker-reader",
         )
 
+    @property
+    def dead(self) -> bool:
+        """Whether the process ended or nothing reads its replies any more."""
+
+        return self.process.returncode is not None or self.reader.done()
+
     async def _read(self) -> None:
         assert self.process.stdout is not None
         try:
@@ -464,13 +479,13 @@ class NotebookWorkerConnection:
             self.ready.set_exception(failure)
         for run_future in list(self.runs.values()):
             if not run_future.done():
-                run_future.set_exception(failure)
+                run_future.set_exception(NotebookOutcomeUnknown(CELL_OUTCOME_UNKNOWN))
         for request_future in list(self.requests.values()):
             if not request_future.done():
                 request_future.set_exception(failure)
 
     async def send(self, frame: dict[str, Any]) -> None:
-        if self.process.returncode is not None or self.process.stdin is None:
+        if self.dead or self.process.stdin is None:
             raise NotebookRuntimeUnavailable("Jupyter worker stopped; retry the cell")
         self.process.stdin.write(
             (json.dumps(frame, ensure_ascii=False) + "\n").encode("utf-8")
@@ -491,6 +506,9 @@ class NotebookWorkerConnection:
         try:
             await self.send({"op": "run", "run_id": run_id, "code": code})
             return await future
+        except (BrokenPipeError, ConnectionResetError) as exc:
+            # The worker may have read the cell before its pipe closed.
+            raise NotebookOutcomeUnknown(CELL_OUTCOME_UNKNOWN) from exc
         finally:
             self.active_run = None
             self.runs.pop(run_id, None)
@@ -499,13 +517,21 @@ class NotebookWorkerConnection:
         request_id = uuid4().hex
         future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         self.requests[request_id] = future
-        await self.send({"op": operation, "id": request_id})
-        await asyncio.wait_for(future, timeout=30)
+        try:
+            await self.send({"op": operation, "id": request_id})
+            await asyncio.wait_for(future, timeout=30)
+        finally:
+            self.requests.pop(request_id, None)
 
     async def close(self) -> None:
         if self.process.returncode is None:
             try:
-                await self.command("shutdown")
+                if self.reader.done():
+                    # Nobody hears an acknowledgement. The worker stops its
+                    # kernel and exits when its input closes.
+                    await asyncio.wait_for(self.process.communicate(), timeout=10)
+                else:
+                    await self.command("shutdown")
             except (NotebookRuntimeUnavailable, asyncio.TimeoutError, BrokenPipeError):
                 # diagnostic-expected: force-stop an unresponsive worker during cleanup.
                 pass
@@ -992,6 +1018,10 @@ class NotebookService:
                 )
                 status = "failed"
                 detail = str(exc)[:2000]
+                if isinstance(exc, NotebookOutcomeUnknown):
+                    # Nothing hears this kernel any more, and the cell may still
+                    # run in it.
+                    await self._discard_dead_worker(key)
             finally:
                 self._output_events.pop(run_id, None)
                 self._interrupted_runs.discard(run_id)
@@ -1011,6 +1041,23 @@ class NotebookService:
             )
             self._run_done[run_id].set()
             queue.task_done()
+
+    async def _discard_dead_worker(self, key: tuple[str, str]) -> None:
+        async with self._worker_lock:
+            worker = self.workers.get(key)
+            if worker is None or not worker.dead:
+                return
+            self.workers.pop(key, None)
+            try:
+                await worker.close()
+            except Exception as exc:
+                record_caught_exception(
+                    "runtime",
+                    "runtime.notebook.worker_close_failed",
+                    "A disconnected notebook worker could not be stopped.",
+                    exc,
+                    stage="notebook-worker",
+                )
 
     async def _on_event(self, run_id: str, event: dict[str, Any]) -> None:
         if run_id not in self._output_events:
@@ -1078,7 +1125,7 @@ class NotebookService:
         ]
         if worker is None:
             state = "absent"
-        elif worker.process.returncode is not None:
+        elif worker.dead:
             state = "stopped"
         elif worker.restart_uncertain:
             state = "uncertain"
@@ -1134,7 +1181,7 @@ class NotebookService:
                 raise NotebookConflict(
                     "kernel identity changed; read its current status"
                 )
-            if worker.process.returncode is not None or worker.restart_uncertain:
+            if worker.dead or worker.restart_uncertain:
                 raise NotebookConflict("kernel is unavailable; read its current status")
             if worker.policy_revision != (await self.policy(engagement_id)).revision:
                 raise NotebookConflict(
@@ -1173,7 +1220,7 @@ class NotebookService:
                 existing is not None
                 and existing.policy_revision == policy.revision
                 and existing.workspace_path == workspace_path
-                and existing.process.returncode is None
+                and not existing.dead
                 and not existing.restart_uncertain
             ):
                 return existing

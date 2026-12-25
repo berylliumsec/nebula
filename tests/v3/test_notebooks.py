@@ -420,6 +420,7 @@ async def test_idle_notebook_worker_is_replaced_after_project_folder_relink(
             self.workspace_path = workspace_path
             self.policy_revision = policy.revision
             self.restart_uncertain = False
+            self.dead = False
             self.active_run = None
             self.instance_id = str(len(launched))
             self.generation = 1

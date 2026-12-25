@@ -70,13 +70,24 @@ def validate_chat_image(data: bytes, declared_media_type: str) -> ValidatedChatI
             source.load()
             image = source.copy()
             transpose = _upright_transpose(source)
-    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
+    except (
+        UnidentifiedImageError,
+        OSError,
+        # Pillow's PNG reader raises these for chunks broken after the header.
+        SyntaxError,
+        EOFError,
+        LookupError,
+        struct.error,
+        Image.DecompressionBombError,
+    ) as exc:
         raise ChatImageError("image bytes could not be decoded safely") from exc
 
     if transpose is not None:
         # The preview carries no EXIF, so its pixels must already be upright.
         image = image.transpose(transpose)
         width, height = image.size
+    # Pillow writes a source's comment into a JPEG unless it is removed.
+    image.info.pop("comment", None)
     output = io.BytesIO()
     if image.mode in {"RGBA", "LA"} or "transparency" in image.info:
         image.save(output, format="PNG", optimize=True)

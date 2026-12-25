@@ -593,6 +593,9 @@ bounded chunks. The item and update must belong to the selected project.
 The dedicated assistant reads and edits the saved goal resume instruction
 through `nebula.work.goal` and `nebula.work.update_goal`. It discovers those actions in its work
 catalog, reads the exact goal and revision, and updates only the named goal.
+`nebula.work.update_goal` also sets the plan step being worked on
+(`active_plan_index`, counted from 0; null clears it). A field the call leaves
+out keeps its value.
 The Chat destination accepts "goal settings" and "goal resume instruction";
 the operator then selects a conversation and opens its goal editor. The instruction applies to an explicit
 Resume action, including one invoked by Butler; it does not change automatic

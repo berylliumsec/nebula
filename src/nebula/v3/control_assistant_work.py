@@ -961,6 +961,15 @@ UPDATE_GOAL_SCHEMA: dict[str, Any] = {
     "properties": {
         **CREATE_GOAL_SCHEMA["properties"],
         "expected_revision": {"type": "integer", "minimum": 1},
+        "active_plan_index": {
+            "type": ["integer", "null"],
+            "minimum": 0,
+            "maximum": 199,
+            "description": (
+                "The plan entry now being worked on, counted from 0. Omit to "
+                "keep the current one; null clears it."
+            ),
+        },
     },
     "required": ["session_id", "expected_revision"],
 }
@@ -3073,19 +3082,22 @@ class ControlAssistantWork:
         if type(expected) is not int or expected != current.revision:
             raise goal_revision_changed(expected, current.revision, "editing")
         fields = set(GoalCreate.model_fields)
-        if not fields.intersection(arguments):
+        changeable = {*fields, "active_plan_index"}
+        if not changeable.intersection(arguments):
             raise ValueError("provide at least one goal field to change")
         body = GoalUpdate.model_validate(
             {
                 **{key: getattr(current, key) for key in fields},
-                **{key: value for key, value in arguments.items() if key in fields},
+                **{key: value for key, value in arguments.items() if key in changeable},
                 "expected_revision": expected,
             }
         )
         await self._request(
             "PATCH",
             f"/api/v1/chat/sessions/{quote(session.id, safe='')}/goal",
-            body.model_dump(mode="json"),
+            # An explicit null clears the active plan step, so a field nobody
+            # set is left out.
+            body.model_dump(mode="json", exclude_unset=True),
         )
         from .butler_review_gating import record_butler_steering
 
@@ -5229,7 +5241,7 @@ _ALL_WORK_TOOLS: tuple[tuple[str, str, dict[str, Any], bool], ...] = (
     ),
     (
         "nebula.work.update_goal",
-        "Edit objective, criteria, plan, resume instruction, closure review, or limits on a listed nonterminal goal after explicit operator instruction. Read goal first and pass its revision; omitted fields stay unchanged.",
+        "Edit objective, criteria, plan, active plan step, resume instruction, closure review, or limits on a listed nonterminal goal after explicit operator instruction. Read goal first and pass its revision; omitted fields stay unchanged.",
         UPDATE_GOAL_SCHEMA,
         False,
     ),

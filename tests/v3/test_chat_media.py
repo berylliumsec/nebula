@@ -106,3 +106,23 @@ def test_sixteen_bit_greyscale_keeps_its_shades():
     preview = Image.open(io.BytesIO(validated.preview)).convert("L")
     shades = [preview.getpixel((column, 4)) for column in (4, 12, 20)]
     assert shades == pytest.approx([0, 128, 255], abs=6)
+
+
+def test_a_jpeg_comment_does_not_reach_the_preview():
+    output = io.BytesIO()
+    Image.new("RGB", (8, 8), "red").save(output, format="JPEG", comment=b"private note")
+    assert b"private note" in output.getvalue()
+
+    validated = validate_chat_image(output.getvalue(), "image/jpeg")
+
+    assert b"private note" not in validated.preview
+
+
+def test_a_png_with_a_broken_chunk_is_refused_as_an_image_error():
+    data = bytearray(_png((8, 8)))
+    length = data.index(b"IDAT") - 4
+    # A shorter image chunk makes its leftover bytes read as the next chunk.
+    data[length + 3] -= 8
+
+    with pytest.raises(ChatImageError, match="could not be decoded"):
+        validate_chat_image(bytes(data), "image/png")

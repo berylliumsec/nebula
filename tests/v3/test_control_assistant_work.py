@@ -810,7 +810,18 @@ async def test_goal_controls_read_core_state_and_reject_stale_or_foreign_targets
                 "plan": ["Read", "Report"],
             },
         )
-        revision = created["goal"]["revision"]
+        stepped = await dispatch_work_tool(
+            work,
+            selected.id,
+            "nebula.work.update_goal",
+            {
+                "session_id": chat.id,
+                "expected_revision": created["goal"]["revision"],
+                "active_plan_index": 1,
+            },
+        )
+        assert stepped["goal"]["active_plan_index"] == 1
+        revision = stepped["goal"]["revision"]
         updated = await dispatch_work_tool(
             work,
             selected.id,
@@ -823,6 +834,8 @@ async def test_goal_controls_read_core_state_and_reject_stale_or_foreign_targets
             },
         )
         assert updated["goal"]["completion_criteria"] == ["Evidence retained"]
+        # A field the call leaves out keeps its value.
+        assert updated["goal"]["active_plan_index"] == 1
         assert (
             updated["goal"]["resume_instruction"]
             == "Read the saved checkpoint and finish the proof."

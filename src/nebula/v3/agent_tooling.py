@@ -546,10 +546,6 @@ class BrokeredToolSpecialist:
     ) -> SpecialistResult:
         arguments = self._brokered_arguments(invocation.tool_name, invocation.arguments)
         invocation = invocation.model_copy(update={"arguments": arguments})
-        self._reject_unchanged_failed_invocation(
-            context, invocation.tool_name, invocation.arguments
-        )
-
         try:
             result = (
                 (await self.broker.execute(invocation, self.scope, approval=approval))
@@ -1052,6 +1048,27 @@ class BrokeredToolSpecialist:
                         call,
                         "unavailable_tool",
                         self._unavailable_detail(call.name, context, allowed),
+                        provider_call_id=reissued,
+                    )
+                )
+                continue
+            if self._repeats_failed_invocation(context, *identity):
+                self._routing_warning(
+                    "missions.routing.unchanged_failed_call",
+                    "A specialist repeated a failed call unchanged; the call was "
+                    "answered with a failed observation.",
+                    response,
+                    context,
+                    tool=call.name,
+                )
+                actions.append(
+                    _RoutingAction(
+                        call,
+                        "unchanged_failed_call",
+                        f"Tool call {call.name!r} was not run: the same call with "
+                        "the same arguments already failed, was denied or returned "
+                        "incomplete output in this task. Inspect that result and "
+                        "change the tool or arguments.",
                         provider_call_id=reissued,
                     )
                 )
@@ -1569,11 +1586,11 @@ class BrokeredToolSpecialist:
         return f"{tool_name} completed; inspect artifacts with tool_output.search"
 
     @staticmethod
-    def _reject_unchanged_failed_invocation(
+    def _repeats_failed_invocation(
         context: SpecialistContext,
         tool_name: str,
         arguments: dict[str, Any],
-    ) -> None:
+    ) -> bool:
         for turn in reversed(context.prior_turns):
             for record in call_records(turn.output):
                 if record.get("status") not in {"failed", "denied", "incomplete"}:
@@ -1586,10 +1603,8 @@ class BrokeredToolSpecialist:
                     record.get("tool") == tool_name
                     and record.get("arguments") == arguments
                 ):
-                    raise MissionError(
-                        "the model repeated a failed invocation unchanged; inspect "
-                        "the prior error and change the tool or arguments"
-                    )
+                    return True
+        return False
 
     @staticmethod
     def _safe_text(value: str) -> str:
