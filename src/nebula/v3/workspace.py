@@ -348,11 +348,16 @@ class WorkspaceService:
                             kind = "file"
                         else:
                             kind = "other"
-                        entry_path = PurePosixPath(*relative, entry.name).as_posix()
+                        name = _displayable(entry.name)
+                        if name != entry.name:
+                            # No request can carry the raw name, so nothing can
+                            # open this entry: list it without offering to.
+                            kind = "other"
+                        entry_path = PurePosixPath(*relative, name).as_posix()
                         rows.append(
                             WorkspaceEntry(
                                 path=entry_path,
-                                name=entry.name,
+                                name=name,
                                 kind=kind,
                                 size=metadata.st_size,
                                 modified_at=datetime.fromtimestamp(
@@ -682,6 +687,9 @@ class WorkspaceService:
                     if candidate.is_symlink():
                         continue
                     relative = candidate.relative_to(root).as_posix()
+                    if _displayable(relative) != relative:
+                        # A command naming this file could not be sent or run.
+                        continue
                     if (
                         filename.startswith("test_") or filename.endswith("_test.py")
                     ) and filename.endswith(".py"):
@@ -1301,7 +1309,9 @@ class WorkspaceService:
                                 # Terminal is mutating the same workspace.
                                 continue
                             entry_parts = (*directory_parts, entry.name)
-                            entry_path = PurePosixPath(*entry_parts).as_posix()
+                            entry_path = _displayable(
+                                PurePosixPath(*entry_parts).as_posix()
+                            )
                             if stat.S_ISDIR(metadata.st_mode) and not stat.S_ISLNK(
                                 metadata.st_mode
                             ):
@@ -1701,8 +1711,6 @@ class WorkspaceService:
                     written = os.write(descriptor, view)
                     view = view[written:]
             os.fsync(descriptor)
-            os.close(descriptor)
-            descriptor = None
 
             actual_sha256 = digest.hexdigest()
             if expected_content_sha256 is not None and not hmac.compare_digest(
@@ -1734,6 +1742,11 @@ class WorkspaceService:
                         "workspace file already exists; confirm overwrite to replace it",
                         status_code=409,
                     )
+                # Saving replaces the inode, so carry the permission bits over.
+                # Set-ID and sticky bits are dropped, as a plain write drops
+                # set-ID; the open descriptor cannot be redirected by a rename.
+                os.fchmod(descriptor, destination.st_mode & 0o777)
+                os.fsync(descriptor)
                 if expected_sha256 is not None:
                     self._require_file_hash(parent, relative[-1], expected_sha256)
                 replaced = True
@@ -1744,6 +1757,8 @@ class WorkspaceService:
                     status_code=412,
                 )
 
+            os.close(descriptor)
+            descriptor = None
             if replaced:
                 os.replace(
                     temporary_name,
@@ -2484,6 +2499,16 @@ def _matching_text_lines(
                 column=column + 1,
                 preview=line.strip()[:500],
             )
+
+
+def _displayable(value: str) -> str:
+    """Escape file-name bytes that are not UTF-8 so a response can carry them.
+
+    The escape uses a backslash, which ``_relative_parts`` refuses, so the
+    displayed path can never address a different, validly named entry.
+    """
+
+    return value.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
 
 
 def _relative_parts(path: str, *, require_value: bool = False) -> tuple[str, ...]:

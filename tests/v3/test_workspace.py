@@ -9,7 +9,9 @@ import hashlib
 import os
 import signal
 import shutil
+import stat
 import subprocess
+import sys
 
 import pytest
 from tests.v3.async_test_support import AsyncTestClient as TestClient
@@ -915,6 +917,83 @@ async def test_workspace_upload_is_atomic_without_quota_scan_and_requires_overwr
     assert replaced.overwritten is True
     assert (root / result.path).read_bytes() == b"replacement"
     assert not list((root / "notes").glob(".nebula-upload-*.tmp"))
+
+
+async def test_workspace_overwrite_keeps_permission_bits(tmp_path):
+    _store, _artifacts, platform, workspace, engagement, _client = await _services(
+        tmp_path
+    )
+    root = platform.workspace_for(engagement.id)
+
+    async def chunks():
+        yield b"#!/bin/sh\necho two\n"
+
+    script = root / "run.sh"
+    script.write_text("#!/bin/sh\necho one\n", encoding="utf-8")
+    for before, after in ((0o755, 0o755), (0o644, 0o644), (0o4755, 0o755)):
+        script.chmod(before)
+        await workspace.upload(
+            engagement.id,
+            "run.sh",
+            chunks(),
+            overwrite=True,
+            expected_sha256=hashlib.sha256(script.read_bytes()).hexdigest(),
+        )
+        assert script.read_bytes() == b"#!/bin/sh\necho two\n"
+        assert stat.S_IMODE(script.stat().st_mode) == after
+
+    await workspace.upload(engagement.id, "new.sh", chunks())
+    assert stat.S_IMODE((root / "new.sh").stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(
+    sys.platform == "darwin", reason="macOS file systems refuse such names"
+)
+async def test_workspace_names_that_are_not_utf8_do_not_hide_other_files(tmp_path):
+    _store, _artifacts, platform, workspace, engagement, client = await _services(
+        tmp_path
+    )
+    root = platform.workspace_for(engagement.id)
+    raw = os.fsencode(root)
+    (root / "sum.txt").write_text("needle", encoding="utf-8")
+    (root / "test_ok.py").write_text("", encoding="utf-8")
+    os.mkdir(os.path.join(raw, b"d\xe9p"))
+    for name in (b"r\xe9sum.txt", b"r\xe8sum.txt", b"d\xe9p/sum.txt", b"test_\xe9.py"):
+        with open(os.path.join(raw, name), "wb") as stream:
+            stream.write(b"needle")
+
+    response = await client.get(
+        f"/api/v1/engagements/{engagement.id}/workspace", headers=AUTH
+    )
+    assert response.status_code == 200
+    assert {row["name"]: row["kind"] for row in response.json()["entries"]} == {
+        "sum.txt": "file",
+        "test_ok.py": "file",
+        r"d\xe9p": "other",
+        r"r\xe9sum.txt": "other",
+        r"r\xe8sum.txt": "other",
+        r"test_\xe9.py": "other",
+    }
+    expected = {
+        "sum.txt",
+        r"d\xe9p/sum.txt",
+        r"r\xe9sum.txt",
+        r"r\xe8sum.txt",
+    }
+    names = await workspace.search(engagement.id, "sum")
+    assert {match.path for match in names.matches} == expected
+    text = await workspace.search(engagement.id, "needle", mode="text")
+    assert {match.path for match in text.matches} == expected | {r"test_\xe9.py"}
+    tasks = await workspace.tasks(engagement.id)
+    assert [task.path for task in tasks.tasks if task.path] == ["test_ok.py"]
+
+    # The displayed name is not an address: it can never reach another entry.
+    refused = await client.delete(
+        f"/api/v1/engagements/{engagement.id}/workspace/entry",
+        params={"path": r"r\xe9sum.txt"},
+        headers=AUTH,
+    )
+    assert refused.status_code == 422
 
 
 async def test_workspace_upload_rejects_escape_and_symlink_destination(tmp_path):
