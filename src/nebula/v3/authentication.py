@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -72,6 +73,10 @@ def secret_matches(candidate: str | None, expected: str | None) -> bool:
     )
 
 
+def _device_token_digest(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
 class CoreAuthentication:
     bearer = bearer
 
@@ -87,12 +92,31 @@ class CoreAuthentication:
         self.store, self.token = store, token
         self.allow_unauthenticated = allow_unauthenticated
         self.clock, self.secrets_equal = clock, secrets_equal
+        self._device_viewers: dict[str, set[asyncio.Event]] = {}
+
+    @contextmanager
+    def watch_device(self, raw_token: str, ended: asyncio.Event) -> Iterator[None]:
+        """Set ``ended`` if this process revokes the token's device meanwhile."""
+        digest = _device_token_digest(raw_token)
+        viewers = self._device_viewers.setdefault(digest, set())
+        viewers.add(ended)
+        try:
+            yield
+        finally:
+            viewers.discard(ended)
+            if not viewers and self._device_viewers.get(digest) is viewers:
+                del self._device_viewers[digest]
+
+    def device_revoked(self, device: PairedDeviceSession) -> None:
+        """End the open viewers of a device whose revocation has been saved."""
+        for ended in self._device_viewers.get(device.token_sha256, ()):
+            ended.set()
 
     async def device_for_token(
         self, raw_token: str | None
     ) -> PairedDeviceSession | None:
         if raw_token:
-            digest = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+            digest = _device_token_digest(raw_token)
             # Look up the hash, never a bounded scan of older sessions.
             device = await self.store.find_entity(
                 PairedDeviceSession, "token_sha256", digest

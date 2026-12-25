@@ -2,6 +2,7 @@ from tests.v3.async_test_support import (
     anyio_backend as anyio_backend,
     close_database_handles as close_database_handles,
 )
+import asyncio
 import hashlib
 import json
 
@@ -473,3 +474,51 @@ async def test_closed_tabs_are_forgotten_and_popups_are_listed(tmp_path):
 
 
 pytestmark = pytest.mark.anyio
+
+
+async def _launching_manager(tmp_path):
+    configured = settings(tmp_path)
+    executable = verified_runtime(configured)
+    playwright = LaunchingFakePlaywright(str(executable))
+    starter = FakePlaywrightStarter(str(executable))
+    starter.playwright = playwright
+    manager = BrowserdManager(configured, playwright_factory=lambda: starter)
+    await manager.start()
+    return manager, playwright
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_browser_that_failed_to_start_releases_its_profile(
+    tmp_path, monkeypatch, cancelled
+):
+    manager, playwright = await _launching_manager(tmp_path)
+    closed = []
+
+    async def close(self) -> None:
+        await asyncio.sleep(0)
+        closed.append(self)
+
+    async def start(self, **kwargs) -> None:
+        if not cancelled:
+            raise RuntimeError("tracing failed")
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(FakeContext, "close", close, raising=False)
+    with monkeypatch.context() as patch:
+        patch.setattr(FakeTracing, "start", start)
+        with pytest.raises(TimeoutError if cancelled else RuntimeError):
+            async with asyncio.timeout(0.05):
+                await manager.ensure_identity("identity-1")
+    assert closed == playwright.chromium.contexts
+    assert (await manager.ensure_identity("identity-1")).tab_ids
+    assert len(playwright.chromium.contexts) == 2
+
+
+async def test_action_for_an_unknown_tab_never_uses_another_page(tmp_path):
+    manager, playwright = await _launching_manager(tmp_path)
+    (known,) = (await manager.ensure_identity("identity-1")).tab_ids
+    with pytest.raises(ValueError, match="does not belong"):
+        await manager._page(action())
+    assert (await manager.ensure_identity("identity-1")).tab_ids == [known]
+    page = await manager._page(action().model_copy(update={"tab_id": known}))
+    assert page is playwright.chromium.contexts[0].pages[0]

@@ -236,7 +236,11 @@ class BrowserAutomationStatus(BaseModel):
 
 
 def _safe_json(value: Any, *, limit: int) -> dict[str, Any]:
-    """Return a bounded result without reusable secret fields."""
+    """Return a bounded result without reusable secret fields.
+
+    Values are kept whole or the result says it was truncated. A shortened
+    command argument would run as a different command.
+    """
 
     def clean(item: Any, key: str = "") -> Any:
         normalized = key.lower().replace("-", "_")
@@ -246,12 +250,10 @@ def _safe_json(value: Any, *, limit: int) -> dict[str, Any]:
         ):
             return "<redacted>"
         if isinstance(item, dict):
-            return {str(k)[:200]: clean(v, str(k)) for k, v in list(item.items())[:200]}
+            return {str(k): clean(v, str(k)) for k, v in item.items()}
         if isinstance(item, list):
-            return [clean(v) for v in item[:200]]
-        if isinstance(item, str):
-            return item[:16_000]
-        if isinstance(item, (int, float, bool)) or item is None:
+            return [clean(v) for v in item]
+        if isinstance(item, (str, int, float, bool)) or item is None:
             return item
         return str(item)[:2_000]
 

@@ -7,9 +7,9 @@ deterministic utilities that are safe to expose to operators and AI runtimes.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
-import difflib
 import gzip
 import hashlib
 import html
@@ -51,6 +51,7 @@ from .domain import (
     utc_now,
 )
 from .storage import NebulaStore
+from .text_compare import line_diff, similarity
 
 
 MAX_UTILITY_INPUT = 1_048_576
@@ -590,14 +591,16 @@ class BrowserResearchService:
                 request.operator_id,
                 "intercept expired before decision",
             )
-        target = request.url or item.url
-        self.security._require_in_scope(
-            (await self.security._scope(item.engagement_id)),
-            target,
-            "browser.intercept.forward",
-            self._active_risk(),
-            native_scope_authority=True,
-        )
+        if request.decision == "forward":
+            # Dropping sends nothing, so it stays possible once the target has
+            # left the scope.
+            self.security._require_in_scope(
+                (await self.security._scope(item.engagement_id)),
+                request.url or item.url,
+                "browser.intercept.forward",
+                self._active_risk(),
+                native_scope_authority=True,
+            )
         changes: dict[str, Any] = {
             "state": "forwarded" if request.decision == "forward" else "dropped",
             "decision": request.decision,
@@ -762,41 +765,54 @@ class BrowserResearchService:
                 raise BrowserWorkflowError(
                     "Repeater response body belongs to another browser session"
                 )
-        result = BrowserRepeaterResult(
-            engagement_id=tab.engagement_id,
-            tab_id=tab.id,
-            sequence=tab.request_count,
-            exchange_id=request.exchange_id,
-            status_code=request.status_code,
-            response_headers=self._redact_pairs(request.response_headers),
-            response_bytes=request.response_bytes,
-            duration_ms=request.duration_ms,
-            response_body_artifact_id=request.response_body_artifact_id,
-            error=request.error,
-        )
-        created = await self._create(
-            result, "browser_repeater_result.created", request.actor_id
-        )
-        history = list(dict.fromkeys([*tab.history_exchange_ids, created.id]))[-500:]
-        updated, _ = await self.store.update_with_operation_event(
-            BrowserRepeaterTab,
-            tab.id,
-            {
-                "history_exchange_ids": history,
-                "request_count": tab.request_count + 1,
-                "state": "failed" if request.error else "ready",
-                "error": request.error,
-            },
-            expected_revision=request.expected_revision,
-            operation_id=tab.id,
-            operation_kind="browser_repeater_tab",
-            engagement_id=tab.engagement_id,
-            event_type="browser_repeater_tab.result_recorded",
-            event_payload={"result_id": created.id, "exchange_id": request.exchange_id},
-            actor_id=request.actor_id,
-        )
-        del updated
-        return created
+        async with self.store.transaction() as transaction:
+            # One unit: a stale or repeated call is refused with nothing saved.
+            await transaction.lock_operation_stream(tab.id)
+            tab = await transaction.get_locked(BrowserRepeaterTab, tab.id)
+            result = BrowserRepeaterResult(
+                engagement_id=tab.engagement_id,
+                tab_id=tab.id,
+                sequence=tab.request_count,
+                exchange_id=request.exchange_id,
+                status_code=request.status_code,
+                response_headers=self._redact_pairs(request.response_headers),
+                response_bytes=request.response_bytes,
+                duration_ms=request.duration_ms,
+                response_body_artifact_id=request.response_body_artifact_id,
+                error=request.error,
+            )
+            await transaction.update(
+                BrowserRepeaterTab,
+                tab.id,
+                {
+                    "history_exchange_ids": list(
+                        dict.fromkeys([*tab.history_exchange_ids, result.id])
+                    )[-500:],
+                    "request_count": tab.request_count + 1,
+                    "state": "failed" if request.error else "ready",
+                    "error": request.error,
+                },
+                expected_revision=request.expected_revision,
+            )
+            await transaction.add(result)
+            await transaction.append_operation_event(
+                result.id,
+                result.entity_kind,
+                result.engagement_id,
+                "browser_repeater_result.created",
+                {"entity_id": result.id},
+                actor_id=request.actor_id,
+                idempotency_key=f"create:{result.id}",
+            )
+            await transaction.append_operation_event(
+                tab.id,
+                "browser_repeater_tab",
+                tab.engagement_id,
+                "browser_repeater_tab.result_recorded",
+                {"result_id": result.id, "exchange_id": request.exchange_id},
+                actor_id=request.actor_id,
+            )
+        return result
 
     async def delete_repeater_tab(self, tab_id: str, expected_revision: int) -> None:
         tab = await self.store.get(BrowserRepeaterTab, tab_id)
@@ -877,7 +893,12 @@ class BrowserResearchService:
             "bytes": len(encoded.encode()),
         }
 
-    def compare(self, request: CompareRequest) -> dict[str, Any]:
+    async def compare(self, request: CompareRequest) -> dict[str, Any]:
+        """Compare off the event loop: a megabyte a side takes a while."""
+        return await asyncio.to_thread(self._compare, request)
+
+    @staticmethod
+    def _compare(request: CompareRequest) -> dict[str, Any]:
         left, right = request.left, request.right
         if request.mode == "json":
             try:
@@ -918,21 +939,17 @@ class BrowserResearchService:
                 "right_bytes": len(right_bytes),
                 "first_difference": first_difference,
             }
-        diff = list(
-            difflib.unified_diff(
-                left.splitlines(),
-                right.splitlines(),
-                fromfile="left",
-                tofile="right",
-                lineterm="",
-            )
-        )[:10_000]
+        diff, truncated = line_diff(left, right, 10_000)
+        score, exact = similarity(left, right)
         return {
             "mode": request.mode,
             "equal": left == right,
-            "similarity": difflib.SequenceMatcher(a=left, b=right).ratio(),
+            "similarity": score,
+            # False: the texts differ too much to compare every character,
+            # and at least this share of them matches.
+            "similarity_exact": exact,
             "diff": diff,
-            "truncated": len(diff) == 10_000,
+            "truncated": truncated,
         }
 
     async def analyze_tokens(
@@ -1024,7 +1041,8 @@ class BrowserResearchService:
         for raw in entries:
             try:
                 request_data = raw["request"]
-                response_data = raw.get("response", {})
+                # Browsers export null for a request that got no response.
+                response_data = raw.get("response") or {}
                 url = str(request_data["url"])
                 method = str(request_data.get("method") or "GET").upper()
                 self.security._require_in_scope(
@@ -1035,7 +1053,7 @@ class BrowserResearchService:
                 )
                 header_map = {
                     str(item.get("name", "")): str(item.get("value", ""))
-                    for item in response_data.get("headers", [])[:200]
+                    for item in (response_data.get("headers") or [])[:200]
                 }
                 (
                     await self.record_site_node(
@@ -1044,7 +1062,7 @@ class BrowserResearchService:
                             url=url,
                             method=method,
                             discovery_source="har",
-                            status_code=response_data.get("status"),
+                            status_code=response_data.get("status") or None,
                             content_type=next(
                                 (
                                     value
@@ -1060,6 +1078,7 @@ class BrowserResearchService:
                 )
                 imported += 1
             except (
+                AttributeError,
                 KeyError,
                 TypeError,
                 ValueError,

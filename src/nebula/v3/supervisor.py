@@ -38,6 +38,7 @@ from .diagnostics import (
     record_diagnostic,
 )
 from .deployments import _RESIDENT, checkpoint_digest
+from .device_session_guard import DeviceSessionGuard
 from .event_history import pause_between_batches, prune_orphaned_event_history
 from .release_store import ReleaseStore
 from .memory_policy import MemoryBudgetError
@@ -236,6 +237,10 @@ class RuntimeSupervisor:
 
         api = FastAPI(
             lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
+        )
+        # Revocation is answered here, not by the worker behind the relay.
+        api.add_middleware(
+            DeviceSessionGuard, authentication=authentication, recheck=False
         )
         self.http_api = api
         api.state.authentication_api = AuthenticationApi(

@@ -3573,6 +3573,7 @@ def create_execution_kernel(
     app.state.pending_pairings = pending_pairings
 
     from .authentication import CoreAuthentication
+    from .device_session_guard import DeviceSessionGuard
 
     authentication = CoreAuthentication(
         store,
@@ -3581,6 +3582,7 @@ def create_execution_kernel(
         clock=lambda: utc_now(),
         secrets_equal=lambda candidate, expected: _secret_matches(candidate, expected),
     )
+    app.add_middleware(DeviceSessionGuard, authentication=authentication)
     bearer = authentication.bearer
     _device_for_token = authentication.device_for_token
     _cookie_websocket_authenticated = authentication.cookie_websocket_authenticated
@@ -3848,6 +3850,7 @@ def create_execution_kernel(
                     expected_revision=device.revision,
                 )
             )
+        authentication.device_revoked(device)
         if current is not None and current.id == device.id:
             response.delete_cookie("nebula_device", path="/")
             response.delete_cookie("nebula_csrf", path="/")
@@ -14661,7 +14664,7 @@ def create_execution_kernel(
         dependencies=[Depends(require_auth)],
     )
     async def browser_compare(request: CompareRequest) -> dict[str, Any]:
-        return browser_research.compare(request)
+        return await browser_research.compare(request)
 
     @app.post(
         f"{API_PREFIX}/engagements/{{engagement_id}}/browser-token-analyses",

@@ -541,7 +541,9 @@ class BrowserAutomationBroker(ToolBroker):
                 elif invocation.tool_name == "analysis.decode":
                     output = research.decode(DecoderRequest.model_validate(arguments))
                 elif invocation.tool_name == "analysis.compare":
-                    output = research.compare(CompareRequest.model_validate(arguments))
+                    output = await research.compare(
+                        CompareRequest.model_validate(arguments)
+                    )
                 elif invocation.tool_name == "analysis.tokens":
                     analysis = await research.analyze_tokens(
                         TokenAnalysisRequest(session_id=session.id, **arguments),

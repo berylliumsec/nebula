@@ -33,6 +33,7 @@ from .database import RuntimeCommandRow
 from .authentication_api import AuthenticationApi
 from .deployment_protocol import GLOBAL_EXECUTION_PROJECT
 from .deployments import DeploymentCoordinator
+from .device_session_guard import DeviceSessionGuard
 from .domain import ChatTurn
 from .project_execution_status import project_execution_waiting
 from .runtime_chat_stream import RuntimeChatJournal
@@ -205,6 +206,7 @@ def create_api_worker(
         redoc_url=None,
         openapi_url=None,
     )
+    app.add_middleware(DeviceSessionGuard, authentication=auth)
     app.state.runtime_delivery = delivery
     app.state.viewer_proxy = proxy
     app.state.store = store
@@ -873,8 +875,9 @@ def create_api_worker(
 
     @app.websocket("/api/v1/{path:path}")
     async def public_websocket(websocket: WebSocket):
-        # The execution adapter retains the existing bearer/cookie WebSocket
-        # authentication and revocation checks. This is a viewer channel only.
+        # The execution adapter authenticates the bearer token or cookie when a
+        # socket opens; DeviceSessionGuard closes it when the device's session
+        # ends. This is a viewer channel only.
         await proxy(websocket.scope, websocket.receive, websocket.send)
 
     if static_dir is not None:

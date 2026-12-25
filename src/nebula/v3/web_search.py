@@ -22,6 +22,7 @@ import socket
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal, Protocol
+from urllib.parse import urlsplit
 
 import httpx
 from pydantic import Field
@@ -669,11 +670,59 @@ def _scope_hosts(scope: ScopePolicy) -> list[str]:
         label = candidate.split(".")[0] if candidate else ""
         if candidate and len(label) >= _DISCLOSURE_MIN_LABEL_CHARS:
             hosts.append(candidate)
+    return sorted({*hosts, *(host for host in _url_hosts(scope) if not _address(host))})
+
+
+def _url_hosts(scope: ScopePolicy) -> list[str]:
+    hosts: list[str] = []
     for url in scope.allowed_urls:
-        match = re.match(r"^[a-z]+://([^/:?#]+)", url.strip().lower())
-        if match:
-            hosts.append(match.group(1))
-    return sorted(set(hosts))
+        try:
+            host = urlsplit(url.strip()).hostname
+        except ValueError as exc:
+            record_caught_exception(
+                "runtime",
+                "runtime.web_search.invalid_scope_url",
+                "A scope URL could not be parsed while checking a search query.",
+                exc,
+                stage="web_search",
+            )
+            continue
+        if host:
+            hosts.append(host)
+    return hosts
+
+
+def _address(text: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        address = ipaddress.ip_address(text.partition("%")[0])
+    except ValueError:  # diagnostic-expected: most text is not an address
+        return None
+    # An IPv4 address written in IPv6 form names the same host.
+    return getattr(address, "ipv4_mapped", None) or address
+
+
+def _named_addresses(
+    text: str,
+) -> list[tuple[str, ipaddress.IPv4Address | ipaddress.IPv6Address]]:
+    """Every IP address in ``text``, however it is spelled or punctuated."""
+    found = []
+    for token in re.findall(
+        r"(?<![\w.:])[0-9a-f:.]*:[0-9a-f:.]*|\b(?:\d{1,3}\.){3}\d{1,3}\b", text
+    ):
+        trimmed = token.rstrip(".")
+        # A single final colon is punctuation; "::" ends an address.
+        for spelling in (trimmed, trimmed.removesuffix(":"), trimmed.lstrip(".")):
+            address = _address(spelling)
+            if address is not None:
+                found.append((spelling, address))
+                break
+        else:
+            # "10.0.0.5:8080" holds an address without being one.
+            for part in re.findall(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", token):
+                address = _address(part)
+                if address is not None:
+                    found.append((part, address))
+    return found
 
 
 def scope_disclosure_conflict(query: str, scope: ScopePolicy) -> str | None:
@@ -689,19 +738,24 @@ def scope_disclosure_conflict(query: str, scope: ScopePolicy) -> str | None:
     lowered = query.lower()
     if scope.allow_all_targets:
         match = re.search(
-            r"(?<![\w-])(?:[a-z0-9-]+\.)+[a-z]{2,63}(?![\w-])|"
-            r"\b(?:\d{1,3}\.){3}\d{1,3}\b|\b[0-9a-f:]{3,}:[0-9a-f:]+\b",
+            r"(?<![\w-])(?:[a-z0-9-]+\.)+[a-z]{2,63}(?![\w-])",
             lowered,
         )
         if match:
             return match.group(0)
+        for token, _ in _named_addresses(lowered):
+            return token
     for host in _scope_hosts(scope):
         # A leading dot is allowed so a subdomain of an in-scope domain still
         # counts; a leading word character or hyphen is not, so a longer
         # unrelated name such as "notacme-client.com" never trips the guard.
         if re.search(rf"(?<![\w-]){re.escape(host)}(?![\w-])", lowered):
             return host
-    networks = []
+    networks = [
+        ipaddress.ip_network(address)
+        for host in _url_hosts(scope)
+        if (address := _address(host)) is not None
+    ]
     for entry in scope.allowed_cidrs:
         try:
             networks.append(ipaddress.ip_network(entry, strict=False))
@@ -716,13 +770,7 @@ def scope_disclosure_conflict(query: str, scope: ScopePolicy) -> str | None:
             continue
     if not networks:
         return None
-    for token in re.findall(
-        r"\b(?:\d{1,3}\.){3}\d{1,3}\b|\b[0-9a-f:]{3,}:[0-9a-f:]+\b", lowered
-    ):
-        try:
-            address = ipaddress.ip_address(token)
-        except ValueError:  # diagnostic-expected: most tokens are not addresses
-            continue
+    for token, address in _named_addresses(lowered):
         for network in networks:
             if address.version == network.version and address in network:
                 return token

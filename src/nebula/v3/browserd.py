@@ -40,6 +40,8 @@ from .browser_engine import (
 from .domain import BrowserEngineCapability, BrowserEngineState, NebulaModel
 
 
+# How long a failed start waits for its browser to let go of the profile.
+CONTEXT_CLOSE_SECONDS = 10.0
 _OPAQUE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$")
 
 
@@ -519,9 +521,17 @@ class BrowserdManager:
                     ],
                     accept_downloads=True,
                 )
-                await context.tracing.start(
-                    screenshots=True, snapshots=True, sources=False
-                )
+                try:
+                    await context.tracing.start(
+                        screenshots=True, snapshots=True, sources=False
+                    )
+                except BaseException:
+                    # Nothing tracks this browser yet, and it holds the profile
+                    # lock: left open, the identity could never start again.
+                    # diagnostic-expected: the start failure is raised to the caller.
+                    closing = asyncio.ensure_future(context.close())
+                    await asyncio.wait({closing}, timeout=CONTEXT_CLOSE_SECONDS)
+                    raise
                 self._contexts[identity_id] = context
 
                 def forget_closed_context() -> None:
@@ -581,11 +591,9 @@ class BrowserdManager:
     async def _page(self, action: BrowserEngineAction) -> Any:
         await self.ensure_identity(action.identity_id)
         page = self._tabs.get((action.identity_id, action.tab_id))
-        if page is not None:
-            return page
-        context = self._contexts[action.identity_id]
-        page = list(context.pages)[0] if context.pages else await context.new_page()
-        self._tabs[(action.identity_id, action.tab_id)] = page
+        if page is None or page.is_closed():
+            # Never another tab: the action would change the wrong page.
+            raise ValueError("tab does not belong to the selected identity")
         return page
 
     @staticmethod
