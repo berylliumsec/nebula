@@ -10480,6 +10480,20 @@ def create_execution_kernel(
             actor_id=(await active_operator_id()),
         )
 
+    async def close_harness_sessions(session_ids: list[str]) -> None:
+        """Release vendor processes and MCP gateways before their rows go.
+
+        Otherwise they stay alive until Core restarts. An active turn raises
+        HarnessStateError, which surfaces as 409 like elsewhere.
+        """
+
+        for harness_session_id in session_ids:
+            try:
+                await harness_runtime.close_session(harness_session_id)
+            except NotFoundError:
+                # diagnostic-expected: the vendor session row is already gone, so nothing is live.
+                continue
+
     @app.delete(
         f"{API_PREFIX}/runs/{{run_id}}",
         status_code=204,
@@ -10488,6 +10502,9 @@ def create_execution_kernel(
     )
     async def delete_mission(run_id: str) -> Response:
         run = await store.get(AgentRun, run_id)
+        await close_harness_sessions(
+            await store.validate_run_delete(run_id, expected_revision=run.revision)
+        )
         (await store.delete_run(run_id, expected_revision=run.revision))
         return Response(status_code=204)
 
@@ -13753,30 +13770,17 @@ def create_execution_kernel(
             raise revision_conflict(
                 ChatSession.entity_kind, chat.id, if_match, chat.revision
             )
-        if chat.backend == ChatBackend.HARNESS and chat.harness_session_id:
-            # Release the vendor process and its MCP gateway before the rows
-            # go; otherwise they stay alive until Core restarts. An active turn
-            # raises HarnessStateError, which surfaces as 409 like elsewhere.
-            # A mission continued from this chat keeps using the same vendor
-            # session, so one a run references is left open.
-            shared_with_run = await store.find_entity(
-                AgentRun, "harness_session_id", chat.harness_session_id
+        # A refused delete (active turn, running subagent, stale revision) keeps
+        # the conversation, so it must keep its live vendor session: check
+        # before anything is closed. One another chat or a mission still uses
+        # is not in this list and stays open.
+        await close_harness_sessions(
+            await store.validate_chat_session_delete(
+                session_id, expected_revision=if_match
             )
-            if shared_with_run is None:
-                # A refused delete (active turn, running subagent, stale
-                # revision) keeps the conversation, so it must keep its live
-                # vendor session: check before anything is closed.
-                (
-                    await store.validate_chat_session_delete(
-                        session_id, expected_revision=if_match
-                    )
-                )
-                try:
-                    await harness_runtime.close_session(chat.harness_session_id)
-                except NotFoundError:
-                    # diagnostic-expected: the vendor session row is already gone, so nothing is live.
-                    pass
+        )
         (await store.delete_chat_session(session_id, expected_revision=if_match))
+        linked_memory_curator.chat_deleted(chat.engagement_id)
         return Response(status_code=204)
 
     @app.get(

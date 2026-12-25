@@ -400,6 +400,12 @@ class LinkedMemoryCurator:
             return
         self.wake(project_id)
 
+    def chat_deleted(self, project_id: str) -> None:
+        """Drop cached cards, which may quote the deleted chat."""
+
+        if self._cards.pop(project_id, None) is not None:
+            self.wake(project_id)
+
     async def _refresh_cards(self, project_id: str) -> None:
         """Rebuild the project's in-memory card index (background I/O only)."""
 

@@ -714,8 +714,10 @@ feature without affecting any other data.
 
 ### Retention and deletion
 
-- **Deleting a chat** deletes cards whose only sources were in that chat.
-  Archiving keeps them.
+- **Deleting a chat** deletes cards whose only sources were in that chat or
+  its subagents' chats, with their links and the deleted goals' runs. A card
+  with another source stays and loses only the deleted chats' quotes.
+  Archiving keeps everything.
 - **Deleting a project** deletes its project-scoped cards, sources and links.
   For global cards, it removes that project's sources and retracts any card
   left without one.
