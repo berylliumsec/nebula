@@ -904,9 +904,7 @@ class ButlerMonitorService:
                     message.id,
                 )
                 return True
-            except ConflictError:
-                # diagnostic-expected: another sender or the operator changed
-                # the queue first; queue this turn on its new revision.
+            except ConflictError:  # diagnostic-expected: the queue changed first; use its new revision
                 if attempt == 4:
                     raise
                 session = await self.store.get(ChatSession, session.id)
