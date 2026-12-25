@@ -29,6 +29,7 @@ const api = {
   listMcpServers: vi.fn().mockResolvedValue([]),
   listHarnessSessions: vi.fn().mockResolvedValue([]),
   getAutomationRuntime: vi.fn().mockResolvedValue({ configured: true, ready: true, detail: "Pinned automation runtime ready" }),
+  setHarnessToolResultSharing: vi.fn(),
 };
 
 let engagementId = "engagement-1";
@@ -256,5 +257,76 @@ describe("NewMissionButton", () => {
     await waitFor(() => expect(dialog.getByRole("button", { name: "Automate task" })).toBeEnabled());
     await user.click(dialog.getByRole("button", { name: "Automate task" }));
     await waitFor(() => expect(startMission).toHaveBeenLastCalledWith(expect.objectContaining({ model: "gpt-5.6-sol", harnessReasoningEffort: "high" })));
+  });
+
+  const listedProvider = (id: string, models: string[], defaultModel: string, verified: string[]) => ({
+    id, name: id, enabled: true, state: "healthy", models, defaultModel, modelAllowlist: [], kind: "local", privacy: "local_only", permitsSensitiveData: true,
+    capabilityVerifications: Object.fromEntries(verified.map((model) => [model, { model, status: "verified" }])),
+  });
+
+  it("frees the dialog when the operator picks a verified model during another model's check", async () => {
+    const user = userEvent.setup();
+    let finish!: () => void;
+    api.listHarnesses.mockResolvedValueOnce([]);
+    reverifyProvider.mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
+    providers = [listedProvider("local-a", ["unverified", "verified"], "unverified", ["verified"])];
+    const { dialog } = await openDialog(user);
+    await waitFor(() => expect(reverifyProvider).toHaveBeenCalledWith("local-a", "unverified"));
+    expect(dialog.getByRole("button", { name: "Cancel" })).toBeDisabled();
+    await user.click(dialog.getByText("Advanced"));
+    await user.selectOptions(dialog.getByLabelText("Model"), "verified");
+    expect(dialog.getByRole("button", { name: "Cancel" })).toBeEnabled();
+    await user.selectOptions(dialog.getByLabelText("Model"), "unverified");
+    expect(dialog.getByRole("button", { name: "Cancel" })).toBeDisabled();
+    await act(async () => finish());
+    expect(dialog.getByRole("button", { name: "Cancel" })).toBeEnabled();
+  });
+
+  it("starts a chosen provider on its saved default model", async () => {
+    const user = userEvent.setup();
+    api.listHarnesses.mockResolvedValueOnce([]);
+    providers = [listedProvider("local-a", ["a"], "a", ["a"]), listedProvider("local-b", ["first", "saved"], "saved", ["first", "saved"])];
+    const { dialog } = await openDialog(user);
+    await user.click(dialog.getByText("Advanced"));
+    await user.selectOptions(dialog.getByLabelText("Provider"), "local-b");
+    expect(dialog.getByLabelText("Model")).toHaveValue("saved");
+  });
+
+  it("does not check a harness's model on an unrelated provider", async () => {
+    const user = userEvent.setup();
+    reverifyProvider.mockClear();
+    providers = [listedProvider("local-a", ["a"], "a", ["a"])];
+    const { dialog } = await openDialog(user);
+    await user.click(dialog.getByText("Advanced"));
+    await waitFor(() => expect(dialog.getByLabelText("Model")).toHaveValue("gpt-5.6-sol"));
+    await waitFor(() => expect(dialog.getByRole("button", { name: "Cancel" })).toBeEnabled());
+    expect(reverifyProvider).not.toHaveBeenCalled();
+  });
+
+  it("keeps the chosen harness model and effort after Always allow, for a retry", async () => {
+    const user = userEvent.setup();
+    const efforts = [{ id: "low", label: "Low" }, { id: "high", label: "High" }];
+    const remote = {
+      ...harness, localOnly: false, defaultModel: "gpt-5.6-sol", models: ["gpt-5.6-sol", "other"], revision: 1,
+      modelOptions: [...harness.modelOptions, { model: "other", reasoningEfforts: efforts, defaultReasoningEffort: "low", serviceTiers: [] }],
+    };
+    api.listHarnesses.mockResolvedValueOnce([remote]);
+    api.listMcpServers.mockResolvedValue([mcpServer]);
+    // Core returns the whole profile again, as new objects.
+    api.setHarnessToolResultSharing.mockResolvedValueOnce({ ...structuredClone(remote), autoShareToolResults: true });
+    startMission.mockRejectedValueOnce(new Error("Core busy"));
+    const { dialog } = await openDialog(user);
+    await user.click(dialog.getByText("Advanced"));
+    await user.selectOptions(dialog.getByLabelText("Model"), "other");
+    await user.selectOptions(dialog.getByLabelText("Mission harness effort"), "high");
+    await user.click(dialog.getByRole("checkbox", { name: /Recon tools/ }));
+    await user.type(dialog.getByLabelText("Mission name"), "Review");
+    await user.type(dialog.getByLabelText("Objective"), "Check it");
+    await user.click(dialog.getByRole("button", { name: "Automate task" }));
+    await user.click(await screen.findByRole("checkbox", { name: /Always allow/ }));
+    await user.click(screen.getByRole("button", { name: "Allow this mission" }));
+    await dialog.findByText("Core busy");
+    expect(dialog.getByLabelText("Model")).toHaveValue("other");
+    expect(dialog.getByLabelText("Mission harness effort")).toHaveValue("high");
   });
 });

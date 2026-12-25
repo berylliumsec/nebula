@@ -1,6 +1,6 @@
 import {act, render, screen, waitFor} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import {describe, expect, it, vi} from "vitest";
+import {beforeEach, describe, expect, it, vi} from "vitest";
 import type {ApiClient} from "../api/client";
 import {BUTLER_NIGHT_MODE_CHANGED_EVENT, deviceTimeZone, type ButlerNightMode} from "../api/butlerNightMode";
 import {ButlerNightModeSettings} from "./ButlerNightModeSettings";
@@ -91,6 +91,33 @@ describe("ButlerNightModeSettings unsaved edits", () => {
 });
 
 describe("ButlerNightToggle", () => {
+  const onError = vi.fn();
+  beforeEach(() => onError.mockClear());
+
+  it("goes back to awake and reports why when Core never got the change", async () => {
+    const user = userEvent.setup();
+    const request = vi.fn().mockResolvedValueOnce(awake).mockRejectedValue(new Error("Failed to fetch"));
+    render(<ButlerNightToggle api={{request} as unknown as ApiClient} onError={onError} />);
+    await user.click(await screen.findByRole("button", {name: "Go to sleep"}));
+    expect(await screen.findByRole("button", {name: "Go to sleep"})).toHaveAttribute("aria-pressed", "false");
+    await waitFor(() => expect(onError).toHaveBeenLastCalledWith(expect.stringContaining("Going to sleep was not saved. Try again. Failed to fetch")));
+    expect(screen.getByRole("button")).toBeEnabled();
+  });
+
+  it("clears the failure when Core did apply a change whose answer was lost", async () => {
+    const user = userEvent.setup();
+    let applied = false;
+    const request = vi.fn(async (path: string) => {
+      if (path.endsWith("toggle")) { applied = true; throw new Error("Connection lost"); }
+      return applied ? asleep : awake;
+    });
+    render(<ButlerNightToggle api={{request} as unknown as ApiClient} onError={onError} />);
+    await user.click(await screen.findByRole("button", {name: "Go to sleep"}));
+    await waitFor(() => expect(onError).toHaveBeenCalledTimes(3));
+    expect(onError).toHaveBeenLastCalledWith(undefined);
+    expect(screen.getByRole("button", {name: /Asleep until/})).toHaveAttribute("aria-pressed", "true");
+  });
+
   it("saves this device's time zone before the first sleep", async () => {
     const user = userEvent.setup();
     const zone = vi.spyOn(Intl.DateTimeFormat.prototype, "resolvedOptions").mockReturnValue({timeZone: "America/New_York"} as Intl.ResolvedDateTimeFormatOptions);
@@ -98,7 +125,7 @@ describe("ButlerNightToggle", () => {
       expect(deviceTimeZone()).toBe("America/New_York");
       const fresh = {...awake, schedule_enabled: false, revision: 0};
       const request = vi.fn(async (_path: string, init?: {method?: string; body?: string}) => init?.method === "POST" ? asleep : fresh);
-      render(<ButlerNightToggle api={{request} as unknown as ApiClient} />);
+      render(<ButlerNightToggle api={{request} as unknown as ApiClient} onError={onError} />);
       await user.click(await screen.findByRole("button", {name: "Go to sleep"}));
       await screen.findByRole("button", {name: /Asleep until/});
       const writes = request.mock.calls.filter(([, init]) => init?.method);
@@ -110,7 +137,7 @@ describe("ButlerNightToggle", () => {
   it("shows sleep state and wakes in one tap", async () => {
     const user = userEvent.setup();
     const request = vi.fn().mockResolvedValueOnce(asleep).mockResolvedValueOnce(awake).mockResolvedValue(awake);
-    render(<ButlerNightToggle api={{request} as unknown as ApiClient} />);
+    render(<ButlerNightToggle api={{request} as unknown as ApiClient} onError={onError} />);
     const button = await screen.findByRole("button", {name: /Asleep until .*Wake up/});
     expect(button).toHaveAttribute("aria-pressed", "true");
     await user.click(button);
@@ -120,7 +147,7 @@ describe("ButlerNightToggle", () => {
 
   it("refreshes when Butler or Settings change night mode", async () => {
     const request = vi.fn().mockResolvedValueOnce(awake).mockResolvedValue(asleep);
-    render(<ButlerNightToggle api={{request} as unknown as ApiClient} />);
+    render(<ButlerNightToggle api={{request} as unknown as ApiClient} onError={onError} />);
     await screen.findByRole("button", {name: "Go to sleep"});
     act(() => window.dispatchEvent(new Event(BUTLER_NIGHT_MODE_CHANGED_EVENT)));
     expect(await screen.findByRole("button", {name: /Asleep until/})).toBeVisible();

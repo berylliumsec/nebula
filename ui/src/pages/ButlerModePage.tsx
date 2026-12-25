@@ -157,6 +157,7 @@ export function ButlerModePage() {
   const bridge = useButlerPanelBridge();
   const drafts = useOptionalWorkbenchDrafts();
   const butlerDrafts = drafts?.butlerDrafts ?? [];
+  const [nightError, setNightError] = useState<string>();
   // The excerpt whose note is being written in the composer.
   const [noteEdit, setNoteEdit] = useState<{ index: number; text: string }>();
   // Annotations stay folded above the composer until opened; the next set starts folded again.
@@ -2397,11 +2398,12 @@ export function ButlerModePage() {
         <span><i className={styles.dot} data-state="working" aria-hidden="true" />{states.working} working</span>
         {states.failed > 0 && <span><i className={styles.dot} data-state="failed" aria-hidden="true" />{states.failed} failed</span>}
       </div>}
-      {api && <ButlerNightToggle api={api} compact={compact} className={styles.nightToggle} />}
+      {api && <ButlerNightToggle api={api} compact={compact} className={styles.nightToggle} onError={setNightError} />}
       {!compact && !nativeShell && <Link className={styles.projectsLink} to="/projects" title="Every project's stages and work"><Columns3 size={15} aria-hidden="true" />All projects</Link>}
       {bridge && <button type="button" className={styles.iconButton} aria-label="Start Butler Voice" title="Start Butler Voice" disabled={!bridge.voiceAvailable} onClick={bridge.startVoice}><MicrophoneIcon size={17} /></button>}
       {!nativeShell && <button type="button" className={styles.iconButton} aria-label="Exit Butler mode" title="Exit Butler mode (Esc)" onClick={exit}><X size={17} aria-hidden="true" /></button>}
     </header>
+    {nightError && <div className={styles.error} role="alert"><span>{nightError}</span><button type="button" className="button quiet" onClick={() => setNightError(undefined)}>Dismiss</button></div>}
     {/* Butler mode covers the app's own connection banner, so it offers the retry itself. */}
     {coreState === "offline" && <div className={styles.error} role="alert"><span>Core is unavailable. Butler mode reconnects and reads the board again when Core answers.</span><button type="button" className="button quiet" onClick={reconnect}>Retry connection</button></div>}
     {compact ? <>

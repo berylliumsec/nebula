@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { ListTodo, Play, Plus, RotateCcw, ShieldCheck, Square, Trash2, Wrench, X } from "lucide-react";
 import { providerModelVerification } from "../api/providerCapabilities";
 import { rememberToolSharing, sharesToolResultsAlways, type ToolSharingRuntime } from "../api/toolSharingConsent";
-import { defaultModelRuntime } from "../api/runtimeDefaults";
+import { defaultModelRuntime, providerDefaultModel } from "../api/runtimeDefaults";
 import type { HarnessProfile, HarnessSessionSummary, McpServerProfile } from "../api/types";
 import { useWorkspace, useWorkspaceMissions } from "../state/WorkspaceContext";
 import { ModalSurface, useConfirmation } from "./DialogSystem";
@@ -64,9 +64,12 @@ export function NewMissionButton({ className = "button primary", children, showS
   const [validationError, setValidationError] = useState<string>();
   const [toolPreparation, setToolPreparation] = useState<"idle" | "preparing" | "ready" | "unavailable">("idle");
   const [toolPreparationDetail, setToolPreparationDetail] = useState<string>();
-  const [toolVerificationBusy, setToolVerificationBusy] = useState(false);
+  const [checkingModels, setCheckingModels] = useState<string[]>([]);
   const attemptedToolVerificationRef = useRef(new Set<string>());
   const runtimeDefaultAppliedRef = useRef(false);
+  // The harness, and the harness model, whose defaults the form already took.
+  const harnessDefaultsRef = useRef("");
+  const harnessModelDefaultsRef = useRef("");
   const selectedHarness = harnesses.find((item) => item.id === harnessId);
   // Standing tool-sharing consent lives on the runtime profile; mirror the saved
   // answer locally so the next mission stops asking too.
@@ -94,7 +97,7 @@ export function NewMissionButton({ className = "button primary", children, showS
       (item) => item.state === "healthy" || item.state === "unchecked",
     );
     setProviderId(next?.id ?? "");
-    if (runtimeKind === "native") setModel(next?.models[0] ?? "");
+    if (runtimeKind === "native") setModel(providerDefaultModel(next));
   }, [availableProviders, providerId, runtimeKind]);
 
   useEffect(() => {
@@ -134,11 +137,17 @@ export function NewMissionButton({ className = "button primary", children, showS
   }, [availableProviders, harnesses, harnessesLoaded]);
 
   useEffect(() => {
-    if (runtimeKind !== "harness") return;
+    if (runtimeKind !== "harness") {
+      harnessDefaultsRef.current = "";
+      return;
+    }
     const attached = harnessSessions.find((item) => item.id === harnessSessionId);
     const harness = harnesses.find((item) => item.id === (attached?.harnessProfileId ?? harnessId));
     if (attached) setHarnessId(attached.harnessProfileId);
     const nextModel = attached?.model ?? (harness?.defaultModel?.trim() || harness?.models[0] || "");
+    // A re-read profile (after "Always allow", say) keeps the operator's model and options.
+    if (!attached && harness && harnessDefaultsRef.current === harness.id && [nextModel, ...harness.models].includes(model)) return;
+    harnessDefaultsRef.current = attached ? "" : harness?.id ?? "";
     setModel(nextModel);
     const options = harness?.modelOptions?.find((item) => item.model === nextModel);
     setHarnessReasoningEffort(attached?.reasoningEffort ?? options?.defaultReasoningEffort ?? "");
@@ -146,10 +155,16 @@ export function NewMissionButton({ className = "button primary", children, showS
   }, [harnessId, harnessSessionId, harnessSessions, harnesses, runtimeKind]);
 
   useEffect(() => {
-    if (runtimeKind !== "harness" || harnessSessionId) return;
+    if (runtimeKind !== "harness" || harnessSessionId) {
+      harnessModelDefaultsRef.current = "";
+      return;
+    }
+    const key = selectedModelOptions ? `${harnessId}:${selectedModelOptions.model}` : "";
+    if (key && harnessModelDefaultsRef.current === key) return;
+    harnessModelDefaultsRef.current = key;
     setHarnessReasoningEffort(selectedModelOptions?.defaultReasoningEffort ?? "");
     setHarnessServiceTier(selectedModelOptions?.defaultServiceTier ?? "");
-  }, [harnessSessionId, runtimeKind, selectedModelOptions]);
+  }, [harnessId, harnessSessionId, runtimeKind, selectedModelOptions]);
 
   useEffect(() => {
     let active = true;
@@ -180,6 +195,9 @@ export function NewMissionButton({ className = "button primary", children, showS
 
   const verification = providerModelVerification(provider, model);
   const providerSupportsTools = verification?.status === "verified";
+  // Only a native mission runs on this provider, and only the shown model's check holds the dialog.
+  const verificationKey = runtimeKind === "native" && provider && model.trim() ? `${provider.id}:${model.trim()}` : "";
+  const toolVerificationBusy = checkingModels.includes(verificationKey);
   const automaticTools = useMemo(() => runtimeReady && (runtimeKind === "harness" || providerSupportsTools)
     ? ["run_command", "process_io"]
     : [], [providerSupportsTools, runtimeKind, runtimeReady]);
@@ -203,22 +221,19 @@ export function NewMissionButton({ className = "button primary", children, showS
         : undefined;
 
   useEffect(() => {
-    if (!open || coreState !== "online" || previewMode || !provider || !model.trim() || verification) return;
-    const key = `${provider.id}:${model.trim()}`;
-    if (attemptedToolVerificationRef.current.has(key)) return;
-    attemptedToolVerificationRef.current.add(key);
-    let active = true;
-    setToolVerificationBusy(true);
+    if (!open || coreState !== "online" || previewMode || !provider || !verificationKey || verification) return;
+    if (attemptedToolVerificationRef.current.has(verificationKey)) return;
+    attemptedToolVerificationRef.current.add(verificationKey);
+    setCheckingModels((current) => [...current, verificationKey]);
     void reverifyProvider(provider.id, model)
       .catch((caughtError) => { void logCaughtDiagnostic("interface.mission_controls.caught_failure_03", "A handled interface operation failed.", caughtError, "mission_controls"); return undefined; })
-      .finally(() => { if (active) setToolVerificationBusy(false); });
-    return () => { active = false; };
-  }, [coreState, model, open, previewMode, provider, reverifyProvider, verification]);
+      .finally(() => setCheckingModels((current) => current.filter((key) => key !== verificationKey)));
+  }, [coreState, model, open, previewMode, provider, reverifyProvider, verification, verificationKey]);
 
   const selectProvider = (id: string) => {
     const next = availableProviders.find((item) => item.id === id);
     setProviderId(id);
-    setModel(next?.models[0] ?? "");
+    setModel(providerDefaultModel(next));
   };
 
   const openMission = () => {

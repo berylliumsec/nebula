@@ -885,7 +885,8 @@ leave operator-only decisions pending and collect questions for one morning
 summary, plus the operator's optional night instructions. The operator sets a
 nightly window (start, end, IANA time zone), or uses Go to sleep now (asleep
 until the next end time) and I'm awake (inside the window, awake until it
-ends); the moon button in Butler mode's header does the same in one tap.
+ends); the moon button in Butler mode's header does the same in one tap, and
+returns to Core's last reported state with the reason when Core did not save it.
 Saving a new end time or time zone also moves a manual sleep or wake that is
 still running; a new end that has already passed ends it. The first sleep from
 either place saves this device's time zone. With

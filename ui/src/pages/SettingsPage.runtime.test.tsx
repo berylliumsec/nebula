@@ -161,7 +161,9 @@ function projectApi() {
   return {
     setupStatus: vi.fn(), cancelSetupImage: vi.fn().mockResolvedValue(undefined), retrySetupImage: vi.fn().mockResolvedValue(undefined),
     discoverLocalProviders: vi.fn().mockResolvedValue([]), getSkillCatalog: vi.fn().mockResolvedValue({projectRoot: "", managedRoot: ""}),
-    listSkills: vi.fn().mockResolvedValue([]),
+    listSkills: vi.fn().mockResolvedValue([]), listReportTemplates: vi.fn().mockResolvedValue([]),
+    // Sections this file does not test stay loading.
+    request: vi.fn(() => new Promise(() => undefined)),
   };
 }
 
