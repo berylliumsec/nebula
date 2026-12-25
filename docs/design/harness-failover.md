@@ -69,7 +69,9 @@ other Claude profile exists, nothing is recorded.
 
 The switch is `update_chat_assistant_config`, the same writer as the
 Assistant settings PATCH. It keeps the MCP selection. The new harness session
-receives the conversation through the ordinary harness handoff context.
+receives the conversation through the ordinary harness handoff context. The
+handoff stays pending until the vendor accepts a prompt that carries it, so a
+first turn that cannot start does not lose it.
 
 Core then starts one continuation turn. It is an instruction to continue from
 the saved conversation, never a resend of the failed prompt:

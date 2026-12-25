@@ -14,7 +14,7 @@ from .stored_entities import decode_stored
 from .chat_turn_headers import session_turn_headers
 from .database import EntityRow
 from .diagnostics import create_diagnostic_task
-from .domain import ChatBackend, ChatSession, ProviderProfile
+from .domain import ChatBackend, ChatMessage, ChatSession, ProviderProfile
 from .storage import ConflictError, NotFoundError, has_running_subagent_descendant
 
 if TYPE_CHECKING:
@@ -446,6 +446,19 @@ class RuntimeSwitchService:
                     metadata["harness_runtime_options"] = harness_session.metadata[
                         "runtime_options"
                     ]
+                    # The new vendor session knows none of this conversation; its
+                    # first accepted prompt carries it. An empty chat has none.
+                    metadata["harness_context_handoff_pending"] = (
+                        await transaction.session.scalar(
+                            select(EntityRow.id)
+                            .where(
+                                EntityRow.kind == ChatMessage.entity_kind,
+                                EntityRow.chat_session_id == session.id,
+                            )
+                            .limit(1)
+                        )
+                        is not None
+                    )
                 changes = {**binding, "metadata": metadata}
             saved = await transaction.update(
                 ChatSession, session.id, changes, expected_revision=expected_revision

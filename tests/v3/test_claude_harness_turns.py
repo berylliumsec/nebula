@@ -25,6 +25,7 @@ import pytest
 from nebula.v3.credentials import CredentialStore
 from nebula.v3.domain import (
     ChatMessage,
+    ChatSession,
     ChatTurn,
     Engagement,
     HarnessKind,
@@ -329,6 +330,7 @@ class ScriptedAdapter(HarnessAdapter):
     def __init__(self, clis: Callable[[], ScriptedCli]) -> None:
         self.clis = clis
         self.opened: list[ScriptedCli] = []
+        self.resumed: list[str | None] = []
 
     async def probe(self, profile: Any, credential_store: Any) -> HarnessHealth:
         raise NotImplementedError
@@ -336,6 +338,7 @@ class ScriptedAdapter(HarnessAdapter):
     async def open(self, request: AdapterOpenRequest) -> HarnessConnection:
         cli = self.clis()
         self.opened.append(cli)
+        self.resumed.append(request.session.external_session_id)
         return await _connection(cli, request.workspace)
 
 
@@ -949,3 +952,45 @@ async def test_failed_turn_whose_interrupt_fails_discards_the_connection(
 
 
 pytestmark = pytest.mark.anyio
+
+
+async def _edited_chat(tmp_path: Path, *scripts: list[list[Any]]) -> Chat:
+    """A chat with one answered turn, then an edit that needs a fresh session."""
+
+    clis = iter([ScriptedCli([answer("blue-7")]), *map(ScriptedCli, scripts)])
+    chat = await Chat.create(tmp_path, lambda: next(clis))
+    await chat.send("Which host?")
+    assert chat.chat_id is not None
+    saved = await chat.store.get(ChatSession, chat.chat_id)
+    await chat.service.rewind_chat_session(saved)
+    chat.harness_session_id = None
+    return chat
+
+
+async def test_claude_handoff_is_delivered_once_the_cli_names_its_session(
+    tmp_path: Path,
+) -> None:
+    # The CLI dies before it answers anything: nothing can be resumed, so the
+    # replacement needs the conversation again. The next one dies mid-answer
+    # and is resumed instead.
+    chat = await _edited_chat(
+        tmp_path,
+        [[("EXIT", 1)]],
+        [[*stream_text("partial"), ("EXIT", 1)]],
+        [answer("done")],
+    )
+    for prompt in ("one", "two", "three"):
+        await chat.send(prompt)
+    prompts = [cli.prompts[0] for cli in chat.adapter.opened[1:]]
+    assert ["user: Which host?" in prompt for prompt in prompts] == [True, True, False]
+    assert chat.adapter.resumed[1:] == [None, None, SESSION]
+
+
+async def test_command_nebula_answers_itself_keeps_the_handoff(tmp_path: Path) -> None:
+    chat = await _edited_chat(tmp_path, [answer("one"), answer("two")])
+    await chat.send("/usage")
+    await chat.send("next")
+    await chat.send("last")
+    first, second = chat.adapter.opened[1].prompts
+    assert "user: Which host?" in first
+    assert "Nebula conversation handoff" not in second

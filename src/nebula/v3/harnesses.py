@@ -6090,6 +6090,10 @@ class ClaudeAgentSdkConnection(HarnessConnection):
                         self._vendor_turn_open = False
                         break
                     guidance_deadline = None
+                if self.external_session_id is None:
+                    # Known from the first message, not only the result: a
+                    # turn that dies midway can still resume its transcript.
+                    self._learn_session(message)
                 class_name = type(message).__name__
                 if class_name == "StreamEvent":
                     event = getattr(message, "event", None)
@@ -6775,6 +6779,8 @@ class ClaudeAgentSdkConnection(HarnessConnection):
 
     def _learn_session(self, message: Any) -> None:
         session_id = getattr(message, "session_id", None)
+        if session_id is None and type(message).__name__ == "SystemMessage":
+            session_id = (getattr(message, "data", None) or {}).get("session_id")
         if isinstance(session_id, str) and session_id:
             self.external_session_id = session_id
 
@@ -7988,6 +7994,7 @@ async def _run_harness_command(
         type="started",
         vendor=vendor,
         external_session_id=connection.external_session_id,
+        payload={"local_command": True},
     )
     if name == "/help":
         reply = "Commands for this harness session:\n\n" + "\n\n".join(
@@ -12157,22 +12164,11 @@ class HarnessRuntimeService:
             )
         previous_session_id = chat.harness_session_id
         replacement = await self.fork_session(previous_session_id, reason=reason)
-        chat = await self._rebind_chat_session(
+        return await self._rebind_chat_session(
             chat,
             replacement,
             previous_session_id=previous_session_id,
             reason=reason,
-        )
-        return await self.store.update(
-            ChatSession,
-            chat.id,
-            {
-                "metadata": {
-                    **chat.metadata,
-                    "harness_context_handoff_pending": True,
-                }
-            },
-            expected_revision=chat.revision,
         )
 
     async def _rebind_chat_session(
@@ -12222,6 +12218,10 @@ class HarnessRuntimeService:
                     "harness_runtime_options": session.metadata.get(
                         "runtime_options", {}
                     ),
+                    # The new session starts with an empty vendor transcript.
+                    # Every prompt carries the saved conversation until the
+                    # vendor accepts one (_mark_prompt_context_delivered).
+                    "harness_context_handoff_pending": True,
                 },
             }
 
@@ -12396,6 +12396,17 @@ class HarnessRuntimeService:
             + history
         )
 
+    @staticmethod
+    def _prompt_with_handoff(turn: HarnessTurn, handoff: str) -> str:
+        """Add the saved conversation to a prepared prompt that lacks it."""
+
+        if turn.metadata.get("context_handoff") is True:
+            return turn.prompt
+        user_prompt = turn.metadata.get("user_prompt")
+        if isinstance(user_prompt, str) and turn.prompt.startswith(user_prompt):
+            return user_prompt + handoff + turn.prompt[len(user_prompt) :]
+        return turn.prompt + handoff
+
     async def _replace_missing_vendor_session(
         self,
         turn: HarnessTurn,
@@ -12449,20 +12460,15 @@ class HarnessRuntimeService:
                 reason=reason,
             )
         )
-        user_prompt = turn.metadata.get("user_prompt")
-        prompt = (
-            user_prompt + handoff + turn.prompt[len(user_prompt) :]
-            if isinstance(user_prompt, str) and turn.prompt.startswith(user_prompt)
-            else turn.prompt + handoff
-        )
         turn = await self.store.update(
             HarnessTurn,
             turn.id,
             {
                 "harness_session_id": replacement.id,
-                "prompt": prompt,
+                "prompt": self._prompt_with_handoff(turn, handoff),
                 "metadata": {
                     **turn.metadata,
+                    "context_handoff": True,
                     "forked_from_session_id": session.id,
                     "session_rollover_reason": reason,
                 },
@@ -13454,30 +13460,12 @@ class HarnessRuntimeService:
         forked_from_session_id = settings_previous_session_id
         session_rollover_reason = settings_rollover_reason if settings_handoff else None
         handoff_context = settings_handoff
-        if chat.metadata.get("harness_context_handoff_pending") is True:
-            handoff_context = await self._chat_handoff_context(chat)
-
-            def consume_handoff(latest: ChatSession) -> dict[str, Any]:
-                # Another send that consumed the handoff first owns it; this
-                # one must not carry the same context a second time.
-                if latest.metadata.get("harness_context_handoff_pending") is not True:
-                    raise ConflictError(
-                        "conversation changed while this message was prepared; send it again"
-                    )
-                return {
-                    "metadata": {
-                        **latest.metadata,
-                        "harness_context_handoff_pending": False,
-                        "harness_context_handoff_applied": True,
-                        "harness_context_handoff_provenance": {
-                            "parent_session_id": latest.parent_session_id,
-                            "through_message_id": latest.forked_from_message_id,
-                        },
-                    }
-                }
-
-            chat = await revise_latest(
-                self.store, ChatSession, chat.id, consume_handoff
+        if (
+            chat.metadata.get("harness_context_handoff_pending") is True
+            and not handoff_context
+        ):
+            handoff_context = await self._chat_handoff_context(
+                chat, reason="the harness session changed"
             )
         current_execution_mode = await self._project_execution_mode(
             session.engagement_id
@@ -13838,6 +13826,7 @@ class HarnessRuntimeService:
                 "The current message and standing instructions exceed the harness input limit."
             )
         standing_instructions = instruction_snapshot(standing_context)
+        carries_handoff = chat.metadata.get("harness_context_handoff_pending") is True
         chat_turn = ChatTurn(
             id=str(uuid4()),
             engagement_id=engagement_id,
@@ -13930,6 +13919,7 @@ class HarnessRuntimeService:
                     if session_rollover_reason
                     else {}
                 ),
+                "context_handoff": carries_handoff,
                 "knowledge_access": knowledge_access,
                 "cloud_knowledge_confirmed": allow_cloud_knowledge,
                 "provider_subagent": subagent_setting,
@@ -14021,6 +14011,17 @@ class HarnessRuntimeService:
                     chat.id, database=transaction.session
                 )
             )
+            if carries_handoff != (
+                (current_chat_row.payload.get("metadata") or {}).get(
+                    "harness_context_handoff_pending"
+                )
+                is True
+            ):
+                # Another send delivered the saved conversation meanwhile;
+                # this one must not carry the same context a second time.
+                raise ConflictError(
+                    "conversation changed while this message was prepared; send it again"
+                )
             if goal is not None:
                 current_goal = await self.store.get(ChatGoal, goal.id)
                 if (
@@ -14144,10 +14145,61 @@ class HarnessRuntimeService:
         ):  # diagnostic-expected: an unverified choice waits for a later turn
             return None
 
-    async def _mark_prompt_context_delivered(self, turn: HarnessTurn) -> None:
-        """The vendor accepted this turn's prompt: record the subagent reports
-        and messages and peer messages it carried as received. Idempotent."""
+    async def _deliver_prompt_context(
+        self, turn: HarnessTurn, connection: HarnessConnection
+    ) -> None:
+        """Mark an accepted prompt's context received without failing its turn.
 
+        The vendor session that holds it is saved first: a context marked
+        received by a session nothing can resume would be lost.
+        """
+
+        try:
+            await self._mark_instruction_channel(turn.harness_session_id, connection)
+            (await self._mark_prompt_context_delivered(turn))
+        except Exception as exc:
+            # Unmarked, it is offered again next turn: a repeat, never a loss.
+            record_caught_exception(
+                "harnesses",
+                "harnesses.prompt_context.mark_failed",
+                "The saved conversation or updates in a harness prompt could "
+                "not be marked received.",
+                exc,
+                stage="stream",
+                metadata={"entity_type": "harness_turn", "entity_id": turn.id},
+            )
+
+    async def _mark_prompt_context_delivered(self, turn: HarnessTurn) -> None:
+        """The vendor accepted this turn's prompt: record the saved conversation,
+        subagent reports and messages and peer messages it carried as received.
+        Idempotent."""
+
+        if turn.metadata.get("context_handoff") is True and turn.chat_session_id:
+
+            def handed_over(latest: ChatSession) -> dict[str, Any] | None:
+                if (
+                    latest.metadata.get("harness_context_handoff_pending") is not True
+                    # A later session still needs the conversation.
+                    or latest.harness_session_id != turn.harness_session_id
+                ):
+                    return None
+                return {
+                    "metadata": {
+                        **latest.metadata,
+                        "harness_context_handoff_pending": False,
+                        "harness_context_handoff_applied": True,
+                        "harness_context_handoff_provenance": {
+                            "parent_session_id": latest.parent_session_id,
+                            "through_message_id": latest.forked_from_message_id,
+                        },
+                    }
+                }
+
+            (
+                await revise_latest(
+                    self.store, ChatSession, turn.chat_session_id, handed_over
+                )
+            )
         report_ids = turn.metadata.get("subagent_reports_delivered") or []
         message_ids = turn.metadata.get("subagent_messages_delivered") or []
         agent_ids = turn.metadata.get("agent_messages_delivered") or []
@@ -15459,13 +15511,24 @@ class HarnessRuntimeService:
             session = await self._fork_session(
                 session, reason="parallel stream requested"
             )
+            handoff: dict[str, Any] = {}
+            if turn.chat_session_id:
+                handoff["prompt"] = self._prompt_with_handoff(
+                    turn,
+                    await self._chat_handoff_context(
+                        await self.store.get(ChatSession, turn.chat_session_id),
+                        before_turn_id=turn.id,
+                    ),
+                )
             turn = await self.store.update(
                 HarnessTurn,
                 turn.id,
                 {
                     "harness_session_id": session.id,
+                    **handoff,
                     "metadata": {
                         **turn.metadata,
+                        **({"context_handoff": True} if handoff else {}),
                         "forked_from_session_id": previous_session_id,
                     },
                 },
@@ -15801,6 +15864,9 @@ class HarnessRuntimeService:
             external_turn_id: str | None = None
             # Set once the vendor accepted the prompt (its started event).
             prompt_accepted = False
+            # A command Nebula answers itself never sends the prompt's context.
+            context_sent = False
+            context_delivered = False
             interrupted_reason: str | None = None
             terminal_error: str | None = None
             terminal_diagnostic: dict[str, Any] | None = None
@@ -15901,25 +15967,20 @@ class HarnessRuntimeService:
                     )
                     if event.external_turn_id:
                         external_turn_id = event.external_turn_id
-                    if not prompt_accepted and event.type in {"started", "completed"}:
+                    if event.type in {"started", "completed"}:
                         prompt_accepted = True
-                        try:
-                            (await self._mark_prompt_context_delivered(turn))
-                        except Exception as exc:
-                            # Unmarked, they are offered again next turn: a
-                            # repeat, never a loss.
-                            record_caught_exception(
-                                "harnesses",
-                                "harnesses.prompt_context.mark_failed",
-                                "Subagent or peer updates in a harness prompt "
-                                "could not be marked received.",
-                                exc,
-                                stage="stream",
-                                metadata={
-                                    "entity_type": "harness_turn",
-                                    "entity_id": turn.id,
-                                },
-                            )
+                        context_sent = context_sent or (
+                            command is None
+                            if event.type == "completed"
+                            else event.payload.get("local_command") is not True
+                        )
+                    if (
+                        context_sent
+                        and not context_delivered
+                        and connection.external_session_id
+                    ):
+                        context_delivered = True
+                        (await self._deliver_prompt_context(turn, connection))
                     if event.type == "message_delta" and event.delta:
                         remaining = MAX_NORMALIZED_TEXT - len(final_message)
                         if remaining > 0:
@@ -16309,6 +16370,13 @@ class HarnessRuntimeService:
                     )
                 )
             finally:
+                if (
+                    context_sent
+                    and not context_delivered
+                    and connection.external_session_id
+                ):
+                    # The vendor named its session only while the stop settled.
+                    (await self._deliver_prompt_context(turn, connection))
                 (
                     await self._account_terminal_chat_usage(
                         turn,
@@ -23431,6 +23499,7 @@ class HarnessRuntimeService:
             type="started",
             vendor=vendor,
             external_session_id=session.external_session_id,
+            payload={"local_command": True},
         )
         yield HarnessEvent(type="message_delta", vendor=vendor, delta=reply)
         yield HarnessEvent(type="completed", vendor=vendor, message=reply)

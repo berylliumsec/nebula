@@ -22,7 +22,11 @@ import uvicorn
 
 from nebula.v3.api import create_app
 from nebula.v3.chat import ChatService
-from nebula.v3.chat_assistant_config import chat_assistant_config
+from nebula.v3.chat_assistant_config import (
+    ChatAssistantConfigPatch,
+    chat_assistant_config,
+    update_chat_assistant_config,
+)
 from nebula.v3.chat_goals import ChatGoalService, GoalConversationCreate
 from nebula.v3.credentials import CredentialStore
 from nebula.v3.domain import (
@@ -50,6 +54,7 @@ from nebula.v3.harnesses import (
     HarnessTurnFailedError,
     _claude_turn_failure,
     _harness_goal_retryable_failure,
+    HarnessTransportError,
 )
 from nebula.v3.recovery_markers import GOAL_PROVIDER_RETRY
 from nebula.v3.storage import NebulaStore
@@ -267,6 +272,7 @@ async def test_codex_usage_limit_continues_on_claude_sonnet(tmp_path):
         assert model == CLAUDE_MODEL
         assert options.get("reasoning_effort") == "medium"
         assert "Codex (Codex fixture) stopped at a usage or rate limit" in prompt
+        assert "user: Map the attack surface." in prompt
         harness = await env.store.get(HarnessSession, session.harness_session_id)
         assert harness.metadata["provider_subagent"]["reasoning_effort"] == "low"
 
@@ -663,5 +669,119 @@ async def test_butler_check_chat_keeps_its_own_fallback(tmp_path):
         assert session.harness_profile_id == "claude"
         assert FAILOVER_KEY not in session.metadata
         assert len(env.adapters[HarnessKind.CLAUDE_AGENT_SDK].turns) == 1
+    finally:
+        await env.close()
+
+
+async def _say(env: Env, chat_id: str | None, profile_id: str, prompt: str):
+    model = CODEX_MODEL if profile_id == "codex" else CLAUDE_MODEL
+    chat, _owner, turn = await env.runtime.prepare_chat(
+        engagement_id="project",
+        profile_id=profile_id,
+        model=model,
+        prompt=prompt,
+        chat_session_id=chat_id,
+        harness_session_id=None,
+        mcp_server_ids=[],
+    )
+    await env.runtime.start_chat_turn(turn.id)
+    await env.settled()
+    return (
+        await env.store.get(ChatSession, chat.id),
+        await env.store.get(HarnessTurn, turn.id),
+    )
+
+
+async def _switch_to_claude(env: Env, chat: ChatSession) -> ChatSession:
+    return await update_chat_assistant_config(
+        env.store,
+        chat,
+        ChatAssistantConfigPatch(
+            backend="harness", profile_id="claude", model=CLAUDE_MODEL
+        ),
+        expected_revision=chat.revision,
+        workspace_resolver=lambda _: None,
+    )
+
+
+@pytest.mark.anyio
+async def test_settings_switch_hands_the_conversation_over_once(tmp_path):
+    env = await _env(tmp_path)
+    try:
+        chat, _ = await _say(env, None, "codex", "The staging host is blue-7.")
+        chat = await _switch_to_claude(env, chat)
+        assert chat.harness_profile_id == "claude"
+        await _say(env, chat.id, "claude", "Which host was it?")
+        await _say(env, chat.id, "claude", "And its port?")
+        first, second = [
+            turn[1] for turn in env.adapters[HarnessKind.CLAUDE_AGENT_SDK].turns
+        ]
+        assert first.count("user: The staging host is blue-7.") == 1
+        assert "Nebula conversation handoff" not in second
+    finally:
+        await env.close()
+
+
+@pytest.mark.anyio
+async def test_settings_switch_of_an_empty_chat_hands_nothing_over(tmp_path):
+    env = await _env(tmp_path)
+    try:
+        session = await env.runtime.create_session(
+            engagement_id="project",
+            profile_id="codex",
+            model=CODEX_MODEL,
+            mcp_server_ids=[],
+            tools_enabled=True,
+        )
+        chat = await env.store.create(
+            ChatSession(
+                engagement_id="project",
+                title="Empty",
+                backend=ChatBackend.HARNESS,
+                harness_profile_id="codex",
+                harness_session_id=session.id,
+                model=CODEX_MODEL,
+            )
+        )
+        chat = await _switch_to_claude(env, chat)
+        assert chat.metadata["harness_context_handoff_pending"] is False
+        await _say(env, chat.id, "claude", "Hello.")
+        [(_, prompt, _options)] = env.adapters[HarnessKind.CLAUDE_AGENT_SDK].turns
+        assert "Nebula conversation handoff" not in prompt
+    finally:
+        await env.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("change", ["switch", "edit"])
+async def test_handoff_survives_a_turn_that_never_connected(
+    tmp_path, monkeypatch, change
+):
+    env = await _env(tmp_path)
+    try:
+        chat, _ = await _say(env, None, "codex", "The staging host is blue-7.")
+        if change == "edit":
+            chat = await env.runtime.rewind_chat_session(chat)
+        target = "codex" if change == "edit" else "claude"
+        adapter = env.adapters[
+            HarnessKind.CODEX_APP_SERVER
+            if change == "edit"
+            else HarnessKind.CLAUDE_AGENT_SDK
+        ]
+
+        async def unavailable(_request):
+            raise HarnessTransportError("the vendor process did not start")
+
+        with monkeypatch.context() as patched:
+            patched.setattr(adapter, "open", unavailable)
+            chat, failed = await _say(env, chat.id, target, "Which host was it?")
+        assert failed.status.value == "interrupted"
+
+        delivered = len(adapter.turns)
+        await _say(env, chat.id, target, "Try again.")
+        await _say(env, chat.id, target, "And its port?")
+        first, second = [turn[1] for turn in adapter.turns[delivered:]]
+        assert first.count("user: The staging host is blue-7.") == 1
+        assert "Nebula conversation handoff" not in second
     finally:
         await env.close()
