@@ -1143,7 +1143,7 @@ async def test_selected_vpn_is_frozen_into_new_human_terminal_and_recovery(tmp_p
     await service.claim(created.session_id, created.websocket_ticket)
     await service.launch(created.session_id)
     assert runner.requests[0][0].network == SandboxNetwork.VPN
-    assert runner.vpn_configs == [admitted_config.rstrip()]
+    assert runner.vpn_configs == [admitted_config]
     assert service.uses_vpn_profile(profile.id) is True
     recovered = await service.recover(engagement.id)
     assert recovered.network == preview.network
