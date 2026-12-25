@@ -15,6 +15,9 @@ from nebula.v3.linked_memory_helper import (
     HelperUnavailable,
     handle,
 )
+from tests.v3.async_test_support import (
+    close_database_handles as close_database_handles,
+)
 from tests.v3.test_execution_scope import (
     anyio_backend as anyio_backend,
     execution as execution,

@@ -21,6 +21,9 @@ from nebula.v3.domain import (
 from nebula.v3.execution_scope import execution_context
 from nebula.v3.recovery_markers import PROJECT_RUNTIME_STOPPED
 from nebula.v3.storage import StoreTransaction
+from tests.v3.async_test_support import (
+    close_database_handles as close_database_handles,
+)
 from tests.v3.test_chat import _admitted_stream
 from tests.v3.test_chat_goals import setup_goal
 from tests.v3.test_execution_scope import (
