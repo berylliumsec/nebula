@@ -637,7 +637,7 @@ test("stabilization storage public source reaches dashboard chat and approved re
     await settings.getByRole("button", { name: "Add disabled source" }).click();
     const issued = settings.locator(".storage-issued");
     // The project's first write: Core starts its worker before answering.
-    await expect(issued.getByText("Save this token now")).toBeVisible({ timeout: COLD_PROJECT_START_MS });
+    await expect(issued.getByText(/Save the token for /)).toBeVisible({ timeout: COLD_PROJECT_START_MS });
     await expect(issued.getByLabel("Webhook URL")).toHaveValue(`${core.origin}/api/v1/storage/events`);
     const sourceToken = await issued.getByLabel("Source token").inputValue();
     const dashboard = await (await api.get("storage")).json() as { sources: Array<{ id: string }> };

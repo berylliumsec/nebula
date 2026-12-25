@@ -6,6 +6,8 @@ import { logCaughtDiagnostic } from "../diagnostics";
 import { useWorkspace } from "../state/WorkspaceContext";
 import "../storage.css";
 
+type IssuedToken = { token: string; webhook_url: string; source: StorageSource };
+
 export function StorageIntegrations() {
   const { api, engagements, providers, previewMode } = useWorkspace();
   const [sources, setSources] = useState<StorageSource[]>([]);
@@ -18,7 +20,7 @@ export function StorageIntegrations() {
   const [interval, setInterval] = useState(900);
   const [callbackUrl, setCallbackUrl] = useState("");
   const [callbackRef, setCallbackRef] = useState("");
-  const [issued, setIssued] = useState<{ token: string; webhook_url: string; source: StorageSource }>();
+  const [issued, setIssued] = useState<IssuedToken[]>([]);
   const [editing, setEditing] = useState<StorageSource>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -73,6 +75,10 @@ export function StorageIntegrations() {
   const chosenRuntime = runtimes.find((item) => item.key === runtime);
   const webhook = api ? new URL(`${api.baseUrl.replace(/\/$/, "")}/storage/events`, window.location.href).toString() : "";
 
+  // Core shows a token once, so each source keeps its own until it is dismissed.
+  const showToken = (next: IssuedToken) => setIssued((current) => [next, ...current.filter((item) => item.source.id !== next.source.id)]);
+  const dismissToken = (sourceId: string) => setIssued((current) => current.filter((item) => item.source.id !== sourceId));
+
   const save = async (event: FormEvent) => {
     event.preventDefault();
     if (!api || !chosenRuntime || !model || !projectId) return;
@@ -83,7 +89,9 @@ export function StorageIntegrations() {
       const result = await api.createStorageSource({ name, engagement_id: projectId, backend, profile_id, model,
         reporting_interval_seconds: interval, callback_url: callbackUrl.trim() || null,
         callback_credential_ref: callbackRef.trim() || null });
-      setIssued({ ...result, webhook_url: webhook }); if (nameRef.current) nameRef.current.value = ""; await refresh();
+      showToken({ ...result, webhook_url: webhook }); if (nameRef.current) nameRef.current.value = "";
+      // The callbacks sit in a closed section; the next source must not inherit them unseen.
+      setCallbackUrl(""); setCallbackRef(""); await refresh();
       setMessage(`${result.source.name} was added disabled. Save the token, configure the sender, then enable it.`);
     } catch (caught) {
       logCaughtDiagnostic("interface.storage.source_create_failed", "A storage source could not be created.", caught, "storage-settings");
@@ -125,7 +133,7 @@ export function StorageIntegrations() {
   const rotate = async (source: StorageSource) => {
     if (!api) return;
     setBusy(true); setError("");
-    try { const result = await api.rotateStorageSource(source); setIssued({ ...result, webhook_url: webhook }); await refresh();
+    try { const result = await api.rotateStorageSource(source); showToken({ ...result, webhook_url: webhook }); await refresh();
       setMessage(`Token rotated for ${source.name}. Update the sender before its next report.`); }
     catch (caught) {
       logCaughtDiagnostic("interface.storage.token_rotation_failed", "The storage source token could not be rotated.", caught, "storage-settings");
@@ -136,7 +144,7 @@ export function StorageIntegrations() {
   const revoke = async (source: StorageSource) => {
     if (!api || !window.confirm(`Revoke ${source.name}'s token and disable its reports?`)) return;
     setBusy(true); setError("");
-    try { await api.revokeStorageSource(source); await refresh(); setMessage(`${source.name} was revoked.`); }
+    try { await api.revokeStorageSource(source); dismissToken(source.id); await refresh(); setMessage(`${source.name} was revoked.`); }
     catch (caught) {
       logCaughtDiagnostic("interface.storage.source_revoke_failed", "The storage source could not be revoked.", caught, "storage-settings");
       setError(String(caught));
@@ -149,14 +157,18 @@ export function StorageIntegrations() {
     <p className="storage-note">Each source sends the <a href="https://github.com/berylliumsec/nebula/blob/main/docs/storage-integrations.md" target="_blank" rel="noreferrer">versioned storage format</a>. Reports and assistant alerts stay off until you enable the source.</p>
     {error && <p role="alert" className="storage-error">{error}</p>}
     {message && <p role="status">{message}</p>}
-    {issued && <div className="storage-issued panel" role="status"><strong>Save this token now · it is shown once</strong>
-      <label>Webhook URL<input id="storage-webhook-url" readOnly value={issued.webhook_url} onFocus={(event) => event.target.select()} /></label>
-      <button className="button quiet" type="button" onClick={() => void copy(issued.webhook_url, "storage-webhook-url")}><Copy size={15} /> Copy URL</button>
-      <label>Source token<input id="storage-source-token" readOnly data-nebula-sensitive value={issued.token} onFocus={(event) => event.target.select()} /></label>
-      <button className="button quiet" type="button" onClick={() => void copy(issued.token, "storage-source-token")}><Copy size={15} /> Copy token</button>
-      <p>Send a test report to <code>/api/v1/storage/test</code> before enabling live delivery. This validates the token and JSON without creating a device.</p>
-      <button className="button secondary" type="button" onClick={() => setIssued(undefined)}>Done</button>
-    </div>}
+    {issued.map(({ source, token, webhook_url }) => {
+      const urlId = `storage-webhook-url-${source.id}`;
+      const tokenId = `storage-source-token-${source.id}`;
+      return <div className="storage-issued panel" role="status" aria-label={`Token for ${source.name}`} key={source.id}><strong>Save the token for {source.name} now · it is shown once</strong>
+        <label>Webhook URL<input id={urlId} readOnly value={webhook_url} onFocus={(event) => event.target.select()} /></label>
+        <button className="button quiet" type="button" onClick={() => void copy(webhook_url, urlId)}><Copy size={15} /> Copy URL</button>
+        <label>Source token<input id={tokenId} readOnly data-nebula-sensitive value={token} onFocus={(event) => event.target.select()} /></label>
+        <button className="button quiet" type="button" onClick={() => void copy(token, tokenId)}><Copy size={15} /> Copy token</button>
+        <p>Send a test report to <code>/api/v1/storage/test</code> before enabling live delivery. This validates the token and JSON without creating a device.</p>
+        <button className="button secondary" type="button" onClick={() => dismissToken(source.id)}>Done</button>
+      </div>;
+    })}
     <form className="storage-source-form panel" onSubmit={(event) => void save(event)}>
       <h3>Add source</h3>
       <div className="storage-form-grid">
