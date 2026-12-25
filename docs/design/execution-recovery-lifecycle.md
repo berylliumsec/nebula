@@ -53,7 +53,7 @@ settles them after a restart but never replays them.
 | Native hook | `NativeHookExecution` | running, complete, failed, timed_out, interrupted, reconciled | A late successful receipt is adopted. Remaining uncertainty is preserved as audit evidence and does not block the supervisor. An interrupted attempt without side effects reruns and is not counted as one of the turn's checks, so a completion hook still rechecks a repaired answer. |
 | Background command | `CommandExecution` | waiting_approval, running, completed, failed, timed_out, cancelled, interrupted | A running execution becomes interrupted. Its callback wait settles as an unknown effect; a late receipt attaches to the settled call. |
 | Harness turn | `HarnessTurn` plus its `ChatTurn` and `HarnessSession` | queued, running, waiting_approval, complete, failed, cancelled, interrupted | Running, waiting and still-connecting chat turns become interrupted with their chat turn; pending approvals and questions are retired. Nothing is replayed; the operator retries. |
-| Mission run | `AgentRun` plus tasks/attempts/tools | queued, planning, running, waiting_approval, paused, cancelling, cancelled, failed, interrupted, complete | Core queues the last checkpoint under a new recovery generation, replays each recorded routing response, preserves ambiguous tool rows, and resumes under the normal concurrency limit. A cancelling run is finalized cancelled. |
+| Mission run | `AgentRun` plus tasks/attempts/tools | queued, planning, running, waiting_approval, paused, cancelling, cancelled, failed, interrupted, complete | Core queues the last checkpoint under a new recovery generation, replays each recorded routing response, preserves ambiguous tool rows, and resumes under the normal concurrency limit. A queued run that never started is started instead. A cancelling run is finalized cancelled. |
 
 The browser projects `recovering` while Core will resume an interrupted turn
 and `needs_stop` when it will not; it never asks for effect classification or a
@@ -69,8 +69,8 @@ restart uncertainty itself is not one.
 | Process crash or forced kill | On startup, Core reads routing/finalizing provider turns (filtered in SQL) with their own calls and hooks. A call with a projected terminal step is not uncertain; an open `tool_output.*`/`workspace.*` read is rerunnable; every other open call is unknown. The turn is interrupted and a running goal with a claim or such a turn is paused. Running command executions become interrupted. | The scan is a snapshot; a prior worker or external process may commit a result around that boundary. |
 | Provider admission queue | `ProviderScheduler.settle` closes queued and parked rows whose turn ended or is gone. `ProviderScheduler.recover` releases `running` rows as their turn now stands (startup owns their turns) and returns `queued` rows. `_restore_queued_turns` restarts each new turn and each resume the previous Core accepted but never admitted, closes a row whose turn is gone, and skips an unreadable turn without stopping the rest. | A turn is restored only from `queued`, `waiting_approval` or `waiting_callback`. |
 | Subagent startup reconciliation | Running children parked on an approval or a question are retained; a child whose turn Core is recovering stays running; a settled child turn is reported; any other running child is marked interrupted and reported. Terminal records re-run delivery and goal charging. | This is a child-record policy, separate from whether the child turn itself has a recoverable effect. |
-| Harness startup | Queued, running and waiting harness turns become interrupted with their chat turn; pending approval deliveries fail; pending questions are cancelled; scheduled harness Missions are restored. | The vendor may have acted on the last request; a retry is a new linked turn. |
-| Mission startup reconciliation | Stale API-owned runs are queued for checkpoint continuation under a new recovery generation; a `cancelling` run is finalized `cancelled`; scheduled queued runs are restored. | Run state and effect outcome remain separate; ambiguous ledger rows refuse the deterministic repeated invocation. |
+| Harness startup | Queued, running and waiting harness turns become interrupted with their chat turn; an interrupted Mission's browser lease is revoked; pending approval deliveries fail; pending questions are cancelled; scheduled harness Missions are restored. | The vendor may have acted on the last request; a retry is a new linked turn. |
+| Mission startup reconciliation | Stale API-owned runs are queued for checkpoint continuation under a new recovery generation; a `cancelling` run is finalized `cancelled`; a queued run proven never to have started keeps its schedule, or starts under the normal concurrency limit; a completed recurring run whose next occurrence was not saved (`recurrence_pending`) gets it now. | Run state and effect outcome remain separate; ambiguous ledger rows refuse the deterministic repeated invocation. |
 | Periodic recovery tick (15 s) | `recovery_tick` runs its scans off the event loop: resume interrupted turns Core owns, close settled callback rows, wake callback waits whose producer is terminal (the turn stays `waiting_callback` until it can resume, so a provider that is off is retried by a later pass), settle approved calls whose owners ended, and close admissions of turns that ended while queued or parked. Due schedules are dispatched first through `start_provider_turn` and never hold the tick. Idle running goals are continued or paused by their own 15 s task, so a slow scan here cannot delay them. | Each scan reads only rows that can still need recovery, filtered in SQL. |
 
 ## State machines
@@ -416,6 +416,23 @@ stateDiagram-v2
 
 - Restart recovery applies to API-owned native runs; harness Mission stages
   are settled by the harness runtime.
+- A queued run never started when it has no `started_at`, task, attempt, tool
+  call or checkpoint. The claim that starts a run saves `started_at` first, and
+  the plan saves its tasks before any is dispatched. If any of these exists, or
+  cannot be read, the run is recovered from its checkpoint and never started
+  again. A recovery that finds no checkpoint starts the run only when it has no
+  task, attempt or tool call either.
+- Starting and recovering a run are claims on a queued run. A worker that loses
+  the claim leaves the run to the other worker.
+- However a run finishes (first start, resume after an approval, or recovery
+  after a restart), Core revokes its browser lease and then saves the next
+  occurrence of a recurring Mission. That occurrence's ID derives from the run
+  before it, so repeating the step, or doing it on two workers, saves one.
+- A delegated Mission stays running, watched and within its budgets while its
+  supervisor turn is interrupted and Core will still resume it, as after a
+  restart during a project hold. Stop ends that turn too. The Mission is
+  interrupted when the operator stopped the turn, when Core does not resume
+  it, or when a resume Core attempted has not started within five minutes.
 - Each specialist turn records its routing response on the `AgentAttempt`
   before any call is brokered. A turn dispatched again after a restart replays
   that response instead of asking the model again.

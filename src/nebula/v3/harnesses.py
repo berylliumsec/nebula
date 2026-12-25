@@ -11063,6 +11063,7 @@ class HarnessRuntimeService:
                 expected_revision=run.revision,
             )
         )
+        await self._release_browser_control(run.id)
 
     async def _interrupt_turn_for_shutdown(self, turn_id: str) -> HarnessTurn | None:
         """Mark a still-open turn interrupted; return it, or None if it settled.
@@ -16892,6 +16893,8 @@ class HarnessRuntimeService:
                         engagement_id,
                         browser_autonomy,
                         actor_id,
+                        # The approved duration covers the run, not its wait.
+                        starts_at=scheduled_for or utc_now(),
                     )
                 )
             except Exception as exc:
@@ -17016,6 +17019,8 @@ class HarnessRuntimeService:
                 self, await self.store.get(AgentRun, run_id)
             )
             run = await self.store.get(AgentRun, run_id)
+            if not await self._begin_browser_control(run):
+                return
             first_turn = await self.store.get(HarnessTurn, turn_ids[0])
             raw_context = first_turn.metadata.get("diagnostic_context")
             context = raw_context if isinstance(raw_context, dict) else {}
@@ -17073,10 +17078,15 @@ class HarnessRuntimeService:
             await close_resource(run_resource)
             self._mission_tasks.pop(run_id, None)
             latest = await self.store.get(AgentRun, run_id)
+            if latest.status in _ENDED_RUN_STATUSES:
+                # Before the next occurrence asks for the same browser session.
+                await self._release_browser_control(latest.id)
             if latest.status == RunStatus.COMPLETE and not self._closed:
                 await self._schedule_harness_recurrence(latest)
 
     async def _schedule_harness_recurrence(self, prior: AgentRun) -> None:
+        from .browser_automation import BrowserAutonomyRequestModel
+
         interval = prior.metadata.get("repeat_interval_seconds")
         if not isinstance(interval, int) or interval < 3_600:
             return
@@ -17101,7 +17111,95 @@ class HarnessRuntimeService:
             mcp_server_ids=list(prior.runtime_snapshot.get("mcp_server_ids") or []),
             actor_id="system",
             allow_remote_mcp=prior.runtime_snapshot.get("remote_mcp_confirmed") is True,
+            browser_autonomy=(
+                BrowserAutonomyRequestModel.model_validate(
+                    prior.metadata["browser_autonomy"]
+                )
+                if isinstance(prior.metadata.get("browser_autonomy"), dict)
+                else None
+            ),
         )
+
+    async def _begin_browser_control(self, run: AgentRun) -> bool:
+        """Start the run's approved browser lease; False if the run cannot start."""
+
+        if (
+            run.metadata.get("browser_autonomy") is None
+            or self.browser_automation_platform is None
+        ):
+            return True
+        try:
+            await self.browser_automation_platform.automation.begin_lease(run.id)
+            return True
+        except Exception as exc:
+            record_caught_exception(
+                "harnesses",
+                "harnesses.browser_automation.begin_failed",
+                "A harness Mission's browser automation lease could not start.",
+                exc,
+                stage="mission-start",
+            )
+            error = f"browser automation lease could not start: {_safe_error(exc)}"
+            await self._cancel_queued_mission_turns(run, error)
+            await self.store.revise_run_with_event(
+                run.id,
+                lambda latest: (
+                    None
+                    if latest.status in _ENDED_RUN_STATUSES
+                    else (
+                        {
+                            "status": RunStatus.FAILED,
+                            "completed_at": utc_now(),
+                            "metadata": {**latest.metadata, "error": error},
+                        },
+                        {"summary": "mission failed", "error": error},
+                    )
+                ),
+                event_type="run.failed",
+                idempotency_key="run:browser_lease_failed",
+            )
+            return False
+
+    async def _release_browser_control(self, run_id: str) -> None:
+        """Revoke an ended run's browser lease instead of leaving it to expire."""
+
+        if self.browser_automation_platform is None:
+            return
+        try:
+            run = await self.store.get(AgentRun, run_id)
+            if (
+                run.metadata.get("browser_autonomy") is None
+                or run.status not in _ENDED_RUN_STATUSES
+            ):
+                return
+            await self.browser_automation_platform.automation.revoke_run(
+                run.id, f"Mission reached terminal state: {run.status.value}", "system"
+            )
+        except Exception as exc:
+            record_caught_exception(
+                "harnesses",
+                "harnesses.browser_automation.revoke_failed",
+                "A browser automation lease could not be revoked when its Mission ended.",
+                exc,
+                stage="browser-automation-revoke",
+            )
+
+    async def _cancel_queued_mission_turns(self, run: AgentRun, reason: str) -> None:
+        for turn in await self.store.find_entities(
+            HarnessTurn,
+            {"run_id": run.id, "status": HarnessTurnStatus.QUEUED.value},
+            engagement_id=run.engagement_id,
+        ):
+            await self.store.update(
+                HarnessTurn,
+                turn.id,
+                {
+                    "status": HarnessTurnStatus.CANCELLED,
+                    "completed_at": utc_now(),
+                    "error": reason[:1_000],
+                },
+                expected_revision=turn.revision,
+            )
 
     async def stop(self, run_id: str, *, reason: str, actor_id: str) -> AgentRun:
         run = await self.store.get(AgentRun, run_id)
@@ -17125,24 +17223,7 @@ class HarnessRuntimeService:
         )
         if task is not None and not task.done():
             task.cancel()
-        for turn in await self.store.find_entities(
-            HarnessTurn,
-            {"run_id": run.id, "status": HarnessTurnStatus.QUEUED.value},
-            engagement_id=run.engagement_id,
-        ):
-            if turn.status == HarnessTurnStatus.QUEUED:
-                (
-                    await self.store.update(
-                        HarnessTurn,
-                        turn.id,
-                        {
-                            "status": HarnessTurnStatus.CANCELLED,
-                            "completed_at": utc_now(),
-                            "error": reason[:1_000],
-                        },
-                        expected_revision=turn.revision,
-                    )
-                )
+        await self._cancel_queued_mission_turns(run, reason)
         latest = await self.store.get(AgentRun, run.id)
         if latest.status not in {RunStatus.CANCELLED, RunStatus.COMPLETE}:
             latest, _ = await self.store.update_with_event(
@@ -17156,6 +17237,7 @@ class HarnessRuntimeService:
                 actor_id=actor_id,
                 idempotency_key="run:cancelled",
             )
+        await self._release_browser_control(latest.id)
         return latest
 
     async def steer(self, run_id: str, text: str, *, actor_id: str) -> HarnessTurn:
@@ -18025,6 +18107,7 @@ class HarnessRuntimeService:
                             idempotency_key="run:cancelled",
                         )
                     )
+                await self._release_browser_control(run.id)
 
         async def save_session_idle() -> HarnessSession:
             latest = await self.store.get(HarnessSession, turn.harness_session_id)
@@ -24585,6 +24668,7 @@ class HarnessRuntimeService:
                     ),
                 )
             )
+            await self._release_browser_control(turn.run_id)
 
     async def _fail_turn_with_event(
         self,

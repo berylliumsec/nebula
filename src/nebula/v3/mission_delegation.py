@@ -9,13 +9,16 @@ from .project_hold_gate import is_held
 
 import asyncio
 from collections import deque
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
 from .chat import ChatCompletionRequest, ChatRequestMessage, ChatRole, ChatService
+from .chat_subagents import restart_recovery_pending
 from .diagnostics import create_diagnostic_task, record_caught_exception
 from .domain import (
     AgentRun,
+    ChatBackend,
     ChatMessage,
     ChatSubagent,
     ChatSubagentStatus,
@@ -33,6 +36,7 @@ from .domain import (
 from .harnesses import HarnessRuntimeService
 from .missions import MissionConfigurationError
 from .providers import provider_from_profile, usage_cost_usd
+from .recovery_markers import OPERATOR_RECOVERY_STOP
 from .storage import (
     REVISE_ATTEMPTS,
     NebulaStore,
@@ -49,6 +53,9 @@ _TERMINAL_TURNS = {
 }
 # How often a Mission waiting on a project hold checks for its release.
 HELD_RECHECK_SECONDS = 5.0
+# How long an interrupted supervisor turn may take to start once Core marked its
+# resume as attempted. A resume still unfinished then was lost with its Core.
+RESUME_START_GRACE = timedelta(minutes=5)
 
 _TERMINAL_RUNS = {
     RunStatus.COMPLETE,
@@ -62,6 +69,27 @@ _TERMINAL_CHILDREN = {
     ChatSubagentStatus.STOPPED,
     ChatSubagentStatus.INTERRUPTED,
 }
+
+
+def core_still_resumes(turn: ChatTurn) -> bool:
+    """Whether Core will continue this interrupted supervisor turn by itself.
+
+    Its recovery waits for a project hold to end and retries a resume that
+    could not start, so the Mission is not over. A turn the operator stopped,
+    or a harness turn, is never continued.
+    """
+
+    if (
+        turn.backend != ChatBackend.PROVIDER
+        or not restart_recovery_pending(turn)
+        or turn.request_snapshot.get(OPERATOR_RECOVERY_STOP)
+    ):
+        return False
+    attempted = turn.request_snapshot["recovery"].get("auto_resume_attempted_at")
+    return (
+        not attempted
+        or utc_now() - datetime.fromisoformat(str(attempted)) < RESUME_START_GRACE
+    )
 
 
 class DelegatedMissionService:
@@ -430,7 +458,9 @@ class DelegatedMissionService:
             ChatTurnStatus.COMPLETE: TaskStatus.COMPLETE,
             ChatTurnStatus.FAILED: TaskStatus.FAILED,
             ChatTurnStatus.CANCELLED: TaskStatus.CANCELLED,
-            ChatTurnStatus.INTERRUPTED: TaskStatus.BLOCKED,
+            ChatTurnStatus.INTERRUPTED: TaskStatus.RUNNING
+            if core_still_resumes(root_turn)
+            else TaskStatus.BLOCKED,
         }.get(
             root_turn.status,
             TaskStatus.WAITING_APPROVAL
@@ -596,7 +626,9 @@ class DelegatedMissionService:
                         run_id, reason=limit_reason, status=RunStatus.FAILED
                     )
                     return
-                if root_turn.status in _TERMINAL_TURNS:
+                if root_turn.status in _TERMINAL_TURNS and not core_still_resumes(
+                    root_turn
+                ):
                     if root_turn.status != ChatTurnStatus.COMPLETE:
                         status = (
                             RunStatus.INTERRUPTED
@@ -798,7 +830,9 @@ class DelegatedMissionService:
         turn = await self.store.get(
             ChatTurn, str(run.metadata["supervisor_chat_turn_id"])
         )
-        if turn.status not in _TERMINAL_TURNS:
+        if turn.status not in _TERMINAL_TURNS or core_still_resumes(turn):
+            # An interrupted turn Core would resume is stopped too, or it would
+            # run on without its Mission.
             if run.backend == RunBackend.HARNESS and turn.harness_turn_id:
                 await self.harness.cancel_turn(turn.harness_turn_id, reason=reason)
             else:
