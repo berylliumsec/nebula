@@ -877,6 +877,7 @@ class ChatCompletionRequest(NebulaModel):
     # new chat keeps it before there is anything to save it on.
     pending_provider_subagent: PendingProviderSubagent | None = None
     max_artifact_queries: int | None = Field(default=None, ge=0)
+    max_tool_calls: int | None = Field(default=None, ge=0)
     allow_cloud_tool_results: bool = False
     # Optional vendor-native turn controls.  They are validated again against
     # the negotiated profile in HarnessRuntime.prepare_chat.
@@ -7570,6 +7571,9 @@ class ChatService:
                     max_artifact_queries=(
                         source.max_artifact_queries if source is not None else None
                     ),
+                    max_tool_calls=(
+                        source.max_tool_calls if source is not None else None
+                    ),
                     allow_cloud_tool_results=(
                         source.allow_cloud_tool_results
                         if source is not None
@@ -9284,6 +9288,7 @@ class ChatService:
                 ),
                 tools_enabled=True,
                 max_artifact_queries=request.max_artifact_queries,
+                max_tool_calls=request.max_tool_calls,
                 scope_policy_id=tool_components.scope.id,
                 scope_revision=tool_components.scope.revision,
                 request_snapshot={

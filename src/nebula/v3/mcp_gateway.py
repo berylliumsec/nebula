@@ -77,7 +77,13 @@ class GatewayClient:
         # The bearer is single-use. Do not retain it in the long-lived shim.
         self.token = ""
 
-    async def request(self, method: str, params: dict[str, Any] | None = None) -> Any:
+    async def request(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        vendor_request_id: Any = None,
+    ) -> Any:
         async with self.lock:
             await self.start()
             assert self.reader is not None and self.writer is not None
@@ -87,6 +93,12 @@ class GatewayClient:
                 "id": request_id,
                 "method": method,
                 **({"params": params} if params is not None else {}),
+                # Lets Core recognise a request the vendor delivers again.
+                **(
+                    {"request_id": vendor_request_id}
+                    if vendor_request_id is not None
+                    else {}
+                ),
             }
             encoded = _encode_frame(payload)
             # Refuse before writing: a partial or oversized frame would cost
@@ -155,7 +167,9 @@ async def serve(socket_path: Path, token: str) -> int:
                     params = message.get("params")
                     if not isinstance(params, dict):
                         raise ValueError("tools/call params must be an object")
-                    result = await client.request("tools/call", params)
+                    result = await client.request(
+                        "tools/call", params, vendor_request_id=request_id
+                    )
                 elif method == "ping":
                     result = {}
                 else:

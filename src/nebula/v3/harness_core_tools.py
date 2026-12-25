@@ -10,7 +10,6 @@ from .stored_entities import decode_stored
 from .async_utils import resolve_workspace
 
 import asyncio
-import hashlib
 import json
 from types import SimpleNamespace
 from typing import Any
@@ -41,6 +40,7 @@ from .domain import (
     ToolCallOrigin,
     ToolCallStatus,
 )
+from .mcp import gateway_call_digest
 from .research_results import ResearchResultService
 from .storage import revise_latest
 from .runtime_platform import (
@@ -320,9 +320,7 @@ async def call_core_tool(
             f"{name} arguments are invalid ({exc.message[:300]}); input schema: "
             + json.dumps(spec.input_schema, separators=(",", ":"))[:6_000]
         ) from exc
-    digest = hashlib.sha256(
-        json.dumps([name, arguments], sort_keys=True).encode()
-    ).hexdigest()
+    digest = gateway_call_digest(name, arguments)
     invocation = ToolInvocation(
         engagement_id=turn.engagement_id,
         run_id=turn.chat_turn_id,

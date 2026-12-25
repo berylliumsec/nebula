@@ -13,16 +13,19 @@ from .diagnostics import (
 )
 
 import asyncio
+import hashlib
 import json
 import os
 import secrets
 import shutil
 import sys
 import tempfile
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import httpx
 from jsonschema import Draft202012Validator, SchemaError
@@ -1391,6 +1394,41 @@ async def _read_gateway_frame(reader: asyncio.StreamReader) -> bytes | None:
         return None if skipped else line
 
 
+_gateway_request: ContextVar[str | None] = ContextVar(
+    "nebula_gateway_request", default=None
+)
+
+
+def gateway_call_digest(name: str, arguments: dict[str, Any]) -> str:
+    """The identity of the gateway request being served, for idempotency keys.
+
+    A redelivery of one request keeps its identity, so its effect never runs
+    twice; asking again for the same command is a new request and runs again.
+    A request is identified by, in order:
+
+    - the vendor's tool-use id, which Claude sends in ``_meta`` and repeats
+      when its MCP client retries the call, also on another connection;
+    - the gateway session and the vendor's JSON-RPC id. Those ids restart at 1
+      on a new connection, but a gateway session accepts exactly one
+      authenticated connection and draws a new nonce, so an id never names a
+      request of an earlier connection or of a Core that has since stopped.
+
+    The name and arguments are part of it, so an id a vendor reuses for
+    different work is never answered with the first call's result. A call made
+    outside a gateway connection is a request of its own.
+    """
+
+    request = _gateway_request.get() or f"call:{uuid4()}"
+    return hashlib.sha256(
+        json.dumps(
+            [request, name, arguments],
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8", "surrogatepass")
+    ).hexdigest()
+
+
 class McpGatewaySession:
     """Session-scoped authenticated Unix IPC endpoint for the STDIO shim."""
 
@@ -1409,6 +1447,20 @@ class McpGatewaySession:
         self.server: asyncio.AbstractServer | None = None
         self._authenticated_writer: asyncio.StreamWriter | None = None
         self._token_consumed = False
+        self._nonce = secrets.token_hex(16)
+
+    def _request_identity(self, message: dict[str, Any], params: dict[str, Any]) -> str:
+        meta = params.get("_meta")
+        tool_use_id = (
+            meta.get("claudecode/toolUseId") if isinstance(meta, dict) else None
+        )
+        if isinstance(tool_use_id, str) and tool_use_id:
+            return f"tool-use:{tool_use_id}"
+        # The shim numbers its own frames; ``request_id`` is the vendor's id.
+        vendor_id = message.get("request_id")
+        if vendor_id is not None:
+            return f"{self._nonce}:vendor:{json.dumps(vendor_id)}"
+        return f"{self._nonce}:frame:{json.dumps(message.get('id'))}"
 
     async def start(self) -> McpGatewayLaunch:
         if self.server is not None:
@@ -1511,6 +1563,7 @@ class McpGatewaySession:
                         arguments = params.get("arguments", {})
                         if not isinstance(name, str) or not isinstance(arguments, dict):
                             raise ValueError("gateway call is malformed")
+                        _gateway_request.set(self._request_identity(message, params))
                         result = self.call_tool(name, arguments)
                     else:
                         raise ValueError("unsupported gateway method")
@@ -1573,6 +1626,7 @@ __all__ = [
     "build_mcp_tool_plugins",
     "catalog_mcp_profiles",
     "encode_gateway_frame",
+    "gateway_call_digest",
     "mcp_tool_display_name",
     "resolve_mcp_profiles",
     "usable_mcp_tools",

@@ -278,3 +278,84 @@ async def test_closed_import_can_be_imported_again(tmp_path):
     _, events = await _send(runtime, project, profile, again.id)
     assert events[-1].type != "error"
     await runtime.shutdown()
+
+
+@pytest.mark.parametrize("session_open", [True, False])
+async def test_retrying_a_turn_repeats_the_whole_mission_request(
+    tmp_path, monkeypatch, session_open
+):
+    from nebula.v3.domain import HarnessSessionStatus, RunBackend
+
+    store, project, profile, _, _, runtime = await _runtime(tmp_path)
+    autonomy = {
+        "session_id": "browser-1",
+        "targets": ["https://example.test"],
+    }
+    session = await store.create(
+        HarnessSession(
+            engagement_id=project.id,
+            harness_profile_id=profile.id,
+            model="m",
+            status=HarnessSessionStatus.IDLE
+            if session_open
+            else HarnessSessionStatus.CLOSED,
+        )
+    )
+    prior = await store.create(
+        AgentRun(
+            engagement_id=project.id,
+            objective="overall",
+            status=RunStatus.FAILED,
+            backend=RunBackend.HARNESS,
+            supervisor_model="m",
+            harness_profile_id=profile.id,
+            harness_session_id=session.id,
+            budget=RunBudget(max_tool_calls=4),
+            metadata={
+                "name": "Nightly audit",
+                "stages": STAGES,
+                "browser_autonomy": autonomy,
+            },
+            runtime_snapshot={
+                "mcp_server_ids": ["server-1"],
+                "runtime_options": {"reasoning_effort": "high", "service_tier": "fast"},
+            },
+        )
+    )
+    turn = await store.create(
+        HarnessTurn(
+            engagement_id=project.id,
+            harness_session_id=session.id,
+            run_id=prior.id,
+            status=HarnessTurnStatus.FAILED,
+            prompt="overall",
+            origin="mission",
+        )
+    )
+    seen = {}
+
+    async def start_mission(**request):
+        seen.update(request)
+        raise RuntimeError("captured")
+
+    monkeypatch.setattr(runtime, "start_mission", start_mission)
+    with pytest.raises(RuntimeError, match="captured"):
+        await runtime.retry_turn(turn.id, actor_id="operator")
+
+    assert (seen["name"], seen["stages"]) == ("Nightly audit", STAGES)
+    assert seen["browser_autonomy"].session_id == "browser-1"
+    assert seen["budget"] == prior.budget
+    assert seen["retry_of_run_id"] == prior.id
+    frozen = (
+        seen["harness_session_id"] if session_open else None,
+        seen["mcp_server_ids"],
+        seen["reasoning_effort"],
+        seen["service_tier"],
+    )
+    # An open session is continued with the options it was frozen with.
+    assert frozen == (
+        (session.id, None, None, None)
+        if session_open
+        else (None, ["server-1"], "high", "fast")
+    )
+    await runtime.shutdown()
