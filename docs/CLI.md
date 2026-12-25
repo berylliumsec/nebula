@@ -48,8 +48,9 @@ turn; typing or submitting a new draft resets the sequence. While an earlier
 command or send finishes, Enter keeps what you typed as the next input, and
 Ctrl-C returns it to the composer above anything typed since. A draft kept while
 a function key's command runs comes back above text typed meanwhile; if you are
-typing a command, the draft returns after it. In a full-screen menu, Ctrl-C
-closes the menu.
+typing a command, the draft returns after it. A message Core rejects after the
+composer has opened again returns the same way; plain mode prints it. In a
+full-screen menu, Ctrl-C closes the menu.
 The view updates as Core accepts, queues, and works on a turn, before the first
 answer text arrives. A Core whose project worker is still starting may save a
 message or change before running it; the client then shows **Saved in Core;
@@ -225,7 +226,9 @@ folder, status and execution mode, and renames it, relinks its folder, edits its
 execution mode and command policy (approval, network, maximum command time), edits
 its network scope (authorization, allowed domains, CIDRs, ports and URLs, active
 window, prohibited actions, concurrency, local-only, tool suggestions, web search
-and always-loaded tools), or archives it. Host mode, all destinations and bypassing
+and always-loaded tools), or archives it. URLs are entered one per line, because a
+URL may contain commas. A date or a time without a time zone is taken in the
+terminal's own zone, and a date means 00:00 that day. Host mode, all destinations and bypassing
 Nebula permissions each ask for confirmation, and every change is read back from
 Core. A remembered archived project is not reopened at startup.
 

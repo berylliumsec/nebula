@@ -894,6 +894,22 @@ describe("operator action requests", () => {
     expect(JSON.parse(request.mock.calls[1][1].body)).toMatchObject({ status: "done", summary: "Operator denied this request from the Butler board." });
   });
 
+  it("answers another request while one is still being saved", async () => {
+    let refuse!: (error: Error) => void;
+    request.mockReturnValueOnce(new Promise((_resolve, reject) => { refuse = reject; }));
+    mount();
+    const panel = await screen.findByRole("region", { name: "Needs you" });
+    const slow = within(panel).getByRole("button", { name: "Mark done: Needs you: Restart host on lab-host-1" });
+    await userEvent.click(slow);
+    expect(slow).toBeDisabled();
+    await userEvent.click(within(panel).getByRole("button", { name: "Mark done: Needs you: plug the probe back in" }));
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+    expect(slow).toBeDisabled();
+    refuse(new Error("Work item changed."));
+    expect(await within(panel).findByRole("alert")).toHaveTextContent("Restart host on lab-host-1");
+    expect(slow).toBeEnabled();
+  });
+
   it("keeps a request and says so when Core refuses the check-in", async () => {
     request.mockRejectedValueOnce(new Error("Work item changed."));
     mount();

@@ -1656,6 +1656,16 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
   const artifactReadNext = artifactRead ? readContinuation(artifactRead) : undefined;
   const [artifactBusy, setArtifactBusy] = useState(false);
   const [artifactError, setArtifactError] = useState<string>();
+  // Names the newest request of the open artifact panel; an older one that
+  // finishes later, also for an earlier panel, is ignored.
+  const artifactRequestRef = useRef(0);
+  const artifactPanelRef = useRef<string | undefined>(undefined);
+  artifactPanelRef.current = artifactInspector?.toolCallId;
+  const beginArtifactRequest = () => {
+    const request = artifactRequestRef.current += 1;
+    setArtifactBusy(true); setArtifactError(undefined);
+    return () => artifactRequestRef.current === request;
+  };
   const [pendingResponse, setPendingResponse] = useState<PendingChatResponse>();
   const [waitingCallback, setWaitingCallback] = useState<{ turnId: string; assistantId: string; resultsUrl?: string; processId?: string; toolCallId: string; summary: string; kind?: ChatWaitKind }>();
   const [interruptedRecovery, setInterruptedRecovery] = useState<InterruptedChatRecovery>();
@@ -3500,6 +3510,11 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     openUnattachedChatView();
   };
 
+  // A list action's failure shows beside the open chat, so one about another
+  // conversation names it.
+  const setListActionError = (session: ChatSessionSummary, message: string) =>
+    setChatError(openChatId() === session.id ? message : `${session.title}: ${message}`);
+
   const deleteConversation = async (session: ChatSessionSummary) => {
     if (!api || deletingSessionId || deletingAllSessions) return;
     const approved = await confirm({
@@ -3533,7 +3548,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       }
     } catch (error) {
       void logCaughtDiagnostic("interface.sessions_page.caught_failure_06", "A handled interface operation failed.", error, "sessions_page");
-      setChatError(error instanceof Error ? error.message : "Could not delete the conversation.");
+      setListActionError(session, error instanceof Error ? error.message : "Could not delete the conversation.");
     } finally {
       setDeletingSessionId(undefined);
     }
@@ -3633,7 +3648,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       setSessions((current) => current.map((item) => item.id === updated.id ? updated : item));
     } catch (error) {
       void logCaughtDiagnostic("interface.sessions_page.caught_failure_22", "A conversation could not be archived or restored.", error, "sessions_page");
-      setChatError(error instanceof Error ? error.message : `Could not ${archived ? "archive" : "unarchive"} the conversation.`);
+      setListActionError(session, error instanceof Error ? error.message : `Could not ${archived ? "archive" : "unarchive"} the conversation.`);
     } finally {
       setArchivingSessionId(undefined);
     }
@@ -3652,11 +3667,11 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
         // Releasing this chat's own hold also resumes its goal paused before the hold.
         const { restoredGoals } = await api.projectHolds.releaseChats(engagement.id, { sessionIds: [holder], resumePaused: holder === session.id });
         const stayed = restoredGoals.find((item) => item.outcome.startsWith("left paused"));
-        if (stayed) setChatError(`Released, but the goal stayed paused: ${stayed.outcome.replace(/^left paused:\s*/, "")}`);
+        if (stayed) setListActionError(session, `Released, but the goal stayed paused: ${stayed.outcome.replace(/^left paused:\s*/, "")}`);
       }
     } catch (error) {
       void logCaughtDiagnostic("interface.sessions_page.hold_failed", "A conversation could not be held or released.", error, "sessions_page");
-      setChatError(error instanceof Error ? error.message : hold ? "Could not hold this conversation. Try again." : "Could not release this conversation. Try again.");
+      setListActionError(session, error instanceof Error ? error.message : hold ? "Could not hold this conversation. Try again." : "Could not release this conversation. Try again.");
     } finally {
       setPrioritySessionId(undefined);
     }
@@ -3703,7 +3718,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       setSessions(current => current.map(item => item.id === updated.id ? updated : item));
     } catch (error) {
       void logCaughtDiagnostic("interface.sessions_page.runtime_pin_failed", "A goal's runtime pin could not be saved.", error, "sessions_page");
-      setChatError(error instanceof Error ? error.message : `Could not ${pinned ? "pin" : "unpin"} this goal's model. Try again.`);
+      setListActionError(session, error instanceof Error ? error.message : `Could not ${pinned ? "pin" : "unpin"} this goal's model. Try again.`);
     } finally {
       setRuntimePinShown(undefined);
       setRuntimePinBusy(false);
@@ -3723,7 +3738,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       setSessions(current => current.map(item => item.id === updated.id ? updated : item));
     } catch (error) {
       void logCaughtDiagnostic("interface.sessions_page.priority_failed", "A conversation pin or flag could not be saved.", error, "sessions_page");
-      setChatError(error instanceof Error ? error.message : "Could not save conversation priority. Try again.");
+      setListActionError(session, error instanceof Error ? error.message : "Could not save conversation priority. Try again.");
     } finally {
       setPrioritySessionId(undefined);
     }
@@ -3909,7 +3924,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       globalThis.setTimeout(() => URL.revokeObjectURL(url), 0);
     } catch (error) {
       void logCaughtDiagnostic("interface.sessions_page.transcript_export", "A saved assistant transcript could not be exported.", error, "sessions_page");
-      setChatError(error instanceof Error ? error.message : "Could not export the saved transcript.");
+      setListActionError(session, error instanceof Error ? error.message : "Could not export the saved transcript.");
     } finally {
       setExportingSessionId(undefined);
     }
@@ -3925,7 +3940,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       setMessageActionStatus("Conversation link copied without authentication material.");
     } catch (error) {
       void logCaughtDiagnostic("interface.sessions_page.link_copy", "A conversation link could not be copied.", error, "sessions_page");
-      setChatError(error instanceof Error ? error.message : "Could not copy the conversation link.");
+      setListActionError(session, error instanceof Error ? error.message : "Could not copy the conversation link.");
     }
   };
 
@@ -6479,9 +6494,8 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     setArtifactSearchQuery("");
     setArtifactSearch(undefined);
     setArtifactRead(undefined);
-    setArtifactError(undefined);
     if (!api) return;
-    setArtifactBusy(true);
+    const isCurrent = beginArtifactRequest();
     try {
       const artifacts = await api.listToolCallArtifacts(card.toolCallId);
       setArtifactInspector((current) => current?.toolCallId === card.toolCallId
@@ -6489,48 +6503,52 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
         : current);
     } catch (listError) {
       void logCaughtDiagnostic("interface.sessions_page.caught_failure_20", "A handled interface operation failed.", listError, "sessions_page");
-      setArtifactError(listError instanceof Error ? listError.message : "Could not list all tool artifacts.");
+      if (isCurrent()) setArtifactError(listError instanceof Error ? listError.message : "Could not list all tool artifacts.");
     } finally {
-      setArtifactBusy(false);
+      if (isCurrent()) setArtifactBusy(false);
     }
   };
 
   const searchArtifacts = async (event: FormEvent) => {
     event.preventDefault();
     if (!api || !artifactInspector || !artifactQuery.trim()) return;
-    setArtifactBusy(true); setArtifactError(undefined); setArtifactRead(undefined);
+    const isCurrent = beginArtifactRequest();
+    setArtifactRead(undefined);
     try {
       const query = artifactQuery.trim();
-      setArtifactSearch(await api.searchToolOutput(artifactInspector.toolCallId, query));
+      const found = await api.searchToolOutput(artifactInspector.toolCallId, query);
+      if (!isCurrent()) return;
+      setArtifactSearch(found);
       setArtifactSearchQuery(query);
     } catch (searchError) {
       void logCaughtDiagnostic("interface.sessions_page.caught_failure_17", "A handled interface operation failed.", searchError, "sessions_page");
-      setArtifactError(searchError instanceof Error ? searchError.message : "Could not search tool artifacts.");
-    } finally { setArtifactBusy(false); }
+      if (isCurrent()) setArtifactError(searchError instanceof Error ? searchError.message : "Could not search tool artifacts.");
+    } finally { if (isCurrent()) setArtifactBusy(false); }
   };
 
   const searchMoreArtifacts = async () => {
     const cursor = artifactSearch?.continuationCursor;
     if (!api || !artifactInspector || !cursor || !artifactSearchQuery) return;
-    setArtifactBusy(true); setArtifactError(undefined);
+    const isCurrent = beginArtifactRequest();
     try {
       const page = await api.searchToolOutput(artifactInspector.toolCallId, artifactSearchQuery, { cursor });
-      setArtifactSearch((current) => appendSearchPage(current, page));
+      if (isCurrent()) setArtifactSearch((current) => appendSearchPage(current, page));
     } catch (searchError) {
       void logCaughtDiagnostic("interface.sessions_page.artifact_search_more_failed", "More artifact matches could not be loaded.", searchError, "sessions_page");
-      setArtifactError(searchError instanceof Error ? searchError.message : "Could not load more matches.");
-    } finally { setArtifactBusy(false); }
+      if (isCurrent()) setArtifactError(searchError instanceof Error ? searchError.message : "Could not load more matches.");
+    } finally { if (isCurrent()) setArtifactBusy(false); }
   };
 
   const readArtifact = async (artifactId: string, startingLine = 1, cursor?: string) => {
     if (!api) return;
-    setArtifactBusy(true); setArtifactError(undefined);
+    const isCurrent = beginArtifactRequest();
     try {
-      setArtifactRead(await api.readToolOutput(artifactId, startingLine, undefined, cursor));
+      const read = await api.readToolOutput(artifactId, startingLine, undefined, cursor);
+      if (isCurrent()) setArtifactRead(read);
     } catch (readError) {
       void logCaughtDiagnostic("interface.sessions_page.caught_failure_18", "A handled interface operation failed.", readError, "sessions_page");
-      setArtifactError(readError instanceof Error ? readError.message : "Could not read the artifact.");
-    } finally { setArtifactBusy(false); }
+      if (isCurrent()) setArtifactError(readError instanceof Error ? readError.message : "Could not read the artifact.");
+    } finally { if (isCurrent()) setArtifactBusy(false); }
   };
 
   const decideHarnessInteraction = async (
@@ -6738,6 +6756,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
   };
 
   const saveRawArtifact = async (artifact: ToolArtifactReference) => {
+    const panel = artifactInspector?.toolCallId;
     if (!api || !await confirm({
       title: "Open raw tool output?",
       message: "Raw tool output may contain secrets, exploit payloads, or untrusted instructions. Acknowledge this data boundary before saving the immutable artifact.",
@@ -6751,7 +6770,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       URL.revokeObjectURL(url);
     } catch (downloadError) {
       void logCaughtDiagnostic("interface.sessions_page.caught_failure_19", "A handled interface operation failed.", downloadError, "sessions_page");
-      setArtifactError(downloadError instanceof Error ? downloadError.message : "Could not save the artifact.");
+      if (artifactPanelRef.current === panel) setArtifactError(downloadError instanceof Error ? downloadError.message : "Could not save the artifact.");
     }
   };
 

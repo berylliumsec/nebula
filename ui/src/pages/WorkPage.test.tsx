@@ -829,6 +829,25 @@ describe("Work stages", () => {
       expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     });
 
+    it("leaves another item's buttons usable meanwhile, and its own disabled", async () => {
+      const user = userEvent.setup();
+      outcomes();
+      openAt("/projects/project-1/work/item-1");
+      await typeOutcome(user, "first");
+      const finish = hold((path, init) => path.endsWith("/work/item-1") && init?.method === "PATCH");
+      await user.click(screen.getByRole("button", { name: "Close as Won" }));
+      await user.click(screen.getByText("go item-2"));
+      await waitFor(() => expect(reason()).toHaveValue(""));
+      await typeOutcome(user, "second");
+      expect(screen.getByRole("button", { name: "Close as Won" })).toBeEnabled();
+      await user.click(screen.getByText("go item-1"));
+      await waitFor(() => expect(reason()).toHaveValue(""));
+      await typeOutcome(user, "again");
+      expect(screen.getByRole("button", { name: "Close as Won" })).toBeDisabled();
+      await finish();
+      delete saved.item.outcome; delete saved.item.outcome_reason;
+    });
+
     it("creates the item without pulling the operator back", async () => {
       const user = userEvent.setup();
       openAt("/projects/project-1/work");

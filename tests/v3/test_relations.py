@@ -15,6 +15,7 @@ from nebula.v3.domain import (
     Evidence,
     Finding,
     KnowledgeSource,
+    Observation,
     RelationPredicate,
     Report,
     ReportStatus,
@@ -24,6 +25,7 @@ from nebula.v3.domain import (
     ResourceRelationSet,
     utc_now,
 )
+from nebula.v3.api_crud import _observation_dependencies
 from nebula.v3.api_validation import ApiEntityValidator
 from nebula.v3.execution_scope import execution_context
 from nebula.v3.relations import ResourceRelationService
@@ -622,12 +624,164 @@ async def test_a_target_linked_only_by_a_relation_cannot_be_deleted(tmp_path, ki
         f"/api/v1/{target_path}/{target['id']}", headers=headers
     )
     assert blocked.status_code == 409
-    assert f"{holder_path}.{field}" in blocked.json()["detail"]
+    assert (
+        "Remove this note from report “Report”"
+        if kind == "note"
+        else f"{holder_path}.{field}"
+    ) in blocked.json()["detail"]
 
     # Deleting the holder leaves nothing that references the target.
     for path, entity in ((holder_path, holder), (target_path, target)):
         deleted = await client.delete(f"/api/v1/{path}/{entity['id']}", headers=headers)
         assert deleted.status_code == 204
+
+
+@pytest.mark.parametrize("through", ["delete", "set"])
+async def test_a_link_removed_through_relations_stops_blocking_the_delete(
+    tmp_path, through
+):
+    store = NebulaStore(tmp_path / "relation-unlinked.db")
+    project = await store.create(Engagement(name="Unlinked relations"))
+    asset, other, kept = [
+        await store.create(Asset(engagement_id=project.id, name=name))
+        for name in ("Gateway", "Other", "Kept")
+    ]
+    client, headers = _relation_client(store, tmp_path)
+    finding = (
+        await client.post(
+            "/api/v1/findings",
+            headers=headers,
+            json={
+                "engagement_id": project.id,
+                "title": "Issue",
+                "asset_ids": [asset.id, other.id, kept.id],
+            },
+        )
+    ).json()
+    url = f"/api/v1/projects/{project.id}/relations"
+    if through == "delete":
+        edges = await _edge_ids(client, headers, project.id, "finding", finding["id"])
+        for item in (asset, other):
+            edge = edges[("affects", finding["id"], item.id)]
+            removed = await client.delete(
+                f"{url}/{edge}", headers=headers, params={"expected_revision": 1}
+            )
+            assert removed.status_code == 204
+    else:
+        ref = {"project_id": project.id}
+        removed = await client.put(
+            f"{url}/set",
+            headers=headers,
+            json={
+                "project_id": project.id,
+                "source": {**ref, "kind": "finding", "id": finding["id"]},
+                "predicate": "affects",
+                "targets": [{**ref, "kind": "asset", "id": kept.id}],
+            },
+        )
+        assert removed.status_code == 200
+
+    blocked = await client.delete(f"/api/v1/assets/{kept.id}", headers=headers)
+    assert blocked.status_code == 409
+    for item in (asset, other):
+        deleted = await client.delete(f"/api/v1/assets/{item.id}", headers=headers)
+        assert deleted.status_code == 204, deleted.text
+    stored = await store.get(Finding, finding["id"])
+    assert (stored.asset_ids, stored.revision) == ([kept.id], finding["revision"])
+
+
+async def test_unlinking_the_last_evidence_keeps_a_confirmed_finding_readable(tmp_path):
+    store = NebulaStore(tmp_path / "relation-confirmed.db")
+    project = await store.create(Engagement(name="Confirmed finding"))
+    evidence = await store.create(
+        Evidence(engagement_id=project.id, title="Capture", evidence_type="note")
+    )
+    service = ResourceRelationService(store)
+    finding = await service.create_legacy_entity(
+        Finding(
+            engagement_id=project.id,
+            title="Issue",
+            status="confirmed",
+            evidence_ids=[evidence.id],
+            verifier_id="operator-1",
+            verified_at=utc_now(),
+        )
+    )
+    [edge] = await service.list_relations(project.id)
+
+    await service.delete(project.id, edge.id, edge.revision)
+
+    # A confirmed finding must name evidence, or it could not be read again.
+    assert (await store.get(Finding, finding.id)).evidence_ids == [evidence.id]
+
+
+async def test_unlinking_a_note_drops_its_rewritten_report_section(tmp_path):
+    store = NebulaStore(tmp_path / "relation-transform.db")
+    project = await store.create(Engagement(name="Rewritten section"))
+    note = await store.create(
+        Observation(engagement_id=project.id, observation_type="note", title="Note")
+    )
+    service = ResourceRelationService(store)
+    report = await service.create_legacy_entity(
+        Report(
+            engagement_id=project.id,
+            title="Draft",
+            observation_ids=[note.id],
+            note_transforms=[
+                {
+                    "observation_id": note.id,
+                    "source_revision": 1,
+                    "title": "Section",
+                    "body": "Rewritten",
+                    "provenance": {
+                        "provider_profile_id": "provider-1",
+                        "model": "model-1",
+                        "prompt_version": "1",
+                        "source_sha256": "0" * 64,
+                        "instruction": "Shorten it",
+                    },
+                }
+            ],
+        )
+    )
+    [edge] = await service.list_relations(project.id)
+
+    await service.delete(project.id, edge.id, edge.revision)
+
+    stored = await store.get(Report, report.id)
+    assert (stored.observation_ids, stored.note_transforms) == ([], [])
+
+
+async def test_note_dependencies_name_a_report_linked_only_by_a_relation(tmp_path):
+    store = NebulaStore(tmp_path / "relation-dependencies.db")
+    project = await store.create(Engagement(name="Note dependencies"))
+    note = await store.create(
+        Observation(engagement_id=project.id, observation_type="note", title="Note")
+    )
+    report = await store.create(Report(engagement_id=project.id, title="Draft"))
+    client, headers = _relation_client(store, tmp_path)
+    linked = await client.post(
+        f"/api/v1/projects/{project.id}/relations",
+        headers=headers,
+        json={
+            "source": {"project_id": project.id, "kind": "report", "id": report.id},
+            "predicate": "includes",
+            "target": {"project_id": project.id, "kind": "note", "id": note.id},
+        },
+    )
+    assert linked.status_code == 201
+    url = f"/api/v1/observations/{note.id}"
+
+    dependencies = (await client.get(f"{url}/dependencies", headers=headers)).json()
+    refused = await client.delete(url, headers=headers)
+
+    assert dependencies == {
+        "observation_id": note.id,
+        "deletable": False,
+        "reports": [{"id": report.id, "title": "Draft", "status": "draft"}],
+    }
+    assert refused.status_code == 409
+    assert refused.json()["code"] == "note_referenced_by_report"
 
 
 async def test_an_edge_that_already_dangles_does_not_block_edits(tmp_path):
@@ -720,6 +874,10 @@ async def test_relation_checks_run_inside_an_execution_worker(location):
             )
         )
         await control.delete(Asset, gone.id)
+        note = await control.create(
+            Observation(engagement_id=project.id, observation_type="note", title="Note")
+        )
+        draft = await control.create(Report(engagement_id=project.id, title="Draft"))
         coordinator = RuntimeCoordination(control.database)
         await coordinator.register_runtime("runtime", "fixture")
         lease = await coordinator.claim_project(project.id, "runtime")
@@ -742,7 +900,23 @@ async def test_relation_checks_run_inside_an_execution_worker(location):
             await ApiEntityValidator(worker).validate_delete(free)
             [listed] = await service.project_legacy_many([finding])
             [report] = await service.project_legacy_many([signed])
+            await service.create(
+                project.id,
+                ResourceRelationCreate(
+                    source=_ref(project.id, ResourceKind.REPORT, draft),
+                    predicate=RelationPredicate.INCLUDES,
+                    target=_ref(project.id, ResourceKind.NOTE, note),
+                    attribution="operator-1",
+                ),
+            )
+            linked = await _observation_dependencies(worker, note.id)
+            for edge in await service.list_relations(
+                project.id, resource=_ref(project.id, ResourceKind.ASSET, kept)
+            ):
+                await service.delete(project.id, edge.id, edge.revision)
+            await ApiEntityValidator(worker).validate_delete(kept)
 
+        assert [item.id for item in linked.reports] == [draft.id]
         assert listed.asset_ids == [kept.id]
         assert report.finding_ids == [finding.id]
     finally:

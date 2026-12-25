@@ -350,6 +350,84 @@ class ResourceRelationService:
                 ):
                     raise ConflictError("final report relations are retained")
             (await session.delete(row))
+            await self._drop_stored_reference(session, row)
+
+    @staticmethod
+    async def _drop_stored_reference(
+        session: AsyncSession, edge: ResourceRelationRow
+    ) -> None:
+        """Take a removed edge out of the entity fields that stored a copy of it.
+
+        Reads project those fields from the edges, but the delete guard scans
+        the stored ones. The entity's revision stays: what a client reads of it
+        changed with the edge, not with this copy.
+        """
+
+        # Reading the row again must see an edge dropped just before this one.
+        await session.flush()
+        for source, predicate, target, source_holds, field in PROJECTED_FIELDS:
+            if (edge.source_kind, edge.predicate, edge.target_kind) != (
+                source.value,
+                predicate.value,
+                target.value,
+            ):
+                continue
+            held_id, other_id = (
+                (edge.source_id, edge.target_id)
+                if source_holds
+                else (edge.target_id, edge.source_id)
+            )
+            row = await session.get(
+                EntityRow, held_id, with_for_update=True, populate_existing=True
+            )
+            if row is None:
+                continue
+            stored = row.payload.get(field)
+            payload = dict(row.payload)
+            if isinstance(stored, list) and other_id in stored:
+                payload[field] = [item for item in stored if item != other_id]
+            elif stored == other_id:
+                payload[field] = None
+            else:
+                continue
+            if field == "observation_ids":
+                # A note's rewritten section is only valid while it is included.
+                payload["note_transforms"] = [
+                    item
+                    for item in payload.get("note_transforms") or []
+                    if item.get("observation_id") != other_id
+                ]
+            try:
+                decode_stored(ENTITY_MODEL_BY_KIND[row.kind], payload)
+            except ValueError:
+                # diagnostic-expected: a confirmed finding must name evidence;
+                # without it the record could not be read again, so its copy
+                # stays until the finding itself is edited.
+                continue
+            row.payload = payload
+
+    async def reports_including(self, note: Observation) -> list[str]:
+        """The reports an edge makes include ``note``, stored in them or not."""
+
+        # Plain ``EntityRow``: see ``referencing_field``.
+        async with self.store.database.session() as session:
+            return list(
+                await session.scalars(
+                    select(EntityRow.id)
+                    .join(
+                        ResourceRelationRow,
+                        ResourceRelationRow.source_id == EntityRow.id,
+                    )
+                    .where(
+                        ResourceRelationRow.project_id == note.engagement_id,
+                        ResourceRelationRow.source_kind == ResourceKind.REPORT.value,
+                        ResourceRelationRow.predicate
+                        == RelationPredicate.INCLUDES.value,
+                        ResourceRelationRow.target_kind == ResourceKind.NOTE.value,
+                        ResourceRelationRow.target_id == note.id,
+                    )
+                )
+            )
 
     async def reconcile(self, request: ResourceRelationSet) -> list[ResourceRelation]:
         desired = {(target.kind.value, target.id): target for target in request.targets}
@@ -393,6 +471,7 @@ class ResourceRelationService:
                     ):
                         raise ConflictError("final report relations are retained")
                     (await session.delete(row))
+                    await self._drop_stored_reference(session, row)
             present = {(row.target_kind, row.target_id) for row in existing}
             now = utc_now()
             for target in request.targets:

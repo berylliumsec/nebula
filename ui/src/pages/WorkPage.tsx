@@ -128,7 +128,8 @@ export function WorkPage() {
   const [activityProjects, setActivityProjects] = useState<Record<string, string>>({});
   const [enabled, setEnabled] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState(false);
+  // What is being saved: "create", "track", a project's agent tools, or the item a save was made on.
+  const [saves, setSaves] = useState<ReadonlySet<string>>(new Set());
   const [error, setError] = useState<string>();
   // Why an action was refused, kept with the item or board it was made on. A
   // refresh does not clear it: the message explains what that refresh shows.
@@ -162,6 +163,17 @@ export function WorkPage() {
     shown.current.mounted = true;
     return () => { shown.current.mounted = false; };
   }, []);
+  const setSaving = (key: string, on: boolean) => setSaves((current) => {
+    const next = new Set(current);
+    if (on) next.add(key); else next.delete(key);
+    return next;
+  });
+  // A slow save holds only the buttons of its own item, project or dialog.
+  const setBusy = (on: boolean) => setSaving(place, on);
+  const busy = saves.has(place);
+  const creatingItem = saves.has("create");
+  const tracking = saves.has("track");
+  const toolsKey = `tools:${projectId ?? ""}`;
   const placeIsShown = () => shown.current.mounted && shown.current.place === place;
   const setActionError = (message?: string) => setActionErrors(({ [place]: _previous, ...others }) => message ? { ...others, [place]: message } : others);
   // Leaving drops a message already read; one that arrives later waits there.
@@ -519,7 +531,7 @@ export function WorkPage() {
   const trackWork = async (event: FormEvent) => {
     event.preventDefault();
     if (!api || !trackingAgent || (!trackItemId && !trackTitle.trim())) return;
-    setBusy(true); setTrackError(undefined);
+    setSaving("track", true); setTrackError(undefined);
     const target = `engagements/${encodeURIComponent(trackingAgent.projectId)}/work`;
     try {
       if (trackItemId) {
@@ -561,7 +573,7 @@ export function WorkPage() {
     } catch (failure) {
       void logCaughtDiagnostic("interface.work_page.track_failed", "A conversation could not be linked to Work.", failure, "work_page");
       setTrackError(errorText(failure));
-    } finally { setBusy(false); }
+    } finally { setSaving("track", false); }
   };
 
   const create = async (event: FormEvent) => {
@@ -569,7 +581,7 @@ export function WorkPage() {
     if (!api || !title.trim()) return;
     const target = projectId ?? createProjectId;
     if (!target) { setActionError("Choose a project first."); return; }
-    setBusy(true); setActionError(undefined);
+    setSaving("create", true); setActionError(undefined);
     try {
       const item = await api.request<WorkItem>(`engagements/${encodeURIComponent(target)}/work`, {
         method: "POST", body: JSON.stringify({
@@ -586,7 +598,7 @@ export function WorkPage() {
       void logCaughtDiagnostic("interface.work_page.create_failed", "A Work task could not be created.", failure, "work_page");
       setActionError(errorText(failure));
     }
-    finally { setBusy(false); }
+    finally { setSaving("create", false); }
   };
 
   const checkIn = async (event: FormEvent) => {
@@ -676,7 +688,7 @@ export function WorkPage() {
 
   const toggle = async () => {
     if (!api || !projectId) return;
-    setBusy(true); setActionError(undefined);
+    setSaving(toolsKey, true); setActionError(undefined);
     try {
       const saved = await api.request<{ work_enabled: boolean }>(`engagements/${encodeURIComponent(projectId)}/work/setting`, {
         method: "PATCH", body: JSON.stringify({ enabled: !enabled }),
@@ -687,7 +699,7 @@ export function WorkPage() {
       void logCaughtDiagnostic("interface.work_page.setting_failed", "Work agent access could not be changed.", failure, "work_page");
       setActionError(errorText(failure));
     }
-    finally { setBusy(false); }
+    finally { setSaving(toolsKey, false); }
   };
 
   return <div className="work-page page">
@@ -701,7 +713,7 @@ export function WorkPage() {
       <div className="work-head-actions">
         <span className={`work-live-state ${liveState}`} role="status">{liveState === "live" ? "Live" : liveState === "connecting" ? "Connecting…" : liveState === "offline" ? "Offline" : "Reconnecting…"}</span>
         <button className="button quiet work-refresh" type="button" aria-label="Refresh Work" title="Refresh Work" onClick={() => void reloadView()}><RefreshCw size={16} /></button>
-        {projectId && <button className="button quiet work-agent-tools-switch" type="button" aria-label={enabled ? "Disable agent tools" : "Enable agent tools"} title={enabled ? "Agent tools are on" : "Agent tools are off"} data-state={enabled ? "on" : "off"} disabled={busy || coreState !== "online"} onClick={() => void toggle()}><span>Agent tools</span><span className="work-switch-track" aria-hidden="true" /></button>}
+        {projectId && <button className="button quiet work-agent-tools-switch" type="button" aria-label={enabled ? "Disable agent tools" : "Enable agent tools"} title={enabled ? "Agent tools are on" : "Agent tools are off"} data-state={enabled ? "on" : "off"} disabled={saves.has(toolsKey) || coreState !== "online"} onClick={() => void toggle()}><span>Agent tools</span><span className="work-switch-track" aria-hidden="true" /></button>}
         <button className="button primary" type="button" disabled={!api || coreState !== "online" || (!projectId && !activeProjects.length)} onClick={() => setShowCreate(true)}><Plus size={16} /> New item</button>
       </div>
     </header>
@@ -717,7 +729,7 @@ export function WorkPage() {
         {summaryView === "working" || summaryView === "waiting" ? (summaryView === "working" ? workingAgents : waitingAgents).length ? <ul className="work-summary-list">{(summaryView === "working" ? workingAgents : waitingAgents).map((agent) => <li key={agent.sessionId}>
           <Link className="work-summary-main-link" to={resourcePath(agent.projectId, "conversation", agent.sessionId)}><strong>{agent.title}</strong><small>{projectName(agent.projectId)} · {summaryView === "working" ? "Working" : "Waiting for input"}{agent.item ? ` · ${agent.item.title}` : " · No Work item linked"}</small></Link>
           {agent.item && <Link className="work-summary-item-link" to={projectSurface(agent.item.engagement_id, "work", agent.item.id)}>Work item <ArrowRight size={14} aria-hidden="true" /></Link>}
-          {!agent.item && <button className="work-summary-track" type="button" disabled={busy || coreState !== "online"} onClick={() => openTracking(agent)}>Track work</button>}
+          {!agent.item && <button className="work-summary-track" type="button" disabled={tracking || coreState !== "online"} onClick={() => openTracking(agent)}>Track work</button>}
         </li>)}</ul> : <p className="work-empty-inline">No conversations are {summaryView === "working" ? "working right now" : "waiting for input"}.</p>
           : summaryItems.length ? <ul className="work-summary-list">{summaryItems.map((item) => <li key={item.id}>
             <Link className="work-summary-main-link" to={projectSurface(item.engagement_id, "work", item.id)}><strong>{item.title}</strong><small>{projectName(item.engagement_id)} · {assignee(item)} · {time(item.last_update_at)}</small></Link>
@@ -730,7 +742,7 @@ export function WorkPage() {
             <div className="work-panel-head"><h2 id="work-active-title">Agents working now</h2><span>{workingAgents.length}</span></div>
             {workingAgents.length ? <ul className="work-activity-list">{workingAgents.map((agent) => <li key={agent.sessionId}>
               <span className="work-live-dot" aria-hidden="true" /><div><strong>{agent.item?.title ?? agent.title}</strong><small>{projectName(agent.projectId)} · {agent.item ? time(agent.item.last_update_at) : "No Work item linked"}</small></div>
-              {!agent.item && <button className="work-summary-track" type="button" disabled={busy || coreState !== "online"} onClick={() => openTracking(agent)}>Track work</button>}
+              {!agent.item && <button className="work-summary-track" type="button" disabled={tracking || coreState !== "online"} onClick={() => openTracking(agent)}>Track work</button>}
               <Link aria-label={`Open ${agent.item?.title ?? agent.title}`} to={agent.item ? projectSurface(agent.projectId, "work", agent.item.id) : resourcePath(agent.projectId, "conversation", agent.sessionId)}><ArrowRight size={16} /></Link>
             </li>)}</ul> : <p className="work-empty-inline">No agents are working right now.</p>}
           </section>
@@ -851,11 +863,11 @@ export function WorkPage() {
       </>}
     </>}
     {editingStages && selectedProject && <WorkStageEditor key={selectedProject.id} project={selectedProject} inherited={stagesFrom ? { from: stagesFrom.name, stages: projectStages, kinds: projectKinds, outcomes: projectOutcomes } : undefined} itemCounts={Object.fromEntries(boardColumns.map((column) => [column.key, column.open.length]))} save={saveStages} close={() => setParam("stages", null)} />}
-    {showCreate && <div className="work-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) setShowCreate(false); }}><form className="work-dialog" role="dialog" aria-modal="true" aria-labelledby="work-create-title" onSubmit={(event) => void create(event)}><header><h2 id="work-create-title">New work item</h2><button className="work-dialog-close" type="button" aria-label="Close" disabled={busy} onClick={() => setShowCreate(false)}><X size={18} /></button></header>{!projectId && <label>Project<select required value={createProjectId} onChange={(event) => setCreateProjectId(event.target.value)}><option value="">Choose a project</option>{engagements.filter((project) => project.status !== "archived").map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label>}<label>Title<input autoFocus required maxLength={300} value={title} onChange={(event) => setTitle(event.target.value)} /></label>{createSchema.kinds.length > 0 && <label>Kind<select value={createKind} onChange={(event) => { setCreateKind(event.target.value); setCreateParent(""); setCreateStage(""); }}><option value="">No kind</option>{createSchema.kinds.map((kind) => <option key={kind.key} value={kind.key}>{kind.label}</option>)}</select></label>}{createKindDef?.parentKind && <label>Under<select value={createParent} onChange={(event) => setCreateParent(event.target.value)}><option value="">No parent</option>{createParents.map((item) => <option key={item.id} value={item.id}>{item.title}</option>)}</select></label>}{createStages.length > 0 && <label>Stage<select value={createStage} onChange={(event) => setCreateStage(event.target.value)}><option value="">No stage</option>{createStages.map((stage) => <option key={stage.key} value={stage.key}>{stage.label}</option>)}</select></label>}<label>Description<textarea maxLength={20000} value={description} onChange={(event) => setDescription(event.target.value)} /></label><footer><button type="button" className="button quiet" disabled={busy} onClick={() => setShowCreate(false)}>Cancel</button><button type="submit" className="button primary" aria-busy={busy} disabled={busy || !title.trim()}>{busy ? <LoaderCircle className="spin" size={16} aria-hidden="true" /> : <ListTodo size={16} />} Create item</button></footer></form></div>}
-    {trackingAgent && <div className="work-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) setTrackingAgent(null); }}><form className="work-dialog" role="dialog" aria-modal="true" aria-labelledby="work-track-title" onSubmit={(event) => void trackWork(event)}><header><h2 id="work-track-title">Track conversation work</h2><button className="work-dialog-close" type="button" aria-label="Close" title="Close" disabled={busy} onClick={() => setTrackingAgent(null)}><X size={18} aria-hidden="true" /></button></header><p className="work-track-context">{projectName(trackingAgent.projectId)} · {trackingAgent.title}</p>
+    {showCreate && <div className="work-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !creatingItem) setShowCreate(false); }}><form className="work-dialog" role="dialog" aria-modal="true" aria-labelledby="work-create-title" onSubmit={(event) => void create(event)}><header><h2 id="work-create-title">New work item</h2><button className="work-dialog-close" type="button" aria-label="Close" disabled={creatingItem} onClick={() => setShowCreate(false)}><X size={18} /></button></header>{!projectId && <label>Project<select required value={createProjectId} onChange={(event) => setCreateProjectId(event.target.value)}><option value="">Choose a project</option>{engagements.filter((project) => project.status !== "archived").map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label>}<label>Title<input autoFocus required maxLength={300} value={title} onChange={(event) => setTitle(event.target.value)} /></label>{createSchema.kinds.length > 0 && <label>Kind<select value={createKind} onChange={(event) => { setCreateKind(event.target.value); setCreateParent(""); setCreateStage(""); }}><option value="">No kind</option>{createSchema.kinds.map((kind) => <option key={kind.key} value={kind.key}>{kind.label}</option>)}</select></label>}{createKindDef?.parentKind && <label>Under<select value={createParent} onChange={(event) => setCreateParent(event.target.value)}><option value="">No parent</option>{createParents.map((item) => <option key={item.id} value={item.id}>{item.title}</option>)}</select></label>}{createStages.length > 0 && <label>Stage<select value={createStage} onChange={(event) => setCreateStage(event.target.value)}><option value="">No stage</option>{createStages.map((stage) => <option key={stage.key} value={stage.key}>{stage.label}</option>)}</select></label>}<label>Description<textarea maxLength={20000} value={description} onChange={(event) => setDescription(event.target.value)} /></label><footer><button type="button" className="button quiet" disabled={creatingItem} onClick={() => setShowCreate(false)}>Cancel</button><button type="submit" className="button primary" aria-busy={creatingItem} disabled={creatingItem || !title.trim()}>{creatingItem ? <LoaderCircle className="spin" size={16} aria-hidden="true" /> : <ListTodo size={16} />} Create item</button></footer></form></div>}
+    {trackingAgent && <div className="work-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !tracking) setTrackingAgent(null); }}><form className="work-dialog" role="dialog" aria-modal="true" aria-labelledby="work-track-title" onSubmit={(event) => void trackWork(event)}><header><h2 id="work-track-title">Track conversation work</h2><button className="work-dialog-close" type="button" aria-label="Close" title="Close" disabled={tracking} onClick={() => setTrackingAgent(null)}><X size={18} aria-hidden="true" /></button></header><p className="work-track-context">{projectName(trackingAgent.projectId)} · {trackingAgent.title}</p>
       {availableTrackItems.length > 0 && <><label>Find an existing item<input type="search" value={trackSearch} onChange={(event) => setTrackSearch(event.target.value)} placeholder="Search open items" /></label><label>Work item<select value={trackItemId} onChange={(event) => setTrackItemId(event.target.value)}><option value="">Create a new item</option>{visibleTrackItems.map((item) => <option key={item.id} value={item.id}>{item.title} · {label(item.status)}</option>)}</select></label></>}
       {!trackItemId && <label>Title<input autoFocus required maxLength={300} value={trackTitle} onChange={(event) => setTrackTitle(event.target.value)} /></label>}
       {trackError && <p className="work-track-error" role="alert">{trackError}</p>}
-      <footer><button type="button" className="button quiet" disabled={busy} onClick={() => setTrackingAgent(null)}>Cancel</button><button type="submit" className="button primary" disabled={busy || (!trackItemId && !trackTitle.trim())}>{trackItemId ? "Link item" : "Create and link"}</button></footer></form></div>}
+      <footer><button type="button" className="button quiet" disabled={tracking} onClick={() => setTrackingAgent(null)}>Cancel</button><button type="submit" className="button primary" disabled={tracking || (!trackItemId && !trackTitle.trim())}>{trackItemId ? "Link item" : "Create and link"}</button></footer></form></div>}
   </div>;
 }

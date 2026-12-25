@@ -72,21 +72,25 @@ async def _observation_dependencies(
     store: NebulaStore, observation_id: str
 ) -> ObservationDependencies:
     observation = await store.get(Observation, observation_id)
-    reports: list[ObservationReportDependency] = []
+    # A link made through the relations API is not in the report's stored array.
+    linked = await ResourceRelationService(store).reports_including(observation)
     reports = [
         ObservationReportDependency(
             id=report.id, title=report.title, status=report.status
         )
         async for report in store.iter_reference_candidates(
             Report,
-            [("observation_ids", observation_id, True)],
+            [
+                ("observation_ids", observation_id, True),
+                *(("id", report_id, False) for report_id in linked),
+            ],
             engagement_id=observation.engagement_id,
         )
     ]
     reports.sort(key=lambda report: (report.status != ReportStatus.FINAL, report.title))
     return ObservationDependencies(
         observation_id=observation_id,
-        deletable=not reports,
+        deletable=not reports and not linked,
         reports=reports,
     )
 

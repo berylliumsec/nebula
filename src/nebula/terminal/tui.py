@@ -1476,6 +1476,12 @@ class TuiUI(TerminalUI):
         self._write_composer(draft, typed)
         self._restored_draft = draft
 
+    def show_draft(self, draft: str) -> None:
+        """Return a draft to a composer that is already open for the next message."""
+        if self._main_future is not None and not self._main_future.done():
+            self._restore_draft(draft)
+            self._invalidate()
+
     def _submitted(self, value: str) -> None:
         """Show a held draft once a message, not a command, is submitted."""
         held, self._held_draft = self._held_draft, ""
