@@ -224,14 +224,13 @@ async def test_notebook_inventory_does_not_block_core_and_coalesces_scans(
     release = threading.Event()
     calls = []
 
-    # Mirrors the real async walk, whose filesystem work is synchronous.
-    async def slow_list(engagement_id):
-        calls.append(engagement_id)
+    def slow_scan(root):
+        calls.append(root)
         started.set()
         assert release.wait(2), "inventory was not released"
         return [{"path": "legacy.ipynb", "size": 1, "modified_at": "now"}]
 
-    monkeypatch.setattr(notebooks.documents, "list", slow_list)
+    monkeypatch.setattr(notebooks.documents, "scan", slow_scan)
 
     async def scenario():
         first = asyncio.create_task(notebooks.list_async(project.id))
@@ -266,13 +265,12 @@ async def test_notebook_inventory_route_keeps_core_health_responsive(
     started = threading.Event()
     release = threading.Event()
 
-    # Mirrors the real async walk, whose filesystem work is synchronous.
-    async def slow_list(self, engagement_id):
+    def slow_scan(root):
         started.set()
         assert release.wait(2), "inventory was not released"
         return []
 
-    monkeypatch.setattr(NotebookDocumentStore, "list", slow_list)
+    monkeypatch.setattr(NotebookDocumentStore, "scan", staticmethod(slow_scan))
     app = create_app(store, auth_token="test-token")
 
     async def scenario():

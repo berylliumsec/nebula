@@ -125,6 +125,13 @@ class NotebookDocumentStore:
             .expanduser()
             .resolve(strict=True)
         )
+        # A linked workspace can hold a very large tree.
+        return await asyncio.to_thread(self.scan, root)
+
+    @staticmethod
+    def scan(root: Path) -> builtins.list[dict[str, Any]]:
+        """Walk the workspace for notebooks; blocking, so never on the event loop."""
+
         entries: list[dict[str, Any]] = []
         for candidate in root.rglob("*.ipynb"):
             if len(entries) >= 1000:
@@ -779,8 +786,8 @@ class NotebookService:
                     # diagnostic-expected: index failure is visible in status and falls back to the workspace scan.
                     self._index_errors[engagement_id] = str(exc)
                     self._index_warnings.pop(engagement_id, None)
-            # A linked workspace can contain a very large tree. Never walk it
-            # on the FastAPI event loop, and share the result between callers.
+            # A linked workspace can contain a very large tree, so callers share
+            # one walk.
             entries = await self.documents.list(engagement_id)
             self._list_cache[engagement_id] = (
                 engagement.revision,
