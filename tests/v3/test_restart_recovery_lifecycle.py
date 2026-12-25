@@ -680,6 +680,7 @@ async def _callback_wait(tmp_path, manager, store, engagement):
     )
     chat = ChatService(
         store,
+        artifact_store=manager.artifact_store,
         provider_factory=lambda _: FakeProvider(profile.id, local=True),
         workspace_resolver=lambda _: tmp_path / "w" / engagement.id,
     )

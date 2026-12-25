@@ -36,6 +36,7 @@ from nebula.v3.environments import (
 from nebula.v3.runtime_platform import RuntimePlatform
 from nebula.v3.storage import NebulaStore, NotFoundError
 from nebula.v3.tools import ApprovalRequired, ToolInvocation
+from tests.v3.test_ssh_memory_runner import FakeSshRunner
 from nebula.v3.ssh_environments import (
     classify_ssh_failure,
     discover_hosts,
@@ -59,15 +60,15 @@ def test_discover_lists_concrete_hosts_with_aliases_and_comments(tmp_path):
 Host *
     ServerAliveInterval 30
 
-Host research3 research3-lan research3s-MacBook.local
-    # Resolve the MacBook by its LAN hostname;
+Host labmac labmac-lan labmacs-Laptop.example
+    # Resolve the laptop by its LAN hostname;
     # verify the model before every run.
-    HostName research3s-MacBook.local
-    User research3
+    HostName labmacs-Laptop.example
+    User labmac
 
 # >>> managed block >>>
-Host jetson
-    HostName 192.168.1.218
+Host gpulab
+    HostName 192.0.2.18
     # trailing comment is not a description
 Host=bastion-*
     User ops
@@ -79,19 +80,19 @@ Match host foo exec "true"
     scan = discover_hosts(config)
 
     assert scan.exists
-    assert [host.alias for host in scan.hosts] == ["research3", "jetson"]
-    research3, jetson = scan.hosts
-    assert research3.aliases == (
-        "research3",
-        "research3-lan",
-        "research3s-MacBook.local",
+    assert [host.alias for host in scan.hosts] == ["labmac", "gpulab"]
+    labmac, gpulab = scan.hosts
+    assert labmac.aliases == (
+        "labmac",
+        "labmac-lan",
+        "labmacs-Laptop.example",
     )
     assert (
-        research3.comment
-        == "Resolve the MacBook by its LAN hostname; verify the model before every run."
+        labmac.comment
+        == "Resolve the laptop by its LAN hostname; verify the model before every run."
     )
-    assert research3.line == 5
-    assert jetson.comment == ""
+    assert labmac.line == 5
+    assert gpulab.comment == ""
     assert scan.skipped_patterns == ["*", "bastion-*"]
     assert scan.skipped_match_blocks == 1
 
@@ -124,7 +125,7 @@ def test_parse_resolved_config_keeps_only_operator_facts(monkeypatch, tmp_path):
         ssh_environments.Path, "home", classmethod(lambda cls: tmp_path)
     )
     output = f"""user research
-hostname 192.168.1.221
+hostname 192.0.2.21
 port 2222
 identityfile {tmp_path}/.ssh/id_ed25519
 identityfile /etc/ssh/shared_key
@@ -137,7 +138,7 @@ sendenv LANG
 
     resolved = parse_resolved_config("research", output)
 
-    assert resolved.hostname == "192.168.1.221"
+    assert resolved.hostname == "192.0.2.21"
     assert resolved.user == "research"
     assert resolved.port == 2222
     assert resolved.identity_files == ("~/.ssh/id_ed25519", "/etc/ssh/shared_key")
@@ -164,7 +165,7 @@ def test_parse_resolved_config_hides_ssh_default_key_candidates(monkeypatch, tmp
 def test_remote_command_runs_in_posix_shell_without_prompts(monkeypatch):
     monkeypatch.setattr(ssh_environments, "ssh_binary", lambda: "/usr/bin/ssh")
 
-    argv = remote_command_argv("research3", "ls -la 'a b'", cwd="~/research dir")
+    argv = remote_command_argv("labmac", "ls -la 'a b'", cwd="~/research dir")
 
     assert argv[:8] == [
         "/usr/bin/ssh",
@@ -174,7 +175,7 @@ def test_remote_command_runs_in_posix_shell_without_prompts(monkeypatch):
         "ConnectTimeout=10",
         "-T",
         "--",
-        "research3",
+        "labmac",
     ]
     remote = shlex.split(argv[8])
     assert remote[:3] == ["exec", "/bin/sh", "-c"]
@@ -208,7 +209,7 @@ def test_classify_ssh_failure(stderr, status):
 
 def test_parse_probe_output():
     result = parse_probe_output(
-        "research3",
+        "labmac",
         "system=Darwin\narch=arm64\nos=macOS 26.0\nmodel=Mac17,5\ntools= python3 git xcrun\nsudo=no\nnoise\n",
         38,
     )
@@ -243,12 +244,12 @@ def test_probe_classifies_connection_failures(monkeypatch):
 
 
 CONFIG = """
-Host research3 research3-lan
-    # Apple Silicon research Mac
-    HostName research3s-MacBook.local
-    User research3
-Host jetson
-    HostName 192.168.1.218
+Host labmac labmac-lan
+    # Apple Silicon lab Mac
+    HostName labmacs-Laptop.example
+    User labmac
+Host gpulab
+    HostName 192.0.2.18
 """
 
 
@@ -281,7 +282,7 @@ def service(tmp_path, monkeypatch):
 async def test_discovery_joins_config_hosts_with_saved_settings(service):
     (
         await service.save(
-            "jetson", SshEnvironmentSettings(enabled=True, display_name="Jetson")
+            "gpulab", SshEnvironmentSettings(enabled=True, display_name="Gpulab")
         )
     )
     orphan = SshEnvironment(id="ssh:retired", alias="retired", enabled=True)
@@ -291,29 +292,29 @@ async def test_discovery_joins_config_hosts_with_saved_settings(service):
 
     assert discovery.config_exists
     assert [(host.alias, host.in_config) for host in discovery.hosts] == [
-        ("research3", True),
-        ("jetson", True),
+        ("labmac", True),
+        ("gpulab", True),
         ("retired", False),
     ]
-    research3, jetson, _ = discovery.hosts
-    assert research3.environment is None
-    assert research3.comment == "Apple Silicon research Mac"
-    assert jetson.environment.enabled and jetson.environment.label == "Jetson"
+    labmac, gpulab, _ = discovery.hosts
+    assert labmac.environment is None
+    assert labmac.comment == "Apple Silicon lab Mac"
+    assert gpulab.environment.enabled and gpulab.environment.label == "Gpulab"
 
 
 async def test_save_creates_once_then_updates_and_rejects_unknown_hosts(service):
     created = await service.save(
-        "research3",
+        "labmac",
         SshEnvironmentSettings(enabled=True, working_directory=" ~/research "),
     )
     updated = await service.save(
-        "research3",
+        "labmac",
         SshEnvironmentSettings(
             notes="Verify the model first.", expected_revision=created.revision
         ),
     )
 
-    assert created.id == "ssh:research3"
+    assert created.id == "ssh:labmac"
     assert created.command_approval == SshEnvironmentApproval.ASK
     assert updated.enabled and updated.working_directory == "~/research"
     assert updated.notes == "Verify the model first."
@@ -323,62 +324,60 @@ async def test_save_creates_once_then_updates_and_rejects_unknown_hosts(service)
 
 
 async def test_probe_records_fingerprint_and_forget_removes_settings(service):
-    probed = await service.probe("research3")
+    probed = await service.probe("labmac")
 
-    assert service.probes == ["research3"]
+    assert service.probes == ["labmac"]
     assert not probed.enabled
     assert probed.last_probe.status == "reachable"
     assert probed.last_probe.model == "Mac17,5"
-    (await service.forget("research3"))
-    assert (await service.get("research3")) is None
+    (await service.forget("labmac"))
+    assert (await service.get("labmac")) is None
 
 
 async def test_chat_selection_defaults_to_enabled_hosts_and_rejects_disabled(service):
-    (await service.save("research3", SshEnvironmentSettings(enabled=True)))
-    (await service.save("jetson", SshEnvironmentSettings(enabled=False)))
+    (await service.save("labmac", SshEnvironmentSettings(enabled=True)))
+    (await service.save("gpulab", SshEnvironmentSettings(enabled=False)))
 
     assert [
         item.alias for item in (await resolve_ssh_environments(service.store, None))
-    ] == ["research3"]
+    ] == ["labmac"]
     assert (await resolve_ssh_environments(service.store, [])) == ()
     with pytest.raises(ValueError, match="not enabled"):
-        (await resolve_ssh_environments(service.store, ["ssh:jetson"]))
+        (await resolve_ssh_environments(service.store, ["ssh:gpulab"]))
 
 
 async def test_chat_selection_adds_optional_config_metadata_to_model_tool(service):
     (
         await service.save(
-            "research3",
-            SshEnvironmentSettings(
-                enabled=True, notes="Prefer it for exact-build tests."
-            ),
+            "labmac",
+            SshEnvironmentSettings(enabled=True, notes="Prefer it for release tests."),
         )
     )
 
     selected = await resolve_ssh_environments(
-        service.store, ["ssh:research3"], config_path=service.config_path
+        service.store, ["ssh:labmac"], config_path=service.config_path
     )
     plugin = build_ssh_tool_plugins(selected)[0]
 
     assert selected[0].notes == (
-        "SSH config metadata: Apple Silicon research Mac\n"
-        "Nebula notes: Prefer it for exact-build tests."
+        "SSH config metadata: Apple Silicon lab Mac\n"
+        "Nebula notes: Prefer it for release tests."
     )
-    assert "SSH config metadata: Apple Silicon research Mac" in plugin.spec.description
-    assert "Nebula notes: Prefer it for exact-build tests." in plugin.spec.description
+    assert "SSH config metadata: Apple Silicon lab Mac" in plugin.spec.description
+    assert "Nebula notes: Prefer it for release tests." in plugin.spec.description
     # Enrichment is per turn; discovery never overwrites the operator's saved notes.
-    assert (await service.get("research3")).notes == "Prefer it for exact-build tests."
+    assert (await service.get("labmac")).notes == "Prefer it for release tests."
 
 
 async def test_chat_selection_without_config_metadata_keeps_saved_notes(service):
     (
         await service.save(
-            "jetson", SshEnvironmentSettings(enabled=True, notes="Use for CUDA work.")
+            "gpulab", SshEnvironmentSettings(enabled=True, notes="Use for CUDA work.")
         )
     )
 
     selected = await resolve_ssh_environments(
-        service.store, ["ssh:jetson"], config_path=service.config_path
+        service.store, ["ssh:gpulab"], config_path=service.config_path
     )
 
     assert selected[0].notes == "Use for CUDA work."
@@ -389,20 +388,20 @@ async def test_chat_selection_without_config_metadata_keeps_saved_notes(service)
 
 
 async def test_several_hosts_can_be_enabled_for_one_chat_at_once(service):
-    (await service.save("research3", SshEnvironmentSettings(enabled=True)))
-    (await service.save("jetson", SshEnvironmentSettings(enabled=True)))
+    (await service.save("labmac", SshEnvironmentSettings(enabled=True)))
+    (await service.save("gpulab", SshEnvironmentSettings(enabled=True)))
 
     discovery = await service.discover()
     assert [host.environment.enabled for host in discovery.hosts] == [True, True]
     automatic = await resolve_ssh_environments(service.store, None)
-    assert [item.alias for item in automatic] == ["jetson", "research3"]
+    assert [item.alias for item in automatic] == ["gpulab", "labmac"]
     explicit = await resolve_ssh_environments(
-        service.store, ["ssh:research3", "ssh:jetson"]
+        service.store, ["ssh:labmac", "ssh:gpulab"]
     )
-    assert [item.alias for item in explicit] == ["research3", "jetson"]
+    assert [item.alias for item in explicit] == ["labmac", "gpulab"]
     assert [plugin.spec.name for plugin in build_ssh_tool_plugins(automatic)] == [
-        "ssh.jetson.run_command",
-        "ssh.research3.run_command",
+        "ssh.gpulab.run_command",
+        "ssh.labmac.run_command",
     ]
 
 
@@ -415,15 +414,15 @@ async def test_api_lists_saves_probes_and_forgets(service):
 
     listed = await client.get("/api/v1/ssh-environments")
     saved = await client.put(
-        "/api/v1/ssh-environments/research3",
+        "/api/v1/ssh-environments/labmac",
         json={"enabled": True, "command_approval": "allow"},
     )
-    probed = await client.post("/api/v1/ssh-environments/research3/probe")
+    probed = await client.post("/api/v1/ssh-environments/labmac/probe")
     missing = await client.put("/api/v1/ssh-environments/nope", json={"enabled": True})
-    forgotten = await client.delete("/api/v1/ssh-environments/research3")
+    forgotten = await client.delete("/api/v1/ssh-environments/labmac")
 
     assert listed.status_code == 200
-    assert [host["alias"] for host in listed.json()["hosts"]] == ["research3", "jetson"]
+    assert [host["alias"] for host in listed.json()["hosts"]] == ["labmac", "gpulab"]
     assert saved.status_code == 200 and saved.json()["command_approval"] == "allow"
     assert probed.json()["last_probe"]["os_version"] == "macOS 26.0"
     assert probed.json()["enabled"] is True
@@ -436,9 +435,9 @@ async def test_api_lists_saves_probes_and_forgets(service):
 
 def test_tool_spec_describes_host_and_follows_approval_policy():
     environment = SshEnvironment(
-        id="ssh:research3s-MacBook.local",
-        alias="research3s-MacBook.local",
-        display_name="Research Mac",
+        id="ssh:labmacs-Laptop.example",
+        alias="labmacs-Laptop.example",
+        display_name="Lab Mac",
         enabled=True,
         notes="Verify the model first.",
         working_directory="~/research",
@@ -456,14 +455,14 @@ def test_tool_spec_describes_host_and_follows_approval_policy():
 
     ask_plugin, allow_plugin = build_ssh_tool_plugins((environment, allowed))
 
-    assert ask_plugin.spec.name == ssh_tool_name("research3s-MacBook.local")
-    assert ask_plugin.spec.name.startswith("ssh.research3s-macbook-local-")
-    assert ssh_tool_name("jetson") == "ssh.jetson.run_command"
+    assert ask_plugin.spec.name == ssh_tool_name("labmacs-Laptop.example")
+    assert ask_plugin.spec.name.startswith("ssh.labmacs-laptop-example-")
+    assert ssh_tool_name("gpulab") == "ssh.gpulab.run_command"
     assert ask_plugin.spec.requires_approval is True
     assert allow_plugin.spec.requires_approval is False
     description = ask_plugin.spec.description
     assert description.splitlines()[0] == (
-        "Run a shell command on the operator's machine Research Mac (SSH host research3s-MacBook.local)."
+        "Run a shell command on the operator's machine Lab Mac (SSH host labmacs-Laptop.example)."
     )
     for fragment in (
         "macOS 26.0 arm64",
@@ -483,6 +482,34 @@ def _local_shell(monkeypatch):
         return ["/bin/sh", "-c", script]
 
     monkeypatch.setattr(environments.ssh, "remote_command_argv", argv)
+
+
+class _LocalMemoryRunner(FakeSshRunner):
+    """A host with the protected memory runner; admitted scripts run locally."""
+
+    async def run(self, job_id, command, *, timeout_seconds):
+        await super().run(job_id, command, timeout_seconds=timeout_seconds)
+        process = await asyncio.create_subprocess_exec(
+            "/bin/sh",
+            "-c",
+            command,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout_seconds)
+        return process.returncode, stdout, stderr, False
+
+
+def _managed_host(monkeypatch, runner_type=_LocalMemoryRunner):
+    """Give the host a protected memory runner; raw SSH must never be used."""
+
+    async def raw(*_args, **_kwargs):
+        raise AssertionError("raw SSH must not run")
+
+    monkeypatch.setattr(environments, "run_remote_command", raw)
+    monkeypatch.setattr(
+        environments, "SshMemoryRunner", lambda alias, **_: runner_type(alias)
+    )
 
 
 async def _platform_components(tmp_path, store, environment):
@@ -530,7 +557,7 @@ def _invocation(components, tool_name, arguments):
 async def test_allowed_host_runs_through_the_broker_and_records_output(
     tmp_path, monkeypatch
 ):
-    _local_shell(monkeypatch)
+    _managed_host(monkeypatch)
     store = NebulaStore(tmp_path / "nebula.db")
     environment = SshEnvironment(
         id="ssh:lab",
@@ -549,28 +576,39 @@ async def test_allowed_host_runs_through_the_broker_and_records_output(
     )
 
     assert result.exit_code == 3
+    assert result.execution["memory_managed"] is True
     assert result.execution["ssh_alias"] == "lab"
     assert result.execution["cwd"] == str(tmp_path)
     assert result.receipt is not None
 
 
 async def test_ssh_start_failure_records_diagnostic_and_returns_failed_receipt(
+    tmp_path,
     monkeypatch,
 ):
-    environment = SshEnvironment(id="ssh:lab", alias="lab", enabled=True)
-    plugin = build_ssh_tool_plugins((environment,))[0]
+    class UnavailableRunner(FakeSshRunner):
+        async def run(self, job_id, command, *, timeout_seconds):
+            raise OSError("private remote path /secret/work was unavailable")
+
+    _managed_host(monkeypatch, UnavailableRunner)
+    store = NebulaStore(tmp_path / "nebula.db")
+    environment = SshEnvironment(
+        id="ssh:lab",
+        alias="lab",
+        enabled=True,
+        command_approval=SshEnvironmentApproval.ALLOW,
+    )
+    components = await _platform_components(tmp_path, store, environment)
     recorded = []
-
-    async def failed_command(*_args, **_kwargs):
-        raise OSError("private remote path /secret/work was unavailable")
-
-    monkeypatch.setattr(environments, "run_remote_command", failed_command)
     monkeypatch.setattr(
         environments,
         "record_caught_exception",
         lambda *args, **kwargs: recorded.append((args, kwargs)),
     )
-    result = await plugin.execute(SimpleNamespace(arguments={"command": "true"}), None)
+    result = await components.broker.execute(
+        _invocation(components, ssh_tool_name("lab"), {"command": "true"}),
+        components.scope,
+    )
 
     assert result.exit_code == 1
     assert recorded[0][0][:3] == (
@@ -588,7 +626,7 @@ async def test_ssh_start_failure_records_diagnostic_and_returns_failed_receipt(
 async def test_ask_host_stops_for_approval_then_runs_once_approved(
     tmp_path, monkeypatch
 ):
-    _local_shell(monkeypatch)
+    _managed_host(monkeypatch)
     store = NebulaStore(tmp_path / "nebula.db")
     environment = SshEnvironment(id="ssh:lab", alias="lab", enabled=True)
     components = await _platform_components(tmp_path, store, environment)
@@ -617,7 +655,7 @@ async def test_ask_host_stops_for_approval_then_runs_once_approved(
 async def test_project_never_policy_auto_approves_provider_ssh_tool(
     tmp_path, monkeypatch
 ):
-    _local_shell(monkeypatch)
+    _managed_host(monkeypatch)
     store = NebulaStore(tmp_path / "nebula.db")
     (
         await store.create(
