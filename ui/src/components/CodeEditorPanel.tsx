@@ -114,6 +114,18 @@ function nextUntitledPath(directory: string, entries: WorkspaceEntry[], buffers:
   return directory ? `${directory}/${name}` : name;
 }
 
+type RestoreProblem = { kind: "waiting" } | { kind: "failed"; reason: string };
+
+/** Stands in for a reopened tab's editor until its file has loaded, so nothing typed or saved can replace the file. */
+function EditorRestorePane({ filePath, problem, onRetry }: { filePath: string; problem?: RestoreProblem; onRetry(): void }) {
+  if (problem?.kind === "failed") return <div className="code-editor-restore">
+    <DiagnosticErrorNotice error={`Could not restore ${filePath}: ${problem.reason}`} fallback="The file could not be restored." compact />
+    <p>The workspace file is unchanged. Editing starts once it loads.</p>
+    <button className="button quiet" type="button" onClick={onRetry}><RefreshCw size={13} /> Retry</button>
+  </div>;
+  return <p className="code-editor-restore" role="status">{problem ? `Waiting for the project to start. ${filePath} loads when it does.` : `Loading ${filePath}…`}</p>;
+}
+
 export function CodeEditorPanel({ active, api, engagementId, editorSessionKey, workspacePath, engagementName, providers = [], harnesses = [], onRun, onOpenTerminal, onManageFiles, onCreateFindingDraft, onUseWithAssistant, initialWorkspaceSearch, initialChanges, initialOpenPath, initialOpenLine, initialOpenRequest, fileMarks, changeMarks, onActiveFileChange }: CodeEditorPanelProps) {
 
   const sidebarSize = useEditorSidebarWidth();
@@ -181,19 +193,21 @@ export function CodeEditorPanel({ active, api, engagementId, editorSessionKey, w
   const gitMarks = useMemo(() => sourceControlMarks(sourceControl.status), [sourceControl.status]);
   const [preferencesOpen, setPreferencesOpen] = useState(false);
   const [environmentOpen, setEnvironmentOpen] = useState(false);
-  const [restoreRetry, setRestoreRetry] = useState(0);
+  // Why a reopened tab has no content yet. Until its file loads the tab is not editable.
+  const [restoreProblems, setRestoreProblems] = useState<Record<string, RestoreProblem>>({});
   const [navigation, setNavigation] = useState<{ line: number; column: number; request: number }>();
   const [preserving, setPreserving] = useState(false);
   const [preservedEvidence, setPreservedEvidence] = useState<Record<string, { evidenceId: string; sha256: string }>>({});
   const [languageServerState, setLanguageServerState] = useState<LanguageServerState>("connecting");
   const restoringIds = useRef(new Set<string>());
-  const failedRestoreIds = useRef(new Set<string>());
+  const restoreController = useRef(new AbortController());
   const buffersRef = useRef(buffers);
   const updateBufferRef = useRef(updateBufferById);
   const reconcileRequest = useRef(0);
   buffersRef.current = buffers;
   updateBufferRef.current = updateBufferById;
   const suggestionRuntimes = useMemo(() => codeSuggestionRuntimeOptions(providers, harnesses), [providers, harnesses]);
+  const unrestored = Boolean(buffer?.restoreFromCore);
   const dirty = Boolean(buffer && (!buffer.existing || buffer.content !== buffer.savedContent));
   const activeSavedPath = buffer?.existing ? buffer.filePath : undefined;
   useEffect(() => { onActiveFileChange?.(activeSavedPath); }, [activeSavedPath, onActiveFileChange]);
@@ -384,32 +398,48 @@ export function CodeEditorPanel({ active, api, engagementId, editorSessionKey, w
     setNotice(undefined);
     setWorkspaceConflicts({});
     setSidebarMode(initialChanges ? "source-control" : "files");
-    failedRestoreIds.current.clear();
-    restoringIds.current.clear();
   }, [engagementId]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    restoreController.current = controller;
+    restoringIds.current.clear();
+    setRestoreProblems({});
+    return () => controller.abort();
+  }, [api, engagementId]);
 
   useEffect(() => {
     if (!active) return;
     for (const candidate of [primaryBuffer, secondaryBuffer]) {
-      if (!candidate?.restoreFromCore || restoringIds.current.has(candidate.id) || failedRestoreIds.current.has(candidate.id)) continue;
+      if (!candidate?.restoreFromCore || restoringIds.current.has(candidate.id) || restoreProblems[candidate.id]?.kind === "failed") continue;
+      const { signal } = restoreController.current;
       restoringIds.current.add(candidate.id);
-      void api.downloadWorkspaceFile(engagementId, candidate.filePath)
+      const waiting = () => setRestoreProblems((current) => ({ ...current, [candidate.id]: { kind: "waiting" } }));
+      void readWhenProjectReady(api.projectRuntime, () => api.downloadWorkspaceFile(engagementId, candidate.filePath, signal), signal, waiting)
         .then(decodeWorkspaceFile)
-        .then((decoded) => updateBufferById(candidate.id, {
-          byteOrderMark: decoded.byteOrderMark,
-          content: decoded.content,
-          expectedSha256: decoded.sha256,
-          restoreFromCore: false,
-          savedContent: decoded.content,
-        }))
-        .catch((restoreError) => {
-          failedRestoreIds.current.add(candidate.id);
-          void logCaughtDiagnostic("interface.code_editor.restore", "A restored editor tab could not reload its workspace file.", restoreError, "code_editor");
-          setError(restoreError instanceof Error ? `Could not restore ${candidate.filePath}: ${restoreError.message}` : `Could not restore ${candidate.filePath}.`);
+        .then((decoded) => {
+          if (signal.aborted) return;
+          updateBufferById(candidate.id, {
+            byteOrderMark: decoded.byteOrderMark,
+            content: decoded.content,
+            expectedSha256: decoded.sha256,
+            restoreFromCore: false,
+            savedContent: decoded.content,
+          });
         })
-        .finally(() => restoringIds.current.delete(candidate.id));
+        .catch((restoreError) => {
+          if (signal.aborted) return;
+          void logCaughtDiagnostic("interface.code_editor.restore", "A restored editor tab could not reload its workspace file.", restoreError, "code_editor");
+          setRestoreProblems((current) => ({ ...current, [candidate.id]: { kind: "failed", reason: restoreError instanceof Error ? restoreError.message : "The file could not be read." } }));
+        })
+        .finally(() => { if (!signal.aborted) restoringIds.current.delete(candidate.id); });
     }
-  }, [active, api, engagementId, primaryBuffer, restoreRetry, secondaryBuffer, updateBufferById]);
+  }, [active, api, engagementId, primaryBuffer, restoreProblems, secondaryBuffer, updateBufferById]);
+
+  const retryRestore = (id: string) => setRestoreProblems((current) => {
+    const { [id]: _failed, ...rest } = current;
+    return rest;
+  });
 
   useEffect(() => {
     if (!anyDirty) return;
@@ -497,7 +527,8 @@ export function CodeEditorPanel({ active, api, engagementId, editorSessionKey, w
   };
 
   const save = useCallback(async (force = false, target = buffer, closeOnSuccess = false) => {
-    if (!target || savingRef.current || (!force && workspaceConflicts[target.id])) return;
+    // A tab whose file has not loaded holds no text of its own to save.
+    if (!target || target.restoreFromCore || savingRef.current || (!force && workspaceConflicts[target.id])) return;
     const path = target.filePath.trim();
     if (!validWorkspacePath(path)) {
       setValidationError("Enter a workspace-relative file path without empty, . or .. segments.");
@@ -808,7 +839,7 @@ export function CodeEditorPanel({ active, api, engagementId, editorSessionKey, w
   };
 
   const runDraft = () => {
-    if (!buffer || !onRun) return;
+    if (!buffer || unrestored || !onRun) return;
     const language = executionLanguage(buffer.filePath);
     if (!language) {
       setError("Reviewed execution currently supports Python and shell files. Use Terminal for this language.");
@@ -858,7 +889,7 @@ export function CodeEditorPanel({ active, api, engagementId, editorSessionKey, w
   };
 
   const draftCandidateFinding = async () => {
-    if (!buffer?.existing || dirty || preserving || !buffer.expectedSha256 || !onCreateFindingDraft) return;
+    if (!buffer?.existing || unrestored || dirty || preserving || !buffer.expectedSha256 || !onCreateFindingDraft) return;
     const cached = preservedEvidence[buffer.id]?.sha256 === buffer.expectedSha256;
     const approved = await confirm({
       title: "Draft an evidence-backed candidate finding?",
@@ -936,7 +967,7 @@ export function CodeEditorPanel({ active, api, engagementId, editorSessionKey, w
 
   const editorPane = (candidate: WorkbenchEditorBuffer, pane: "primary" | "secondary") => <div className={`code-editor-pane${candidate.id === buffer?.id ? " active" : ""}`} key={`${pane}:${candidate.id}`}>
     {secondaryBuffer && <header><button className="code-editor-pane-focus" type="button" aria-label={`Focus ${candidate.filePath} editor`} aria-pressed={candidate.id === buffer?.id} onClick={() => focusPane(candidate.id)}><span>{candidate.filePath}</span></button>{pane === "secondary" && <button className="icon-button subtle" type="button" aria-label="Close split editor" onClick={closeSplit}><X size={14} /></button>}</header>}
-    {isMarkdownPath(candidate.filePath) && previewBufferIds.has(candidate.id) ? <EditorMarkdownPreview content={candidate.content} filePath={candidate.filePath} /> : <CodeMirrorSurface active={active && sidebarMode === "files" && (!sidebarSize.compact || !mobileFilesOpen)} ariaLabel={secondaryBuffer ? `${pane === "primary" ? "Primary" : "Secondary"} code editor: ${candidate.filePath}` : "Code editor"} filePath={candidate.filePath} fontSize={preferences.fontSize} tabSize={preferences.tabSize} wordWrap={sidebarSize.compact ? preferences.compactWordWrap : preferences.wordWrap} initialViewport={viewport.current.get(candidate.id)} onStoreViewport={(value) => viewport.current.set(candidate.id, value)} saveKey={codeMirrorKey(preferences.keybindings.save)} value={candidate.content} changeMarks={changeMarks?.[candidate.filePath]} breakpointLines={breakpoints[candidate.filePath] ?? []} onToggleBreakpoint={(line) => toggleBreakpoint(candidate.filePath, line)} definitionRequest={candidate.id === buffer?.id ? definitionRequest : 0} findRequest={candidate.id === buffer?.id ? findRequest : 0} gotoLineRequest={candidate.id === buffer?.id ? gotoLineRequest : 0} bracketPairColors={preferences.bracketPairColors} indentGuides={preferences.indentGuides} minimap={preferences.minimap && !sidebarSize.compact} stickyScroll={preferences.stickyScroll && !sidebarSize.compact} problemsRequest={candidate.id === buffer?.id ? problemsRequest : 0} formatRequest={candidate.id === buffer?.id ? formatRequest : 0} referencesRequest={candidate.id === buffer?.id ? referencesRequest : 0} renameRequest={candidate.id === buffer?.id ? renameRequest : 0} reveal={candidate.id === buffer?.id ? navigation : undefined} onFocus={() => focusPane(candidate.id)} onChange={(content) => updateBufferById(candidate.id, { content })} onSelectionChange={(text, from, to) => { if (candidate.id === buffer?.id) setSelection(text ? { text, from, to } : undefined); }} completionSource={candidate.filePath.endsWith(".py") ? undefined : completionSource} languageServer={candidate.filePath.endsWith(".py") ? { apiBaseUrl: api.baseUrl ?? "/api/v1", engagementId, token: api.getToken?.(), onState: setLanguageServerState } : undefined} onCursorChange={(line, column) => { if (candidate.id === buffer?.id) setCursor({ line, column }); }} onSave={() => void save(false, candidate)} />}
+    {candidate.restoreFromCore ? <EditorRestorePane filePath={candidate.filePath} problem={restoreProblems[candidate.id]} onRetry={() => retryRestore(candidate.id)} /> : isMarkdownPath(candidate.filePath) && previewBufferIds.has(candidate.id) ? <EditorMarkdownPreview content={candidate.content} filePath={candidate.filePath} /> : <CodeMirrorSurface active={active && sidebarMode === "files" && (!sidebarSize.compact || !mobileFilesOpen)} ariaLabel={secondaryBuffer ? `${pane === "primary" ? "Primary" : "Secondary"} code editor: ${candidate.filePath}` : "Code editor"} filePath={candidate.filePath} fontSize={preferences.fontSize} tabSize={preferences.tabSize} wordWrap={sidebarSize.compact ? preferences.compactWordWrap : preferences.wordWrap} initialViewport={viewport.current.get(candidate.id)} onStoreViewport={(value) => viewport.current.set(candidate.id, value)} saveKey={codeMirrorKey(preferences.keybindings.save)} value={candidate.content} changeMarks={changeMarks?.[candidate.filePath]} breakpointLines={breakpoints[candidate.filePath] ?? []} onToggleBreakpoint={(line) => toggleBreakpoint(candidate.filePath, line)} definitionRequest={candidate.id === buffer?.id ? definitionRequest : 0} findRequest={candidate.id === buffer?.id ? findRequest : 0} gotoLineRequest={candidate.id === buffer?.id ? gotoLineRequest : 0} bracketPairColors={preferences.bracketPairColors} indentGuides={preferences.indentGuides} minimap={preferences.minimap && !sidebarSize.compact} stickyScroll={preferences.stickyScroll && !sidebarSize.compact} problemsRequest={candidate.id === buffer?.id ? problemsRequest : 0} formatRequest={candidate.id === buffer?.id ? formatRequest : 0} referencesRequest={candidate.id === buffer?.id ? referencesRequest : 0} renameRequest={candidate.id === buffer?.id ? renameRequest : 0} reveal={candidate.id === buffer?.id ? navigation : undefined} onFocus={() => focusPane(candidate.id)} onChange={(content) => updateBufferById(candidate.id, { content })} onSelectionChange={(text, from, to) => { if (candidate.id === buffer?.id) setSelection(text ? { text, from, to } : undefined); }} completionSource={candidate.filePath.endsWith(".py") ? undefined : completionSource} languageServer={candidate.filePath.endsWith(".py") ? { apiBaseUrl: api.baseUrl ?? "/api/v1", engagementId, token: api.getToken?.(), onState: setLanguageServerState } : undefined} onCursorChange={(line, column) => { if (candidate.id === buffer?.id) setCursor({ line, column }); }} onSave={() => void save(false, candidate)} />}
   </div>;
 
   const showEditor = () => { setSidebarMode("files"); setMobileFilesOpen(false); };
@@ -963,7 +994,7 @@ export function CodeEditorPanel({ active, api, engagementId, editorSessionKey, w
         {onOpenTerminal && <button className="button quiet" type="button" onClick={onOpenTerminal}><SquareTerminal size={16} /> Terminal</button>}
         <IconAction icon={PanelLeft} label={sidebarVisible ? "Hide file explorer" : "Show file explorer"} aria-pressed={sidebarVisible} onClick={() => { if (changes) showFiles(); else setSidebarVisible((value) => !value); }} />
         <IconAction icon={Columns2} label={secondaryBuffer ? "Close split" : "Split editor"} disabled={buffers.length < 2} onClick={() => secondaryBuffer ? closeSplit() : splitEditor()} />
-        {buffer && onRun && <button className="button secondary" type="button" disabled={!executionLanguage(buffer.filePath)} onClick={runDraft}><Play size={15} /> Review &amp; run</button>}
+        {buffer && onRun && <button className="button secondary" type="button" disabled={unrestored || !executionLanguage(buffer.filePath)} onClick={runDraft}><Play size={15} /> Review &amp; run</button>}
       </div>
     </header>
     <aside className="code-editor-sidebar" aria-label="Editor files" hidden={changes}>
@@ -1008,7 +1039,7 @@ export function CodeEditorPanel({ active, api, engagementId, editorSessionKey, w
             {buffer.existing ? <WorkspaceBreadcrumbs path={parentPath(buffer.filePath)} currentFile={activeLabel} label="Active file path" onFolder={revealFolder} /> : <label><span className="sr-only">File path</span><span aria-hidden="true">/workspace/</span><input aria-label="File path" value={buffer.filePath} disabled={saving} spellCheck={false} onChange={(event) => updateBuffer({ filePath: event.target.value })} /></label>}
           </div>
           <div className="code-editor-actions">
-            <span className={`code-editor-dirty${dirty || conflict ? " dirty" : ""}`} role="status">{saving ? "Saving…" : conflict ? "Disk conflict" : dirty ? "Unsaved draft" : <><Check size={13} /> Saved to workspace</>}</span>
+            <span className={`code-editor-dirty${dirty || conflict ? " dirty" : ""}`} role="status">{saving ? "Saving…" : unrestored ? "Not loaded" : conflict ? "Disk conflict" : dirty ? "Unsaved draft" : <><Check size={13} /> Saved to workspace</>}</span>
             {isMarkdownPath(buffer.filePath) && <div className="code-editor-markdown-actions" role="group" aria-label="Markdown view">
               <IconAction icon={PencilLine} label="Edit Markdown" aria-pressed={!previewBufferIds.has(buffer.id)} onClick={() => setPreviewBufferIds((current) => { const next = new Set(current); next.delete(buffer.id); return next; })} />
               <IconAction icon={Eye} label="Preview Markdown" aria-pressed={previewBufferIds.has(buffer.id)} onClick={() => setPreviewBufferIds((current) => new Set(current).add(buffer.id))} />
@@ -1035,14 +1066,14 @@ export function CodeEditorPanel({ active, api, engagementId, editorSessionKey, w
               <button className="button quiet" type="button" onClick={() => setRenameRequest((request) => request + 1)}><PencilLine size={16} /> Rename symbol</button>
               <button className="button quiet" type="button" onClick={() => setDebuggerOpen(true)}><Bug size={16} /> Debug saved Python</button>
             </>}
-            <button className="button quiet" type="button" disabled={!suggestionRuntimes.length} onClick={openSuggestion}><Sparkles size={16} /> Suggest</button>
-            {onUseWithAssistant && <button className="button quiet" type="button" onClick={() => onUseWithAssistant({ text: buffer.content, sourceKind: "workspace_file", sourceId: buffer.filePath, sourceLabel: buffer.filePath, truncated: false })}><MessageSquareText size={16} /> Ask Nebula</button>}
-            {onCreateFindingDraft && <button className="button quiet" type="button" disabled={!buffer.existing || dirty || preserving} onClick={() => void draftCandidateFinding()}><Bug size={16} /> Candidate finding</button>}
-            <button className="button quiet" type="button" disabled={!buffer.existing || dirty || preserving} onClick={() => void preserveAsEvidence()}><FileCheck2 size={16} /> Preserve as Evidence</button>
+            <button className="button quiet" type="button" disabled={unrestored || !suggestionRuntimes.length} onClick={openSuggestion}><Sparkles size={16} /> Suggest</button>
+            {onUseWithAssistant && <button className="button quiet" type="button" disabled={unrestored} onClick={() => onUseWithAssistant({ text: buffer.content, sourceKind: "workspace_file", sourceId: buffer.filePath, sourceLabel: buffer.filePath, truncated: false })}><MessageSquareText size={16} /> Ask Nebula</button>}
+            {onCreateFindingDraft && <button className="button quiet" type="button" disabled={!buffer.existing || unrestored || dirty || preserving} onClick={() => void draftCandidateFinding()}><Bug size={16} /> Candidate finding</button>}
+            <button className="button quiet" type="button" disabled={!buffer.existing || unrestored || dirty || preserving} onClick={() => void preserveAsEvidence()}><FileCheck2 size={16} /> Preserve as Evidence</button>
             <label className="code-editor-completion-toggle"><input type="checkbox" checked={localCompletionEnabled} onChange={(event) => setLocalCompletionEnabled(event.target.checked)} /> Local completions</label>
           </div>}
         </header>
-        {error && <><DiagnosticErrorNotice error={error} fallback="The editor operation failed." compact />{failedRestoreIds.current.size > 0 && <button className="button quiet code-editor-restore-retry" type="button" onClick={() => { failedRestoreIds.current.clear(); setError(undefined); setRestoreRetry((revision) => revision + 1); }}><RefreshCw size={13} /> Retry restored files</button>}</>}{validationError && <InlineValidationNotice message={validationError} />}{notice && <p className="workspace-notice" role="status">{notice}</p>}
+        {error && <DiagnosticErrorNotice error={error} fallback="The editor operation failed." compact />}{validationError && <InlineValidationNotice message={validationError} />}{notice && <p className="workspace-notice" role="status">{notice}</p>}
         {conflict && <div className="code-editor-conflict" role="alert"><ShieldAlert size={17} /><span><strong>{conflict === "deleted" ? "Workspace file was deleted" : "Newer workspace version detected"}</strong><small>{conflict === "deleted" ? "Your unsaved draft is still open. Save it under a new name." : "Your draft is still open. Compare the versions before choosing what to keep."}</small></span>
           {conflict === "deleted" ? <button className="button quiet" type="button" onClick={keepDeletedDraft}><FilePlus2 size={15} /> Save as new</button> : <div className="code-conflict-actions">
             <button className="button quiet" type="button" onClick={() => void reloadConflict()}><RotateCcw size={15} /> Reload saved version</button>
@@ -1060,7 +1091,7 @@ export function CodeEditorPanel({ active, api, engagementId, editorSessionKey, w
         <div className="code-phone-editor-actions">
           <button className="button quiet" type="button" onClick={() => setFindRequest((request) => request + 1)}><Search size={16} /> Find</button>
           <button className="button quiet" type="button" onClick={() => setTabsOpen(true)}>Open tabs ({buffers.length})</button>
-          {onRun && <button className="button secondary" type="button" disabled={!executionLanguage(buffer.filePath)} onClick={runDraft}><Play size={15} /> Review &amp; run</button>}
+          {onRun && <button className="button secondary" type="button" disabled={unrestored || !executionLanguage(buffer.filePath)} onClick={runDraft}><Play size={15} /> Review &amp; run</button>}
         </div>
       </> : <><StandardEmptyState icon={<Braces size={25} />} title="Open a file to start editing" explanation="Browse the workspace or search to jump to a file." primaryAction={<><button className="button primary" type="button" onClick={() => void createFile()}><FilePlus2 size={15} /> New file</button>{onRun && <button className="button secondary" type="button" onClick={() => setTasksOpen(true)}><ListTodo size={15} /> Project tasks</button>}</>} />{error && <DiagnosticErrorNotice error={error} fallback="The editor operation failed." compact />}</>}
       {persistenceState === "failed" && <div className="code-editor-persistence-error" role="alert"><ShieldAlert size={15} /><span><strong>Hot-exit recovery is unavailable</strong><small>Save workspace files before closing this browser. {persistenceError}</small></span><button className="button quiet" type="button" onClick={retryPersistence}>Retry</button></div>}

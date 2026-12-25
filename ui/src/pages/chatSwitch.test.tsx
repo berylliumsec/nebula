@@ -116,11 +116,11 @@ const composer = () => screen.getByRole("textbox", { name: "Message the analyst 
 const type = (text: string) => fireEvent.change(composer(), { target: { value: text } });
 const transcript = () => document.querySelector(".chat-scroll")?.textContent ?? "";
 
-async function open() {
+async function open(ready = true) {
   window.history.replaceState({}, "", "/projects/e1/workbench?view=chat&session=s1");
   render(<BrowserRouter><ThemeProvider><WorkspaceProvider><DialogProvider><App /></DialogProvider></WorkspaceProvider></ThemeProvider></BrowserRouter>);
   await screen.findByText("Saved in s1", {}, { timeout: 8_000 });
-  await waitFor(() => expect(composer()).toBeEnabled());
+  if (ready) await waitFor(() => expect(composer()).toBeEnabled());
   const show = screen.queryByRole("button", { name: "Show conversations" });
   if (show) fireEvent.click(show);
   await settle();
@@ -542,4 +542,106 @@ it("names the conversation when an action on one that is not open fails", async 
   fireEvent.click(within(await screen.findByRole("menu", { name: "Actions for Chat Alpha" })).getByRole("menuitem", { name: "Archive" }));
   await waitFor(() => expect(notice()).toHaveTextContent("The chat is still working."));
   expect(notice()).not.toHaveTextContent(/Chat (Alpha|Beta)/);
+}, 30_000);
+
+// A send that never reached Core's history gives the operator's message back.
+const history = (...extra: string[]) => () => [saved("s1"), ...extra.map((content, index) => saved("s1", "user", content, { id: `m-new-${index}`, sequence: index + 2 }))];
+const press = (name: string | RegExp) => fireEvent.click(screen.getByRole("button", { name }));
+const lost = () => { throw new TypeError("Failed to fetch"); };
+const editAlpha = (text: string) => {
+  replies["POST chat/sessions/s1/rewind"] = () => ({ session: chat("s1", "Chat Alpha"), messages: [], replaced: [{ ...saved("s1"), metadata: { replaced_at: entity.updated_at, replaced_group_id: "g" } }] });
+  press("Edit message");
+  fireEvent.change(screen.getByRole("textbox", { name: "Edit message" }), { target: { value: text } });
+  press("Resend");
+};
+
+it.each([
+  ["refused with 422", () => json({ detail: "Core refused this request" }, 422), /Not sent; your message is kept\. Core refused this request/],
+  ["refused with 409", () => json({ detail: "Project is held" }, 409), /Not sent; your message is kept\. Project is held/],
+  ["lost on the network", lost, /Not confirmed as sent; your message is kept/],
+] as const)("a send %s returns its text, image and excerpt beside newer typing", async (_name, reply, notice) => {
+  replies["POST chat/images"] = imageReply;
+  const finish = hold("POST chat/completions", reply);
+  await open();
+  attach();
+  await screen.findByAltText("alpha.png");
+  const source = screen.getByText("Saved in s1");
+  const range = document.createRange();
+  range.selectNodeContents(source);
+  document.getSelection()!.removeAllRanges();
+  document.getSelection()!.addRange(range);
+  fireEvent.pointerUp(source);
+  fireEvent.click(await screen.findByRole("button", { name: "Add context to chat" }));
+  await screen.findByLabelText("Selected context pack");
+  type("A long prompt");
+  press("Send message");
+  await waitFor(() => expect(sent("POST chat/completions")).toHaveLength(1));
+  expect(composer()).toHaveValue("");
+  type("Next thought");
+  await finish();
+  await waitFor(() => expect(composer()).toHaveValue("A long prompt\n\nNext thought"));
+  expect(screen.getByAltText("alpha.png")).toBeInTheDocument();
+  expect(screen.getByLabelText("Selected context pack")).toHaveTextContent("1 selection");
+  expect(screen.getByText(notice)).toBeInTheDocument();
+  await settle(500);
+  expect(sent("POST chat/completions")).toHaveLength(1);
+}, 30_000);
+
+it("a lost send that Core did save is shown as saved and not offered again", async () => {
+  replies["POST chat/completions"] = lost;
+  await open();
+  replies["GET chat/sessions/s1/messages"] = history("A long prompt");
+  type("A long prompt");
+  press("Send message");
+  await screen.findByText(/Core saved this message/);
+  expect(transcript()).toContain("A long prompt");
+  expect(composer()).toHaveValue("");
+}, 30_000);
+
+it("an unconfirmed message leaves the composer once Core's history shows it", async () => {
+  replies["POST chat/completions"] = lost;
+  await open();
+  type("A long prompt");
+  press("Send message");
+  await waitFor(() => expect(composer()).toHaveValue("A long prompt"));
+  type("A long prompt\n\nNext thought");
+  replies["GET chat/sessions/s1/messages"] = history("A long prompt");
+  press("Reload conversation");
+  await waitFor(() => expect(composer()).toHaveValue("Next thought"));
+  expect(screen.getByText(/Core did save your earlier message/)).toBeInTheDocument();
+}, 30_000);
+
+it("a message left behind before Core answered waits in its own chat", async () => {
+  replies["POST chat/completions"] = (_body, init) => new Promise((_resolve, reject) => { init!.signal!.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError"))); });
+  await open();
+  type("Meant for Alpha");
+  press("Send message");
+  await waitFor(() => expect(sent("POST chat/completions")).toHaveLength(1));
+  await pick("Beta");
+  expect(composer()).toHaveValue("");
+  await pick("Alpha");
+  await waitFor(() => expect(composer()).toHaveValue("Meant for Alpha"));
+  expect(screen.getByText(/Not confirmed as sent/)).toBeInTheDocument();
+  expect(sent("POST chat/completions")).toHaveLength(1);
+}, 30_000);
+
+it("an edit that cannot be sent leaves the conversation and the wording alone", async () => {
+  replies["GET providers"] = () => [{ ...entity, id: "p1", name: "Local", provider_type: "vllm", endpoint: null, enabled: false, is_local: true, secret_ref: null, model_allowlist: ["m"], capabilities: { streaming: true }, privacy: { local_only: true, residency: [], permits_sensitive_data: false }, metadata: { default_model: "m" } }];
+  await open(false);
+  editAlpha("My corrected wording");
+  await screen.findByText(/the conversation is unchanged\. This chat's assistant is not available/);
+  expect(screen.getByRole("textbox", { name: "Edit message" })).toHaveValue("My corrected wording");
+  expect(sent("POST chat/sessions/s1/rewind")).toHaveLength(0);
+}, 30_000);
+
+it("an edit refused after its rewind returns above the composer's draft", async () => {
+  replies["POST chat/completions"] = () => json({ detail: "Core refused this request" }, 422);
+  replies["GET chat/sessions/s1/messages"] = () => [saved("s1", "user", "Saved in s1", { content_blocks: [{ type: "text", text: "Saved in s1" }, { type: "image", artifact_id: "img-1", media_type: "image/png", alt: "alpha.png" }] })];
+  await open();
+  type("Unrelated draft");
+  replies["GET chat/sessions/s1/messages"] = () => [];
+  editAlpha("My corrected wording");
+  await waitFor(() => expect(composer()).toHaveValue("My corrected wording\n\nUnrelated draft"));
+  expect(screen.getByRole("button", { name: "Remove alpha.png" })).toBeInTheDocument();
+  expect(sent("POST chat/completions")).toHaveLength(1);
 }, 30_000);

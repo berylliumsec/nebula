@@ -8,6 +8,8 @@ export function ChatSearchPanel({search, onSelect, open, onClose}: {open: boolea
   const [bookmarked, setBookmarked] = useState(false);
   const [currentOnly, setCurrentOnly] = useState(true);
   const [page, setPage] = useState<ChatSearchPage>();
+  // The search the shown page answers; the fields may have been edited since.
+  const searched = useRef({query, bookmarked, currentOnly});
   const [index, setIndex] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
@@ -18,8 +20,10 @@ export function ChatSearchPanel({search, onSelect, open, onClose}: {open: boolea
     const request = ++generation.current;
     setBusy(true); setError(undefined);
     try {
-      const result = await search(query, bookmarked, currentOnly, offset);
+      const asked = offset > 0 ? searched.current : {query, bookmarked, currentOnly};
+      const result = await search(asked.query, asked.bookmarked, asked.currentOnly, offset);
       if (generation.current !== request) return;
+      searched.current = asked;
       // "More matches" extends the list: earlier hits and the current match stay where they are.
       if (offset > 0) setPage(current => current ? {items: [...current.items, ...result.items], next_offset: result.next_offset} : result);
       else { setPage(result); setIndex(0); }

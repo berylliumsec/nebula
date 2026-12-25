@@ -81,3 +81,18 @@ test("More matches extends the result list and keeps the current match", async (
   expect(screen.getByRole("button", {name: /Hit 2/})).toHaveAttribute("aria-current", "true");
   expect(screen.queryByRole("button", {name: "More matches"})).not.toBeInTheDocument();
 });
+
+test("More matches continues the search on screen, not edited fields", async () => {
+  const hit = (id: string) => ({message_id: id, session_id: "s", title: "T", role: "user", excerpt: "alpha", sequence: 1});
+  const search = vi.fn().mockResolvedValueOnce({items: [hit("1")], next_offset: 20}).mockResolvedValue({items: [hit("2")], next_offset: 40});
+  render(<ChatSearchPanel open onClose={vi.fn()} search={search} onSelect={vi.fn()} />);
+  await userEvent.type(screen.getByRole("searchbox", {name: "Search transcript"}), "alpha{Enter}");
+  await screen.findByText("More matches");
+  await userEvent.type(screen.getByRole("searchbox", {name: "Search transcript"}), " beta");
+  await userEvent.click(screen.getByRole("checkbox", {name: "This conversation"}));
+  await userEvent.click(screen.getByText("More matches"));
+  await waitFor(() => expect(screen.getAllByRole("listitem")).toHaveLength(2));
+  await userEvent.click(screen.getByText("More matches"));
+  await waitFor(() => expect(search).toHaveBeenCalledTimes(3));
+  expect(search.mock.calls.slice(1)).toEqual([["alpha", false, true, 20], ["alpha", false, true, 40]]);
+});

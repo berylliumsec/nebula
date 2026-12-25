@@ -266,3 +266,41 @@ describe("selection handoffs after the operator moves on", () => {
     },
   );
 });
+
+function ProjectDrafts() {
+  const drafts = useWorkbenchDrafts();
+  const request = { text: "Project one excerpt", sourceKind: "evidence", sourceId: "e1", sourceLabel: "Evidence" };
+  return <>
+    <button onClick={() => { drafts.requestChatContext(request); drafts.requestNoteDraft(request); }}>Draft</button>
+    <button onClick={drafts.clearAssistantDrafts}>Clear pack</button>
+    <output data-testid="note-draft">{drafts.noteDraft?.text ?? "none"}</output>
+    <output data-testid="execution-draft">{drafts.executionDraft?.text ?? "none"}</output>
+    <p data-selection-source-kind="terminal" data-selection-source-label="Terminal">whoami</p>
+  </>;
+}
+
+it("keeps a project's drafts out of other projects and gives them back on return", async () => {
+  state.createHandoff.mockReset().mockResolvedValue({ id: "handoff-one", revision: 1 });
+  state.cancelHandoff.mockClear();
+  const app = () => <MemoryRouter initialEntries={["/projects/project-1/evidence"]}><WorkbenchDraftProvider><ContextRecipientProbe /><ProjectDrafts /></WorkbenchDraftProvider></MemoryRouter>;
+  const view = render(app());
+  const open = (projectId: string) => { state.projectId = projectId; view.rerender(app()); };
+  await userEvent.click(screen.getByText("Draft"));
+  const command = screen.getByText("whoami");
+  const range = document.createRange();
+  range.selectNodeContents(command);
+  document.getSelection()?.removeAllRanges();
+  document.getSelection()?.addRange(range);
+  fireEvent.pointerUp(command);
+  await userEvent.click(screen.getByRole("button", { name: /Run/ }));
+  const shown = () => ["assistant-context-count", "note-draft", "execution-draft"].map((id) => screen.getByTestId(id).textContent);
+  expect(shown()).toEqual(["1", "Project one excerpt", "whoami"]);
+  open("project-2");
+  expect(shown()).toEqual(["0", "none", "none"]);
+  // Clearing here neither empties nor cancels the other project's pack.
+  await userEvent.click(screen.getByText("Clear pack"));
+  open("project-1");
+  expect(shown()).toEqual(["1", "Project one excerpt", "whoami"]);
+  expect(state.cancelHandoff).not.toHaveBeenCalled();
+  document.getSelection()?.removeAllRanges();
+});
