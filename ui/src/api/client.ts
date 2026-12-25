@@ -214,6 +214,7 @@ import type {
 } from "./types";
 import { REASONING_EFFORTS } from "./types";
 import { subagentLimit } from "./subagentLimits";
+import { parseExactJson } from "./exactJson";
 import { websocketAuthProtocol } from "./events";
 import {
   logDiagnostic,
@@ -5758,9 +5759,9 @@ export class ApiClient {
     }).then((value) => value.items);
   }
 
-  async request<T>(path: string, init: RequestInit = {}, receiptWaitMs?: number): Promise<T> {
+  async request<T>(path: string, init: RequestInit = {}, receiptWaitMs?: number, parse?: (text: string) => unknown): Promise<T> {
     const response = await this.send(path, init, false, receiptWaitMs);
-    const value = response.status === 204 ? undefined as T : await this.parseJson<T>(response, init);
+    const value = response.status === 204 ? undefined as T : await this.parseJson<T>(response, init, parse);
     await this.completeRequest(this.responseAttempts.get(response));
     return value;
   }
@@ -5921,9 +5922,9 @@ export class ApiClient {
     return response;
   }
 
-  private async parseJson<T>(response: Response, init: RequestInit): Promise<T> {
+  private async parseJson<T>(response: Response, init: RequestInit, parse?: (text: string) => unknown): Promise<T> {
     try {
-      return (await response.json()) as T;
+      return (parse ? parse(await response.text()) : await response.json()) as T;
     } catch (error) {
       const cancelled = requestWasCancelled(error, init.signal);
       void logDiagnostic({
@@ -8956,6 +8957,8 @@ export class ApiClient {
     return this.request<WireStructuredResult>(
       `projects/${encodeURIComponent(projectId)}/structured-results/${encodeURIComponent(resultId)}`,
       { signal },
+      undefined,
+      parseExactJson,
     ).then(mapStructuredResult);
   }
 
@@ -8980,6 +8983,8 @@ export class ApiClient {
           hints: body.hints ?? null,
         }),
       },
+      undefined,
+      parseExactJson,
     ).then((value) => mapStructuredResult(value.result));
   }
 

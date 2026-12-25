@@ -1,8 +1,9 @@
 import { useState } from "react";
 import { Table2, Share2 } from "lucide-react";
 import type { PresentationPlan } from "./hints";
-import { isScalar, typeLabel, type NormalizedResult, type ResultNode } from "./normalize";
+import { isScalar, type NormalizedResult, type ResultNode } from "./normalize";
 import { fieldLabel, PropertyGrid, type NodeSelection } from "./PropertyGrid";
+import { isRedacted, shownType } from "./redaction";
 import { ScalarValue } from "./ValueView";
 
 interface OverviewViewProps extends NodeSelection {
@@ -26,7 +27,7 @@ export function OverviewView({ result, plan, onOpenTable, onOpenGraph, selected,
   if (isScalar(root.type)) {
     return <section className="structured-overview">
       <p className="structured-derived">This result is a single {root.type} value.</p>
-      <p className="structured-inspector-value"><ScalarValue value={root.value} /></p>
+      <p className="structured-inspector-value"><ScalarValue value={root.value} redacted={isRedacted(plan, root)} /></p>
     </section>;
   }
 
@@ -62,7 +63,7 @@ export function OverviewView({ result, plan, onOpenTable, onOpenGraph, selected,
           return <li key={child.path}>
             <button type="button" className="structured-collection" onClick={(event) => onSelect(child, event.currentTarget)}>
               <strong>{fieldLabel(plan, child)}</strong>
-              <small>{typeLabel(child)}</small>
+              <small>{shownType(plan, child)}</small>
             </button>
             {table && <button type="button" className="button quiet" onClick={() => onOpenTable(table.path)}>
               <Table2 size={14} aria-hidden="true" /> Open as table

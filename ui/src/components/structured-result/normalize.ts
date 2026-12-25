@@ -7,6 +7,8 @@
  * than a copy of it. The input is never rewritten: this layer only describes.
  */
 
+import { ExactNumber } from "../../api/exactJson";
+
 export type RuntimeType =
   | "object"
   | "array"
@@ -117,6 +119,7 @@ export function runtimeTypeOf(value: unknown): RuntimeType {
     case "boolean":
       return "boolean";
     case "object":
+      if (value instanceof ExactNumber) return "number";
       return plainObject(value as object) ? "object" : "unsupported";
     default:
       return "unsupported";

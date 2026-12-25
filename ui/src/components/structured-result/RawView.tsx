@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Download, Search } from "lucide-react";
+import { Download, Eye, EyeOff, Search } from "lucide-react";
 import { logCaughtDiagnostic } from "../../diagnostics";
+import { stringifyExactJson } from "../../api/exactJson";
 import { CopyAction } from "./ValueView";
 import { MAX_RAW_LINES, renderRaw } from "./rawText";
 
@@ -12,18 +13,26 @@ interface RawViewProps {
   title: string;
   /** A path the inspector asked to reveal, scrolled to and highlighted. */
   anchorPath?: string;
+  /** Fields a hint asked to mask on screen until they are revealed. */
+  redacted?: ReadonlySet<string>;
 }
 
 /**
  * The unmodified result, printed as JSON. Everything else in the dashboard is
  * derived from this text; this view is the one that shows it as published.
  */
-export function RawView({ value, title, anchorPath }: RawViewProps) {
-  const document_ = useMemo(() => renderRaw(value), [value]);
+export function RawView({ value, title, anchorPath, redacted }: RawViewProps) {
+  const [revealedValue, setRevealedValue] = useState<{ value: unknown }>();
+  const revealed = revealedValue !== undefined && Object.is(revealedValue.value, value);
+  // Copy and Download always use the published text; only the screen is masked.
+  const published = useMemo(() => renderRaw(value), [value]);
+  const masked = useMemo(() => redacted?.size ? renderRaw(value, { redacted }) : undefined, [redacted, value]);
+  const document_ = masked && !revealed ? masked : published;
   const [query, setQuery] = useState("");
   const [start, setStart] = useState(0);
   const [match, setMatch] = useState(0);
-  const anchorRef = useRef<HTMLSpanElement>(null);
+  const [target, setTarget] = useState<{ line: number; block: ScrollLogicalPosition }>();
+  const targetRef = useRef<HTMLSpanElement>(null);
 
   const matches = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -35,28 +44,35 @@ export function RawView({ value, title, anchorPath }: RawViewProps) {
     return found;
   }, [document_.lines, query]);
 
-  const anchorLine = anchorPath ? document_.lineForPath.get(anchorPath) : undefined;
+  /** Bring one line on screen, moving the printed window only when it must. */
+  const goTo = (line: number, block: ScrollLogicalPosition) => {
+    setStart((current) => line >= current && line < current + WINDOW ? current : Math.max(0, line - Math.floor(WINDOW / 4)));
+    setTarget({ line, block });
+  };
   useEffect(() => {
-    if (anchorLine === undefined) return;
-    setStart(Math.max(0, anchorLine - Math.floor(WINDOW / 4)));
-  }, [anchorLine]);
-  useEffect(() => {
-    if (anchorLine === undefined) return;
     // Not every environment implements scrolling; the line is highlighted
     // either way, and a missing scroll must not take the view down.
-    if (typeof anchorRef.current?.scrollIntoView === "function") anchorRef.current.scrollIntoView({ block: "center" });
-  }, [anchorLine, start]);
+    if (target && typeof targetRef.current?.scrollIntoView === "function") targetRef.current.scrollIntoView({ block: target.block });
+  }, [start, target]);
 
+  const anchorLine = anchorPath ? document_.lineForPath.get(anchorPath) : undefined;
+  useEffect(() => {
+    if (anchorLine !== undefined) goTo(anchorLine, "center");
+  }, [anchorLine]);
+
+  const showMatch = (index: number) => {
+    setMatch(index);
+    if (matches[index] !== undefined) goTo(matches[index], "nearest");
+  };
+  // "Match 1" is the one on screen, from the first keystroke.
+  useEffect(() => showMatch(0), [matches]);
   const jump = (step: number) => {
-    if (matches.length === 0) return;
-    const next = (match + step + matches.length) % matches.length;
-    setMatch(next);
-    setStart(Math.max(0, matches[next] - Math.floor(WINDOW / 4)));
+    if (matches.length > 0) showMatch((match + step + matches.length) % matches.length);
   };
 
   const download = () => {
     try {
-      const text = document_.truncated ? safeText(value) : `${document_.lines.join("\n")}\n`;
+      const text = published.truncated ? safeText(value) : `${published.lines.join("\n")}\n`;
       const url = URL.createObjectURL(new Blob([text], { type: "application/json" }));
       const anchor = window.document.createElement("a");
       anchor.href = url;
@@ -80,16 +96,23 @@ export function RawView({ value, title, anchorPath }: RawViewProps) {
         <p className="structured-derived">The result exactly as it was published. Every other view is derived from this text.</p>
       </div>
       <div className="structured-raw-actions">
-        <CopyAction text={document_.truncated ? safeText(value) : document_.lines.join("\n")} label="Copy raw JSON" />
+        <CopyAction text={published.truncated ? safeText(value) : published.lines.join("\n")} label={masked?.masked ? "Copy raw JSON, including hidden values" : "Copy raw JSON"} />
         <button type="button" className="button quiet" onClick={download}><Download size={15} aria-hidden="true" /> Download</button>
       </div>
     </header>
+
+    {masked !== undefined && masked.masked > 0 && <div className="structured-raw-controls">
+      <p role="status">{masked.masked.toLocaleString()} hidden {masked.masked === 1 ? "value is" : "values are"} {revealed ? "shown" : "masked"} here. Copy and Download include {masked.masked === 1 ? "it" : "them"}.</p>
+      <button type="button" className="structured-inline-button" onClick={() => setRevealedValue(revealed ? undefined : { value })}>
+        {revealed ? <><EyeOff size={13} aria-hidden="true" /> Hide</> : <><Eye size={13} aria-hidden="true" /> Reveal</>}
+      </button>
+    </div>}
 
     <div className="structured-raw-controls">
       <label className="structured-search">
         <Search size={15} aria-hidden="true" />
         <span className="sr-only">Search the raw result</span>
-        <input type="search" value={query} placeholder="Search raw JSON" onChange={(event) => { setQuery(event.target.value); setMatch(0); if (event.target.value.trim()) setStart(0); }} />
+        <input type="search" value={query} placeholder="Search raw JSON" onChange={(event) => setQuery(event.target.value)} />
       </label>
       {query.trim() && <p role="status">
         {matches.length === 0 ? "No match" : `Match ${match + 1} of ${matches.length}${matches.length >= 5_000 ? "+" : ""}`}
@@ -111,9 +134,10 @@ export function RawView({ value, title, anchorPath }: RawViewProps) {
         const anchored = anchorLine === number;
         return <span
           key={number}
-          ref={anchored ? anchorRef : undefined}
+          ref={number === target?.line ? targetRef : undefined}
           className="structured-raw-line"
           data-match={highlighted ? "true" : undefined}
+          aria-current={number === matches[match] ? "true" : undefined}
           data-anchor={anchored ? "true" : undefined}
         >{line}{"\n"}</span>;
       })}
@@ -129,7 +153,7 @@ export function RawView({ value, title, anchorPath }: RawViewProps) {
 
 function safeText(value: unknown): string {
   try {
-    return JSON.stringify(value, null, 2) ?? "null";
+    return stringifyExactJson(value) ?? "null";
   } catch (error) {
     void logCaughtDiagnostic("interface.structured_result.raw_encode_failed", "A structured result could not be encoded as JSON text.", error, "structured_result");
     return String(value);

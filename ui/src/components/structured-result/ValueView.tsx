@@ -3,7 +3,8 @@ import { Check, Copy, Eye, EyeOff } from "lucide-react";
 import { StatusChip } from "../SurfacePrimitives";
 import { logCaughtDiagnostic } from "../../diagnostics";
 import { copySelectionText } from "../selection/selectionActions";
-import { formatValue, type FormatHint, type FormattedValue } from "./format";
+import { MASK } from "./redaction";
+import { compactValue, formatValue, type FormatHint, type FormattedValue } from "./format";
 
 /** Copy exactly what a producer published, never the display form. */
 export function CopyAction({ text, label, className = "" }: { text: string; label: string; className?: string }) {
@@ -39,6 +40,8 @@ interface ScalarValueProps {
   redacted?: boolean;
   /** A sibling field named the language of this text, if one did. */
   language?: string;
+  /** Keep multi-line text on one line, for a row that cannot hold a block. */
+  inline?: boolean;
   className?: string;
 }
 
@@ -86,23 +89,31 @@ function Rendered({ formatted }: { formatted: FormattedValue }) {
  * One scalar, formatted conservatively. Truncation is always reversible in
  * place, and the exact value is on the copy action beside it.
  */
-export function ScalarValue({ name, value, format, redacted = false, language, className = "" }: ScalarValueProps) {
+export function ScalarValue({ name, value, format, redacted = false, language, inline = false, className = "" }: ScalarValueProps) {
   const [expanded, setExpanded] = useState(false);
-  const [revealed, setRevealed] = useState(false);
+  // Revealing applies to this value only, never to one that replaces it.
+  const [revealedValue, setRevealedValue] = useState<{ value: unknown }>();
+  const revealed = revealedValue !== undefined && Object.is(revealedValue.value, value);
   const formatted = formatValue(name, value, format);
 
   if (redacted && !revealed) {
     return <span className={`structured-value structured-redacted ${className}`.trim()}>
-      <span className="structured-mono" aria-hidden="true">••••••••</span>
+      <span className="structured-mono" aria-hidden="true">{MASK}</span>
       <span className="sr-only">Value hidden by a presentation hint</span>
-      <button type="button" className="structured-inline-button" onClick={() => setRevealed(true)}>
+      <button type="button" className="structured-inline-button" onClick={() => setRevealedValue({ value })}>
         <Eye size={13} aria-hidden="true" /> Reveal
       </button>
     </span>;
   }
 
+  const hide = redacted && <button type="button" className="structured-inline-button" onClick={() => setRevealedValue(undefined)}>
+    <EyeOff size={13} aria-hidden="true" /> Hide
+  </button>;
+
   if (typeof value === "string" && value.includes("\n")) {
-    return <TextBlock text={value} language={language} />;
+    return inline
+      ? <span className={`structured-value ${className}`.trim()}><span className="structured-mono">{compactValue(value.replace(/\n/g, " ⏎ "))}</span>{hide}</span>
+      : <><TextBlock text={value} language={language} />{hide}</>;
   }
 
   return <span className={`structured-value ${className}`.trim()} data-kind={formatted.kind}>
@@ -112,8 +123,6 @@ export function ScalarValue({ name, value, format, redacted = false, language, c
     {formatted.truncated && <button type="button" className="structured-inline-button" onClick={() => setExpanded(!expanded)} aria-expanded={expanded}>
       {expanded ? "Show less" : "Show all"}
     </button>}
-    {redacted && revealed && <button type="button" className="structured-inline-button" onClick={() => setRevealed(false)}>
-      <EyeOff size={13} aria-hidden="true" /> Hide
-    </button>}
+    {hide}
   </span>;
 }
