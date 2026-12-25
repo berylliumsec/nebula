@@ -2152,7 +2152,7 @@ async def test_failed_parent_resume_fails_the_turn_and_posts_reports(
         await _until(_check_2058)
 
         parent = await store.get(ChatTurn, parent_turn_id)
-        assert "no longer enabled" in (parent.error or "")
+        assert "provider is disabled" in (parent.error or "")
         assert parent.execution_claim_id is None
         # The conversation is free again and the report was not withheld.
         assert (await chat.pending_turn(parent.session_id)) is None
