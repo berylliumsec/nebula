@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Check, ChevronDown, ChevronRight, CircleAlert, ExternalLink, LoaderCircle, Split, SquareStop, X } from "lucide-react";
 import type { ApiClient } from "../../api/client";
 import type { ChatSubagentView } from "../../api/types";
@@ -47,7 +47,9 @@ export function ChatSubagentPane({
   api, sessionId, subagents, error, onClose, onOpenConversation, onChanged, compact = false, harnessDelegation, limit,
 }: ChatSubagentPaneProps) {
   const [expanded, setExpanded] = useState<string[]>([]);
-  const [busy, setBusy] = useState<string>();
+  // Each child, and "all", has its own request; one being saved never blocks another.
+  const [busy, setBusy] = useState<ReadonlySet<string>>(() => new Set());
+  const inFlight = useRef(new Set<string>());
   const [actionError, setActionError] = useState<string>();
 
   const active = subagents.filter((item) => ACTIVE_STATUSES.has(item.status));
@@ -57,34 +59,45 @@ export function ChatSubagentPane({
     : undefined;
   const delegateTarget = [harnessDelegation?.providerName, delegateModel].filter(Boolean).join(" · ");
 
-  const decide = async (subagent: ChatSubagentView, decision: "approve" | "reject") => {
-    if (!subagent.approval || busy) return;
-    setBusy(subagent.id);
+  const begin = (key: string): boolean => {
+    if (inFlight.current.has(key)) return false;
+    inFlight.current.add(key);
+    setBusy(new Set(inFlight.current));
     setActionError(undefined);
+    return true;
+  };
+  const end = (key: string) => {
+    inFlight.current.delete(key);
+    setBusy(new Set(inFlight.current));
+  };
+  const childBusy = (id: string) => busy.has(id) || busy.has("all");
+
+  const decide = async (subagent: ChatSubagentView, decision: "approve" | "reject") => {
+    if (!subagent.approval || !begin(subagent.id)) return;
     try {
       await api.decideApproval(subagent.approval.id, { decision });
       onChanged();
     } catch (caught) {
       void logCaughtDiagnostic("interface.chat_subagents.decision_failed", "A subagent approval decision failed.", caught, "chat_subagents");
-      setActionError(caught instanceof Error ? caught.message : "The decision could not be recorded.");
+      setActionError(`${subagent.name}: ${caught instanceof Error ? caught.message : "The decision could not be recorded."}`);
     } finally {
-      setBusy(undefined);
+      end(subagent.id);
     }
   };
 
   const stop = async (subagent?: ChatSubagentView) => {
-    if (busy) return;
-    setBusy(subagent?.id ?? "all");
-    setActionError(undefined);
+    const key = subagent?.id ?? "all";
+    if (!begin(key)) return;
     try {
       if (subagent) await api.stopChatSubagent(sessionId, subagent.id);
       else await api.stopAllChatSubagents(sessionId);
       onChanged();
     } catch (caught) {
       void logCaughtDiagnostic("interface.chat_subagents.stop_failed", "A subagent could not be stopped.", caught, "chat_subagents");
-      setActionError(caught instanceof Error ? caught.message : "The subagent could not be stopped.");
+      const detail = caught instanceof Error ? caught.message : "The subagent could not be stopped.";
+      setActionError(subagent ? `${subagent.name}: ${detail}` : detail);
     } finally {
-      setBusy(undefined);
+      end(key);
     }
   };
 
@@ -150,8 +163,8 @@ export function ChatSubagentPane({
               <p>{subagent.approval.rationale || `Wants to run ${subagent.approval.tool || "a command"} in the workspace`}</p>
               {subagent.approval.detail && <pre tabIndex={0}><code>{subagent.approval.detail}</code></pre>}
               <div className="chat-subagent-approval-actions">
-                <button type="button" className="button primary" disabled={busy === subagent.id} onClick={() => void decide(subagent, "approve")}>Allow once</button>
-                <button type="button" className="button secondary" disabled={busy === subagent.id} onClick={() => void decide(subagent, "reject")}>Deny</button>
+                <button type="button" className="button primary" disabled={childBusy(subagent.id)} onClick={() => void decide(subagent, "approve")}>Allow once</button>
+                <button type="button" className="button secondary" disabled={childBusy(subagent.id)} onClick={() => void decide(subagent, "reject")}>Deny</button>
               </div>
             </div>}
 
@@ -183,7 +196,7 @@ export function ChatSubagentPane({
               <button type="button" className="button quiet" onClick={() => onOpenConversation(subagent.childSessionId)}>
                 <ExternalLink size={14} aria-hidden="true" /> Open conversation
               </button>
-              {!finished && <button type="button" className="button quiet chat-subagent-stop" disabled={busy === subagent.id} onClick={() => void stop(subagent)}>
+              {!finished && <button type="button" className="button quiet chat-subagent-stop" disabled={childBusy(subagent.id)} onClick={() => void stop(subagent)}>
                 <SquareStop size={14} aria-hidden="true" /> Stop
               </button>}
             </div>
@@ -192,7 +205,7 @@ export function ChatSubagentPane({
       })}
     </ol>
 
-    {active.length > 0 && <button type="button" className="button quiet chat-subagent-stop-all" disabled={busy === "all"} onClick={() => void stop()}>
+    {active.length > 0 && <button type="button" className="button quiet chat-subagent-stop-all" disabled={busy.has("all")} onClick={() => void stop()}>
       <SquareStop size={14} aria-hidden="true" /> Stop all subagents
     </button>}
 

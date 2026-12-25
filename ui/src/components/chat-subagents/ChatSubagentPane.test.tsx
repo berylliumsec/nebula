@@ -50,6 +50,22 @@ const paneProps = {
 describe("the subagents an operator can see and act on", () => {
   beforeEach(() => vi.clearAllMocks());
 
+  it("sends a decision and a stop for other children while the first is still being saved", async () => {
+    decideApproval.mockReturnValueOnce(new Promise(() => undefined)).mockRejectedValueOnce(new Error("Core was busy"));
+    stopChatSubagent.mockResolvedValue(undefined);
+    const waiting = (id: string, name: string) => subagent({ id, name, status: "waiting_approval", approval: { id: `approval-${id}`, status: "pending", tool: "shell", detail: "ls" } as ChatSubagentView["approval"] });
+    render(<ChatSubagentPane {...paneProps} subagents={[waiting("a", "First"), waiting("b", "Second"), waiting("c", "Third")]} />);
+    const user = userEvent.setup();
+    await user.click(screen.getAllByRole("button", { name: "Allow once" })[0]);
+    expect(screen.getAllByRole("button", { name: "Allow once" })[0]).toBeDisabled();
+    await user.click(screen.getAllByRole("button", { name: "Stop" })[2]);
+    await user.click(screen.getAllByRole("button", { name: "Deny" })[1]);
+    expect(stopChatSubagent).toHaveBeenCalledWith("parent", "c");
+    expect(decideApproval).toHaveBeenLastCalledWith("approval-b", { decision: "reject" });
+    expect(await screen.findByText("Second: Core was busy")).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "Allow once" })[0]).toBeDisabled();
+  });
+
   it("shows what each child is doing without claiming more than Core reported", () => {
     const { container } = render(<ChatSubagentPane {...paneProps} subagents={[subagent({})]} />);
     expect(screen.getByText("Map documented API routes")).toBeInTheDocument();

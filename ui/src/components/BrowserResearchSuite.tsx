@@ -81,6 +81,7 @@ function ResearchSuiteSession({ api, desktop, identity, operatorId, projectId, s
   const [repeaterHeaders, setRepeaterHeaders] = useState(initialDraft.headers);
   const [repeaterBody, setRepeaterBody] = useState(initialDraft.body);
   const [selectedRepeaterId, setSelectedRepeaterId] = useState<string | undefined>(entry.selected);
+  // Set only when the operator picks an earlier result; otherwise the newest shows.
   const [selectedResultId, setSelectedResultId] = useState<string>();
   const [fetchError, setFetchError] = useState<string>();
   const [bodyPreviews, setBodyPreviews] = useState<Record<string, string>>({});
@@ -158,12 +159,12 @@ function ResearchSuiteSession({ api, desktop, identity, operatorId, projectId, s
     setSelectedResultId(undefined);
   };
 
-  useEffect(() => {
-    if (!selectedResultId && selectedRepeaterId) {
-      const latest = workspace?.repeaterResults.filter((result) => result.tabId === selectedRepeaterId).sort((a, b) => b.sequence - a.sequence)[0];
-      if (latest) setSelectedResultId(latest.id);
-    }
-  }, [selectedResultId, selectedRepeaterId, workspace]);
+  /** Each action replaces the outcome of the one before it. */
+  const begin = () => {
+    setBusy(true);
+    setError(undefined);
+    setNotice(undefined);
+  };
 
   const sessionItems = <T extends { sessionId: string }>(items: T[] | undefined): T[] =>
     items?.filter((item) => item.sessionId === session?.id) ?? [];
@@ -171,7 +172,7 @@ function ResearchSuiteSession({ api, desktop, identity, operatorId, projectId, s
   const decideIntercept = async (id: string, decision: "forward" | "drop", edits?: { method: string; url: string; headers: Array<[string, string]> }) => {
     const item = workspace?.intercepts.find((candidate) => candidate.id === id);
     if (!item) return;
-    setBusy(true);
+    begin();
     try {
       await api.decideSecurityBrowserIntercept(item, decision, operatorId, edits);
       setNotice(decision === "forward" ? "The paused transaction was released." : "The paused transaction was dropped.");
@@ -213,7 +214,7 @@ function ResearchSuiteSession({ api, desktop, identity, operatorId, projectId, s
       setError("Request budget must be a whole number from 1 through 10000.");
       return;
     }
-    setBusy(true);
+    begin();
     try {
       await api.createSecurityBrowserCrawl(projectId, {
         sessionId: session.id,
@@ -236,7 +237,7 @@ function ResearchSuiteSession({ api, desktop, identity, operatorId, projectId, s
   };
 
   const transitionCrawl = async (crawl: SecurityBrowserCrawlJob, action: "queue" | "pause" | "resume" | "retry" | "cancel") => {
-    setBusy(true);
+    begin();
     try {
       await api.transitionSecurityBrowserCrawl(crawl, action, operatorId);
       await refresh();
@@ -250,8 +251,7 @@ function ResearchSuiteSession({ api, desktop, identity, operatorId, projectId, s
 
   const deleteCrawl = async (crawl: SecurityBrowserCrawlJob) => {
     if (!await confirm({ title: "Delete this crawl?", message: "The crawl definition and pending frontier will be deleted. Discovered target-map entries remain available.", confirmLabel: "Delete crawl", tone: "danger" })) return;
-    setBusy(true);
-    setError(undefined);
+    begin();
     try {
       await api.deleteSecurityBrowserCrawl(crawl);
       setNotice("Crawl and its pending frontier were deleted. Discovered target-map entries were retained.");
@@ -267,8 +267,7 @@ function ResearchSuiteSession({ api, desktop, identity, operatorId, projectId, s
   const saveRepeater = async (sendAfterSave: boolean) => {
     if (!session || !identity) return;
     if (sendAfterSave && !desktop) return;
-    setBusy(true);
-    setError(undefined);
+    begin();
     try {
       const headers = headerPairs(repeaterHeaders);
       const selected = workspace?.repeaterTabs.find((tab) => tab.id === selectedRepeaterId);
@@ -295,6 +294,7 @@ function ResearchSuiteSession({ api, desktop, identity, operatorId, projectId, s
       setSelectedRepeaterId(saved.id);
       if (sendAfterSave) {
         await api.transitionSecurityBrowserRepeaterTab(saved, "queue", operatorId);
+        setSelectedResultId(undefined);
         setNotice("The visible request was saved and queued for one native send.");
       } else {
         setNotice(selected ? "Repeater draft saved." : "Repeater draft created.");
@@ -333,8 +333,7 @@ function ResearchSuiteSession({ api, desktop, identity, operatorId, projectId, s
 
   const copyInterceptToRepeater = async (item: SecurityBrowserResearchWorkspace["intercepts"][number]) => {
     if (!session || !identity) return;
-    setBusy(true);
-    setError(undefined);
+    begin();
     try {
       const saved = await api.createSecurityBrowserRepeaterTab(projectId, {
         sessionId: session.id,
@@ -366,10 +365,10 @@ function ResearchSuiteSession({ api, desktop, identity, operatorId, projectId, s
     tab: SecurityBrowserResearchWorkspace["repeaterTabs"][number],
     action: "queue" | "cancel" | "retry",
   ) => {
-    setBusy(true);
-    setError(undefined);
+    begin();
     try {
       await api.transitionSecurityBrowserRepeaterTab(tab, action, operatorId);
+      if (action !== "cancel") setSelectedResultId(undefined);
       setNotice(action === "queue" || action === "retry"
         ? "Request queued for the owning desktop. It remains durable if this panel closes."
         : "Repeater request cancelled.");
@@ -384,8 +383,7 @@ function ResearchSuiteSession({ api, desktop, identity, operatorId, projectId, s
 
   const deleteRepeater = async (tab: SecurityBrowserResearchWorkspace["repeaterTabs"][number]) => {
     if (!await confirm({ title: `Delete ${tab.name}?`, message: "The durable request and its retained result history will be deleted.", confirmLabel: "Delete request", tone: "danger" })) return;
-    setBusy(true);
-    setError(undefined);
+    begin();
     try {
       await api.deleteSecurityBrowserRepeaterTab(tab);
       delete entry.drafts[tab.id];
@@ -401,8 +399,7 @@ function ResearchSuiteSession({ api, desktop, identity, operatorId, projectId, s
   };
 
   const loadRepeaterBody = async (artifactId: string) => {
-    setBusy(true);
-    setError(undefined);
+    begin();
     try {
       const blob = await api.getArtifactContent(artifactId);
       const text = await blob.text();
@@ -418,11 +415,10 @@ function ResearchSuiteSession({ api, desktop, identity, operatorId, projectId, s
 
   const decode = async (event: FormEvent) => {
     event.preventDefault();
-    setBusy(true);
+    begin();
     try {
       const result = await api.securityBrowserDecode(decoderOperation, decoderInput);
       setDecoderOutput(typeof result.result === "string" ? result.result : JSON.stringify(result.result, null, 2));
-      setError(undefined);
     } catch (caught) {
       void logCaughtDiagnostic("interface.security_browser.decoder_failed", "The browser Decoder transformation failed.", caught, "browser_research_suite");
       setError(message(caught));
@@ -433,11 +429,10 @@ function ResearchSuiteSession({ api, desktop, identity, operatorId, projectId, s
 
   const compare = async (event: FormEvent) => {
     event.preventDefault();
-    setBusy(true);
+    begin();
     try {
       const result = await api.securityBrowserCompare(compareMode, compareLeft, compareRight);
       setCompareOutput(JSON.stringify(result, null, 2));
-      setError(undefined);
     } catch (caught) {
       void logCaughtDiagnostic("interface.security_browser.comparer_failed", "The browser comparison failed.", caught, "browser_research_suite");
       setError(message(caught));
@@ -450,7 +445,7 @@ function ResearchSuiteSession({ api, desktop, identity, operatorId, projectId, s
     event.preventDefault();
     if (!session) return;
     const samples = tokenSamples.split("\n").map((value) => value.trim()).filter(Boolean);
-    setBusy(true);
+    begin();
     try {
       await api.createSecurityBrowserTokenAnalysis(projectId, { sessionId: session.id, name: "Token analysis", samples });
       setNotice("Token samples were analyzed descriptively; this is not a cryptographic certification.");

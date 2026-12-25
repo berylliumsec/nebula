@@ -18,6 +18,8 @@ const FAILURE_LIMIT = 3;
 
 export const ACTIVE_STATUSES = new Set(["running", "waiting_approval", "recovering"]);
 
+const NONE: ChatSubagentView[] = [];
+
 export interface ChatSubagentState {
   subagents: ChatSubagentView[];
   active: ChatSubagentView[];
@@ -42,8 +44,11 @@ export function useChatSubagents(
   sessionId: string | undefined,
   { enabled = true, live = false }: { enabled?: boolean; live?: boolean } = {},
 ): ChatSubagentState {
-  const [subagents, setSubagents] = useState<ChatSubagentView[]>([]);
-  const shown = useRef<ChatSubagentView[]>(subagents);
+  // The list names its conversation, so another one never shows it.
+  const [list, setList] = useState<{ sessionId?: string; items: ChatSubagentView[] }>({ items: NONE });
+  const subagents = list.sessionId === sessionId ? list.items : NONE;
+  const shown = useRef<ChatSubagentView[]>(NONE);
+  const shownFor = useRef<string>(undefined);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string>();
   const errorShown = useRef(false);
@@ -59,12 +64,18 @@ export function useChatSubagents(
     setRuntimeWait(0);
     if (!api || !sessionId || !enabled) {
       if (shown.current.length) {
-        shown.current = [];
-        setSubagents(shown.current);
+        shown.current = NONE;
+        setList({ items: NONE });
       }
       errorShown.current = false;
       setError(undefined);
       return;
+    }
+    if (shownFor.current !== sessionId) {
+      shownFor.current = sessionId;
+      shown.current = NONE;
+      errorShown.current = false;
+      setError(undefined);
     }
     const controller = new AbortController();
     let stopped = false;
@@ -88,7 +99,7 @@ export function useChatSubagents(
         failures = 0;
         if (!sameJson(shown.current, page)) {
           shown.current = page;
-          setSubagents(page);
+          setList({ sessionId, items: page });
         }
         // An idle conversation stops asking; the next response restarts it.
         if (page.some((item) => ACTIVE_STATUSES.has(item.status))) return "active";

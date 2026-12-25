@@ -194,6 +194,17 @@ describe("the floating Project Snapshot", () => {
     expect(await screen.findByText(workUpdate.summary)).toBeVisible();
   });
 
+  it("drops one conversation's progress when the operator opens another, even if its read fails", async () => {
+    const { props, rerender } = panel({ sessionId: "session-1" });
+    expect(await screen.findByText(workUpdate.summary)).toBeInTheDocument();
+    workApi.request.mockRejectedValue(new Error("Core is unavailable"));
+    rerender(<MemoryRouter><ProjectSnapshotPanel {...props} sessionId="session-2" /></MemoryRouter>);
+    expect(screen.queryByText(workUpdate.summary)).toBeNull();
+    expect(screen.getByText("Loading Work progress…")).toBeInTheDocument();
+    expect(await screen.findByText("Could not load Work progress.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+  });
+
   it("minimizes, restores on Escape, and closes on the operator's word", async () => {
     const user = userEvent.setup();
     const { props } = panel();

@@ -50,6 +50,26 @@ describe("subagent rail polling", () => {
     expect(listChatSubagents).toHaveBeenCalledTimes(5);
   });
 
+  it("never shows one conversation's children in another, even when that read fails", async () => {
+    const listChatSubagentsIfChanged = vi.fn(async (session: string) => {
+      if (session === "second") throw new Error("Core is unavailable");
+      return { items: [child("running")], etag: '"subagents-a"' };
+    });
+    const api = { listChatSubagentsIfChanged } as unknown as ApiClient;
+    const seen: number[] = [];
+    const { result, rerender } = renderHook(({ session }) => {
+      const state = useChatSubagents(api, session);
+      if (session === "second") seen.push(state.subagents.length);
+      return state;
+    }, { initialProps: { session: "first" } });
+    await advance(0);
+    expect(result.current.active).toHaveLength(1);
+    rerender({ session: "second" });
+    await advance(0);
+    expect(result.current.error).toBe("Core is unavailable");
+    expect(seen.every((count) => count === 0)).toBe(true);
+  });
+
   it("backs off while a response runs with no child active, and keeps an unchanged list's identity", async () => {
     const listChatSubagents = listing("completed");
     const api = { listChatSubagentsIfChanged: listChatSubagents } as unknown as ApiClient;

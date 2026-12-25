@@ -190,6 +190,8 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
   const [insecureTransport, setInsecureTransport] = useState(false);
   const [coreConnectionBusy, setCoreConnectionBusy] = useState(false);
   const [coreConnectionError, setCoreConnectionError] = useState<string>();
+  // The saved choice could not be read, so choosing a Core again is the repair.
+  const [coreConnectionUnreadable, setCoreConnectionUnreadable] = useState(false);
   const [coreShutdownComplete, setCoreShutdownComplete] = useState(false);
 
   const shutDownCore = async () => {
@@ -211,6 +213,7 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
       .catch((error) => {
         void logCaughtDiagnostic("interface.settings_page.core_connection_load_failed", "The UI shell Core connection preference could not be loaded.", error, "settings_page");
         setCoreConnectionError(error instanceof Error ? error.message : String(error));
+        setCoreConnectionUnreadable(true);
       });
   }, []);
 
@@ -961,7 +964,7 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
             <label><span>Remote Core origin</span><input value={remoteEndpoint} onChange={(event) => setRemoteEndpoint(event.target.value)} placeholder="https://nebula.example" autoComplete="url" /></label>
             <label><span>Bearer token</span><input value={remoteToken} onChange={(event) => setRemoteToken(event.target.value)} type="password" placeholder={coreConnection?.tokenAvailable ? "Saved token; enter a replacement" : "Remote Core token"} autoComplete="off" required /></label>
             <label className="core-connection-insecure"><input type="checkbox" checked={insecureTransport} onChange={(event) => setInsecureTransport(event.target.checked)} /><span><strong>Allow HTTP for this connection</strong><small>Bearer tokens can be intercepted on an insecure network.</small></span></label>
-            <div className="core-connection-actions"><button className="button primary" type="submit" disabled={coreConnectionBusy}>{coreConnectionBusy ? "Testing…" : "Connect UI shell to remote Core"}</button>{coreConnection?.mode === "remote" && <button className="button secondary" type="button" disabled={coreConnectionBusy} onClick={() => void invoke("use_local_backend").then(() => window.location.reload()).catch((error) => { void logCaughtDiagnostic("interface.settings_page.local_core_switch_failed", "The UI shell could not switch back to its local Core.", error, "settings_page"); setCoreConnectionError(error instanceof Error ? error.message : String(error)); })}>Use local Core</button>}</div>
+            <div className="core-connection-actions"><button className="button primary" type="submit" disabled={coreConnectionBusy}>{coreConnectionBusy ? "Testing…" : "Connect UI shell to remote Core"}</button>{(coreConnection?.mode === "remote" || coreConnectionUnreadable) && <button className="button secondary" type="button" disabled={coreConnectionBusy} onClick={() => void invoke("use_local_backend").then(() => window.location.reload()).catch((error) => { void logCaughtDiagnostic("interface.settings_page.local_core_switch_failed", "The UI shell could not switch back to its local Core.", error, "settings_page"); setCoreConnectionError(error instanceof Error ? error.message : String(error)); })}>Use local Core</button>}</div>
           </form>}
           {coreConnection?.mode !== "remote" && <div className="core-connection-actions"><button className="button secondary" type="button" disabled={coreConnectionBusy || coreShutdownComplete || (isTauriRuntime() && !coreConnection)} onClick={() => void shutDownCore()}>{coreConnectionBusy ? "Waiting for Core…" : "Shut down Core"}</button>{coreShutdownComplete && <p role="status">Core has shut down. Reopen the desktop to start it again.</p>}</div>}
           <p className="core-connection-boundary"><strong>Native execution stays on this desktop:</strong> Browser tabs, identity storage, proxy traffic, and keyring credentials run locally. Their sessions, commands, rules, receipts, and evidence synchronize with the selected Core.</p>

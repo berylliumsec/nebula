@@ -11763,6 +11763,14 @@ export class ApiClient {
     );
   }
 
+  /** Ask Core whether the Project scope allows this address; it answers 403 when not. */
+  checkSecurityBrowserNavigation(engagementId: string, url: string): Promise<{ allowed: boolean }> {
+    return this.request(`engagements/${encodeURIComponent(engagementId)}/browser-navigation-check`, {
+      method: "POST",
+      body: JSON.stringify({ url }),
+    });
+  }
+
   recordSecurityBrowserSiteNode(
     engagementId: string,
     body: {

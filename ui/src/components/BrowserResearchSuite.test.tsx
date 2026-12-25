@@ -172,4 +172,37 @@ describe("BrowserResearchSuite", () => {
       headers: [["Accept", "text/plain"]],
     }));
   });
+
+  it("shows the response of the latest send, unless the operator picked an earlier one", async () => {
+    const tab = { id: "request-1", revision: 2, sessionId: session.id, identityId: identity.id, name: "Profile", group: "", notes: "", protocol: "http", method: "GET", url: "https://app.example.test/x", headers: [], bodyTemplate: "", historyExchangeIds: [], evidenceIds: [], state: "ready", requestCount: 1 };
+    const result = (sequence: number, statusCode: number) => ({ id: `result-${sequence}`, revision: 1, tabId: tab.id, sequence, statusCode, responseHeaders: [["X-Answer", `answer ${sequence}`]], responseBytes: 1, durationMs: 1, createdAt: new Date().toISOString() });
+    let repeaterResults = [result(0, 200)];
+    const getSecurityBrowserResearch = vi.fn(async () => ({ siteNodes: [], crawlJobs: [], intercepts: [], tokenAnalyses: [], repeaterTabs: [tab], repeaterResults }));
+    renderSuite(<BrowserResearchSuite api={api({ getSecurityBrowserResearch })} desktop identity={identity} operatorId="operator" projectId="project-1" session={session} view="repeater" />);
+    fireEvent.click(await screen.findByRole("button", { name: "GET Profile" }));
+    expect(await screen.findByText("X-Answer: answer 0")).toBeInTheDocument();
+
+    repeaterResults = [result(1, 500), result(0, 200)];
+    fireEvent.focus(window);
+    expect(await screen.findByText("X-Answer: answer 1")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Response history"), { target: { value: "result-0" } });
+    repeaterResults = [result(2, 404), ...repeaterResults];
+    fireEvent.focus(window);
+    expect(await screen.findByText("Result history (3)")).toBeInTheDocument();
+    expect(screen.getByText("X-Answer: answer 0")).toBeInTheDocument();
+  });
+
+  it("replaces an earlier error once a later decision succeeds", async () => {
+    const item = { id: "intercept-1", revision: 1, sessionId: session.id, identityId: identity.id, tabId: "tab-1", transactionId: "transaction-1", phase: "request", method: "GET", url: "https://app.example.test/a", headers: [], editedHeaders: [], state: "paused", expiresAt: new Date(Date.now() + 60_000).toISOString() };
+    const decideSecurityBrowserIntercept = vi.fn().mockRejectedValueOnce(new Error("Core was busy")).mockResolvedValue(item);
+    const getSecurityBrowserResearch = vi.fn(async () => ({ siteNodes: [], crawlJobs: [], intercepts: [item], tokenAnalyses: [], repeaterTabs: [], repeaterResults: [] }));
+    renderSuite(<BrowserResearchSuite api={api({ getSecurityBrowserResearch, decideSecurityBrowserIntercept })} desktop identity={identity} operatorId="operator" projectId="project-1" session={session} view="intercepts" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Drop" }));
+    expect(await screen.findByText(/Core was busy/)).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Drop" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Drop" }));
+    expect(await screen.findByText("The paused transaction was dropped.")).toBeInTheDocument();
+    expect(screen.queryByText(/Core was busy/)).toBeNull();
+  });
 });

@@ -192,6 +192,13 @@ function FloatingProjectSnapshot({
   const [workLoading, setWorkLoading] = useState(true);
   const [workError, setWorkError] = useState<string>();
   const workReadSequence = useRef(0);
+  // Another conversation never shows this one's progress, even if its own read fails.
+  useLayoutEffect(() => {
+    workReadSequence.current += 1;
+    setCurrentWork(null);
+    setWorkError(undefined);
+    setWorkLoading(true);
+  }, [projectId, sessionId]);
   const loadWork = useCallback(async (signal?: AbortSignal) => {
     const sequence = ++workReadSequence.current;
     if (!api) { setWorkError("Core is unavailable."); setWorkLoading(false); return; }
