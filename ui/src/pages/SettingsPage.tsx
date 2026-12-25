@@ -5,7 +5,8 @@ import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Check, Contrast, KeyRound, Minus, Pencil, Plus, RefreshCw, RotateCcw, Server, Trash2, UserRound, X } from "lucide-react";
 import type { HarnessSkillSummary, LocalProviderDetection, OperatorProfile, ProviderCatalogEntry, ProviderHealth, SetupStatus, SkillCatalogInfo } from "../api/types";
-import type { ApiClient } from "../api/client";
+import { ApiError, type ApiClient } from "../api/client";
+import { sameProviderSettings } from "../api/providerRuntime";
 import { ModalSurface, useConfirmation } from "../components/DialogSystem";
 import { UpstreamProviderPicker, upstreamCatalog, type UpstreamProviderOption } from "../components/UpstreamProviderPicker";
 import { PageHeader } from "../components/PageHeader";
@@ -642,7 +643,7 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
       const existingManagementRef = (editingProvider as (ProviderHealth & { openrouterManagementSecretRef?: string }) | undefined)?.openrouterManagementSecretRef;
       const managementRef = createdManagementCredentialRef ?? existingManagementRef;
       if (editingProvider) {
-        await updateProvider(editingProvider.id, {
+        const saveOnto = (base: ProviderHealth) => updateProvider(editingProvider.id, {
           name,
           providerType,
           endpoint: endpoint || undefined,
@@ -657,9 +658,26 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
           retention: editingProvider.retention,
           residency: editingProvider.residency,
           options,
-          metadata: editingProvider.metadata,
-          expectedRevision: editingProvider.revision,
+          metadata: base.metadata,
+          expectedRevision: base.revision,
         });
+        // Core's own checks, such as the one opening this dialog starts, save the model
+        // catalog and raise the revision. Save onto that profile, but only while its
+        // settings are still the ones this dialog opened with.
+        const current = providers.find((provider) => provider.id === editingProvider.id);
+        const base = current && sameProviderSettings(current, editingProvider) ? current : editingProvider;
+        try {
+          await saveOnto(base);
+        } catch (error) {
+          if (!api || !(error instanceof ApiError) || error.status !== 409) throw error;
+          const latest = await api.getProvider(editingProvider.id);
+          if (latest.revision === base.revision) throw error;
+          if (!sameProviderSettings(latest, editingProvider)) {
+            void refreshProvider(editingProvider.id);
+            throw new Error("This provider was changed elsewhere while you were editing it. Your changes were not saved. Close this dialog and open it again to edit the current settings.");
+          }
+          await saveOnto(latest);
+        }
       } else if (selected) {
         await addProvider({
           name,

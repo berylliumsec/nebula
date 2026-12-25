@@ -20,7 +20,7 @@ export interface PendingRequest {
   path: string;
   fingerprint: string;
   headers: [string, string][];
-  /** Exact text bytes are retained when bounded; binary/large requests are read-only recoverable. */
+  /** Only a chat submission keeps its exact text, and only when bounded; see retainsBody. */
   body?: string;
   replayable: boolean;
   createdAt: number;
@@ -76,6 +76,31 @@ function validRecord(value: unknown): value is PendingRequest {
     && encodedBytes(JSON.stringify(record)) <= MAX_PENDING_RECORD_BYTES;
 }
 
+/**
+ * Whether a request's text may be kept in browser storage. Only a chat submission
+ * is ever sent from its record. Every other write can carry a secret under any
+ * field name (an MCP import's env values, a VPN key, a credential), so its record
+ * holds only the key and fingerprint that ask Core what became of it. Decide by
+ * request here; never by guessing secret field names.
+ */
+const retainsBody = (method: string, path: string) =>
+  method === "POST" && path.replace(/^\//, "") === "chat/completions";
+
+/** Older builds kept other requests' text. Drop it; the key still recovers the outcome. */
+function withoutPrivateText(record: PendingRequest): PendingRequest {
+  if (retainsBody(record.method, record.path) || (record.body === undefined && record.summary === undefined)) return record;
+  const { body: _body, summary: _summary, ...kept } = record;
+  return { ...kept, replayable: false };
+}
+
+/** Clear request text an older build stored on this device, for every Core and principal. */
+export async function clearStoredPrivateText(): Promise<void> {
+  const stale = (value: unknown): value is PendingRequest[] => Array.isArray(value) && value.every(validRecord)
+    && value.some(record => withoutPrivateText(record) !== record);
+  if (!stale(await get<unknown>(recordsKey, database))) return;
+  await update<unknown>(recordsKey, value => stale(value) ? value.map(withoutPrivateText) : value, database);
+}
+
 /** Core settles these; the local record has nothing left to recover. */
 export const FINAL_REQUEST_STATES: ReadonlySet<string> = new Set(["succeeded", "failed", "uncertain", "cancelled", "interrupted"]);
 
@@ -99,7 +124,7 @@ export class PendingRequestStore {
       if (raw !== undefined && (!Array.isArray(raw) || !raw.every(validRecord))) {
         throw new RequestNotSentError("Pending request storage is unreadable. No new request was sent.");
       }
-      const before = (raw ?? []) as PendingRequest[];
+      const before = ((raw ?? []) as PendingRequest[]).map(withoutPrivateText);
       const records = transform(before);
       if (records.some(record => encodedBytes(JSON.stringify(record)) > MAX_PENDING_RECORD_BYTES)) {
         throw new RequestNotSentError("This request is too large to save for recovery. Nothing was sent.");
@@ -192,14 +217,14 @@ export async function requestIntent(path: string, method: string, headers: Heade
     const parsed = textBody ? JSON.parse(textBody) : undefined;
     projectId = typeof parsed?.engagement_id === "string" ? parsed.engagement_id : undefined;
     sessionId = typeof parsed?.session_id === "string" ? parsed.session_id : undefined;
-    const messages = parsed?.messages;
+    const messages = retainsBody(method, path) ? parsed?.messages : undefined;
     const content = Array.isArray(messages) ? messages.at(-1)?.content : undefined;
     summary = typeof content === "string" ? content.slice(0, 160) : undefined;
   } catch { /* diagnostic-expected: binary and non-JSON mutations have no chat preview. */ }
-  // Credential creation/rotation can use the shared transport, but its secrets
-  // must never become a browser outbox. Its key/fingerprint still supports GET recovery.
-  const secretBody = /"(?:secret|password|api_key|private_key|token|confirmation_token|claim_token)"\s*:/.test(textBody ?? "");
-  const replayable = textBody !== undefined && !secretBody && encodedBytes(textBody) <= MAX_PENDING_RECORD_BYTES - 16_384;
+  // Secrets must never become a browser outbox: only a chat submission keeps its
+  // text, and not when it carries a confirmation token.
+  const confirmation = /"(?:token|confirmation_token)"\s*:/.test(textBody ?? "");
+  const replayable = textBody !== undefined && retainsBody(method, path) && !confirmation && encodedBytes(textBody) <= MAX_PENDING_RECORD_BYTES - 16_384;
   return { path, method, headers: selected as [string, string][], fingerprint,
     body: replayable ? textBody : undefined, replayable, projectId, sessionId, summary };
 }

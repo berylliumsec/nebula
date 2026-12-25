@@ -653,4 +653,19 @@ describe("offline and stale-link safety", () => {
     expect(state().assets).toHaveLength(1);
     expect(state().runs).toHaveLength(1);
   });
+
+  it("reads the profile a provider check moved on, instead of giving its revision to older settings", async () => {
+    const provider = { id: "provider", revision: 3, name: "Cached", providerType: "openrouter", state: "unchecked", enabled: true, models: [], modelAllowlist: [], options: {}, metadata: {} };
+    fixture.methods.listProviders.mockResolvedValue({ items: [provider] });
+    fixture.methods.refreshProviderHealth = vi.fn().mockResolvedValue({ providerId: "provider", healthy: true, models: ["a"], unlistedModels: [], providerRevision: 5 });
+    fixture.methods.getProvider = vi.fn().mockResolvedValue({ ...provider, revision: 5, name: "Changed elsewhere", metadata: { model_catalog_revision: "new" } });
+    render(<WorkspaceProvider><Probe /><ValueProbe /></WorkspaceProvider>);
+    await waitFor(() => expect(workspace.providers).toHaveLength(1));
+    await act(() => workspace.refreshProvider("provider"));
+    expect(workspace.providers[0]).toMatchObject({ revision: 5, name: "Changed elsewhere", state: "healthy", models: ["a"], metadata: { model_catalog_revision: "new" } });
+    fixture.methods.refreshProviderHealth.mockResolvedValue({ providerId: "provider", healthy: true, models: ["a"], unlistedModels: [], providerRevision: 6 });
+    fixture.methods.getProvider.mockRejectedValue(new Error("Core is busy"));
+    await act(() => workspace.refreshProvider("provider"));
+    expect(workspace.providers[0]).toMatchObject({ revision: 5, state: "healthy" });
+  });
 });

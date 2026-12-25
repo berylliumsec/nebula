@@ -4,7 +4,7 @@ import { readChatChunk, waitForChatReconnect } from "./chatReconnect";
 import { pairedCsrfToken } from "./pairedCsrf";
 import { ProjectHoldWatch } from "./projectHold";
 import { ProjectRuntimeRecovery, isProjectRuntimeUnavailable, parseRetryAfter, projectRuntimeDetail, projectRuntimeReason, type ProjectRuntimeProbeResult } from "./projectRuntime";
-import { FINAL_REQUEST_STATES, PendingRequestError, PendingRequestStore, encodedBytes, ephemeralScope, identityScope,
+import { FINAL_REQUEST_STATES, PendingRequestError, PendingRequestStore, clearStoredPrivateText, encodedBytes, ephemeralScope, identityScope,
   receiptId, receiptPending, requestIntent, waitForReceipt, type ContinuityScope, type PendingRequest, type RuntimeIdentity,
   type RuntimeRequestStatus } from "./durableRequests";
 import { mapTerminalSessionList, type TerminalSessionList, type WireTerminalSessionList } from "./terminalTypes";
@@ -5551,6 +5551,10 @@ export class ApiClient {
 
   /** Resolve an authenticated storage namespace; never derive one from a token or URL. */
   initializeContinuity(): Promise<ContinuityScope> {
+    // Also when this Core offers no storage identity: the text is on this device either way.
+    if (!this.continuityInitialization && typeof indexedDB !== "undefined") void clearStoredPrivateText().catch(error => {
+      logCaughtDiagnostic("interface.client.stored_request_text_not_cleared", "Request text saved by an older version could not be cleared from this browser.", error, "continuity-cleanup");
+    });
     this.continuityInitialization ??= this.request<RuntimeIdentity>("runtime/identity").then(identity => {
       let scope: ContinuityScope;
       try { scope = identityScope(identity); }
@@ -8861,9 +8865,7 @@ export class ApiClient {
         body: JSON.stringify({ model, expected_revision: expectedRevision }),
       },
     );
-    return this.request<WireProvider>(
-      `providers/${encodeURIComponent(id)}`,
-    ).then(mapProvider);
+    return this.getProvider(id);
   }
 
   listKnowledgeSources(

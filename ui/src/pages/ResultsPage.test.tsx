@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -133,5 +133,38 @@ describe("the project's published results", () => {
     const dialog = await screen.findByRole("dialog");
     await user.click(within(dialog).getByRole("button", { name: "Delete result" }));
     expect(workspace.api.deleteStructuredResult).toHaveBeenCalledWith("project-1", "result-1");
+  });
+});
+
+describe("watching while moving between results", () => {
+  const two = [summary({ id: "new", title: "Newest" }), summary({ id: "old", title: "Older" })];
+  const deleteResult = async (user: ReturnType<typeof userEvent.setup>, title: string) => {
+    await user.click(await screen.findByRole("button", { name: `Delete ${title}` }));
+    await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Delete result" }));
+  };
+
+  it("stays off after a result is opened and after it is deleted", async () => {
+    const user = userEvent.setup();
+    workspace.api.listStructuredResults.mockResolvedValue(two);
+    workspace.api.getStructuredResult.mockResolvedValue(record({ id: "old", title: "Older" }));
+    workspace.api.deleteStructuredResult.mockResolvedValue(undefined);
+    render(<Harness entry="/projects/project-1/results?follow=off" />);
+    await user.click((await screen.findByText("Older")).closest("button")!);
+    expect(location).toBe("/projects/project-1/results/old?follow=off");
+    expect(screen.getByRole("checkbox", { name: "Watch for new results" })).not.toBeChecked();
+    await deleteResult(user, "Older");
+    await waitFor(() => expect(location).toBe("/projects/project-1/results?follow=off"));
+  });
+
+  it("does not reopen a followed result that was just deleted, even before the list is read again", async () => {
+    const user = userEvent.setup();
+    // The list read after the delete never answers, so the old page stays in state.
+    workspace.api.listStructuredResults.mockResolvedValueOnce(two).mockReturnValue(new Promise(() => {}));
+    workspace.api.getStructuredResult.mockImplementation(async (_project: string, id: string) => record({ id, title: id === "new" ? "Newest" : "Older" }));
+    workspace.api.deleteStructuredResult.mockResolvedValue(undefined);
+    render(<Harness entry="/projects/project-1/results" />);
+    await deleteResult(user, "Newest");
+    await waitFor(() => expect(location).toBe("/projects/project-1/results/old"));
+    expect(screen.queryByText("Newest")).not.toBeInTheDocument();
   });
 });

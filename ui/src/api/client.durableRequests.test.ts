@@ -1,6 +1,6 @@
 import "fake-indexeddb/auto";
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
-import { createStore, del } from "idb-keyval";
+import { createStore, del, get, set } from "idb-keyval";
 import { ApiClient } from "./client";
 import { PendingRequestStore, RequestNotSentError } from "./durableRequests";
 import type { ChatStreamEvent } from "./types";
@@ -136,6 +136,37 @@ describe("durable client transport", () => {
     await expect(client.request("settings", {method: "PUT", body: "{}"})).rejects.toThrow();
     vi.spyOn(Date, "now").mockReturnValue(Date.now() + 61 * 60_000);
     expect(await client.reconcilePendingRequests()).toEqual([]);
+  });
+
+  it.each<[string, (client: ApiClient) => Promise<unknown>]>([
+    ["an MCP import's env values and headers", client => client.importMcpServers({dryRun: true, onConflict: "skip", config: {mcpServers: {
+      gh: {command: "npx", env: {GITHUB_PERSONAL_ACCESS_TOKEN: "synthetic-secret"}}, web: {url: "https://mcp.example.test", headers: {"X-Key": "synthetic-secret"}}}}})],
+    ["a VPN profile's inline key", client => client.createVpnProfile({name: "a", filename: "a.ovpn", config: "<key>synthetic-secret</key>", persistence: "vault"})],
+    ["an MCP server's arguments", client => client.createMcpServer({name: "a", arguments: ["--api-key=synthetic-secret"]})],
+    ["a credential", client => client.createCredential("synthetic-secret", "vault")],
+    ["any other route", client => client.request("future/route", {method: "POST", body: '{"anything":"synthetic-secret"}'})],
+  ])("sends %s without storing it, and a retry keeps its key", async (_label, send) => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(json(identity))
+      .mockImplementation(async () => json({detail: "Core could not save it"}, 500));
+    const client = new ApiClient({fetch}); await client.initializeContinuity();
+    await expect(send(client)).rejects.toThrow("Core could not save it");
+    expect(String(fetch.mock.calls[1][1]?.body)).toContain("synthetic-secret");
+    const stored = await get("immutable-attempts/v1", createStore("nebula-pending-requests", "requests"));
+    expect(stored).toHaveLength(1);
+    expect(JSON.stringify(stored)).not.toContain("synthetic-secret");
+    await expect(send(client)).rejects.toThrow("Core could not save it");
+    const keys = fetch.mock.calls.slice(1).map(([, init]) => new Headers(init?.headers).get("Idempotency-Key"));
+    expect(keys[1]).toBe(keys[0]);
+  });
+
+  it("clears text an older build stored on connecting, even to a Core without a storage identity", async () => {
+    const database = createStore("nebula-pending-requests", "requests");
+    await set("immutable-attempts/v1", [{key: "old", scope: "core:operator", method: "POST", path: "vpn-profiles", fingerprint: "f",
+      headers: [], body: '{"config":"synthetic-secret"}', replayable: true, createdAt: 1, state: "unconfirmed"}], database);
+    const client = new ApiClient({fetch: vi.fn<typeof globalThis.fetch>().mockResolvedValue(json({detail: "not found"}, 404))});
+    await client.initializeContinuity();
+    await vi.waitFor(async () => expect(JSON.stringify(await get("immutable-attempts/v1", database))).not.toContain("synthetic-secret"));
+    expect(await get("immutable-attempts/v1", database)).toEqual([expect.objectContaining({key: "old"})]);
   });
 
   it("rejects before sending when durable persistence is unavailable", async () => {

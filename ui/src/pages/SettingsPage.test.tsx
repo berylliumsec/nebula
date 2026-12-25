@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ApiClient } from "../api/client";
+import { ApiError, type ApiClient } from "../api/client";
 import type { ProviderCatalogEntry, ProviderHealth, SkillCatalogInfo } from "../api/types";
 import { DialogProvider } from "../components/DialogSystem";
 import { SettingsPage } from "./SettingsPage";
@@ -42,6 +42,7 @@ vi.mock("../hooks/useCredentialVault", () => ({ useCredentialVault: () => ({ sta
 vi.mock("../state/ChromeContext", () => ({ useChrome: () => ({ toolbarHost: null, trailingToolbarHost: null }) }));
 vi.mock("../diagnostics", () => ({
   logCaughtDiagnostic: vi.fn(),
+  rememberDiagnosticErrorPresentation: vi.fn(),
   DiagnosticErrorNotice: ({ error }: { error: string }) => <div role="alert">{error}</div>,
   DiagnosticsPanel: () => null,
 }));
@@ -52,6 +53,9 @@ vi.mock("../components/StorageIntegrations", () => ({ StorageIntegrations: () =>
 vi.mock("../components/HarnessSettings", () => ({ HarnessSettings: () => null }));
 vi.mock("../components/PostToolAssistantSettings", () => ({ PostToolAssistantSettings: () => null }));
 vi.mock("../components/ButlerInstructionsSettings", () => ({ ButlerInstructionsSettings: () => null }));
+vi.mock("../components/ButlerNightModeSettings", () => ({ ButlerNightModeSettings: () => null }));
+vi.mock("../components/ButlerGoalModelsSettings", () => ({ ButlerGoalModelsSettings: () => null }));
+vi.mock("../components/ButlerReviewerSettings", () => ({ ButlerReviewerSettings: () => null }));
 vi.mock("../components/ButlerCheckIntervalSettings", () => ({ ButlerCheckIntervalSettings: () => null }));
 vi.mock("../components/TypeSafeIntegrationSettings", () => ({ TypeSafeIntegrationSettings: () => null }));
 vi.mock("../components/EngagementPolicySettings", () => ({ EngagementPolicySettings: () => null }));
@@ -466,5 +470,65 @@ describe("settings page dialogs", () => {
 
     await waitFor(() => expect(workspace.createOperatorProfile).toHaveBeenCalledWith({ displayName: "Ada Lovelace", email: undefined, role: undefined }));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  });
+});
+
+describe("editing a provider while its profile moves on", () => {
+  const conflict = () => new ApiError("revision conflict on provider_profiles openrouter-profile: expected 3, found 4", 409);
+  const openEdit = async (api: Record<string, unknown> = {}) => {
+    vi.clearAllMocks();
+    workspace.api = {
+      createCredential: vi.fn().mockResolvedValue({ reference: "vault:synthetic" }),
+      deleteCredential: vi.fn().mockResolvedValue(undefined),
+      discoverLocalProviders: vi.fn().mockResolvedValue([]),
+      listOpenRouterUpstreamProviders: vi.fn().mockResolvedValue([]),
+      ...api,
+    } as unknown as ApiClient;
+    workspace.providers = [savedOpenrouter] as never[];
+    workspace.providerCatalog = [openrouter] as never[];
+    const user = userEvent.setup();
+    const tree = () => <MemoryRouter initialEntries={["/settings#provider-settings"]}><DialogProvider><SettingsPage /></DialogProvider></MemoryRouter>;
+    const view = render(tree());
+    await user.click(screen.getByRole("button", { name: "Edit OpenRouter" }));
+    const dialog = await screen.findByRole("dialog");
+    return {
+      user, dialog,
+      observe: (provider: ProviderHealth) => { workspace.providers = [provider] as never[]; view.rerender(tree()); },
+      save: () => user.click(within(dialog).getByRole("button", { name: "Save provider" })),
+    };
+  };
+  afterEach(() => { workspace.api = undefined; workspace.providers = [] as never[]; });
+
+  it("saves onto the profile and catalog its own health check stored", async () => {
+    const { observe, save } = await openEdit();
+    observe({ ...savedOpenrouter, revision: 4, metadata: { model_catalog_revision: "new" } });
+    await save();
+    await waitFor(() => expect(workspace.updateProvider).toHaveBeenCalledTimes(1));
+    expect(workspace.updateProvider.mock.calls[0][1]).toMatchObject({ expectedRevision: 4, metadata: { model_catalog_revision: "new" } });
+  });
+
+  it("continues past a check that lands during the save, using the same new credential", async () => {
+    const getProvider = vi.fn().mockResolvedValue({ ...savedOpenrouter, revision: 4, metadata: { model_catalog_revision: "new" } });
+    const { user, dialog, save } = await openEdit({ getProvider });
+    workspace.updateProvider.mockRejectedValueOnce(conflict()).mockResolvedValueOnce(savedOpenrouter);
+    await user.type(within(dialog).getByLabelText("Credential"), "synthetic");
+    await save();
+    await waitFor(() => expect(workspace.updateProvider).toHaveBeenCalledTimes(2));
+    expect(workspace.updateProvider.mock.calls[1][1]).toMatchObject({ expectedRevision: 4, credentialRef: "vault:synthetic" });
+    expect(workspace.api!.createCredential).toHaveBeenCalledTimes(1);
+    expect(workspace.api!.deleteCredential).not.toHaveBeenCalled();
+  });
+
+  it("refuses to overwrite a change made elsewhere and removes the unused credential", async () => {
+    const elsewhere = { ...savedOpenrouter, revision: 4, permitsSensitiveData: true };
+    const { user, dialog, observe, save } = await openEdit({ getProvider: vi.fn().mockResolvedValue(elsewhere) });
+    observe(elsewhere);
+    workspace.updateProvider.mockRejectedValue(conflict());
+    await user.type(within(dialog).getByLabelText("Credential"), "synthetic");
+    await save();
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("changed elsewhere");
+    expect(workspace.updateProvider).toHaveBeenCalledTimes(1);
+    expect(workspace.updateProvider.mock.calls[0][1].expectedRevision).toBe(3);
+    expect(workspace.api!.deleteCredential).toHaveBeenCalledWith("vault:synthetic");
   });
 });
