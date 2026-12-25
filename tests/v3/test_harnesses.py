@@ -3553,9 +3553,16 @@ async def test_knowledge_access_change_refreshes_fixed_gateway_catalog(tmp_path)
         )
         events = [event async for event in runtime.stream_turn(turn.id)]
         assert not [event for event in events if event.type == "error"]
+        notices[:] = [
+            event.payload["detail"]
+            for event in events
+            if event.payload.get("phase") == "instructions_updated"
+        ]
         return chat, await store.get(HarnessTurn, turn.id)
 
+    notices: list[str] = []
     chat, disabled = await send("Continue this conversation", include_knowledge=False)
+    assert not notices
     assert not {item["name"] for item in adapter.opens[0].gateway_tools} & (
         knowledge_tools
     )
@@ -3569,7 +3576,11 @@ async def test_knowledge_access_change_refreshes_fixed_gateway_catalog(tmp_path)
     )
     assert enabled.harness_session_id != disabled.harness_session_id
     assert enabled.metadata["context_handoff"] is True
+    # Nobody edited the standing instructions, so the chat must not say so.
+    assert len(notices) == 1
+    assert notices[0].startswith("Available tools or Nebula guidance changed.")
     handed_over = adapter.connections[-1].prompts[0]
+    assert "after a change to the available tools" in handed_over
     assert "Harness answer for Continue this conversation" in handed_over
     _, unchanged = await send("And again", include_knowledge=True, chat=chat)
     assert unchanged.harness_session_id == enabled.harness_session_id

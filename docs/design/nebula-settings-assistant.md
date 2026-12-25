@@ -1153,8 +1153,11 @@ Core saves exact instruction and goal-skill snapshots. Supported stateful native
 channels retain unchanged instructions once per native context; reconnect and
 compaction preserve that channel. An instruction edit or removal starts a fresh
 native context when the adapter cannot replace its current instruction head,
-keeping the Core conversation and a bounded historical handoff. Core reports the
-change in the same chat. Unknown or unverified native instruction delivery fails
+keeping the Core conversation and a bounded historical handoff. The instruction
+head also names the offered tools, so attaching a browser or changing knowledge
+or subagent access starts a fresh native context the same way. Core reports in the
+same chat whether the standing instructions changed or only the tools or Nebula's
+guidance did. Unknown or unverified native instruction delivery fails
 visibly before a message is sent; it is not reported as delivered.
 
 Stateless provider requests continue carrying the current instructions on every
