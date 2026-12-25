@@ -189,14 +189,19 @@ engines:
 """
 
 
+def _port_is_free(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError:  # diagnostic-expected: a busy port is expected here
+            return False
+        return True
+
+
 def _free_port() -> int:
     for candidate in range(PORT_RANGE[0], PORT_RANGE[1] + 1):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            try:
-                probe.bind(("127.0.0.1", candidate))
-            except OSError:  # diagnostic-expected: a busy port is expected here
-                continue
+        if _port_is_free(candidate):
             return candidate
     raise WebSearchError(
         f"no free loopback port in {PORT_RANGE[0]}-{PORT_RANGE[1]} for the "

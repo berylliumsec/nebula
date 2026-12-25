@@ -243,6 +243,16 @@ class _McpClient:
         return None
 
 
+def _answers(value: Any, request: dict[str, Any]) -> bool:
+    """Whether a message is the response to ``request``, not one of its own kind."""
+
+    return (
+        isinstance(value, dict)
+        and "method" not in value
+        and value.get("id") == request.get("id")
+    )
+
+
 class _StdioMcpClient(_McpClient):
     def __init__(
         self,
@@ -310,7 +320,8 @@ class _StdioMcpClient(_McpClient):
                 )
                 raise McpProbeError("MCP stdio server returned malformed JSON") from exc
             # Ignore protocol notifications while waiting for the correlated response.
-            if isinstance(response, dict) and response.get("id") == message.get("id"):
+            # A server numbers its own requests, so one can share this ID.
+            if _answers(response, message):
                 return response
 
     async def _wind_down(self, timeout: float) -> None:
@@ -446,7 +457,7 @@ class _HttpMcpClient(_McpClient):
                         raise McpProbeError(
                             "MCP HTTP returned malformed SSE JSON"
                         ) from exc
-                    if isinstance(value, dict) and value.get("id") == message.get("id"):
+                    if _answers(value, message):
                         return value
             raise McpProbeError("MCP HTTP SSE response omitted the correlated result")
         try:

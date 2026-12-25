@@ -6,6 +6,8 @@ does not contact SearXNG/upstream engines or certify a production daemon.
 
 import asyncio
 import json
+import socket
+from types import SimpleNamespace
 
 import pytest
 
@@ -459,3 +461,53 @@ def test_service_mounts_are_owned_by_its_user_on_each_engine(tmp_path, runtime, 
     argv = runner._argv(request, None, interactive=True, container_name="search")
     mounts = [item for item in argv if item.startswith("--tmpfs=/")]
     assert [item.endswith("," + owner) for item in mounts] == [False, True, True]
+
+
+async def test_search_moves_when_another_program_took_its_saved_port(
+    tmp_path, monkeypatch
+):
+    """No kernel fixture: only the launch port is checked."""
+
+    class Published(Exception):
+        pass
+
+    store = NebulaStore(tmp_path / "search.db")
+    selected = await store.create(profile())
+    runtime = ManagedSearchRuntime(
+        store=store, data_root=tmp_path, memory_compute=object()
+    )
+
+    async def ready():
+        return True, "ready"
+
+    async def image(_runner):
+        return CachedSearchImage(
+            "x@sha256:" + "0" * 64, "sha256:" + "0" * 64, ["a"], "/"
+        )
+
+    async def nothing():
+        return None
+
+    async def chosen():
+        return selected
+
+    def runner(_profile, *, configuration=None, port=0, image=None):
+        if image is not None:
+            raise Published(port)
+        return SimpleNamespace(available=ready)
+
+    monkeypatch.setattr(runtime, "_runner", runner)
+    monkeypatch.setattr(runtime, "_cached_image", image)
+    monkeypatch.setattr(runtime, "_pending", nothing)
+    monkeypatch.setattr(runtime, "_profile", chosen)
+    with socket.socket() as holder:
+        holder.bind(("127.0.0.1", 0))
+        holder.listen()
+        taken = holder.getsockname()[1]
+        await runtime.record(port=taken)
+        with pytest.raises(Published) as moved:
+            await runtime.ensure_ready()
+        assert moved.value.args[0] != taken
+    with pytest.raises(Published) as kept:
+        await runtime.ensure_ready()
+    assert kept.value.args[0] == taken

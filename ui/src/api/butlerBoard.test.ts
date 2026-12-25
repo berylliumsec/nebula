@@ -362,6 +362,12 @@ describe("operator action requests", () => {
     expect(request.mock.calls[0][0]).toBe("engagements/p%2F1/work/w%201/updates");
     expect(JSON.parse(request.mock.calls[0][1].body)).toEqual({ summary: OPERATOR_ACTION_DONE_SUMMARY, status: "done", request_id: "board-operator-action:w 1" });
     expect(JSON.parse(request.mock.calls[1][1].body)).toMatchObject({ summary: OPERATOR_ACTION_CANCEL_SUMMARY, status: "done" });
+    // Reopening an item moves its revision, so closing it again is not answered
+    // with the first close.
+    await resolveOperatorAction(api, { id: "w1", project: { id: "p1", name: "Research" }, workRevision: 2 }, "done");
+    await resolveOperatorAction(api, { id: "w1", project: { id: "p1", name: "Research" }, workRevision: 4 }, "done");
+    const ids = request.mock.calls.slice(2).map(([, init]) => JSON.parse(init.body).request_id);
+    expect(ids).toEqual(["board-operator-action:w1:2", "board-operator-action:w1:4"]);
     // Core reads a check-in starting with this text as a cancel.
     expect(OPERATOR_ACTION_CANCEL_SUMMARY.startsWith("Operator cancelled this request")).toBe(true);
   });

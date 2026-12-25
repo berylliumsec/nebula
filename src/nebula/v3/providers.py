@@ -6028,11 +6028,13 @@ class AnthropicProvider(ModelProvider):
                     {"role": "user", "content": results},
                 ]
             )
-        systems = [m.content for m in request.messages if m.role == "system"]
-        if request.instructions or systems:
-            payload["system"] = "\n".join(
-                [str(item) for item in [*systems, request.instructions] if item]
-            )
+        systems = [str(m.content) for m in request.messages if m.role == "system"]
+        if request.instructions:
+            systems.append(request.instructions)
+        if request.response_schema:
+            systems.append(json_schema_instruction(request.response_schema))
+        if any(systems):
+            payload["system"] = "\n".join(item for item in systems if item)
         reasoning = _claude_reasoning(
             model,
             request,
@@ -6856,6 +6858,8 @@ class BedrockProvider(ModelProvider):
         systems = [str(m.content) for m in request.messages if m.role == "system"]
         if request.instructions:
             systems.append(request.instructions)
+        if request.response_schema:
+            systems.append(json_schema_instruction(request.response_schema))
         if systems:
             kwargs["system"] = [{"text": "\n".join(systems)}]
         forced = False

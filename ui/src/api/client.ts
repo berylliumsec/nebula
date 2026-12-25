@@ -4,7 +4,7 @@ import { readChatChunk, waitForChatReconnect } from "./chatReconnect";
 import { pairedCsrfToken } from "./pairedCsrf";
 import { ProjectHoldWatch } from "./projectHold";
 import { ProjectRuntimeRecovery, isProjectRuntimeUnavailable, parseRetryAfter, projectRuntimeDetail, projectRuntimeReason, type ProjectRuntimeProbeResult } from "./projectRuntime";
-import { FINAL_REQUEST_STATES, PendingRequestError, PendingRequestStore, clearStoredPrivateText, encodedBytes, ephemeralScope, identityScope,
+import { REQUEST_STATE_HEADER, FINAL_REQUEST_STATES, PendingRequestError, PendingRequestStore, clearStoredPrivateText, encodedBytes, ephemeralScope, identityScope,
   receiptId, receiptPending, requestIntent, waitForReceipt, type ContinuityScope, type PendingRequest, type RuntimeIdentity,
   type RuntimeRequestStatus } from "./durableRequests";
 import { mapTerminalSessionList, type TerminalSessionList, type WireTerminalSessionList } from "./terminalTypes";
@@ -5671,6 +5671,9 @@ export class ApiClient {
   }
 
   private async definitiveRejection(response: Response): Promise<boolean> {
+    // Core saved this failure as the request's own answer. Sending the same
+    // key again only replays it, so a retry must be a new request.
+    if (response.status >= 400 && response.headers.get(REQUEST_STATE_HEADER)?.trim().toLowerCase() === "complete") return true;
     if (response.status < 400 || response.status >= 500 || [408, 429].includes(response.status)) return false;
     try {
       const value = await response.clone().json() as {state?: string};
@@ -11067,6 +11070,7 @@ export class ApiClient {
     let pausedForCallback = false;
     let cancelled = false;
     let resumeFrameReceived = false;
+    let failedTurn = false;
     let pending: PendingRequest | undefined;
     if (!followOnly) {
       const path = resumeTurnId ? `chat/turns/${encodeURIComponent(resumeTurnId)}/resume` : "chat/completions";
@@ -11137,6 +11141,8 @@ export class ApiClient {
       if (wire.type !== "queued") dropHeldQueue();
       if (wire.type === "error") {
         protocolFailure = true;
+        // The accepted turn has recorded this failure; a retry is a new request.
+        failedTurn = Boolean(turnId);
         const event: ChatStreamEvent = {
           type: "error",
           detail: wire.detail || "Chat completion failed.",
@@ -11550,7 +11556,10 @@ export class ApiClient {
     } finally {
       // A wait still held when the stream ends is never reported.
       dropHeldQueue();
-      if (pending && (completed || pausedForApproval || pausedForCallback || cancelled)) await this.completeRequest(pending);
+      // A resume that Core answered is finished as a request even if the viewer
+      // left: the turn is saved, and resuming it again is a new request.
+      const answeredResume = Boolean(resumeTurnId) && resumeFrameReceived;
+      if (pending && (completed || pausedForApproval || pausedForCallback || cancelled || failedTurn || answeredResume)) await this.completeRequest(pending);
     }
   }
 

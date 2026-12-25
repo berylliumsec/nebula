@@ -136,6 +136,8 @@ export interface OperatorActionRequest {
   /** Raised as an approval: the operator answers Approve or Deny instead of Done. */
   approval: boolean;
   createdAt: string;
+  /** Changes with every check-in, so closing a reopened item is a new answer. */
+  workRevision?: number;
 }
 
 /** How the operator answers a request on the board. */
@@ -158,6 +160,7 @@ interface WireOperatorAction {
   last_check?: { passed: boolean | null; detail?: string | null; checked_at: string } | null;
   approval?: boolean | null;
   created_at: string;
+  work_revision?: number | null;
 }
 
 /** One Work stage label across projects, with its goal chats per section. */
@@ -231,6 +234,7 @@ function mapOperatorAction(wire: WireOperatorAction): OperatorActionRequest {
     lastCheck: wire.last_check ? { passed: wire.last_check.passed, detail: wire.last_check.detail ?? "", checkedAt: wire.last_check.checked_at } : undefined,
     approval: wire.approval === true,
     createdAt: wire.created_at,
+    workRevision: wire.work_revision ?? undefined,
   };
 }
 
@@ -268,13 +272,13 @@ const OUTCOME_SUMMARY: Record<OperatorActionOutcome, string> = {
  * closes its Work item. Butler's next check records the outcome (and the
  * decision) and resumes a goal that was waiting on a done or decided request.
  */
-export async function resolveOperatorAction(api: ApiClient, request: Pick<OperatorActionRequest, "id" | "project">, outcome: OperatorActionOutcome): Promise<void> {
+export async function resolveOperatorAction(api: ApiClient, request: Pick<OperatorActionRequest, "id" | "project" | "workRevision">, outcome: OperatorActionOutcome): Promise<void> {
   await api.request(`engagements/${encodeURIComponent(request.project.id)}/work/${encodeURIComponent(request.id)}/updates`, {
     method: "POST",
     body: JSON.stringify({
       summary: OUTCOME_SUMMARY[outcome],
       status: "done",
-      request_id: `board-operator-action:${request.id}`,
+      request_id: `board-operator-action:${request.id}${request.workRevision === undefined ? "" : `:${request.workRevision}`}`,
     }),
   });
 }

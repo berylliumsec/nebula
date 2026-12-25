@@ -1073,3 +1073,64 @@ async def test_budget_overrun_cancels_the_approval_it_drops(tmp_path):
 
 
 pytestmark = pytest.mark.anyio
+
+
+async def test_spent_budget_stops_waiting_for_the_other_approval(tmp_path):
+    tasks = [
+        PlannedTask(
+            role=SpecialistRole.NETWORK_SERVICE,
+            title=name,
+            instructions=name,
+            target=f"10.0.0.{index}",
+        )
+        for index, name in enumerate(("one", "two"), 1)
+    ]
+
+    class Asking:
+        role = SpecialistRole.NETWORK_SERVICE
+        allowed_tools = frozenset()
+        ran = []
+
+        async def run(self, context):
+            if context.approval_response is None:
+                card = await store.create(
+                    Approval(
+                        engagement_id=context.engagement_id,
+                        run_id=context.run_id,
+                        task_id=context.task.id,
+                        risk_class=RiskClass.NETWORK_ACTION,
+                        exact_request={"tool_name": "scan", "arguments": {}},
+                        policy_rationale="ask",
+                        requested_by="specialist",
+                    )
+                )
+                paused = ApprovalRequired(card)
+                paused.usage = ChatTokenUsage(input_tokens=60, total_tokens=60)
+                raise paused
+            self.ran.append(context.task.id)
+            return SpecialistResult(summary="done")
+
+    runtime, store = _runtime(
+        tmp_path,
+        PlannedSupervisor(MissionPlan(summary="s", rationale="r", tasks=tasks)),
+        {SpecialistRole.NETWORK_SERVICE: Asking()},
+    )
+    state = await runtime.start(
+        engagement_id="engagement-1",
+        objective="Scan",
+        budget=RunBudget(max_tokens=120, max_concurrency=2, max_retries=0),
+    )
+    assert len(state["waiting_approvals"]) == 2
+    state = await runtime.resume(
+        state["run_id"], {"status": "approved", "operator": "operator"}
+    )
+
+    assert not state.get("__interrupt__")
+    assert Asking.ran == []
+    assert {task.status for task in await store.list_entities(Task)} == {
+        TaskStatus.BLOCKED
+    }
+    assert (await store.get(AgentRun, state["run_id"])).status == RunStatus.FAILED
+    # The first card was answered; the one nothing can use any more is closed.
+    cards = await store.list_entities(Approval)
+    assert [c.status for c in cards].count(ApprovalStatus.CANCELLED) == 1
