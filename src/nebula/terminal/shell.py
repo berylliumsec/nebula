@@ -1412,6 +1412,8 @@ class Shell:
                         and payload.get("item_status")
                         in {"waiting_approval", "waiting_input"}
                     ):
+                        if payload.get("approval_id") in view.decided:
+                            continue
                         self._pending_kinds.add(
                             "approval"
                             if event in {"approval_required", "approval"}

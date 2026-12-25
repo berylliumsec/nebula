@@ -259,12 +259,19 @@ async def test_edit_or_remove_replaces_old_native_instruction_authority(
         expected_revision=decision.revision,
     )
     _, _, second = await prepare(runtime, project, profile, chat)
+    second_events = await run(runtime, second)
     second_errors = [
         event.model_dump(mode="json")
-        for event in await run(runtime, second)
+        for event in second_events
         if event.type == "error"
     ]
     assert not second_errors, second_errors
+    [notice] = [
+        event.payload["detail"]
+        for event in second_events
+        if event.payload.get("phase") == "instructions_updated"
+    ]
+    assert notice.startswith("Standing instructions changed.")
     current_native = await external(store, second)
     assert current_native != old_native
     assert RULE not in vendor.effective(current_native)

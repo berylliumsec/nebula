@@ -1539,7 +1539,15 @@ class HarnessVendorSessionNotFoundError(HarnessConfigurationError):
 
 
 class HarnessInstructionContextChanged(HarnessConfigurationError):
-    """A retained native context cannot replace its installed instruction head."""
+    """A retained native context cannot replace its installed instruction head.
+
+    That head holds the standing instructions and the names of the offered tools,
+    so a changed tool catalog raises this too.
+    """
+
+
+class HarnessInstructionContextLost(HarnessInstructionContextChanged):
+    """The vendor reopened its session without the unchanged instruction head."""
 
 
 class HarnessUnavailableError(HarnessError):
@@ -9632,7 +9640,7 @@ class GrokAcpAdapter(HarnessAdapter):
                     expected_device=instruction_barrier[1],
                 ):
                     if request.session.external_session_id:
-                        raise HarnessInstructionContextChanged(
+                        raise HarnessInstructionContextLost(
                             "Grok did not retain the exact standing instruction channel."
                         )
                     raise HarnessConfigurationError(
@@ -12555,6 +12563,24 @@ class HarnessRuntimeService:
         if turn.chat_session_id is None or not session.external_session_id:
             return None
         instructions_changed = isinstance(error, HarnessInstructionContextChanged)
+        # The channel records which standing instructions it installed. When this
+        # turn's are the same, only the offered tools or Nebula's own guidance
+        # changed. Channels saved before that record cannot say which it was.
+        channel = session.metadata.get("instruction_channel")
+        installed = (
+            channel.get("standing_sha256") if isinstance(channel, dict) else None
+        )
+        standing = turn.metadata.get("standing_instructions")
+        current = standing.get("sha256") if isinstance(standing, dict) else None
+        changed = (
+            "harness's retained instructions"
+            if isinstance(error, HarnessInstructionContextLost)
+            else "standing instructions or available tools"
+            if installed is None or current is None
+            else "available tools or Nebula guidance"
+            if installed == current
+            else "standing instructions"
+        )
         reason = (
             "standing_instructions_changed"
             if instructions_changed
@@ -12573,7 +12599,7 @@ class HarnessRuntimeService:
         handoff = await self._chat_handoff_context(
             chat,
             reason=(
-                "a standing instruction update"
+                f"a change to the {changed}"
                 if instructions_changed
                 else "the saved harness session could not be resumed"
             ),
@@ -12618,7 +12644,8 @@ class HarnessRuntimeService:
                     if instructions_changed
                     else "vendor_session_recreated",
                     "detail": (
-                        "Standing instructions updated. Continuing with the saved conversation context."
+                        f"{changed[0].upper()}{changed[1:]} changed. Continuing in a "
+                        "new harness session with the saved conversation context."
                         if instructions_changed
                         else "The saved harness session could no longer be resumed, "
                         "so Nebula started a new session and continued with this "
@@ -14382,6 +14409,7 @@ class HarnessRuntimeService:
                     "standing_instructions": standing,
                     "instruction_channel": {
                         "sha256": digest,
+                        "standing_sha256": standing["sha256"],
                         "external_session_id": external_session_id,
                     },
                 },
@@ -14395,8 +14423,9 @@ class HarnessRuntimeService:
         """Record the provider subagent model the session's catalog offers.
 
         The vendor catalog is fixed per connection, so a change reopens the
-        connection at the next turn (``subagent_binding_changed``) while the
-        external thread and its transcript carry on.
+        connection at the next turn (``subagent_binding_changed``). The
+        instructions name the offered tools, so a chat then moves to a fresh
+        vendor session that carries the saved conversation as a handoff.
         """
 
         session = await self.store.get(HarnessSession, session.id)
@@ -21825,8 +21854,11 @@ class HarnessRuntimeService:
     ) -> None:
         """Close a connection the runtime no longer trusts and forget it.
 
-        The saved external thread is resumed by a fresh vendor process on the
-        next turn, so the durable conversation and native transcript survive.
+        The next turn opens a fresh vendor process. It resumes the saved
+        external thread and native transcript only while the instruction channel,
+        which names the offered tools, is unchanged. Otherwise the chat moves to
+        a fresh vendor session with a handoff of the saved conversation
+        (``_replace_missing_vendor_session``).
         """
 
         if self._connections.get(session_id) is connection:
@@ -21983,9 +22015,11 @@ class HarnessRuntimeService:
         existing = self._connections.get(session.id)
         if existing is not None:
             stale_reason = (
-                # Vendor MCP catalogs are fixed when the connection opens. Resume
-                # the saved external thread with a fresh gateway between turns,
-                # keeping the durable conversation and native transcript intact.
+                # Vendor MCP catalogs are fixed when the connection opens, so a
+                # changed one needs a fresh gateway between turns. The durable
+                # conversation is kept. The native transcript is not when the
+                # tools named in the instruction channel changed: the chat then
+                # continues in a fresh vendor session (see the check below).
                 "core_tools_changed"
                 if self._connection_core_bindings.get(session.id) != core_binding
                 else "browser_binding_changed"

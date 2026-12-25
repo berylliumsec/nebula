@@ -11,7 +11,7 @@ import pytest
 
 from nebula.terminal import workflows
 from nebula.terminal.shell import Shell
-from nebula.terminal.state import View
+from nebula.terminal.state import Cursor, View
 from nebula.terminal.transport import AsyncApi, ClientError, Settings
 from tests.test_terminal_shell import CONFIG, CORE, ENTRY, PROJECT, SESSION, UI
 
@@ -246,6 +246,56 @@ def main_approval_core(record, exact):
         pytest.fail(route)
 
     return handler
+
+
+@pytest.mark.parametrize("attached", [True, False])
+def test_a_decided_harness_approval_does_not_stop_the_answer_again(tmp_path, attached):
+    """Core replays a harness turn's events, including the answered approval."""
+    base = main_approval_core([], {})
+    asked = []
+    events = [
+        {"type": "message_delta", "delta": "Before. "},
+        {"type": "approval_required", "approval_id": "appr-1", "summary": "Waiting"},
+        {"type": "message_delta", "delta": "After."},
+        {"type": "done", "message": {"content": "Before. After."}},
+    ]
+
+    def handler(request):
+        route = path(request)
+        if route == "chat/sessions/chat-a/pending-turn":
+            return httpx.Response(
+                200,
+                json={"id": "turn-1", "session_id": "chat-a", "harness_turn_id": "h-1"},
+            )
+        if route == "chat/turns/turn-1/events":
+            after = int(request.url.params["after"])
+            asked.append(after)
+            return httpx.Response(
+                200,
+                content="".join(
+                    f"data: {json.dumps({**event, 'sequence': index})}\n\n"
+                    for index, event in enumerate(events, 1)
+                    if index > after
+                ).encode(),
+            )
+        return base(request)
+
+    async def run():
+        ui = UI(choices=["main:appr-1", "approve"])
+        shell = shell_for(tmp_path, handler, ui=ui)
+        if attached:
+            shell.view.cursor = Cursor(
+                turn_id="turn-1", harness_turn_id="h-1", sequence=2, text="Before. "
+            )
+        await workflows.approvals(shell, [])
+        await shell.stream_task
+        assert asked == [2 if attached else 0]
+        said = "\n".join(ui.output)
+        assert "Response complete." in said and "Action required" not in said
+        assert shell.view.cursor.text == "Before. After."
+        await shell.api.close()
+
+    asyncio.run(run())
 
 
 def test_edit_pending_request_sends_edited_arguments(tmp_path):

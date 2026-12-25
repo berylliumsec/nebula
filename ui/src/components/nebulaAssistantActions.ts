@@ -596,7 +596,7 @@ function aliasHasToken(alias: string, token: string, text: string): boolean {
 }
 
 const NAVIGATION_WORDS = new Set([
-  "a", "about", "all", "an", "and", "are", "bring", "can", "control", "controls",
+  "a", "about", "all", "an", "and", "are", "bring", "can", "change", "control", "controls",
   "do", "everything", "find", "for", "go", "i", "in", "is", "it", "list", "lists", "locate", "me", "my", "of",
   "open", "page", "place", "please", "screen", "see", "setting", "settings", "show",
   "take", "that", "the", "this", "to", "up", "where", "which", "with", "would", "you",
@@ -619,6 +619,10 @@ export function isSettingNavigationRequest(prompt: string): boolean {
     || /\b(?:where|which setting|setting for|controls for|page for)\b/.test(text);
 }
 
+function isRuntimeSetup(entry: SettingCatalogEntry): boolean {
+  return entry.id === "settings.harnesses" || entry.id === "settings.providers";
+}
+
 /** Rank the bounded settings catalog locally so a navigation request never waits on a model. */
 export function settingNavigationCandidates(prompt: string): SettingCatalogEntry[] {
   if (!isSettingNavigationRequest(prompt)) return [];
@@ -635,7 +639,9 @@ export function settingNavigationCandidates(prompt: string): SettingCatalogEntry
       return total;
     }, 0);
     return { entry, score };
-  }).filter(({ score }) => score >= 3).sort((a, b) => b.score - a.score);
+  }).filter(({ score }) => score >= 3)
+    // Equal matches list the runtime's own setup first, so the cut to three keeps it.
+    .sort((a, b) => b.score - a.score || Number(isRuntimeSetup(b.entry)) - Number(isRuntimeSetup(a.entry)));
   return scored.slice(0, 3).map(({ entry }) => entry);
 }
 
@@ -714,12 +720,17 @@ export function settingToOpen(prompt: string): SettingCatalogEntry | undefined {
   const exact = settingCatalog.filter((entry) => normalized(entry.label) === target);
   if (exact.length === 1) return exact[0];
   if (exact.length > 1) return undefined;
+  // Bare "assistant" can mean Butler, chat or several settings, however many
+  // labels happen to contain the word; offer the choices instead of guessing.
+  if (target === "assistant") return undefined;
   const partial = settingCatalog.filter((entry) => normalized(entry.label).includes(target));
   if (partial.length === 1) return partial[0];
   const alias = settingCatalog.filter((entry) => entry.keywords.some((keyword) => normalized(keyword) === target));
   if (alias.length === 1) return alias[0];
-  const configurationAlias = alias.filter((entry) => entry.id !== "settings.usage");
-  if (configurationAlias.length === 1) return configurationAlias[0];
+  // Usage, reviewer and Butler settings also mention runtimes such as Codex.
+  // A shared name opens the one setting where that runtime is set up.
+  const setup = alias.filter(isRuntimeSetup);
+  if (setup.length === 1) return setup[0];
   const candidates = settingNavigationCandidates(prompt);
   if (candidates.length !== 1) {
     const tokens = normalized(prompt).split(" ").filter((word) => word.length > 2 && !NAVIGATION_WORDS.has(word));

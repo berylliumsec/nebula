@@ -368,6 +368,10 @@ confirmation. With no project selected, the assistant asks for a selection.
 An explicit navigation command is a local UI action rather than a model turn:
 it opens the same Settings lens as a catalog result, even without a configured
 model. Ambiguous or conversational requests continue to the selected runtime.
+A runtime's bare name, such as Codex or DeepSeek, opens the setting where it is
+set up, even when usage, reviewer or Butler settings also mention it. In a request
+such as "where can I change the theme", "change" is part of the request and does
+not match a setting whose label contains that word.
 An explicit device-theme command follows that same local path, including when
 no project or model is selected. The assistant shows the Appearance lens, applies
 an advertised theme, checks the active theme, and reports whether
@@ -1149,8 +1153,11 @@ Core saves exact instruction and goal-skill snapshots. Supported stateful native
 channels retain unchanged instructions once per native context; reconnect and
 compaction preserve that channel. An instruction edit or removal starts a fresh
 native context when the adapter cannot replace its current instruction head,
-keeping the Core conversation and a bounded historical handoff. Core reports the
-change in the same chat. Unknown or unverified native instruction delivery fails
+keeping the Core conversation and a bounded historical handoff. The instruction
+head also names the offered tools, so attaching a browser or changing knowledge
+or subagent access starts a fresh native context the same way. Core reports in the
+same chat whether the standing instructions changed or only the tools or Nebula's
+guidance did. Unknown or unverified native instruction delivery fails
 visibly before a message is sent; it is not reported as delivered.
 
 Stateless provider requests continue carrying the current instructions on every

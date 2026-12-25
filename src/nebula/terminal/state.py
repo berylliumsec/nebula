@@ -67,6 +67,8 @@ class View:
     draft: Draft = field(default_factory=Draft)
     pending_draft: Draft | None = None
     cursor: Cursor = field(default_factory=Cursor)
+    # Approvals answered here; a replayed request for one is not waiting.
+    decided: set[str] = field(default_factory=set)
     history_before: str | None = None
     submitting: bool = False
     # The last submission ended without Core's answer, so it may be saved.

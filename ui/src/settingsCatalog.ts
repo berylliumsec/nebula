@@ -36,7 +36,7 @@ export const settingCatalog: SettingCatalogEntry[] = [
   {
     id: "settings.butler-instructions",
     label: "Nebula-wide Butler instructions",
-    description: "Edit the mandate for scheduled Butler check goals, or upload a replacement BUTLER.md",
+    description: "Edit the mandate for scheduled Butler check goals directly in the Markdown code editor, or upload a replacement BUTLER.md",
     category: "Automation",
     scope: "Workspace",
     target: "butler-instructions-settings",
@@ -229,7 +229,7 @@ export const settingCatalog: SettingCatalogEntry[] = [
     category: "Identity & Security",
     scope: "Device",
     target: "appearance-settings",
-    keywords: ["appearance", "theme", "light", "dark", "studio dark", "zero light", "zero dark", "zero classic", "zero theme", "glacier", "amber", "color scheme", "display", "time zone", "timezone", "timestamp", "timestamps", "eastern", "est", "edt", "utc", "pacific", "clock", "check-in time", "event time"],
+    keywords: ["appearance", "theme", "light", "dark", "studio dark", "zero light", "zero dark", "zero classic", "zero theme", "glacier", "amber", "color scheme", "theme colors", "dark mode", "text size", "font size", "display", "time zone", "timezone", "timestamp", "timestamps", "eastern", "est", "edt", "utc", "pacific", "clock", "check-in time", "event time"],
   },
   {
     id: "settings.providers",
@@ -238,7 +238,7 @@ export const settingCatalog: SettingCatalogEntry[] = [
     category: "Models",
     scope: "Workspace",
     target: "provider-settings",
-    keywords: ["provider", "model", "models", "openai", "openai api", "daybreak", "daybreak blue", "cyber access", "anthropic", "gemini", "ollama", "vllm", "credential", "api key", "api keys", "hold provider", "pause provider", "provider hold", "stop routing", "no routing", "release hold", "openrouter", "upstream", "upstream provider", "allowed upstreams", "zdr", "zero data retention", "preferred upstream", "upstream order", "provider order", "openrouter_provider_order", "route preference", "cheapest route", "precision", "prompt cache"],
+    keywords: ["provider", "model", "models", "openai", "openai api", "daybreak", "daybreak blue", "cyber access", "anthropic", "gemini", "ollama", "vllm", "credential", "api key", "api keys", "hold provider", "pause provider", "provider hold", "stop routing", "no routing", "release hold", "openrouter", "deepseek", "upstream", "upstream provider", "allowed upstreams", "zdr", "zero data retention", "preferred upstream", "upstream order", "provider order", "openrouter_provider_order", "route preference", "cheapest route", "precision", "prompt cache"],
   },
   {
     id: "settings.skills",
