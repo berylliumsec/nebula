@@ -11,9 +11,12 @@ import pytest
 from nebula.v3 import runtime_auto_admission
 from nebula.v3.database import (
     DeploymentHostRow,
+    ProjectAdmissionHoldRow,
+    ProjectHandoffRow,
     ProjectOwnershipRow,
     RuntimeProcessRow,
 )
+from nebula.v3.deployment_recovery import checkpoint as operation_checkpoint
 from nebula.v3.domain import ChatSession, Engagement
 from nebula.v3.runtime_auto_admission import RuntimeAutoAdmission
 from nebula.v3.runtime_coordination import (
@@ -70,6 +73,11 @@ async def admission(host, monkeypatch):
         attached=[],
         prepare_failures=[0],
         attach_timeouts=set(),
+        attach_lost=set(),
+        attach_refused=set(),
+        bound={},
+        calls=[],
+        retired=[],
         diagnostics=[],
     )
 
@@ -79,37 +87,95 @@ async def admission(host, monkeypatch):
             raise CoordinationConflict("synthetic transient start failure")
         runtime_id = f"retry-worker-{len(value.prepared)}"
         value.prepared.append(runtime_id)
+        # Like RuntimeProcessHost.spawn, before the process starts.
+        await operation_checkpoint(phase="worker_spawn_intent", runtime_id=runtime_id)
         await _ready_worker(coordinator, runtime_id)
         return SimpleNamespace(runtime_id=runtime_id)
 
-    async def attach(project_id, runtime_id):
+    async def attach(project_id, runtime_id, *, expected_lease=None):
         value.attached.append(runtime_id)
         async with coordinator.database.session() as session:
             process = await session.get(RuntimeProcessRow, runtime_id)
         if process is None or process.state == "retired":
             # The process has exited; its socket refuses the connection.
             raise httpx.ConnectError("synthetic connection refused")
-        lease = await coordinator.coordination.claim_project(project_id, runtime_id)
+        if project_id in value.attach_refused:
+            # Refused before any grant.
+            raise httpx.ReadTimeout("synthetic slow first status read")
+        lease = expected_lease or await coordinator.coordination.claim_project(
+            project_id, runtime_id
+        )
+        if runtime_id in value.attach_lost:
+            # The grant committed, but the call never reached the worker.
+            value.attach_lost.discard(runtime_id)
+            raise httpx.ConnectTimeout("synthetic lost attach call")
+        value.bound[runtime_id] = asdict(lease)
         if runtime_id in value.attach_timeouts:
             # The grant committed, but the slow worker missed the status read.
             value.attach_timeouts.discard(runtime_id)
             raise httpx.ReadTimeout("synthetic slow status read")
         return lease
 
+    async def rpc(runtime_id):
+        async def call(operation, _payload, *, timeout):
+            assert operation == "execution.status/v1"
+            value.calls.append(runtime_id)
+            lease = value.bound.get(runtime_id)
+            return {
+                "runtime_id": runtime_id,
+                "state": "ready" if lease else "unassigned",
+                "lease": lease,
+            }
+
+        async def close():
+            return None
+
+        return SimpleNamespace(call=call, close=close)
+
+    async def retire(runtime_id):
+        assert await coordinator.retirement_blockers(runtime_id) == []
+        value.retired.append(runtime_id)
+        async with coordinator.database.session() as session:
+            (await session.get(RuntimeProcessRow, runtime_id)).state = "retired"
+
     def record(*args, **kwargs):
         value.diagnostics.append((args, kwargs))
 
     monkeypatch.setattr(runtime_auto_admission, "record_caught_exception", record)
-    value.automatic = RuntimeAutoAdmission(
-        SimpleNamespace(
-            coordinator=coordinator,
-            store=store,
-            prepare_execution=prepare,
-            attach_execution=attach,
-        ),
-        default_version="retry",
-    )
+
+    def supervisor_generation():
+        """Admission of a fresh supervisor over the same SQL and workers."""
+        return RuntimeAutoAdmission(
+            SimpleNamespace(
+                coordinator=coordinator,
+                store=store,
+                prepare_execution=prepare,
+                attach_execution=attach,
+                host=SimpleNamespace(rpc=rpc, retire=retire),
+            ),
+            default_version="retry",
+        )
+
+    value.generation = supervisor_generation
+    value.automatic = supervisor_generation()
     return value
+
+
+async def _chat(value, project_id):
+    return await value.store.create(
+        ChatSession(
+            engagement_id=project_id,
+            title="Synthetic chat",
+            provider_profile_id="synthetic-provider",
+            model="synthetic-model",
+        )
+    )
+
+
+async def _hold_reason(value, project_id):
+    async with value.coordinator.database.session() as session:
+        hold = await session.get(ProjectAdmissionHoldRow, project_id)
+        return hold.reason if hold is not None else None
 
 
 async def _owner(value, project_id):
@@ -352,8 +418,6 @@ async def test_a_rolling_handoff_target_does_not_hold_back_a_cold_project(
     handoff is finished (or for any worker no handoff names) the existing
     rule still holds: an unknown unassigned worker needs reconciliation.
     """
-    from nebula.v3.database import ProjectHandoffRow
-
     value = admission
     await _ready_worker(value.coordinator, "source")
     source = await value.coordinator.coordination.claim_project("two", "source")
@@ -389,3 +453,123 @@ async def test_a_rolling_handoff_target_does_not_hold_back_a_cold_project(
         assert (await _owner(value, "one"))[0] == "retry-worker-0"
     else:
         assert value.prepared == []
+        # The wait names the worker instead of staying silent.
+        assert "rolling-target" in await _hold_reason(value, "one")
+    # Either way the unknown worker and the handoff target were left alone.
+    assert value.retired == [] and "rolling-target" not in value.attached
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+async def test_a_lost_attach_call_is_sent_again_to_the_owning_worker(
+    admission, replaced
+):
+    value = admission
+    await _chat(value, "one")
+    value.attach_lost.add("retry-worker-0")
+    await value.automatic.reconcile()
+    assert await _owner(value, "one") == ("retry-worker-0", 1)
+    assert value.bound == {}
+    automatic = value.generation() if replaced else value.automatic
+    await automatic.reconcile()
+    # The same committed grant, never a new one or a second worker.
+    assert value.bound == {
+        "retry-worker-0": {
+            "project_id": "one",
+            "runtime_id": "retry-worker-0",
+            "fencing_token": 1,
+        }
+    }
+    assert value.prepared == ["retry-worker-0"]
+    assert await _owner(value, "one") == ("retry-worker-0", 1)
+    assert await _hold_reason(value, "one") is None
+    # Once confirmed, no later pass asks the worker again.
+    value.calls.clear()
+    await automatic.reconcile()
+    await automatic.reconcile()
+    assert value.calls == [] and value.attached == ["retry-worker-0"] * 2
+
+
+@pytest.mark.parametrize("side", ["source", "target"])
+async def test_an_unfinished_handoff_keeps_its_own_attach_protocol(admission, side):
+    value = admission
+    await _ready_worker(value.coordinator, "owner")
+    await _ready_worker(value.coordinator, "other")
+    lease = await value.coordinator.coordination.claim_project("one", "owner")
+    source, target = ("owner", "other") if side == "source" else ("other", "owner")
+    async with value.coordinator.database.session() as session:
+        session.add(
+            ProjectHandoffRow(
+                project_id="one",
+                revision=1,
+                source_runtime_id=source,
+                source_fencing_token=lease.fencing_token,
+                target_runtime_id=target,
+                target_version="retry",
+                phase="requested" if side == "source" else "transferred",
+                admission_held=True,
+                blockers=[],
+                checkpoint={},
+                admitted_turn_ids=[],
+                updated_at_ms=0,
+            )
+        )
+    await value.automatic.reconcile()
+    assert value.attached == [] and value.calls == []
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+async def test_admission_reuses_its_own_unwanted_worker_for_another_project(
+    admission, replaced
+):
+    value = admission
+    chat = await _chat(value, "one")
+    value.attach_refused.add("one")
+    await value.automatic.reconcile()
+    assert value.prepared == ["retry-worker-0"]
+    assert (await _owner(value, "one"))[0] is None
+    await value.store.update(
+        ChatSession,
+        chat.id,
+        {"metadata": {"archived_at": "2026-11-14T00:00:00+00:00"}},
+        expected_revision=chat.revision,
+    )
+    await _chat(value, "two")
+    automatic = value.generation() if replaced else value.automatic
+    await automatic.reconcile()
+    assert await _owner(value, "two") == ("retry-worker-0", 1)
+    assert value.prepared == ["retry-worker-0"] and value.retired == []
+
+
+async def test_admission_retires_its_own_worker_no_project_wants(admission):
+    value = admission
+    chat = await _chat(value, "one")
+    value.attach_refused.add("one")
+    await value.automatic.reconcile()
+    # Still wanted: the worker stays through its project's retry delay.
+    await value.automatic.reconcile()
+    assert value.retired == []
+    await value.store.update(
+        ChatSession,
+        chat.id,
+        {"metadata": {"archived_at": "2026-11-14T00:00:00+00:00"}},
+        expected_revision=chat.revision,
+    )
+    await _ready_worker(value.coordinator, "manual-worker")
+    await value.generation().reconcile()
+    # Only its own; the manually prepared worker is not admission's to end.
+    assert value.retired == ["retry-worker-0"]
+
+
+async def test_archived_projects_do_not_fill_the_admission_batch(admission):
+    value = admission
+    for index in range(16):
+        project = await value.store.create(
+            Engagement(id=f"a{index:02}", name=f"Old {index}", status="archived")
+        )
+        await _chat(value, project.id)
+    await _chat(value, "one")
+    # The first passes give each untracked project its fencing counter.
+    for _pass in range(3):
+        await value.automatic.reconcile()
+    assert await _owner(value, "one") == ("retry-worker-0", 1)
+    assert value.prepared == ["retry-worker-0"]

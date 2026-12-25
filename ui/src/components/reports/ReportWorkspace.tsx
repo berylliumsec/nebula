@@ -331,7 +331,9 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
   const allowDiscard = async () => !dirty || confirm(discardPrompt);
   const selectReport = async (id: string) => {
     if (id !== selectedId && await allowDiscard()) {
-      setSelectedId(id);
+      // The route selects the report. Selecting it here first, while the route
+      // still named the old one, looked like a second switch and asked again.
+      setDirty(false);
       navigate(routeFor(id));
     }
   };
@@ -514,6 +516,7 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
           <footer><span>Persisted by Core</span><strong>{reports.length}</strong></footer>
         </aside>
         {selected.template ? <TemplateReportEditor
+          key={selected.id}
           report={selected}
           readOnly={readOnly}
           onDirtyChange={setDirty}

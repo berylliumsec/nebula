@@ -109,14 +109,14 @@
   }
 }
 
-/* Provider setup must remain reachable inside the phone Settings lens. Its
-   heading and three actions cannot fit on one row within the clipped group. */
+/* Provider setup must remain reachable on a phone, on its own page and inside
+   the Settings lens. Its heading and three actions cannot fit on one row. */
 @media (max-width: 760px) {
-  .embedded-settings-page #provider-settings > .section-heading {
+  #provider-settings > .section-heading {
     flex-wrap: wrap;
     align-items: center;
   }
-  .embedded-settings-page #provider-settings > .section-heading > div {
+  #provider-settings > .section-heading > div {
     flex-basis: 100%;
     min-width: 0;
   }

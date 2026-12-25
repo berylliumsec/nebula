@@ -178,6 +178,11 @@ export function TemplateReportEditor({ report, readOnly, onDirtyChange, onOpenTh
   const editSequence = useRef(0);
   const butler = useReportButler(report);
 
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const setDirty = (value: boolean) => {
     setDirtyState(value);
     onDirtyChange(value);
@@ -264,6 +269,8 @@ export function TemplateReportEditor({ report, readOnly, onDirtyChange, onOpenTh
         goalSessionIds: draft.goalSessionIds,
         limitEnforcement: draft.limitEnforcement,
       });
+      // Another report may be open by now, with its own unsaved edits.
+      if (!mounted.current) return;
       loaded.current = { id: saved.id, revision: saved.revision, content: contentKey(saved) };
       // Anything typed while the request was in flight stays and is still unsaved.
       if (editSequence.current === editsAtSave) {

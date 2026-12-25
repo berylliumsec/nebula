@@ -41,7 +41,9 @@ DELETE /api/v1/projects/{project_id}/structured-results/{result_id}
 ```
 
 The API accepts `stream`, `stream_label`, `origin`, and optional conversation
-identifiers in addition to the fields above. `POST` answers
+identifiers in addition to the fields above. `POST` and `DELETE` need an
+`Idempotency-Key` header with a new value for each request; send the same value
+again only to repeat a request whose answer was lost. `POST` answers
 `{"result": …, "retention_removed": […]}`. The list
 answers bounded summaries — title, producer, shape statistics and a short
 preview — so a busy project's list stays light; the payload arrives when a
