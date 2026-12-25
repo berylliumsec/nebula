@@ -66,6 +66,7 @@ import { butlerSettingsDraft, butlerSettingsUnsaved } from "./butlerSettingsDraf
 import { ButlerSubagentActivity, butlerActivityRows, hasUnreadReport } from "./ButlerSubagentActivity";
 import { ButlerLiveWorkBlock, ButlerSavedWorkBlock, butlerAnswerText, butlerLiveWork, type ButlerLiveWork } from "./ButlerWork";
 import { activityFromEvent, type ThreadActivity } from "../pages/butlerThreadActivity";
+import { withUnsentText } from "../pages/unsettledSends";
 import { useChatQueue } from "../pages/useChatQueue";
 import { ButlerQueue } from "./ButlerQueue";
 import { ButlerMonitorsBar, isMonitorWake, MonitorWakeCard } from "./ButlerMonitors";
@@ -2154,7 +2155,7 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
   };
 
   const attachImageFiles = async (files: File[]) => {
-    if (!files.length || uploadingImage || busy || loadingHistory) return;
+    if (!files.length || uploadingImage || loadingHistory) return;
     if (!api || !engagement) { setError("Choose a project before attaching an image."); return; }
     if (!imageInputSupported) { setImageHelp(true); return; }
     const projectId = engagement.id;
@@ -2214,7 +2215,7 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
   };
 
   /** Butler's next-turn request for one operator message, without touching turn state. */
-  const prepareButlerRequest = async (typedPrompt: string, hasImages: boolean, drafts: typeof butlerDrafts, aborted: () => boolean): Promise<
+  const prepareButlerRequest = async (typedPrompt: string, images: ChatContentBlock[], drafts: typeof butlerDrafts, aborted: () => boolean): Promise<
     { request: ChatCompletionRequest; outgoingUser: ChatMessage; contextAttachments: Awaited<ReturnType<typeof createHashedSelectionAttachment>>[] }
     | { error: string; imageHelp?: boolean } | undefined> => {
     if (!api || !engagement || !runtime) return undefined;
@@ -2238,7 +2239,7 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
     const selectedRuntimeAcceptsImages = selectedRuntime.kind === "provider"
       ? Boolean(providers.find((item) => item.id === selectedRuntime.id)?.capabilities?.includes("vision"))
       : Boolean(harnesses.find((item) => item.id === selectedRuntime.id)?.modelOptions?.find((item) => item.model === selectedRuntime.model)?.imageInput);
-    if (hasImages && !selectedRuntimeAcceptsImages) {
+    if (images.length && !selectedRuntimeAcceptsImages) {
       return { error: "Butler's saved model changed and cannot receive images. Your attachments are still ready.", imageHelp: true };
     }
     const turnOptions = assistantTurnOptions(selectedRuntime, harnesses);
@@ -2262,7 +2263,7 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
       return { error: caught instanceof Error ? caught.message : "Could not prepare Butler context. Remove the selection and try again." };
     }
     const outgoingUser: ChatMessage = { role: "user", content: prompt,
-      ...(hasImages ? {contentBlocks: [{type: "text" as const, text: prompt}, ...pendingImages]} : {}),
+      ...(images.length ? {contentBlocks: [{type: "text" as const, text: prompt}, ...images]} : {}),
     };
     const request: ChatCompletionRequest = {
       controlAssistant: true,
@@ -2413,29 +2414,34 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
     return result;
   };
 
+  /** Give an unsent message back to the composer, beside anything typed or attached since. */
+  const returnToComposer = (text: string, images: ChatContentBlock[], projectId?: string) => {
+    setDraft((current) => withUnsentText(text, current));
+    // Images belong to the project they were uploaded in.
+    if (images.length && activeImageProject.current === projectId) setPendingImages((current) => [...images, ...current]);
+  };
+
   /**
    * Add a message to Core's follow-up queue for Butler's chat while Butler
    * works. The composer clears at once so the next message can be typed;
    * queue writes run one after another in the order they were sent, and a
-   * failed one restores its text if the composer is still empty.
+   * failed one goes back to the composer.
    */
-  const queueForButler = (prompt: string, hasImages: boolean, interrupt = false) => {
+  const queueForButler = (text: string, prompt: string, interrupt = false) => {
     const images = pendingImages;
     const projectId = engagement?.id;
     const drafts = butlerDrafts.filter((item) => !claimedDrafts.current.has(item));
     drafts.forEach((item) => claimedDrafts.current.add(item));
     setDraft("");
-    if (hasImages) setPendingImages([]);
+    setPendingImages([]);
     setQueueError("");
     const restore = (message: string) => {
       drafts.forEach((item) => claimedDrafts.current.delete(item));
       setQueueError(message);
-      setDraft((current) => current.trim() ? current : prompt);
-      // Images belong to the project they were uploaded in.
-      if (hasImages && activeImageProject.current === projectId) setPendingImages((current) => current.length ? current : images);
+      returnToComposer(text, images, projectId);
     };
     const run = async () => {
-      const prepared = await prepareButlerRequest(prompt, hasImages, drafts, () => false);
+      const prepared = await prepareButlerRequest(prompt, images, drafts, () => false);
       if (!prepared) { restore("Butler is not ready to queue messages. Reconnect and try again."); return; }
       if ("error" in prepared) { if (prepared.imageHelp) setImageHelp(true); restore(prepared.error); return; }
       const queueSession = prepared.request.sessionId ?? "";
@@ -2451,7 +2457,7 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
         if (interrupt && openSessionId.current === queueSession) await stop();
       } else {
         const preview = prompt.length > 60 ? `${prompt.slice(0, 57)}…` : prompt;
-        restore(`“${preview}” was not queued. It is back in the composer unless you have started a new message.`);
+        restore(`“${preview}” was not queued. It is back in the composer.`);
       }
     };
     queueChain.current = queueChain.current.then(run, run);
@@ -2660,35 +2666,60 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
     if (!api || !engagement || !runtime) return;
     // Butler handles one response at a time. While it works, a message goes
     // into Core's follow-up queue for Butler's chat; Core sends it next.
-    if (activeBusy) { await queueForButler(prompt, hasImages, interrupt && canStopActive); return; }
+    if (activeBusy) {
+      // Butler's first message is still creating the chat a follow-up would wait in.
+      if (sessionId) await queueForButler(currentText, prompt, interrupt && canStopActive);
+      return;
+    }
+    // The message leaves the composer now: a second Enter has nothing to send
+    // again, and what is typed or attached next belongs to the next message.
+    const projectId = engagement.id;
+    const images = pendingImages;
+    setDraft("");
+    setPendingImages([]);
     const controller = new AbortController();
     abort.current = controller;
     setBusy(true);
     setClock(Date.now());
     setTurnFeedback(beginButlerFeedback("Preparing Butler’s conversation"));
     settledTurnId.current = undefined;
-    const cleanUp = (message?: string) => {
-      if (message) setError(message);
+    const cleanUp = () => {
+      // A message sent after Stop owns the turn state now.
+      if (abort.current && abort.current !== controller) return;
+      abort.current = undefined;
       setBusy(false);
       setTurnFeedback(undefined);
-      if (abort.current === controller) abort.current = undefined;
     };
     const drafts = butlerDrafts.filter((item) => !claimedDrafts.current.has(item));
     drafts.forEach((item) => claimedDrafts.current.add(item));
     const releaseDrafts = () => drafts.forEach((item) => claimedDrafts.current.delete(item));
-    const prepared = await prepareButlerRequest(prompt, hasImages, drafts, () => controller.signal.aborted);
-    if (!prepared || controller.signal.aborted || "error" in prepared) releaseDrafts();
-    if (!prepared || controller.signal.aborted) { cleanUp(); return; }
-    if ("error" in prepared) { if (prepared.imageHelp) setImageHelp(true); cleanUp(prepared.error); return; }
+    const preparing = prepareButlerRequest(prompt, images, drafts, () => controller.signal.aborted);
+    // A follow-up queued meanwhile must not reach Core before this message.
+    queueChain.current = queueChain.current.then(() => preparing).then(() => undefined, () => undefined);
+    const prepared = await preparing;
+    if (!prepared || controller.signal.aborted || "error" in prepared) {
+      releaseDrafts();
+      returnToComposer(currentText, images, projectId);
+      if (prepared && "error" in prepared && !controller.signal.aborted) {
+        if (prepared.imageHelp) setImageHelp(true);
+        setError(prepared.error);
+      }
+      cleanUp();
+      return;
+    }
     const { request, outgoingUser, contextAttachments } = prepared;
     activeTurn.current = {};
     setError("");
     setTurnFeedback((current) => current ? { ...current, label: "Starting Butler’s response" } : beginButlerFeedback("Starting Butler’s response"));
     setMessages((current) => [...current, outgoingUser]);
-    setDraft("");
+    // Core named the turn, so it holds the message whatever happens next.
+    let turnStarted = false;
     try {
-      const result = await runButlerStream(engagement.id, controller,
-        (onEvent, signal) => api.streamChat(request, onEvent, signal));
+      const result = await runButlerStream(projectId, controller,
+        (onEvent, signal) => api.streamChat(request, (event) => {
+          if (event.type === "started" || event.type === "queued" || event.type === "admitted") turnStarted = true;
+          onEvent(event);
+        }, signal));
       if (result?.sessionId && storageKey) {
         localStorage.setItem(storageKey, result.sessionId);
         setSessionId(result.sessionId);
@@ -2703,10 +2734,7 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
           }
         });
       }
-      if (result?.message) {
-        setPendingImages([]);
-        if (contextAttachments.length) context?.consumeButlerDrafts(drafts);
-      }
+      if (result?.message && contextAttachments.length) context?.consumeButlerDrafts(drafts);
     } catch (caught) {
       if (!controller.signal.aborted) {
         needsSavedTurnReload.current = true;
@@ -2717,24 +2745,23 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
           try {
             const history = await api.listChatMessages(request.sessionId!);
             const saved = history.some((message) => message.role === "user" && message.contentBlocks?.some((block) =>
-              block.type === "image" && pendingImages.some((image) => image.artifactId === block.artifactId)));
+              block.type === "image" && images.some((image) => image.artifactId === block.artifactId)));
             if (saved) {
               setMessages(history.filter((message) => message.role === "user" || message.role === "assistant"));
-              setPendingImages([]);
               setError("Butler saved your image, but the response failed. Reopen this conversation to check its status.");
             } else {
               setMessages((current) => current.filter((message) => message !== outgoingUser));
-              setDraft(prompt);
+              returnToComposer(currentText, images, projectId);
               const detail = caught instanceof Error ? caught.message : "Butler could not send the image.";
               setError(`${detail} The image remains attached. Check Butler's saved conversation before retrying.`);
             }
           } catch (historyError) {
             void logDiagnostic({ level: "error", eventCode: "interface.nebula_assistant.image_send_history_check_failed", message: "Butler could not verify whether the image was saved after the send failed.", outcome: "failure", stage: "chat-media", retryable: true, exception: historyError });
-            setDraft(prompt);
+            if (!turnStarted) returnToComposer(currentText, images, projectId);
             setError("Butler's send failed, and its saved state could not be checked. Reopen this conversation before retrying.");
           }
         } else {
-          setDraft(prompt);
+          if (!turnStarted) returnToComposer(currentText, images, projectId);
           setError(caught instanceof Error ? caught.message : "The assistant could not answer. Try again.");
         }
       }
@@ -2791,6 +2818,7 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
     let projectRelinkRequested = false;
     let evidenceUploadRequested = false;
     let sourceAddRequested = false;
+    let credentialCreateRequested = false;
     let actionQueue = Promise.resolve();
     setMessages((current) => [...current, { role: "user", content: prompt }]);
     const result = await api.streamChat({
@@ -2830,6 +2858,7 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
         if (action.kind === "project_relink") projectRelinkRequested = true;
         if (action.kind === "evidence_upload") evidenceUploadRequested = true;
         if (action.kind === "source_add") sourceAddRequested = true;
+        if (action.kind === "credential_create") credentialCreateRequested = true;
         actionQueue = actionQueue.then(async () => { confirmations.push(await applyClientAction(action)); });
       }
       const receipt = assistantWorkReceipt(event, engagement.id);
@@ -2874,6 +2903,11 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
       setPendingSourceAdd(current => current?.projectId === engagement.id && result.message!.id
         ? {...current, sourceMessageId: result.message!.id} : undefined);
       if (!result.message.id) throw new Error("Butler's saved reply is unavailable. Inspect Sources before adding a document.");
+    }
+    if (credentialCreateRequested) {
+      setPendingCredentialCreate((current) => current?.projectId === engagement.id && result.message!.id
+        ? {...current, sourceMessageId: result.message!.id} : undefined);
+      if (!result.message.id) throw new Error("Butler's saved reply is unavailable. Open credential settings to enter the secret directly.");
     }
     confirmations.push(...workReceipts.filter(({ url }) => !result.message!.content.includes(url)).map(({ content }) => content));
     if (result.message.id && confirmations.length && actionOutcomesKey) {
@@ -3032,7 +3066,7 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
       {activeBusy && canStopActive && <button className="icon-button subtle" type="button" aria-label="Stop assistant response" title="Stop Butler’s response" onClick={() => void stop()}><Square size={16} /></button>}
     </section>}
     {sessionId && <ButlerQueue key={sessionId} queue={butlerQueue} error={queueError} interrupts={activeBusy && canStopActive} onSendNow={(item) => void (async () => { if (await butlerQueue.mutate({ action: "interrupt", item_id: item.id }) && activeBusy && canStopActive && openSessionId.current === sessionId) await stop(); })()} />}
-    {pendingImages.length > 0 && <div className={styles.imageTray} role="list" aria-label="Butler image attachments">{pendingImages.map((block, index) => <div className={styles.imageItem} role="listitem" key={`${block.artifactId}-${index}`}>{api && <AuthenticatedChatImage api={api} block={block} className={styles.attachedImage} />}<span title={block.alt}>{block.alt}</span><button className="icon-button subtle" type="button" aria-label={`Remove ${block.alt ?? "image"}`} disabled={activeBusy} onClick={() => setPendingImages((current) => current.filter((_, imageIndex) => imageIndex !== index))}><X size={16} /></button></div>)}</div>}
+    {pendingImages.length > 0 && <div className={styles.imageTray} role="list" aria-label="Butler image attachments">{pendingImages.map((block, index) => <div className={styles.imageItem} role="listitem" key={`${block.artifactId}-${index}`}>{api && <AuthenticatedChatImage api={api} block={block} className={styles.attachedImage} />}<span title={block.alt}>{block.alt}</span><button className="icon-button subtle" type="button" aria-label={`Remove ${block.alt ?? "image"}`} onClick={() => setPendingImages((current) => current.filter((_, imageIndex) => imageIndex !== index))}><X size={16} /></button></div>)}</div>}
     {uploadingImage && <p className={styles.imageStatus} role="status">Attaching image…</p>}
     {issuedStorageToken && issuedStorageToken.projectId === engagement?.id && <section className={`${styles.libraryHandoff} ${styles.storageToken}`} aria-label="New storage source token">
       <div><strong>Save {issuedStorageToken.name}'s new token now</strong><small>Shown once on this device. Update the sender before its next report.</small></div>

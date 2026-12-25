@@ -14,6 +14,7 @@ import { startBoardCoordination, stopBoardCoordination, type BoardCoordinationGr
 import type { ChatSessionSummary, ChatStreamEvent, PersistedChatMessage } from "../api/types";
 import { ButlerLiveWorkBlock, ButlerSavedWorkBlock, butlerAnswerText, butlerLiveWork, type ButlerLiveWork } from "../components/ButlerWork";
 import { activityFromEvent, activityFromPendingTurn, type ThreadActivity } from "./butlerThreadActivity";
+import { withFreshSessionRevision } from "../api/sessionRevision";
 import { startVisiblePoll } from "../api/visiblePoll";
 import { useConfirmation } from "../components/DialogSystem";
 import { logCaughtDiagnostic } from "../diagnostics";
@@ -800,6 +801,7 @@ export function ButlerModePage() {
       const { removed, failed } = await removeBoardChats(api, items, removal, (done) => setRemoveRun({ removal, done, total: items.length }));
       setBoard((current) => current && { ...current, items: current.items.filter((entry) => !removed.has(entry.sessionId)) });
       setSelected((current) => new Map([...current].filter(([id]) => !removed.has(id))));
+      for (const entry of failed) if (entry.current) amendSelected(entry.sessionId, entry.current);
       if (briefIdRef.current && removed.has(briefIdRef.current)) closeBrief();
       setActionNote((current) => {
         const next = { ...current };
@@ -1134,8 +1136,10 @@ export function ButlerModePage() {
     showPending([item], high);
     acceptedPriority.current.delete(item.sessionId);
     try {
-      await api.setChatSessionPriority(item.sessionId, { priority: high ? "high" : "normal" }, item.sessionRevision);
+      const saved = await withFreshSessionRevision(api, item.sessionId, item.sessionRevision,
+        (revision) => api.setChatSessionPriority(item.sessionId, { priority: high ? "high" : "normal" }, revision));
       acceptedPriority.current.add(item.sessionId);
+      amendSelected(item.sessionId, { priority: high ? "high" : undefined, sessionRevision: saved.revision });
       setActionNote((current) => { const next = { ...current }; delete next[item.sessionId]; return next; });
     } catch (caught) {
       void logCaughtDiagnostic("interface.butler_mode.priority_failed", "Butler mode could not change a chat's priority.", caught, "butler_mode");
@@ -1153,7 +1157,8 @@ export function ButlerModePage() {
     try {
       await Promise.all(items.map(async (item) => {
         try {
-          const saved = await api.setChatSessionPriority(item.sessionId, { priority: high ? "high" : "normal" }, item.sessionRevision);
+          const saved = await withFreshSessionRevision(api, item.sessionId, item.sessionRevision,
+            (revision) => api.setChatSessionPriority(item.sessionId, { priority: high ? "high" : "normal" }, revision));
           acceptedPriority.current.add(item.sessionId);
           amendSelected(item.sessionId, { priority: high ? "high" : undefined, sessionRevision: saved.revision });
         } catch (caught) {

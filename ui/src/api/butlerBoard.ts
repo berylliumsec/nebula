@@ -1,7 +1,8 @@
 import type { ApiClient } from "./client";
 import { parseButlerCaseStatus, type ButlerCaseStatus } from "../butlerStage";
 import { parseChatWorkStage } from "../pages/workStages";
-import type { ChatWorkStage } from "./types";
+import { withFreshSessionRevision } from "./sessionRevision";
+import type { ChatSessionSummary, ChatWorkStage } from "./types";
 
 export type ButlerBoardState = "waiting" | "working" | "failed" | "idle";
 
@@ -592,23 +593,54 @@ export async function deleteGoalChat(api: ApiClient, sessionId: string, sessionR
 
 export type BoardChatRemoval = "archive" | "delete";
 
-/** Archive or delete chosen board chats one Core action each; a chat Core refuses keeps its reason. */
+type RemovableChat = Pick<ButlerBoardItem, "sessionId" | "sessionRevision" | "title" | "priority" | "updatedAt" | "goal">;
+
+/** What Core holds now, when it is no longer the chat the operator chose to delete. */
+async function changeSinceChosen(
+  api: Pick<ApiClient, "getChatGoal" | "listChatMessages">, item: RemovableChat, session: ChatSessionSummary,
+): Promise<Partial<ButlerBoardItem> | undefined> {
+  const [goal, messages] = await Promise.all([api.getChatGoal(item.sessionId), api.listChatMessages(item.sessionId, undefined, { includeReplaced: true, limit: 1 })]);
+  const newest = messages.at(-1);
+  // The goal's revision moves with its objective, status and every step.
+  if (session.title === item.title && session.priority === item.priority && goal.revision === item.goal?.revision
+    && !(newest && Date.parse(newest.createdAt) > Date.parse(item.updatedAt))) return undefined;
+  return {
+    title: session.title, priority: session.priority, sessionRevision: session.revision, updatedAt: session.updatedAt,
+    section: sectionOfGoalStatus(goal.status),
+    goal: { ...item.goal, objective: goal.objective, status: goal.status, currentStep: goal.currentStep, planLength: goal.plan.length, revision: goal.revision },
+  };
+}
+
+/**
+ * Archive or delete chosen board chats one Core action each; a chat Core
+ * refuses keeps its reason. A chat whose revision moved since it was listed is
+ * read again; one with other work or another goal by then is not deleted, and
+ * ``current`` holds what the operator should review.
+ */
 export async function removeBoardChats(
-  api: Pick<ApiClient, "request" | "setChatSessionArchived">,
-  items: Array<Pick<ButlerBoardItem, "sessionId" | "sessionRevision">>,
+  api: Pick<ApiClient, "request" | "setChatSessionArchived" | "getChatSession" | "getChatGoal" | "listChatMessages">,
+  items: RemovableChat[],
   removal: BoardChatRemoval,
   onProgress?: (done: number) => void,
-): Promise<{ removed: Set<string>; failed: Array<{ sessionId: string; error: string }> }> {
+): Promise<{ removed: Set<string>; failed: Array<{ sessionId: string; error: string; current?: Partial<ButlerBoardItem> }> }> {
   const removed = new Set<string>();
-  const failed: Array<{ sessionId: string; error: string }> = [];
+  const failed: Array<{ sessionId: string; error: string; current?: Partial<ButlerBoardItem> }> = [];
   let done = 0;
   for (const item of items) {
+    let current: Partial<ButlerBoardItem> | undefined;
     try {
-      if (removal === "delete") await deleteGoalChat(api as ApiClient, item.sessionId, item.sessionRevision);
-      else await api.setChatSessionArchived(item.sessionId, true, item.sessionRevision);
+      await withFreshSessionRevision<unknown>(api, item.sessionId, item.sessionRevision,
+        (revision) => removal === "delete"
+          ? deleteGoalChat(api as ApiClient, item.sessionId, revision)
+          : api.setChatSessionArchived(item.sessionId, true, revision),
+        async (session) => {
+          if (removal !== "delete") return;
+          current = await changeSinceChosen(api, item, session);
+          if (current) throw new Error("The chat changed since you chose it. Review it, then delete it again.");
+        });
       removed.add(item.sessionId);
     } catch (caught) { // diagnostic-expected: a refused archive or delete returns Core's reason to the board, which logs the batch's refusals
-      failed.push({ sessionId: item.sessionId, error: caught instanceof Error ? caught.message : `Core could not ${removal} the chat.` });
+      failed.push({ sessionId: item.sessionId, error: caught instanceof Error ? caught.message : `Core could not ${removal} the chat.`, current });
     }
     onProgress?.(++done);
   }

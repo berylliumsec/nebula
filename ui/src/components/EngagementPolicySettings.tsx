@@ -81,6 +81,62 @@ function wireDate(value: string): string | undefined {
   return Number.isNaN(date.valueOf()) ? undefined : date.toISOString();
 }
 
+function scopeForm(scope: EngagementScopePolicy) {
+  return {
+    allowedCidrs: scope.allowedCidrs.join("\n"),
+    allowedDomains: scope.allowedDomains.join("\n"),
+    allowedUrls: scope.allowedUrls.join("\n"),
+    allowedPorts: formatAllowedPorts(scope.allowedPorts),
+    // One choice on the form, so an unsaved one is kept or replaced whole.
+    authorization: { allowAllTargets: scope.allowAllTargets, bypassPermissions: scope.bypassPermissions === true },
+    notBefore: inputDate(scope.notBefore),
+    notAfter: inputDate(scope.notAfter),
+    prohibitedActions: scope.prohibitedActions.join("\n"),
+    localOnly: scope.localOnly,
+    toolSuggestions: scope.toolSuggestions,
+    webSearch: scope.webSearch,
+    webSearchDisclosesScope: scope.webSearchDisclosesScope,
+    alwaysLoadedTools: scope.alwaysLoadedTools,
+    maxConcurrency: String(scope.maxConcurrency),
+  };
+}
+type ScopeForm = ReturnType<typeof scopeForm>;
+
+function policyForm(policy: AutomationProjectPolicy) {
+  return {
+    executionMode: policy.executionMode ?? "docker",
+    hostAcknowledged: policy.hostAccessAcknowledged ?? false,
+    approvalPolicy: policy.approvalPolicy,
+    networkEnabled: policy.networkEnabled,
+    vpnProfileId: policy.vpnProfileId ?? "",
+    maxTimeoutMs: String(policy.maxTimeoutMs),
+  };
+}
+type PolicyForm = ReturnType<typeof policyForm>;
+
+interface LoadedForm<Form> { form: Form; revision: number; editedOver?: number }
+
+const NEWER_SAVE = "The saved settings changed. Your unsaved edits are kept.";
+const NEWER_SAVE_CONFLICT = "The saved settings changed, including fields you edited. Your edits are kept but cannot replace the newer version. Copy them, then reload this page.";
+
+/** The form to show for a fresh read: saved values, with fields still holding unsaved edits left alone. */
+function reloadForm<Form extends object>(saved: Form, revision: number, before?: LoadedForm<Form>, unsaved?: Form): { form: Form; loaded: LoadedForm<Form>; notice?: string } {
+  if (!before || !unsaved) return { form: saved, loaded: { form: saved, revision } };
+  const same = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
+  const fields = Object.keys(saved) as (keyof Form)[];
+  const edited = fields.filter((field) => !same(unsaved[field], before.form[field]) && !same(unsaved[field], saved[field]));
+  if (!edited.length) return { form: saved, loaded: { form: saved, revision } };
+  const form = { ...saved };
+  for (const field of edited) form[field] = unsaved[field];
+  const replaced = edited.some((field) => !same(saved[field], before.form[field]));
+  const editedOver = before.editedOver ?? (replaced ? before.revision : undefined);
+  return {
+    form,
+    loaded: { form: saved, revision, editedOver },
+    notice: editedOver !== undefined ? NEWER_SAVE_CONFLICT : revision !== before.revision ? NEWER_SAVE : undefined,
+  };
+}
+
 /** An untested environment key counts as usable; a failed test does not. */
 export function typesafeUsable(status: TypeSafeIntegration | undefined): boolean {
   return Boolean(status?.available && status.lastTest?.ok !== false);
@@ -121,6 +177,8 @@ export function EngagementPolicySettings() {
   const [saving, setSaving] = useState<"scope" | "runtime">();
   const [error, setError] = useState<unknown>();
   const [validationError, setValidationError] = useState<string>();
+  const [scopeNotice, setScopeNotice] = useState<string>();
+  const [policyNotice, setPolicyNotice] = useState<string>();
   const [conflictingNotebookRuns, setConflictingNotebookRuns] = useState<NotebookRun[]>([]);
   const loadRevision = useRef(0);
   const loadAbort = useRef<AbortController | undefined>(undefined);
@@ -130,33 +188,51 @@ export function EngagementPolicySettings() {
   const unavailablePins = alwaysLoadedTools.filter((name) => !toolCandidates.some((candidate) => candidate.name === name));
   const pinnedSummary = `${alwaysLoadedTools.length} of ${toolCandidates.length + unavailablePins.length} tools pinned.`;
 
-  const applyScope = (next: EngagementScopePolicy) => {
-    setScope(next);
-    setAllowedCidrs(next.allowedCidrs.join("\n"));
-    setAllowedDomains(next.allowedDomains.join("\n"));
-    setAllowedUrls(next.allowedUrls.join("\n"));
-    setAllowedPorts(formatAllowedPorts(next.allowedPorts));
-    setAllowAllTargets(next.allowAllTargets);
-    setBypassPermissions(next.bypassPermissions === true);
-    setNotBefore(inputDate(next.notBefore));
-    setNotAfter(inputDate(next.notAfter));
-    setProhibitedActions(next.prohibitedActions.join("\n"));
-    setLocalOnly(next.localOnly);
-    setToolSuggestions(next.toolSuggestions);
-    setWebSearch(next.webSearch);
-    setWebSearchDisclosesScope(next.webSearchDisclosesScope);
-    setAlwaysLoadedTools(next.alwaysLoadedTools);
-    setMaxConcurrency(String(next.maxConcurrency));
+  // The form as last loaded or saved, to tell the operator's unsaved edits
+  // apart when Core is read again. ``editedOver`` is the revision those edits
+  // were made over, kept once a newer save changed a field they also change:
+  // Core then refuses to save them over it.
+  const loaded = useRef<{ projectId?: string; scope?: LoadedForm<ScopeForm>; policy?: LoadedForm<PolicyForm> }>({});
+  const shownForms = useRef<{ scope: ScopeForm; policy: PolicyForm }>(undefined);
+  shownForms.current = {
+    scope: { allowedCidrs, allowedDomains, allowedUrls, allowedPorts, authorization: { allowAllTargets, bypassPermissions }, notBefore, notAfter,
+      prohibitedActions, localOnly, toolSuggestions, webSearch, webSearchDisclosesScope, alwaysLoadedTools, maxConcurrency },
+    policy: { executionMode, hostAcknowledged, approvalPolicy, networkEnabled, vpnProfileId, maxTimeoutMs },
   };
 
-  const applyPolicy = (next: AutomationProjectPolicy) => {
+  const applyScope = (next: EngagementScopePolicy, unsaved?: ScopeForm) => {
+    const { form, loaded: nextLoaded, notice } = reloadForm(scopeForm(next), next.revision, loaded.current.scope, unsaved);
+    loaded.current.scope = nextLoaded;
+    setScopeNotice(notice);
+    setScope(next);
+    setAllowedCidrs(form.allowedCidrs);
+    setAllowedDomains(form.allowedDomains);
+    setAllowedUrls(form.allowedUrls);
+    setAllowedPorts(form.allowedPorts);
+    setAllowAllTargets(form.authorization.allowAllTargets);
+    setBypassPermissions(form.authorization.bypassPermissions);
+    setNotBefore(form.notBefore);
+    setNotAfter(form.notAfter);
+    setProhibitedActions(form.prohibitedActions);
+    setLocalOnly(form.localOnly);
+    setToolSuggestions(form.toolSuggestions);
+    setWebSearch(form.webSearch);
+    setWebSearchDisclosesScope(form.webSearchDisclosesScope);
+    setAlwaysLoadedTools(form.alwaysLoadedTools);
+    setMaxConcurrency(form.maxConcurrency);
+  };
+
+  const applyPolicy = (next: AutomationProjectPolicy, unsaved?: PolicyForm) => {
+    const { form, loaded: nextLoaded, notice } = reloadForm(policyForm(next), next.revision, loaded.current.policy, unsaved);
+    loaded.current.policy = nextLoaded;
+    setPolicyNotice(notice);
     setPolicy(next);
-    setExecutionMode(next.executionMode ?? "docker");
-    setHostAcknowledged(next.hostAccessAcknowledged ?? false);
-    setApprovalPolicy(next.approvalPolicy);
-    setNetworkEnabled(next.networkEnabled);
-    setVpnProfileId(next.vpnProfileId ?? "");
-    setMaxTimeoutMs(String(next.maxTimeoutMs));
+    setExecutionMode(form.executionMode);
+    setHostAcknowledged(form.hostAcknowledged);
+    setApprovalPolicy(form.approvalPolicy);
+    setNetworkEnabled(form.networkEnabled);
+    setVpnProfileId(form.vpnProfileId);
+    setMaxTimeoutMs(form.maxTimeoutMs);
   };
 
   const load = useCallback(async () => {
@@ -184,8 +260,11 @@ export function EngagementPolicySettings() {
         }),
       ]);
       if (revision !== loadRevision.current) return;
-      applyScope(nextScope);
-      applyPolicy(nextPolicy);
+      // Reading the same project again, after a reconnect, keeps unsaved edits.
+      const unsaved = loaded.current.projectId === projectId ? shownForms.current : undefined;
+      if (!unsaved) loaded.current = { projectId };
+      applyScope(nextScope, unsaved?.scope);
+      applyPolicy(nextPolicy, unsaved?.policy);
       setVpnProfiles(nextVpnProfiles);
       // The pinned-tool choices load on their own; a Core without the
       // endpoint, or an MCP probe failure, must not block the policy form.
@@ -313,7 +392,7 @@ export function EngagementPolicySettings() {
         alwaysLoadedTools,
         maxConcurrency: concurrency,
         grants: scope.grants,
-        expectedRevision: scope.revision,
+        expectedRevision: loaded.current.scope?.editedOver ?? scope.revision,
       });
       if (revision !== loadRevision.current) return;
       applyScope(next);
@@ -345,7 +424,7 @@ export function EngagementPolicySettings() {
         runnerProfileId: policy.runnerProfileId,
         vpnProfileId: vpnProfileId || undefined,
         maxTimeoutMs: timeoutMs,
-        expectedRevision: policy.revision,
+        expectedRevision: loaded.current.policy?.editedOver ?? policy.revision,
       });
       if (revision !== loadRevision.current) return;
       applyPolicy(next);
@@ -407,6 +486,7 @@ export function EngagementPolicySettings() {
           <label>Maximum command timeout (milliseconds)<input type="number" min={1000} max={86400000} value={maxTimeoutMs} onChange={(event) => setMaxTimeoutMs(event.target.value)} /></label>
           {executionMode === "docker" && <><label className="provider-consent"><input type="checkbox" checked={networkEnabled} onChange={(event) => setNetworkEnabled(event.target.checked)} /><span><strong>Make project-scoped networking available</strong><small>The session receives the complete validated CIDR/domain/port policy. An approval never expands that scope.</small></span></label>
           <label>VPN route<select value={vpnProfileId} disabled={!networkEnabled} onChange={(event) => setVpnProfileId(event.target.value)}><option value="">Direct, scope-filtered egress</option>{vpnProfiles.map((profile) => <option key={profile.id} value={profile.id} disabled={!profile.available}>{profile.name} · {profile.protocol.toUpperCase()} {profile.remoteHost}</option>)}</select><small>{vpnProfileId ? "New command sessions must establish this tunnel before network access is released." : "Select a saved profile to route authorized container traffic through OpenVPN."}</small></label></>}
+          {policyNotice && <p role="status">{policyNotice}</p>}
           <footer><span>Policy changes apply to the next turn or command.</span><button className="button primary" type="submit" disabled={previewMode || !policy || saving === "runtime" || (executionMode === "host" && !hostAcknowledged)}><Save size={14} /> {saving === "runtime" ? "Saving…" : "Save runtime policy"}</button></footer>
         </fieldset>
       </form>
@@ -441,6 +521,7 @@ export function EngagementPolicySettings() {
           </fieldset>
           <p id="always-loaded-tools-detail" className="provider-dialog-note">{pinnedSummary} Pinned tools stay in the model's function list for every request; other tools from connected sources are searched and loaded on demand.</p>
           {!toolCandidates.length && !unavailablePins.length && <a className="tool-suggestions-key-link" href="#mcp-settings">Add an MCP server in Settings › MCP servers →</a>}
+          {scopeNotice && <p role="status">{scopeNotice}</p>}
           <footer><span>Private and link-local destinations require an explicit CIDR.</span><button className="button primary" type="submit" disabled={previewMode || !scope || saving === "scope"}><Save size={14} /> {saving === "scope" ? "Saving…" : "Save scope"}</button></footer>
         </fieldset>
       </form>

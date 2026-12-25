@@ -236,4 +236,46 @@ describe("host details dialog", () => {
     finishSave(environment("research3", {revision: 2}));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
   });
+
+  it("keeps edits savable after testing the connection from the dialog", async () => {
+    const user = userEvent.setup();
+    api.discoverSshEnvironments.mockResolvedValue(discovery([host("lab")]));
+    // Core creates the host's settings on its first test.
+    api.probeSshEnvironment.mockResolvedValue(environment("lab", {revision: 1, lastProbe: reachable}));
+    api.saveSshEnvironment.mockResolvedValue(environment("lab", {revision: 2, notes: "Build box"}));
+    renderSettings();
+    await user.click(await screen.findByRole("button", {name: "lab details"}));
+    const dialog = within(screen.getByRole("dialog"));
+    await user.type(dialog.getByRole("textbox", {name: /Notes for agents/}), "Build box");
+    await user.click(dialog.getByRole("button", {name: /^Test/}));
+    await waitFor(() => expect(dialog.getByText(/Connected in/)).toBeVisible());
+    expect(dialog.queryByText(/Settings changed while this form was open/)).toBeNull();
+    await user.click(dialog.getByRole("button", {name: "Save"}));
+    expect(api.saveSshEnvironment).toHaveBeenCalledWith("lab", expect.objectContaining({notes: "Build box"}), 1);
+  });
+
+  it("still blocks saving when a test returns settings changed elsewhere", async () => {
+    const user = userEvent.setup();
+    api.discoverSshEnvironments.mockResolvedValue(discovery([host("lab", {environment: environment("lab", {revision: 3})})]));
+    api.probeSshEnvironment.mockResolvedValue(environment("lab", {revision: 5, notes: "Written elsewhere", lastProbe: reachable}));
+    renderSettings();
+    await user.click(await screen.findByRole("button", {name: "lab details"}));
+    const dialog = within(screen.getByRole("dialog"));
+    await user.click(dialog.getByRole("button", {name: /^Test/}));
+    expect(await dialog.findByText(/Settings changed while this form was open/)).toBeVisible();
+    expect(dialog.getByRole("button", {name: "Save"})).toBeDisabled();
+  });
+
+  it("keeps edits savable after installing the memory runner", async () => {
+    const user = userEvent.setup();
+    const missing = environment("lab", {enabled: true, revision: 3, lastProbe: {...linux, memoryRunner: "missing"}});
+    api.discoverSshEnvironments.mockResolvedValue(discovery([host("lab", {environment: missing})]));
+    api.installSshMemoryRunner.mockResolvedValue({...missing, revision: 5, lastProbe: {...linux, memoryRunner: "ready"}});
+    renderSettings();
+    await user.click(await screen.findByRole("button", {name: "lab details"}));
+    const dialog = within(screen.getByRole("dialog"));
+    await user.click(dialog.getByRole("button", {name: "Install memory runner"}));
+    await waitFor(() => expect(dialog.queryByRole("button", {name: "Install memory runner"})).toBeNull());
+    expect(dialog.getByRole("button", {name: "Save"})).toBeEnabled();
+  });
 });

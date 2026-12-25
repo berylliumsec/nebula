@@ -1099,3 +1099,22 @@ describe("reversing a bulk change with the same chats still ticked", () => {
     await waitFor(() => expect(chat.pin).toBeNull());
   });
 });
+
+it("applies high priority to a chat whose revision moved since it was selected", async () => {
+  // Selected from the full list, but not on the page the board polls.
+  requestIfChanged.mockImplementation(async (path: string) => {
+    if (path.startsWith("butler/threads")) return { value: { items: [] }, etag: '"t"' };
+    const listed = { ...poll, counts: { active: 1, idle: 0, completed: 0 }, items: [{ ...wire("Fuzz parser", research, "active", "working", "running", "Working"), session_revision: 3 }] };
+    return { value: path.includes("order=chat_id") ? listed : { ...listed, items: [] }, etag: '"b"' };
+  });
+  getChatSession.mockResolvedValue({ id: "Fuzz parser", revision: 4 });
+  setChatSessionPriority.mockReset().mockImplementation(async (_id: string, _changes: unknown, revision: number) => {
+    if (revision !== 4) throw Object.assign(Object.create(ApiError.prototype) as ApiError, { message: "The chat changed.", status: 409 });
+    return { revision: 5 };
+  });
+  mount();
+  await userEvent.click(await screen.findByRole("button", { name: "Select all active" }));
+  await userEvent.click(within(await screen.findByRole("region", { name: "Selected goal chats" })).getByRole("button", { name: "High priority 1" }));
+  expect(await screen.findByText("Marked high priority for 1 chat.")).toBeVisible();
+  expect(setChatSessionPriority.mock.calls.map((call) => call[2])).toEqual([3, 4]);
+});

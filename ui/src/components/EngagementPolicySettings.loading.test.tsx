@@ -6,13 +6,14 @@ import {EngagementPolicySettings} from "./EngagementPolicySettings";
 import {ApiError} from "../api/client";
 import {startingProject} from "../test/projectRuntimeStarting";
 
-const fixture = vi.hoisted(() => ({api: {} as Record<string, ReturnType<typeof vi.fn>>, project: "first"}));
-vi.mock("../state/WorkspaceContext", () => ({useWorkspace: () => ({api: fixture.api, coreState: "online", engagement: {id: fixture.project}, previewMode: false})}));
+const fixture = vi.hoisted(() => ({api: {} as Record<string, ReturnType<typeof vi.fn>>, project: "first", core: "online"}));
+vi.mock("../state/WorkspaceContext", () => ({useWorkspace: () => ({api: fixture.api, coreState: fixture.core, engagement: {id: fixture.project}, previewMode: false})}));
 const policy = (id: string, approvalPolicy = "on_boundary") => ({engagementId: id, revision: 1, executionMode: "docker", approvalPolicy, networkEnabled: false, maxTimeoutMs: 300000});
 const scope = (id: string) => ({engagementId: id, revision: 1, allowedCidrs: [], allowedDomains: [`${id}.test`], allowedUrls: [], allowedPorts: [], prohibitedActions: [], localOnly: true, alwaysLoadedTools: [], maxConcurrency: 1, allowAllTargets: false, grants: []});
 function view() { return <MemoryRouter><DialogProvider><EngagementPolicySettings /></DialogProvider></MemoryRouter>; }
 beforeEach(() => {
   fixture.project = "first";
+  fixture.core = "online";
   fixture.api = {getEngagementScope: vi.fn(async id => scope(id)), getAutomationPolicy: vi.fn(async id => policy(id)), listVpnProfiles: vi.fn(async () => []), listScopeToolCandidates: vi.fn(async () => []), getTypeSafeIntegration: vi.fn(async () => ({available: false, vaultAvailable: true, vaultState: "available" as const, projectsUsing: 0})), getWebSearchRuntime: vi.fn(async () => ({runtimeAvailable: false, runtimeDetail: "", containerState: "absent" as const, engines: [], projectsUsing: 0}))};
 });
 
@@ -170,5 +171,55 @@ describe("project policy hydration", () => {
     expect(approval).toHaveValue("always");
     expect(screen.getByRole("textbox", {name: /^Allowed domains/})).toHaveValue("second.test");
     expect(approval).toBeEnabled();
+  });
+
+  describe("when Core reconnects during unsaved edits", () => {
+    const reconnect = async (rerender: (ui: React.ReactElement) => void) => {
+      fixture.core = "offline"; rerender(view());
+      fixture.core = "online"; rerender(view());
+      await waitFor(() => expect(fixture.api.getEngagementScope).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(screen.getByRole("textbox", {name: /^Allowed domains/})).toBeEnabled());
+    };
+    const edit = async () => {
+      const {rerender} = render(view());
+      const domains = screen.getByRole("textbox", {name: /^Allowed domains/});
+      await waitFor(() => expect(domains).toHaveValue("first.test"));
+      fireEvent.change(domains, {target: {value: "first.test\nnew.example"}});
+      fireEvent.change(screen.getByRole("spinbutton", {name: /Maximum command timeout/}), {target: {value: "60000"}});
+      return {rerender, domains};
+    };
+    const save = async () => {
+      fixture.api.updateEngagementScope = vi.fn(async () => ({...scope("first"), revision: 9}));
+      fireEvent.click(screen.getByRole("button", {name: "Save scope"}));
+      await waitFor(() => expect(fixture.api.updateEngagementScope).toHaveBeenCalled());
+      return fixture.api.updateEngagementScope.mock.calls[0][1];
+    };
+
+    it("keeps them", async () => {
+      const {rerender, domains} = await edit();
+      await reconnect(rerender);
+      expect(domains).toHaveValue("first.test\nnew.example");
+      expect(screen.getByRole("spinbutton", {name: /Maximum command timeout/})).toHaveValue(60000);
+      expect(screen.queryByText(/The saved settings changed/)).toBeNull();
+    });
+
+    it("refreshes the other fields and says the saved version changed", async () => {
+      const {rerender, domains} = await edit();
+      fixture.api.getEngagementScope.mockResolvedValue({...scope("first"), revision: 2, maxConcurrency: 7});
+      await reconnect(rerender);
+      expect(domains).toHaveValue("first.test\nnew.example");
+      expect(screen.getByRole("spinbutton", {name: "Maximum concurrency"})).toHaveValue(7);
+      expect(screen.getByText("The saved settings changed. Your unsaved edits are kept.")).toBeVisible();
+      expect(await save()).toEqual(expect.objectContaining({allowedDomains: ["first.test", "new.example"], maxConcurrency: 7, expectedRevision: 2}));
+    });
+
+    it("leaves a field somebody else saved since to Core's conflict check", async () => {
+      const {rerender, domains} = await edit();
+      fixture.api.getEngagementScope.mockResolvedValue({...scope("first"), revision: 2, allowedDomains: ["theirs.example"]});
+      await reconnect(rerender);
+      expect(domains).toHaveValue("first.test\nnew.example");
+      expect(screen.getByText(/including fields you edited/)).toBeVisible();
+      expect(await save()).toEqual(expect.objectContaining({expectedRevision: 1}));
+    });
   });
 });
