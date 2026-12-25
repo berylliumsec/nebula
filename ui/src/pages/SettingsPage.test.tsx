@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { invoke } from "@tauri-apps/api/core";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -245,6 +246,26 @@ describe("settings page section routing", () => {
       request.mockRestore();
       cancel.mockRestore();
     }
+  });
+});
+
+describe("desktop Core connection", () => {
+  afterEach(() => {
+    Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
+    vi.mocked(invoke).mockReset();
+  });
+
+  it("offers the local Core when the saved connection cannot be read", async () => {
+    Object.assign(window, { __TAURI_INTERNALS__: {} });
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "desktop_core_connection") throw "The saved Core connection on this desktop cannot be read.";
+      if (command === "use_local_backend") return new Promise(() => undefined);
+      return undefined;
+    });
+    renderSettings();
+    fireEvent.click(await screen.findByRole("button", { name: "Use local Core" }));
+    expect(invoke).toHaveBeenCalledWith("use_local_backend");
+    expect(screen.getByText("The saved Core connection on this desktop cannot be read.")).toBeInTheDocument();
   });
 });
 

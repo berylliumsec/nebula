@@ -1,6 +1,12 @@
 //! Desktop-local Core selection. Remote credentials never enter the config file.
 
-use std::{fs, io::Write, path::PathBuf, time::Duration};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::Duration,
+};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
@@ -14,6 +20,9 @@ use crate::{
 const CONFIG_NAME: &str = "core-connection.json";
 const TOKEN_SERVICE: &str = "io.berylliumsec.nebula.remote-core";
 const TOKEN_ACCOUNT: &str = "bearer-token";
+
+/// Commands run concurrently at launch; one at a time may create or change the settings.
+static SETTINGS: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -52,29 +61,80 @@ fn random_device_id() -> Result<String, String> {
     Ok(format!("desktop-{}", URL_SAFE_NO_PAD.encode(bytes)))
 }
 
-fn load(app: &AppHandle) -> Result<StoredConnection, String> {
-    let path = config_path(app)?;
-    match fs::read(&path) {
-        Ok(raw) => serde_json::from_slice(&raw).map_err(|_| {
-            "desktop Core connection settings are invalid; clear and reconnect".to_string()
+fn new_connection(device_id: String) -> StoredConnection {
+    StoredConnection {
+        mode: local_mode(),
+        endpoint: None,
+        device_id,
+    }
+}
+
+/// `None` means nothing has been saved yet.
+fn read(path: &Path) -> Result<Option<StoredConnection>, String> {
+    match fs::read(path) {
+        Ok(raw) => serde_json::from_slice(&raw).map(Some).map_err(|_| {
+            "The saved Core connection on this desktop cannot be read. Choose Use local Core or connect to a remote Core again; the unreadable file is kept."
+                .to_string()
         }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(StoredConnection {
-            mode: local_mode(),
-            endpoint: None,
-            device_id: random_device_id()?,
-        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(format!(
             "cannot read desktop Core connection settings: {error}"
         )),
     }
 }
 
-pub(crate) fn configured_core_is_local(app: &AppHandle) -> Result<bool, String> {
-    Ok(load(app)?.mode != "remote")
+/// Reads the settings, saving a new desktop identity the first time so that
+/// every later launch is still the same device.
+fn load(path: &Path) -> Result<StoredConnection, String> {
+    let _guard = SETTINGS.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(stored) = read(path)? {
+        return Ok(stored);
+    }
+    let stored = new_connection(random_device_id()?);
+    save(path, &stored)?;
+    Ok(stored)
 }
 
-fn save(app: &AppHandle, value: &StoredConnection) -> Result<(), String> {
-    let path = config_path(app)?;
+/// Selects a Core. This is also the repair for settings that cannot be read:
+/// that file is set aside and the desktop identity in it is kept when legible.
+fn select(path: &Path, mode: &str, endpoint: Option<String>) -> Result<(), String> {
+    let _guard = SETTINGS.lock().unwrap_or_else(|error| error.into_inner());
+    let (mut stored, unreadable) = match read(path) {
+        Ok(Some(stored)) => (stored, false),
+        Ok(None) => (new_connection(random_device_id()?), false),
+        Err(_) => {
+            let device_id = legible_device_id(path).map_or_else(random_device_id, Ok)?;
+            (new_connection(device_id), true)
+        }
+    };
+    stored.mode = mode.to_string();
+    stored.endpoint = endpoint;
+    if unreadable {
+        set_aside(path)?;
+    }
+    save(path, &stored)
+}
+
+fn legible_device_id(path: &Path) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    let device_id = value.get("deviceId")?.as_str()?;
+    (!device_id.is_empty()).then(|| device_id.to_string())
+}
+
+fn set_aside(path: &Path) -> Result<(), String> {
+    let kept = (1_u32..)
+        .map(|number| path.with_extension(format!("unreadable-{number}.json")))
+        .find(|candidate| fs::symlink_metadata(candidate).is_err())
+        .ok_or_else(|| "cannot name the unreadable desktop Core settings".to_string())?;
+    fs::rename(path, kept)
+        .map_err(|error| format!("cannot set aside unreadable desktop Core settings: {error}"))
+}
+
+pub(crate) fn configured_core_is_local(app: &AppHandle) -> Result<bool, String> {
+    Ok(read(&config_path(app)?)?.is_none_or(|stored| stored.mode != "remote"))
+}
+
+fn save(path: &Path, value: &StoredConnection) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| "desktop Core settings path is invalid".to_string())?;
@@ -176,9 +236,17 @@ fn remote_health_status_error(status: u16) -> Option<String> {
     }
 }
 
+/// A token that is already gone is cleared; any other vault failure is reported.
+fn token_cleared(result: Result<(), keyring::Error>) -> Result<(), String> {
+    match result {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(error) => Err(format!("cannot clear remote Core credential: {error}")),
+    }
+}
+
 #[tauri::command]
 pub(crate) fn desktop_core_connection(app: AppHandle) -> Result<CoreConnectionStatus, String> {
-    let stored = load(&app)?;
+    let stored = load(&config_path(&app)?)?;
     let token_available = stored.mode == "remote"
         && token_entry()
             .and_then(|entry| {
@@ -211,33 +279,25 @@ pub(crate) async fn configure_remote_backend(
     token_entry()?.set_password(token.trim()).map_err(|_| {
         "cannot save the remote Core token in the operating-system credential vault".to_string()
     })?;
-    let mut stored = load(&app)?;
-    stored.mode = "remote".into();
-    stored.endpoint = Some(endpoint);
-    save(&app, &stored)?;
+    select(&config_path(&app)?, "remote", Some(endpoint))?;
     desktop_core_connection(app)
 }
 
 #[tauri::command]
 pub(crate) fn use_local_backend(app: AppHandle) -> Result<CoreConnectionStatus, String> {
-    let mut stored = load(&app)?;
-    stored.mode = local_mode();
-    stored.endpoint = None;
-    save(&app, &stored)?;
+    select(&config_path(&app)?, "local", None)?;
     desktop_core_connection(app)
 }
 
 #[tauri::command]
 pub(crate) fn clear_remote_backend(app: AppHandle) -> Result<CoreConnectionStatus, String> {
-    token_entry()?
-        .delete_credential()
-        .map_err(|error| format!("cannot clear remote Core credential: {error}"))?;
+    token_cleared(token_entry()?.delete_credential())?;
     use_local_backend(app)
 }
 
 #[tauri::command]
 pub(crate) fn desktop_device_id(app: AppHandle) -> Result<String, String> {
-    Ok(load(&app)?.device_id)
+    Ok(load(&config_path(&app)?)?.device_id)
 }
 
 #[tauri::command]
@@ -246,8 +306,8 @@ pub(crate) fn resolve_backend_connection(
     state: tauri::State<'_, BackendState>,
     diagnostics: tauri::State<'_, DiagnosticsState>,
 ) -> Result<BackendSession, String> {
-    let stored = load(&app)?;
-    if stored.mode == "remote" {
+    let stored = read(&config_path(&app)?)?;
+    if let Some(stored) = stored.filter(|stored| stored.mode == "remote") {
         let endpoint = stored.endpoint.ok_or_else(|| {
             "remote Core endpoint is missing; choose Local Core or configure a remote endpoint"
                 .to_string()
@@ -270,7 +330,90 @@ pub(crate) fn resolve_backend_connection(
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_endpoint, remote_health_status_error};
+    use std::{fs, path::PathBuf};
+
+    use super::{
+        CONFIG_NAME, load, normalize_endpoint, random_device_id, remote_health_status_error,
+        select, token_cleared,
+    };
+
+    struct Settings(PathBuf);
+
+    impl Settings {
+        fn new() -> Self {
+            let directory = std::env::temp_dir().join(random_device_id().unwrap());
+            fs::create_dir_all(&directory).unwrap();
+            Self(directory)
+        }
+
+        fn path(&self) -> PathBuf {
+            self.0.join(CONFIG_NAME)
+        }
+
+        fn set_aside(&self) -> Vec<String> {
+            let mut contents: Vec<String> = fs::read_dir(&self.0)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path != &self.path())
+                .map(|path| fs::read_to_string(path).unwrap())
+                .collect();
+            contents.sort();
+            contents
+        }
+    }
+
+    impl Drop for Settings {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn local_desktop_keeps_one_identity_across_launches() {
+        let settings = Settings::new();
+        let first = load(&settings.path()).unwrap();
+        assert_eq!(first.mode, "local");
+        assert_eq!(load(&settings.path()).unwrap().device_id, first.device_id);
+        select(
+            &settings.path(),
+            "remote",
+            Some("https://core.example".into()),
+        )
+        .unwrap();
+        select(&settings.path(), "local", None).unwrap();
+        assert_eq!(load(&settings.path()).unwrap().device_id, first.device_id);
+        assert!(settings.set_aside().is_empty());
+    }
+
+    #[test]
+    fn choosing_a_core_repairs_unreadable_settings_and_keeps_the_files() {
+        let settings = Settings::new();
+        fs::write(settings.path(), "{ torn").unwrap();
+        assert!(load(&settings.path()).is_err());
+        assert!(settings.set_aside().is_empty());
+        select(&settings.path(), "local", None).unwrap();
+        assert_eq!(load(&settings.path()).unwrap().mode, "local");
+
+        let damaged = r#"{"mode":7,"deviceId":"desktop-kept"}"#;
+        fs::write(settings.path(), damaged).unwrap();
+        select(
+            &settings.path(),
+            "remote",
+            Some("https://core.example".into()),
+        )
+        .unwrap();
+        let repaired = load(&settings.path()).unwrap();
+        assert_eq!(repaired.mode, "remote");
+        assert_eq!(repaired.device_id, "desktop-kept");
+        assert_eq!(settings.set_aside(), ["{ torn", damaged]);
+    }
+
+    #[test]
+    fn a_missing_token_counts_as_cleared_but_a_locked_vault_does_not() {
+        assert_eq!(token_cleared(Ok(())), Ok(()));
+        assert_eq!(token_cleared(Err(keyring::Error::NoEntry)), Ok(()));
+        assert!(token_cleared(Err(keyring::Error::NoStorageAccess("locked".into()))).is_err());
+    }
 
     #[test]
     fn normalizes_remote_api_origin_without_userinfo() {

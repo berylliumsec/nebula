@@ -81,7 +81,7 @@ pub(crate) struct BrowserState {
     tabs: Mutex<HashMap<String, BrowserTab>>,
     session_proxies: Mutex<HashMap<String, crate::browser_proxy::BrowserProxyHandle>>,
     session_projects: Mutex<HashMap<String, String>>,
-    downloads: Mutex<HashMap<PathBuf, PendingDownload>>,
+    downloads: Mutex<Downloads>,
     context_targets: Mutex<HashMap<String, PendingBrowserContext>>,
 }
 
@@ -99,7 +99,85 @@ struct PendingDownload {
     tab_id: String,
     filename: String,
     path: PathBuf,
+    url: String,
     finished: Arc<AtomicBool>,
+}
+
+/// Staged downloads by file, from the first byte until they are imported.
+#[derive(Default)]
+struct Downloads {
+    items: HashMap<PathBuf, PendingDownload>,
+    /// Outcomes reported without a file: tab, address and success.
+    unmatched: Vec<(String, String, bool)>,
+}
+
+impl Downloads {
+    /// Settles the downloads one native "finished" event completes.
+    ///
+    /// macOS never names the file, nor do Linux and Windows for a failure, so
+    /// those events are matched by tab and address. When a tab downloads the
+    /// same address more than once, the events cannot be told apart: they
+    /// settle together once every copy has ended, and only succeed together.
+    fn finish(
+        &mut self,
+        tab_id: &str,
+        url: &str,
+        path: Option<&Path>,
+        success: bool,
+    ) -> Vec<(PendingDownload, bool)> {
+        let mut settled = Vec::new();
+        if let Some(path) = path {
+            if self.items.get(path).is_some_and(PendingDownload::running) {
+                settled.extend(self.items.remove(path).map(|item| (item, success)));
+            }
+        } else {
+            self.unmatched.push((tab_id.into(), url.into(), success));
+        }
+        let running: Vec<PathBuf> = self
+            .items
+            .values()
+            .filter(|item| item.running() && item.tab_id == tab_id && item.url == url)
+            .map(|item| item.path.clone())
+            .collect();
+        let outcomes: Vec<bool> = self
+            .unmatched
+            .iter()
+            .filter(|(tab, address, _)| tab == tab_id && address == url)
+            .map(|(_, _, success)| *success)
+            .collect();
+        if outcomes.len() >= running.len() {
+            self.unmatched
+                .retain(|(tab, address, _)| tab != tab_id || address != url);
+            let success = outcomes.iter().all(|success| *success);
+            for path in running {
+                settled.extend(self.items.remove(&path).map(|item| (item, success)));
+            }
+        }
+        for (item, _) in &settled {
+            item.finished.store(true, Ordering::Relaxed);
+        }
+        settled
+    }
+
+    /// Ends a closing tab's running downloads. Finished ones await import.
+    fn abandon(&mut self, tab_id: &str) -> Vec<PendingDownload> {
+        self.unmatched.retain(|(tab, _, _)| tab != tab_id);
+        let abandoned: Vec<PendingDownload> = self
+            .items
+            .extract_if(|_, item| item.running() && item.tab_id == tab_id)
+            .map(|(_, item)| item)
+            .collect();
+        for item in &abandoned {
+            item.finished.store(true, Ordering::Relaxed);
+        }
+        abandoned
+    }
+}
+
+impl PendingDownload {
+    fn running(&self) -> bool {
+        !self.finished.load(Ordering::Relaxed)
+    }
 }
 
 #[derive(Clone)]
@@ -1112,6 +1190,40 @@ fn find_tab(state: &BrowserState, tab_id: &str, project_id: &str) -> Result<Stri
     Ok(tab.label.clone())
 }
 
+fn abandon_downloads(app: &AppHandle, state: &BrowserState, tab_id: &str) {
+    let abandoned = state
+        .downloads
+        .lock()
+        .map(|mut downloads| downloads.abandon(tab_id))
+        .unwrap_or_default();
+    for item in abandoned {
+        if let Err(error) = fs::remove_file(&item.path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            record_browser_failure(
+                app,
+                "desktop.browser.staged_download_cleanup_failed",
+                "A staged download of a closed browser tab could not be removed.",
+                "download-cleanup",
+            );
+        }
+        emit_download(
+            app,
+            BrowserDownloadEvent {
+                tab_id: item.tab_id,
+                download_id: Some(item.id),
+                detail: Some(format!(
+                    "{} was not saved because its browser tab closed before the download finished.",
+                    item.filename
+                )),
+                filename: Some(item.filename),
+                size: None,
+                state: "failed",
+            },
+        );
+    }
+}
+
 fn close_tab_internal(app: &AppHandle, state: &BrowserState, tab_id: &str) -> Result<(), String> {
     if let Ok(mut targets) = state.context_targets.lock() {
         targets.remove(tab_id);
@@ -1122,6 +1234,11 @@ fn close_tab_internal(app: &AppHandle, state: &BrowserState, tab_id: &str) -> Re
         .map_err(|_| "Browser state is unavailable.".to_string())?
         .remove(tab_id);
     if let Some(tab) = tab {
+        // WebKitGTK finishes a closed tab's download and still reports it. The
+        // other platforms may never report it, so it ends with the tab.
+        if !cfg!(target_os = "linux") {
+            abandon_downloads(app, state, tab_id);
+        }
         if let Some(webview) = app.get_webview(&tab.label) {
             #[cfg(target_os = "macos")]
             if remove_macos_browser_container(&webview).is_err() {
@@ -1381,7 +1498,7 @@ pub(crate) fn browser_create_tab(
         })
         .on_download(move |_webview, event| {
             match event {
-                DownloadEvent::Requested { url: _, destination } => {
+                DownloadEvent::Requested { url, destination } => {
                     let original_name = destination.file_name().and_then(|name| name.to_str()).unwrap_or("download.bin");
                     let filename = safe_filename(original_name);
                     let Ok(download_id) = random_id("download") else { return false; };
@@ -1391,9 +1508,9 @@ pub(crate) fn browser_create_tab(
                     let path = staging.join(format!("{download_id}.part"));
                     *destination = path.clone();
                     let finished = Arc::new(AtomicBool::new(false));
-                    let pending = PendingDownload { id: download_id.clone(), project_id: download_project.clone(), tab_id: download_tab.clone(), filename: filename.clone(), path: path.clone(), finished: finished.clone() };
+                    let pending = PendingDownload { id: download_id.clone(), project_id: download_project.clone(), tab_id: download_tab.clone(), filename: filename.clone(), path: path.clone(), url: url.to_string(), finished: finished.clone() };
                     if let Ok(mut downloads) = download_app.state::<BrowserState>().downloads.lock() {
-                        downloads.insert(path.clone(), pending);
+                        downloads.items.insert(path.clone(), pending);
                     } else { return false; }
 
                     let monitor_app = download_app.clone();
@@ -1413,7 +1530,7 @@ pub(crate) fn browser_create_tab(
                                         "download-cleanup",
                                     );
                                 }
-                                if let Ok(mut downloads) = monitor_app.state::<BrowserState>().downloads.lock() { downloads.remove(&path); }
+                                if let Ok(mut downloads) = monitor_app.state::<BrowserState>().downloads.lock() { downloads.items.remove(&path); }
                                 if close_tab_internal(&monitor_app, &monitor_app.state::<BrowserState>(), &monitor_tab).is_err() {
                                     record_browser_failure(
                                         &monitor_app,
@@ -1429,20 +1546,18 @@ pub(crate) fn browser_create_tab(
                     });
                     true
                 }
-                DownloadEvent::Finished { url: _, path, success } => {
-                    let pending = download_app.state::<BrowserState>().downloads.lock().ok().and_then(|mut downloads| {
-                        let key = path.or_else(|| downloads.iter().find(|(_, item)| item.tab_id == download_tab).map(|(key, _)| key.clone()));
-                        key.and_then(|key| downloads.remove(&key))
-                    });
-                    if let Some(pending) = pending {
-                        pending.finished.store(true, Ordering::Relaxed);
+                DownloadEvent::Finished { url, path, success } => {
+                    let settled = download_app.state::<BrowserState>().downloads.lock()
+                        .map(|mut downloads| downloads.finish(&download_tab, url.as_str(), path.as_deref(), success))
+                        .unwrap_or_default();
+                    for (pending, success) in settled {
                         if success {
                             let size = fs::metadata(&pending.path).map(|meta| meta.len()).unwrap_or(0);
                             if size <= MAX_DOWNLOAD_BYTES {
                                 let download_id = pending.id.clone();
                                 let filename = pending.filename.clone();
                                 let tab_id = pending.tab_id.clone();
-                                if let Ok(mut downloads) = download_app.state::<BrowserState>().downloads.lock() { downloads.insert(pending.path.clone(), pending); }
+                                if let Ok(mut downloads) = download_app.state::<BrowserState>().downloads.lock() { downloads.items.insert(pending.path.clone(), pending); }
                                 emit_download(&download_app, BrowserDownloadEvent { tab_id, download_id: Some(download_id), filename: Some(filename), size: Some(size), state: "ready", detail: None });
                             } else {
                                 if let Err(error) = fs::remove_file(&pending.path)
@@ -2526,6 +2641,7 @@ pub(crate) async fn browser_import_download(
         .downloads
         .lock()
         .map_err(|_| "Browser download state is unavailable.".to_string())?
+        .items
         .iter()
         .find(|(_, item)| item.id == download_id && item.project_id == project_id)
         .map(|(path, _)| path.clone())
@@ -2534,6 +2650,7 @@ pub(crate) async fn browser_import_download(
         .downloads
         .lock()
         .map_err(|_| "Browser download state is unavailable.".to_string())?
+        .items
         .get(&path)
         .map(|item| item.filename.clone())
         .ok_or_else(|| "The staged download is no longer available.".to_string())?;
@@ -2556,6 +2673,7 @@ pub(crate) async fn browser_import_download(
             .downloads
             .lock()
             .map_err(|_| "Browser download state is unavailable.".to_string())?
+            .items
             .remove(&path);
         fs::remove_file(path)
             .map_err(|error| format!("cannot remove imported staged download: {error}"))?;
@@ -2573,6 +2691,7 @@ pub(crate) fn browser_discard_download(
         .downloads
         .lock()
         .map_err(|_| "Browser download state is unavailable.".to_string())?
+        .items
         .iter()
         .find(|(_, item)| item.id == download_id && item.project_id == project_id)
         .map(|(path, _)| path.clone())
@@ -2581,6 +2700,7 @@ pub(crate) fn browser_discard_download(
         .downloads
         .lock()
         .map_err(|_| "Browser download state is unavailable.".to_string())?
+        .items
         .remove(&path);
     fs::remove_file(path)
         .map_err(|error| format!("cannot remove discarded staged download: {error}"))?;
@@ -2621,6 +2741,110 @@ pub(crate) fn shutdown(app: &AppHandle) {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    fn downloading(id: &str, tab_id: &str, url: &str) -> PendingDownload {
+        PendingDownload {
+            id: id.into(),
+            project_id: "project".into(),
+            tab_id: tab_id.into(),
+            filename: format!("{id}.bin"),
+            path: PathBuf::from(id),
+            url: url.into(),
+            finished: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn downloads(items: &[(&str, &str, &str)]) -> Downloads {
+        let mut downloads = Downloads::default();
+        for (id, tab_id, url) in items {
+            let item = downloading(id, tab_id, url);
+            downloads.items.insert(item.path.clone(), item);
+        }
+        downloads
+    }
+
+    fn outcomes(settled: Vec<(PendingDownload, bool)>) -> Vec<(String, bool)> {
+        let mut outcomes: Vec<_> = settled
+            .into_iter()
+            .map(|(item, success)| {
+                assert!(!item.running());
+                (item.id, success)
+            })
+            .collect();
+        outcomes.sort();
+        outcomes
+    }
+
+    #[test]
+    fn a_finished_event_without_a_file_settles_only_the_same_address() {
+        for _ in 0..16 {
+            let mut state = downloads(&[
+                ("first", "tab", "https://a.test/1"),
+                ("second", "tab", "https://a.test/2"),
+                ("elsewhere", "other", "https://a.test/1"),
+            ]);
+            let settled = state.finish("tab", "https://a.test/1", None, true);
+            assert_eq!(outcomes(settled), [("first".to_string(), true)]);
+            assert_eq!(state.items.len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_later_event_never_touches_a_download_awaiting_import() {
+        let mut state = downloads(&[("ready", "tab", "https://a.test/1")]);
+        let (ready, _) = state
+            .finish("tab", "https://a.test/1", None, true)
+            .remove(0);
+        state.items.insert(ready.path.clone(), ready);
+        assert!(
+            state
+                .finish("tab", "https://a.test/1", None, false)
+                .is_empty()
+        );
+        assert!(
+            state
+                .finish("tab", "https://a.test/1", Some(Path::new("ready")), true)
+                .is_empty()
+        );
+        assert!(state.items.contains_key(Path::new("ready")));
+    }
+
+    #[test]
+    fn copies_of_one_address_settle_together_when_events_name_no_file() {
+        let url = "https://a.test/1";
+        let mut state = downloads(&[("one", "tab", url), ("two", "tab", url)]);
+        assert!(state.finish("tab", url, None, false).is_empty());
+        assert_eq!(
+            outcomes(state.finish("tab", url, None, true)),
+            [("one".to_string(), false), ("two".to_string(), false)]
+        );
+        assert!(state.unmatched.is_empty());
+
+        let mut state = downloads(&[("one", "tab", url), ("two", "tab", url)]);
+        assert!(state.finish("tab", url, None, false).is_empty());
+        assert_eq!(
+            outcomes(state.finish("tab", url, Some(Path::new("two")), true)),
+            [("one".to_string(), false), ("two".to_string(), true)]
+        );
+    }
+
+    #[test]
+    fn closing_a_tab_ends_its_running_downloads_and_their_monitors() {
+        let mut state = downloads(&[
+            ("running", "tab", "https://a.test/1"),
+            ("ready", "tab", "https://a.test/2"),
+            ("elsewhere", "other", "https://a.test/3"),
+        ]);
+        state.items[Path::new("ready")]
+            .finished
+            .store(true, Ordering::Relaxed);
+        let monitor = state.items[Path::new("running")].finished.clone();
+        let abandoned = state.abandon("tab");
+        assert_eq!(abandoned.len(), 1);
+        assert_eq!(abandoned[0].id, "running");
+        assert!(monitor.load(Ordering::Relaxed));
+        assert_eq!(state.items.len(), 2);
+    }
 
     #[test]
     fn accepts_only_network_urls_without_embedded_credentials() {
