@@ -227,7 +227,8 @@ async def test_counted_in_groups_alone_the_same_batches_were_cleared_in_place(
 
     cleared = [result for result in last.tool_results if _cleared(result)]
     assert _covered(last) <= 20
-    assert len(cleared) >= 30
+    # All but the newest batches: a batch is cleared only once it was seen.
+    assert len(cleared) >= 25
 
 
 pytestmark = pytest.mark.anyio

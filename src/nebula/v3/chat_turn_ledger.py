@@ -921,14 +921,15 @@ class ChatTurnLedger:
         history: list[dict[str, Any]],
         recent_groups: int,
         recent_tokens: int | None,
+        min_groups: int = 1,
     ) -> set[str]:
         """The response groups the recent window keeps whole.
 
         At most ``recent_groups`` of them, newest first. With
         ``recent_tokens``, a group that would take the window past
         ``RECENT_WINDOW_STEPS`` steps is kept only while the whole window
-        fits the token bound; the newest is kept whatever its size, since it
-        is what the model is deciding on.
+        fits the token bound; the newest ``min_groups`` are kept whatever
+        their size, since they are what the model is deciding on.
         """
 
         if recent_groups <= 0:
@@ -945,7 +946,7 @@ class ChatTurnLedger:
             if recent_tokens is not None:
                 size = _group_wire_tokens(members[group])
                 if (
-                    kept
+                    len(kept) >= min_groups
                     and steps + len(members[group]) > RECENT_WINDOW_STEPS
                     and used + size > recent_tokens
                 ):
@@ -972,6 +973,7 @@ class ChatTurnLedger:
         working_notes: (MaybeAsync[[], dict[str, Any] | None] | None) = None,
         recent_groups: int = RECENT_RESPONSE_GROUPS,
         recent_tokens: int | None = None,
+        min_groups: int = 1,
         cache_discount: float | None = None,
     ) -> tuple[TurnCheckpoint | None, list[dict[str, Any]]]:
         """The turn's checkpoint and the entries replayed whole after it.
@@ -998,7 +1000,7 @@ class ChatTurnLedger:
         ``recent_tokens`` (``recent_window_tokens``) bounds a window of
         batched calls: past ``RECENT_WINDOW_STEPS`` steps, whole groups are
         kept newest first only while they fit it, never fewer than the
-        newest. It only decides which steps may fold; they still fold in
+        newest ``min_groups`` (those the model has not seen yet). It only decides which steps may fold; they still fold in
         blocks, so the prefix stays stable between advances.
 
         ``cache_discount`` (how many times cheaper the route bills cached
@@ -1012,7 +1014,9 @@ class ChatTurnLedger:
         history = await self.history(turn)
         if not history:
             return None, []
-        keep_groups = self._recent_groups(history, recent_groups, recent_tokens)
+        keep_groups = self._recent_groups(
+            history, recent_groups, recent_tokens, min_groups
+        )
         fold = [
             entry
             for entry in history

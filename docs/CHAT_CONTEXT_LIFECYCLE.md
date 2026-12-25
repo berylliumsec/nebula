@@ -562,10 +562,23 @@ bounded transformations:
   `workspace.search`, `tool_output.read`, `tool_output.search`,
   `conversation.search`) is cleared only after every other older result, since
   a cleared lookup reads as an unanswered one, and a cleared lookup's receipt
-  lists what it found the same way. It keeps the newest result whole when
-  hard capacity permits. A receipt directs the agent to `tool_output.search` or
+  lists what it found the same way. A result is never cleared before an
+  answered request has carried it to the model: every result of the newest
+  batch, and what Core delivered after it, stays whole while the request fits
+  the hard capacity. When only those keep it above the target it goes out once
+  as it is, and the next request clears them like any other. A receipt directs the agent to `tool_output.search` or
   `tool_output.read` for the full retained output. If no artifact reference
   exists, a necessary result may require another tool call.
+* **New results that do not fit.** When the results the model has yet to see
+  exceed the hard capacity with everything else cleared, they are cut to the
+  longest common length that fits (`chat.tool_history.truncated`), so short
+  results stay whole. A cut result has `output_truncated` and says how to read
+  the rest: a page of rows keeps its first rows and moves `next_offset` to the
+  first one left out; other output is a `content` excerpt pointing at its
+  artifacts, or asking for a smaller part. When nothing useful fits it says so.
+  It never asks for the same call again, whose output would not fit either (a
+  receipt did, and an 8K turn repeated one call without end). It is replayed as
+  cut until it is cleared.
 * **Small windows.** On a small window the rest of the request (instructions,
   function declarations, conversation, checkpoint and notes) can fill the room
   below the target by itself, and a crossing cannot clear the headroom. Advancing
@@ -583,7 +596,7 @@ bounded transformations:
      capacity, extending each other (`chat.tool_history.capacity_ceiling`),
      and cross there by the same rules, until a crossing finds room for the
      headroom below the target again;
-  4. and when the request would clear its newest result, or even at its
+  4. and when the request would cut or clear its newest result, or even at its
      smallest (folded) leaves no room below the capacity for one more step,
      the routing loop compacts the conversation once (`step_room`, below),
      down to the memory and the current message.
@@ -662,7 +675,7 @@ cause is tried once per step:
   (`chat.context.midturn_compaction_not_smaller`).
 
 * **Routing that no longer fits** (`context_full`): even with every result
-  cleared, the request is over input capacity. After compaction routing starts
+  cleared or cut, the request is over input capacity. After compaction routing starts
   the same step again. When the replayed steps themselves are what no longer
   fits (clearing replaces outputs, not the calls or the reasoning each replays),
   every step but the newest response group folds into the checkpoint
@@ -683,7 +696,9 @@ cause is tried once per step:
 For a confirmed provider context-length rejection *before a response delta or
 tool effect*, Core may refresh exact model/route limits and retry the canonical
 request once. Within a tool turn the first retry clears older results (they
-stay cleared for the rest of the turn), and a request clearing cannot fix, or
+stay cleared for the rest of the turn) and cuts results the model has not seen
+to half their size, unless only the newest is unseen and clearing the others
+helps, and a request clearing cannot fix, or
 a cleared retry the provider refuses too, is retried once more with the
 conversation compacted. Completed tool effects are never retried merely because
 a provider rejected a later request. A further rejection becomes an actionable
