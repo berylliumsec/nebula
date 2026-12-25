@@ -315,3 +315,74 @@ def test_goal_active_plan_index_must_name_a_plan_entry():
             plan=["One"],
             active_plan_index=1,
         )
+
+
+async def test_row_bounds_drop_the_oldest_turns_work(project_reads, monkeypatch):
+    monkeypatch.setattr("nebula.v3.chat_brief.MAX_TOOL_CALL_ROWS", 3)
+    monkeypatch.setattr("nebula.v3.chat_brief.MAX_OBSERVATION_ROWS", 1)
+    store = project_reads.store
+    project = await store.create(Engagement(name="Bounty"))
+    session = await store.create(
+        ChatSession(
+            engagement_id=project.id,
+            title="Long chat",
+            provider_profile_id="provider",
+            model="model",
+        )
+    )
+    start = utc_now() - timedelta(hours=1)
+    for number in range(2):
+        at = start + timedelta(minutes=number)
+        turn = await store.create(
+            ChatTurn(
+                engagement_id=project.id,
+                session_id=session.id,
+                provider_profile_id="provider",
+                model="model",
+                status=ChatTurnStatus.COMPLETE,
+                created_at=at,
+            )
+        )
+        for step in range(3):
+            await store.create(
+                ToolCall(
+                    engagement_id=project.id,
+                    run_id=turn.id,
+                    origin=ToolCallOrigin.CHAT,
+                    chat_session_id=session.id,
+                    chat_turn_id=turn.id,
+                    tool_name="nebula.workspace.write",
+                    risk_class=RiskClass.WORKSPACE_WRITE,
+                    arguments={"path": f"turn-{number}/{step}.c"},
+                    created_at=at + timedelta(seconds=step),
+                )
+            )
+        await store.create(
+            WorkspaceProvenanceObservation(
+                engagement_id=project.id,
+                workspace_root="/workspace",
+                scope_kind="turn",
+                scope_id=turn.id,
+                actor_id="chat",
+                chat_session_id=session.id,
+                chat_turn_id=turn.id,
+                status="complete",
+                mutations=[{"path": f"turn-{number}/observed.c"}],
+                created_at=at,
+                started_at=at,
+                completed_at=at,
+            )
+        )
+
+    response = await project_reads.client.get(
+        f"/api/v1/butler/sessions/{session.id}/brief", headers=AUTH
+    )
+
+    newest = response.json()["turns"][-1]
+    assert newest["counts"]["edits"] == 3
+    assert newest["files"] == [
+        "turn-1/0.c",
+        "turn-1/1.c",
+        "turn-1/2.c",
+        "turn-1/observed.c",
+    ]

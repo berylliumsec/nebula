@@ -616,6 +616,58 @@ async def test_export_round_trips_without_leaking_stored_credentials(tmp_path):
     }
 
 
+async def test_export_gives_different_secrets_different_placeholders(tmp_path):
+    def server(name, reference):
+        return McpServerProfile(
+            name=name,
+            transport=McpTransport.STDIO,
+            command="/usr/bin/true",
+            environment_secret_refs={"GITHUB_TOKEN": reference},
+        )
+
+    work, personal = "vault:" + "a" * 32, "vault:" + "b" * 32
+    exported = export_mcp_config(
+        [server("work", work), server("work-copy", work), server("personal", personal)]
+    )
+
+    names = {
+        name: entry["env"]["GITHUB_TOKEN"]
+        for name, entry in exported.config["mcpServers"].items()
+    }
+    assert names == {
+        "work": "${GITHUB_TOKEN}",
+        "work-copy": "${GITHUB_TOKEN}",
+        "personal": "${PERSONAL_GITHUB_TOKEN}",
+    }
+    assert "${PERSONAL_GITHUB_TOKEN}" in exported.warnings[-1]
+
+    target = NebulaStore(tmp_path / "target.db")
+    report = await _import(
+        target, CredentialStore(UntrustedKeyring()), exported.config, dry_run=False
+    )
+    assert (report.created, report.invalid) == (3, 0)
+    assert {
+        item.name: item.environment_secret_refs["GITHUB_TOKEN"]
+        for item in await target.list_entities(McpServerProfile)
+    } == {
+        "work": "env:GITHUB_TOKEN",
+        "work-copy": "env:GITHUB_TOKEN",
+        "personal": "env:PERSONAL_GITHUB_TOKEN",
+    }
+
+    # An exported environment reference keeps its name even when it comes later,
+    # and a generated name that is itself taken moves on to a number.
+    crowded = export_mcp_config(
+        [
+            server("personal", personal),
+            server("live", "env:GITHUB_TOKEN"),
+            server("other", "env:PERSONAL_GITHUB_TOKEN"),
+        ]
+    ).config["mcpServers"]
+    assert crowded["live"]["env"] == {"GITHUB_TOKEN": "${GITHUB_TOKEN}"}
+    assert crowded["personal"]["env"] == {"GITHUB_TOKEN": "${PERSONAL_GITHUB_TOKEN_2}"}
+
+
 async def test_api_previews_applies_and_exports(tmp_path, monkeypatch):
     monkeypatch.setattr("nebula.v3.mcp_import.shutil.which", _which)
     store = NebulaStore(tmp_path / "nebula.db")

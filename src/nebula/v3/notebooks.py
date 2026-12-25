@@ -18,7 +18,7 @@ import shutil
 import sys
 import tempfile
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, AsyncIterator
@@ -108,10 +108,13 @@ class NotebookDocumentStore:
             .expanduser()
             .resolve(strict=True)
         )
-        candidate = root.joinpath(*relative.parts)
-        if not candidate.resolve(strict=False).is_relative_to(root):
+        # The checked path is the one returned: a link inside the workspace is
+        # followed here once, so a save reaches the linked notebook even if the
+        # link is pointed elsewhere after this check.
+        resolved = root.joinpath(*relative.parts).resolve(strict=False)
+        if not resolved.is_relative_to(root):
             raise NotebookError("notebook path escapes the project workspace")
-        return candidate
+        return resolved
 
     def lock(self, engagement_id: str, relative_path: str) -> asyncio.Lock:
         return self._locks.setdefault((engagement_id, relative_path), asyncio.Lock())
@@ -122,6 +125,13 @@ class NotebookDocumentStore:
             .expanduser()
             .resolve(strict=True)
         )
+        # A linked workspace can hold a very large tree.
+        return await asyncio.to_thread(self.scan, root)
+
+    @staticmethod
+    def scan(root: Path) -> builtins.list[dict[str, Any]]:
+        """Walk the workspace for notebooks; blocking, so never on the event loop."""
+
         entries: list[dict[str, Any]] = []
         for candidate in root.rglob("*.ipynb"):
             if len(entries) >= 1000:
@@ -350,6 +360,10 @@ class NotebookDocumentStore:
             with os.fdopen(descriptor, "wb") as output:
                 output.write(data)
                 output.flush()
+                # Saving replaces the inode, so carry the permission bits over.
+                with suppress(FileNotFoundError):
+                    mode = path.stat(follow_symlinks=False).st_mode
+                    os.fchmod(output.fileno(), mode & 0o777)
                 os.fsync(output.fileno())
             os.replace(temporary, path)
         finally:
@@ -772,8 +786,8 @@ class NotebookService:
                     # diagnostic-expected: index failure is visible in status and falls back to the workspace scan.
                     self._index_errors[engagement_id] = str(exc)
                     self._index_warnings.pop(engagement_id, None)
-            # A linked workspace can contain a very large tree. Never walk it
-            # on the FastAPI event loop, and share the result between callers.
+            # A linked workspace can contain a very large tree, so callers share
+            # one walk.
             entries = await self.documents.list(engagement_id)
             self._list_cache[engagement_id] = (
                 engagement.revision,

@@ -15,7 +15,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.requests import HTTPConnection
 
 from .domain import PairedDeviceSession, utc_now
-from .storage import NebulaStore, NotFoundError
+from .storage import NebulaStore, NotFoundError, RevisionConflict
 from .storage_sender import parse_storage_source_actor
 
 bearer = HTTPBearer(auto_error=False)
@@ -240,7 +240,7 @@ class CoreAuthentication:
                 )
         now = self.clock()
         if (now - device.last_used_at).total_seconds() >= 300:
-            (
+            try:
                 await self.store.update(
                     PairedDeviceSession,
                     device.id,
@@ -252,5 +252,21 @@ class CoreAuthentication:
                     },
                     expected_revision=device.revision,
                 )
-            )
+            except RevisionConflict:
+                # diagnostic-expected: usually a parallel request recorded this use first.
+                # The device may instead have been revoked or changed since it
+                # was checked, so its current record decides, never the old one.
+                current = await self.device_for_token(
+                    request.cookies.get("nebula_device")
+                )
+                if (
+                    current is None
+                    or current.id != device.id
+                    or not self.secrets_equal(current.csrf_sha256, device.csrf_sha256)
+                ):
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="the paired device session changed, expired or was revoked",
+                        headers={"WWW-Authenticate": "Bearer"},
+                    ) from None
         return f"device:{device.id}"

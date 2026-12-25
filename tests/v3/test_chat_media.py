@@ -49,3 +49,60 @@ def test_small_png_still_decodes_and_previews():
 
     assert validated.preview_media_type == "image/png"
     assert (validated.width, validated.height) == (4, 4)
+
+
+@pytest.mark.parametrize("orientation", range(2, 9))
+def test_a_rotated_photo_is_previewed_upright(orientation):
+    upright = Image.new("RGB", (48, 32), "white")
+    upright.paste("red", (0, 0, 16, 16))
+    # Undo what the tag asks a viewer to do, as a camera stores the pixels.
+    stored = upright.transpose(
+        {
+            2: Image.Transpose.FLIP_LEFT_RIGHT,
+            3: Image.Transpose.ROTATE_180,
+            4: Image.Transpose.FLIP_TOP_BOTTOM,
+            5: Image.Transpose.TRANSPOSE,
+            6: Image.Transpose.ROTATE_90,
+            7: Image.Transpose.TRANSVERSE,
+            8: Image.Transpose.ROTATE_270,
+        }[orientation]
+    )
+    exif = Image.Exif()
+    exif[0x0112] = orientation
+    output = io.BytesIO()
+    stored.save(output, format="JPEG", quality=95, exif=exif)
+
+    validated = validate_chat_image(output.getvalue(), "image/jpeg")
+
+    preview = Image.open(io.BytesIO(validated.preview))
+    assert preview.size == (validated.width, validated.height) == (48, 32)
+    assert not preview.getexif()
+    corners = [preview.getpixel(at) for at in ((4, 4), (44, 4), (4, 28), (44, 28))]
+    assert [green < 128 for _red, green, _blue in corners] == [
+        True,
+        False,
+        False,
+        False,
+    ]
+
+
+def test_unreadable_exif_leaves_the_image_as_stored():
+    output = io.BytesIO()
+    Image.new("RGB", (8, 4), "red").save(output, format="PNG", exif=b"not exif")
+
+    validated = validate_chat_image(output.getvalue(), "image/png")
+
+    assert (validated.width, validated.height) == (8, 4)
+
+
+def test_sixteen_bit_greyscale_keeps_its_shades():
+    row = b"".join(shade.to_bytes(2, "little") * 8 for shade in (0, 32_768, 65_535))
+    source = Image.frombytes("I;16", (24, 8), row * 8)
+    output = io.BytesIO()
+    source.save(output, format="PNG")
+
+    validated = validate_chat_image(output.getvalue(), "image/png")
+
+    preview = Image.open(io.BytesIO(validated.preview)).convert("L")
+    shades = [preview.getpixel((column, 4)) for column in (4, 12, 20)]
+    assert shades == pytest.approx([0, 128, 255], abs=6)

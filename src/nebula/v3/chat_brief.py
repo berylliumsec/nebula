@@ -507,11 +507,12 @@ async def _tool_calls(
             EntityRow.chat_session_id == session_id,
             EntityRow.payload["chat_turn_id"].as_string().in_(turn_ids),
         )
-        .order_by(EntityRow.created_at, EntityRow.id)
+        # Newest first, so the row bound drops the page's oldest work.
+        .order_by(EntityRow.created_at.desc(), EntityRow.id.desc())
         .limit(MAX_TOOL_CALL_ROWS)
     )
     calls: dict[str, list[dict[str, Any]]] = {}
-    for turn_id, tool_name, vendor_name, approval_id, *paths in rows:
+    for turn_id, tool_name, vendor_name, approval_id, *paths in reversed(rows.all()):
         calls.setdefault(turn_id, []).append(
             {
                 "name": vendor_name or tool_name or "",
@@ -550,11 +551,12 @@ async def _observed_files(
             EntityRow.payload["chat_turn_id"].as_string().in_(turn_ids),
             EntityRow.payload["status"].as_string() == "complete",
         )
-        .order_by(EntityRow.created_at, EntityRow.id)
+        # Newest first, so the row bound drops the page's oldest work.
+        .order_by(EntityRow.created_at.desc(), EntityRow.id.desc())
         .limit(MAX_OBSERVATION_ROWS)
     )
     observed: dict[str, list[str]] = {}
-    for turn_id, mutations in rows:
+    for turn_id, mutations in reversed(rows.all()):
         paths = observed.setdefault(turn_id, [])
         for path in _mutation_paths(mutations):
             if path not in paths and len(paths) < MAX_TURN_FILES:

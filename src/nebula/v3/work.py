@@ -1114,6 +1114,9 @@ class WorkService:
                 raise ConflictError("work item changed; read its current revision")
             if not changes:
                 return item
+            # Rules and history depend on the item just read, so a retry derives
+            # them again instead of saving what an earlier attempt worked out.
+            applied = changes
             touched = [key for key in _SCHEMA_FIELDS if key in changes]
             history: WorkUpdate | None = None
             if touched:
@@ -1128,7 +1131,7 @@ class WorkService:
                     },
                     schema,
                 )
-                changes = {
+                applied = {
                     **changes,
                     **{
                         key: value
@@ -1152,17 +1155,17 @@ class WorkService:
                         actor_kind=actor_kind,
                         actor_id=actor_id,
                     )
-                    changes["last_update_at"] = history.created_at
+                    applied["last_update_at"] = history.created_at
             try:
                 if history is None:
                     updated = await self.store.update(
-                        WorkItem, item_id, changes, expected_revision=item.revision
+                        WorkItem, item_id, applied, expected_revision=item.revision
                     )
                 else:
                     async with self.store.transaction() as transaction:
                         (await transaction.add(history))
                         updated = await transaction.update(
-                            WorkItem, item_id, changes, expected_revision=item.revision
+                            WorkItem, item_id, applied, expected_revision=item.revision
                         )
                 self.changes.publish()
                 return updated
