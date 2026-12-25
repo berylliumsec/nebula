@@ -505,6 +505,52 @@ async def test_turns_ended_by_the_vendor_leave_no_unretrieved_task(tmp_path):
         assert seen == [], terminal
 
 
+async def test_stop_while_an_ended_turn_settles_still_charges_and_closes_it(
+    tmp_path, monkeypatch
+):
+    """A late Stop cancels the producer; the ended turn's cleanup still finishes."""
+
+    seen: list[BaseException | None] = []
+    asyncio.get_running_loop().set_exception_handler(
+        lambda _loop, context: seen.append(context.get("exception"))
+    )
+    store, engagement, profile, runtime = await build_runtime(
+        tmp_path, HarnessKind.GROK_ACP, ScriptedAdapter("error")
+    )
+    settling, release = asyncio.Event(), asyncio.Event()
+    account = runtime._account_terminal_chat_usage
+
+    async def held_account(*args: Any, **kwargs: Any) -> None:
+        settling.set()
+        await release.wait()
+        await account(*args, **kwargs)
+
+    monkeypatch.setattr(runtime, "_account_terminal_chat_usage", held_account)
+    _, _, turn = await runtime.prepare_chat(
+        engagement_id=engagement.id,
+        profile_id=profile.id,
+        model=None,
+        prompt="Summarize the scan",
+        chat_session_id=None,
+        harness_session_id=None,
+        mcp_server_ids=[],
+    )
+    producer = await runtime.start_chat_turn(turn.id)
+    async with asyncio.timeout(30):
+        await settling.wait()
+        ended = await runtime.cancel_turn(turn.id, reason="Stopped by operator")
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.wait({producer})
+    assert ended.status == HarnessTurnStatus.INTERRUPTED
+    owner = await store.get(ChatTurn, turn.chat_turn_id)
+    assert owner.request_snapshot.get("harness_usage_accounted") is True
+    await runtime.shutdown()
+    gc.collect()
+    await asyncio.sleep(0)
+    assert seen == []
+
+
 async def _events(*events: HarnessEvent) -> AsyncIterator[HarnessEvent]:
     for event in events:
         yield event

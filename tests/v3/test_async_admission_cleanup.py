@@ -303,7 +303,7 @@ class _HostPressure:
         self.waits = 0
         self.monitor = type("Monitor", (), {"interval": 0.01})()
 
-    async def wait(self, deferred) -> None:
+    async def wait(self, deferred, *, high: bool = False) -> None:
         self.waits += 1
         await deferred("Waiting for host pressure to ease")
         await self.cleared.wait()

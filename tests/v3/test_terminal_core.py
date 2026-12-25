@@ -581,6 +581,7 @@ async def lan_core(tmp_path, monkeypatch, request):
         workspace_service=workspaces,
     )
     delayed_read = {
+        "method": "GET",
         "path": "",
         "entered": threading.Event(),
         "release": threading.Event(),
@@ -623,7 +624,10 @@ async def lan_core(tmp_path, monkeypatch, request):
             and path.endswith("/state")
         ):
             observed_state_reads.append(path)
-        if request.method == "GET" and request.url.path == delayed_read["path"]:
+        if (
+            request.method == delayed_read["method"]
+            and request.url.path == delayed_read["path"]
+        ):
             delayed_read["path"] = ""
             delayed_read["entered"].set()
             await asyncio.to_thread(delayed_read["release"].wait, 15)
@@ -718,13 +722,17 @@ async def lan_core(tmp_path, monkeypatch, request):
             "tmp": tmp_path,
         }
     finally:
-        for process in processes:
-            process.close()
-        server.should_exit = True
-        thread.join(timeout=40)
-        admin.close()
-        assert not thread.is_alive(), "Disposable Core did not shut down"
-        await store.database.dispose()
+        try:
+            for process in processes:
+                process.close()
+        finally:
+            # An idle TLS client that never reads leaves the server waiting
+            # 30 s for its close_notify, so the client closes first.
+            admin.close()
+            server.should_exit = True
+            thread.join(timeout=40)
+            assert not thread.is_alive(), "Disposable Core did not shut down"
+            await store.database.dispose()
 
 
 def test_paired_terminal_direct_chats_skills_goal_attachments_and_reconnect(lan_core):
@@ -863,7 +871,14 @@ def test_paired_full_screen_tui_shows_progress_and_saved_answer(lan_core):
     terminal.expect("Message or /command")
     terminal.expect("New conversation")
     terminal.send("New conversation", expect="/help for commands")
-    terminal.send("Answer a synthetic markdown layout question", expect="YOU · SENDING")
+    # The label shows only until Core accepts the turn, which a loopback Core
+    # does before the terminal's next frame, so hold the acceptance.
+    accepting = data["delayed_read"]
+    accepting.update(method="POST", path="/api/v1/chat/completions")
+    terminal.send("Answer a synthetic markdown layout question")
+    terminal.expect_screen("YOU · SENDING")
+    assert accepting["entered"].wait(15), "The message did not reach Core"
+    accepting["release"].set()
     terminal.expect("Synthetic provider answer.")
     terminal.expect_screen(
         "Synthetic provider answer.",
@@ -1287,8 +1302,10 @@ def test_paired_tui_polls_selected_chat_and_reads_others_on_demand(lan_core):
             b"\x1b[?1000l"
         )
 
-    assert b"\x1b[?1000l" in watcher.output
-    assert not mouse_reporting_enabled(), "Chat screen captured native text selection"
+    assert mouse_reporting_enabled(), "Chat screen lost wheel scrolling"
+    os.write(watcher.input_fd, b"\x1b[24~")  # F12 Copy releases the mouse.
+    watcher.expect_screen("F12 Scroll")
+    assert not mouse_reporting_enabled(), "Copy mode captured native text selection"
     before = len(data["observed_state_reads"])
     time.sleep(5.5)
     background_reads = data["observed_state_reads"][before:]
@@ -1308,7 +1325,7 @@ def test_paired_tui_polls_selected_chat_and_reads_others_on_demand(lan_core):
     assert mouse_reporting_enabled(), "Chat picker lost mouse controls"
     os.write(watcher.input_fd, b"\x07")  # Ctrl-G closes the picker.
     watcher.expect_screen("Message or /command", absent=("Search:",))
-    assert not mouse_reporting_enabled(), "Chat screen still captured mouse drags"
+    assert not mouse_reporting_enabled(), "Closing the picker left copy mode"
     other.send("/stop", expect="Turn cancelled.")
     watcher.send("/chats", expect="Conversation")
     watcher.expect_screen("IDLE  External run")
@@ -1352,7 +1369,7 @@ def test_paired_tui_polls_selected_chat_and_reads_others_on_demand(lan_core):
                     "only selected chat polled in background",
                     "F3 fetches other chat states on demand",
                     "RUN, WAIT, IDLE as other client changes turns",
-                    "native selection on chat screen and mouse controls in picker",
+                    "F12 native selection on chat screen and mouse controls in picker",
                 ],
                 "result": "passed",
             }

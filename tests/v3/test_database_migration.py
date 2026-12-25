@@ -13,6 +13,7 @@ from sqlalchemy import (
     JSON,
     Boolean,
     DateTime,
+    Float,
     Integer,
     MetaData,
     String,
@@ -96,6 +97,8 @@ async def source(tmp_path: Path, anyio_backend) -> Path:
                     values[column.name] = True
                 elif isinstance(column.type, Integer):
                     values[column.name] = 1
+                elif isinstance(column.type, Float):
+                    values[column.name] = 0.125
                 elif isinstance(column.type, String):
                     values[column.name] = "value"[: column.type.length or 5]
                 else:

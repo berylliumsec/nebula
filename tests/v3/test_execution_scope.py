@@ -831,7 +831,7 @@ async def test_existing_raw_event_writer_is_fenced(execution):
     assert await control.replay_events("turn-other") == []
 
 
-async def test_recovery_query_handles_derived_columns_and_keeps_project_scope(
+async def test_terminal_recovery_reads_open_heads_and_keeps_project_scope(
     execution,
 ):
     control, runtime, _, lease = execution
@@ -843,12 +843,14 @@ async def test_recovery_query_handles_derived_columns_and_keeps_project_scope(
             f"done-{project}", "container_terminal", project, "started", {}
         )
         await control.append_operation_event(
-            f"done-{project}", "container_terminal", project, "settled", {}
+            f"done-{project}",
+            "container_terminal",
+            project,
+            "container_terminal.terminal",
+            {},
         )
     with execution_context(lease):
-        pending = await runtime.unsettled_operation_events(
-            "container_terminal", "settled"
-        )
+        pending = await runtime.open_container_terminal_events()
     assert [(item.operation_id, item.engagement_id) for item in pending] == [
         ("live-mine", "mine")
     ]

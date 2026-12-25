@@ -1514,7 +1514,8 @@ async def test_network_request_fails_closed_when_disabled_or_scope_is_url_only(
         (
             await manager.update_project_policy(
                 engagement.id,
-                approval_policy=AutomationApprovalPolicy.NEVER,
+                # NEVER would bypass the scope, so check it with approvals on.
+                approval_policy=AutomationApprovalPolicy.ON_BOUNDARY,
                 network_enabled=True,
                 runner_profile_id="runner",
                 max_timeout_ms=30_000,
@@ -2548,17 +2549,19 @@ async def test_host_mode_requires_consent_and_reads_external_folder_without_dock
         assert execution.metadata["execution_mode"] == "host"
         assert result.session_id
         assert containers == []
-        # Mode changes never convert the already-created host session to Docker.
+        # A mode change closes the host session; it is never reused for Docker.
         (
             await manager.update_project_policy(
                 engagement.id, **{**update, "execution_mode": "docker"}
             )
         )
-        retained = await manager.session(
-            engagement_id=engagement.id, owner_kind="chat", owner_id="host-test"
-        )
-        assert retained.execution_mode == "host"
-        await manager.close_session(result.session_id)
+        with pytest.raises(
+            automation_runtime.AutomationRuntimeUnavailable, match="Kali headless"
+        ):
+            await manager.session(
+                engagement_id=engagement.id, owner_kind="chat", owner_id="host-test"
+            )
+        assert result.session_id not in manager._sessions
         assert policy.execution_mode == "docker"
 
     (await scenario())

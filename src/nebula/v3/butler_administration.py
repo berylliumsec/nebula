@@ -33,7 +33,7 @@ GUIDES = (
     ("mcp-tools", "Give the assistant MCP tools", 2),
     ("project-knowledge", "Answer from your project’s documents", 2),
     ("tool-assistance", "Get suggested next steps after each command", 2),
-    ("missions-and-catch-up", "Hand work to a mission and catch up later", 3),
+    ("missions-and-catch-up", "Hand work to a mission and catch up later", 2),
     ("lifecycle-hooks", "Run your own script on every chat turn", 5),
     ("agents-md", "Give the assistant standing project instructions", 3),
     ("project-skills", "Call a project skill with $", 3),

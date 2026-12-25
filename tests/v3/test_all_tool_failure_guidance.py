@@ -34,7 +34,7 @@ from nebula.v3.tool_results import (
     ToolResultReceipt,
     ToolResultStatus,
 )
-from nebula.v3.storage import ConflictError
+from nebula.v3.storage import ConflictError, NebulaStore
 from nebula.v3.tools import GuidedToolError, ToolSpec
 from tests.v3.test_agent_security_tools import (
     StubSessions,
@@ -387,7 +387,7 @@ def test_failed_receipt_keeps_searchable_evidence_and_redacted_preview():
     assert failure["side_effects"] == "unknown"
 
 
-async def test_gateway_preserves_guided_error_and_actual_offered_usage():
+async def test_gateway_preserves_guided_error_and_actual_offered_usage(tmp_path):
     schema = {
         "type": "object",
         "properties": {"path": {"type": "string"}},
@@ -396,7 +396,8 @@ async def test_gateway_preserves_guided_error_and_actual_offered_usage():
 
     class Gateway(HarnessRuntimeService):
         def __init__(self):
-            pass
+            # The offered-catalog check reads through the store's read-only scope.
+            self.store = NebulaStore(tmp_path / "gateway.db")
 
         async def _active_gateway_turn(self, session_id):
             return None
