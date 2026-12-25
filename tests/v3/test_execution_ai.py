@@ -50,7 +50,8 @@ from nebula.v3.execution_ai import (
     SOURCE_LIMIT,
 )
 from nebula.v3.providers import ModelResponse, ModelUsage, ProviderError
-from nebula.v3.storage import NebulaStore
+from nebula.v3.exporter import export_engagement
+from nebula.v3.storage import NebulaStore, StoreTransaction
 from tests.v3.row_horizon_fixture import seed_older_copies
 
 
@@ -927,3 +928,88 @@ async def test_dismissing_a_generating_draft_is_rejected_and_result_stays_ready(
 
 
 pytestmark = pytest.mark.anyio
+
+
+@async_test
+async def test_retried_draft_still_asks_for_the_strict_schema(tmp_path):
+    store, _, _, execution, profile, _, provider, service = await _fixture(tmp_path)
+    request = DraftNoteRequest(provider_id=profile.id, model="model-1")
+    provider.failure = ProviderError("temporary")
+    failed = await service.generate(execution.id, request)
+    await service._tasks[failed.id]
+    provider.failure = None
+    retried = await service.generate(execution.id, request)
+    await service._tasks[retried.id]
+    assert retried.id == failed.id
+    assert [item.response_schema is not None for item in provider.requests] == [
+        True,
+        True,
+    ]
+
+
+@async_test
+async def test_automatic_note_and_its_draft_are_saved_together(tmp_path, monkeypatch):
+    store, _, _, execution, profile, _, _, service = await _fixture(tmp_path)
+    update = StoreTransaction.update
+
+    async def interrupted(self, model, entity_id, changes, **kwargs):
+        if model is GeneratedDraft and "observation_id" in changes:
+            raise RuntimeError("stopped between the note and its draft")
+        return await update(self, model, entity_id, changes, **kwargs)
+
+    request = DraftNoteRequest(
+        provider_id=profile.id, model="model-1", take_notes=True, automatic=True
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(StoreTransaction, "update", interrupted)
+        draft = await service.generate(execution.id, request)
+        await service._tasks[draft.id]
+    assert (await store.get(GeneratedDraft, draft.id)).status == (
+        GeneratedDraftStatus.FAILED
+    )
+    assert await store.list_entities(Observation) == []
+
+
+@async_test
+async def test_project_with_a_harness_note_exports(tmp_path):
+    store, artifacts, engagement, execution, _, _, provider, _ = await _fixture(
+        tmp_path
+    )
+    harness = await store.create(
+        HarnessProfile(
+            name="Harness",
+            kind=HarnessKind.CODEX_APP_SERVER,
+            executable="/usr/bin/codex",
+            default_model="model-1",
+            privacy=ProviderPrivacy(local_only=True),
+        )
+    )
+    service = ExecutionAIService(
+        store=store,
+        artifact_store=artifacts,
+        harness_runtime=StubHarnessRuntime(provider.response_text),
+    )
+    draft = await service.generate(
+        execution.id,
+        DraftNoteRequest(
+            backend_kind="harness", harness_profile_id=harness.id, model="model-1"
+        ),
+    )
+    await service._tasks[draft.id]
+    manifest = await export_engagement(
+        engagement_id=engagement.id,
+        destination=tmp_path / "bundle.zip",
+        store=store,
+        artifact_store=artifacts,
+    )
+    assert manifest.entity_counts["harnesses"] == 1
+
+    # The profile can be deleted later; its note must not block the export.
+    await store.delete(HarnessProfile, harness.id)
+    manifest = await export_engagement(
+        engagement_id=engagement.id,
+        destination=tmp_path / "later.zip",
+        store=store,
+        artifact_store=artifacts,
+    )
+    assert manifest.entity_counts["generated_drafts"] == 1

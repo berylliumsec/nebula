@@ -279,6 +279,24 @@ describe("settings page dialogs", () => {
     window.history.replaceState(null, "", "/");
   });
 
+  it("lists every model of a small provider after a search in a larger one", async () => {
+    const many = Array.from({ length: 12 }, (_, index) => `vendor/model-${index}`);
+    const few = ["gpt-a", "gpt-b", "gpt-c"];
+    workspace.providers = [
+      { ...savedOpenrouter, models: many, availableModels: many, defaultModel: many[0] },
+      { ...savedOpenai, models: few, availableModels: few, defaultModel: "gpt-a", options: {} },
+    ] as never[];
+    workspace.providerCatalog = [openai, openrouter] as never[];
+    const user = userEvent.setup();
+    renderSettings("/settings#provider-settings");
+    await user.click(screen.getByRole("button", { name: "Edit OpenRouter" }));
+    await user.type(screen.getByLabelText("Find model"), "model-7");
+    await user.click(screen.getByRole("button", { name: "Close provider dialog" }));
+    await user.click(screen.getByRole("button", { name: "Edit OpenAI API" }));
+    const options = [...(screen.getByLabelText("Default model") as HTMLSelectElement).options].map((option) => option.text);
+    expect(options).toEqual(expect.arrayContaining(few));
+  });
+
   it("keeps the provider dialog open until a save settles", async () => {
     let reject!: (error: Error) => void;
     workspace.addProvider.mockImplementation(() => new Promise((_resolve, rejectSave) => { reject = rejectSave; }));

@@ -435,6 +435,7 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
     const entry = providerCatalog.find((item) => item.flavor === "vllm") ?? providerCatalog[0];
     if (!entry) return;
     setEditingProvider(undefined);
+    setModelQuery("");
     setSelected(entry);
     setName(entry.flavor === "vllm" ? "Local vLLM" : entry.displayName);
     setEndpoint(entry.defaultBaseUrl ?? "");
@@ -468,6 +469,7 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
     const entry = providerCatalog.find((item) => item.flavor === detected.flavor);
     if (!entry) return;
     setEditingProvider(undefined);
+    setModelQuery("");
     setSelected(entry);
     setName(detected.displayName);
     setEndpoint(detected.endpoint);
@@ -500,6 +502,7 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
   const openProviderEdit = (provider: ProviderHealth) => {
     const entry = providerCatalog.find((item) => item.flavor === provider.providerType);
     setEditingProvider(provider);
+    setModelQuery("");
     setSelected(entry);
     setName(provider.name);
     setEndpoint(provider.endpoint ?? entry?.defaultBaseUrl ?? "");

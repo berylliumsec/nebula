@@ -192,6 +192,9 @@ class _References:
     def __init__(self) -> None:
         self.provider_ids: set[str] = set()
         self.harness_profile_ids: set[str] = set()
+        # Drafts keep the ID of the runtime that wrote them, and do not stop
+        # its harness profile from being deleted later.
+        self.draft_harness_profile_ids: set[str] = set()
         self.mcp_profile_ids: set[str] = set()
         self.required_operator_ids: set[str] = set()
         self.possible_operator_ids: set[str] = set()
@@ -244,7 +247,10 @@ class _References:
                 if artifact_id
             )
         elif isinstance(entity, GeneratedDraft):
-            self.provider_ids.add(entity.provider_profile_id)
+            if entity.metadata.get("backend_kind") == "harness":
+                self.draft_harness_profile_ids.add(entity.provider_profile_id)
+            else:
+                self.provider_ids.add(entity.provider_profile_id)
         elif isinstance(entity, ReportRender):
             self.artifact_ids.update(
                 artifact_id
@@ -568,6 +574,12 @@ class _Export:
                 HarnessProfile,
                 references.harness_profile_ids,
                 source="engagement harness data",
+            )
+            + await self._outside(
+                HarnessProfile,
+                references.draft_harness_profile_ids - references.harness_profile_ids,
+                source="execution notes",
+                required=False,
             ),
         )
         await self._write_entities(
@@ -605,9 +617,7 @@ class _Export:
                 ):
                     if getattr(advisory, "engagement_id", None) != self.engagement_id:
                         advisories.append(advisory)
-        await self._write_entities(
-            Advisory, self._project_pages(Advisory), advisories
-        )
+        await self._write_entities(Advisory, self._project_pages(Advisory), advisories)
         snapshot_ids: set[str] = set()
         for advisory in advisories:
             if isinstance(advisory, Advisory) and advisory.source_snapshot_id:

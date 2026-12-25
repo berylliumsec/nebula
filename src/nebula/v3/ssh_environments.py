@@ -132,9 +132,13 @@ def config_path(path: Path | str | None = None) -> Path:
 
 def _split_args(value: str) -> list[str]:
     try:
-        return shlex.split(value, comments=False, posix=True)
+        words = shlex.split(value, comments=False, posix=True)
     except ValueError:  # diagnostic-expected: unbalanced quotes
-        return value.split()
+        words = value.split()
+    # Like ssh, a word that starts with "#" begins a comment; one inside a
+    # word does not, so shlex's own comment handling is not used.
+    comment = next((i for i, word in enumerate(words) if word.startswith("#")), None)
+    return words[:comment]
 
 
 def _include_targets(value: str, base: Path) -> list[Path]:

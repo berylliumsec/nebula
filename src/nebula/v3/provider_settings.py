@@ -38,7 +38,7 @@ from .providers import (
     ToolDefinition,
     provider_from_profile,
 )
-from .storage import NebulaStore, revise_latest
+from .storage import NebulaStore, revise_latest, revision_conflict
 
 PROVIDER_CAPABILITY_PROBE_OUTPUT_TOKENS = 2048
 PROVIDER_CAPABILITY_PROBE_TIMEOUT_SECONDS = 120
@@ -219,6 +219,20 @@ def _capability_probe_output_tokens(
     return max(1, min(limits.max_output_tokens, room))
 
 
+def provider_contract_fingerprint(profile: ProviderProfile) -> tuple[Any, ...]:
+    metadata = profile.metadata
+    options = metadata.get("options")
+    return (
+        profile.provider_type,
+        profile.endpoint,
+        profile.secret_ref,
+        profile.is_local,
+        tuple(profile.model_allowlist),
+        metadata.get("default_model"),
+        json.dumps(options, sort_keys=True, default=str),
+    )
+
+
 async def _verify_provider_capability(
     store: NebulaStore,
     profile: ProviderProfile,
@@ -344,73 +358,83 @@ async def _verify_provider_capability(
             failure_detail=_safe_verification_failure(exc),
         )
 
-    verifications = dict(profile.capability_verifications)
-    verifications[model] = verification
-    has_verified_model = any(
-        item.status == ProviderVerificationStatus.VERIFIED
-        and item.contract_version == "required-tool-v1"
-        for item in verifications.values()
-    )
-    metadata = dict(profile.metadata)
-    if (
-        profile.provider_type == "openrouter"
-        and verification.status == ProviderVerificationStatus.VERIFIED
-    ):
-        descriptors = [
-            dict(item)
-            for item in metadata.get("model_descriptors", [])
-            if isinstance(item, dict)
-        ]
-        descriptor = next(
-            (item for item in descriptors if item.get("id") == model), None
+    checked = provider_contract_fingerprint(profile)
+
+    def plan(latest: ProviderProfile) -> dict[str, Any]:
+        # Planned on the profile as stored now: a health refresh can save the
+        # model catalog, or another model's check can finish, while the probe
+        # runs. A result for other connection settings proves nothing.
+        if provider_contract_fingerprint(latest) != checked:
+            raise revision_conflict(
+                ProviderProfile.entity_kind,
+                latest.id,
+                profile.revision,
+                latest.revision,
+            )
+        verifications = dict(latest.capability_verifications)
+        verifications[model] = verification
+        has_verified_model = any(
+            item.status == ProviderVerificationStatus.VERIFIED
+            and item.contract_version == "required-tool-v1"
+            for item in verifications.values()
         )
-        if descriptor is None:
-            descriptor = {"id": model, "name": model}
-            descriptors.append(descriptor)
-        checked_at = utc_now().isoformat()
-        descriptor.update(
-            {
-                "route_limits": [
-                    item.model_dump(mode="json") for item in (route_limits or [])
-                ],
-                "route_limits_verified": route_limits is not None,
-                "route_limits_checked_at": checked_at,
-                "route_limits_error": route_limits_error,
-                "route_limits_source_model": discovery_model,
-            }
-        )
-        metadata["model_descriptors"] = descriptors
-        metadata["route_catalog_revision"] = hashlib.sha256(
-            json.dumps(
+        metadata = dict(latest.metadata)
+        if (
+            latest.provider_type == "openrouter"
+            and verification.status == ProviderVerificationStatus.VERIFIED
+        ):
+            descriptors = [
+                dict(item)
+                for item in metadata.get("model_descriptors", [])
+                if isinstance(item, dict)
+            ]
+            descriptor = next(
+                (item for item in descriptors if item.get("id") == model), None
+            )
+            if descriptor is None:
+                descriptor = {"id": model, "name": model}
+                descriptors.append(descriptor)
+            checked_at = utc_now().isoformat()
+            descriptor.update(
                 {
-                    "model": model,
-                    "measured": discovery_model,
-                    "checked_at": checked_at,
-                    "routes": descriptor["route_limits"],
-                },
-                sort_keys=True,
-                separators=(",", ":"),
-            ).encode("utf-8")
-        ).hexdigest()
-    updated = await store.update(
-        ProviderProfile,
-        profile.id,
-        {
+                    "route_limits": [
+                        item.model_dump(mode="json") for item in (route_limits or [])
+                    ],
+                    "route_limits_verified": route_limits is not None,
+                    "route_limits_checked_at": checked_at,
+                    "route_limits_error": route_limits_error,
+                    "route_limits_source_model": discovery_model,
+                }
+            )
+            metadata["model_descriptors"] = descriptors
+            metadata["route_catalog_revision"] = hashlib.sha256(
+                json.dumps(
+                    {
+                        "model": model,
+                        "measured": discovery_model,
+                        "checked_at": checked_at,
+                        "routes": descriptor["route_limits"],
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            ).hexdigest()
+        return {
             "capability_verifications": verifications,
             "metadata": metadata,
             # Verification is recorded per model in capability_verifications.
             # It must never narrow model_allowlist: an empty allowlist means
             # every discovered model stays selectable (OpenRouter lists hundreds).
-            "capabilities": profile.capabilities.model_copy(
+            "capabilities": latest.capabilities.model_copy(
                 update={
                     "tool_calling": has_verified_model,
                     "strict_structured_output": has_verified_model,
                     "parallel_tool_calls": False,
                 }
             ),
-        },
-        expected_revision=profile.revision,
-    )
+        }
+
+    updated = await revise_latest(store, ProviderProfile, profile.id, plan)
     return ProviderCapabilityVerifyResponse(
         provider_id=profile.id,
         provider_revision=updated.revision,

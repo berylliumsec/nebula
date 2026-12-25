@@ -452,6 +452,17 @@ async def test_agent_tools_read_the_schema_and_record_outcomes(tmp_path):
     saved = await service.get(project.id, item.id)
     assert (saved.outcome, saved.status, saved.stage) == ("rejected", "done", "trial")
 
+    # A later check-in that repeats the outcome keeps its recorded reason.
+    await components.broker.execute(
+        invocation(
+            "work_check_in",
+            {"item_id": item.id, "summary": "Filed.", "outcome": "rejected"},
+        ),
+        components.scope,
+    )
+    saved = await service.get(project.id, item.id)
+    assert saved.outcome_reason == "Seal failed in 3 of 3 samples."
+
 
 @pytest.mark.parametrize("letter", ["a", "\u754c"])
 @pytest.mark.parametrize("item_count", [0, 3])
