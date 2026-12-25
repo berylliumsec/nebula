@@ -758,6 +758,22 @@ describe("settings assistant actions", () => {
     for (const [prompt, expected] of cases) expect(settingToOpen(prompt)?.id, prompt).toBe(expected);
   });
 
+  it("reads change as the request, not as part of a setting's name", () => {
+    expect(settingToOpen("where can I change my theme?")?.id).toBe("settings.appearance");
+    expect(settingToOpen("where can I change the provider?")?.id).toBe("settings.providers");
+    expect(settingNavigationCandidates("where can I change dark mode?")[0]?.id).toBe("settings.appearance");
+    expect(settingNavigationCandidates("where can I change the text size?")[0]?.id).toBe("settings.appearance");
+    expect(settingToOpen("Open Change runtime of several goal chats")?.id).toBe("settings.butler-bulk-runtime");
+    expect(settingToOpen("where can I change the runtime of several chats?")?.id).toBe("settings.butler-bulk-runtime");
+  });
+
+  it("offers the setting where a runtime is set up when others also name it", () => {
+    expect(settingToOpen("open grok")?.id).toBe("settings.harnesses");
+    expect(settingToOpen("open deepseek")?.id).toBe("settings.providers");
+    expect(settingNavigationCandidates("where is codex?")[0]?.id).toBe("settings.harnesses");
+    expect(settingNavigationCandidates("open assistant").length).toBeGreaterThan(1);
+  });
+
   it("chooses advertised low effort and a matching fast harness model", () => {
     const harness = {
       id: "grok", models: ["grok-4.7", "grok-4.7-build-fast"], modelOptions: [

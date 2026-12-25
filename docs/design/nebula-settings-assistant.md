@@ -368,6 +368,10 @@ confirmation. With no project selected, the assistant asks for a selection.
 An explicit navigation command is a local UI action rather than a model turn:
 it opens the same Settings lens as a catalog result, even without a configured
 model. Ambiguous or conversational requests continue to the selected runtime.
+A runtime's bare name, such as Codex or DeepSeek, opens the setting where it is
+set up, even when usage, reviewer or Butler settings also mention it. In a request
+such as "where can I change the theme", "change" is part of the request and does
+not match a setting whose label contains that word.
 An explicit device-theme command follows that same local path, including when
 no project or model is selected. The assistant shows the Appearance lens, applies
 an advertised theme, checks the active theme, and reports whether
