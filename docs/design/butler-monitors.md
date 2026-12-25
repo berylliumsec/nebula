@@ -202,14 +202,14 @@ below as last offered to Butler, and the pass compares them with the goal now.
 
 | Event | Compared |
 |---|---|
-| `status` | goal status (a new goal in a watched project counts as started) |
+| `status` | goal status (a new goal in a watched project counts as started; without `status`, only what the new goal already did counts) |
 | `step` | `active_plan_index` |
 | `blocked` | `blocked_reason` |
 | `completion` | completion summary present, `completion_requires_review` |
 | `evidence` | number of completion evidence entries |
 | `subgoals` | number of child goal chats |
-| `stalled` | `consecutive_stalls` reaching 3 |
-| `needs_you` | the goal chat's latest turn waits for approval |
+| `stalled` | `consecutive_stalls` reaching 3; a resume that resets it is no event |
+| `needs_you` | the goal chat's latest turn starts to wait for an approval or answer, once per request. A harness turn waits without writing its goal, so the pass also reads the target's waiting turns; an answer is no event |
 | `quiet_subagent` | a bulk-tier subagent of the goal reached the Goal models bulk check-in (tool calls without a report or `message_parent`); monitors watching `stalled` wake for it too. The subagent keeps running |
 | `replies` | the latest goal reply (opt-in; at most every `reply_interval_minutes`, 10 to 1440) |
 

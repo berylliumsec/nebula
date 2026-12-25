@@ -61,7 +61,9 @@ async def setup_monitors(tmp_path):
             status=ChatGoalStatus.RUNNING,
         )
     )
-    chat = ChatService(store, provider_factory=lambda _: FakeProvider(profile.id, local=True))
+    chat = ChatService(
+        store, provider_factory=lambda _: FakeProvider(profile.id, local=True)
+    )
     queue = ChatQueueService(store, chat, None)
     return store, ButlerMonitorService(store, queue), queue, goal
 
@@ -112,7 +114,9 @@ async def test_goal_activity_wakes_thread_once_until_resolved(tmp_path):
     packet = json.loads(attachment["text"])
     assert packet["monitors"][0]["monitor_id"] == monitor.id
     assert packet["monitors"][0]["new_activity"][0]["goal_id"] == goal.id
-    assert packet["monitors"][0]["new_activity"][0]["events"] == ["moved to another plan step"]
+    assert packet["monitors"][0]["new_activity"][0]["events"] == [
+        "moved to another plan step"
+    ]
 
     # More activity while the wake waits joins the next one, not a second wake.
     await bump(store, goal.id, active_plan_index=2)
@@ -205,7 +209,9 @@ async def test_a_reply_that_promises_a_step_gets_one_core_check(tmp_path):
         )
 
     await say(1, ChatRole.USER, "Attach the sales summary.")
-    quiet = await say(2, ChatRole.ASSISTANT, "Attached. I'll tell you when it is reviewed.")
+    quiet = await say(
+        2, ChatRole.ASSISTANT, "Attached. I'll tell you when it is reviewed."
+    )
     assert await monitors.follow_through("butler", quiet.id) is False
 
     await say(3, ChatRole.USER, "And the review?")
@@ -222,8 +228,12 @@ async def test_a_reply_that_promises_a_step_gets_one_core_check(tmp_path):
     ]
 
     # The reply to that check is never checked again.
-    await say(5, ChatRole.USER, item["request"]["messages"][0]["content"],
-              context_attachments=[attachment])
+    await say(
+        5,
+        ChatRole.USER,
+        item["request"]["messages"][0]["content"],
+        context_attachments=[attachment],
+    )
     answer = await say(6, ChatRole.ASSISTANT, "Ran it; I'll mark it ready next.")
     assert await monitors.follow_through("butler", answer.id) is False
 
@@ -236,13 +246,18 @@ async def test_a_reply_that_promises_a_step_gets_one_core_check(tmp_path):
 async def test_ended_goal_closes_monitor_without_verdict(tmp_path):
     store, monitors, queue, goal = await setup_monitors(tmp_path)
     monitor = await monitors.create(
-        "butler", instruction="Keep me posted.", goal=goal.id, until="target_ends",
+        "butler",
+        instruction="Keep me posted.",
+        goal=goal.id,
+        until="target_ends",
         request_key="posted-monitor",
     )
     await bump(store, goal.id, status=ChatGoalStatus.CANCELLED)
     assert await monitors.tick() == 1
     packet = json.loads(
-        (await queue.get("butler")).items[0]["request"]["context_attachments"][0]["text"]
+        (await queue.get("butler")).items[0]["request"]["context_attachments"][0][
+            "text"
+        ]
     )
     assert packet["monitors"][0]["target_ended"] is True
     # The wake's turn ends and Butler never resolved it.
@@ -289,7 +304,9 @@ async def test_butler_finds_and_starts_a_monitor_by_asking(tmp_path):
             engagement_id="p",
             session_id="butler",
             model="model-a",
-            provider_profile_id=(await store.get(ChatSession, "butler")).provider_profile_id,
+            provider_profile_id=(
+                await store.get(ChatSession, "butler")
+            ).provider_profile_id,
         )
     )
     capabilities = await ButlerCapabilities.create(
@@ -321,7 +338,9 @@ async def test_goal_card_lists_the_monitors_watching_its_goal(tmp_path):
     store, monitors, _, goal = await setup_monitors(tmp_path)
     assert await monitors.goal_watchers("goal-chat") == []
     on_goal = await monitors.create(
-        "butler", instruction="Tell me when the report exists.", goal=goal.id,
+        "butler",
+        instruction="Tell me when the report exists.",
+        goal=goal.id,
         request_key="card-goal",
     )
     on_project = await monitors.create(
@@ -331,7 +350,9 @@ async def test_goal_card_lists_the_monitors_watching_its_goal(tmp_path):
     assert [item["id"] for item in watching] == [on_goal.id, on_project.id]
     assert watching[0]["thread_title"] and watching[0]["created_at"]
     await monitors.cancel("butler", on_goal.id)
-    assert [item["id"] for item in await monitors.goal_watchers("goal-chat")] == [on_project.id]
+    assert [item["id"] for item in await monitors.goal_watchers("goal-chat")] == [
+        on_project.id
+    ]
     assert await monitors.goal_watchers("no-such-chat") == []
 
 
@@ -339,12 +360,18 @@ async def test_monitor_wakes_only_on_its_chosen_events(tmp_path):
     store, monitors, queue, goal = await setup_monitors(tmp_path)
     with pytest.raises(MonitorError):
         await monitors.create(
-            "butler", instruction="x", goal=goal.id, wake_on=["weather"],
+            "butler",
+            instruction="x",
+            goal=goal.id,
+            wake_on=["weather"],
             request_key="bad-events",
         )
     monitor = await monitors.create(
-        "butler", instruction="Tell me when it is blocked.", goal=goal.id,
-        wake_on=["blocked", "status"], request_key="blocked-only",
+        "butler",
+        instruction="Tell me when it is blocked.",
+        goal=goal.id,
+        wake_on=["blocked", "status"],
+        request_key="blocked-only",
     )
     assert monitor.wake_on == ["status", "blocked"]
     await bump(store, goal.id, active_plan_index=1)
@@ -354,7 +381,9 @@ async def test_monitor_wakes_only_on_its_chosen_events(tmp_path):
     await bump(store, goal.id, blocked_reason="Waiting for the export file.")
     assert await monitors.tick() == 1
     packet = json.loads(
-        (await queue.get("butler")).items[0]["request"]["context_attachments"][0]["text"]
+        (await queue.get("butler")).items[0]["request"]["context_attachments"][0][
+            "text"
+        ]
     )
     assert packet["monitors"][0]["new_activity"][0]["events"] == [
         "blocked or block reason changed"
@@ -380,23 +409,33 @@ async def test_replies_wake_at_most_once_per_interval(tmp_path):
     # Held back: the mark keeps the old reply so it is offered once due.
     assert events == [] and recorded["replies"] == "m1"
     events, recorded = goal_events(
-        old, new, ["status", "replies"], reply_interval_minutes=10,
+        old,
+        new,
+        ["status", "replies"],
+        reply_interval_minutes=10,
         now=now + timedelta(minutes=11),
     )
     assert events == ["replies"] and recorded["replies"] == "m2"
     # Without replies chosen, a reply is not an event.
-    assert goal_events(old, new, ["status"], reply_interval_minutes=10, now=now)[0] == []
+    assert (
+        goal_events(old, new, ["status"], reply_interval_minutes=10, now=now)[0] == []
+    )
 
 
 async def test_a_failed_check_never_pauses_the_queue_and_is_offered_again(tmp_path):
     store, monitors, queue, goal = await setup_monitors(tmp_path)
     monitor = await monitors.create(
-        "butler", instruction="Watch it.", goal=goal.id, request_key="retry-check",
+        "butler",
+        instruction="Watch it.",
+        goal=goal.id,
+        request_key="retry-check",
     )
     await bump(store, goal.id, active_plan_index=1)
     assert await monitors.tick() == 1
     current = await queue.get("butler")
-    await queue.review(current, current.items[0]["id"], "Follow-up could not be dispatched")
+    await queue.review(
+        current, current.items[0]["id"], "Follow-up could not be dispatched"
+    )
     after = await queue.get("butler")
     assert after.paused is False
     assert after.items[0]["status"] == "cancelled" and after.items[0]["dispatch_failed"]
@@ -411,7 +450,10 @@ async def test_a_failed_check_never_pauses_the_queue_and_is_offered_again(tmp_pa
 async def test_two_passes_over_the_same_state_queue_one_check(tmp_path):
     store, monitors, queue, goal = await setup_monitors(tmp_path)
     await monitors.create(
-        "butler", instruction="Watch it.", goal=goal.id, request_key="dedupe-check",
+        "butler",
+        instruction="Watch it.",
+        goal=goal.id,
+        request_key="dedupe-check",
     )
     await bump(store, goal.id, active_plan_index=1)
     other = ButlerMonitorService(store, queue)
@@ -425,7 +467,9 @@ async def test_two_passes_over_the_same_state_queue_one_check(tmp_path):
 async def test_stopping_a_monitor_withdraws_its_queued_check(tmp_path):
     store, monitors, queue, goal = await setup_monitors(tmp_path)
     monitor = await monitors.create(
-        "butler", instruction="Send the report for review.", goal=goal.id,
+        "butler",
+        instruction="Send the report for review.",
+        goal=goal.id,
         request_key="stop-check",
     )
     await bump(store, goal.id, active_plan_index=1)
@@ -443,24 +487,35 @@ async def test_stopping_a_monitor_withdraws_its_queued_check(tmp_path):
 async def test_a_check_queued_by_a_pass_that_raced_a_stop_is_withdrawn(tmp_path):
     store, monitors, queue, goal = await setup_monitors(tmp_path)
     monitor = await monitors.create(
-        "butler", instruction="Watch it.", goal=goal.id, request_key="race-check",
+        "butler",
+        instruction="Watch it.",
+        goal=goal.id,
+        request_key="race-check",
     )
     await bump(store, goal.id, active_plan_index=1)
     stale = await monitors.thread_monitors("butler")
     # The operator stops it after the pass read it as active.
     await monitors.cancel("butler", monitor.id)
     assert await monitors._tick_thread("butler", stale) is False
-    assert [item["status"] for item in (await queue.get("butler")).items] == ["cancelled"]
+    assert [item["status"] for item in (await queue.get("butler")).items] == [
+        "cancelled"
+    ]
     assert (await store.get(ButlerMonitor, monitor.id)).pending_wake_key is None
 
 
 async def test_stopping_one_monitor_keeps_a_check_another_still_waits_on(tmp_path):
     store, monitors, queue, goal = await setup_monitors(tmp_path)
     first = await monitors.create(
-        "butler", instruction="Watch it.", goal=goal.id, request_key="shared-one",
+        "butler",
+        instruction="Watch it.",
+        goal=goal.id,
+        request_key="shared-one",
     )
     await monitors.create(
-        "butler", instruction="Also watch it.", goal=goal.id, request_key="shared-two",
+        "butler",
+        instruction="Also watch it.",
+        goal=goal.id,
+        request_key="shared-two",
     )
     await bump(store, goal.id, active_plan_index=1)
     assert await monitors.tick() == 1
@@ -680,7 +735,9 @@ async def test_a_wake_moves_the_thread_to_butlers_current_account(tmp_path):
         await asyncio.sleep(0.01)
     assert item["status"] == "complete", item.get("detail")
     turn = await store.get(HarnessTurn, item["harness_turn_id"])
-    assert (await store.get(HarnessSession, turn.harness_session_id)).harness_profile_id == second.id
+    assert (
+        await store.get(HarnessSession, turn.harness_session_id)
+    ).harness_profile_id == second.id
     await runtime.shutdown()
 
 
@@ -691,7 +748,10 @@ async def test_butler_monitors_for_two_goals_wake_only_their_own_threads(tmp_pat
 
     store, monitors, queue, goal = await setup_monitors(tmp_path)
     profile_id = (await store.get(ChatSession, "butler")).provider_profile_id
-    for session_id, title in (("butler-b", "Butler B"), ("other-chat", "Write the forecast")):
+    for session_id, title in (
+        ("butler-b", "Butler B"),
+        ("other-chat", "Write the forecast"),
+    ):
         await store.create(
             ChatSession(
                 id=session_id,
@@ -699,7 +759,9 @@ async def test_butler_monitors_for_two_goals_wake_only_their_own_threads(tmp_pat
                 provider_profile_id=profile_id,
                 model="model-a",
                 title=title,
-                metadata={"control_assistant": True} if session_id == "butler-b" else {},
+                metadata={"control_assistant": True}
+                if session_id == "butler-b"
+                else {},
             )
         )
     other = await store.create(
@@ -732,17 +794,28 @@ async def test_butler_monitors_for_two_goals_wake_only_their_own_threads(tmp_pat
 
     # No silent project-wide monitor: Butler must name the goal or the project.
     with pytest.raises(Exception, match="goal_id"):
-        await ask("butler", {"instruction": "Watch the sales goal.", "request_id": "no-target-1"})
+        await ask(
+            "butler",
+            {"instruction": "Watch the sales goal.", "request_id": "no-target-1"},
+        )
     # The "About the chat" preamble gives Butler the goal chat's conversation id.
     first = await ask(
         "butler",
-        {"instruction": "Watch the sales goal.", "goal_id": "goal-chat", "request_id": "sales-goal-1"},
+        {
+            "instruction": "Watch the sales goal.",
+            "goal_id": "goal-chat",
+            "request_id": "sales-goal-1",
+        },
     )
     assert first["monitor"]["target_kind"] == "goal"
     assert first["monitor"]["target_goal_id"] == goal.id
     await ask(
         "butler-b",
-        {"instruction": "Watch the forecast.", "goal_id": other.id, "request_id": "forecast-1"},
+        {
+            "instruction": "Watch the forecast.",
+            "goal_id": other.id,
+            "request_id": "forecast-1",
+        },
     )
 
     await bump(store, other.id, active_plan_index=1)
@@ -777,7 +850,9 @@ async def test_a_watched_goal_wakes_only_the_thread_monitoring_it(tmp_path):
     assert len((await queue.get("butler")).items) == 1
     assert (await queue.get("butler-b")).items == []
     # The goal card names only the thread that wakes for it.
-    assert [row["session_id"] for row in await monitors.goal_watchers("goal-chat")] == ["butler"]
+    assert [row["session_id"] for row in await monitors.goal_watchers("goal-chat")] == [
+        "butler"
+    ]
 
     # Once that monitor ends, the project monitor does not replay what it skipped.
     await monitors.cancel("butler", owned.id)
@@ -809,7 +884,9 @@ async def test_a_watched_goal_wakes_only_the_thread_monitoring_it(tmp_path):
     items = (await queue.get("butler-b")).items
     assert len(items) == 1
     packet = json.loads(items[0]["request"]["context_attachments"][0]["text"])
-    assert [row["goal_id"] for row in packet["monitors"][0]["new_activity"]] == [other.id]
+    assert [row["goal_id"] for row in packet["monitors"][0]["new_activity"]] == [
+        other.id
+    ]
 
 
 async def test_a_goals_message_starts_an_idle_butler_conversation(tmp_path):
@@ -1077,3 +1154,175 @@ async def test_a_sender_is_told_why_butler_does_not_start_yet(tmp_path, blocked_
     await queue.step(await queue.get("butler"))
     assert [item["status"] for item in (await queue.get("butler")).items] == ["queued"]
     assert await store.list_session_entities(ChatTurn, "butler") == []
+
+
+async def _events(queue):
+    items = (await queue.get("butler")).items
+    packet = json.loads(items[-1]["request"]["context_attachments"][0]["text"])
+    return [goal["events"] for goal in packet["monitors"][0]["new_activity"]]
+
+
+async def test_needs_you_wakes_once_per_wait_of_a_parked_harness_goal(tmp_path):
+    from nebula.v3.credentials import CredentialStore
+    from nebula.v3.domain import (
+        ChatBackend,
+        ChatTurn,
+        HarnessInteraction,
+        HarnessInteractionKind,
+        HarnessInteractionStatus,
+        HarnessProfile,
+        HarnessSession,
+        HarnessSessionStatus,
+        HarnessTurn,
+        HarnessTurnOrigin,
+        HarnessTurnStatus,
+    )
+    from nebula.v3.harnesses import HarnessInteractionRequest, HarnessRuntimeService
+
+    store, monitors, queue, goal = await setup_monitors(tmp_path)
+    await store.create(
+        HarnessProfile(
+            id="claude",
+            name="Claude",
+            kind="claude_agent_sdk",
+            executable="/bin/true",
+            default_model="m",
+        )
+    )
+    session = await store.create(
+        HarnessSession(
+            engagement_id="p",
+            harness_profile_id="claude",
+            status=HarnessSessionStatus.RUNNING,
+            model="m",
+        )
+    )
+    chat_turn = await store.create(
+        ChatTurn(
+            engagement_id="p",
+            session_id="goal-chat",
+            backend=ChatBackend.HARNESS,
+            model="m",
+            goal_id=goal.id,
+        )
+    )
+    turn = await store.create(
+        HarnessTurn(
+            engagement_id="p",
+            harness_session_id=session.id,
+            origin=HarnessTurnOrigin.CHAT,
+            chat_turn_id=chat_turn.id,
+            chat_session_id="goal-chat",
+            status=HarnessTurnStatus.RUNNING,
+            prompt="go",
+        )
+    )
+    runtime = HarnessRuntimeService(
+        store,
+        credential_store=CredentialStore(),
+        workspace_resolver=lambda _: tmp_path,
+        adapter_factory=lambda _: None,
+    )
+    for target in ({"goal": goal.id}, {"project": "p"}):
+        monitor = await monitors.create(
+            "butler",
+            instruction="Tell me when it needs me.",
+            wake_on=["needs_you"],
+            **target,
+        )
+
+        async def ask(number):
+            identifier, _ = await runtime._request_interaction(
+                turn.id,
+                HarnessInteractionRequest(
+                    kind=HarnessInteractionKind.USER_INPUT,
+                    vendor_request_id=f"v{number}",
+                    prompt="Proceed?",
+                ),
+            )
+            return identifier
+
+        async def answer(identifier):
+            row = await store.get(HarnessInteraction, identifier)
+            await store.update(
+                HarnessInteraction,
+                row.id,
+                {
+                    "status": HarnessInteractionStatus.ANSWERED,
+                    "response": {},
+                    "resolved_at": utc_now(),
+                },
+                expected_revision=row.revision,
+            )
+            await runtime._start_owner(turn)
+
+        async def settled_ticks():
+            await settle_queue(store)
+            return [await monitors.tick() for _ in range(3)]
+
+        first = await ask(1)
+        assert await monitors.tick() == 1
+        assert await _events(queue) == [["waiting for the operator's approval"]]
+        assert await settled_ticks() == [0, 0, 0]
+        # The next request inside the same turn is another wait, even when no
+        # pass ran between the answer and the request.
+        await answer(first)
+        second = await ask(2)
+        assert await monitors.tick() == 1
+        assert await settled_ticks() == [0, 0, 0]
+        # An answer is no event.
+        await answer(second)
+        assert await monitors.tick() == 0
+        assert (await store.get(ChatGoal, goal.id)).revision == goal.revision
+        await monitors.cancel("butler", monitor.id)
+
+
+async def test_a_resumed_goal_is_not_offered_as_stalled(tmp_path):
+    store, monitors, queue, goal = await setup_monitors(tmp_path)
+    await monitors.create(
+        "butler",
+        instruction="Tell me when it stalls.",
+        goal=goal.id,
+        wake_on=["stalled"],
+    )
+    await bump(store, goal.id, consecutive_stalls=3)
+    assert await monitors.tick() == 1
+    assert await _events(queue) == [["no progress for 3 turns"]]
+    await settle_queue(store)
+    await monitors.tick()
+    await bump(store, goal.id, consecutive_stalls=0)
+    assert await monitors.tick() == 0
+
+
+async def test_a_new_goal_wakes_only_a_project_monitor_watching_status(tmp_path):
+    store, monitors, queue, _goal = await setup_monitors(tmp_path)
+    await monitors.create(
+        "butler", instruction="Tell me about blocks.", project="p", wake_on=["blocked"]
+    )
+    chat = await store.get(ChatSession, "goal-chat")
+    for name, status, reason in (
+        ("quiet", ChatGoalStatus.RUNNING, None),
+        ("stuck", ChatGoalStatus.BLOCKED, "No export"),
+    ):
+        await store.create(
+            ChatSession(
+                id=f"{name}-chat",
+                engagement_id="p",
+                provider_profile_id=chat.provider_profile_id,
+                model="model-a",
+                title=name,
+            )
+        )
+        await store.create(
+            ChatGoal(
+                id=name,
+                engagement_id="p",
+                session_id=f"{name}-chat",
+                objective=name,
+                completion_criteria=["done"],
+                status=status,
+                blocked_reason=reason,
+            )
+        )
+        assert await monitors.tick() == int(name == "stuck")
+    assert await _events(queue) == [["blocked or block reason changed"]]

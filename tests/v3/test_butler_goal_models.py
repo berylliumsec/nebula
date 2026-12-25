@@ -371,3 +371,40 @@ async def test_a_provider_with_no_allowlist_takes_goal_subagents_too(tmp_path):
         assert config["subagent_model"] == BULK_MODEL
     finally:
         await env.close()
+
+
+async def test_unpinning_on_a_listed_model_ignores_an_unavailable_first_model(tmp_path):
+    from nebula.v3.domain import HarnessProfile
+
+    env = await _env(tmp_path)
+    try:
+        session = await _provider_goal(env)
+        await _stage(env, session, "validation")
+        await _save_apply(
+            env,
+            tmp_path,
+            [{"stage": "Validation", "main": HARNESS, "alternatives": [BULK_ANY_EFFORT]}],
+        )
+        await _evaluate(env, session)
+        await routing.route_goal_runtime(
+            env.store, session.id, route="release", reason="Pin", actor="operator"
+        )
+        profile = await env.store.get(HarnessProfile, "claude")
+        await env.store.update(
+            HarnessProfile, "claude", {"enabled": False}, expected_revision=profile.revision
+        )
+        result = await routing.route_goal_runtime(
+            env.store, session.id, route="auto", reason="Unpin", actor="operator"
+        )
+        assert result["outcome"] == "in_policy"
+        saved = await env.store.get(ChatSession, session.id)
+        assert not routing.runtime_pinned(_state(saved))
+        assert saved.backend == ChatBackend.PROVIDER
+        # A switch still needs the route's runtime.
+        await _save_apply(env, tmp_path, [{"stage": "Validation", "main": HARNESS}])
+        with pytest.raises(routing.RoutingRefused, match="disabled"):
+            await routing.route_goal_runtime(
+                env.store, session.id, route="auto", reason="follow", actor="operator"
+            )
+    finally:
+        await env.close()

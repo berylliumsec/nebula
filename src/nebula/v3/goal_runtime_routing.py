@@ -1528,8 +1528,6 @@ async def route_goal_runtime(
     target_route, why = await desired_route(
         store, policy, session, goal, planned, utc_now()
     )
-    if target_route is not None:
-        await check_route_ready(store, target_route, state=state)
     switcher = store.runtime_switch_service
     busy = await switcher.reason(session) if switcher is not None else None
     if target_route is not None and planned["override"] is None:
@@ -1537,6 +1535,10 @@ async def route_goal_runtime(
     in_policy = target_route is None or matches_route(
         signature, target_route, current, strict=policy.strict
     )
+    if target_route is not None and not in_policy:
+        # Only a switch needs the route's runtime. A goal already on one of
+        # its stage's models is unpinned there although another is unavailable.
+        await check_route_ready(store, target_route, state=state)
     plan = {
         "route": target_route.name if target_route else None,
         "why": why or "no route matches the goal's stage",
