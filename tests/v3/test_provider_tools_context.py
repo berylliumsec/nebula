@@ -80,11 +80,11 @@ class InertProvider(FakeProvider):
         )
 
 
-# The 8K fallback window's 2,048-token reply, with the 4,608-token compaction
-# target (60% of 7,680 input tokens) these journeys were sized for: their
-# short follow-up turns stay below it and do not adopt the background snapshot
-# (which would add conversation.search to the manifest).
-SIZED_MODEL = {"id": "model-a", "context_window": 9_728, "max_output_tokens": 2_048}
+# A 2,048-token reply and a 7,372-token compaction target (60% of 12,288 input
+# tokens). The built-in tool definitions alone take about 4,400 tokens; these
+# journeys' short follow-up turns must stay below the target so that they do
+# not adopt a snapshot (which would add conversation.search to the manifest).
+SIZED_MODEL = {"id": "model-a", "context_window": 14_336, "max_output_tokens": 2_048}
 
 
 async def _service(tmp_path, monkeypatch, *, jev=None, preload=False, model=None):

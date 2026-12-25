@@ -2963,22 +2963,21 @@ async def test_harness_mcp_exposes_project_application_model(tmp_path):
             mcp_server_ids=[],
         )
         session = await store.get(HarnessSession, harness_turn.harness_session_id)
-        catalog = (await runtime._gateway_catalog(session))["tools"]
-        selected = next(
-            item["name"]
-            for item in catalog
-            if item["name"].startswith("runtime_")
-            and item["name"].endswith("model.search")
-        )
-        assert any(
-            item["name"].startswith("runtime_")
-            and item["name"].endswith("model.get_updates")
-            for item in catalog
-        )
         runtime._active[session.id] = SimpleNamespace(
             turn_id=harness_turn.id, connection=None, task=None
         )
-        response = await runtime._gateway_call(session, selected, {})
+        # The model tools are on demand: the running turn reaches them through
+        # the tool catalog, not as separate gateway tools.
+        catalog = {
+            item["name"]: item
+            for item in (await runtime._gateway_catalog(session))["tools"]
+        }
+        assert not any(name.endswith("model.search") for name in catalog)
+        directory = catalog["tool_catalog.search"]["description"]
+        assert "model.search" in directory and "model.get_updates" in directory
+        response = await runtime._gateway_call(
+            session, "tool_catalog.call", {"name": "model.search", "arguments": {}}
+        )
         receipt = response["structuredContent"]
         assert receipt["schema"] == "nebula.tool-result/v2"
         assert "site-model" not in json.dumps(receipt)
@@ -3537,47 +3536,45 @@ async def test_butler_harness_has_scoped_capability_gateway_and_isolated_session
 
 
 async def test_knowledge_access_change_refreshes_fixed_gateway_catalog(tmp_path):
-    async def scenario() -> None:
-        store, engagement, profile, _, adapter, runtime = await _runtime(tmp_path)
-        runtime.bind_knowledge_retriever(lambda *_args, **_kwargs: None)
-        _, _, disabled_turn = await runtime.prepare_chat(
+    store, engagement, profile, _, adapter, runtime = await _runtime(tmp_path)
+    runtime.bind_knowledge_retriever(lambda *_args, **_kwargs: None)
+    knowledge_tools = {"knowledge.list", "knowledge.search"}
+
+    async def send(prompt, *, include_knowledge, chat=None):
+        chat, _, turn = await runtime.prepare_chat(
             engagement_id=engagement.id,
             profile_id=profile.id,
             model=None,
-            prompt="Continue this conversation",
-            chat_session_id=None,
+            prompt=prompt,
+            chat_session_id=chat.id if chat else None,
             harness_session_id=None,
             mcp_server_ids=[],
-            include_knowledge=False,
+            include_knowledge=include_knowledge,
         )
-        session = await store.get(HarnessSession, disabled_turn.harness_session_id)
-        first = await runtime._connection(session, disabled_turn)
-        assert not {item["name"] for item in adapter.opens[0].gateway_tools} & {
-            "knowledge.list",
-            "knowledge.search",
-        }
+        events = [event async for event in runtime.stream_turn(turn.id)]
+        assert not [event for event in events if event.type == "error"]
+        return chat, await store.get(HarnessTurn, turn.id)
 
-        # Opening the connection saves the session, so update its current row.
-        session = await store.get(HarnessSession, session.id)
-        session = await store.update(
-            HarnessSession,
-            session.id,
-            {"external_session_id": "same-native-thread"},
-            expected_revision=session.revision,
-        )
-        enabled_turn = disabled_turn.model_copy(
-            update={"metadata": {**disabled_turn.metadata, "knowledge_access": True}}
-        )
-        second = await runtime._connection(session, enabled_turn)
-        assert second is not first and first.closed
-        assert adapter.opens[-1].session.external_session_id == "same-native-thread"
-        assert {item["name"] for item in adapter.opens[-1].gateway_tools} >= {
-            "knowledge.list",
-            "knowledge.search",
-        }
-        await runtime.close_session(session.id)
+    chat, disabled = await send("Continue this conversation", include_knowledge=False)
+    assert not {item["name"] for item in adapter.opens[0].gateway_tools} & (
+        knowledge_tools
+    )
+    _, enabled = await send("Now use the sources", include_knowledge=True, chat=chat)
 
-    (await scenario())
+    # The instructions name the offered tools, so a changed catalog starts a
+    # fresh native context that carries the saved conversation.
+    assert len(adapter.opens) == 2 and adapter.connections[0].closed
+    assert {item["name"] for item in adapter.opens[-1].gateway_tools} >= (
+        knowledge_tools
+    )
+    assert enabled.harness_session_id != disabled.harness_session_id
+    assert enabled.metadata["context_handoff"] is True
+    handed_over = adapter.connections[-1].prompts[0]
+    assert "Harness answer for Continue this conversation" in handed_over
+    _, unchanged = await send("And again", include_knowledge=True, chat=chat)
+    assert unchanged.harness_session_id == enabled.harness_session_id
+    assert len(adapter.opens) == 2
+    await runtime.close_session(enabled.harness_session_id)
 
 
 async def test_harness_gateway_queries_workspace_library_without_project_sources(
@@ -4656,69 +4653,75 @@ async def test_nebula_side_failure_mid_stream_interrupts_the_vendor_turn(
     (await scenario())
 
 
-async def test_browser_attachment_refreshes_catalog_without_replacing_native_thread(
+async def test_browser_attachment_refreshes_catalog_and_keeps_the_conversation(
     tmp_path,
 ):
-    async def scenario() -> None:
-        store, engagement, profile, _, adapter, runtime = await _runtime(tmp_path)
+    store, engagement, profile, _, adapter, runtime = await _runtime(tmp_path)
+
+    async def send(prompt, chat=None):
         chat, _, turn = await runtime.prepare_chat(
             engagement_id=engagement.id,
             profile_id=profile.id,
             model=None,
-            prompt="Existing conversation",
-            chat_session_id=None,
+            prompt=prompt,
+            chat_session_id=chat.id if chat else None,
             harness_session_id=None,
             mcp_server_ids=[],
         )
-        session = await store.get(HarnessSession, turn.harness_session_id)
-        assert not any(
-            item["name"] == "browser.companion"
-            for item in (await runtime._gateway_catalog(session, turn=turn))["tools"]
-        )
-        first = await runtime._connection(session, turn)
-        assert not any(
-            tool["name"] == "browser.companion"
-            for tool in adapter.opens[0].gateway_tools
-        )
+        events = [event async for event in runtime.stream_turn(turn.id)]
+        assert not [event for event in events if event.type == "error"]
+        turn = await store.get(HarnessTurn, turn.id)
+        return chat, await store.get(HarnessSession, turn.harness_session_id)
+
+    async def bind_browser(session, browser_id):
         session = await store.update(
             HarnessSession,
             session.id,
             {
-                "external_session_id": "same-native-thread",
                 "metadata": {
                     **session.metadata,
-                    "browser_companion_session_id": "attached-browser",
-                },
+                    "browser_companion_session_id": browser_id,
+                }
             },
         )
-        assert any(
-            item["name"] == "browser.companion"
-            for item in (await runtime._gateway_catalog(session, turn=turn))["tools"]
+        catalog = (await runtime._gateway_catalog(session))["tools"]
+        assert any(item["name"] == "browser.companion" for item in catalog) is (
+            browser_id is not None
         )
-        second = await runtime._connection(session, turn)
-        assert second is not first and first.closed
-        assert adapter.opens[-1].session.external_session_id == "same-native-thread"
-        assert any(
-            tool["name"] == "browser.companion"
-            for tool in adapter.opens[-1].gateway_tools
-        )
-        assert await runtime._connection(session, turn) is second
-        assert len(adapter.opens) == 2
-        session = await store.update(
-            HarnessSession,
-            session.id,
-            {"metadata": {**session.metadata, "browser_companion_session_id": None}},
-        )
-        third = await runtime._connection(session, turn)
-        assert third is not second and second.closed
-        assert not any(
-            tool["name"] == "browser.companion"
-            for tool in adapter.opens[-1].gateway_tools
-        )
-        assert (await store.get(ChatSession, chat.id)).harness_session_id == session.id
-        await runtime.close_session(session.id)
 
-    (await scenario())
+    def offered(position):
+        return any(
+            tool["name"] == "browser.companion"
+            for tool in adapter.opens[position].gateway_tools
+        )
+
+    chat, first = await send("Existing conversation")
+    assert not offered(0)
+
+    # Attaching reopens the connection with the browser tool. The instructions
+    # name the offered tools, so the chat moves to a fresh native context that
+    # carries its saved conversation.
+    await bind_browser(first, "attached-browser")
+    _, attached = await send("Use the browser", chat)
+    assert len(adapter.opens) == 2 and offered(1)
+    assert adapter.connections[0].closed
+    handed_over = adapter.connections[1].prompts[0]
+    assert "Harness answer for Existing conversation" in handed_over
+    assert attached.metadata["browser_companion_session_id"] == "attached-browser"
+
+    # An unchanged binding keeps both the connection and the native context.
+    _, unchanged = await send("Keep going", chat)
+    assert unchanged.id == attached.id
+    assert unchanged.external_session_id == attached.external_session_id
+    assert len(adapter.opens) == 2
+
+    await bind_browser(unchanged, None)
+    _, detached = await send("Continue without it", chat)
+    assert len(adapter.opens) == 3 and not offered(2)
+    assert adapter.connections[1].closed
+    assert "Harness answer for Keep going" in adapter.connections[2].prompts[0]
+    assert (await store.get(ChatSession, chat.id)).harness_session_id == detached.id
+    await runtime.close_session(detached.id)
 
 
 @pytest.mark.parametrize("attached", [True, False])

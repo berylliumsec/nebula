@@ -423,6 +423,11 @@ async def test_a_covered_message_edited_in_place_is_compacted_again(tmp_path):
 
 def _tool_profile() -> ProviderProfile:
     payload = _profile(local=True).model_dump(mode="python")
+    # The built-in tool definitions alone pass an 8K window's target.
+    payload["metadata"]["options"] = {
+        "context_window": 12_288,
+        "max_output_tokens": 2_048,
+    }
     payload["capabilities"]["tool_calling"] = True
     payload["capability_verifications"] = {
         "model-a": ProviderCapabilityVerification(

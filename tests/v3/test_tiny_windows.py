@@ -36,7 +36,11 @@ from nebula.v3.chat_turn_ledger import (
     _canonical,
     checkpoint_byte_limit,
 )
-from nebula.v3.context import calibrated_request_estimate, resolve_context_limits
+from nebula.v3.context import (
+    calibrated_request_estimate,
+    estimate_tokens,
+    resolve_context_limits,
+)
 from nebula.v3.domain import ChatTurn, ChatTurnStatus
 from nebula.v3.providers import ModelRequest, ModelResponse, ModelUsage, ToolChoice
 from nebula.v3.tools import ToolExecutionResult
@@ -201,13 +205,26 @@ async def test_an_8k_turn_compacts_its_conversation_to_the_memory_once(
     assert compacted
     # The compaction happened at the first step that lacked room.
     assert routing.index(compacted[0]) <= 2
+    limits = resolve_context_limits(
+        prepared.provider_profile, model="model-a", required_parameters={"tools"}
+    )
     for request in compacted:
         # The memory leads the current message: no earlier exchange is kept
-        # verbatim, and no excerpt fills the room the compaction made.
+        # verbatim. Only single sentences the memory left out follow it, in at
+        # most half the excerpt budget (a fifth of the target).
         (message,) = request.messages
-        assert midturn.MEMORY in str(message.content)
-        assert "Project briefing part" not in str(message.content)
-        assert _RETRIEVED_EXCERPTS_HEADING not in str(message.content)
+        content = str(message.content)
+        assert midturn.MEMORY in content
+        assert not any(briefing in content for briefing in BRIEFINGS)
+        kept, _, rest = content.partition(_RETRIEVED_EXCERPTS_HEADING)
+        assert "Project briefing part" not in kept
+        excerpts, _ = json.JSONDecoder().raw_decode(rest[rest.index("[{") :])
+        sentences = [excerpt["content"] for excerpt in excerpts]
+        assert not any(fact in text for fact in FACTS for text in sentences)
+        assert (
+            sum(estimate_tokens(json.dumps(excerpt)) for excerpt in excerpts)
+            <= limits.target_input_tokens // 10
+        )
 
 
 async def test_a_12k_turn_whose_replay_only_needs_folding_keeps_its_conversation(
