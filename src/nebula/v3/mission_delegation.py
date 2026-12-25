@@ -18,6 +18,8 @@ from .chat_subagents import restart_recovery_pending
 from .diagnostics import create_diagnostic_task, record_caught_exception
 from .domain import (
     AgentRun,
+    Approval,
+    ApprovalStatus,
     ChatBackend,
     ChatMessage,
     ChatSubagent,
@@ -34,6 +36,7 @@ from .domain import (
     utc_now,
 )
 from .harnesses import HarnessRuntimeService
+from .mission_time import DelegatedMissionClock, pending_approvals
 from .missions import MissionConfigurationError
 from .providers import provider_from_profile, usage_cost_usd
 from .recovery_markers import OPERATOR_RECOVERY_STOP
@@ -587,7 +590,69 @@ class DelegatedMissionService:
                     cost += reported_cost
         return tokens, cost, calls, artifact_queries
 
+    async def _seconds_used(
+        self,
+        run: AgentRun,
+        clock: DelegatedMissionClock,
+        root_turn: ChatTurn,
+        children: list[tuple[ChatSubagent, str | None]],
+    ) -> tuple[AgentRun, float]:
+        """What the Mission used of its time limit, approval waits left out."""
+
+        turns = [] if root_turn.status == ChatTurnStatus.COMPLETE else [root_turn]
+        settled = [root_turn.updated_at]
+        owners = [str(run.metadata["supervisor_chat_session_id"])]
+        if run.harness_session_id:
+            owners.append(run.harness_session_id)
+        for child, _ in children:
+            owners.append(child.child_session_id)
+            settled.append(child.updated_at)
+            if child.status == ChatSubagentStatus.RUNNING and child.child_turn_id:
+                turn = await self.store.get(ChatTurn, child.child_turn_id)
+                turns.append(turn)
+                settled.append(turn.updated_at)
+        waits_on = await self._only_waits_on(turns)
+        if waits_on and await is_held(self.store, run.engagement_id, owners[0]):
+            waits_on = []  # Time in a hold counts, whatever else happens.
+        return await clock.look(
+            run, waits_on, settled_at=max(settled), command_owners=owners
+        )
+
+    async def _only_waits_on(self, turns: list[ChatTurn]) -> list[Approval]:
+        """The approvals the unfinished ``turns`` wait for, if none of them works.
+
+        A turn parked for a callback does nothing itself: its subagents are
+        among ``turns``, and a command it left running counts on its own.
+        """
+
+        waits_on: list[Approval] = []
+        for turn in turns:
+            if turn.status == ChatTurnStatus.WAITING_CALLBACK:
+                continue
+            if turn.status != ChatTurnStatus.WAITING_APPROVAL:
+                return []
+            if turn.harness_turn_id:
+                pending = await pending_approvals(
+                    self.store, turn.id, turn.engagement_id
+                )
+                work = self.harness.open_work(turn.harness_turn_id)
+                if work is None or not work.only_waits(len(pending)):
+                    return []
+            else:
+                asked = [turn.approval_id] if turn.approval_id else []
+                found = await self.store.get_many(Approval, asked)
+                pending = [
+                    item
+                    for item in found.values()
+                    if item.status == ApprovalStatus.PENDING
+                ]
+            if not pending:
+                return []
+            waits_on.extend(pending)
+        return waits_on
+
     async def _run_watch(self, run_id: str) -> None:
+        clock = DelegatedMissionClock(self.store)
         try:
             while True:
                 run = await self.store.get(AgentRun, run_id)
@@ -596,11 +661,14 @@ class DelegatedMissionService:
                 run, root_turn, children = await self._sync(run)
                 tokens, cost, calls, artifact_queries = await self._usage(run, children)
                 limit_reason = None
+                seconds = 0.0
+                if run.budget.max_duration_seconds is not None and run.started_at:
+                    run, seconds = await self._seconds_used(
+                        run, clock, root_turn, children
+                    )
                 if (
                     run.budget.max_duration_seconds is not None
-                    and run.started_at
-                    and (utc_now() - run.started_at).total_seconds()
-                    >= run.budget.max_duration_seconds
+                    and seconds >= run.budget.max_duration_seconds
                 ):
                     limit_reason = "Mission duration limit reached"
                 elif (

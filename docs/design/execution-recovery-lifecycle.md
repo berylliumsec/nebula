@@ -434,6 +434,23 @@ stateDiagram-v2
   restart during a project hold. Stop ends that turn too. The Mission is
   interrupted when the operator stopped the turn, when Core does not resume
   it, or when a resume Core attempted has not started within five minutes.
+- `budget.max_duration_seconds` leaves out the time in which a Mission only
+  waits for an operator's approval (`mission_time.py`); a question to the
+  operator counts. Waits add up, and afterwards exactly the remaining time
+  applies. Any part of a wait in which a project hold, or a hold on the
+  supervisor chat, was active counts, and so does any part in which a command
+  the Mission left running ran.
+  - Native: the wait begins when the whole batch of tasks has ended, which the
+    checkpoint records, and ends at the saved decision. A restart changes
+    neither.
+  - Harness: the limit's timer stops while the turn has no more open tool calls
+    and subagents than pending approvals. The excluded time is saved on the
+    stage (`approval_wait_seconds`) for a restart that continues at the next
+    stage. A stage waiting when Core stops is interrupted, as before.
+  - Delegated: the wait lasts while the supervisor or a child waits for an
+    approval and none of the others works. It is saved on the run
+    (`approval_wait`) when it begins and added up when it ends, so a restart
+    neither loses it nor counts it twice.
 - Each specialist turn records its routing response on the `AgentAttempt`
   before any call is brokered. A turn dispatched again after a restart replays
   that response instead of asking the model again.

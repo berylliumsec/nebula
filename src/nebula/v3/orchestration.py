@@ -12,6 +12,7 @@ from .diagnostics import record_caught_exception
 import asyncio
 import json
 import os
+import time
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -63,6 +64,7 @@ from .context import (
     memory_text,
     resolve_context_limits,
 )
+from .mission_time import counted_wait_seconds, parse_time
 from .model_pricing import combined_billed_cost
 from .providers import ModelMessage, ModelProvider, ModelRequest, usage_cost_usd
 from .storage import ConflictError, NebulaStore, NotFoundError
@@ -494,6 +496,10 @@ class MissionState(TypedDict, total=False):
     context: dict[str, Any]
     budget: dict[str, Any]
     started_at: str
+    # The time limit's clock: seconds used up to ``active_since``. A pause for
+    # an approval begins at ``active_since``, which the checkpoint keeps.
+    active_seconds: float
+    active_since: str
     plan: dict[str, Any]
     task_status: dict[str, str]
     attempts: dict[str, int]
@@ -625,6 +631,8 @@ class MissionRuntime:
             "context": context or {},
             "budget": run.budget.model_dump(mode="json"),
             "started_at": (run.started_at or utc_now()).isoformat(),
+            "active_seconds": 0.0,
+            "active_since": (run.started_at or utc_now()).isoformat(),
             "task_status": {},
             "attempts": {},
             "retry_counts": {},
@@ -852,6 +860,11 @@ class MissionRuntime:
         errors = dict(state.get("errors", {}))
         budget = RunBudget.model_validate(state["budget"])
         context_batch_spend = _ContextBatchSpend()
+        used_before = self._seconds_used(state)
+        batch_began = time.monotonic()
+
+        def seconds_used() -> float:
+            return used_before + time.monotonic() - batch_began
 
         ready = [
             task
@@ -1001,13 +1014,10 @@ class MissionRuntime:
                     batch_spend=context_batch_spend,
                 )
                 remaining_tool_calls = tool_slots_by_task[task.id]
-                elapsed = (
-                    utc_now() - datetime.fromisoformat(state["started_at"])
-                ).total_seconds()
                 remaining_seconds = (
                     None
                     if budget.max_duration_seconds is None
-                    else max(0.001, budget.max_duration_seconds - elapsed)
+                    else max(0.001, budget.max_duration_seconds - seconds_used())
                 )
                 result = await asyncio.wait_for(
                     specialist.run(
@@ -1085,14 +1095,11 @@ class MissionRuntime:
                     exc,
                     stage="orchestration",
                 )
-                elapsed = (
-                    utc_now() - datetime.fromisoformat(state["started_at"])
-                ).total_seconds()
                 error = (
                     "mission duration budget exceeded while specialist was running"
                     if (
                         budget.max_duration_seconds is not None
-                        and elapsed >= budget.max_duration_seconds - 0.001
+                        and seconds_used() >= budget.max_duration_seconds - 0.001
                     )
                     else f"specialist runtime timed out: {exc}"
                 )
@@ -1493,6 +1500,8 @@ class MissionRuntime:
             "output_tokens": token_output,
             "cost_usd": cost,
             "tool_calls": tool_calls,
+            "active_seconds": seconds_used(),
+            "active_since": utc_now().isoformat(),
         }
 
     async def _mission_model_context(
@@ -2084,6 +2093,45 @@ class MissionRuntime:
             "waiting_approvals": waiting,
             "approval_responses": responses,
             "task_status": statuses,
+            **(await self._clock_after_approval(state, card, response)),
+        }
+
+    async def _clock_after_approval(
+        self, state: MissionState, card: dict[str, Any], response: dict[str, Any]
+    ) -> MissionState:
+        """Leave the wait for this decision out of the Mission's time limit.
+
+        The pause's start is in the checkpoint and its end is the saved
+        decision, so a restart during the wait changes neither.
+        """
+
+        budget = RunBudget.model_validate(state["budget"])
+        if budget.max_duration_seconds is None:
+            return {}
+        paused_at = parse_time(state.get("active_since"))
+        used = state.get("active_seconds", 0.0)
+        if paused_at is None:
+            # A checkpoint from before the clock was kept. With one task at a
+            # time nothing else ran after the request; otherwise it all counts.
+            paused_at = parse_time(card.get("requested_at"))
+            if paused_at is None or budget.max_concurrency > 1:
+                return {}
+            started = datetime.fromisoformat(state["started_at"])
+            used = max(0.0, (paused_at - started).total_seconds())
+        now = utc_now()
+        decided_at = parse_time(response.get("decided_at")) or now
+        # Never after now: a clock set back must not give the Mission time.
+        resumed_at = min(max(paused_at, decided_at), now)
+        counted = await counted_wait_seconds(
+            self.store,
+            await self.store.get(AgentRun, state["run_id"]),
+            paused_at,
+            resumed_at,
+            command_owners=[state["run_id"]],
+        )
+        return {
+            "active_seconds": used + counted,
+            "active_since": resumed_at.isoformat(),
         }
 
     async def _verify(self, state: MissionState) -> MissionState:
@@ -2331,13 +2379,20 @@ class MissionRuntime:
         )
 
     @staticmethod
-    def _enforce_budget(state: MissionState) -> None:
+    def _seconds_used(state: MissionState) -> float:
+        """What the Mission used of its time limit, approval waits left out."""
+
+        since = datetime.fromisoformat(state.get("active_since") or state["started_at"])
+        return state.get("active_seconds", 0.0) + max(
+            0.0, (utc_now() - since).total_seconds()
+        )
+
+    @classmethod
+    def _enforce_budget(cls, state: MissionState) -> None:
         budget = RunBudget.model_validate(state["budget"])
-        started = datetime.fromisoformat(state["started_at"])
-        elapsed = (utc_now() - started).total_seconds()
         if (
             budget.max_duration_seconds is not None
-            and elapsed >= budget.max_duration_seconds
+            and cls._seconds_used(state) >= budget.max_duration_seconds
         ):
             raise BudgetExceeded("mission duration budget exceeded")
         total_tokens = state.get("input_tokens", 0) + state.get("output_tokens", 0)

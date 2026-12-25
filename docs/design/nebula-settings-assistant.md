@@ -1674,6 +1674,16 @@ queue; Core retries it. Archiving or deleting the
 thread stops its monitors. Only Butler's own (Butler mode) threads can watch
 sub-projects; an older project Butler chat can watch only its own project.
 
+## Mission time limit
+
+**Duration (minutes)** in the **Automate task** form limits how long a Mission works;
+blank means no limit. Time in which the Mission only waits for the operator to
+approve or reject a request does not count, however long that takes and also
+across a Core restart. After the decision the Mission has the time it had left.
+Time counts as usual while other work of the Mission runs beside the request,
+while the project is held, and while an agent waits for the answer to a
+question.
+
 ## Projects paused for a Core update
 
 A Core update can hold a project (`ProjectHold`; see

@@ -21,6 +21,8 @@ The chat turn and `ChatSubagent` records own execution and recovery. A separate
 Mission watcher projects the supervisor and every descendant into `Task` rows,
 adds task events, and updates Mission progress. It checks aggregate duration,
 tokens, cost, tool calls, artifact queries, global child concurrency and depth.
+Duration leaves out the time in which the supervisor and every running child
+only wait for the operator's approval.
 The older fixed-plan Mission worker ignores these runs on startup. The Mission
 page links directly to the supervisor conversation for child details and
 approvals. Once children settle, Core starts one synthesis turn to include late
