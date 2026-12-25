@@ -810,3 +810,139 @@ async def test_a_watched_goal_wakes_only_the_thread_monitoring_it(tmp_path):
     assert len(items) == 1
     packet = json.loads(items[0]["request"]["context_attachments"][0]["text"])
     assert [row["goal_id"] for row in packet["monitors"][0]["new_activity"]] == [other.id]
+
+
+async def test_a_goals_message_starts_an_idle_butler_conversation(tmp_path):
+    from nebula.v3.butler_monitors import MESSAGE_KEY_PREFIX
+    from nebula.v3.chat_agent_messages import AgentMessageService
+    from nebula.v3.domain import ToolCallOrigin
+    from nebula.v3.tools import ToolInvocation
+
+    store, monitors, queue, _goal = await setup_monitors(tmp_path)
+    for session_id in ("butler", "goal-chat"):
+        session = await store.get(ChatSession, session_id)
+        await store.update(
+            ChatSession,
+            session.id,
+            {"metadata": {**session.metadata, "allow_agent_messaging": True}},
+            expected_revision=session.revision,
+        )
+    butler = await store.get(ChatSession, "butler")
+    other = await store.create(
+        butler.model_copy(
+            update={
+                "id": "other-chat",
+                "title": "Another chat",
+                "metadata": {"allow_agent_messaging": True},
+            }
+        )
+    )
+    service = AgentMessageService(store)
+    service.butler_wake = monitors.wake_for_message
+
+    def call(sender: str, key: str) -> ToolInvocation:
+        return ToolInvocation(
+            engagement_id="p",
+            run_id="turn-1",
+            origin=ToolCallOrigin.CHAT,
+            chat_session_id=sender,
+            chat_turn_id="turn-1",
+            tool_name="send_agent_message",
+            arguments={},
+            workspace=tmp_path,
+            idempotency_key=key,
+        )
+
+    sends = await asyncio.gather(
+        service.send(call("goal-chat", "a"), "butler", "The report is ready."),
+        service.send(call(other.id, "b"), "butler", '"' * 20_000),
+    )
+    assert [item["delivery"] for item in sends] == ["woken", "woken"]
+    items = {item["key"]: item for item in (await queue.get("butler")).items}
+    assert set(items) == {MESSAGE_KEY_PREFIX + item["message_id"] for item in sends}
+    packets = [
+        json.loads(
+            items[MESSAGE_KEY_PREFIX + item["message_id"]]["request"][
+                "context_attachments"
+            ][0]["text"]
+        )["agent_message"]
+        for item in sends
+    ]
+    assert packets[0]["content"] == "The report is ready."
+    assert packets[0]["sender_session_id"] == "goal-chat"
+    assert "content_clipped" in packets[1]
+
+    # Only Butler is started, and Butler's own messages start nobody.
+    to_chat = await service.send(call("butler", "c"), other.id, "Please check it.")
+    assert to_chat["delivery"] == "queued"
+    assert not (await queue.get(other.id)).items
+
+
+async def test_a_message_wake_shows_butler_the_message_past_its_backlog(tmp_path):
+    """The harness turn's prompt carries the new message, not only old ones."""
+
+    from tests.v3.test_harness_provider_subagents import _setup
+    from nebula.v3.domain import ChatAgentMessage, HarnessTurn
+
+    store, project, harness, chat, adapter, runtime = await _setup(tmp_path)
+    if runtime.agent_messages is None:
+        runtime.bind_agent_messages(chat.agent_messages)
+    thread, _, first = await runtime.prepare_chat(
+        engagement_id=project.id,
+        profile_id=harness.id,
+        model=None,
+        prompt="Look after the export goal.",
+        chat_session_id=None,
+        harness_session_id=None,
+        mcp_server_ids=[],
+        allow_agent_messaging=True,
+        control_assistant=True,
+    )
+    await (await runtime.start_chat_turn(first.id))
+    goal_chat = await store.create(
+        ChatSession(
+            id="goal-chat",
+            engagement_id=project.id,
+            provider_profile_id="provider",
+            model="model-a",
+            title="Summarize the export",
+        )
+    )
+    for index in range(4):
+        await store.create(
+            ChatAgentMessage(
+                engagement_id=project.id,
+                sender_session_id=goal_chat.id,
+                recipient_session_id=thread.id,
+                content=f"old {index} " + "x" * 15_000,
+                transcript_message_id=f"old-{index}",
+                idempotency_key=f"old-{index}",
+            )
+        )
+    newest = await store.create(
+        ChatAgentMessage(
+            engagement_id=project.id,
+            sender_session_id=goal_chat.id,
+            recipient_session_id=thread.id,
+            content="The export summary is ready for review.",
+            transcript_message_id="newest",
+            idempotency_key="newest",
+        )
+    )
+    queue = ChatQueueService(store, chat, runtime)
+    monitors = ButlerMonitorService(store, queue)
+    assert await monitors.wake_for_message(goal_chat, newest) is True
+    for _ in range(200):
+        await queue.step(await queue.get(thread.id))
+        item = (await queue.get(thread.id)).items[0]
+        if item["status"] in {"complete", "cancelled", "needs_review"}:
+            break
+        await asyncio.sleep(0.01)
+    assert item["status"] == "complete", item.get("detail")
+    turn = await store.get(HarnessTurn, item["harness_turn_id"])
+    assert newest.id not in turn.metadata["agent_messages_delivered"]
+    prompts = " ".join(
+        prompt for connection in adapter.connections for prompt in connection.prompts
+    )
+    assert "The export summary is ready for review." in prompts
+    await runtime.shutdown()

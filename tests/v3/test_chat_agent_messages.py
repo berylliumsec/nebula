@@ -3,7 +3,9 @@ from tests.v3.async_test_support import (
     close_database_handles as close_database_handles,
 )
 
+import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import NAMESPACE_URL, uuid5
 
 import pytest
@@ -665,6 +667,104 @@ async def test_harness_catalog_send_and_next_turn_delivery(tmp_path, coordinated
         ).status == ChatAgentMessageStatus.DELIVERED
 
     (await scenario())
+
+
+async def test_harness_read_waits_for_a_reply_instead_of_returning_empty(tmp_path):
+    store = NebulaStore(tmp_path / "wait.db")
+    project = await store.create(Engagement(name="Project"))
+    profile = await store.create(
+        HarnessProfile(
+            name="Harness",
+            kind=HarnessKind.CLAUDE_AGENT_SDK,
+            executable="/bin/true",
+            default_model="model-a",
+            privacy={"local_only": True, "permits_sensitive_data": True},
+        )
+    )
+    runtime = HarnessRuntimeService(
+        store,
+        credential_store=CredentialStore(),
+        workspace_resolver=lambda _: tmp_path,
+        adapter_factory=lambda _: None,
+    )
+    service = AgentMessageService(store)
+    runtime.bind_agent_messages(service)
+    peer = await _session(store, project.id, "Peer reviewer")
+    chat, _chat_turn, turn = await runtime.prepare_chat(
+        engagement_id=project.id,
+        profile_id=profile.id,
+        model=None,
+        prompt="Ask for the review",
+        chat_session_id=None,
+        harness_session_id=None,
+        mcp_server_ids=[],
+        allow_agent_messaging=True,
+    )
+    session = await store.get(HarnessSession, turn.harness_session_id)
+    steered: list[str] = []
+
+    async def steer(text: str) -> None:
+        steered.append(text)
+
+    runtime._active[session.id] = SimpleNamespace(
+        turn_id=turn.id, connection=SimpleNamespace(steer=steer)
+    )
+
+    async def read(**arguments):
+        result = await runtime._gateway_agent_message(
+            session, turn, "agent.read", arguments
+        )
+        return result["structuredContent"]
+
+    async def waiting(**arguments):
+        task = asyncio.create_task(read(**arguments))
+        while not service._inbox_waits.get(chat.id):
+            assert not task.done()
+            await asyncio.sleep(0.01)
+        return task
+
+    # A plain read waits, and the reply reaches it once: not also as guidance.
+    task = await waiting()
+    sent = await service.send(_invocation(peer, tmp_path), chat.id, "Reviewed.")
+    output = await asyncio.wait_for(task, 5)
+    assert sent["delivery"] == "read" and steered == []
+    assert [item["content"] for item in output["messages"]] == ["Reviewed."]
+    assert await service.pending(chat.id) == []
+
+    # Other input for the turn ends the wait, so the agent can read it.
+    task = await waiting(wait_seconds=600)
+    await runtime.steer_turn(turn.id, "Stop waiting.", actor_id="operator")
+    output = await asyncio.wait_for(task, 5)
+    assert output["messages"] == [] and "new input was added" in output["note"]
+
+    # So does input that arrived just before the wait began, once.
+    await runtime.steer_turn(turn.id, "Check the notes.", actor_id="operator")
+    output = await asyncio.wait_for(read(wait_seconds=600), 5)
+    assert "new input was added" in output["note"]
+
+    # A message that arrives as the turn ends stays unread for the next turn.
+    task = await waiting(wait_seconds=600)
+    runtime._active.pop(session.id)
+    await service.send(
+        _invocation(peer, tmp_path, key="late"), chat.id, "One more thing."
+    )
+    await asyncio.wait_for(task, 5)
+    assert len(await service.pending(chat.id)) == 1
+
+
+async def test_harness_read_wait_is_bounded(tmp_path):
+    store = NebulaStore(tmp_path / "bounded.db")
+    project = await store.create(Engagement(name="Project"))
+    chat = await _session(store, project.id, "Goal")
+    service = AgentMessageService(store)
+    output = await asyncio.wait_for(
+        service.wait_output(
+            _invocation(chat, tmp_path), 0.05, still_waiting=lambda: True
+        ),
+        2,
+    )
+    assert output["messages"] == [] and "longer wait_seconds" in output["note"]
+    assert service._inbox_waits == {}
 
 
 pytestmark = pytest.mark.anyio

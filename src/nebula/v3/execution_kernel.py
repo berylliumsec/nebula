@@ -2343,6 +2343,8 @@ def create_execution_kernel(
     # A saved Butler reply that only promises a step gets one Core check.
     provider_chat.butler_turn_listener = butler_monitors.follow_through
     harness_runtime.butler_turn_listener = butler_monitors.follow_through
+    # A goal's message to an idle Butler conversation starts a turn there.
+    provider_chat.agent_messages.butler_wake = butler_monitors.wake_for_message
     from .butler_oversight import ButlerOversightService, butler_router
     from .butler_review import ProviderButlerReviewer
 

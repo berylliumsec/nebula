@@ -155,7 +155,7 @@ from .chat_subagents import (
     subagent_limit,
     subagent_specs,
 )
-from .chat_agent_messages import AgentMessageService
+from .chat_agent_messages import READ_WAIT_DEFAULT_SECONDS, AgentMessageService
 from .goal_coordination import coordination_enabled
 from .harness_idle_connections import idle_child_releasable
 from .harness_idle_goals import GOAL_IDLE_READ_TOOLS, status_read_events_only
@@ -667,7 +667,8 @@ _GATEWAY_AGENT_MESSAGE_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
     ),
     "agent.send": (
         "Send a concise finding, request, or coordination decision to another "
-        "independent main agent in this project. This does not start an idle agent.",
+        "independent main agent in this project. This starts an idle Butler "
+        "conversation; any other idle agent reads it on its next turn.",
         {
             "type": "object",
             "properties": {
@@ -679,8 +680,22 @@ _GATEWAY_AGENT_MESSAGE_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
         },
     ),
     "agent.read": (
-        "Read messages from peer main agents that you have not received yet.",
-        {"type": "object", "properties": {}, "additionalProperties": False},
+        "Read messages from peer main agents that you have not received yet. With "
+        f"none unread it waits up to wait_seconds (default {READ_WAIT_DEFAULT_SECONDS}) "
+        "and returns as soon as a message or other input for this turn arrives. "
+        "Waiting for a reply: pass a long wait_seconds instead of calling this "
+        "repeatedly. wait_seconds 0 only checks.",
+        {
+            "type": "object",
+            "properties": {
+                "wait_seconds": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": HARNESS_WAIT_MAX_SECONDS,
+                }
+            },
+            "additionalProperties": False,
+        },
     ),
 }
 
@@ -1419,12 +1434,14 @@ def _harness_developer_instructions(
         + (
             "Peer agents: agent.list discovers other independent main conversations "
             "in this project. agent.send shares a concise finding, request, or "
-            "coordination decision; agent.read returns messages they sent you. "
+            "coordination decision; agent.read returns messages they sent you, and "
+            "waits for one when you pass wait_seconds. "
             "If you have a coordination group, check its goal objectives and statuses "
             "before overlapping work. Message peers about decisions, blockers, or handoffs "
             "that affect them. Do not send routine progress. Agents cannot message subagents, archived "
-            "or temporary conversations, themselves, or another project. Sending a "
-            "message does not start an idle agent; it receives it on its next turn. "
+            "or temporary conversations, themselves, or another project. A "
+            "message starts an idle Butler conversation; any other idle agent "
+            "receives it on its next turn. "
             if session.metadata.get("allow_agent_messaging") is True
             and any(
                 str(item.get("name") or "").rsplit("__", 1)[-1]
@@ -16985,6 +17002,8 @@ class HarnessRuntimeService:
             # The turn ended while the input was on its way: report the same
             # state as a steer that arrives after the turn, not a failure.
             raise HarnessStateError("harness turn is not active") from exc
+        if self.agent_messages is not None and turn.chat_session_id:
+            self.agent_messages.input_added(turn.chat_session_id)
         event = HarnessEvent(
             type="notice",
             origin=turn.origin,
@@ -19897,7 +19916,25 @@ class HarnessRuntimeService:
         )
         try:
             if name == "agent.read":
-                result = await service.read_output(invocation)
+                kind = (
+                    await self.store.get(HarnessProfile, session.harness_profile_id)
+                ).kind
+
+                def still_waiting() -> bool:
+                    active = self._active.get(session.id)
+                    return active is not None and active.turn_id == turn.id
+
+                wait_seconds = min(
+                    arguments.get("wait_seconds", READ_WAIT_DEFAULT_SECONDS),
+                    _subagent_wait_limits(kind)[1],
+                )
+                result = await (
+                    service.wait_output(
+                        invocation, wait_seconds, still_waiting=still_waiting
+                    )
+                    if wait_seconds
+                    else service.read_output(invocation)
+                )
             else:
                 result = await service.send(
                     invocation,
