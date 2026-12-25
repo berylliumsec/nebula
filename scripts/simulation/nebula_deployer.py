@@ -136,6 +136,8 @@ HOST_UNAVAILABLE_OWNER_SECONDS = 60
 PROJECT_HOLD_GRACE_SECONDS = 180
 PROJECT_HOLD_WAIT_SECONDS = 600
 PROJECT_HOLD_POLL_SECONDS = 5
+# How long to follow a placement Core accepted but has not answered yet.
+PROJECT_HOLD_ANSWER_SECONDS = 120
 HOST_RESTART_HOLD_PREFIX = "host-restart-"
 # A promote or cycle that finds a prebuild holding the deploy lock waits this
 # long for it: the prebuild is producing the release that promote needs.
@@ -3083,41 +3085,192 @@ def _unrouted(error: HTTPError) -> bool:
     return isinstance(body, dict) and body.get("detail") == "Not Found"
 
 
+def _hold_path(project_id: str) -> str:
+    return f"engagements/{quote(project_id, safe='')}/hold"
+
+
+def _save_hold(project_id: str, entry: Any) -> None:
+    saved = _saved_holds()
+    if entry is None:
+        saved.pop(project_id, None)
+    else:
+        saved[project_id] = entry
+    _save_holds(saved)
+
+
+def _placed_hold_id(view: Any, deployment_id: Any) -> str | None:
+    """The ID of the active hold in ``view`` when this deployer placed it."""
+    hold = view.get("hold") if isinstance(view, dict) else None
+    if (
+        isinstance(hold, dict)
+        and isinstance(hold.get("id"), str)
+        and hold.get("status") != "released"
+        and hold.get("deployment_id", deployment_id) == deployment_id
+    ):
+        return hold["id"]
+    return None
+
+
+def _unanswered_hold(project_id: str, entry: dict[str, Any]) -> tuple[str, str | None]:
+    """What became of a placement whose answer never arrived.
+
+    Core keeps each request with its answer, readable without a project worker.
+    Returns ``held`` with the hold's ID, ``none`` when Core placed nothing,
+    ``pending`` while Core still works on it, or ``unknown``.
+    """
+    client = api()
+    deployment_id = entry.get("deployment_id")
+    outcomes = set()
+    placed: str | None = None
+    for key in reversed(entry.get("request_keys") or []):
+        try:
+            request = client.get("runtime/requests/lookup", idempotency_key=key)
+        except HTTPError as error:
+            if error.code != 404 or _unrouted(error):
+                outcomes.add("unknown")  # Or this Core saves no requests.
+            continue
+        if request["state"] in {"queued", "running"}:
+            outcomes.add("pending")
+            continue
+        command = quote(request["command_id"], safe="")
+        try:
+            answer = client.get(f"runtime/requests/{command}/response")
+        except HTTPError as error:
+            if error.code not in {400, 403, 404, 422}:
+                outcomes.add("unknown")
+            continue  # Otherwise Core refused it and placed nothing.
+        hold_id = _placed_hold_id(answer, deployment_id)
+        if hold_id is None:
+            outcomes.add("unknown")
+        placed = placed or hold_id
+    if "pending" in outcomes:
+        # Even with an earlier answer: this one could still place a hold.
+        return "pending", None
+    if placed is not None:
+        return "held", placed
+    if "unknown" in outcomes:
+        view = client.get(_hold_path(project_id))
+        if not isinstance(view, dict) or not isinstance(view.get("held"), bool):
+            return "unknown", None
+        hold_id = _placed_hold_id(view, deployment_id) if view["held"] else None
+        if hold_id is not None:
+            return "held", hold_id
+    previous = entry.get("previous_hold_id")
+    return ("held", previous) if isinstance(previous, str) else ("none", None)
+
+
 def place_project_hold(
     project_id: str, *, deployment_id: str, reason: str, grace_seconds: int
-) -> str | None:
+) -> dict[str, Any] | None:
     """Hold one project's chat work; None when Core predates project holds.
 
-    The hold is saved in deployer state before this returns, so a later
-    ``release-holds`` releases it even if this run stops.
+    Returns the hold's ID and whether this deployer placed it. A project this
+    deployer already holds is asked for under the same deployment ID, for which
+    Core returns the same hold. A hold somebody else placed also stops the
+    project's work, but it is never saved here, so ``release-holds`` cannot
+    release it.
+
+    The placement is saved in deployer state before it is sent, so a later
+    ``release-holds`` finds the hold even if Core's answer is lost or this run
+    stops.
     """
-    try:
-        view = core_write(
-            f"engagements/{quote(project_id, safe='')}/hold",
-            {
-                "reason": reason,
-                "deployment_id": deployment_id,
-                "grace_seconds": grace_seconds,
-            },
-            idempotency_key=f"project-hold:{deployment_id}:{project_id}",
-        )
-    except HTTPError as error:
-        if error.code == 405 or (error.code == 404 and _unrouted(error)):
-            # The route itself is missing: this Core predates project holds.
-            return None
-        raise
-    hold = view.get("hold") if isinstance(view, dict) else None
-    if not isinstance(hold, dict) or not isinstance(hold.get("id"), str):
-        raise RuntimeError(f"Core returned no hold for project {project_id}")
-    saved = _saved_holds()
-    saved[project_id] = {
-        "hold_id": hold["id"],
-        "deployment_id": deployment_id,
+    previous = _saved_holds().get(project_id)
+    known = previous if isinstance(previous, dict) else {}
+    entry = {
+        "hold_id": None,
+        "deployment_id": known.get("deployment_id") or deployment_id,
         "reason": reason,
         "placed_at": datetime.now(timezone.utc).isoformat(),
     }
-    _save_holds(saved)
-    return hold["id"]
+    if known.get("operator_stop") or (
+        str(entry["deployment_id"]).startswith(HOST_RESTART_HOLD_PREFIX)
+        and not deployment_id.startswith(HOST_RESTART_HOLD_PREFIX)
+    ):
+        # An operator's stop relies on a hold that a host restart placed, so
+        # the end of a restart must no longer release it.
+        entry["operator_stop"] = True
+    # A new key each time: Core replays its saved answer for a used one, which
+    # could name a hold that was released since.
+    key = f"project-hold:{entry['deployment_id']}:{project_id}:{uuid4()}"
+    unanswered = {
+        **entry,
+        "previous_hold_id": known.get("hold_id") or known.get("previous_hold_id"),
+        "request_keys": [*(known.get("request_keys") or []), key],
+    }
+    _save_hold(project_id, unanswered)
+    hold_id: str | None = None
+    failure: Exception | None = None
+    try:
+        view = core_write(
+            _hold_path(project_id),
+            {
+                "reason": reason,
+                "deployment_id": entry["deployment_id"],
+                "grace_seconds": grace_seconds,
+            },
+            idempotency_key=key,
+        )
+        hold_id = _placed_hold_id(view, entry["deployment_id"])
+    except HTTPError as error:
+        if error.code == 405 or (error.code == 404 and _unrouted(error)):
+            # The route itself is missing: this Core predates project holds.
+            _save_hold(project_id, previous)
+            return None
+        if error.code == 409:
+            view = api().read(_hold_path(project_id))
+            other = view.get("hold") if isinstance(view, dict) else None
+            if (
+                isinstance(other, dict)
+                and view.get("held") is True
+                and other.get("deployment_id") != entry["deployment_id"]
+                and other.get("id") != known.get("hold_id")
+            ):
+                # A project has one hold, so an earlier one of ours is gone.
+                _save_hold(project_id, None)
+                return {
+                    "id": other.get("id"),
+                    "placed": False,
+                    "reason": other.get("reason"),
+                    "deployment_id": other.get("deployment_id"),
+                }
+        elif 400 <= error.code < 500 and error.code not in {408, 429}:
+            # Core refused it, so this request placed nothing.
+            _save_hold(project_id, previous)
+            raise
+        failure = error
+    except (OSError, ValueError) as error:
+        failure = error
+    if hold_id is None:
+        hold_id = _await_unanswered_hold(project_id, unanswered, failure)
+    _save_hold(project_id, {**entry, "hold_id": hold_id})
+    return {"id": hold_id, "placed": True}
+
+
+def _await_unanswered_hold(
+    project_id: str, entry: dict[str, Any], failure: Exception | None
+) -> str:
+    """Find the hold behind a lost answer or a receipt; fail closed without one."""
+    deadline = time.monotonic() + PROJECT_HOLD_ANSWER_SECONDS
+    while True:
+        outcome, hold_id = "unknown", None
+        try:
+            outcome, _ = _unanswered_hold(project_id, entry)
+            if outcome != "pending":
+                # A saved answer can be older than a release, so only the
+                # project's current state shows that it is held.
+                view = api().get(_hold_path(project_id))
+                if isinstance(view, dict) and view.get("held") is True:
+                    hold_id = _placed_hold_id(view, entry["deployment_id"])
+        except (OSError, ValueError, KeyError) as error:
+            failure = failure or error
+        if hold_id is not None:
+            return hold_id
+        if outcome != "pending" or time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"Core did not confirm the hold of project {project_id}; it stays "
+                "saved, so run hold again or release-holds"
+            ) from failure
+        time.sleep(PROJECT_HOLD_POLL_SECONDS)
 
 
 def release_project_holds(
@@ -3127,46 +3280,66 @@ def release_project_holds(
 
     ``deployment_prefix`` limits release to holds whose deployment ID starts
     with it, so a host restart never releases an operator's stop holds.
+    ``not_held`` names saved placements that Core never carried out.
     """
     saved = _saved_holds()
     released: dict[str, Any] = {}
+    not_held: list[str] = []
     failed: dict[str, str] = {}
     for project_id, entry in sorted(saved.items()):
         if deployment_prefix is not None and not (
             isinstance(entry, dict)
             and str(entry.get("deployment_id", "")).startswith(deployment_prefix)
+            and not entry.get("operator_stop")
         ):
             continue
         hold_id = entry.get("hold_id") if isinstance(entry, dict) else None
-        if not isinstance(hold_id, str):
-            failed[project_id] = "saved hold has no ID"
-            continue
         try:
+            if not isinstance(hold_id, str):
+                if not isinstance(entry, dict) or not entry.get("request_keys"):
+                    failed[project_id] = "saved hold has no ID"
+                    continue
+                outcome, hold_id = _unanswered_hold(project_id, entry)
+                if outcome == "none":
+                    not_held.append(project_id)
+                    continue
+                if hold_id is None:
+                    failed[project_id] = (
+                        f"Core has not settled this hold ({outcome}); run "
+                        "release-holds again"
+                    )
+                    continue
             view = core_write(
                 f"engagements/{quote(project_id, safe='')}/hold/"
                 f"{quote(hold_id, safe='')}/release",
                 {"reason": reason},
                 idempotency_key=f"project-hold-release:{hold_id}",
             )
-        except (HTTPError, OSError, ValueError) as error:
+        except (HTTPError, OSError, ValueError, KeyError) as error:
             failed[project_id] = str(error)[:300]
             continue
-        hold = view.get("hold") if isinstance(view, dict) else {}
+        hold = view.get("hold") if isinstance(view, dict) else None
+        if not isinstance(hold, dict):
+            # A receipt: Core saved the release but has not carried it out yet.
+            failed[project_id] = "Core has not confirmed this release yet"
+            continue
         released[project_id] = {
             "hold_id": hold_id,
-            "status": hold.get("status") if isinstance(hold, dict) else None,
-            "restored_goals": hold.get("restored_goals", [])
-            if isinstance(hold, dict)
-            else [],
+            "status": hold.get("status"),
+            "restored_goals": hold.get("restored_goals", []),
         }
     _save_holds(
         {
             project_id: entry
             for project_id, entry in _saved_holds().items()
-            if project_id not in released
+            if project_id not in released and project_id not in not_held
         }
     )
-    return {"released": released, "failed": failed}
+    return {
+        "released": released,
+        "failed": failed,
+        **({"not_held": not_held} if not_held else {}),
+    }
 
 
 def hold_projects_until_quiet(
@@ -3181,34 +3354,45 @@ def hold_projects_until_quiet(
     ``project_ids`` holds exactly those projects; without it every project
     with chat work is held, and any project that becomes busy while this
     waits is held too. Core stops what is still running after the grace.
+    ``held_by_others`` names projects somebody else already holds: they are
+    waited for too, but their holds are not this deployer's to release.
     """
     started = time.monotonic()
     deadline = started + grace_seconds + PROJECT_HOLD_WAIT_SECONDS
     held: dict[str, str] = {}
+    others: dict[str, dict[str, Any]] = {}
     targets = list(project_ids or [])
     while True:
         busy = _restart_boundary_activity(api())
         for project_id in [*targets, *busy]:
-            if project_id in held:
+            if project_id in held or project_id in others:
                 continue
-            hold_id = place_project_hold(
+            hold = place_project_hold(
                 project_id,
                 deployment_id=deployment_id,
                 reason=reason,
                 grace_seconds=grace_seconds,
             )
-            if hold_id is None:
-                if held:
+            if hold is None:
+                if held or others:
                     raise RuntimeError(
                         "Core accepted some project holds and refused another; "
                         "release them with release-holds"
                     )
                 return None
-            held[project_id] = hold_id
+            if hold["placed"]:
+                held[project_id] = hold["id"]
+            else:
+                others[project_id] = {
+                    "hold_id": hold["id"],
+                    "reason": hold["reason"],
+                    "deployment_id": hold["deployment_id"],
+                }
         if not busy:
             return {
                 "quiet_after_seconds": round(time.monotonic() - started, 1),
                 "holds": held,
+                **({"held_by_others": others} if others else {}),
             }
         if time.monotonic() >= deadline:
             raise RuntimeError(

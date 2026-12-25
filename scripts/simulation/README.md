@@ -241,7 +241,11 @@ until no held project has chat work (up to the hold grace plus
 holds, also when activation fails. `hold --reason <why> [--project <id>]...`
 and `release-holds` place and release holds for a stop or wind-down; every
 placed hold is saved in `project-holds.json` until Core confirms its release,
-and a host restart releases only the holds it placed.
+and a host restart releases only the holds it placed. The entry is written
+before the request is sent, so a hold whose answer was lost is still found.
+`hold` can be run again after a failure or timeout. It lists projects that
+somebody else holds under `held_by_others` and never saves or releases those
+holds.
 
 A deployment runs to completion without an operator restarting it. Core reads
 time out after 60 s and are asked again (up to four times), because deployment

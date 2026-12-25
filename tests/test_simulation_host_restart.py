@@ -16,7 +16,9 @@ import signal
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import unquote
 
 import pytest
 
@@ -803,7 +805,7 @@ def test_restart_boundary_holds_busy_projects_and_activation_releases_them(
     assert boundary["holds"] == {"project-1": "hold-project-1"}
     placed = core.holds["project-1"]
     assert placed["deployment_id"] == f"host-restart-{NEW}"
-    assert placed["key"] == f"project-hold:host-restart-{NEW}:project-1"
+    assert placed["key"].startswith(f"project-hold:host-restart-{NEW}:project-1:")
     # Released once the new host is up, and no longer saved.
     assert core.released == ["hold-project-1"]
     assert result["restart_holds"]["released"]["project-1"]["status"] == "released"
@@ -849,10 +851,12 @@ def test_restart_release_keeps_an_operators_stop_holds(
 
 
 def test_unrouted_hold_falls_back_to_the_bounded_wait(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import io
     from urllib.error import HTTPError
+
+    monkeypatch.setattr(deployer, "STATE", tmp_path / "deployer-state.json")
 
     def missing(*_args, **_kwargs):
         raise HTTPError("u", 404, "Not Found", {}, io.BytesIO(b'{"detail":"Not Found"}'))
@@ -876,6 +880,8 @@ def test_unrouted_hold_falls_back_to_the_bounded_wait(
         _real_place_project_hold(
             "project-1", deployment_id="d", reason="r", grace_seconds=0
         )
+    # Core refused both, so there is nothing to release later.
+    assert deployer._saved_holds() == {}
 
 
 def test_operator_hold_covers_live_projects_and_skips_host_work(
@@ -915,6 +921,254 @@ def test_operator_hold_covers_live_projects_and_skips_host_work(
     released = deployer.release_project_holds(reason="Core is back")
     assert released["released"]["project-1"]["status"] == "released"
     assert deployer._saved_holds() == {}
+
+
+class ProjectHoldCore:
+    """Core's hold contract with its saved requests; ``fault`` breaks one POST."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        self.busy: set[str] = set()
+        self.active: dict[str, dict] = {}
+        self.requests: dict[str, dict] = {}
+        self.fault: str | None = None
+        self.pending: set[str] = set()
+        self.placed = 0
+        monkeypatch.setattr(deployer, "STATE", tmp_path / "deployer-state.json")
+        monkeypatch.setattr(deployer, "api", lambda: self)
+        monkeypatch.setattr(deployer, "core_write", self.write)
+        monkeypatch.setattr(deployer, "place_project_hold", _real_place_project_hold)
+        monkeypatch.setattr(deployer, "PROJECT_HOLD_WAIT_SECONDS", 0)
+        monkeypatch.setattr(deployer, "PROJECT_HOLD_POLL_SECONDS", 0)
+        monkeypatch.setattr(
+            deployer, "_restart_boundary_activity", lambda _core: sorted(self.busy)
+        )
+
+    @staticmethod
+    def error(code: int, detail: str) -> Exception:
+        import io
+        from urllib.error import HTTPError
+
+        body = io.BytesIO(json.dumps({"detail": detail}).encode())
+        return HTTPError("u", code, detail, {}, body)
+
+    def place(self, project: str, deployment_id: str | None, reason: str) -> dict:
+        hold = self.active.get(project)
+        if hold is None:
+            self.placed += 1
+            hold = self.active[project] = {
+                "id": f"hold-{self.placed}",
+                "deployment_id": deployment_id,
+                "reason": reason,
+                "status": "holding",
+            }
+        elif not deployment_id or hold["deployment_id"] != deployment_id:
+            raise self.error(409, f"Project already has hold {hold['id']}")
+        return {"held": True, "hold": dict(hold)}
+
+    def write(self, path: str, payload: dict, *, idempotency_key: str):
+        parts = path.split("/")
+        fault, self.fault = self.fault, None
+        if parts[-1] == "release":
+            hold = self.active.get(parts[1])
+            assert hold is not None and hold["id"] == parts[3]
+            if fault == "receipt":
+                return {"state": "accepted", "receipt": {"command_id": "release"}}
+            del self.active[parts[1]]
+            return {"held": False, "hold": {**hold, "status": "released"}}
+        if fault == "never-received":
+            raise TimeoutError("timed out")
+        view = self.place(parts[1], payload["deployment_id"], payload["reason"])
+        self.requests[idempotency_key] = view
+        if fault == "lost-answer":
+            raise TimeoutError("timed out")
+        if fault == "receipt":
+            return {"state": "accepted", "receipt": {"command_id": idempotency_key}}
+        return view
+
+    def get(self, path: str, **parameters):
+        if path == "deployment/status":
+            return {
+                "projects": [
+                    {"project_id": item, "runtime_id": f"worker-{item}"}
+                    for item in ("project-1", "project-2")
+                ]
+            }
+        if path == "runtime/requests/lookup":
+            key = parameters["idempotency_key"]
+            if key in self.pending:
+                return {"command_id": key, "state": "running"}
+            if key not in self.requests:
+                raise self.error(404, "Accepted request is unavailable")
+            return {"command_id": key, "state": "succeeded"}
+        if path.startswith("runtime/requests/"):
+            return self.requests[unquote(path.split("/")[2])]
+        hold = self.active.get(path.split("/")[1])
+        return {"held": hold is not None, "hold": hold}
+
+    read = get
+
+
+@pytest.fixture
+def hold_core(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> ProjectHoldCore:
+    return ProjectHoldCore(monkeypatch, tmp_path)
+
+
+def test_hold_can_be_run_again_after_its_wait_expired(
+    hold_core: ProjectHoldCore, monkeypatch
+) -> None:
+    hold_core.busy = {"project-1"}
+    with pytest.raises(RuntimeError, match="did not stop within"):
+        deployer.hold_command(None, "stop", 0)
+    # A settled entry keeps the shape earlier deployers saved.
+    saved = {"hold_id", "deployment_id", "reason", "placed_at"}
+    assert all(set(entry) == saved for entry in deployer._saved_holds().values())
+    first = dict(hold_core.active)
+    hold_core.busy = set()
+    # The second run is a new command with its own deployment ID.
+    clock = datetime(2027, 1, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr(
+        deployer,
+        "datetime",
+        type("Later", (), {"now": staticmethod(lambda _tz: clock)}),
+    )
+
+    result = deployer.hold_command(None, "stop", 0)
+
+    assert result["holds"] == {"project-1": "hold-1", "project-2": "hold-2"}
+    assert hold_core.active == first
+    released = deployer.release_project_holds(reason="done")
+    assert set(released["released"]) == {"project-1", "project-2"}
+    assert not hold_core.active and deployer._saved_holds() == {}
+
+
+def test_a_hold_somebody_else_placed_is_reported_and_never_released(
+    hold_core: ProjectHoldCore,
+) -> None:
+    hold_core.place("project-1", None, "operator pressed Hold")
+
+    result = deployer.hold_command(None, "stop", 0)
+
+    assert result["holds"] == {"project-2": "hold-2"}
+    assert result["held_by_others"]["project-1"] == {
+        "hold_id": "hold-1",
+        "reason": "operator pressed Hold",
+        "deployment_id": None,
+    }
+    assert set(deployer._saved_holds()) == {"project-2"}
+    deployer.release_project_holds(reason="done")
+    assert set(hold_core.active) == {"project-1"}
+
+
+@pytest.mark.parametrize("fault", ["lost-answer", "receipt"])
+def test_a_placement_with_a_lost_answer_is_still_found(
+    hold_core: ProjectHoldCore, fault: str
+) -> None:
+    hold_core.fault = fault
+    result = deployer.hold_command(["project-1"], "stop", 0)
+    assert result["holds"] == {"project-1": "hold-1"}
+    assert deployer._saved_holds()["project-1"]["hold_id"] == "hold-1"
+
+
+def test_a_placement_lost_with_the_connection_is_released_later(
+    hold_core: ProjectHoldCore, monkeypatch
+) -> None:
+    def unreachable(*_args, **_kwargs):
+        raise ConnectionRefusedError("Core is down")
+
+    hold_core.fault = "lost-answer"
+    with monkeypatch.context() as down:
+        down.setattr(hold_core, "get", unreachable)
+        with pytest.raises(RuntimeError, match="did not confirm the hold"):
+            deployer.hold_command(["project-1"], "stop", 0)
+        # Still unreachable: the entry must not be dropped.
+        assert "project-1" in deployer.release_project_holds(reason="x")["failed"]
+    assert set(hold_core.active) == {"project-1"}
+
+    released = deployer.release_project_holds(reason="done")
+
+    assert released["released"]["project-1"]["hold_id"] == "hold-1"
+    assert not hold_core.active and deployer._saved_holds() == {}
+
+
+def test_a_placement_core_never_received_leaves_other_holds_alone(
+    hold_core: ProjectHoldCore,
+) -> None:
+    hold_core.fault = "never-received"
+    with pytest.raises(RuntimeError, match="did not confirm the hold"):
+        deployer.hold_command(["project-1"], "stop", 0)
+    hold_core.place("project-1", None, "operator pressed Hold")
+
+    result = deployer.release_project_holds(reason="done")
+
+    assert result == {"released": {}, "failed": {}, "not_held": ["project-1"]}
+    assert set(hold_core.active) == {"project-1"}
+    assert deployer._saved_holds() == {}
+
+
+def test_a_lost_repeat_keeps_the_hold_it_repeated(hold_core: ProjectHoldCore) -> None:
+    deployer.hold_command(["project-1"], "stop", 0)
+    hold_core.fault = "never-received"
+    result = deployer.hold_command(["project-1"], "stop", 0)
+    assert result["holds"] == {"project-1": "hold-1"}
+    assert set(deployer.release_project_holds(reason="done")["released"]) == {
+        "project-1"
+    }
+
+
+def test_a_lost_repeat_does_not_claim_a_hold_released_since(
+    hold_core: ProjectHoldCore,
+) -> None:
+    deployer.hold_command(["project-1"], "stop", 0)
+    hold_core.active.clear()
+    hold_core.fault = "never-received"
+    with pytest.raises(RuntimeError, match="did not confirm the hold"):
+        deployer.hold_command(["project-1"], "stop", 0)
+
+
+def test_a_placement_core_still_works_on_stays_saved(
+    hold_core: ProjectHoldCore, monkeypatch
+) -> None:
+    monkeypatch.setattr(deployer, "PROJECT_HOLD_ANSWER_SECONDS", 0)
+    deployer.hold_command(["project-1"], "stop", 0)
+    real_write = hold_core.write
+
+    def unanswered(path, payload, *, idempotency_key):
+        hold_core.pending.add(idempotency_key)
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(deployer, "core_write", unanswered)
+    with pytest.raises(RuntimeError, match="did not confirm the hold"):
+        deployer.hold_command(["project-1"], "stop", 0)
+    monkeypatch.setattr(deployer, "core_write", real_write)
+
+    failed = deployer.release_project_holds(reason="x")["failed"]
+    assert "pending" in failed["project-1"]
+    assert set(deployer._saved_holds()) == {"project-1"}
+
+    hold_core.pending.clear()
+    deployer.release_project_holds(reason="done")
+    assert not hold_core.active and deployer._saved_holds() == {}
+
+
+def test_an_unconfirmed_release_stays_saved(hold_core: ProjectHoldCore) -> None:
+    deployer.hold_command(["project-1"], "stop", 0)
+    hold_core.fault = "receipt"
+    assert "project-1" in deployer.release_project_holds(reason="done")["failed"]
+    assert set(deployer._saved_holds()) == {"project-1"}
+
+
+def test_an_operator_stop_takes_over_a_restart_hold(
+    hold_core: ProjectHoldCore,
+) -> None:
+    deployer.hold_projects_until_quiet(
+        deployment_id="host-restart-a", reason="restart", project_ids=["project-1"]
+    )
+    deployer.hold_command(["project-1"], "stop", 0)
+
+    assert deployer._release_restart_holds()["released"] == {}
+    assert set(hold_core.active) == {"project-1"}
+    deployer.release_project_holds(reason="done")
+    assert not hold_core.active
 
 
 class HeldListener:
