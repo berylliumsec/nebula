@@ -392,3 +392,9 @@ async def test_language_analysis_uses_a_bounded_pool_and_skips_stale_versions(
 
 
 pytestmark = pytest.mark.anyio
+
+
+def test_document_text_is_not_trimmed():
+    # Positions count from the first character, so a leading blank line matters.
+    source = "\nimport os\nos.\n"
+    assert LanguageDocument(path="a.py", source=source).source == source

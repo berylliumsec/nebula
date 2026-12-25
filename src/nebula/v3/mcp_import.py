@@ -382,6 +382,10 @@ def export_mcp_config(profiles: list[McpServerProfile]) -> McpExportReport:
         )
         return "${" + name + "}"
 
+    # The importer matches names without case, and a file holds each name once.
+    reserved = {profile.name.casefold() for profile in profiles}
+    exported: set[str] = set()
+
     for profile in profiles:
         if profile.transport == McpTransport.BUILTIN:
             warnings.append(
@@ -436,7 +440,20 @@ def export_mcp_config(profiles: list[McpServerProfile]) -> McpExportReport:
                 options[key] = getattr(profile, key)
         if options:
             entry["nebula"] = options
-        servers[profile.name] = entry
+        name, number = profile.name, 2
+        while name.casefold() in exported or (
+            name != profile.name and name.casefold() in reserved
+        ):
+            suffix = f"-{number}"
+            name = profile.name[: 200 - len(suffix)] + suffix
+            number += 1
+        if name != profile.name:
+            warnings.append(
+                f"{profile.name}: another exported server has this name, so this "
+                f"one was exported as {name}"
+            )
+        exported.add(name.casefold())
+        servers[name] = entry
     return McpExportReport(config={"mcpServers": servers}, warnings=warnings)
 
 
@@ -755,7 +772,10 @@ def _draft(
                 auth_mode = McpAuthMode.BEARER
                 continue
             # Nebula stores no literal headers, so every header is a credential.
-            header_refs[key] = secret_ref(f"header {key}", value, credential=True) or ""
+            # Edge whitespace is not part of a header's value; env values keep it.
+            header_refs[key] = (
+                secret_ref(f"header {key}", value.strip(), credential=True) or ""
+            )
         if header_refs and auth_mode == McpAuthMode.NONE:
             auth_mode = McpAuthMode.HEADERS
         fields["header_secret_refs"] = header_refs

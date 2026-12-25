@@ -339,3 +339,68 @@ async def test_checkpoint_http_preview_maps_checkpoint_errors_to_409(
 
 
 pytestmark = pytest.mark.anyio
+
+
+async def test_checkpoint_restore_keeps_modes_and_leaves_unchanged_files_alone(
+    tmp_path,
+):
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    script, key, kept = (workspace / name for name in ("run.sh", "key", "kept.sh"))
+    for path, mode in ((script, 0o755), (key, 0o600), (kept, 0o755)):
+        path.write_text(path.name, encoding="utf-8")
+        path.chmod(mode)
+    store = await _checkpoint_fixture(tmp_path, workspace)
+    service = NativeCheckpointService(store, lambda _: workspace)
+    checkpoint = await service.capture(
+        "session", label="Before", paths=["run.sh", "key", "kept.sh"]
+    )
+    copy = workspace / ".agents" / "checkpoints" / checkpoint.id / "key"
+    assert copy.stat().st_mode & 0o777 == 0o600
+    before = kept.stat()
+    script.unlink()
+    key.unlink()
+
+    assert {item.status for item in await service.restore(checkpoint.id)} == {
+        "unchanged"
+    }
+    assert script.stat().st_mode & 0o777 == 0o755
+    assert key.stat().st_mode & 0o777 == 0o600
+    after = kept.stat()
+    assert (after.st_ino, after.st_mode) == (before.st_ino, before.st_mode)
+
+    # A checkpoint from a release that recorded no mode still restores.
+    await store.update(
+        NativeCheckpoint,
+        checkpoint.id,
+        {
+            "files": [
+                {name: value for name, value in item.items() if name != "mode"}
+                for item in checkpoint.files
+            ]
+        },
+    )
+    script.unlink()
+    await service.restore(checkpoint.id)
+    assert script.read_text(encoding="utf-8") == "run.sh"
+    assert kept.stat().st_mode & 0o777 == 0o755
+
+
+async def test_checkpoint_through_a_symlinked_folder_restores_the_real_file(tmp_path):
+    workspace = tmp_path / "project"
+    (workspace / "real").mkdir(parents=True)
+    target = workspace / "real" / "a.txt"
+    target.write_text("original", encoding="utf-8")
+    (workspace / "link").symlink_to("real")
+    store = await _checkpoint_fixture(tmp_path, workspace)
+    service = NativeCheckpointService(store, lambda _: workspace)
+    checkpoint = await service.capture(
+        "session", label="Before", paths=["link/a.txt", "real/a.txt"]
+    )
+    assert [
+        (item.path, item.status) for item in await service.preview(checkpoint.id)
+    ] == [("real/a.txt", "unchanged")]
+    target.unlink()
+    await service.restore(checkpoint.id)
+    assert target.read_text(encoding="utf-8") == "original"
+    assert (workspace / "link").is_symlink()

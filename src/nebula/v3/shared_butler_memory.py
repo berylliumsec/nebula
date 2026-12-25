@@ -24,11 +24,10 @@ from .butler_memory import (
     MemoryNotFoundError,
     MemoryRow,
     MemoryScope,
-    UnsafeMemoryError,
     _list_limit,
     _search_bounds,
 )
-from .database import ButlerMemoryCursorRow, ButlerMemoryItemRow
+from .database import ButlerMemoryCursorRow, ButlerMemoryItemRow, EntityRow
 from .deployment_protocol import BUTLER_HOME_PROJECT, RESERVED_PROJECT_IDS
 from .domain import NebulaModel
 from .execution_scope import current_execution_lease
@@ -262,19 +261,13 @@ class SharedButlerMemory(ButlerMemoryService):
                         raise MemoryConflictError(
                             "Memory changed; refresh before editing"
                         )
-                    value = self._clean(
-                        content,
-                        global_lesson=row.scope == "global_lesson",
-                        project_name=row.source_project_id,
-                    )
-                    if (
-                        row.scope == "global_lesson"
-                        and row.source_ref
-                        and row.source_ref.casefold() in value.casefold()
-                    ):
-                        raise UnsafeMemoryError(
-                            "A global lesson must omit source identifiers"
+                    project = await session.scalar(
+                        select(EntityRow.payload["name"].as_string()).where(
+                            EntityRow.id == row.source_project_id,
+                            EntityRow.kind == "engagements",
                         )
+                    )
+                    value = self._clean_edit(_data(row), content, project or "")
                     row.content, row.content_hash = (
                         value,
                         hashlib.sha256(value.casefold().encode()).hexdigest(),

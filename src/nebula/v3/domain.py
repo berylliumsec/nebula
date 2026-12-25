@@ -14,7 +14,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, ClassVar, Literal
+from typing import Annotated, Any, ClassVar, Literal
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
@@ -23,6 +23,9 @@ from pydantic import (
     ConfigDict,
     Field,
     PrivateAttr,
+    SecretStr,
+    StringConstraints,
+    WrapValidator,
     field_validator,
     model_validator,
 )
@@ -623,6 +626,20 @@ class CorrelationStatus(StringEnum):
     NOT_AFFECTED = "not_affected"
 
 
+# ``NebulaModel`` trims every string. Text whose edge whitespace is data (a
+# password, a request body, source code) opts out field by field.
+ExactStr = Annotated[str, StringConstraints(strip_whitespace=False)]
+ExactSecret = Annotated[
+    SecretStr,
+    # StringConstraints does not apply to a SecretStr passed in as one.
+    WrapValidator(
+        lambda value, handler: (
+            SecretStr(value) if isinstance(value, str) else handler(value)
+        )
+    ),
+]
+
+
 class NebulaModel(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
@@ -1021,17 +1038,13 @@ def validate_work_schema(
     for kind in kinds:
         for bound in (kind.first_stage, kind.last_stage):
             if bound is not None and bound not in order:
-                raise ValueError(
-                    f"Work kind {kind.key} names unknown stage {bound}"
-                )
+                raise ValueError(f"Work kind {kind.key} names unknown stage {bound}")
         if (
             kind.first_stage is not None
             and kind.last_stage is not None
             and order[kind.first_stage] > order[kind.last_stage]
         ):
-            raise ValueError(
-                f"Work kind {kind.key} starts after its last stage"
-            )
+            raise ValueError(f"Work kind {kind.key} starts after its last stage")
         if kind.parent_kind is not None and kind.parent_kind not in by_key:
             raise ValueError(
                 f"Work kind {kind.key} names unknown parent kind {kind.parent_kind}"
@@ -1146,9 +1159,7 @@ class WorkUpdate(Entity):
     # existed; an older update leaves them empty.
     previous_stage: str | None = Field(default=None, pattern=WORK_STAGE_KEY_PATTERN)
     outcome: str | None = Field(default=None, pattern=WORK_STAGE_KEY_PATTERN)
-    previous_outcome: str | None = Field(
-        default=None, pattern=WORK_STAGE_KEY_PATTERN
-    )
+    previous_outcome: str | None = Field(default=None, pattern=WORK_STAGE_KEY_PATTERN)
     outcome_reason: str | None = Field(
         default=None, max_length=MAX_WORK_OUTCOME_REASON_LENGTH
     )
@@ -2143,8 +2154,8 @@ class BrowserRepeaterTab(Entity):
     protocol: Literal["http", "websocket"] = "http"
     method: str = Field(default="GET", pattern=r"^[A-Z][A-Z0-9_-]{0,31}$")
     url: str = Field(min_length=1, max_length=16_384)
-    headers: list[tuple[str, str]] = Field(default_factory=list, max_length=200)
-    body_template: str = Field(default="", max_length=65_536)
+    headers: list[tuple[str, ExactStr]] = Field(default_factory=list, max_length=200)
+    body_template: ExactStr = Field(default="", max_length=65_536)
     body_artifact_id: str | None = Field(default=None, max_length=200)
     source_exchange_id: str | None = Field(default=None, max_length=200)
     history_exchange_ids: list[str] = Field(default_factory=list, max_length=500)
@@ -4327,7 +4338,9 @@ class ReviewerRuntime(NebulaModel):
     backend: Literal["provider", "harness"]
     profile_id: str = Field(min_length=1, max_length=200)
     model: str = Field(min_length=1, max_length=500)
-    cyber_access_program: Literal["standard", "daybreakBlue", "daybreakRed"] | None = None
+    cyber_access_program: Literal["standard", "daybreakBlue", "daybreakRed"] | None = (
+        None
+    )
 
 
 class ReviewerRow(NebulaModel):
@@ -6154,7 +6167,8 @@ class CompanionRequest(NebulaModel):
     page_revision: str | None = Field(default=None, max_length=200)
     url: str | None = Field(default=None, max_length=16384)
     element_id: str | None = Field(default=None, max_length=200)
-    text: str = Field(default="", max_length=4000)
+    # Typed into the page as given.
+    text: ExactStr = Field(default="", max_length=4000)
     file_ref: str | None = Field(default=None, max_length=200)
     credential_ref: str | None = Field(default=None, max_length=200)
     x: float = Field(default=0, ge=0, le=10000)

@@ -25,7 +25,7 @@ import jedi  # type: ignore[import-untyped]
 from pydantic import Field, field_validator
 
 from .diagnostics import record_caught_exception
-from .domain import NebulaModel
+from .domain import ExactStr, NebulaModel
 
 
 MAX_DOCUMENT_BYTES = 1_048_576
@@ -80,7 +80,8 @@ async def run_analysis(function: Callable[..., Any], *arguments: Any) -> Any:
 class LanguageDocument(NebulaModel):
     path: str = Field(min_length=1, max_length=4096)
     language_id: str = Field(default="python", min_length=1, max_length=64)
-    source: str = Field(max_length=MAX_DOCUMENT_BYTES)
+    # Positions count from the start of the editor's exact text.
+    source: ExactStr = Field(max_length=MAX_DOCUMENT_BYTES)
     version: int = Field(default=0, ge=0, le=2_147_483_647, strict=True)
 
     @field_validator("path")

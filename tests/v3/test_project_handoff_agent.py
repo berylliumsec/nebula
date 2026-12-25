@@ -1,5 +1,6 @@
 """A source proves its safe boundary and the target verifies committed state."""
 
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -7,6 +8,7 @@ import pytest
 from sqlalchemy import insert, select
 
 from nebula.v3.database import (
+    DeploymentReceiptRow,
     ProjectHandoffRow,
     RuntimeResourceRow,
     ProviderTurnQueueRow,
@@ -14,7 +16,7 @@ from nebula.v3.database import (
 )
 from nebula.v3.deployments import checkpoint_digest
 from nebula.v3.deployment_protocol import ResourceSnapshot
-from nebula.v3.domain import Engagement, Observation, ChatTurn, utc_now
+from nebula.v3.domain import Engagement, Observation, ChatTurn, ToolCall, utc_now
 from nebula.v3.runtime_coordination import CoordinationConflict
 from nebula.v3.runtime_project_handoff import ProjectHandoffAgent, restored_checkpoint
 from tests.v3.test_project_handoff_admission import project as project
@@ -58,6 +60,7 @@ async def agent(project):
         mission_service=SimpleNamespace(_tasks={}, _scheduled_tasks={}),
         execution_service=SimpleNamespace(_tasks={}),
         report_render_service=SimpleNamespace(_tasks={}),
+        engagement_export_service=SimpleNamespace(_tasks={}),
         execution_ai_service=SimpleNamespace(_tasks={}),
         storage_integrations=SimpleNamespace(_dispatching={}),
     )
@@ -419,3 +422,50 @@ async def test_later_incarnation_records_blockers_over_earlier_inventory(
         project.lease.fencing_token,
         lease.fencing_token,
     }
+
+
+async def test_call_left_running_by_a_dead_worker_does_not_pin_the_project(
+    project, agent
+):
+    # Recovery settles the turn but leaves the ledger row running for good, so
+    # each later deployment waited out its grace and evicted this worker.
+    started = utc_now()
+
+    async def call(identity, turn_id, started_at):
+        await project.durable.create(
+            ToolCall(
+                id=identity,
+                engagement_id="one",
+                origin="chat",
+                chat_session_id="saved",
+                chat_turn_id=turn_id,
+                tool_name="run_command",
+                run_id=turn_id,
+                risk_class="local_read",
+                status="running",
+                started_at=started_at,
+            )
+        )
+
+    await call("dead-call", "recovered-turn", started)
+    assert await agent.tick() == "finishing"
+    async with project.coordinator.database.session() as session:
+        session.add(
+            DeploymentReceiptRow(
+                id="orphan-recovery:synthetic",
+                action="project.orphans_reconciled",
+                result={
+                    "project_id": "one",
+                    "interrupted_turn_ids": ["recovered-turn"],
+                },
+                occurred_at_ms=int(started.timestamp() * 1000) + 1000,
+            )
+        )
+    assert await agent.tick() == "transferable"
+    # The recovered turn's own later call, and another turn's, still pin.
+    await call("live-call", "recovered-turn", started + timedelta(minutes=1))
+    await call("other-call", "other-turn", started)
+    assert await agent.tick() == "finishing"
+    blockers = " ".join((await row(project)).blockers)
+    assert "live-call" in blockers and "other-call" in blockers
+    assert "dead-call" not in blockers

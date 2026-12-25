@@ -392,7 +392,9 @@ stored in the credential vault are written as `${NAME}` placeholders and listed
 as warnings: set those environment variables on the host where the file is
 imported. When two servers keep different secrets under the same name, the
 second placeholder starts with its server's name, for example
-`${GITHUB_PERSONAL_GITHUB_TOKEN}`.
+`${GITHUB_PERSONAL_GITHUB_TOKEN}`. When two servers share a name (upper and
+lower case count as the same), the later one is written with a number, for
+example `scanner-2`, and listed as a warning.
 
 ## API
 

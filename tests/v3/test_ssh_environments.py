@@ -841,3 +841,27 @@ async def test_harness_retry_keeps_the_host_choice(harness_chat, chosen):
     assert chat.metadata["core_tool_selection"]["ssh_environment_ids"] == (
         [one] if chosen else None
     )
+
+
+async def test_discovery_resolves_hosts_off_the_event_loop(service, monkeypatch):
+    monkeypatch.setattr(ssh_environments, "ssh_binary", lambda: "/usr/bin/ssh")
+    loop = asyncio.get_running_loop()
+
+    def resolve(alias, path):
+        # Only works while the loop is free to serve other requests; on the
+        # loop's own thread this wait could never finish.
+        asyncio.run_coroutine_threadsafe(
+            service.save(alias, SshEnvironmentSettings(enabled=True)), loop
+        ).result(timeout=5)
+        if alias == "gpulab":
+            raise ValueError("synthetic resolve failure")
+        return parse_resolved_config(alias, "hostname 192.0.2.1\nport 22\n")
+
+    monkeypatch.setattr(ssh_environments, "resolve_host", resolve)
+
+    labmac, gpulab = (await service.discover()).hosts
+    assert labmac.resolved.hostname == "192.0.2.1" and labmac.resolve_error is None
+    assert gpulab.resolved is None
+    assert gpulab.resolve_error == "synthetic resolve failure"
+    # A setting saved while the hosts resolved is in the answer.
+    assert labmac.environment.enabled and gpulab.environment.enabled

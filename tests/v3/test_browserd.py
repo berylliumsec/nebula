@@ -5,6 +5,8 @@ from tests.v3.async_test_support import (
 import asyncio
 import hashlib
 import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from tests.v3.async_test_support import AsyncTestClient as TestClient
 import pytest
@@ -15,6 +17,7 @@ from nebula.v3.browserd import (
     BrowserdIdentityReceipt,
     BrowserdLifecycleReceipt,
     BrowserdManager,
+    BrowserdSecurityRequest,
     BrowserdSettings,
     create_browserd_app,
 )
@@ -522,3 +525,49 @@ async def test_action_for_an_unknown_tab_never_uses_another_page(tmp_path):
     assert (await manager.ensure_identity("identity-1")).tab_ids == [known]
     page = await manager._page(action().model_copy(update={"tab_id": known}))
     assert page is playwright.chromium.contexts[0].pages[0]
+
+
+async def test_security_request_sends_exact_bytes_and_refuses_header_line_breaks(
+    tmp_path,
+):
+    sent = {}
+
+    async def fetch(url, **options):
+        sent.update(options)
+        return SimpleNamespace(
+            url=url,
+            status=200,
+            headers={},
+            body=AsyncMock(return_value=b""),
+            dispose=AsyncMock(),
+        )
+
+    manager = BrowserdManager(
+        BrowserdSettings(
+            token="synthetic-token",
+            profile_root=tmp_path / "profiles",
+            policy_proxy_url="http://127.0.0.1:9",
+            runtime_root=tmp_path / "runtime",
+            headless=True,
+            security_headless=True,
+        )
+    )
+    manager.ensure_identity = AsyncMock()
+    manager._contexts["identity"] = SimpleNamespace(
+        request=SimpleNamespace(fetch=fetch)
+    )
+
+    def request(value):
+        return BrowserdSecurityRequest(
+            identity_id="identity",
+            method="POST",
+            url="https://app.example.test/",
+            headers={"X-Probe": value},
+            body=" value\r\n",
+        )
+
+    await manager.security_request(request(" padded "))
+    assert sent["data"] == b" value\r\n"
+    assert sent["headers"] == {"X-Probe": " padded "}
+    with pytest.raises(ValueError, match="headers are invalid"):
+        await manager.security_request(request("value\r\n"))

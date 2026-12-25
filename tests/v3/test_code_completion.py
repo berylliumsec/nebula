@@ -15,6 +15,8 @@ from typing import Any
 import jedi
 from tests.v3.async_test_support import AsyncTestClient as TestClient
 
+from nebula.v3.execution_kernel import CodeCompletionRequest, NotebookCellRequest
+from nebula.v3.integration_settings import VpnProfileCreateRequest
 from nebula.v3 import api, code_completion, language_server
 from nebula.v3.api import create_app
 from nebula.v3.code_completion import complete
@@ -97,3 +99,17 @@ async def test_code_completions_route_is_bounded_by_the_analysis_timeout(
 
 
 pytestmark = pytest.mark.anyio
+
+
+def test_editor_text_and_vpn_passwords_are_not_trimmed() -> None:
+    # ``offset`` and the notebook's source hash count every character.
+    source = "\nimport os\nos.\n"
+    completion = CodeCompletionRequest(
+        engagement_id="project", path="a.py", source=source, offset=14
+    )
+    assert completion.source == source
+    assert NotebookCellRequest(path="a.ipynb", source=source).source == source
+    profile = VpnProfileCreateRequest(
+        name=" Lab ", filename="lab.ovpn", config="client", password=" pass "
+    )
+    assert (profile.name, profile.password) == ("Lab", " pass ")

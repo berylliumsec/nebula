@@ -692,3 +692,26 @@ async def test_credential_status_endpoints_run_off_the_event_loop(tmp_path):
 
 
 pytestmark = pytest.mark.anyio
+
+
+async def test_pasted_api_key_is_stored_without_its_trailing_newline(tmp_path):
+    credentials = CredentialStore(MemoryKeyring())
+    client = TestClient(
+        create_app(
+            NebulaStore(tmp_path / "keys.db"),
+            auth_token="test-token",
+            credential_store=credentials,
+        )
+    )
+    auth = {"Authorization": "Bearer test-token"}
+    async with client:
+        created = await client.post(
+            "/api/v1/credentials", headers=auth, json={"secret": " synthetic-key\n"}
+        )
+        blank = await client.post(
+            "/api/v1/credentials", headers=auth, json={"secret": " \n"}
+        )
+    assert blank.status_code == 422
+    reference = created.json()["reference"]
+    # A newline in an Authorization header fails every request to the provider.
+    assert credentials.resolve(reference).get_secret_value() == "synthetic-key"

@@ -1075,3 +1075,35 @@ async def test_server_names_match_case_insensitively(tmp_path):
 
 
 pytestmark = pytest.mark.anyio
+
+
+async def test_export_keeps_servers_that_share_a_name(tmp_path):
+    def server(name, host):
+        return McpServerProfile(
+            name=name,
+            transport=McpTransport.STREAMABLE_HTTP,
+            url=f"https://{host}.example.test/mcp",
+        )
+
+    exported = export_mcp_config(
+        [
+            server("scanner", "a"),
+            server("Scanner", "b"),
+            server("scanner-2", "c"),
+        ]
+    )
+    assert {
+        name: entry["url"] for name, entry in exported.config["mcpServers"].items()
+    } == {
+        "scanner": "https://a.example.test/mcp",
+        "Scanner-3": "https://b.example.test/mcp",
+        "scanner-2": "https://c.example.test/mcp",
+    }
+    assert len(exported.warnings) == 1 and "Scanner-3" in exported.warnings[0]
+    report = await _import(
+        NebulaStore(tmp_path / "target.db"),
+        CredentialStore(UntrustedKeyring()),
+        exported.config,
+        dry_run=False,
+    )
+    assert (report.created, report.invalid) == (3, 0)

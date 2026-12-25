@@ -17,7 +17,7 @@ import json
 import os
 import re
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import RLock
@@ -191,7 +191,11 @@ class ButlerMemoryService:
         *,
         index_path: str | Path | None = None,
         embedding_index: Any | None = None,
+        project_name: Callable[[str], Awaitable[str]] | None = None,
     ) -> None:
+        # Names a memory's source project, so an edit is held to the same
+        # rule as the save that knew the name.
+        self._project_name = project_name
         self.path = Path(path).expanduser().resolve()
         self.index_path = (
             Path(index_path or self.path.with_suffix(".chroma")).expanduser().resolve()
@@ -1115,11 +1119,20 @@ class ButlerMemoryService:
                 )
             ).fetchall()
 
-    async def list(self, engagement_id: str, *, limit: int = 100) -> ButlerMemoryList:
+    async def list(
+        self,
+        engagement_id: str,
+        *,
+        limit: int = 100,
+        scope: MemoryScope | None = None,
+    ) -> ButlerMemoryList:
+        """The newest visible memories; ``scope`` filters before ``limit``."""
+
         _list_limit(limit)
-        return self._listed(
-            await self._authorized_rows(engagement_id), engagement_id, limit
-        )
+        rows = await self._authorized_rows(engagement_id)
+        if scope is not None:
+            rows = [row for row in rows if row["scope"] == scope]
+        return self._listed(rows, engagement_id, limit)
 
     def _listed(
         self, rows: Sequence[MemoryRow], engagement_id: str, limit: int
@@ -1265,11 +1278,9 @@ class ButlerMemoryService:
         references from a different project are redacted by ``_public``.
         """
 
-        preferences = [
-            item
-            for item in (await self.list(engagement_id, limit=40)).items
-            if item.scope == "global_preference"
-        ][:3]
+        preferences = (
+            await self.list(engagement_id, limit=3, scope="global_preference")
+        ).items
         relevant = (
             await self.search(engagement_id, query[:500] or "project", limit=6)
         ).items
@@ -1295,10 +1306,38 @@ class ButlerMemoryService:
             + json.dumps(entries, ensure_ascii=False)
         )
 
+    async def _source_project_name(self, item_id: str) -> str:
+        if self._project_name is None:
+            return ""
+        async with self._connect() as connection:
+            row = await (
+                await connection.execute(
+                    "SELECT source_project_id FROM butler_memories WHERE id=?",
+                    (item_id,),
+                )
+            ).fetchone()
+        return await self._project_name(row["source_project_id"]) if row else ""
+
+    @classmethod
+    def _clean_edit(cls, row: MemoryRow, content: str, project_name: str) -> str:
+        """Edited content under the rules a save of the same scope follows."""
+
+        global_lesson = row["scope"] == "global_lesson"
+        value = cls._clean(
+            content, global_lesson=global_lesson, project_name=project_name
+        )
+        if global_lesson and any(
+            identifier and identifier.casefold() in value.casefold()
+            for identifier in (row["source_project_id"], row["source_ref"])
+        ):
+            raise UnsafeMemoryError("A global lesson must omit source identifiers")
+        return value
+
     async def update(
         self, engagement_id: str, item_id: str, content: str, *, expected_revision: int
     ) -> ButlerMemoryItem:
         (await self._ensure_ready())
+        project_name = await self._source_project_name(item_id)
         async with self._lock, self._connect() as connection:
             (await connection.execute("BEGIN IMMEDIATE"))
             row = await (
@@ -1310,17 +1349,7 @@ class ButlerMemoryService:
                 raise MemoryNotFoundError("Memory is not available in this project")
             if row["revision"] != expected_revision:
                 raise MemoryConflictError("Memory changed; refresh before editing")
-            value = self._clean(
-                content,
-                global_lesson=row["scope"] == "global_lesson",
-                project_name=row["source_project_id"],
-            )
-            if (
-                row["scope"] == "global_lesson"
-                and row["source_ref"]
-                and row["source_ref"].casefold() in value.casefold()
-            ):
-                raise UnsafeMemoryError("A global lesson must omit source identifiers")
+            value = self._clean_edit(row, content, project_name)
             digest = hashlib.sha256(value.casefold().encode()).hexdigest()
             try:
                 (

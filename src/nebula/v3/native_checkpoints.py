@@ -109,14 +109,16 @@ def _current_state(
     return "regular"
 
 
-def _restore_file(workspace: Path, relative: str, payload: bytes) -> None:
+def _restore_file(
+    workspace: Path, relative: str, payload: bytes, mode: int | None
+) -> None:
     """Write checkpoint bytes to ``relative`` without following any symlink.
 
     Directories are opened component by component with ``O_NOFOLLOW``
     (recreating the ones the workspace lost since capture), the bytes land in
     a private temporary file beside the destination, and ``os.replace`` swaps
     it in, so a link that raced in after the preview is replaced rather than
-    written through.
+    written through. ``mode`` is ``None`` for a checkpoint that recorded none.
     """
 
     parts = _checkpoint_parts(relative)
@@ -140,11 +142,13 @@ def _restore_file(workspace: Path, relative: str, payload: bytes) -> None:
         descriptor = os.open(
             temporary,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW,
-            0o666,
+            0o666 if mode is None else 0o600,
             dir_fd=directory,
         )
         try:
             with os.fdopen(descriptor, "wb") as stream:
+                if mode is not None:
+                    os.fchmod(stream.fileno(), mode)
                 stream.write(payload)
                 stream.flush()
                 os.fsync(stream.fileno())
@@ -166,18 +170,23 @@ def _restore_file(workspace: Path, relative: str, payload: bytes) -> None:
 
 
 def _copy_bounded(source: Path, destination: Path) -> dict[str, Any]:
-    size = source.stat().st_size
+    info = source.stat()
+    size, mode = info.st_size, stat.S_IMODE(info.st_mode) & 0o777
     if size > MAX_CHECKPOINT_FILE_BYTES:
         raise NativeCheckpointError(
             f"{source.name} exceeds {MAX_CHECKPOINT_FILE_BYTES} bytes"
         )
     data = source.read_bytes()
     destination.parent.mkdir(parents=True, exist_ok=True)
+    # The copy is never more readable than the file it came from.
+    destination.touch(mode=0o600)
     destination.write_bytes(data)
+    destination.chmod(mode | 0o600)
     return {
         "path": str(source),
         "sha256": hashlib.sha256(data).hexdigest(),
         "size": len(data),
+        "mode": mode,
     }
 
 
@@ -228,14 +237,16 @@ class NativeCheckpointService:
         # into a staging directory that only becomes the checkpoint once all
         # files are in place. A rejected entry therefore never leaves a
         # partial copy behind in the workspace.
-        sources: list[tuple[str, Path]] = []
-        for relative in unique:
-            source = _safe_file(workspace, relative)
+        # A path through a symlinked folder is recorded as the real file it
+        # names, because a restore never follows links.
+        sources: dict[str, Path] = {}
+        for selected in unique:
+            source = _safe_file(workspace, selected)
             if source.stat().st_size > MAX_CHECKPOINT_FILE_BYTES:
                 raise NativeCheckpointError(
                     f"{source.name} exceeds {MAX_CHECKPOINT_FILE_BYTES} bytes"
                 )
-            sources.append((relative, source))
+            sources[str(source.relative_to(workspace))] = source
         checkpoint_id = str(uuid4())
         checkpoint_root = workspace / CHECKPOINT_ROOT
         checkpoint_root.mkdir(parents=True, exist_ok=True)
@@ -243,7 +254,7 @@ class NativeCheckpointService:
         staging.mkdir()
         stored: list[dict[str, Any]] = []
         try:
-            for relative, source in sources:
+            for relative, source in sources.items():
                 copied = _copy_bounded(source, staging / Path(relative))
                 copied["path"] = relative
                 stored.append(copied)
@@ -314,8 +325,13 @@ class NativeCheckpointService:
         workspace = Path(
             (await resolve_workspace(self.workspace_resolver, checkpoint.engagement_id))
         ).resolve()
+        # An unchanged file already holds the captured bytes: rewriting it would
+        # only replace its mode, timestamps and hard links.
+        missing = {item.path for item in preview if item.status == "missing"}
         for item in checkpoint.files:
             relative = str(item["path"])
+            if relative not in missing:
+                continue
             captured = workspace / CHECKPOINT_ROOT / checkpoint.id / Path(relative)
-            _restore_file(workspace, relative, captured.read_bytes())
+            _restore_file(workspace, relative, captured.read_bytes(), item.get("mode"))
         return await self.preview(checkpoint_id)

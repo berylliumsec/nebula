@@ -441,3 +441,31 @@ def test_butler_cannot_write_saved_passwords_through_the_settings_api():
     ):
         assert _browser_owned_destination(method, path) == "saved-credentials"
     assert _browser_owned_destination("GET", "/api/v1/saved-credentials") is None
+
+
+async def test_saved_password_keeps_its_edge_whitespace(tmp_path):
+    store, credentials = NebulaStore(tmp_path / "saved.db"), _credentials(tmp_path)
+    service = SavedCredentialService(store, credentials)
+    client = TestClient(
+        create_app(store, auth_token="test-token", credential_store=credentials)
+    )
+    auth = {"Authorization": "Bearer test-token"}
+    async with client:
+        for method, path, extra, password in (
+            ("post", "", {"name": "mac"}, " synthetic pass "),
+            ("patch", "/mac", {}, "\tsynthetic next\n"),
+        ):
+            saved = await getattr(client, method)(
+                f"/api/v1/saved-credentials{path}",
+                headers=auth,
+                json={**extra, "secret": password},
+            )
+            assert saved.status_code < 300, saved.text
+            assert await service.resolve(["mac"]) == {"mac": password}
+        blank = await client.patch(
+            "/api/v1/saved-credentials/mac", headers=auth, json={"secret": "  \n"}
+        )
+        assert blank.status_code == 422
+    # A tool that echoes the password trimmed still never shows it.
+    echoed = {"text": "typed synthetic pass", "again": " synthetic pass "}
+    assert "synthetic" not in json.dumps(scrub(echoed, {"mac": " synthetic pass "}))

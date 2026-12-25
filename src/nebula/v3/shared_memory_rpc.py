@@ -14,6 +14,7 @@ from .butler_memory import (
     ButlerMemoryService,
     MemoryConflictError,
     MemoryNotFoundError,
+    MemoryScope,
     UnsafeMemoryError,
 )
 from .deployment_protocol import BUTLER_HOME_PROJECT, RESERVED_PROJECT_IDS
@@ -37,6 +38,7 @@ class MemoryListArguments(NebulaModel):
     # Butler's home worker reads the memories of the project a Butler session
     # is about; the host honours it only for the home lease and only to read.
     target_project: str | None = Field(default=None, min_length=1, max_length=200)
+    scope: MemoryScope | None = None
 
 
 class MemorySearchArguments(NebulaModel):
@@ -95,7 +97,9 @@ def register_shared_memory(
                     # SharedButlerMemory refuses another project's rows unless
                     # this is Butler's home lease reading them.
                     value = await memory.list(
-                        body.target_project or lease.project_id, limit=body.limit
+                        body.target_project or lease.project_id,
+                        limit=body.limit,
+                        scope=body.scope,
                     )
                 elif action == "search":
                     body = MemorySearchArguments.model_validate(arguments)
@@ -229,10 +233,25 @@ class RemoteButlerMemory(ButlerMemoryService):
         )
         return ButlerMemoryItem.model_validate(value)
 
-    async def list(self, engagement_id: str, *, limit=100) -> ButlerMemoryList:
-        return ButlerMemoryList.model_validate(
-            await self._call(engagement_id, "list", {"limit": limit}, read=True)
-        )
+    async def list(
+        self, engagement_id: str, *, limit=100, scope: MemoryScope | None = None
+    ) -> ButlerMemoryList:
+        if scope is None:
+            return ButlerMemoryList.model_validate(
+                await self._call(engagement_id, "list", {"limit": limit}, read=True)
+            )
+        try:
+            return ButlerMemoryList.model_validate(
+                await self._call(
+                    engagement_id, "list", {"limit": limit, "scope": scope}, read=True
+                )
+            )
+        except ValueError:
+            # diagnostic-expected: during a deployment or rollback the host can
+            # be a release that refuses ``scope``; filter its largest page.
+            page = await self.list(engagement_id, limit=200)
+            items = [item for item in page.items if item.scope == scope]
+            return page.model_copy(update={"items": items[:limit]})
 
     async def search(
         self, engagement_id: str, query: str, *, limit=20

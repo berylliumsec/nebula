@@ -5,6 +5,7 @@ from tests.v3.async_test_support import (
 )
 import asyncio
 import base64
+import hashlib
 from datetime import timedelta
 
 from tests.v3.async_test_support import AsyncTestClient as TestClient
@@ -808,3 +809,43 @@ async def test_failed_reload_keeps_what_the_site_map_knew(tmp_path):
     [node] = await store.list_entities(BrowserSiteNode, engagement_id=project.id)
     assert (node.status_code, node.content_type) == (200, "application/json")
     assert node.last_exchange_id == failed.json()["id"]
+
+
+async def test_request_and_decoder_text_keeps_its_edge_whitespace(tmp_path):
+    store, client, project, identity, session = await _setup(tmp_path)
+    body = "\r\n--b\r\n\r\nvalue\r\n--b--\r\n"
+    created = await client.post(
+        f"/api/v1/engagements/{project.id}/browser-repeater-tabs",
+        headers=_auth(),
+        json={
+            "session_id": session["id"],
+            "identity_id": identity["id"],
+            "method": "POST",
+            "url": "https://app.example.test/upload",
+            "headers": [["X-Probe", " padded "]],
+            "body_template": body,
+        },
+    )
+    assert created.status_code == 201, created.text
+    saved = await store.get(BrowserRepeaterTab, created.json()["id"])
+    assert saved.body_template == body
+    assert saved.headers == [("X-Probe", " padded ")]
+
+    async def decode(operation, value):
+        answer = await client.post(
+            "/api/v1/browser-utilities/decode",
+            headers=_auth(),
+            json={"operation": operation, "value": value},
+        )
+        assert answer.status_code == 200, answer.text
+        return answer.json()["result"]
+
+    assert await decode("sha256", "a\n") == hashlib.sha256(b"a\n").hexdigest()
+    # Whitespace around pasted base64 is not data.
+    assert await decode("base64_decode", " bmVidWxh\n") == "nebula"
+    compared = await client.post(
+        "/api/v1/browser-utilities/compare",
+        headers=_auth(),
+        json={"mode": "text", "left": "same", "right": "same\n"},
+    )
+    assert compared.json()["equal"] is False

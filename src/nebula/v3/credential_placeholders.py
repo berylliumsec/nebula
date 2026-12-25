@@ -60,6 +60,24 @@ def substitute(value: Any, secrets: Mapping[str, str], *, _depth: int = 0) -> An
     return value
 
 
+def _scrub_pairs(secrets: Mapping[str, str]) -> list[tuple[str, str]]:
+    """Each value and its trimmed form, longest first.
+
+    A tool can echo a password without the edge whitespace it was saved with.
+    """
+
+    return sorted(
+        {
+            (form, placeholder(name))
+            for name, secret in secrets.items()
+            for form in (secret, secret.strip())
+            if form
+        },
+        key=lambda pair: (len(pair[0]), pair),
+        reverse=True,
+    )
+
+
 def scrub(value: Any, secrets: Mapping[str, str], *, _depth: int = 0) -> Any:
     """Return a copy of ``value`` with every secret value put back as a placeholder.
 
@@ -67,11 +85,7 @@ def scrub(value: Any, secrets: Mapping[str, str], *, _depth: int = 0) -> Any:
     not left partly visible.
     """
 
-    pairs = sorted(
-        ((secret, placeholder(name)) for name, secret in secrets.items() if secret),
-        key=lambda pair: len(pair[0]),
-        reverse=True,
-    )
+    pairs = _scrub_pairs(secrets)
     if not pairs:
         return value
     return _scrub(value, pairs, _depth)
@@ -99,17 +113,8 @@ def _scrub(value: Any, pairs: list[tuple[str, str]], depth: int) -> Any:
 def scrub_bytes(value: bytes, secrets: Mapping[str, str]) -> bytes:
     """Captured process output with every secret put back as a placeholder."""
 
-    pairs = sorted(
-        (
-            (secret.encode("utf-8"), placeholder(name).encode("utf-8"))
-            for name, secret in secrets.items()
-            if secret
-        ),
-        key=lambda pair: len(pair[0]),
-        reverse=True,
-    )
-    for secret, marker in pairs:
-        value = value.replace(secret, marker)
+    for secret, marker in _scrub_pairs(secrets):
+        value = value.replace(secret.encode("utf-8"), marker.encode("utf-8"))
     return value
 
 
