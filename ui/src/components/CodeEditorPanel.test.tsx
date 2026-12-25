@@ -237,7 +237,7 @@ describe("CodeEditorPanel", () => {
     expect(args[4]).toBeUndefined();
     expect(args[5]).toMatch(/^[a-f0-9]{64}$/);
     expect(await (args[2] as Blob).text()).toBe("print('saved')");
-    expect(await screen.findByText("Saved /workspace/tool.py. Use it from Terminal when you're ready.")).toBeVisible();
+    expect(await screen.findByText("Saved to workspace")).toBeVisible();
   });
 
   it("preserves a UTF-8 byte order mark when saving an edited file", async () => {
@@ -592,7 +592,7 @@ describe("CodeEditorPanel", () => {
       downloadWorkspaceFile: vi.fn().mockResolvedValue(new Blob([new Uint8Array([65, 0, 66])])),
     });
     await user.click(await screen.findByRole("treeitem", { name: /tool\.py/ }));
-    expect(await screen.findByText("This file appears to be binary and cannot be edited as text.")).toBeVisible();
+    expect(await screen.findByText(/^This file is binary, uses an unsupported encoding/)).toBeVisible();
     expect(screen.queryByRole("textbox", { name: "Code editor" })).not.toBeInTheDocument();
   });
 
