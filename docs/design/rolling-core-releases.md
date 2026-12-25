@@ -141,6 +141,7 @@ Three cases still need an operator decision:
 | Mission | Running mission pins; a sleeping schedule is re-armed on the target | Resumes from checkpoint; schedules re-armed |
 | Approval awaiting operator | Transfers; unconfirmed delivery pins | Provider approvals survive; harness approvals are lost |
 | Background-command callback | Pins until the result arrives | Settles as `missing_callback`, effect unknown |
+| Provider tool call a dead worker left `running` | Does not pin once `project.orphans_reconciled` names its turn; its ledger row stays `running` | Outcome recorded as unknown, never repeated |
 | Schedule | Transfers; due occurrences fire once | Fires once after restart |
 | Provider subagent | Child links restore | Restored if the child turn is recoverable |
 

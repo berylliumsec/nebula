@@ -117,25 +117,29 @@ class SshEnvironmentService:
     async def discover(self, *, resolve: bool = True) -> SshEnvironmentDiscovery:
         """List config hosts with saved settings; ``resolve`` adds ``ssh -G`` facts."""
 
-        scan = ssh.discover_hosts(self.config_path)
+        scan = await asyncio.to_thread(ssh.discover_hosts, self.config_path)
         available = ssh.ssh_binary() is not None
+        facts: dict[str, SshEnvironmentResolved] = {}
+        failures: dict[str, str] = {}
+        for entry in scan.hosts if available and resolve else ():
+            try:
+                # Runs ``ssh -G``, which can take seconds a host.
+                host = await asyncio.to_thread(
+                    ssh.resolve_host, entry.alias, self.config_path
+                )
+                facts[entry.alias] = SshEnvironmentResolved(
+                    hostname=host.hostname,
+                    user=host.user,
+                    port=host.port,
+                    identity_files=list(host.identity_files),
+                    options=host.options,
+                )
+            except Exception as exc:  # diagnostic-expected: shown on the host row
+                failures[entry.alias] = str(exc)[:500] or type(exc).__name__
+        # Read last: a setting saved while the hosts resolved must show.
         saved = {item.alias: item for item in (await self.saved())}
         hosts: list[SshEnvironmentHost] = []
         for entry in scan.hosts:
-            resolved: SshEnvironmentResolved | None = None
-            resolve_error: str | None = None
-            if available and resolve:
-                try:
-                    facts = ssh.resolve_host(entry.alias, self.config_path)
-                    resolved = SshEnvironmentResolved(
-                        hostname=facts.hostname,
-                        user=facts.user,
-                        port=facts.port,
-                        identity_files=list(facts.identity_files),
-                        options=facts.options,
-                    )
-                except Exception as exc:  # diagnostic-expected: shown on the host row
-                    resolve_error = str(exc)[:500] or type(exc).__name__
             hosts.append(
                 SshEnvironmentHost(
                     alias=entry.alias,
@@ -143,8 +147,8 @@ class SshEnvironmentService:
                     comment=entry.comment,
                     source=entry.source,
                     line=entry.line,
-                    resolved=resolved,
-                    resolve_error=resolve_error,
+                    resolved=facts.get(entry.alias),
+                    resolve_error=failures.get(entry.alias),
                     environment=saved.pop(entry.alias, None),
                 )
             )

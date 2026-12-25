@@ -19,6 +19,7 @@ from sqlalchemy import func, select
 from .credentials import CredentialStatus
 from .database import EntityRow
 from .domain import (
+    ExactStr,
     NebulaModel,
     ScopePolicy,
     ToolSuggestionTest,
@@ -76,7 +77,7 @@ class VpnProfileCreateRequest(NebulaModel):
     filename: str = Field(min_length=1, max_length=255, pattern=r"^[^/\\]+\.ovpn$")
     config: str = Field(min_length=1, max_length=15_000)
     username: str | None = Field(default=None, max_length=512)
-    password: str | None = Field(default=None, max_length=4_096)
+    password: ExactStr | None = Field(default=None, max_length=4_096)
     persistence: Literal["vault", "session"] = "vault"
 
 

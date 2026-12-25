@@ -419,6 +419,7 @@ from .domain import (
     LibraryItem,
     McpServerProfile,
     MissionGrant,
+    ExactStr,
     NebulaModel,
     OperationEvent,
     OperatorProfile,
@@ -1083,7 +1084,8 @@ class EventAppendRequest(NebulaModel):
 class CodeCompletionRequest(NebulaModel):
     engagement_id: str = Field(min_length=1, max_length=200)
     path: str = Field(min_length=1, max_length=4096)
-    source: str = Field(max_length=1_048_576)
+    # ``offset`` counts from the start of the editor's exact text.
+    source: ExactStr = Field(max_length=1_048_576)
     offset: int = Field(ge=0, le=1_048_576)
 
 
@@ -1098,7 +1100,7 @@ class NotebookCreateRequest(NebulaModel):
 class NotebookCellRequest(NebulaModel):
     path: str = Field(min_length=1, max_length=4096)
     cell_id: str | None = Field(default=None, max_length=200)
-    source: str = Field(max_length=1_000_000)
+    source: ExactStr = Field(max_length=1_000_000)
     cell_type: Literal["code", "markdown"] = "code"
     expected_revision: str | None = None
     expected_source_hash: str | None = None
@@ -2167,10 +2169,19 @@ def create_execution_kernel(
             if core_db and core_db != ":memory:"
             else Path(tempfile.mkdtemp(prefix="nebula-butler-memory-"))
         )
+
+        async def memory_project_name(project_id: str) -> str:
+            try:
+                return (await store.get(Engagement, project_id)).name
+            except NotFoundError:
+                # diagnostic-expected: the lesson outlived its source project.
+                return ""
+
         butler_memory_service = ButlerMemoryService(
             memory_root / "butler-memory.sqlite3",
             index_path=memory_root / "butler-memory-index",
             embedding_index=knowledge_index,
+            project_name=memory_project_name,
         )
     if tool_platform is not None:
         harness_runtime.bind_tool_platform(tool_platform)
@@ -11111,7 +11122,7 @@ def create_execution_kernel(
         request: CredentialCreateRequest,
     ) -> CredentialStatus:
         try:
-            return await asyncio.to_thread(credentials.create, request)
+            return await asyncio.to_thread(credentials.create, request.trimmed())
         except CredentialUnavailableError as exc:
             record_caught_exception(
                 "api",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 import hashlib
 from itertools import groupby
 import json
@@ -10,6 +11,7 @@ import json
 from sqlalchemy import Integer, String, literal, or_, select, union_all
 
 from .database import (
+    DeploymentReceiptRow,
     EntityRow,
     MemoryJobRow,
     ProjectHandoffRow,
@@ -171,6 +173,53 @@ async def project_sql_checkpoint(session, project_id):
         "queue_count": counts[1],
         "sql_sha256": digest.hexdigest(),
     }
+
+
+async def _calls_of_dead_owners(session, project_id) -> list[str]:
+    """Running provider-chat calls whose execution process is proven gone.
+
+    Restart recovery gives the turn an outcome-unknown result and leaves the
+    call's ledger row ``running`` for good, so the row alone would pin every
+    later owner. The orphan receipt is written only for an exact process that
+    no longer exists; a call that started before the receipt naming its turn
+    ran there. Its detached commands and compute jobs pin by their own rows.
+    """
+    calls = (
+        await session.execute(
+            select(
+                EntityRow.id,
+                EntityRow.payload["chat_turn_id"].as_string().label("turn_id"),
+                EntityRow.payload["started_at"].as_string().label("started_at"),
+            ).where(
+                EntityRow.engagement_id == project_id,
+                EntityRow.kind == "tool_calls",
+                EntityRow.payload["status"].as_string() == "running",
+                EntityRow.payload["origin"].as_string() == "chat",
+                EntityRow.payload["metadata"]["harness_turn_id"].as_string().is_(None),
+            )
+        )
+    ).all()
+    if not calls:
+        return []
+    ended: dict[str, int] = {}
+    for receipt in await session.execute(
+        select(
+            DeploymentReceiptRow.result["interrupted_turn_ids"],
+            DeploymentReceiptRow.occurred_at_ms,
+        ).where(
+            DeploymentReceiptRow.action == "project.orphans_reconciled",
+            DeploymentReceiptRow.result["project_id"].as_string() == project_id,
+        )
+    ):
+        for turn_id in receipt[0] or ():
+            ended[turn_id] = max(ended.get(turn_id, 0), receipt[1])
+    return [
+        call.id
+        for call in calls
+        if call.started_at
+        and datetime.fromisoformat(call.started_at).timestamp() * 1000
+        < ended.get(call.turn_id, 0)
+    ]
 
 
 async def snapshot_project_checkpoint(coordinator, project_id, *, lease=None):
@@ -409,6 +458,7 @@ class ProjectHandoffAgent:
             inventory_generation = await read_checkpoint_generation(
                 session, self.lease.project_id
             )
+            settled_calls = await _calls_of_dead_owners(session, self.lease.project_id)
             rows = await session.execute(
                 select(
                     EntityRow.id,
@@ -418,6 +468,7 @@ class ProjectHandoffAgent:
                 )
                 .where(
                     EntityRow.engagement_id == self.lease.project_id,
+                    EntityRow.id.not_in(settled_calls),
                     or_(
                         (
                             EntityRow.kind.in_(("chat_turns", "chat_goals"))

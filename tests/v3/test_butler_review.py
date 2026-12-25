@@ -67,8 +67,8 @@ from tests.v3.test_chat import FakeProvider
 
 async def test_completed_turn_has_precedent_query_before_semantic_review():
     class Memory:
-        async def list(self, project_id, *, limit):
-            assert project_id == "project" and limit == 40
+        async def list(self, project_id, *, limit, scope):
+            assert (project_id, limit, scope) == ("project", 2, "global_preference")
             return SimpleNamespace(items=[])
 
         async def search(self, project_id, query, *, limit):
@@ -98,7 +98,7 @@ async def test_every_butler_check_signal_reads_precedent(signal):
     queries = []
 
     class Memory:
-        async def list(self, project_id, *, limit):
+        async def list(self, project_id, *, limit, scope):
             return SimpleNamespace(items=[])
 
         async def search(self, project_id, query, *, limit):

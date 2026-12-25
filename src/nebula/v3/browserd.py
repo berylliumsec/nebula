@@ -37,7 +37,12 @@ from .browser_engine import (
     BrowserEngineAction,
     BrowserEngineReceipt,
 )
-from .domain import BrowserEngineCapability, BrowserEngineState, NebulaModel
+from .domain import (
+    BrowserEngineCapability,
+    BrowserEngineState,
+    ExactStr,
+    NebulaModel,
+)
 
 
 # How long a failed start waits for its browser to let go of the profile.
@@ -172,8 +177,8 @@ class BrowserdSecurityRequest(NebulaModel):
     identity_id: str = Field(pattern=_OPAQUE_ID.pattern)
     method: str = Field(pattern=r"^[A-Z][A-Z0-9_-]{0,31}$")
     url: str = Field(min_length=1, max_length=16_384)
-    headers: dict[str, str] = Field(default_factory=dict, max_length=200)
-    body: str = Field(default="", max_length=65_536)
+    headers: dict[str, ExactStr] = Field(default_factory=dict, max_length=200)
+    body: ExactStr = Field(default="", max_length=65_536)
     max_body_bytes: int = Field(default=1_048_576, ge=0, le=16_777_216)
 
 

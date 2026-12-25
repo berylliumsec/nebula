@@ -12,6 +12,7 @@ import pytest
 from nebula.v3.browser_companion import (
     BrowserCompanion,
     CompanionAction,
+    CompanionCredentialCreate,
     CompanionRequest,
 )
 from nebula.v3.browser_companion_tools import (
@@ -2108,3 +2109,10 @@ async def test_screenshot_refusals_after_the_capture_leave_no_effect(
 
 
 pytestmark = pytest.mark.anyio
+
+
+def test_text_typed_into_a_page_keeps_its_edge_whitespace():
+    request = CompanionRequest(operation="fill", tab_id="tab", text=" two words ")
+    assert request.text == " two words "
+    secret = CompanionCredentialCreate(label=" Login ", secret=" pass ")
+    assert (secret.label, secret.secret.get_secret_value()) == ("Login", " pass ")

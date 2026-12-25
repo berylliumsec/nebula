@@ -357,7 +357,7 @@ class HostSettings:
 
         @app.post("/api/v1/credentials", dependencies=auth, status_code=201)
         async def credential_create(body: CredentialCreateRequest):
-            return await asyncio.to_thread(self.credentials.create, body)
+            return await asyncio.to_thread(self.credentials.create, body.trimmed())
 
         @app.delete(
             "/api/v1/credentials/{reference}", dependencies=auth, status_code=204

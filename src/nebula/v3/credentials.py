@@ -25,7 +25,7 @@ from .credential_file_store import (
     EncryptedCredentialFiles,
     credential_file_root,
 )
-from .domain import NebulaModel
+from .domain import ExactSecret, NebulaModel
 from .vault_probe import (
     VaultState,
     backend_usable,
@@ -76,16 +76,27 @@ class KeyringBackend(Protocol):
 
 
 class CredentialCreateRequest(NebulaModel):
-    secret: SecretStr
+    secret: ExactSecret
     persistence: Literal["vault", "store", "session"] = "vault"
 
     @field_validator("secret")
     @classmethod
     def _bounded_secret(cls, value: SecretStr) -> SecretStr:
-        length = len(value.get_secret_value())
-        if length < 1 or length > 16_384:
+        text = value.get_secret_value()
+        if not text.strip() or len(text) > 16_384:
             raise ValueError("credential secret must contain 1 to 16384 characters")
         return value
+
+    def trimmed(self) -> CredentialCreateRequest:
+        """The same request for an API key or token.
+
+        One pasted with its trailing newline cannot be sent in a header, so
+        the callers that store keys drop edge whitespace. Passwords keep it.
+        """
+
+        return self.model_copy(
+            update={"secret": SecretStr(self.secret.get_secret_value().strip())}
+        )
 
 
 class CredentialStatus(NebulaModel):

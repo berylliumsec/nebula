@@ -21,6 +21,7 @@ from nebula.v3.butler_memory import (
     MemoryConflictError,
     UnsafeMemoryError,
 )
+from nebula.v3.butler_precedent import read_precedents
 from nebula.v3.credentials import CredentialStore
 from nebula.v3.domain import (
     Engagement,
@@ -982,3 +983,50 @@ async def test_model_observation_needs_no_operator_quote_and_is_global(tmp_path)
                 )
 
     await scenario()
+
+
+async def test_standing_preference_outlives_many_newer_lessons(tmp_path):
+    memory = _service(tmp_path)
+    preference = await memory.capture_operator_preference(
+        "project-a", "I prefer concise progress summaries."
+    )
+    for index in range(41):
+        await memory._save(
+            source_project_id="project-a",
+            scope="project_lesson",
+            content=f"Lesson {index}: check host number {index} first.",
+            source_kind="goal",
+            source_label="Goal",
+            source_ref=None,
+        )
+    assert preference.content in await memory.turn_context("project-a", "enumerate")
+    snapshot = await read_precedents(memory, "project-a", "goal.blocked")
+    assert preference.id in {item.id for item in snapshot.items}
+
+
+async def test_edited_global_lesson_cannot_name_its_source_project(tmp_path):
+    async def project_name(project_id):
+        return {"project-a": "Acme Portal"}[project_id]
+
+    memory = ButlerMemoryService(
+        tmp_path / "butler-memory.sqlite3",
+        index_path=tmp_path / "butler-memory-index",
+        project_name=project_name,
+    )
+    lesson = await memory._save(
+        source_project_id="project-a",
+        scope="global_lesson",
+        content="Verify scope before scanning hosts.",
+        source_kind="operator_message",
+        source_label="You",
+        source_ref=None,
+    )
+    for named in ("Acme Portal", "project-a"):
+        with pytest.raises(UnsafeMemoryError):
+            # Edited from another project: the source's name still counts.
+            await memory.update(
+                "project-b",
+                lesson.id,
+                f"Verify scope before scanning {named} hosts.",
+                expected_revision=1,
+            )

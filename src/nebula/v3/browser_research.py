@@ -45,6 +45,7 @@ from .domain import (
     BrowserTokenAnalysis,
     BrowserTrafficExchange,
     Evidence,
+    ExactStr,
     Finding,
     FindingStatus,
     NebulaModel,
@@ -171,8 +172,8 @@ class RepeaterTabCreateRequest(NebulaModel):
     protocol: Literal["http", "websocket"] = "http"
     method: str = Field(default="GET", pattern=r"^[A-Z][A-Z0-9_-]{0,31}$")
     url: str = Field(min_length=1, max_length=16_384)
-    headers: list[tuple[str, str]] = Field(default_factory=list, max_length=200)
-    body_template: str = Field(default="", max_length=65_536)
+    headers: list[tuple[str, ExactStr]] = Field(default_factory=list, max_length=200)
+    body_template: ExactStr = Field(default="", max_length=65_536)
     body_artifact_id: str | None = Field(default=None, max_length=200)
     source_exchange_id: str | None = Field(default=None, max_length=200)
 
@@ -184,8 +185,8 @@ class RepeaterTabUpdateRequest(NebulaModel):
     notes: str = Field(default="", max_length=20_000)
     method: str = Field(pattern=r"^[A-Z][A-Z0-9_-]{0,31}$")
     url: str = Field(min_length=1, max_length=16_384)
-    headers: list[tuple[str, str]] = Field(default_factory=list, max_length=200)
-    body_template: str = Field(default="", max_length=65_536)
+    headers: list[tuple[str, ExactStr]] = Field(default_factory=list, max_length=200)
+    body_template: ExactStr = Field(default="", max_length=65_536)
     body_artifact_id: str | None = Field(default=None, max_length=200)
 
 
@@ -227,13 +228,13 @@ class DecoderRequest(NebulaModel):
         "sha1",
         "md5",
     ]
-    value: str = Field(max_length=MAX_UTILITY_INPUT)
+    value: ExactStr = Field(max_length=MAX_UTILITY_INPUT)
 
 
 class CompareRequest(NebulaModel):
     mode: Literal["text", "bytes", "json", "http"] = "text"
-    left: str = Field(max_length=MAX_UTILITY_INPUT)
-    right: str = Field(max_length=MAX_UTILITY_INPUT)
+    left: ExactStr = Field(max_length=MAX_UTILITY_INPUT)
+    right: ExactStr = Field(max_length=MAX_UTILITY_INPUT)
 
 
 class TokenAnalysisRequest(NebulaModel):
@@ -875,7 +876,7 @@ class BrowserResearchService:
             elif operation == "base64_encode":
                 result = base64.b64encode(value.encode()).decode()
             elif operation == "base64_decode":
-                result = base64.b64decode(value, validate=True).decode(
+                result = base64.b64decode(value.strip(), validate=True).decode(
                     "utf-8", errors="replace"
                 )
             elif operation == "hex_encode":
@@ -886,14 +887,14 @@ class BrowserResearchService:
                 result = base64.b64encode(gzip.compress(value.encode())).decode()
             elif operation == "gzip_decompress":
                 with gzip.GzipFile(
-                    fileobj=io.BytesIO(base64.b64decode(value, validate=True))
+                    fileobj=io.BytesIO(base64.b64decode(value.strip(), validate=True))
                 ) as archive:
                     # One byte past the limit is enough to refuse the output.
                     result = archive.read(MAX_UTILITY_INPUT + 1).decode(
                         "utf-8", errors="replace"
                     )
             elif operation == "jwt_inspect":
-                parts = value.split(".")
+                parts = value.strip().split(".")
                 if len(parts) != 3:
                     raise ValueError("JWTs require three dot-separated segments")
                 result = {
@@ -941,8 +942,8 @@ class BrowserResearchService:
         if request.mode == "bytes":
             try:
                 left_bytes, right_bytes = (
-                    base64.b64decode(left, validate=True),
-                    base64.b64decode(right, validate=True),
+                    base64.b64decode(left.strip(), validate=True),
+                    base64.b64decode(right.strip(), validate=True),
                 )
             except binascii.Error as exc:
                 raise BrowserWorkflowError(

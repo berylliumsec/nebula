@@ -28,6 +28,7 @@ from .credential_placeholders import find_placeholders, placeholder, scrub, scru
 from .diagnostics import record_caught_exception
 from .domain import (
     SAVED_CREDENTIAL_NAME_PATTERN,
+    ExactSecret,
     NebulaModel,
     SavedCredential,
 )
@@ -49,31 +50,34 @@ def saved_credential_id(name: str) -> str:
     return f"saved-credential:{name}"
 
 
+def _bounded_password(value: SecretStr) -> SecretStr:
+    text = value.get_secret_value()
+    if not text.strip() or len(text) > 16_384:
+        raise ValueError("password must contain 1 to 16384 characters")
+    return value
+
+
 class SavedCredentialCreate(NebulaModel):
     name: str = Field(pattern=SAVED_CREDENTIAL_NAME_PATTERN)
     description: str = Field(default="", max_length=500)
-    secret: SecretStr
+    secret: ExactSecret
 
     @field_validator("secret")
     @classmethod
     def _bounded_secret(cls, value: SecretStr) -> SecretStr:
-        if not 1 <= len(value.get_secret_value()) <= 16_384:
-            raise ValueError("password must contain 1 to 16384 characters")
-        return value
+        return _bounded_password(value)
 
 
 class SavedCredentialUpdate(NebulaModel):
     description: str | None = Field(default=None, max_length=500)
     # A new value replaces the old encrypted file; omit to keep the value.
-    secret: SecretStr | None = None
+    secret: ExactSecret | None = None
     expected_revision: int | None = Field(default=None, ge=1)
 
     @field_validator("secret")
     @classmethod
     def _bounded_secret(cls, value: SecretStr | None) -> SecretStr | None:
-        if value is not None and not 1 <= len(value.get_secret_value()) <= 16_384:
-            raise ValueError("password must contain 1 to 16384 characters")
-        return value
+        return None if value is None else _bounded_password(value)
 
 
 class SavedCredentialView(NebulaModel):

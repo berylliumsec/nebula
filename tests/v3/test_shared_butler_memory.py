@@ -15,6 +15,7 @@ from nebula.v3.butler_memory import (
     UnsafeMemoryError,
 )
 from nebula.v3.database import ButlerMemoryItemRow
+from nebula.v3.domain import Engagement
 from nebula.v3.execution_scope import execution_context
 from nebula.v3.runtime_coordination import LEASE_MS, LeaseLost
 from nebula.v3.runtime_ipc import RPC_PATH, RuntimeRpcClient, RuntimeRpcServer
@@ -346,3 +347,43 @@ async def test_reads_do_not_wait_for_a_held_project_fence(boundary):
     # Without a lease the read is still refused: only the lock is gone.
     with pytest.raises(LeaseLost):
         await own.list("project")
+
+
+async def test_shared_preference_survives_newer_lessons_and_older_hosts(
+    boundary, monkeypatch
+):
+    memory = boundary.proxies[0]
+    with execution_context(boundary.leases[0]):
+        preference = await memory.capture_operator_preference(
+            "project", "I prefer concise progress summaries."
+        )
+        for index in range(41):
+            await remember(memory, content=f"Lesson {index}: check host {index} first.")
+        assert "concise progress" in await memory.turn_context("project", "enumerate")
+
+        # A host release without ``scope`` refuses it; the turn still answers.
+        call = memory._call
+
+        async def older_host(project_id, action, arguments, **options):
+            if "scope" in arguments:
+                raise ValueError("Shared-memory arguments exceed the supported bounds")
+            return await call(project_id, action, arguments, **options)
+
+        monkeypatch.setattr(memory, "_call", older_host)
+        page = await memory.list("project", limit=3, scope="global_preference")
+        assert [item.id for item in page.items] == [preference.id]
+
+
+async def test_shared_edit_cannot_name_the_source_project(boundary):
+    name = "Acme Portal"
+    await boundary.stores[0].update(Engagement, "project", {"name": name})
+    memory = boundary.proxies[0]
+    with execution_context(boundary.leases[0]):
+        lesson = await remember(memory, scope="global_lesson")
+        with pytest.raises(UnsafeMemoryError, match="source project"):
+            await memory.update(
+                "project",
+                lesson.id,
+                f"Check the source evidence of {name} first.",
+                expected_revision=1,
+            )

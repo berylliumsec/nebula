@@ -63,9 +63,9 @@ async def read_precedents(
     """Read only selected-project memories; foreign source refs never enter packets."""
 
     query = _QUERIES.get(event_type, _DEFAULT_QUERY)
-    recent = await memory.list(project_id, limit=40)
+    preferences = await memory.list(project_id, limit=2, scope="global_preference")
     relevant = await memory.search(project_id, query, limit=3)
-    selected = [item for item in recent.items if item.scope == "global_preference"][:2]
+    selected = list(preferences.items)
     selected.extend(
         item
         for item in relevant.items
