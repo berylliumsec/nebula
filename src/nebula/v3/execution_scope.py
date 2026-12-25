@@ -355,6 +355,15 @@ def is_read_only_refusal(error: BaseException | None) -> bool:
     return False
 
 
+def is_retried_read_only_refusal(error: BaseException | None) -> bool:
+    """Whether a refused write will run again on the writer path.
+
+    True only inside an attempt that records refusals and so repeats the call
+    as a writer. The same refusal anywhere else is a real failure.
+    """
+    return _read_only_refusals.get() is not None and is_read_only_refusal(error)
+
+
 class ExecutionSQLScope:
     def __init__(self, runtime_id: str, performance: Any = None):
         self.runtime_id = runtime_id
