@@ -3,10 +3,11 @@
 import asyncio
 
 import pytest
+from sqlalchemy import insert, select, update
 
 from nebula.v3.api import create_app
 from nebula.v3.artifacts import ArtifactStore
-from nebula.v3.database import Database
+from nebula.v3.database import BootstrapStateRow, Database
 from nebula.v3.database_pool import PoolSettings
 from nebula.v3.domain import (
     ChatMessage,
@@ -97,6 +98,27 @@ async def test_records_with_nul_are_saved_and_stay_queryable(store):
     renamed = await store.update(ChatSession, chat.id, {"title": f"new {NUL}"})
     assert (await store.get(ChatSession, renamed.id)).title == f"new {SAFE}"
     await store.delete_chat_session(chat.id)
+
+
+async def test_many_rows_saved_in_one_statement_are_cleaned(store):
+    rows = [{"key": f"synthetic-{n}", "status": NUL} for n in range(3)]
+    async with store.database.session() as session, session.begin():
+        # RETURNING makes SQLAlchemy fold the rows into one INSERT.
+        saved = await session.scalars(
+            insert(BootstrapStateRow).returning(BootstrapStateRow.status), rows
+        )
+        assert list(saved) == [SAFE] * 3
+    async with store.database.session() as session, session.begin():
+        await session.execute(
+            update(BootstrapStateRow),
+            [{"key": row["key"], "status": f"{NUL}2"} for row in rows],
+        )
+        found = await session.scalars(
+            select(BootstrapStateRow.status).where(
+                BootstrapStateRow.key.startswith("synthetic-")
+            )
+        )
+        assert list(found) == [f"{SAFE}2"] * 3
 
 
 async def test_an_event_with_nul_is_idempotent(store):
