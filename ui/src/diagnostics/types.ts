@@ -72,6 +72,8 @@ export interface DiagnosticRecord {
   run_id?: string;
   execution_id?: string;
   session_id?: string;
+  /** The Core worker process that recorded this, when it was not the host. */
+  worker?: string;
   outcome?: string;
   stage?: string;
   duration_ms?: number;
@@ -91,6 +93,7 @@ export interface DiagnosticRecord {
 
 export interface DiagnosticFile {
   name: string;
+  worker?: string;
   size_bytes: number;
   modified_at: string;
 }

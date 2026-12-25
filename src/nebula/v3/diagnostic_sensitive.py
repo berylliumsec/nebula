@@ -32,6 +32,8 @@ MAX_SENSITIVE_DIRECTORY_BYTES = 32 * 1024 * 1024
 MAX_SENSITIVE_MEMORY_BYTES = 8 * 1024 * 1024
 SENSITIVE_DETAIL_TTL = timedelta(hours=24)
 _ERROR_ID = re.compile(r"^err_[A-Za-z0-9._:-]{1,123}$")
+# The identifiers that may name a detail file.
+SENSITIVE_DETAIL_FILE_ID = _ERROR_ID
 
 
 class SensitiveDetailError(RuntimeError):
@@ -278,13 +280,23 @@ class SensitiveDiagnosticStore:
             oldest = next(iter(self._memory))
             self._memory_bytes -= self._memory.pop(oldest)[2]
 
-    def reveal(self, error_id: str) -> str:
+    def reveal(self, error_id: str, *, root: Path | None = None) -> str:
+        """Read one captured detail.
+
+        ``root`` names another Core process's store of the same owner. Only
+        detail on disk under the shared vault key can be read from there.
+        """
+
         self._validate_error_id(error_id)
         if not self.enabled or self._key is None:
             raise SensitiveDetailUnavailable("sensitive detail capture was not enabled")
         now = self._now().astimezone(UTC)
         with self._lock:
             if not self._durable:
+                if root is not None:
+                    raise SensitiveDetailUnavailable(
+                        "sensitive detail needs the unlocked host credential vault"
+                    )
                 stored = self._memory.get(error_id)
                 if stored is None:
                     raise SensitiveDetailUnavailable("sensitive detail is unavailable")
@@ -294,7 +306,9 @@ class SensitiveDiagnosticStore:
                     self._memory_bytes -= size
                     raise SensitiveDetailExpired("sensitive detail has expired")
                 return detail
-            path = self.root / f"{error_id}.json"
+            path = (
+                self.root if root is None else root / self.owner
+            ) / f"{error_id}.json"
             try:
                 envelope = json.loads(path.read_text(encoding="utf-8"))
             except FileNotFoundError as exc:

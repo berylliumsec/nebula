@@ -20,6 +20,7 @@ from .domain import (
     RunnerProfile,
 )
 from .knowledge import library_item_summary
+from .mcp_import import mcp_config_json_schema
 from .providers import PROVIDER_CATALOG
 from .relations import ResourceRelationService
 from .storage import ConflictError, NebulaStore, NotFoundError, StoreTransaction
@@ -76,6 +77,11 @@ class RuntimeGlobalApi:
         mount_global_project_reads(self.app, self.store, self.actor)
         self.work_observer = mount_global_work(self.app, self.store, self.actor)
 
+        # Before the profile routes, which would look up a server named "schema".
+        @self.app.get("/api/v1/mcp-servers/schema")
+        async def mcp_servers_schema():
+            return mcp_config_json_schema()
+
         for resource, model in (
             ("engagements", Engagement),
             ("providers", ProviderProfile),
@@ -94,7 +100,9 @@ class RuntimeGlobalApi:
                 actor_id=authenticated,
             )
         from .runtime_holds import runtime_holds_router
+        from .voice_settings import voice_settings_router
 
+        self.app.include_router(voice_settings_router(self.store), prefix="/api/v1")
         self.app.include_router(
             runtime_holds_router(self.store, self.actor.get), prefix="/api/v1"
         )

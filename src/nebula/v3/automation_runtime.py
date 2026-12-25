@@ -35,6 +35,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from .capture_ownership import abandoned_capture, create_capture_directory
 from .command_guard import command_guard_refusal
 from .artifacts import ArtifactStore
 from .diagnostics import (
@@ -155,10 +156,6 @@ class LeftoverOwner:
     reaped: Callable[[int | None], Awaitable[None]]
 
 
-# Per-command capture directories: ``<process uuid4>-<mkdtemp suffix>``.
-_CAPTURE_DIRECTORY_NAME = re.compile(
-    r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}-[a-z0-9_]{8}"
-)
 _IMAGE_PATTERN = re.compile(
     r"[a-z0-9]+(?:[._-][a-z0-9]+)*(?::[0-9]+)?"
     r"(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)+@sha256:[0-9a-f]{64}"
@@ -1479,7 +1476,11 @@ class AutomationRuntimeManager:
         return reaped
 
     def _sweep_stale_captures(self) -> int:
-        """Remove per-command capture directories left by a previous Core."""
+        """Remove capture directories whose launching Core process has ended.
+
+        Every project worker shares this root, so another live worker's
+        running commands are here too; see ``capture_ownership``.
+        """
 
         live = {
             process.capture_directory
@@ -1499,15 +1500,15 @@ class AutomationRuntimeManager:
             )
             return 0
         for entry in entries:
-            if (
-                entry in live
-                or not _CAPTURE_DIRECTORY_NAME.fullmatch(entry.name)
-                or entry.is_symlink()
-                or not entry.is_dir()
-            ):
+            if entry in live:
                 continue
             try:
+                if not abandoned_capture(entry):
+                    continue
                 shutil.rmtree(entry)
+            except FileNotFoundError:
+                # diagnostic-expected: its owner or another worker's sweep removed it.
+                continue
             except OSError as caught_error:
                 record_caught_exception(
                     "runtime",
@@ -2167,9 +2168,7 @@ class AutomationRuntimeManager:
                 )
             )
             raise
-        directory = Path(
-            tempfile.mkdtemp(prefix=f"{process_id}-", dir=self.capture_root)
-        )
+        directory = create_capture_directory(self.capture_root, process_id)
         process = _ManagedProcess(
             execution=execution,
             backend=backend,

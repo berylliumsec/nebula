@@ -5,11 +5,14 @@ from sqlalchemy import func, select
 
 from nebula.v3.database import ProjectOwnershipRow, RuntimeCommandRow
 from nebula.v3.domain import (
+    Approval,
     ChatMessage,
     ChatSession,
     ChatTurn,
     ChatTurnStatus,
     Engagement,
+    RiskClass,
+    ToolCallOrigin,
     WorkItem,
     WorkUpdate,
 )
@@ -1549,3 +1552,58 @@ async def test_butler_threads_answered_only_when_butler_replied_last(project_rea
     assert items[unanswered.id]["answered"] is False
     assert items[answered.id]["answered"] is True
     assert items[retracted.id]["answered"] is False
+
+
+async def test_chat_attention_reads_idle_projects_without_starting_them(project_reads):
+    store = project_reads.store
+    project = await store.create(Engagement(name="Idle"))
+    chat = await store.create(
+        ChatSession(
+            engagement_id=project.id,
+            title="Waiting chat",
+            provider_profile_id="provider",
+            model="model",
+        )
+    )
+    turn = await store.create(
+        ChatTurn(
+            engagement_id=project.id,
+            session_id=chat.id,
+            provider_profile_id="provider",
+            model="model",
+            status=ChatTurnStatus.WAITING_APPROVAL,
+        )
+    )
+    approval = await store.create(
+        Approval(
+            engagement_id=project.id,
+            run_id=turn.id,
+            origin=ToolCallOrigin.CHAT,
+            chat_session_id=chat.id,
+            chat_turn_id=turn.id,
+            risk_class=RiskClass.NETWORK_ACTION,
+            exact_request={"tool_name": "safe.scan"},
+            policy_rationale="review",
+            requested_by="chat-assistant",
+        )
+    )
+
+    listed = await project_reads.client.get("/api/v1/chat/attention", headers=AUTH)
+
+    assert listed.status_code == 200, listed.text
+    assert [
+        (item["kind"], item["action_id"], item["engagement_name"], item["session_id"])
+        for item in listed.json()
+    ] == [("approval", approval.id, "Idle", chat.id)]
+    unchanged = await project_reads.client.get(
+        "/api/v1/chat/attention",
+        headers={**AUTH, "If-None-Match": listed.headers["ETag"]},
+    )
+    assert unchanged.status_code == 304
+    async with store.database.session() as session:
+        assert not await session.scalar(
+            select(func.count()).select_from(ProjectOwnershipRow)
+        )
+        assert not await session.scalar(
+            select(func.count()).select_from(RuntimeCommandRow)
+        )

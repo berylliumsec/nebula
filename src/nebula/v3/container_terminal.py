@@ -508,6 +508,8 @@ class ContainerTerminalService:
         self._lock = asyncio.Lock()
         self._sessions: dict[str, _TerminalReservation] = {}
         self._finishing_sessions: dict[str, _TerminalReservation] = {}
+        # Ends in progress, held until their end record is written.
+        self._ending_tasks: set[asyncio.Task[None]] = set()
         self._idempotency: dict[tuple[str, str], tuple[str, str]] = {}
         self._workspace_locks: dict[str, asyncio.Lock] = {}
         self._workspace_operations: set[str] = set()
@@ -841,6 +843,9 @@ class ContainerTerminalService:
             failure_message="A terminal session did not shut down cleanly.",
             stage="shutdown",
         )
+        # An end whose caller has left still owes its record. Its own task
+        # already reports a failure.
+        await asyncio.gather(*self._ending_tasks, return_exceptions=True)
 
     async def capabilities(self, engagement_id: str) -> ContainerTerminalCapabilities:
         (await self.store.get(Engagement, engagement_id))
@@ -1503,8 +1508,14 @@ class ContainerTerminalService:
         detail: str | None = None,
         error_code: str | None = None,
     ) -> None:
+        """End a session once; other callers wait for that end.
+
+        The session leaves the live list first, so its cleanup and end record
+        run in their own task: a caller cancelled meanwhile (a closing
+        WebSocket) stops waiting at once and never cuts them short.
+        """
+
         tasks: list[asyncio.Task[None]] = []
-        unfinished_capture = None
         finishing_waiter: asyncio.Event | None = None
         finishing: _TerminalReservation | None = None
         async with self._lock:
@@ -1560,6 +1571,39 @@ class ContainerTerminalService:
                             self._finishing_sessions.pop(session_id, None)
             return
         assert session is not None
+        # Nothing awaits between taking the session above and starting this.
+        ending = create_diagnostic_task(
+            self._end_session(
+                session,
+                tasks,
+                outcome=outcome,
+                exit_code=exit_code,
+                detail=detail,
+                error_code=error_code,
+            ),
+            feature="terminal",
+            event_code="terminal.session.end",
+            failure_message="A terminal session's end was not recorded.",
+            name=f"container-terminal-end-{session_id}",
+        )
+        self._ending_tasks.add(ending)
+        ending.add_done_callback(self._ending_tasks.discard)
+        await asyncio.shield(ending)
+
+    async def _end_session(
+        self,
+        session: _TerminalReservation,
+        tasks: list[asyncio.Task[None]],
+        *,
+        outcome: str,
+        exit_code: int | None,
+        detail: str | None,
+        error_code: str | None,
+    ) -> None:
+        """Release a session taken by ``finish`` and record how it ended."""
+
+        session_id = session.id
+        unfinished_capture = None
         if tasks:
             await gather_diagnostic(
                 *tasks,

@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import re
+from uuid import uuid4
 
 from fastapi import Depends, HTTPException, Query, Response
 from fastapi.responses import JSONResponse
 
 from .butler_instructions_management import butler_instructions_router
 from .butler_memory import ButlerMemoryList, ButlerMemorySearchRequest
+from .browser_research import BrowserUtilities, CompareRequest, DecoderRequest
+from .diagnostic_incident_routes import diagnostic_incident_router
 from .diagnostic_requests import BrowserDiagnosticBatch, DiagnosticsSettingsRequest
 from .diagnostics import DiagnosticsError, get_diagnostics
-from .domain import Engagement
+from .domain import Engagement, HarnessTurn
 from .host_cpu_budget import HostCpuBudget, HostCpuConflict, HostCpuUpdate
 from .host_load import HostLoadGate
 from .host_pressure import (
@@ -20,12 +25,15 @@ from .host_pressure import (
     HostPressureUpdate,
 )
 from .runtime_host_automation import HostAutomationRuntime
+from .mcp_import import McpImportReport, McpImportRequest, import_mcp_config
 from .memory_policy import (
     MemoryBudgetError,
     MemoryBudgetConflict,
     MemoryEnforcementUnavailable,
 )
 from .sandbox import SandboxUnavailable
+from .runtime_coordination import CoordinationConflict
+from .runtime_delivery import MAX_REQUEST_BYTES, HttpIntent
 from .runtime_integration_effects import HOST_INTEGRATION_WRITES, HostIntegrationEffects
 from .runtime_usage import RuntimeUsageResponse, RuntimeUsageService
 from .turn_timing_reads import recent_turn_timings
@@ -43,6 +51,11 @@ HOST_OBSERVATION_ROUTES = {
     ("GET", "/api/v1/diagnostics/performance"),
     ("GET", "/api/v1/diagnostics/performance/turns"),
     ("POST", "/api/v1/diagnostics/events"),
+    ("POST", "/api/v1/diagnostics/incidents/resolve"),
+    ("POST", "/api/v1/diagnostics/export"),
+    ("POST", "/api/v1/browser-utilities/decode"),
+    ("POST", "/api/v1/browser-utilities/compare"),
+    ("POST", "/api/v1/mcp-servers/import"),
     ("GET", "/api/v1/butler/instructions"),
     ("PUT", "/api/v1/butler/instructions"),
     ("GET", "/api/v1/butler/check-interval"),
@@ -66,6 +79,56 @@ HOST_OBSERVATION_ROUTES = {
     ("GET", "/api/v1/runtime-usage"),
 }
 HOST_OBSERVATION_ROUTES |= HOST_INTEGRATION_WRITES
+
+DIAGNOSTICS_EXPORT_PATH = "/api/v1/diagnostics/export"
+# Bodies the project kernel accepted at the ordinary request bound. Every other
+# host route keeps the smaller Settings bound.
+_LARGE_BODY_PATHS = {
+    "/api/v1/diagnostics/incidents/resolve",
+    "/api/v1/browser-utilities/decode",
+    "/api/v1/browser-utilities/compare",
+    "/api/v1/mcp-servers/import",
+}
+# These post a body but change nothing a caller could need to replay, so they
+# are answered directly and never saved.
+_DIRECT_POST_PATHS = {
+    "/api/v1/diagnostics/events",
+    "/api/v1/butler/memory/search",
+    "/api/v1/diagnostics/incidents/resolve",
+    "/api/v1/browser-utilities/decode",
+    "/api/v1/browser-utilities/compare",
+}
+_INCIDENT = re.compile(r"/api/v1/diagnostics/incidents/[^/]{1,300}")
+_INCIDENT_ACTION = re.compile(
+    r"/api/v1/diagnostics/incidents/[^/]{1,300}/actions/[^/]{1,300}"
+)
+_SENSITIVE_DETAIL = re.compile(
+    r"/api/v1/diagnostics/incidents/[^/]{1,300}/sensitive-detail"
+)
+# Inside the host effect's own limit, which ends a request as unconfirmed.
+_RETRY_WAIT_SECONDS = 60
+
+
+def is_host_incident_route(method: str, path: str) -> bool:
+    if method == "GET":
+        return _INCIDENT.fullmatch(path) is not None
+    return method == "POST" and (
+        _INCIDENT_ACTION.fullmatch(path) is not None
+        or _SENSITIVE_DETAIL.fullmatch(path) is not None
+    )
+
+
+def is_direct_host_post(path: str) -> bool:
+    """A POST that is answered directly, so its reply is never written to disk.
+
+    Revealed diagnostic detail must stay out of the saved command replies.
+    """
+
+    return path in _DIRECT_POST_PATHS or _SENSITIVE_DETAIL.fullmatch(path) is not None
+
+
+def host_body_limit(path: str) -> int:
+    return MAX_REQUEST_BYTES if path in _LARGE_BODY_PATHS else 128 * 1024
 
 
 class HostObservations:
@@ -139,6 +202,68 @@ class HostObservations:
         if manager is None:
             raise HTTPException(503, "Host diagnostics are not initialized")
         return manager
+
+    async def retry_harness_turn(self, turn_id: str, _operator_id: str):
+        """Ask the turn's project to retry it, and wait for its answer.
+
+        Only the project's worker owns the harness, so this is the same saved
+        command as the chat's own Retry button.
+        """
+
+        turn = await self.settings.store.get(HarnessTurn, turn_id)
+        delivery = self.settings.effect.delivery
+        actor = self.settings.actor.get()
+        try:
+            receipt = await delivery.accept(
+                HttpIntent.capture(
+                    "POST",
+                    f"/api/v1/harness-turns/{turn.id}/retry",
+                    b"",
+                    [(b"content-type", b"application/json")],
+                    b"",
+                ),
+                project_id=turn.engagement_id,
+                actor_id=actor,
+                idempotency_key=f"diagnostic-retry:{uuid4()}",
+            )
+        except CoordinationConflict as error:
+            raise HTTPException(409, str(error)) from error
+        pending = {
+            "status": "accepted",
+            "command_id": receipt.command_id,
+            "detail": "The project has not started the retry yet. It stays queued; "
+            "do not retry it again.",
+        }
+        try:
+            async with asyncio.timeout(_RETRY_WAIT_SECONDS):
+                while True:
+                    page = await delivery.page(actor, receipt.command_id, limit=128)
+                    if page.state not in {"queued", "running"}:
+                        break
+                    await asyncio.sleep(0.2)
+        except TimeoutError:
+            # diagnostic-expected: the saved command is still queued for its project.
+            return pending
+        if not page.frames:
+            raise HTTPException(
+                409,
+                "The project did not confirm whether the retry started. Check the "
+                "chat before retrying.",
+            )
+        status = json.loads(page.frames[0].content)["status"]
+        body = json.loads(
+            b"".join(frame.content for frame in page.frames if frame.kind == "body")
+            or b"{}"
+        )
+        if status >= 400:
+            raise HTTPException(
+                status, body.get("detail") or "The project refused the retry."
+            )
+        return {
+            "status": "started",
+            "replacement_turn_id": body["id"],
+            "replacement_run_id": body.get("run_id"),
+        }
 
     async def concurrency(self):
         observed = await self.host.shared_services.capacity.status()
@@ -350,6 +475,43 @@ class HostObservations:
                 if identity:
                     identities.append(identity)
             return {"accepted": len(body.events), "error_ids": identities}
+
+        app.include_router(
+            diagnostic_incident_router(
+                store=self.settings.store,
+                manager=self.manager,
+                performance=lambda: self.settings.store.database.performance.snapshot(),
+                harness_health=self.settings.harness_health,
+                retry_turn=self.retry_harness_turn,
+            ),
+            prefix="/api/v1",
+            dependencies=dependencies,
+        )
+
+        # Pure text conversion. It needs no project, and the global SQL app
+        # would hold its database lock for a megabyte of work.
+        utilities = BrowserUtilities()
+
+        @app.post("/api/v1/browser-utilities/decode", dependencies=dependencies)
+        async def browser_decode(body: DecoderRequest):
+            return await asyncio.to_thread(utilities.decode, body)
+
+        @app.post("/api/v1/browser-utilities/compare", dependencies=dependencies)
+        async def browser_compare(body: CompareRequest):
+            return await utilities.compare(body)
+
+        @app.post(
+            "/api/v1/mcp-servers/import",
+            response_model=McpImportReport,
+            dependencies=dependencies,
+        )
+        async def import_mcp_servers(body: McpImportRequest):
+            # Imported secrets go to the host's vault, which SQL cannot confirm.
+            return await import_mcp_config(
+                body,
+                store=self.settings.store,
+                credential_store=self.settings.credentials,
+            )
 
         @app.get("/api/v1/automation/runtime", dependencies=dependencies)
         async def automation(

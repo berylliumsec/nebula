@@ -85,7 +85,6 @@ from pydantic import (
     ValidationError,
     model_validator,
 )
-from starlette.background import BackgroundTask
 from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.cors import CORSMiddleware
@@ -302,11 +301,12 @@ from .diagnostics import (
     scrub_host_paths,
 )
 from .diagnostic_guidance import (
-    DiagnosticIncident,
     guidance_for,
     reason_code_for,
 )
-from .diagnostic_sensitive import SensitiveDetailUnavailable
+from .chat_attention import ChatAttentionItem, pending_chat_attention
+from .diagnostic_incident_routes import diagnostic_incident_router
+from .voice_settings import voice_settings, voice_settings_router
 from .redaction import sanitize_display_text
 from .debugger import (
     DEBUG_PROTOCOL,
@@ -386,7 +386,6 @@ from .domain import (
     AutomationSession,
     AutomationSessionStatus,
     VpnProfile,
-    ButlerVoiceSettings,
     ToolSuggestionSettings,
     WebSearchRuntimeState,
     CommandExecution,
@@ -403,7 +402,6 @@ from .domain import (
     ContextSnapshotStatus,
     DeviceCapabilitySnapshot,
     Engagement,
-    EngagementStatus,
     WorkItem,
     WorkUpdate,
     Evidence,
@@ -411,7 +409,6 @@ from .domain import (
     HarnessProfile,
     HarnessInteraction,
     HarnessInteractionStatus,
-    HarnessTurnOrigin,
     HarnessSession,
     HarnessTurn,
     KnowledgeSource,
@@ -1241,16 +1238,6 @@ class ChatSessionActivity(NebulaModel):
     turn_id: str | None = None
 
 
-class ChatAttentionItem(NebulaModel):
-    kind: Literal["approval", "question"]
-    action_id: str
-    engagement_id: str
-    engagement_name: str
-    session_id: str
-    session_title: str
-    requested_at: datetime
-
-
 class VoiceSessionRequest(NebulaModel):
     engagement_id: str = Field(min_length=1, max_length=200)
     # The final CRLF is part of the browser's SDP offer. The common model's
@@ -1259,11 +1246,6 @@ class VoiceSessionRequest(NebulaModel):
         str,
         StringConstraints(strip_whitespace=False, min_length=16, max_length=65_536),
     ]
-
-
-class ButlerVoiceSettingsUpdate(NebulaModel):
-    expected_revision: int = Field(ge=0)
-    auto_pause_seconds: Literal[10, 20, 30, 60]
 
 
 class ChatImageUploadRequest(NebulaModel):
@@ -1731,21 +1713,6 @@ class ButlerReportDraftRequest(NebulaModel):
     # A template report: Core copies the template and seeds its sections.
     template_id: str | None = Field(default=None, max_length=200)
     goal_session_ids: list[str] = Field(default_factory=list, max_length=20)
-
-
-class DiagnosticIncidentResolveRequest(NebulaModel):
-    records: list[dict[str, Any]] = Field(default_factory=list, max_length=500)
-
-
-class DiagnosticIncidentActionRequest(NebulaModel):
-    confirmed: bool = False
-    operator_id: str = Field(default="local-operator", min_length=1, max_length=128)
-
-
-class DiagnosticSensitiveDetailRequest(NebulaModel):
-    confirmed: bool = False
-    action: Literal["reveal", "copy"] = "reveal"
-    operator_id: str = Field(default="local-operator", min_length=1, max_length=128)
 
 
 _TERMINAL_RUN_STATUSES = frozenset(
@@ -4338,173 +4305,25 @@ def create_execution_kernel(
         )
         return {"errors": records}
 
-    @app.post(
-        f"{API_PREFIX}/diagnostics/incidents/resolve",
-        tags=["diagnostics"],
-        dependencies=[Depends(require_auth)],
-        response_model=list[DiagnosticIncident],
-    )
-    async def resolve_diagnostic_incidents(
-        request: DiagnosticIncidentResolveRequest,
-    ) -> list[dict[str, Any]]:
-        manager = require_diagnostic_manager()
-        recent = await asyncio.to_thread(manager.recent_errors, limit=500)
-        records = [*recent, *request.records]
-        return manager.resolve_incidents(records[-500:])
-
-    @app.get(
-        f"{API_PREFIX}/diagnostics/incidents/{{error_id}}",
-        tags=["diagnostics"],
-        dependencies=[Depends(require_auth)],
-        response_model=DiagnosticIncident,
-    )
-    async def get_diagnostic_incident(error_id: str) -> dict[str, Any]:
-        incident = await asyncio.to_thread(
-            require_diagnostic_manager().incident, error_id
-        )
-        if incident is None:
-            raise HTTPException(status_code=404, detail="diagnostic incident not found")
-        return incident
-
-    @app.post(
-        f"{API_PREFIX}/diagnostics/incidents/{{error_id}}/actions/{{action_id}}",
-        tags=["diagnostics"],
-        dependencies=[Depends(require_auth)],
-    )
-    async def run_diagnostic_incident_action(
-        error_id: str,
-        action_id: str,
-        request: DiagnosticIncidentActionRequest,
-    ) -> dict[str, Any]:
-        manager = require_diagnostic_manager()
-        incident = await asyncio.to_thread(manager.incident, error_id)
-        if incident is None:
-            raise HTTPException(status_code=404, detail="diagnostic incident not found")
-        actions = {
-            item["id"]: item
-            for item in incident.get("actions", [])
-            if isinstance(item, dict) and isinstance(item.get("id"), str)
+    async def retry_incident_turn(turn_id: str, operator_id: str) -> dict[str, Any]:
+        replacement = await harness_runtime.retry_turn(turn_id, actor_id=operator_id)
+        return {
+            "status": "started",
+            "replacement_turn_id": replacement.id,
+            "replacement_run_id": replacement.run_id,
         }
-        action = actions.get(action_id)
-        if action is None:
-            raise HTTPException(
-                status_code=404, detail="diagnostic action is not allowed"
-            )
-        if not action.get("enabled", True):
-            raise HTTPException(
-                status_code=409,
-                detail=action.get("disabled_reason")
-                or "diagnostic action is currently unavailable",
-            )
-        if action.get("confirmation_required") and not request.confirmed:
-            raise HTTPException(
-                status_code=409,
-                detail="operator confirmation is required for this diagnostic action",
-            )
-        result: dict[str, Any]
-        if action.get("kind") == "navigate":
-            result = {
-                "kind": "navigate",
-                "destination": action.get("destination"),
-                "status": "ready",
-            }
-        elif action.get("kind") == "health_check":
-            primary = incident["primary"]
-            feature = str(primary.get("feature") or "diagnostics")
-            metadata = primary.get("metadata")
-            metadata = metadata if isinstance(metadata, dict) else {}
-            entity_id = metadata.get("entity_id")
-            entity_type = metadata.get("entity_type")
-            if (
-                feature == "harnesses"
-                and entity_type == "harness_turn"
-                and isinstance(entity_id, str)
-            ):
-                turn = await store.get(HarnessTurn, entity_id)
-                session = await store.get(HarnessSession, turn.harness_session_id)
-                health_result = await harness_runtime.health(session.harness_profile_id)
-                health_payload: Any = health_result.model_dump(mode="json")
-            else:
-                health_payload = {
-                    "diagnostics": manager.status(),
-                    "storage": (await store.database.health()),
-                }
-            still_active = await asyncio.to_thread(manager.incident, error_id)
-            result = {
-                "kind": "health_check",
-                "status": "completed",
-                "health": health_payload,
-                "incident_active": still_active is not None,
-            }
-        elif action.get("kind") == "retry":
-            primary = incident["primary"]
-            metadata = primary.get("metadata")
-            metadata = metadata if isinstance(metadata, dict) else {}
-            entity_id = metadata.get("entity_id")
-            if metadata.get("entity_type") != "harness_turn" or not isinstance(
-                entity_id, str
-            ):
-                raise HTTPException(
-                    status_code=409,
-                    detail="the failed operation is not retained in a retryable form",
-                )
-            replacement = await harness_runtime.retry_turn(
-                entity_id, actor_id=request.operator_id
-            )
-            result = {
-                "kind": "retry",
-                "status": "started",
-                "original_turn_id": entity_id,
-                "replacement_turn_id": replacement.id,
-                "replacement_run_id": replacement.run_id,
-            }
-        else:
-            raise HTTPException(
-                status_code=404, detail="diagnostic action is not allowed"
-            )
-        manager.record(
-            "info",
-            "diagnostics",
-            "diagnostics.incident.action_completed",
-            "An allowlisted diagnostic incident action completed.",
-            error_id=error_id,
-            outcome="success",
-            stage="incident-action",
-            metadata={"operator_id": request.operator_id, "action": action_id},
-            force=True,
-        )
-        return {"error_id": error_id, "action_id": action_id, "result": result}
 
-    @app.post(
-        f"{API_PREFIX}/diagnostics/incidents/{{error_id}}/sensitive-detail",
-        tags=["diagnostics"],
+    app.include_router(
+        diagnostic_incident_router(
+            store=store,
+            manager=require_diagnostic_manager,
+            performance=performance.snapshot,
+            harness_health=lambda profile_id: harness_runtime.health(profile_id),
+            retry_turn=retry_incident_turn,
+        ),
+        prefix=API_PREFIX,
         dependencies=[Depends(require_auth)],
     )
-    async def reveal_diagnostic_sensitive_detail(
-        error_id: str,
-        request: DiagnosticSensitiveDetailRequest,
-    ) -> JSONResponse:
-        if not request.confirmed:
-            raise HTTPException(
-                status_code=409,
-                detail="operator confirmation is required to access sensitive diagnostic detail",
-            )
-        try:
-            detail = require_diagnostic_manager().reveal_sensitive_detail(
-                error_id,
-                operator_id=request.operator_id,
-                action=request.action,
-            )
-        except SensitiveDetailUnavailable as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        return JSONResponse(
-            content={
-                "error_id": error_id,
-                "action": request.action,
-                "detail": detail,
-            },
-            headers={"Cache-Control": "no-store"},
-        )
 
     @app.post(
         f"{API_PREFIX}/diagnostics/events",
@@ -4552,51 +4371,6 @@ def create_execution_kernel(
             if error_id:
                 error_ids.append(error_id)
         return {"accepted": len(batch.events), "error_ids": error_ids}
-
-    @app.post(
-        f"{API_PREFIX}/diagnostics/export",
-        tags=["diagnostics"],
-        dependencies=[Depends(require_auth)],
-    )
-    async def export_diagnostics() -> FileResponse:
-        manager = require_diagnostic_manager()
-        export_dir = manager.data_dir / "diagnostics-exports"
-        export_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        destination = export_dir / f"nebula-diagnostics-{secrets.token_hex(8)}.zip"
-        # The bundle drains the writer first and then zips the log directory,
-        # neither of which belongs on the event loop.
-        await asyncio.to_thread(
-            manager.export, destination, performance_snapshot=performance.snapshot()
-        )
-
-        def remove_temporary_export() -> None:
-            try:
-                destination.unlink(missing_ok=True)
-            except OSError as exc:
-                record_caught_exception(
-                    "api",
-                    "api.api.caught_failure_007",
-                    "A handled api operation raised an exception.",
-                    exc,
-                    stage="api",
-                )
-                manager.record(
-                    "error",
-                    "diagnostics",
-                    "diagnostics.export_cleanup_failed",
-                    "A temporary diagnostics export could not be removed.",
-                    outcome="failure",
-                    stage="export-cleanup",
-                    retryable=True,
-                    exception=exc,
-                )
-
-        return FileResponse(
-            destination,
-            media_type="application/zip",
-            filename="nebula-diagnostics.zip",
-            background=BackgroundTask(remove_temporary_export),
-        )
 
     @app.get(
         f"{API_PREFIX}/host-cpu-budget",
@@ -12879,109 +12653,7 @@ def create_execution_kernel(
     async def list_chat_attention(request: Request, response: Response) -> Any:
         """One Core-owned list of operator actions blocking ordinary chats."""
 
-        items: list[ChatAttentionItem] = []
-        sessions: dict[str, ChatSession | None] = {}
-        projects: dict[str, Engagement | None] = {}
-
-        async def target(
-            session_id: str | None, turn_id: str | None
-        ) -> tuple[ChatSession, Engagement] | None:
-            if not session_id or not turn_id:
-                return None
-            if session_id not in sessions:
-                try:
-                    sessions[session_id] = await store.get(ChatSession, session_id)
-                except NotFoundError:
-                    # diagnostic-expected: a deleted chat has no pending action to open.
-                    sessions[session_id] = None
-            session = sessions[session_id]
-            if (
-                not session
-                or session.metadata.get("temporary_assistant") is True
-                or session.metadata.get("side_chat") is True
-                or is_subagent_session(session)
-            ):
-                return None
-            if session.engagement_id not in projects:
-                try:
-                    projects[session.engagement_id] = await store.get(
-                        Engagement, session.engagement_id
-                    )
-                except NotFoundError:
-                    # diagnostic-expected: a deleted project has no pending action to open.
-                    projects[session.engagement_id] = None
-            project = projects[session.engagement_id]
-            if not project or project.status == EngagementStatus.ARCHIVED:
-                return None
-            try:
-                turn = await store.get(ChatTurn, turn_id)
-            except NotFoundError:
-                # diagnostic-expected: the turn may disappear after the pending-action scan.
-                return None
-            if (
-                turn.session_id != session.id
-                or turn.engagement_id != project.id
-                or turn.status != ChatTurnStatus.WAITING_APPROVAL
-            ):
-                return None
-            return session, project
-
-        for approval in await store.find_entities(
-            Approval,
-            {
-                "status": ApprovalStatus.PENDING.value,
-                "origin": ToolCallOrigin.CHAT.value,
-            },
-        ):
-            resolved = await target(approval.chat_session_id, approval.chat_turn_id)
-            if not resolved:
-                continue
-            session, project = resolved
-            items.append(
-                ChatAttentionItem(
-                    kind="approval",
-                    action_id=approval.id,
-                    engagement_id=project.id,
-                    engagement_name=project.name,
-                    session_id=session.id,
-                    session_title=session.title,
-                    requested_at=approval.requested_at,
-                )
-            )
-
-        for interaction in await store.find_entities(
-            HarnessInteraction,
-            {
-                "status": HarnessInteractionStatus.PENDING.value,
-                "origin": HarnessTurnOrigin.CHAT.value,
-            },
-        ):
-            if not interaction.chat_session_id:
-                continue
-            try:
-                harness_turn = await store.get(HarnessTurn, interaction.harness_turn_id)
-            except NotFoundError:
-                # diagnostic-expected: the harness turn may disappear after the pending-action scan.
-                continue
-            resolved = await target(
-                interaction.chat_session_id, harness_turn.chat_turn_id
-            )
-            if not resolved:
-                continue
-            session, project = resolved
-            items.append(
-                ChatAttentionItem(
-                    kind="question",
-                    action_id=interaction.id,
-                    engagement_id=project.id,
-                    engagement_name=project.name,
-                    session_id=session.id,
-                    session_title=session.title,
-                    requested_at=interaction.created_at,
-                )
-            )
-
-        items.sort(key=lambda item: (item.requested_at, item.action_id), reverse=True)
+        items = await pending_chat_attention(store)
         unchanged = conditional(
             request, response, content_etag("chat-attention", items)
         )
@@ -13116,58 +12788,11 @@ def create_execution_kernel(
             detail="GPT-Live needs a direct OpenAI API key. Configure an enabled OpenAI provider or set OPENAI_API_KEY on the Nebula host, then retry.",
         )
 
-    async def voice_settings() -> ButlerVoiceSettings | None:
-        return next(
-            iter((await store.list_entities(ButlerVoiceSettings, limit=1))), None
-        )
-
-    def voice_settings_response(
-        settings: ButlerVoiceSettings, *, saved: bool
-    ) -> dict[str, int]:
-        return {
-            "auto_pause_seconds": settings.auto_pause_seconds,
-            "revision": settings.revision if saved else 0,
-        }
-
-    @app.get(
-        f"{API_PREFIX}/voice/settings",
-        tags=["voice"],
+    app.include_router(
+        voice_settings_router(store),
+        prefix=API_PREFIX,
         dependencies=[Depends(require_auth)],
     )
-    async def get_voice_settings() -> dict[str, int]:
-        settings = await voice_settings()
-        if settings is None:
-            return {"auto_pause_seconds": 20, "revision": 0}
-        return voice_settings_response(settings, saved=True)
-
-    @app.patch(
-        f"{API_PREFIX}/voice/settings",
-        tags=["voice"],
-        dependencies=[Depends(require_auth)],
-    )
-    async def update_voice_settings(
-        request: ButlerVoiceSettingsUpdate,
-    ) -> dict[str, int]:
-        current = await voice_settings()
-        if current is None:
-            if request.expected_revision != 0:
-                raise ConflictError("voice settings revision conflict")
-            try:
-                saved = await store.create(
-                    ButlerVoiceSettings(
-                        id="butler-voice", auto_pause_seconds=request.auto_pause_seconds
-                    )
-                )
-            except ConflictError:
-                raise ConflictError("voice settings revision conflict")
-        else:
-            saved = await store.update(
-                ButlerVoiceSettings,
-                current.id,
-                {"auto_pause_seconds": request.auto_pause_seconds},
-                expected_revision=request.expected_revision,
-            )
-        return voice_settings_response(saved, saved=True)
 
     @app.post(
         f"{API_PREFIX}/voice/session",
@@ -13186,7 +12811,7 @@ def create_execution_kernel(
                 project_name=project.name,
                 sdp=request.sdp,
             )
-            settings = await voice_settings()
+            settings = await voice_settings(store)
             return {
                 **result,
                 "auto_pause_seconds": settings.auto_pause_seconds if settings else 20,
