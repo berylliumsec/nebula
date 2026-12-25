@@ -419,6 +419,11 @@ fn validated_url(value: &str) -> Result<Url, String> {
     Ok(url)
 }
 
+/// Pages build ordinary frames from these two blank documents, which reach no network.
+fn navigation_allowed(url: &Url) -> bool {
+    matches!(url.as_str(), "about:blank" | "about:srcdoc") || validated_url(url.as_str()).is_ok()
+}
+
 const BROWSER_CREDENTIAL_SERVICE: &str = "io.berylliumsec.nebula.provider-credentials";
 
 pub(crate) fn resolve_browser_credential(reference: &str) -> Result<String, String> {
@@ -1475,7 +1480,7 @@ pub(crate) fn browser_create_tab(
                 }
                 Ok(None) => {}
             }
-            let allowed = validated_url(next.as_str()).is_ok();
+            let allowed = navigation_allowed(next);
             if !allowed {
                 emit_page(&navigation_app, BrowserPageEvent { tab_id: navigation_tab.clone(), url: next.to_string(), state: "blocked", title: None, detail: Some("Nebula Browser blocked a non-HTTP navigation.".to_string()) });
             }
@@ -2885,6 +2890,23 @@ mod tests {
         assert!(script.contains("Ask Nebula"));
         assert!(!script.contains("__TAURI"));
         assert!(!script.contains("ipc.postMessage"));
+    }
+
+    #[test]
+    fn navigation_allows_only_web_addresses_and_blank_frames() {
+        for (address, allowed) in [
+            ("https://target.example.test/", true),
+            ("about:blank", true),
+            ("about:srcdoc", true),
+            ("about:config", false),
+            ("about:blank#frame", false),
+            ("blob:https://target.example.test/id", false),
+            ("data:text/html,x", false),
+            ("file:///etc/passwd", false),
+        ] {
+            let url = Url::parse(address).unwrap();
+            assert_eq!(navigation_allowed(&url), allowed, "{address}");
+        }
     }
 
     #[test]

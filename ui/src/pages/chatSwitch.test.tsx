@@ -645,3 +645,117 @@ it("an edit refused after its rewind returns above the composer's draft", async 
   expect(screen.getByRole("button", { name: "Remove alpha.png" })).toBeInTheDocument();
   expect(sent("POST chat/completions")).toHaveLength(1);
 }, 30_000);
+
+const vaultReady = () => ({ available: true, state: "available", persistence: "vault" });
+
+it("a second Send while the credential is checked does not send the message twice", async () => {
+  secretRef = "vault:key";
+  await open();
+  const finish = hold("GET credentials/vault%3Akey/status", vaultReady);
+  type("Only once");
+  const send = screen.getByRole("button", { name: "Send message" });
+  fireEvent.click(send);
+  await settle(50);
+  expect(send).toBeDisabled();
+  fireEvent.submit(composer().closest("form")!);
+  await finish();
+  expect(sent("POST chat/completions")).toHaveLength(1);
+}, 30_000);
+
+it("a refused credential check lets the message be sent again", async () => {
+  secretRef = "vault:key";
+  await open();
+  replies["GET credentials/vault%3Akey/status"] = () => ({ available: false, state: "missing", persistence: "vault" });
+  type("Try again");
+  fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+  await settle();
+  expect(sent("POST chat/completions")).toHaveLength(0);
+  replies["GET credentials/vault%3Akey/status"] = vaultReady;
+  fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+  await settle();
+  expect(sent("POST chat/completions")).toHaveLength(1);
+}, 30_000);
+
+it("text and an image added while the credential is checked stay in the composer", async () => {
+  secretRef = "vault:key";
+  replies["POST chat/images"] = () => ({ artifact_id: "img-1", preview_artifact_id: "img-1p", media_type: "image/png", width: 1, height: 1 });
+  await open();
+  const finish = hold("GET credentials/vault%3Akey/status", vaultReady);
+  type("First");
+  fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+  await settle(50);
+  type("The next message");
+  fireEvent.change(screen.getByLabelText("Choose image attachments"), { target: { files: [new File(["x"], "next.png", { type: "image/png" })] } });
+  await screen.findByAltText("next.png");
+  await finish();
+  expect(sent("POST chat/completions")[0].body.messages).toEqual([expect.objectContaining({ content: "First" })]);
+  expect(composer()).toHaveValue("The next message");
+  expect(screen.getByAltText("next.png")).toBeInTheDocument();
+}, 30_000);
+
+it("text typed while harness guidance is sent stays in the composer", async () => {
+  backend = "harness";
+  await open();
+  await say("Question", "s1");
+  const finish = hold("POST harness-turns/ht-s1/steer", () => ({}));
+  type("Guidance");
+  fireEvent.submit(composer().closest("form")!);
+  await waitFor(() => expect(sent("POST harness-turns/ht-s1/steer")).toHaveLength(1));
+  type("The next message");
+  await finish();
+  expect(composer()).toHaveValue("The next message");
+}, 30_000);
+
+it("earlier messages can be loaded in a chat opened while another chat's were loading", async () => {
+  const page = (session: string) => Array.from({ length: 61 }, (_, index) => saved(session, "user", index === 60 ? `Saved in ${session}` : `Row ${index}`, {
+    id: `m-${session}-${index}`, sequence: index + 1,
+    ...(index < 58 ? { metadata: { retraction_id: "r1", retracted_at: entity.updated_at } } : {}),
+  }));
+  const older = { s1: 0, s2: 0 };
+  const base = globalThis.fetch;
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    const session = /chat\/sessions\/(s[12])\/messages$/.exec(url.pathname)?.[1] as "s1" | "s2" | undefined;
+    if (!session) return base(input, init);
+    if (![...url.searchParams.keys()].some((key) => key.startsWith("before"))) return json(page(session));
+    older[session] += 1;
+    return new Promise<Response>(() => undefined);
+  }));
+  await open();
+  fireEvent.click(await screen.findByRole("button", { name: "Load earlier messages" }));
+  expect(await screen.findByRole("button", { name: "Loading earlier messages…" })).toBeDisabled();
+  await pick("Beta");
+  fireEvent.click(await screen.findByRole("button", { name: "Load earlier messages" }));
+  await settle();
+  expect(older).toEqual({ s1: 1, s2: 1 });
+}, 30_000);
+
+it("a side chat neither shows nor uses up the main chat's context pack", async () => {
+  const side = { ...chat("s4", "Side chat #1 · Chat Alpha"), parent_session_id: "s1", metadata: { side_chat: true, message_count: 1 } };
+  replies["GET chat/sessions/s1/side-chats"] = () => [side];
+  replies["GET chat-sessions/s4"] = () => side;
+  await open(false);
+  const text = screen.getAllByText("Saved in s1")[0];
+  const range = document.createRange();
+  range.selectNodeContents(text);
+  document.getSelection()!.removeAllRanges();
+  document.getSelection()!.addRange(range);
+  fireEvent.pointerUp(text);
+  fireEvent.click(await screen.findByRole("button", { name: "Add context to chat" }));
+  await waitFor(() => expect(document.querySelectorAll(".chat-context-pack")).toHaveLength(1));
+  fireEvent.click(screen.getByRole("button", { name: "Chat tools" }));
+  fireEvent.click(screen.getAllByRole("button", { name: /side chat/i })[0]);
+  const box = await waitFor(() => {
+    const found = document.querySelector<HTMLTextAreaElement>("#workbench-side-chat form.chat-composer textarea");
+    expect(found).toBeEnabled();
+    return found!;
+  });
+  await settle(300);
+  expect(document.querySelectorAll("#workbench-side-chat .chat-context-pack")).toHaveLength(0);
+  fireEvent.change(box, { target: { value: "Side question" } });
+  fireEvent.submit(box.closest("form")!);
+  await waitFor(() => expect(sent("POST chat/completions")).toHaveLength(1));
+  await settle();
+  expect(sent("POST chat/completions")[0].body).toMatchObject({ session_id: "s4" });
+  expect(document.querySelectorAll(".chat-context-pack")).toHaveLength(1);
+}, 30_000);

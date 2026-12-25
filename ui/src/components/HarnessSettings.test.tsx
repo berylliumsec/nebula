@@ -2,6 +2,7 @@ import {render, screen, waitFor, within} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {MemoryRouter} from "react-router-dom";
 import {afterEach, beforeEach, describe, expect, it, vi} from "vitest";
+import {ApiError} from "../api/client";
 import type {HarnessProfile, McpServerProfile} from "../api/types";
 import {DialogProvider} from "./DialogSystem";
 import {HarnessSettings} from "./HarnessSettings";
@@ -13,11 +14,11 @@ const profile: HarnessProfile = {
   enabled: true, localOnly: true, permitsSensitiveData: false, autoShareToolResults: false, revision: 1,
   nativeCapabilities: {workspaceAccess: "none", shell: false, webSearch: false, webFetch: false, browser: false, computerUse: false, imageGeneration: false, skills: false, subagents: false},
 };
-const api = {listHarnesses: vi.fn(), listMcpServers: vi.fn(), createHarness: vi.fn(), updateHarness: vi.fn(), checkHarness: vi.fn(), testHarnessTurn: vi.fn(), importMcpServers: vi.fn(), createCredential: vi.fn(), mcpServerSchema: vi.fn(), updateMcpServer: vi.fn(), probeMcpServer: vi.fn(), deleteHarness: vi.fn(), deleteMcpServer: vi.fn()};
+const api = {listHarnesses: vi.fn(), listMcpServers: vi.fn(), createHarness: vi.fn(), updateHarness: vi.fn(), checkHarness: vi.fn(), testHarnessTurn: vi.fn(), importMcpServers: vi.fn(), createCredential: vi.fn(), deleteCredential: vi.fn(), mcpServerSchema: vi.fn(), updateMcpServer: vi.fn(), probeMcpServer: vi.fn(), deleteHarness: vi.fn(), deleteMcpServer: vi.fn()};
 const refreshHarnesses = vi.fn(() => api.listHarnesses());
 let selectedProjectId: string | undefined;
 vi.mock("../state/WorkspaceContext", () => ({useWorkspace: () => ({api, coreState: "online", engagement: selectedProjectId ? {id: selectedProjectId} : undefined, previewMode: false, refreshHarnesses})}));
-vi.mock("../diagnostics", () => ({logCaughtDiagnostic: vi.fn(), DiagnosticErrorNotice: ({error}: {error: string}) => <div role="alert">{error}</div>}));
+vi.mock("../diagnostics", async (importOriginal) => ({...await importOriginal<typeof import("../diagnostics")>(), logCaughtDiagnostic: vi.fn(), DiagnosticErrorNotice: ({error}: {error: string}) => <div role="alert">{error}</div>}));
 afterEach(() => { selectedProjectId = undefined; });
 
 describe("harness settings persistence boundaries", () => {
@@ -513,5 +514,34 @@ describe("MCP header credentials", () => {
   it("leaves saved headers alone when only another field changes", async () => {
     const {save} = await openEdit(saved);
     expect(await save()).not.toHaveProperty("header_secret_refs");
+  });
+});
+
+describe("credentials of a save that did not succeed", () => {
+  const server = {id: "remote", name: "Remote", description: "", transport: "streamable_http", url: "https://mcp.example.test", arguments: [], headerSecretRefs: {}, bearerSecretRef: "vault:old", authMode: "bearer", enabled: true, required: false, trustedStdio: false, defaultApproval: "risk_based", revision: 1, tools: [], state: "ready"} as unknown as McpServerProfile;
+  beforeEach(() => {
+    vi.resetAllMocks();
+    api.listHarnesses.mockResolvedValue([{...profile, kind: "codex_app_server", authMode: "secret_ref", secretRef: "vault:old"}]);
+    api.listMcpServers.mockResolvedValue([server]);
+    api.createCredential.mockResolvedValue({reference: "vault:new"});
+    api.deleteCredential.mockResolvedValue(undefined);
+  });
+  const refused = new ApiError("revision conflict", 409);
+  const lost = new TypeError("Failed to fetch");
+
+  it.each([
+    ["MCP server", "Remote", refused, 1], ["MCP server", "Remote", lost, 0],
+    ["harness", "Local fixture", refused, 1], ["harness", "Local fixture", lost, 0],
+  ] as const)("%s: removes the new secret only when Core refused (%s, %s)", async (_kind, name, failure, deletes) => {
+    api.updateMcpServer.mockRejectedValue(failure);
+    api.updateHarness.mockRejectedValue(failure);
+    const user = userEvent.setup();
+    render(<MemoryRouter><DialogProvider><HarnessSettings /></DialogProvider></MemoryRouter>);
+    await user.click(await screen.findByRole("button", {name: `Edit ${name}`}));
+    const dialog = await screen.findByRole("dialog");
+    await user.type(dialog.querySelector<HTMLInputElement>('input[type="password"]')!, "synthetic");
+    await user.click(within(dialog).getByRole("button", {name: /^Save/}));
+    expect((await screen.findAllByRole("alert"))[0]).toHaveTextContent(failure.message);
+    expect(api.deleteCredential.mock.calls).toEqual(deletes ? [["vault:new"]] : []);
   });
 });

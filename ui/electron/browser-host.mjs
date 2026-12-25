@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { dialog, session, WebContentsView } from "electron";
+import { session, WebContentsView } from "electron";
 import { pageBounds } from "./geometry.mjs";
 
 function networkURL(value) {
@@ -73,13 +73,9 @@ export class BrowserHost {
       const ses = session.fromPartition(partition);
       ses.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
       ses.setPermissionCheckHandler(() => false);
-      ses.on("will-download", async (_event, item) => {
-        item.pause();
-        const { canceled, filePath } = await dialog.showSaveDialog(this.window, {
-          defaultPath: item.getFilename(), title: "Save browser download",
-        });
-        if (canceled || !filePath) item.cancel();
-        else { item.setSavePath(filePath); item.resume(); }
+      // Electron takes the save location only inside this callback, so it shows the dialog itself.
+      ses.on("will-download", (_event, item) => {
+        item.setSaveDialogOptions({ defaultPath: item.getFilename(), title: "Save browser download" });
       });
       ses.webRequest.onBeforeRequest({ urls: ["http://*/*", "https://*/*"] }, (details, callback) => {
         if (details.resourceType !== "mainFrame") return callback({});
@@ -99,6 +95,9 @@ export class BrowserHost {
   }
 
   async newTab(projectId, url = null) {
+    this.project(projectId);
+    // A refused address must not leave an unexplained blank tab.
+    const allowed = url ? await this.authorize(projectId, url) : null;
     const project = this.project(projectId);
     if (project.tabs.size >= 16) throw new Error("Close a tab before opening another.");
     const id = randomUUID();
@@ -133,7 +132,7 @@ export class BrowserHost {
     contents.on("did-fail-load", (_event, code, description, attempted, mainFrame) => {
       if (mainFrame && code !== -3) { tab.error = `${description} (${code})`; this.emit(); }
     });
-    if (url) await this.navigate(projectId, id, url);
+    if (allowed) await this.load(tab, allowed);
     this.place(); this.emit();
     return this.state();
   }
@@ -162,10 +161,18 @@ export class BrowserHost {
   async navigate(projectId, tabId, value) {
     const tab = this.tab(projectId, tabId);
     const url = await this.authorize(projectId, value);
-    tab.error = null;
-    await tab.view.webContents.loadURL(url);
+    await this.load(tab, url);
     this.emit();
     return this.state();
+  }
+
+  async load(tab, url) {
+    tab.error = null;
+    try { await tab.view.webContents.loadURL(url); }
+    catch (error) {
+      // ERR_ABORTED: another navigation or a download replaced this load; it did not fail.
+      if (error?.errno !== -3) throw error;
+    }
   }
 
   async command(projectId, tabId, action) {

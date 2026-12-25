@@ -40,6 +40,9 @@ export function ElectronBrowser({ active, api, projectId, conversationId, draftI
   const controlsRef = useRef<HTMLDivElement>(null);
   const pageRef = useRef<HTMLDivElement>(null);
   const openedRequest = useRef<string | undefined>(undefined);
+  // The operator is typing an address: only another tab may replace it.
+  const editingAddress = useRef(false);
+  const addressTab = useRef<string | undefined>(undefined);
 
   const request = useCallback(<T,>(path: string, body?: unknown, method = "GET") =>
     api.request<T>(path, { method, ...(body === undefined ? {} : {
@@ -90,10 +93,13 @@ export function ElectronBrowser({ active, api, projectId, conversationId, draftI
     return () => onControlChange?.(false);
   }, [onControlChange, paused, session?.session_id]);
 
+  const selected = state?.tabs.find((tab) => tab.id === state.activeTabId);
   useEffect(() => {
-    const selected = state?.tabs.find((tab) => tab.id === state.activeTabId);
-    if (selected) setAddress(selected.url === "about:blank" ? "" : selected.url);
-  }, [state?.activeTabId, state?.tabs]);
+    if (!selected || (editingAddress.current && addressTab.current === selected.id)) return;
+    addressTab.current = selected.id;
+    editingAddress.current = false;
+    setAddress(selected.url === "about:blank" ? "" : selected.url);
+  }, [selected?.id, selected?.url]);
 
   useEffect(() => {
     if (!session || !state?.activeTabId) return;
@@ -146,13 +152,16 @@ export function ElectronBrowser({ active, api, projectId, conversationId, draftI
     };
   }, [desktop, place]);
 
-  const selected = state?.tabs.find((tab) => tab.id === state.activeTabId);
   const navigate = async (event: FormEvent) => {
     event.preventDefault();
     if (!desktop || !state?.activeTabId) return;
     setBusy(true); setError("");
+    editingAddress.current = false;
     try {
-      setState(await desktop.browser.navigate(projectId, state.activeTabId, normalizeBrowserInput(address)));
+      const next = await desktop.browser.navigate(projectId, state.activeTabId, normalizeBrowserInput(address));
+      setState(next);
+      const opened = next.tabs.find((tab) => tab.id === next.activeTabId);
+      if (opened && !editingAddress.current) setAddress(opened.url === "about:blank" ? "" : opened.url);
     } catch (caught) { logCaughtDiagnosticAndShow(caught); }
     finally { setBusy(false); }
   };
@@ -231,7 +240,7 @@ export function ElectronBrowser({ active, api, projectId, conversationId, draftI
         <button className="icon-button subtle" type="button" aria-label="Forward" title="Forward" onClick={() => void move("forward")}><ArrowRight size={17} aria-hidden="true" /></button>
         <button className="icon-button subtle" type="button" aria-label="Reload page" title="Reload page" onClick={() => void move("reload")}><RefreshCw size={17} aria-hidden="true" /></button>
         <label className="sr-only" htmlFor="electron-browser-address">Browser address</label>
-        <input id="electron-browser-address" value={address} onChange={(event) => setAddress(event.target.value)} placeholder="Enter an address or search" autoComplete="off" spellCheck={false} />
+        <input id="electron-browser-address" value={address} onChange={(event) => { editingAddress.current = true; setAddress(event.target.value); }} onBlur={() => { editingAddress.current = false; }} placeholder="Enter an address or search" autoComplete="off" spellCheck={false} />
         <button className="button quiet" type="submit" disabled={busy || !state?.activeTabId}>Go</button>
         <button className="icon-button subtle" type="button" aria-label="Ask about page" title="Ask about page" disabled={!session || !selected?.url || !onContext}
           onClick={() => void capture()}><MessageSquareText size={17} aria-hidden="true" /></button>

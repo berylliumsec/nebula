@@ -27,6 +27,7 @@ const { workspace } = vi.hoisted(() => ({
     activateOperatorProfile: vi.fn(),
     deleteOperatorProfile: vi.fn(),
     refreshSetupRuntime: vi.fn(),
+    retryResource: vi.fn(),
     setupStatus: undefined,
     workspaceState: "ready",
     engagement: undefined,
@@ -347,6 +348,28 @@ describe("settings page dialogs", () => {
     expect(screen.queryByText("synthetic-openai-key")).not.toBeInTheDocument();
   });
 
+  it("finishes adding a provider whose reply was lost once Core lists it with the new credential", async () => {
+    const deleteCredential = vi.fn();
+    workspace.api = {
+      createCredential: vi.fn().mockResolvedValue({ reference: "vault:new" }),
+      deleteCredential,
+      discoverLocalProviders: vi.fn().mockResolvedValue([]),
+      listProviders: vi.fn().mockResolvedValue({ items: [{ ...savedOpenai, credentialRef: "vault:new" }] }),
+    } as unknown as ApiClient;
+    workspace.addProvider.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    const user = userEvent.setup();
+    renderSettings("/settings#provider-settings");
+
+    await user.click(screen.getByRole("button", { name: "Add provider" }));
+    const dialog = screen.getByRole("dialog", { name: "Add model provider" });
+    await user.type(within(dialog).getByLabelText("Credential", { exact: true }), "synthetic");
+    await user.click(within(dialog).getByRole("button", { name: "Add provider" }));
+
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(workspace.retryResource).toHaveBeenCalledWith("providers");
+    expect(deleteCredential).not.toHaveBeenCalled();
+  });
+
   it("restores and can clear Daybreak Blue on an OpenAI provider", async () => {
     workspace.providerCatalog = [openai] as never[];
     workspace.providers = [savedOpenai] as never[];
@@ -551,5 +574,28 @@ describe("editing a provider while its profile moves on", () => {
     expect(workspace.updateProvider).toHaveBeenCalledTimes(1);
     expect(workspace.updateProvider.mock.calls[0][1].expectedRevision).toBe(3);
     expect(workspace.api!.deleteCredential).toHaveBeenCalledWith("vault:synthetic");
+  });
+
+  it("finishes a save whose reply was lost once Core shows the new credential", async () => {
+    const getProvider = vi.fn().mockResolvedValue({ ...savedOpenrouter, revision: 4, credentialRef: "vault:synthetic" });
+    const { user, dialog, save } = await openEdit({ getProvider });
+    workspace.updateProvider.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    await user.type(within(dialog).getByLabelText("Credential"), "synthetic");
+    await save();
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(workspace.refreshProvider).toHaveBeenCalledWith("openrouter-profile");
+    expect(workspace.api!.deleteCredential).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["the reply was lost and Core cannot be read", new TypeError("Failed to fetch"), vi.fn().mockRejectedValue(new TypeError("Failed to fetch"))],
+    ["Core failed without saying whether it saved", new ApiError("Bad gateway", 502), vi.fn().mockResolvedValue(savedOpenrouter)],
+  ])("keeps the new credential when %s", async (_case, failure, getProvider) => {
+    const { user, dialog, save } = await openEdit({ getProvider });
+    workspace.updateProvider.mockRejectedValueOnce(failure);
+    await user.type(within(dialog).getByLabelText("Credential"), "synthetic");
+    await save();
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(failure.message);
+    expect(workspace.api!.deleteCredential).not.toHaveBeenCalled();
   });
 });

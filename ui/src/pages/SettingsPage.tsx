@@ -7,6 +7,7 @@ import { Check, Contrast, KeyRound, Minus, Pencil, Plus, RefreshCw, RotateCcw, S
 import type { HarnessSkillSummary, LocalProviderDetection, OperatorProfile, ProviderCatalogEntry, ProviderHealth, SetupStatus, SkillCatalogInfo } from "../api/types";
 import { ApiError, type ApiClient } from "../api/client";
 import { sameProviderSettings } from "../api/providerRuntime";
+import { coreRefusedSave, deleteUnusedCredentials } from "../api/unusedCredentials";
 import { ModalSurface, useConfirmation } from "../components/DialogSystem";
 import { UpstreamProviderPicker, upstreamCatalog, type UpstreamProviderOption } from "../components/UpstreamProviderPicker";
 import { PageHeader } from "../components/PageHeader";
@@ -139,6 +140,7 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
     activateOperatorProfile,
     deleteOperatorProfile,
     refreshSetupRuntime,
+    retryResource,
     setupStatus,
     workspaceState,
     engagement,
@@ -619,6 +621,13 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
     setFormValidationError(undefined);
     let createdCredentialRef: string | undefined;
     let createdManagementCredentialRef: string | undefined;
+    let saveSent = false;
+    const finishSave = () => {
+      setAdding(false);
+      setCredentialSecret("");
+      setManagementSecret("");
+      announceSettingsSaved(editingProvider ? "Provider changes are ready to use." : "Provider added and ready to configure.");
+    };
     try {
       if (credentialSecret) {
         if (!api) throw new Error("Nebula Core must be available to store a credential.");
@@ -645,6 +654,7 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
         ?? undefined;
       const existingManagementRef = (editingProvider as (ProviderHealth & { openrouterManagementSecretRef?: string }) | undefined)?.openrouterManagementSecretRef;
       const managementRef = createdManagementCredentialRef ?? existingManagementRef;
+      saveSent = true;
       if (editingProvider) {
         const saveOnto = (base: ProviderHealth) => updateProvider(editingProvider.id, {
           name,
@@ -677,7 +687,7 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
           if (latest.revision === base.revision) throw error;
           if (!sameProviderSettings(latest, editingProvider)) {
             void refreshProvider(editingProvider.id);
-            throw new Error("This provider was changed elsewhere while you were editing it. Your changes were not saved. Close this dialog and open it again to edit the current settings.");
+            throw new Error("This provider was changed elsewhere while you were editing it. Your changes were not saved. Close this dialog and open it again to edit the current settings.", { cause: error });
           }
           await saveOnto(latest);
         }
@@ -697,17 +707,27 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
           options,
         });
       }
-      setAdding(false);
-      setCredentialSecret("");
-      setManagementSecret("");
-      announceSettingsSaved(editingProvider ? "Provider changes are ready to use." : "Provider added and ready to configure.");
+      finishSave();
     } catch (error) {
       void logCaughtDiagnostic("interface.settings_page.caught_failure_02", "A handled interface operation failed.", error, "settings_page");
-      if (createdCredentialRef && api) {
-        await api.deleteCredential(createdCredentialRef).catch((caughtError) => { void logCaughtDiagnostic("interface.settings_page.caught_failure_03", "A handled interface operation failed.", caughtError, "settings_page"); return undefined; });
-      }
-      if (createdManagementCredentialRef && api) {
-        await api.deleteCredential(createdManagementCredentialRef).catch((caughtError) => { void logCaughtDiagnostic("interface.settings_page.management_key_cleanup_failed", "An unused OpenRouter management credential could not be removed.", caughtError, "settings_page"); return undefined; });
+      const created = [createdCredentialRef, createdManagementCredentialRef].filter((reference) => reference !== undefined);
+      if (api && created.length) {
+        if (!saveSent || coreRefusedSave(error)) await deleteUnusedCredentials(api, created);
+        else {
+          // Core may have saved the provider with these credentials. Its record says so; without it they stay.
+          try {
+            const saved = editingProvider
+              ? await api.getProvider(editingProvider.id)
+              : (await api.listProviders()).items.find((provider) => created.includes(provider.credentialRef ?? "") || created.includes(provider.openrouterManagementSecretRef ?? ""));
+            if (saved && (created.includes(saved.credentialRef ?? "") || created.includes(saved.openrouterManagementSecretRef ?? ""))) {
+              finishSave();
+              void (editingProvider ? refreshProvider(saved.id) : retryResource("providers"));
+              return;
+            }
+          } catch (caughtError) {
+            void logCaughtDiagnostic("interface.settings_page.provider_save_check_failed", "An unconfirmed provider save could not be checked.", caughtError, "settings_page");
+          }
+        }
       }
       setFormError(error instanceof Error ? error.message : `Could not ${editingProvider ? "save" : "add"} provider.`);
     } finally {

@@ -102,3 +102,28 @@ it("cancels an edit with Escape", () => {
   expect(screen.queryByRole("textbox", { name: "Edit queued text" })).toBeNull();
   expect(queue.mutate).not.toHaveBeenCalled();
 });
+
+it("keeps an unsaved edit in place when Core sends the message first", () => {
+  const view = render(<ChatQueuePanel queue={controller("queued", undefined, undefined, [row("a", "Old wording"), row("b", "Second")])} onRefreshConversation={vi.fn()} />);
+  fireEvent.click(screen.getByRole("button", { name: "Edit queued message 1" }));
+  const box = screen.getByRole("textbox", { name: "Edit queued text" });
+  fireEvent.change(box, { target: { value: "Corrected wording" } });
+  const sentNow = controller("queued", undefined, undefined, []);
+  view.rerender(<ChatQueuePanel queue={sentNow} onRefreshConversation={vi.fn()} />);
+  expect(screen.getByRole("textbox", { name: "Edit queued text" })).toBe(box);
+  expect(box).toHaveValue("Corrected wording");
+  expect(box).toHaveFocus();
+  expect(screen.getByRole("status")).toHaveTextContent("This message left the queue before your edit was saved.");
+  expect(screen.queryByRole("button", { name: "Save queued edit" })).toBeNull();
+  fireEvent.keyDown(box, { key: "Enter" });
+  expect(sentNow.mutate).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Close" }));
+  expect(screen.queryByRole("textbox")).toBeNull();
+});
+
+it("closes an edit that changed nothing when Core sends the message", () => {
+  const view = render(<ChatQueuePanel queue={controller()} onRefreshConversation={vi.fn()} />);
+  fireEvent.click(screen.getByRole("button", { name: "Edit queued message 1" }));
+  view.rerender(<ChatQueuePanel queue={controller("sending", undefined, "turn")} onRefreshConversation={vi.fn()} />);
+  expect(screen.queryByRole("textbox")).toBeNull();
+});
