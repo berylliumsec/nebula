@@ -28,7 +28,11 @@ from nebula.v3.chat_goals import (
     GoalWrite,
     goals_router,
 )
-from nebula.v3.chat_goal_tools import GOAL_COMPLETE_TOOL_NAME
+from nebula.v3.chat_goal_tools import (
+    GOAL_COMPLETE_TOOL_NAME,
+    GoalCompletionProposal,
+    agent_completion_changes,
+)
 from nebula.v3.context import estimate_model_request
 from nebula.v3.domain import (
     CHAT_GOAL_CHILD_LIMIT,
@@ -43,6 +47,7 @@ from nebula.v3.domain import (
     ProviderProfile,
     utc_now,
 )
+from nebula.v3.recovery_markers import OPERATOR_RECOVERY_PAUSE
 from nebula.v3.storage import ConflictError, NebulaStore
 from nebula.v3.skill_catalog import SkillSnapshot
 from nebula.v3.providers import ModelMessage, ModelRequest, ModelResponse, ToolChoice
@@ -2015,3 +2020,97 @@ def test_goal_start_failure_reason_names_the_cause_without_host_detail():
     assert "\n" not in own
     assert len(own) < 520
     assert own.startswith("Goal work could not start: cannot read <path>")
+
+
+async def _stopped_children(service, store) -> dict[str, ChatGoal]:
+    """A running parent whose children stopped for reasons of their own."""
+
+    parent = await service.create(
+        "session",
+        GoalCreate(objective="Parent", completion_criteria=["x"], child_budget=3),
+    )
+    await service.write(
+        "session", GoalWrite(expected_revision=parent.revision, action="start")
+    )
+    children: dict[str, ChatGoal] = {}
+    for kind in ("blocked", "review", "paused"):
+        child = await service.start_child(
+            "session",
+            GoalCreate(
+                objective=kind,
+                completion_criteria=["y"],
+                completion_requires_review=kind == "review",
+            ),
+        )
+        child = await service.write(
+            child.session_id,
+            GoalWrite(expected_revision=child.revision, action="start"),
+        )
+        if kind == "review":
+            child = await store.update(
+                ChatGoal,
+                child.id,
+                agent_completion_changes(
+                    child,
+                    GoalCompletionProposal(
+                        completion_summary="All done",
+                        completion_evidence=["report.md"],
+                    ),
+                    turn_id="turn-1",
+                    now=utc_now(),
+                ),
+                expected_revision=child.revision,
+            )
+        else:
+            child = await service.write(
+                child.session_id,
+                GoalWrite(
+                    expected_revision=child.revision,
+                    action="block" if kind == "blocked" else "pause",
+                    reason=f"{kind}: which host?",
+                ),
+            )
+        children[kind] = child
+    return children
+
+
+async def test_parent_pause_keeps_the_state_of_children_that_already_stopped(tmp_path):
+    store, service = await setup_goal(tmp_path)
+    children = await _stopped_children(service, store)
+
+    await service.write_latest("session", "pause")
+
+    for child in children.values():
+        assert await service.get(child.session_id) == child
+    review = children["review"]
+    approved = await service.write(
+        review.session_id,
+        GoalWrite(expected_revision=review.revision, action="complete"),
+    )
+    assert approved.status == ChatGoalStatus.COMPLETED
+
+
+async def test_recovery_pause_marks_stopped_children_and_cancel_still_ends_them(
+    tmp_path,
+):
+    store, service = await setup_goal(tmp_path)
+    children = await _stopped_children(service, store)
+    parent = await service.get("session")
+
+    # Restart recovery must not resume them behind the operator's pause.
+    await service.write(
+        "session",
+        GoalWrite(expected_revision=parent.revision, action="pause"),
+        retain_execution_claim=True,
+    )
+    for child in children.values():
+        marked = await service.get(child.session_id)
+        assert (marked.status, marked.blocked_reason) == (
+            child.status,
+            child.blocked_reason,
+        )
+        assert OPERATOR_RECOVERY_PAUSE in marked.metadata
+
+    await service.write_latest("session", "cancel")
+    for child in children.values():
+        assert (await service.get(child.session_id)).status == ChatGoalStatus.CANCELLED

@@ -386,15 +386,7 @@ async def revise_latest(
         # Preserve execution-worker lock ordering: shared authority before
         # entity row locks. Project-local normal writes never take this path.
         await transaction.lock_shared_rows()
-        row = await transaction.session.scalar(
-            select(EntityRow)
-            .where(EntityRow.id == entity_id, EntityRow.kind == model.entity_kind)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-        if row is None:
-            raise NotFoundError(f"{model.entity_kind} entity not found: {entity_id}")
-        current = _row_to_entity(row, model)
+        current = await transaction.get_locked(model, entity_id)
         changes = plan(current)
         if not changes:
             return current
@@ -742,6 +734,19 @@ class StoreTransaction:
             raise ConflictError(
                 "Project workspace changed while preparing work; read the project and retry"
             )
+
+    async def get_locked(self, model: type[EntityT], entity_id: str) -> EntityT:
+        """Read a record's newest revision and lock it until this unit ends."""
+
+        row = await self.session.scalar(
+            select(EntityRow)
+            .where(EntityRow.id == entity_id, EntityRow.kind == model.entity_kind)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if row is None:
+            raise NotFoundError(f"{model.entity_kind} entity not found: {entity_id}")
+        return _row_to_entity(row, model)
 
     async def add(self, entity: Entity) -> Entity:
         if isinstance(entity, ChatSession):

@@ -43,6 +43,7 @@ class Recorder:
         self.provider_stops: list[str] = []
         self.harness_stops: list[tuple[str, str]] = []
         self.dispatched: list[str] = []
+        self.instructions: list[str] = []
         self.woken: list[str] = []
         self.queues_woken = 0
 
@@ -52,8 +53,9 @@ class Recorder:
     async def stop_harness(self, harness_turn_id: str, reason: str) -> None:
         self.harness_stops.append((harness_turn_id, reason))
 
-    async def dispatch(self, session_id: str, _instruction: str) -> None:
+    async def dispatch(self, session_id: str, instruction: str) -> None:
         self.dispatched.append(session_id)
+        self.instructions.append(instruction)
 
     async def wake_subagents(self, project_id: str) -> None:
         self.woken.append(project_id)
@@ -429,3 +431,61 @@ async def test_hold_api_is_authenticated_and_refuses_goal_resume_with_its_code(
     assert released.json()["held"] is False
     assert released.json()["hold"]["status"] == "released"
     assert (await goals.get(main.id)).status == ChatGoalStatus.RUNNING
+
+
+async def test_release_restores_running_children_and_leaves_a_blocked_child_blocked(
+    tmp_path,
+):
+    store, goals, service, _ = await _setup(tmp_path)
+    parent = await _goal(store)
+    working = await _goal(store, "working", parent_goal_id=parent.id)
+    asking = await _goal(
+        store,
+        "asking",
+        parent_goal_id=parent.id,
+        status=ChatGoalStatus.BLOCKED,
+        blocked_reason="Which host may I test?",
+    )
+
+    hold = await service.place("project", HoldPlace(reason="deploy"))
+    released = await service.release("project", hold.id, HoldRelease())
+
+    assert {item.goal_id for item in released.restored_goals} == {
+        parent.id,
+        working.id,
+    }
+    for session_id in ("session", "working"):
+        assert (await goals.get(session_id)).status == ChatGoalStatus.RUNNING
+    assert await goals.get("asking") == asking
+
+
+@pytest.mark.parametrize("heard", [False, True])
+async def test_release_starts_the_resume_a_hold_interrupted_unless_a_turn_heard_it(
+    tmp_path, heard
+):
+    store, goals, service, recorder = await _setup(tmp_path)
+    await _goal(store, status=ChatGoalStatus.PAUSED)
+    await goals.write_latest("session", "resume", reason="Only test 10.0.0.5")
+    if heard:
+        # A harness turn leaves the saved dispatch on the goal.
+        await store.create(
+            ChatTurn(
+                engagement_id="project",
+                session_id="session",
+                provider_profile_id="provider",
+                model="model",
+                status=ChatTurnStatus.COMPLETE,
+            )
+        )
+
+    # A second hold before that turn starts must not lose it either.
+    for _ in range(2):
+        hold = await service.place("project", HoldPlace(reason="deploy"))
+        await service.release("project", hold.id, HoldRelease())
+        await service.settle_dispatches()
+
+    goal = await goals.get("session")
+    assert len(recorder.instructions) == 2
+    for instruction in recorder.instructions:
+        assert instruction.endswith(goal.resume_instruction)
+        assert ("Only test 10.0.0.5" in instruction) is not heard

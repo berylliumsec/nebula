@@ -399,6 +399,16 @@ class _Tick:
         hold = await active_hold(self.store, goal.engagement_id, goal.session_id)
         if hold is not None:
             return skip("project_held", hold_id=hold.id)
+        if goal.parent_goal_id is not None:
+            # A child follows its parent. Pausing the parent leaves a child
+            # that had already stopped with its own reason, which may read as
+            # transient here.
+            try:
+                parent = await self.store.get(ChatGoal, goal.parent_goal_id)
+            except NotFoundError:  # diagnostic-expected: the parent goal was removed; the child stands alone
+                parent = None
+            if parent is not None and parent.status == ChatGoalStatus.PAUSED:
+                return skip("parent_goal_paused", parent_goal_id=parent.id)
         latest = await _latest_turn_status(self.store, goal.session_id)
         kind, label = classify_reason(goal, latest)
         if kind == "never":

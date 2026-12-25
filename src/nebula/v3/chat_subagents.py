@@ -54,6 +54,7 @@ import hashlib
 import json
 import re
 from collections import OrderedDict
+from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import (
@@ -3067,9 +3068,14 @@ class SubagentService:
         *,
         parent_turn_id: str | None,
         usage: ChatTokenUsage | None = None,
+        report: str | None = None,
     ) -> ChatSubagent:
         """Run the child again, in its own conversation, on the parent's
         unread messages. The record is running again when this returns.
+
+        The new round clears the record's report. ``report``, or a finished
+        round's report the parent has not received, becomes a message to the
+        parent in the same write, so it arrives once whatever happens next.
 
         Preparing the round awaits, so the record is compared with the one
         the round was started from before the new turn runs: a stop, or a
@@ -3082,6 +3088,15 @@ class SubagentService:
         if record.id in self._stopping:
             raise SubagentRoundSuperseded(f"{record.name} is being stopped")
         started_from = (record.status, record.child_turn_id)
+        if record.pending_goal_charge_turn_id is not None:
+            # An earlier debit failed. Settle it while the record still names
+            # its turn; the next settle writes its own.
+            uncharged = await self._child_turn(record)
+            if (
+                uncharged is not None
+                and uncharged.id == record.pending_goal_charge_turn_id
+            ):
+                await self._charge_parent_goal(record, uncharged)
         pending = await self.messages_for(
             record.id,
             ChatSubagentMessageDirection.TO_CHILD,
@@ -3180,30 +3195,29 @@ class SubagentService:
                 raise RuntimeError("subagent turn was not created")
             next_turn = prepared.turn
         try:
-            latest = await self.get(record.id)
-            unread = [
-                item
-                for item in (
-                    await self.messages_for(
-                        record.id,
-                        ChatSubagentMessageDirection.TO_CHILD,
-                        ChatSubagentMessageStatus.PENDING,
+            for attempt in range(1, REVISE_ATTEMPTS + 1):
+                latest = await self.get(record.id)
+                unread = [
+                    item
+                    for item in (
+                        await self.messages_for(
+                            record.id,
+                            ChatSubagentMessageDirection.TO_CHILD,
+                            ChatSubagentMessageStatus.PENDING,
+                        )
                     )
-                )
-                if item.id in {message.id for message in pending}
-            ]
-            if (
-                record.id in self._stopping
-                or (latest.status, latest.child_turn_id) != started_from
-                or len(unread) != len(pending)
-            ):
-                raise SubagentRoundSuperseded(
-                    f"{record.name} changed while its next round was prepared"
-                )
-            record = await self.store.update(
-                ChatSubagent,
-                latest.id,
-                {
+                    if item.id in {message.id for message in pending}
+                ]
+                if (
+                    record.id in self._stopping
+                    or (latest.status, latest.child_turn_id) != started_from
+                    or len(unread) != len(pending)
+                ):
+                    raise SubagentRoundSuperseded(
+                        f"{record.name} changed while its next round was prepared"
+                    )
+                carried = await self._carried_report(latest, report)
+                changes: dict[str, Any] = {
                     "status": ChatSubagentStatus.RUNNING,
                     "finished_at": None,
                     "result": "",
@@ -3230,9 +3244,21 @@ class SubagentService:
                         if parent_turn_id is not None and _retracted(latest)
                         else {}
                     ),
-                },
-                expected_revision=latest.revision,
-            )
+                }
+                try:
+                    async with self.store.transaction() as transaction:
+                        record = await transaction.update(
+                            ChatSubagent,
+                            latest.id,
+                            changes,
+                            expected_revision=latest.revision,
+                        )
+                        if carried is not None:
+                            await transaction.add(carried)
+                    break
+                except RevisionConflict:  # diagnostic-expected: the round's charge or its report's delivery saved first; decide again on that
+                    if attempt == REVISE_ATTEMPTS:
+                        raise
         except Exception:
             if prepared is not None:
                 (await self.chat.cancel_turn(next_turn.id))
@@ -3250,6 +3276,37 @@ class SubagentService:
             (await self.harness_runtime.start_chat_turn(harness_turn.id))
         self._notify()
         return record
+
+    async def _carried_report(
+        self, record: ChatSubagent, report: str | None
+    ) -> ChatSubagentMessage | None:
+        """The message that keeps a finished round's report for the parent."""
+
+        if report is None:
+            if (
+                record.status not in CHAT_SUBAGENT_TERMINAL_STATUSES
+                or self._reported(record)
+                or _retracted(record)
+            ):
+                return None
+            report = await self._report_text(record)
+        return ChatSubagentMessage(
+            engagement_id=record.engagement_id,
+            subagent_id=record.id,
+            parent_session_id=record.parent_session_id,
+            direction=ChatSubagentMessageDirection.TO_PARENT,
+            content=_bounded(
+                f"Report for round {record.rounds} (it is now working on your "
+                f"newer message in round {record.rounds + 1}):\n\n"
+                + (
+                    _report_excerpt(report, MESSAGE_CHARACTERS - 200)
+                    or "No report was produced."
+                ),
+                MESSAGE_CHARACTERS,
+            ),
+            # Already shown in the transcript, though a harness has not read it.
+            posted_message_id=record.result_message_id,
+        )
 
     # -- messages ----------------------------------------------------------
 
@@ -4526,13 +4583,14 @@ class SubagentService:
             # The parent wrote while this round was finishing. Its report goes
             # to the parent as a message and the next round takes the unread
             # messages, so neither side loses anything.
-            finished_round = record.rounds
-            # Debit the completed turn before advancing the record to its next
-            # round, so restart cannot lose the old child identity.
-            (await self._charge_parent_goal(record, turn))
             try:
+                # Debit the completed turn before advancing the record to its
+                # next round, so restart cannot lose the old child identity.
+                # Without the debit no round starts: the settle below reports
+                # this one and keeps its charge pending.
+                (await self._charge_parent_goal(record, turn))
                 record = await self._start_round(
-                    record, parent_turn_id=None, usage=usage
+                    record, parent_turn_id=None, usage=usage, report=result
                 )
             except SubagentRoundSuperseded:  # diagnostic-expected: a stop or another settle owns the record; record this round's outcome
                 pass
@@ -4550,18 +4608,6 @@ class SubagentService:
                     1_000,
                 )
             else:
-                (
-                    await self._add_message(
-                        record,
-                        ChatSubagentMessageDirection.TO_PARENT,
-                        f"Report for round {finished_round} (it is now working on your "
-                        f"newer message in round {record.rounds}):\n\n"
-                        + (
-                            _report_excerpt(result, MESSAGE_CHARACTERS - 200)
-                            or "No report was produced."
-                        ),
-                    )
-                )
                 if deliver:
                     await self._deliver(record)
                 return
@@ -4587,7 +4633,7 @@ class SubagentService:
         except ConflictError:  # diagnostic-expected: another settle path already recorded this terminal state
             return
         self._notify()
-        (await self._charge_parent_goal(record, turn))
+        (await self._settle_goal_charge(record, turn))
         if deliver:
             await self._deliver(record)
             await self._propagate_descendant_report(record)
@@ -4765,6 +4811,24 @@ class SubagentService:
         if goal_id is None:
             return
         (await self._true_up_goal_charge(goal_id, record.id, turn))
+
+    async def _settle_goal_charge(self, record: ChatSubagent, turn: ChatTurn) -> None:
+        """Debit a finished round without letting a failure hold its report.
+
+        The record keeps ``pending_goal_charge_turn_id`` until the debit
+        lands, so a restart repair, or the next round's start, charges it.
+        """
+
+        try:
+            await self._charge_parent_goal(record, turn)
+        except Exception as exc:
+            record_caught_exception(
+                "chat",
+                "chat.subagent.settle_charge_failed",
+                "A finished subagent's usage could not be charged to its goal; the charge stays pending.",
+                exc,
+                stage="subagent-settle",
+            )
 
     async def _ancestor_goal_id(self, record: ChatSubagent) -> str | None:
         """A descendant spends the same goal budget as its root supervisor."""
@@ -4977,113 +5041,138 @@ class SubagentService:
     async def _true_up_goal_charge(
         self, goal_id: str, subagent_id: str, turn: ChatTurn
     ) -> None:
+        """Add what ``turn`` used and has not been charged yet to its goal.
+
+        Subagents that finish together all debit one goal record. A debit
+        that loses to another writer reads again and charges the rest; after
+        ``REVISE_ATTEMPTS`` losses it locks the goal, so it cannot lose.
+        """
+
         charge_id = str(
             uuid5(NAMESPACE_URL, f"nebula:chat-goal-charge:{goal_id}:{turn.id}")
         )
-        for _ in range(3):
+        paused: ChatGoal | None = None
+        for _ in range(REVISE_ATTEMPTS):
             try:
-                goal = await self.store.get(ChatGoal, goal_id)
-            except NotFoundError:  # diagnostic-expected: the parent goal was removed
-                return
-            try:
-                charge: ChatGoalUsageCharge | None = await self.store.get(
-                    ChatGoalUsageCharge, charge_id
+                paused = await self._debit_goal(
+                    goal_id,
+                    charge_id,
+                    subagent_id,
+                    turn,
+                    read=self.store.get,
+                    begin=self.store.transaction,
                 )
-            except NotFoundError:  # diagnostic-expected: this turn's first debit
-                charge = None
-            try:
-                record: ChatSubagent | None = await self.get(subagent_id)
-            except NotFoundError:  # diagnostic-expected: record deleted with its conversation; the debit still stands
-                record = None
-            clear_pending = (
-                record is not None and record.pending_goal_charge_turn_id == turn.id
-            )
-            delta = _subtract_usage(
-                turn.usage, charge.usage if charge is not None else ChatTokenUsage()
-            )
-            if delta == ChatTokenUsage():
-                if clear_pending and record is not None:
-                    try:
-                        (
-                            await self.store.update(
-                                ChatSubagent,
-                                record.id,
-                                {"pending_goal_charge_turn_id": None},
-                                expected_revision=record.revision,
-                            )
-                        )
-                    except (
-                        ConflictError
-                    ):  # diagnostic-expected: reread a concurrent settle and retry
-                        continue
-                return
-            combined = _add_usage(goal.usage, delta)
-            changes: dict[str, Any] = {"usage": combined}
-            exhausted = (
-                goal.status == ChatGoalStatus.RUNNING
-                and goal.token_budget is not None
-                and combined.total_tokens >= goal.token_budget
-            )
-            if exhausted:
-                paused_at = utc_now()
-                changes.update(
-                    {
-                        "status": ChatGoalStatus.PAUSED,
-                        "paused_at": paused_at,
-                        "active_since": None,
-                        "elapsed_seconds": goal.active_elapsed_seconds(paused_at),
-                        "blocked_reason": GOAL_BUDGET_SUBAGENT_NOTE,
-                    }
+                break
+            except ConflictError:  # diagnostic-expected: a concurrent debit or goal write won; reread and charge the rest
+                await asyncio.sleep(0)
+        else:
+            from .butler_oversight import project_stream_id
+
+            async with self.store.transaction(immediate=True) as transaction:
+                # The lock order of revise_latest and of goal transitions:
+                # shared rows, the project's event stream, then the goal.
+                await transaction.lock_shared_rows()
+                await transaction.lock_operation_stream(
+                    project_stream_id(turn.engagement_id)
                 )
-            try:
-                async with self.store.transaction() as transaction:
-                    if charge is None:
-                        (
-                            await transaction.add(
-                                ChatGoalUsageCharge(
-                                    id=charge_id,
-                                    engagement_id=turn.engagement_id,
-                                    goal_id=goal.id,
-                                    subagent_id=subagent_id,
-                                    child_turn_id=turn.id,
-                                    usage=turn.usage,
-                                )
-                            )
-                        )
-                    else:
-                        (
-                            await transaction.update(
-                                ChatGoalUsageCharge,
-                                charge.id,
-                                {"usage": turn.usage},
-                                expected_revision=charge.revision,
-                            )
-                        )
-                    (
-                        await transaction.update(
-                            ChatGoal,
-                            goal.id,
-                            changes,
-                            expected_revision=goal.revision,
+                paused = await self._debit_goal(
+                    goal_id,
+                    charge_id,
+                    subagent_id,
+                    turn,
+                    read=transaction.get_locked,
+                    begin=lambda: nullcontext(transaction),
+                )
+        if paused is not None:
+            (await self.stop_goal_subagents_soon(paused, GOAL_BUDGET_STOP_NOTE))
+
+    @staticmethod
+    async def _debit_goal(
+        goal_id: str,
+        charge_id: str,
+        subagent_id: str,
+        turn: ChatTurn,
+        *,
+        read: Callable[..., Awaitable[Any]],
+        begin: Callable[[], AbstractAsyncContextManager[StoreTransaction]],
+    ) -> ChatGoal | None:
+        """Write one debit; returns the goal when its budget paused it."""
+
+        try:
+            goal: ChatGoal = await read(ChatGoal, goal_id)
+        except NotFoundError:  # diagnostic-expected: the parent goal was removed
+            return None
+        try:
+            charge: ChatGoalUsageCharge | None = await read(
+                ChatGoalUsageCharge, charge_id
+            )
+        except NotFoundError:  # diagnostic-expected: this turn's first debit
+            charge = None
+        try:
+            record: ChatSubagent | None = await read(ChatSubagent, subagent_id)
+        except NotFoundError:  # diagnostic-expected: record deleted with its conversation; the debit still stands
+            record = None
+        clear_pending = (
+            record is not None and record.pending_goal_charge_turn_id == turn.id
+        )
+        delta = _subtract_usage(
+            turn.usage, charge.usage if charge is not None else ChatTokenUsage()
+        )
+        charged = delta == ChatTokenUsage()
+        if charged and not clear_pending:
+            return None
+        combined = _add_usage(goal.usage, delta)
+        changes: dict[str, Any] = {"usage": combined}
+        exhausted = (
+            not charged
+            and goal.status == ChatGoalStatus.RUNNING
+            and goal.token_budget is not None
+            and combined.total_tokens >= goal.token_budget
+        )
+        if exhausted:
+            paused_at = utc_now()
+            changes.update(
+                {
+                    "status": ChatGoalStatus.PAUSED,
+                    "paused_at": paused_at,
+                    "active_since": None,
+                    "elapsed_seconds": goal.active_elapsed_seconds(paused_at),
+                    "blocked_reason": GOAL_BUDGET_SUBAGENT_NOTE,
+                }
+            )
+        async with begin() as transaction:
+            if not charged:
+                # The goal first: every debit of one goal queues on its row
+                # before it writes its own charge.
+                await transaction.update(
+                    ChatGoal, goal.id, changes, expected_revision=goal.revision
+                )
+                if charge is None:
+                    await transaction.add(
+                        ChatGoalUsageCharge(
+                            id=charge_id,
+                            engagement_id=turn.engagement_id,
+                            goal_id=goal.id,
+                            subagent_id=subagent_id,
+                            child_turn_id=turn.id,
+                            usage=turn.usage,
                         )
                     )
-                    if clear_pending and record is not None:
-                        (
-                            await transaction.update(
-                                ChatSubagent,
-                                record.id,
-                                {"pending_goal_charge_turn_id": None},
-                                expected_revision=record.revision,
-                            )
-                        )
-            except ConflictError:  # diagnostic-expected: a concurrent debit or goal write won; reread and charge the rest
-                continue
-            if exhausted:
-                (await self.stop_goal_subagents_soon(goal, GOAL_BUDGET_STOP_NOTE))
-            return
-        raise ConflictError(
-            "subagent usage could not be charged after concurrent updates"
-        )
+                else:
+                    await transaction.update(
+                        ChatGoalUsageCharge,
+                        charge.id,
+                        {"usage": turn.usage},
+                        expected_revision=charge.revision,
+                    )
+            if clear_pending and record is not None:
+                await transaction.update(
+                    ChatSubagent,
+                    record.id,
+                    {"pending_goal_charge_turn_id": None},
+                    expected_revision=record.revision,
+                )
+        return goal if exhausted else None
 
     async def stop_goal_subagents_soon(self, goal: ChatGoal, reason: str) -> None:
         """Stop a goal's running subagents once its budget has paused it.
@@ -6011,11 +6100,15 @@ class SubagentService:
             ):  # diagnostic-expected: recovery rereads a concurrent old-worker write
                 pass
             return False
-        if turn is not None and turn.id == record.pending_goal_charge_turn_id:
-            (await self._charge_parent_goal(record, turn))
-        if deliver:
-            await self._deliver(record)
-        await self._propagate_descendant_report(record)
+        try:
+            if turn is not None and turn.id == record.pending_goal_charge_turn_id:
+                (await self._charge_parent_goal(record, turn))
+        finally:
+            # A failed debit stays pending for a later pass; the report goes
+            # out now.
+            if deliver:
+                await self._deliver(record)
+            await self._propagate_descendant_report(record)
         return True
 
     async def _reconcile_running_after_restart(

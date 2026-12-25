@@ -623,3 +623,27 @@ def test_a_recoverable_refusal_block_is_not_resumed_blindly():
     kind, label = classify_reason(goal)
     assert kind == "never"
     assert label.startswith("core_reason_not_transient:recoverable refusal")
+
+
+async def test_a_stopped_child_is_not_resumed_while_its_parent_is_paused(tmp_path):
+    store = NebulaStore(tmp_path / "core.db")
+    project, profile = await _project(store)
+    parent = await _goal(store, project, profile, status=ChatGoalStatus.PAUSED)
+    child = await _goal(
+        store,
+        project,
+        profile,
+        status=ChatGoalStatus.PAUSED,
+        reason="Response failed before the goal finished. Review the error, then resume the goal.",
+        parent_goal_id=parent.id,
+    )
+    work = FakeWork(store)
+
+    result = await run_hygiene_tick(store, work, _policy(tmp_path, [project.id]))
+
+    assert not any(name == "goal_action" for name, _ in work.calls)
+    assert [
+        entry["reason"]
+        for entry in result["actions"]
+        if entry["action"] == "resume" and entry["goal_id"] == child.id
+    ] == ["parent_goal_paused"]

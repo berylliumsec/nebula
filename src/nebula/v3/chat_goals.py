@@ -12,7 +12,7 @@ from .recovery_markers import (
 )
 from .async_utils import MaybeAsync, call_async
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Literal, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -1105,6 +1105,30 @@ class ChatGoalService:
         )
         return any(turn.status not in _ENDED_TURN_STATUSES for turn in holders)
 
+    async def _unheard_dispatch(self, goal: ChatGoal) -> str | None:
+        """The saved start or resume instruction no turn has carried yet.
+
+        Only a provider goal's turn removes the saved dispatch, so one that a
+        later turn of the chat followed is spent, as the goal reconciler
+        reads it.
+        """
+
+        dispatch = saved_goal_dispatch(goal)
+        if dispatch is None:
+            return None
+        async with self.store.database.session() as database:
+            started = await database.scalar(
+                select(EntityRow.id)
+                .where(
+                    EntityRow.kind == ChatTurn.entity_kind,
+                    EntityRow.chat_session_id == goal.session_id,
+                    EntityRow.created_at
+                    >= datetime.fromtimestamp(dispatch[0], timezone.utc),
+                )
+                .limit(1)
+            )
+        return None if started is not None else dispatch[1]
+
     async def write(
         self,
         session_id: str,
@@ -1336,15 +1360,20 @@ class ChatGoalService:
                     "reviewed_at": now.isoformat(),
                 }
             if not allow_pending_recovery:
+                instruction = (
+                    sent_back_instruction(goal.resume_instruction, body.reason)
+                    if goal.awaiting_completion_review
+                    else resumed_instruction(goal.resume_instruction, body.reason)
+                )
+                if hold_id is not None:
+                    # The hold may have paused the goal before the turn its
+                    # last start or resume asked for; release starts that one.
+                    instruction = await self._unheard_dispatch(goal) or instruction
                 changes.setdefault("metadata", dict(goal.metadata))[
                     GOAL_RESUME_DISPATCH
                 ] = {
                     "requested_at": now.timestamp(),
-                    "instruction": (
-                        sent_back_instruction(goal.resume_instruction, body.reason)
-                        if goal.awaiting_completion_review
-                        else resumed_instruction(goal.resume_instruction, body.reason)
-                    ),
+                    "instruction": instruction,
                 }
         elif body.action == "cancel":
             if goal.status in {ChatGoalStatus.COMPLETED, ChatGoalStatus.CANCELLED}:
@@ -2157,6 +2186,27 @@ class ChatGoalService:
             # child stays a draft rather than becoming resumable without ever
             # having started. Cancelling still retires drafts.
             if status == ChatGoalStatus.PAUSED and child.status == ChatGoalStatus.DRAFT:
+                continue
+            # A child that already stopped has nothing left to pause. Its own
+            # state says why it stopped and what it needs: a question, a
+            # completion awaiting review, its pause reason. Recovery still
+            # must not resume it once the operator pauses its parent.
+            if (
+                status == ChatGoalStatus.PAUSED
+                and child.status != ChatGoalStatus.RUNNING
+            ):
+                if operator_recovery_pause:
+                    await transaction.update(
+                        ChatGoal,
+                        child.id,
+                        {
+                            "metadata": {
+                                **child.metadata,
+                                OPERATOR_RECOVERY_PAUSE: now.isoformat(),
+                            }
+                        },
+                        expected_revision=child.revision,
+                    )
                 continue
             (
                 await transaction.update(

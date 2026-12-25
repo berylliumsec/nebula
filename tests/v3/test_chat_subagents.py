@@ -2152,7 +2152,7 @@ async def test_failed_parent_resume_fails_the_turn_and_posts_reports(
         await _until(_check_2058)
 
         parent = await store.get(ChatTurn, parent_turn_id)
-        assert "no longer enabled" in (parent.error or "")
+        assert "provider is disabled" in (parent.error or "")
         assert parent.execution_claim_id is None
         # The conversation is free again and the report was not withheld.
         assert (await chat.pending_turn(parent.session_id)) is None
@@ -3507,3 +3507,71 @@ async def test_stopped_subagent_reports_messages_it_never_read(tmp_path: Path) -
 
 
 pytestmark = pytest.mark.anyio
+
+
+async def test_message_to_a_just_finished_subagent_keeps_its_unread_report(
+    tmp_path: Path,
+) -> None:
+    """The child finishes while the parent's model writes its message."""
+
+    async def message_after_child_finished(_request) -> ModelResponse:
+        async def finished() -> bool:
+            records = await store.list_entities(ChatSubagent)
+            return bool(records) and records[0].status == ChatSubagentStatus.COMPLETED
+
+        await _until(finished)
+        (record,) = await store.list_entities(ChatSubagent)
+        assert record.reported_at is None
+        return _call(
+            "p2",
+            "message_subagent",
+            subagent_id=record.id,
+            message="Also check the backups.",
+        )
+
+    provider = RoutedProvider(
+        parent=[
+            _call(
+                "p1",
+                "start_subagent",
+                task="Check the certificates.",
+                name="Certs",
+                context=None,
+            ),
+            message_after_child_finished,
+            _call("p3", "wait_subagents", subagent_ids=None, mode=None),
+            _finish("p4"),
+            _response(text="Done."),
+        ],
+        child=[
+            _response(text="ROUND-ONE: the certificate expired."),
+            _response(text="ROUND-TWO: backups are fine."),
+        ],
+    )
+    store, project, _, chat = await _setup(tmp_path, provider)
+    prepared = await chat.prepare_async(
+        _request(project, content="Check certs.", allow_subagents=True)
+    )
+    turn_id = await chat.start_provider_turn(prepared)
+
+    async def answered() -> bool:
+        return (await store.get(ChatTurn, turn_id)).status == ChatTurnStatus.COMPLETE
+
+    await _until(answered)
+
+    turn = await store.get(ChatTurn, turn_id)
+    results = [
+        json.dumps(_result(entry))
+        for name in ("message_subagent", "wait_subagents", "list_subagents")
+        for entry in await _entries(store, turn, name)
+    ]
+    for report in ("ROUND-ONE", "ROUND-TWO"):
+        assert sum(result.count(report) for result in results) == 1, report
+    (carried,) = [
+        item
+        for item in await store.list_entities(ChatSubagentMessage)
+        if item.direction == ChatSubagentMessageDirection.TO_PARENT
+    ]
+    assert carried.content.startswith("Report for round 1 ")
+    assert carried.status == ChatSubagentMessageStatus.DELIVERED
+    await chat.shutdown()
