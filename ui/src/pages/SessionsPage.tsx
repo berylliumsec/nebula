@@ -26,6 +26,7 @@ import { isPendingRequest, pendingApprovalId, useSessionState } from "./useSessi
 import { RefreshCw } from "lucide-react";
 import { ChatEvidence } from "../components/ChatEvidence";
 import { useChatImageDrafts } from "./useChatImageDrafts";
+import type { SelectionActionDraft } from "../components/selection";
 import { forgetUnsettledSends, historyHasSend, newestSequence, rememberUnsettledSend, sendWasRefused, unconfirmedSendMessage, unsettledSends, withoutUnsentText, withUnsentText, type UnsentMessage } from "./unsettledSends";
 import { useChatQueue, type QueueItem } from "./useChatQueue";
 import { newEditorBufferId, useAdoptWorkbenchEditorSession } from "../state/WorkbenchEditorContext";
@@ -73,7 +74,7 @@ import { MobileAttentionInbox } from "../components/MobileAttentionInbox";
 import { MobileMorePanel } from "../components/MobileMorePanel";
 import { MobileDrawerFooter, MobileDrawerProject } from "../components/MobileDrawerChrome";
 import { MobileApprovals } from "../components/MobileApprovals";
-import { lazy, memo, startTransition, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent as ReactClipboardEvent, type CSSProperties, type DragEvent as ReactDragEvent, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
+import { lazy, memo, startTransition, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type ChangeEvent, type ClipboardEvent as ReactClipboardEvent, type CSSProperties, type DragEvent as ReactDragEvent, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import {useComposerAutosize} from "./useComposerAutosize";
 import { createPortal } from "react-dom";
 import { defaultRangeExtractor, useVirtualizer } from "@tanstack/react-virtual";
@@ -1242,6 +1243,7 @@ function WorkbenchGuideAction({ onOpen, assistantSettingsOpen, view, refreshCata
   return null;
 }
 
+const NO_CONTEXT: SelectionActionDraft[] = [];
 const SIDE_CHAT_RESTORE_ERROR = "Could not restore this conversation's side chat. Retry from the side chat button.";
 
 export function SessionsPage({ entry }: { entry?: WorkbenchEntryRead }) {
@@ -1267,6 +1269,9 @@ function SidePanelTabs({ idPrefix, sideChats, toolTabs, activeSideId, activeTool
     </div>
   </div>;
 }
+
+type SubmitQueueOptions = { paused?: boolean; first?: boolean; interrupt?: boolean; key?: string; uncertain?: boolean };
+type ResentMessage = UnsentMessage & { contentBlocks: ConversationMessage["contentBlocks"] };
 
 function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSideChat = false, sideChatParentTitle, sideChatTabs = [], onSelectSideChat, onSelectToolTab, onBackToMainChat, onCloseSideChat, onShowConversations, sideChatConversationListOpen = false, onSideChatUnavailable, sideChatClosing = false, sideChatCloseError }: { workbench?: WorkbenchState; entry?: WorkbenchEntryRead; embeddedSideChat?: boolean; sideChatParentTitle?: string; sideChatTabs?: ChatSessionSummary[]; onSelectSideChat?: (id: string) => void; onSelectToolTab?: (id: string) => void; onBackToMainChat?: () => void; onCloseSideChat?: () => void; onShowConversations?: () => void; sideChatConversationListOpen?: boolean; onSideChatUnavailable?: () => void; sideChatClosing?: boolean; sideChatCloseError?: string } = {}) {
   const {mobileListOpen, setMobileListOpen, mobileMoreOpen, setMobileMoreOpen, mobileConversationMenuOpen, setMobileConversationMenuOpen,
@@ -1302,7 +1307,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
   useGuideAction("open-goal-editor", () => setStudioGoalOpen(true));
   const {
     assistantDraftNotice,
-    assistantDrafts,
+    assistantDrafts: contextPack,
     clearAssistantDraftNotice,
     clearAssistantDrafts,
     consumeAssistantDrafts,
@@ -1317,6 +1322,10 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     requestChatContext,
     registerAssistantSnapshot,
   } = useWorkbenchDrafts();
+  // The pack belongs to the main chat; a side chat never sends it.
+  const assistantDrafts = embeddedSideChat ? NO_CONTEXT : contextPack;
+  const assistantDraftsRef = useRef(assistantDrafts);
+  assistantDraftsRef.current = assistantDrafts;
   const [searchParams] = useSearchParams();
   const requestedSessionId = searchParams.get(embeddedSideChat ? "sideChat" : "session") ?? "";
   const requestedSideChatId = embeddedSideChat || shellOnly ? "" : searchParams.get("sideChat") ?? "";
@@ -1360,7 +1369,13 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
 
   }, { replace: true });
   const consumedSelectionHandoff = useRef<string | null>(null);
-  const clearSubmittedContext = () => {
+  const clearSubmittedContext = (submitted: SelectionActionDraft[]) => {
+    if (embeddedSideChat) return;
+    if (assistantDraftsRef.current.some((item) => !submitted.includes(item))) {
+      // More was added while the message was being checked.
+      consumeAssistantDrafts(submitted);
+      return;
+    }
     consumedSelectionHandoff.current = latestSearchParams().get("handoff");
     clearAssistantDrafts();
   };
@@ -1848,7 +1863,8 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
   useProjectRuntimeRecovery(api, projectReadsRuntimeWait, () => { setProjectReadsRuntimeWait(0); setProjectReadsEpoch(value => value + 1); });
   // Another project never inherits this one's wait for its worker.
   useEffect(() => { setProjectReadsRuntimeWait(0); }, [engagement?.id]);
-  const olderHistoryReadRef = useRef(false);
+  // The selection whose earlier messages are being read; another one can read its own.
+  const olderHistoryReadRef = useRef<number | undefined>(undefined);
   const [sessionReadReady, setSessionReadReady] = useState(true);
   const chatPreviews = useMemo(() => new ChatPreviewCache<{
     messages: ConversationMessage[];
@@ -1934,7 +1950,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       const frame = requestAnimationFrame(() => document.getElementById(`chat-message-${messageId}`)?.focus({preventScroll: true}));
       return () => cancelAnimationFrame(frame);
     }
-    if (hasOlderHistory && !olderHistoryReadRef.current) void loadOlderHistory(messageId);
+    if (hasOlderHistory && olderHistoryReadRef.current !== sessionSelectionGenerationRef.current) void loadOlderHistory(messageId);
   }, [searchParams, loadingHistory, messages.length, hasOlderHistory, subagentResultMessageIds]);
   const chatFollowBottomRef = useRef(true);
   const initialTailSessionRef = useRef<string | undefined>(undefined);
@@ -2161,6 +2177,11 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
   const activeFollowUpStorageKey = engagement
     ? chatFollowUpStorageKey(engagement.id, sessionId || undefined, storageScope?.key)
     : "";
+  const submissionsRef = useRef(new Set<string>());
+  const shownSubmissionsRef = useRef<Array<() => void>>([]);
+  const [, renderSubmission] = useReducer((count: number) => count + 1, 0);
+  const submittingMessage = submissionsRef.current.has(activeDraftStorageKey);
+  useEffect(() => { shownSubmissionsRef.current.splice(0).forEach((release) => release()); });
   const imageDrafts = useChatImageDrafts(activeDraftStorageKey);
   const pendingImages = imageDrafts.images;
   const uploadingImage = imageDrafts.uploading;
@@ -4396,6 +4417,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     setHistoryRequestPending(true);
     setHistoryBeforeId(undefined);
     setHasOlderHistory(false);
+    setOlderHistoryLoading(false);
     setOlderHistoryError(undefined);
     setTranscriptRuntimeWait(0);
     transcriptRuntimeSessionRef.current = undefined;
@@ -4786,11 +4808,12 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
   });
 
   async function loadOlderHistory(targetMessageId?: string) {
-    if (!api || !sessionId || !hasOlderHistory || !historyBeforeId || olderHistoryReadRef.current) return;
-    olderHistoryReadRef.current = true;
+    if (!api || !sessionId || !hasOlderHistory || !historyBeforeId) return;
+    const generation = sessionSelectionGenerationRef.current;
+    if (olderHistoryReadRef.current === generation) return;
+    olderHistoryReadRef.current = generation;
     setOlderHistoryLoading(true);
     setOlderHistoryError(undefined);
-    const generation = sessionSelectionGenerationRef.current;
     try {
       let before = historyBeforeId;
       let hasMore = true;
@@ -4829,7 +4852,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       void logCaughtDiagnostic("interface.sessions_page.older_history", "Earlier messages could not be loaded.", error, "sessions_page");
       setOlderHistoryError(error instanceof Error ? error.message : "Earlier messages could not be loaded.");
     } finally {
-      olderHistoryReadRef.current = false;
+      if (olderHistoryReadRef.current === generation) olderHistoryReadRef.current = undefined;
       if (generation === sessionSelectionGenerationRef.current) setOlderHistoryLoading(false);
     }
   }
@@ -5021,6 +5044,12 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     setMessageActionStatus("Not sent: another chat was opened first. The message is kept in its own chat.");
   };
 
+  /** Take a submitted message out of its chat's draft, unless the operator has changed the text since. */
+  const takeSubmittedDraft = (submitted: string) => {
+    if (activeDraftStorageKey) draftStore.write(activeDraftStorageKey, withoutUnsentText(submitted, draftStore.read(activeDraftStorageKey)));
+    if (chatIsOpen()) setDraft((current) => withoutUnsentText(submitted, current));
+  };
+
   /** Give an unsent message back to the open chat's composer, above anything typed since. */
   const returnToComposer = (unsent: UnsentMessage) => {
     setDraft((current) => {
@@ -5076,6 +5105,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     if (activeChatHold) return "This chat is on hold. Release it, then resend.";
     if (assistantSettingsBusy) return "Assistant settings are still saving. Resend once they are saved.";
     if (composerBusy) return "A response is still active. Resend once it finishes.";
+    if (submittingMessage) return "Another message is being sent. Resend once it has gone.";
     if (!(runtimeKind === "provider" ? selectedProvider : selectedHarness)) return "This chat's assistant is not available. Choose another in Assistant settings, then resend.";
     if (!runtimeModel.trim()) return "No model is selected. Choose one in Assistant settings, then resend.";
     return undefined;
@@ -5890,8 +5920,37 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     }
   };
 
-  const submit = async (event?: FormEvent, queuedFollowUp?: ChatFollowUp, queueOptions?: { paused?: boolean; first?: boolean; interrupt?: boolean; key?: string; uncertain?: boolean }, resent?: UnsentMessage & { contentBlocks: ConversationMessage["contentBlocks"] }) => {
+  // The checks before a send can wait on Core. Until one ends, the same chat
+  // takes no second submission, which would send the same text again.
+  const submit = async (event?: FormEvent, queuedFollowUp?: ChatFollowUp, queueOptions?: SubmitQueueOptions, resent?: ResentMessage) => {
     event?.preventDefault();
+    const key = queuedFollowUp ? `${activeDraftStorageKey}:${queuedFollowUp.id}` : activeDraftStorageKey;
+    if (submissionsRef.current.has(key)) {
+      if (resent) {
+        returnToComposer(resent);
+        setChatError(notSentMessage("Another message was being sent.", true));
+      }
+      return;
+    }
+    submissionsRef.current.add(key);
+    renderSubmission();
+    let held = true;
+    const release = () => {
+      if (held) submissionsRef.current.delete(key);
+      held = false;
+    };
+    try {
+      return await sendMessage(release, queuedFollowUp, queueOptions, resent);
+    } finally {
+      if (held) {
+        release();
+        renderSubmission();
+      }
+    }
+  };
+
+  /** `release` lets this chat take another submission; call it once this one shows as sending. */
+  const sendMessage = async (release: () => void, queuedFollowUp?: ChatFollowUp, queueOptions?: SubmitQueueOptions, resent?: ResentMessage): Promise<true | undefined> => {
     if (runtimeProfilesLoading || requestedSessionPending || (sessionId && !sessionReadReady)) return;
     const activeTurn = composerBusy;
     if (activeTurn && !queuedFollowUp && !queueOptions) {
@@ -5905,9 +5964,10 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
         && !pendingImages.length
         && !assistantDrafts.length;
       if (canSteer && text) {
+        release();
         await steerCurrentHarness(text);
       } else if (text || pendingImages.length || assistantDrafts.length) {
-        await submit(undefined, undefined, {});
+        return sendMessage(release, undefined, {});
       }
       return;
     }
@@ -6142,7 +6202,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       }
       if (!queuedFollowUp) {
         setDraft(current => current.trim() === content ? "" : current);
-        clearSubmittedContext();
+        clearSubmittedContext(assistantDrafts);
       }
       setMessageActionStatus("Saved in Core. Queued work continues after all browser tabs close.");
       return true;
@@ -6167,14 +6227,16 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     if (composerSend) {
       // Sending again is the operator's decision about what came back.
       forgetUnsettledSends(activeDraftStorageKey, (send) => Boolean(send.returned) || messages.some((message) => message.id === send.userId));
-      if (activeDraftStorageKey) draftStore.clear(activeDraftStorageKey);
-      setDraft("");
-      imageDrafts.update(activeDraftStorageKey, () => []);
-      clearSubmittedContext();
+      // Whatever was typed or attached while the message was checked stays.
+      takeSubmittedDraft(submittedDraft);
+      imageDrafts.update(activeDraftStorageKey, (current) => current.filter((image) => !submittedImages.includes(image)));
+      clearSubmittedContext(assistantDrafts);
     }
     setChatError(undefined);
     setFailedProviderRecovery(undefined);
     setSending(true);
+    // Released after the render that shows the send, so no click falls between.
+    shownSubmissionsRef.current.push(release);
     liveGoalStreamBytesRef.current = chatRequest.goalId ? utf8Length(content) : 0;
     setLiveGoalTokenEstimate(estimateTokensFromBytes(liveGoalStreamBytesRef.current));
     if (runtimeKind === "harness") {
@@ -6193,7 +6255,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       // The structured invocation belongs to this accepted turn only. The
       // visible `$skill-name` remains in the submitted transcript, while the
       // composer is ready for the next request immediately.
-      setHarnessSkillPath("");
+      setHarnessSkillPath((current) => current === harnessSkillPath ? "" : current);
       setSkillToken(undefined);
     }
 
@@ -6785,8 +6847,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     setChatError(undefined);
     try {
       await api.steerHarnessTurn(turnId, text);
-      if (activeDraftStorageKey) draftStore.clear(activeDraftStorageKey);
-      if (chatIsOpen()) setDraft("");
+      takeSubmittedDraft(text);
       if (chatIsOpen()) setMessageActionStatus("Guidance sent to the active harness turn.");
     } catch (error) {
       void logCaughtDiagnostic("interface.sessions_page.harness_steer", "The active harness turn could not be steered.", error, "sessions_page");
@@ -6988,9 +7049,9 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
   );
   const composerBusy = sending || authoritativeProviderBusy || pendingResponseActive || Boolean(interruptedRecovery) || Boolean(waitingCallback);
   // Core refuses new turns in a held project; the draft stays until release.
-  const canSend = Boolean(!requestedSessionPending && (!sessionId || sessionReadReady) && api && coreState === "online" && engagement && runtimeReady && runtimeModel.trim() && (draft.trim() || pendingImages.length) && !composerBusy && !assistantSettingsBusy && !uploadingImage && !projectHold.held && !activeChatHold);
+  const canSend = Boolean(!requestedSessionPending && (!sessionId || sessionReadReady) && api && coreState === "online" && engagement && runtimeReady && runtimeModel.trim() && (draft.trim() || pendingImages.length) && !composerBusy && !assistantSettingsBusy && !uploadingImage && !submittingMessage && !projectHold.held && !activeChatHold);
   // Release and send needs everything Send does except the chat's own hold.
-  const canReleaseAndSend = Boolean(activeChatHold && !requestedSessionPending && sessionReadReady && api && coreState === "online" && engagement && runtimeReady && runtimeModel.trim() && (draft.trim() || pendingImages.length) && !composerBusy && !assistantSettingsBusy && !uploadingImage);
+  const canReleaseAndSend = Boolean(activeChatHold && !requestedSessionPending && sessionReadReady && api && coreState === "online" && engagement && runtimeReady && runtimeModel.trim() && (draft.trim() || pendingImages.length) && !composerBusy && !assistantSettingsBusy && !uploadingImage && !submittingMessage);
   const canSteerCurrentHarness = Boolean(
     !isHarnessCommand(draft)
     && sending
@@ -7591,7 +7652,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
                     });
                   }}>Review selection</button>}
                 </p>}
-                <footer className="chat-composer-toolbar"><div className="chat-composer-tools">{!embeddedSideChat && <button ref={assistantSettingsButtonRef} className={`button quiet chat-runtime-summary chat-settings-trigger${runtimeReady ? "" : " needs-attention"}`} type="button" aria-label="Assistant settings" disabled={runtimeProfilesLoading} aria-expanded={assistantSettingsOpen} aria-controls={`assistant-settings-popover${panelIdSuffix}`} title={runtimeProfilesLoading ? "Loading assistant runtime" : runtimeReady ? `${assistantSource}${runtimeConfiguration ? ` · ${runtimeConfiguration}` : ""}` : "Choose an assistant runtime"} onClick={() => setAssistantSettingsOpen((open) => !open)}><Settings2 size={15} aria-hidden="true" /><span><strong>{assistantSource}</strong>{!(runtimeConfiguration && runtimeLabelRepeatsSource(assistantSource, runtimeConfiguration)) && <small> · {runtimeProfilesLoading ? "Loading runtime…" : runtimeConfiguration || "Choose a model"}</small>}</span></button>}{shellOnly && api && <button className="button quiet chat-composer-icon chat-goal-trigger" type="button" aria-label={providerGoal || goalLoading || providerGoalError ? "Open goal" : "Create goal"} title={providerGoal ? (providerGoal.status === "blocked" && providerGoal.completionProposal ? "Open goal awaiting completion review" : `Open ${providerGoal.status} goal`) : providerGoalError ? "Goal could not be loaded" : goalLoading ? "Loading goal" : "Create goal"} aria-haspopup="dialog" aria-expanded={studioGoalOpen} data-status={providerGoal?.status} onClick={() => setStudioGoalOpen(true)}><Flag size={18} aria-hidden="true" /></button>}{!embeddedSideChat && !shellOnly && api && runtimeKind === "provider" && <EnvironmentTargetPicker api={api} value={environmentTarget} onChange={setEnvironmentTarget} disabled={composerBusy} />}{sessionId && <button className={`button quiet chat-context-meter status-${activeContextStatus?.status ?? "loading"}`} type="button" aria-label={contextPercent === undefined ? "Open context details" : `Open context details, ${contextPercent} percent of target input used`} title={activeContextStatus?.status === "runtime_managed" ? "Context is managed by the harness runtime" : contextPercent === undefined ? "Read authoritative context status" : `${activeContextStatus?.estimatedInputTokens.toLocaleString()} of ${activeContextStatus?.targetInputTokens.toLocaleString()} target input tokens`} onClick={() => { localStorage.setItem("nebula.session-inspector.open", "true"); setSessionInspectorOpen(true); }}><span aria-hidden="true" style={contextPercent === undefined ? undefined : { "--context-percent": `${contextPercent}%` } as CSSProperties}>{contextPercent === undefined ? <Gauge size={16} aria-hidden="true" /> : contextPercent}</span></button>}<button className="button quiet chat-composer-icon" type="button" aria-label="Results" title="Results" disabled={!sessionId} onClick={() => updateSearchParams(next => {next.set("drawer", "results");})}><Files size={18} aria-hidden="true" /></button>{!shellOnly && <button ref={projectSnapshotButtonRef} className="button quiet chat-composer-icon" type="button" aria-label="Project Snapshot" title="Project Snapshot" aria-expanded={projectSnapshot === "floating"} disabled={!engagement} onClick={() => setProjectSnapshot(current => current === "floating" ? "closed" : "floating")}><LayoutDashboard size={18} aria-hidden="true" /></button>}<input ref={imageInputRef} className="sr-only" type="file" aria-label="Choose image attachments" accept="image/png,image/jpeg,image/webp" multiple onChange={(event) => void attachImages(event)} />{api && engagement && <ChatAttachments key={engagement.id} api={api} projectId={engagement.id} onAttach={request => requestChatContext(request, view === "browser" ? "browser" : "chat")} onImages={() => imageInputRef.current?.click()} onChooseImageRuntime={() => setAssistantSettingsOpen(true)} imagesSupported={imageInputEnabled} imagesBusy={composerBusy} />}</div><div className="chat-composer-turn-actions">{canStopAndSend && draft.trim() && <button className="button quiet chat-composer-send-now" type="button" disabled={harnessControlBusy} aria-label="Send now" aria-keyshortcuts={sendNowShortcutLabel() === "⌘↵" ? "Meta+Enter" : "Control+Enter"} title={`Stop the current response and send this now (${sendNowShortcutLabel()})`} onClick={() => void stopAndSend()}><Send size={15} aria-hidden="true" /><span className="chat-composer-send-now-label">Send now</span></button>}{canSteerCurrentHarness && draft.trim() && <button className="button primary square chat-composer-submit" type="submit" disabled={harnessControlBusy} aria-label="Guide current turn" title="Guide the current turn (↵)"><Send size={16} /></button>}{(queueMode || canSteerCurrentHarness) && draft.trim() && <button className={`button ${canSteerCurrentHarness ? "quiet" : "primary"} chat-composer-send-now`} type="button" disabled={coreQueue.busy} onClick={() => void submit(undefined, undefined, {})} aria-label="Queue follow-up message" title={canSteerCurrentHarness ? "Send after the current turn" : "Send after the current response (↵)"}><ListTodo size={15} aria-hidden="true" /><span className="chat-composer-send-now-label">Queue</span></button>}{(sending || authoritativeProviderBusy || (runtimeKind === "provider" && Boolean(interruptedRecovery))) && <button className="button secondary square chat-composer-submit" type="button" aria-label="Stop response" disabled={runtimeKind === "harness" && selectedHarness?.capabilities?.interruption === false} title={runtimeKind === "harness" && selectedHarness?.capabilities?.interruption === false ? "This harness does not advertise turn interruption" : undefined} onClick={() => void stopCurrentResponse()}><Square size={15} /></button>}{sessionId && draft.trim() && !composerBusy && <button type="button" className="button quiet square chat-composer-submit" aria-label="Queue for later" title="Queue for later" disabled={coreQueue.busy} onClick={() => void submit(undefined, undefined, {paused: true})}><ListTodo size={18} aria-hidden="true" /></button>}{!composerBusy && activeChatHold && <button className="button primary chat-composer-send-now" type="button" disabled={!canReleaseAndSend} aria-label="Release and send" title="Release this chat from its hold, then send" onClick={() => void releaseAndSend()}><Play size={15} aria-hidden="true" /><span className="chat-composer-send-now-label">Release and send</span></button>}{!composerBusy && !activeChatHold && <button className="button primary square chat-composer-submit" type="submit" onPointerDown={(event) => { if (view === "browser") event.preventDefault(); }} disabled={!canSend} aria-label="Send message"><Send size={16} /></button>}</div></footer>{projectHold.held && <p className="chat-composer-hold-note" role="status">Sending works again when this project’s hold is released. Your draft is kept.</p>}
+                <footer className="chat-composer-toolbar"><div className="chat-composer-tools">{!embeddedSideChat && <button ref={assistantSettingsButtonRef} className={`button quiet chat-runtime-summary chat-settings-trigger${runtimeReady ? "" : " needs-attention"}`} type="button" aria-label="Assistant settings" disabled={runtimeProfilesLoading} aria-expanded={assistantSettingsOpen} aria-controls={`assistant-settings-popover${panelIdSuffix}`} title={runtimeProfilesLoading ? "Loading assistant runtime" : runtimeReady ? `${assistantSource}${runtimeConfiguration ? ` · ${runtimeConfiguration}` : ""}` : "Choose an assistant runtime"} onClick={() => setAssistantSettingsOpen((open) => !open)}><Settings2 size={15} aria-hidden="true" /><span><strong>{assistantSource}</strong>{!(runtimeConfiguration && runtimeLabelRepeatsSource(assistantSource, runtimeConfiguration)) && <small> · {runtimeProfilesLoading ? "Loading runtime…" : runtimeConfiguration || "Choose a model"}</small>}</span></button>}{shellOnly && api && <button className="button quiet chat-composer-icon chat-goal-trigger" type="button" aria-label={providerGoal || goalLoading || providerGoalError ? "Open goal" : "Create goal"} title={providerGoal ? (providerGoal.status === "blocked" && providerGoal.completionProposal ? "Open goal awaiting completion review" : `Open ${providerGoal.status} goal`) : providerGoalError ? "Goal could not be loaded" : goalLoading ? "Loading goal" : "Create goal"} aria-haspopup="dialog" aria-expanded={studioGoalOpen} data-status={providerGoal?.status} onClick={() => setStudioGoalOpen(true)}><Flag size={18} aria-hidden="true" /></button>}{!embeddedSideChat && !shellOnly && api && runtimeKind === "provider" && <EnvironmentTargetPicker api={api} value={environmentTarget} onChange={setEnvironmentTarget} disabled={composerBusy} />}{sessionId && <button className={`button quiet chat-context-meter status-${activeContextStatus?.status ?? "loading"}`} type="button" aria-label={contextPercent === undefined ? "Open context details" : `Open context details, ${contextPercent} percent of target input used`} title={activeContextStatus?.status === "runtime_managed" ? "Context is managed by the harness runtime" : contextPercent === undefined ? "Read authoritative context status" : `${activeContextStatus?.estimatedInputTokens.toLocaleString()} of ${activeContextStatus?.targetInputTokens.toLocaleString()} target input tokens`} onClick={() => { localStorage.setItem("nebula.session-inspector.open", "true"); setSessionInspectorOpen(true); }}><span aria-hidden="true" style={contextPercent === undefined ? undefined : { "--context-percent": `${contextPercent}%` } as CSSProperties}>{contextPercent === undefined ? <Gauge size={16} aria-hidden="true" /> : contextPercent}</span></button>}<button className="button quiet chat-composer-icon" type="button" aria-label="Results" title="Results" disabled={!sessionId} onClick={() => updateSearchParams(next => {next.set("drawer", "results");})}><Files size={18} aria-hidden="true" /></button>{!shellOnly && <button ref={projectSnapshotButtonRef} className="button quiet chat-composer-icon" type="button" aria-label="Project Snapshot" title="Project Snapshot" aria-expanded={projectSnapshot === "floating"} disabled={!engagement} onClick={() => setProjectSnapshot(current => current === "floating" ? "closed" : "floating")}><LayoutDashboard size={18} aria-hidden="true" /></button>}<input ref={imageInputRef} className="sr-only" type="file" aria-label="Choose image attachments" accept="image/png,image/jpeg,image/webp" multiple onChange={(event) => void attachImages(event)} />{api && engagement && <ChatAttachments key={engagement.id} api={api} projectId={engagement.id} onAttach={request => requestChatContext(request, view === "browser" ? "browser" : "chat")} onImages={() => imageInputRef.current?.click()} onChooseImageRuntime={() => setAssistantSettingsOpen(true)} imagesSupported={imageInputEnabled} imagesBusy={composerBusy} />}</div><div className="chat-composer-turn-actions">{canStopAndSend && draft.trim() && <button className="button quiet chat-composer-send-now" type="button" disabled={harnessControlBusy} aria-label="Send now" aria-keyshortcuts={sendNowShortcutLabel() === "⌘↵" ? "Meta+Enter" : "Control+Enter"} title={`Stop the current response and send this now (${sendNowShortcutLabel()})`} onClick={() => void stopAndSend()}><Send size={15} aria-hidden="true" /><span className="chat-composer-send-now-label">Send now</span></button>}{canSteerCurrentHarness && draft.trim() && <button className="button primary square chat-composer-submit" type="submit" disabled={harnessControlBusy} aria-label="Guide current turn" title="Guide the current turn (↵)"><Send size={16} /></button>}{(queueMode || canSteerCurrentHarness) && draft.trim() && <button className={`button ${canSteerCurrentHarness ? "quiet" : "primary"} chat-composer-send-now`} type="button" disabled={coreQueue.busy || submittingMessage} onClick={() => void submit(undefined, undefined, {})} aria-label="Queue follow-up message" title={canSteerCurrentHarness ? "Send after the current turn" : "Send after the current response (↵)"}><ListTodo size={15} aria-hidden="true" /><span className="chat-composer-send-now-label">Queue</span></button>}{(sending || authoritativeProviderBusy || (runtimeKind === "provider" && Boolean(interruptedRecovery))) && <button className="button secondary square chat-composer-submit" type="button" aria-label="Stop response" disabled={runtimeKind === "harness" && selectedHarness?.capabilities?.interruption === false} title={runtimeKind === "harness" && selectedHarness?.capabilities?.interruption === false ? "This harness does not advertise turn interruption" : undefined} onClick={() => void stopCurrentResponse()}><Square size={15} /></button>}{sessionId && draft.trim() && !composerBusy && <button type="button" className="button quiet square chat-composer-submit" aria-label="Queue for later" title="Queue for later" disabled={coreQueue.busy || submittingMessage} onClick={() => void submit(undefined, undefined, {paused: true})}><ListTodo size={18} aria-hidden="true" /></button>}{!composerBusy && activeChatHold && <button className="button primary chat-composer-send-now" type="button" disabled={!canReleaseAndSend} aria-label="Release and send" title="Release this chat from its hold, then send" onClick={() => void releaseAndSend()}><Play size={15} aria-hidden="true" /><span className="chat-composer-send-now-label">Release and send</span></button>}{!composerBusy && !activeChatHold && <button className="button primary square chat-composer-submit" type="submit" onPointerDown={(event) => { if (view === "browser") event.preventDefault(); }} disabled={!canSend} aria-label="Send message"><Send size={16} /></button>}</div></footer>{projectHold.held && <p className="chat-composer-hold-note" role="status">Sending works again when this project’s hold is released. Your draft is kept.</p>}
               </form>
               {showHarnessProgress && visibleHarnessProgress && <div className={`chat-harness-progress phase-${visibleHarnessProgress.phase}`} role="status" aria-live="polite"><span className={`status-dot ${visibleHarnessProgress.phase === "failed" || visibleHarnessProgress.phase === "status_unavailable" ? "unavailable" : "pending"}`} /><div>
                 <strong>{harnessPhaseLabel(visibleHarnessProgress.phase)}</strong><small>{visibleHarnessProgress.detail}</small>

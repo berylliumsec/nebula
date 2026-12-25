@@ -11,6 +11,8 @@ export function waitingQueueItems(items: QueueItem[] = []): QueueItem[] {
 
 const EDITABLE = new Set(["queued", "needs_review"]);
 
+const queuedText = (item?: QueueItem) => item?.request?.messages[0]?.content ?? "";
+
 /** The heading line: a count and what happens next, or what needs the operator. */
 export function queueHeading(items: QueueItem[], paused: boolean | undefined, sentWhen: string): string {
   const attention = items.filter((item) => item.status === "needs_review" || item.status === "failed").length;
@@ -48,15 +50,20 @@ export interface QueuedMessagesProps {
  */
 export function QueuedMessages({ queue: controller, label, sentWhen, error, onSendNow, interrupts, onInspect, className }: QueuedMessagesProps) {
   const { queue, busy, mutate, reload } = controller;
-  const [editing, setEditing] = useState<{ id: string; text: string }>();
+  const [editing, setEditing] = useState<{ item: QueueItem; index: number; text: string }>();
   const items = waitingQueueItems(queue?.items);
+  // Core can send a message while it is being edited. Changed text keeps its row until the operator closes it.
+  const editable = items.filter((item) => EDITABLE.has(item.status));
+  const missed = Boolean(queue && editing && !editable.some((item) => item.id === editing.item.id));
+  const editingId = missed && editing?.text === queuedText(editing?.item) ? undefined : editing?.item.id;
+  const rows = editing && editingId && missed && !items.some((item) => item.id === editingId)
+    ? [...items.slice(0, editing.index), editing.item, ...items.slice(editing.index)] : items;
   const problem = error || controller.error;
   const attention = Boolean(problem) || items.some((item) => item.status === "needs_review" || item.status === "failed");
   const [open, setOpen] = useState(true);
   // Something that needs the operator is never left collapsed.
   useEffect(() => { if (attention) setOpen(true); }, [attention]);
-  if (!items.length && !problem) return null;
-  const editable = items.filter((item) => EDITABLE.has(item.status));
+  if (!rows.length && !problem) return null;
   const heading = queueHeading(items, queue?.paused, sentWhen);
   const move = (item: QueueItem, direction: number) => {
     const order = editable.map((row) => row.id);
@@ -83,26 +90,27 @@ export function QueuedMessages({ queue: controller, label, sentWhen, error, onSe
       <button className={styles.icon} type="button" aria-label={queue?.paused ? "Resume queue" : "Pause queue"} title={queue?.paused ? "Resume queue" : "Pause queue"} disabled={busy} onClick={() => void mutate({ action: queue?.paused ? "resume" : "pause" })}>
         {queue?.paused ? <Play size={14} aria-hidden="true" /> : <Pause size={14} aria-hidden="true" />}
       </button>
-      <button className={styles.icon} type="button" aria-label="Clear queue" title="Clear queue" disabled={busy} onClick={() => void mutate({ action: "clear" })}><Trash2 size={14} aria-hidden="true" /></button>
+      <button className={styles.icon} type="button" aria-label="Clear queue" title="Clear queue" disabled={busy} onClick={() => void mutate({ action: "clear" }).then((cleared) => { if (cleared) setEditing(undefined); })}><Trash2 size={14} aria-hidden="true" /></button>
     </div>}
     {problem && <div className={styles.error} role="alert"><span>{problem}</span><button className={styles.text} type="button" onClick={() => void reload()}>Reload queue</button></div>}
-    {open && <ol className={styles.list}>
-      {items.map((item, index) => {
-        const text = item.request?.messages[0]?.content ?? "";
+    {(open || (missed && editingId)) && <ol className={styles.list}>
+      {rows.map((item, index) => {
+        const text = queuedText(item);
         const canEdit = EDITABLE.has(item.status);
         const position = editable.indexOf(item);
         const upNext = item.status === "queued" && position === 0 && !queue?.paused && item.id === queue?.send_now_item_id;
         return <li key={item.id} data-status={item.status}>
           <span className={styles.number} aria-hidden="true">{index + 1}</span>
-          {editing?.id === item.id
-            ? <form className={styles.edit} onSubmit={(event) => { event.preventDefault(); void saveEdit(item, editing.text); }}>
+          {editing && editingId === item.id
+            ? <form className={styles.edit} onSubmit={(event) => { event.preventDefault(); if (!missed) void saveEdit(item, editing.text); }}>
               <textarea aria-label="Edit queued text" data-selection-actions-disabled="true" value={editing.text} maxLength={20000} rows={2} autoFocus
-                onChange={(event) => setEditing({ id: item.id, text: event.target.value })}
+                onChange={(event) => setEditing({ ...editing, text: event.target.value })}
                 onKeyDown={(event) => {
                   if (event.key === "Escape") { event.preventDefault(); setEditing(undefined); }
-                  else if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); if (editing.text.trim()) void saveEdit(item, editing.text); }
+                  else if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); if (editing.text.trim() && !missed) void saveEdit(item, editing.text); }
                 }} />
-              <div><button className={styles.text} type="submit" aria-label="Save queued edit" disabled={busy || !editing.text.trim()}>Save</button><button className={styles.text} type="button" onClick={() => setEditing(undefined)}>Cancel</button></div>
+              {missed && <small role="status">This message left the queue before your edit was saved. Copy the text to send it.</small>}
+              <div>{!missed && <button className={styles.text} type="submit" aria-label="Save queued edit" disabled={busy || !editing.text.trim()}>Save</button>}<button className={styles.text} type="button" onClick={() => setEditing(undefined)}>{missed ? "Close" : "Cancel"}</button></div>
             </form>
             : <>
               <span className={styles.body}>
@@ -118,7 +126,7 @@ export function QueuedMessages({ queue: controller, label, sentWhen, error, onSe
                 {item.turn_id && onInspect && <button className={styles.text} type="button" aria-label="Inspect conversation" onClick={onInspect}>Inspect</button>}
                 {item.status === "queued" && !upNext && onSendNow && <button className={styles.sendNow} type="button" aria-label={`Send queued message ${index + 1} now`} title={sendNowTitle} disabled={busy} onClick={() => onSendNow(item)}><Send size={13} aria-hidden="true" /><span>Send now</span></button>}
                 {canEdit && <>
-                  <button className={styles.icon} type="button" aria-label={`Edit queued message ${index + 1}`} title="Edit" disabled={busy} onClick={() => setEditing({ id: item.id, text })}><Pencil size={14} aria-hidden="true" /></button>
+                  <button className={styles.icon} type="button" aria-label={`Edit queued message ${index + 1}`} title="Edit" disabled={busy} onClick={() => setEditing({ item, index, text })}><Pencil size={14} aria-hidden="true" /></button>
                   {editable.length > 1 && <>
                     <button className={styles.icon} type="button" aria-label={`Move queued message ${index + 1} up`} title="Move up" disabled={busy || position <= 0} onClick={() => move(item, -1)}><ArrowUp size={14} aria-hidden="true" /></button>
                     <button className={styles.icon} type="button" aria-label={`Move queued message ${index + 1} down`} title="Move down" disabled={busy || position >= editable.length - 1} onClick={() => move(item, 1)}><ArrowDown size={14} aria-hidden="true" /></button>

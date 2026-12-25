@@ -116,7 +116,8 @@ export function useChatQueue(api: ApiClient | undefined, sessionId: string, read
       }
       return true;
     } catch (e) { void logCaughtDiagnostic("interface.assistant_chat.operation_failed", "An assistant chat operation failed.", e, "assistant_chat");
-      setError(`${e instanceof Error ? e.message : "Queue change failed"}. Reload the queue and reapply your edit; your draft is retained.`);
+      // Another chat may be open by now; the change is not its own.
+      if (activePath.current === path) setError(`${e instanceof Error ? e.message : "Queue change failed"}. Reload the queue and reapply your edit; your draft is retained.`);
       return false;
     } finally {locked.current = false; setBusy(false);}
   };
@@ -128,7 +129,11 @@ export function useChatQueue(api: ApiClient | undefined, sessionId: string, read
     if (accepted) pending.current = undefined;
     return accepted;
   };
-  return {queue, error: error ?? readError, busy, mutate, enqueue, reload: async () => {try {await reload(); setError(undefined); setReadError(undefined);} catch (e) {
+  return {queue, error: error ?? readError, busy, mutate, enqueue, reload: async () => {try {await reload(); if (activePath.current !== path) return; setError(undefined); setReadError(undefined);} catch (e) {
+    if (activePath.current !== path) {
+      // diagnostic-expected: the client recorded this read, and the chat it was for is no longer open.
+      return;
+    }
     // diagnostic-expected: the client recorded this read; the shared reconnecting notice explains the wait.
     if (isProjectRuntimeUnavailable(e)) { setRuntimeWait(value => value || 1); return; }
     void logCaughtDiagnostic("interface.assistant_chat.operation_failed", "An assistant chat operation failed.", e, "assistant_chat");setError(e instanceof Error ? e.message : "Queue reload failed");}}};

@@ -165,3 +165,22 @@ describe("follow-up queue writes", () => {
     if (switches) expect(result.current.queue?.revision).not.toBe(3);
   });
 });
+
+it("a queue change refused after another chat opened reports nothing there", async () => {
+  let refuse!: (error: Error) => void;
+  const api = {
+    request: vi.fn(async (_path: string, init?: RequestInit) => init?.method === "POST"
+      ? new Promise((_resolve, reject) => { refuse = reject; })
+      : queueWith("queued")),
+    requestIfChanged: vi.fn(async () => ({ value: queueWith("queued") })),
+  } as unknown as ApiClient;
+  const { result, rerender } = renderHook(({ id }) => useChatQueue(api, id), { initialProps: { id: "a" } });
+  await act(async () => { await Promise.resolve(); });
+  let outcome: Promise<boolean>;
+  act(() => { outcome = result.current.mutate({ action: "clear" }); });
+  await act(async () => { await Promise.resolve(); });
+  rerender({ id: "b" });
+  await act(async () => { refuse(new Error("Refused in A")); expect(await outcome).toBe(false); });
+  expect(result.current.error).toBeUndefined();
+  expect(result.current.busy).toBe(false);
+});
