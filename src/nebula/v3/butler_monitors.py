@@ -66,6 +66,8 @@ from .domain import (
     ChatTurnStatus,
     Engagement,
     EngagementStatus,
+    HarnessInteraction,
+    HarnessInteractionStatus,
     HarnessProfile,
     ProviderProfile,
     RiskClass,
@@ -295,6 +297,48 @@ def clean_events(events: list[str] | None) -> list[str]:
     return chosen
 
 
+# Events that mean a goal entered a state; leaving it (a resume, an answered
+# approval) is not one.
+ENTRY_EVENTS = frozenset({"stalled", "needs_you", "quiet_subagent"})
+
+
+def _new_goal_mark(new: dict[str, Any]) -> dict[str, Any]:
+    """The mark of a goal that has done nothing yet.
+
+    A monitor that does not watch ``status`` compares a goal started after it
+    with this, so the goal's start is no event but a block, an approval or
+    evidence it already has is.
+    """
+
+    return {
+        **new,
+        "status": ChatGoalStatus.RUNNING.value,
+        "blocked": "",
+        "completion": [False, new["completion"][1]],
+        "evidence": 0,
+        "subgoals": 0,
+        "stalled": False,
+        "needs_you": False,
+        "waiting_on": None,
+        "quiet_subagent": [],
+        "replies": None,
+    }
+
+
+def _another_wait(old: dict[str, Any], new: dict[str, Any]) -> bool:
+    """Whether the goal waits on a different request than the one offered.
+
+    Marks saved before ``waiting_on`` existed count as the same wait.
+    """
+
+    return bool(
+        new.get("needs_you")
+        and old.get("needs_you")
+        and old.get("waiting_on")
+        and old["waiting_on"] != new.get("waiting_on")
+    )
+
+
 def goal_events(
     old: dict[str, Any] | None,
     new: dict[str, Any],
@@ -319,9 +363,12 @@ def goal_events(
         for event in MONITOR_EVENTS
         if event != "replies"
         and event in watched
-        and old.get(event, new.get(event) if event == "quiet_subagent" else None)
-        != new.get(event)
-        and not (event == "quiet_subagent" and not new.get(event))
+        and (
+            old.get(event, new.get(event) if event == "quiet_subagent" else None)
+            != new.get(event)
+            or (event == "needs_you" and _another_wait(old, new))
+        )
+        and not (event in ENTRY_EVENTS and not new.get(event))
     ]
     if new.get("status") in ENDED_GOAL_STATUSES and old.get("status") != new.get("status"):
         events = events or ["status"]
@@ -1155,9 +1202,7 @@ class ButlerMonitorService:
     async def _mark(self, goal: ChatGoal) -> dict[str, Any]:
         """The event fields of one goal, compared between passes."""
 
-        turns = await self.store.list_session_entities(
-            ChatTurn, goal.session_id, newest_first=True, limit=1
-        )
+        waiting_on = await self._waiting_on(goal.session_id)
         replies = await self.store.list_session_entities(
             ChatMessage, goal.session_id, newest_first=True, limit=6
         )
@@ -1173,10 +1218,95 @@ class ButlerMonitorService:
             "evidence": len(goal.completion_evidence),
             "subgoals": len(goal.child_session_ids),
             "stalled": goal.consecutive_stalls >= STALL_TURNS,
-            "needs_you": bool(turns) and turns[0].status == ChatTurnStatus.WAITING_APPROVAL,
+            "needs_you": waiting_on is not None,
+            "waiting_on": waiting_on,
             "quiet_subagent": await self._bulk_check_ins(goal),
             "replies": reply.id if reply is not None else None,
         }
+
+    async def _waiting_on(self, session_id: str) -> str | None:
+        """What the goal chat's latest turn waits on the operator for, if it does.
+
+        An approval, or the oldest open question of a harness turn, so each
+        wait is one event however often the monitor looks at it.
+        """
+
+        turns = await self.store.list_session_entities(
+            ChatTurn, session_id, newest_first=True, limit=1
+        )
+        if not turns or turns[0].status != ChatTurnStatus.WAITING_APPROVAL:
+            return None
+        if turns[0].approval_id:
+            return turns[0].approval_id
+        async with self.store.database.session() as database:
+            question = await database.scalar(
+                select(EntityRow.id)
+                .where(
+                    EntityRow.kind == HarnessInteraction.entity_kind,
+                    EntityRow.chat_session_id == session_id,
+                    EntityRow.payload["status"].as_string()
+                    == HarnessInteractionStatus.PENDING.value,
+                )
+                .order_by(EntityRow.created_at, EntityRow.id)
+                .limit(1)
+            )
+        return question or turns[0].id
+
+    async def _wait_changes(
+        self, monitor: ButlerMonitor, scope: list[str]
+    ) -> list[str]:
+        """Goals that began or stopped waiting for the operator since their mark.
+
+        A harness turn that stops for an approval or a question, and its
+        answer, write the turn but not the goal, so ``updated_at`` misses
+        both. Only the scope's waiting turns and the goals last marked as
+        waiting are read.
+        """
+
+        if "needs_you" not in monitor.wake_on:
+            return []
+        async with self.store.database.session() as database:
+            waiting = list(
+                await database.scalars(
+                    select(EntityRow.chat_session_id)
+                    .where(
+                        EntityRow.kind == ChatTurn.entity_kind,
+                        EntityRow.engagement_id.in_(scope),
+                        EntityRow.chat_turn_status
+                        == ChatTurnStatus.WAITING_APPROVAL.value,
+                    )
+                    .distinct()
+                )
+            )
+            sessions: dict[str, str] = {}
+            if waiting:
+                goals = await database.execute(
+                    select(EntityRow.id, EntityRow.chat_session_id).where(
+                        EntityRow.kind == ChatGoal.entity_kind,
+                        EntityRow.engagement_id.in_(scope),
+                        EntityRow.chat_session_id.in_(waiting),
+                    )
+                )
+                sessions = {goal_id: session_id for goal_id, session_id in goals}
+        if monitor.target_kind == "goal":
+            sessions = {
+                goal_id: session_id
+                for goal_id, session_id in sessions.items()
+                if goal_id == monitor.target_goal_id
+            }
+        changed = [
+            goal_id
+            for goal_id, mark in monitor.goal_marks.items()
+            if mark.get("needs_you") and goal_id not in sessions
+        ]
+        for goal_id, session_id in sessions.items():
+            mark = monitor.goal_marks.get(goal_id, {})
+            waiting_on = await self._waiting_on(session_id)
+            if bool(mark.get("needs_you")) != (waiting_on is not None) or (
+                mark.get("needs_you") and mark.get("waiting_on") != waiting_on
+            ):
+                changed.append(goal_id)
+        return changed
 
     async def _bulk_check_ins(self, goal: ChatGoal) -> list[str]:
         """The goal's running subagents Core signalled in a bulk check-in."""
@@ -1230,6 +1360,7 @@ class ButlerMonitorService:
         with events, empty when nothing the monitor wakes on changed.
         """
 
+        removed: set[str] = set()
         with _reads(session):
             if monitor.target_kind == "goal":
                 assert monitor.target_goal_id is not None
@@ -1251,7 +1382,10 @@ class ButlerMonitorService:
                     }
                 if not (monitor.seen_through < goal.updated_at <= through):
                     # A reply held back by the interval is due without a new update.
-                    if not self._reply_held(monitor):
+                    # So is a wait for the operator, which may write no goal.
+                    if not self._reply_held(monitor) and not await self._wait_changes(
+                        monitor, [goal.engagement_id]
+                    ):
                         return None
                 changed = [goal]
             else:
@@ -1275,16 +1409,25 @@ class ButlerMonitorService:
                     for goal_id, mark in monitor.goal_marks.items()
                     if goal_id not in rows and mark.get("held")
                 ]
-                if not rows and not held:
+                waits = [
+                    goal_id
+                    for goal_id in await self._wait_changes(monitor, scope)
+                    if goal_id not in rows and goal_id not in held
+                ]
+                if not rows and not held and not waits:
                     return None
                 changed = []
-                for goal_id in [*rows, *held]:
+                for goal_id in [*rows, *held, *waits]:
                     try:
                         changed.append(await self.store.get(ChatGoal, goal_id))
                     except NotFoundError:  # diagnostic-expected: removed after the read
-                        continue
+                        removed.add(goal_id)
             now = utc_now()
-            marks = dict(monitor.goal_marks)
+            marks = {
+                goal_id: mark
+                for goal_id, mark in monitor.goal_marks.items()
+                if goal_id not in removed
+            }
             goals: list[dict[str, Any]] = []
             advance = True
             target_ended = False
@@ -1296,9 +1439,12 @@ class ButlerMonitorService:
                     marks[goal.id] = {**new, "held": False}
                     continue
                 old = marks.get(goal.id)
-                if old is None and goal.created_at > monitor.created_at:
+                started = old is None and goal.created_at > monitor.created_at
+                if started and "status" in monitor.wake_on:
                     events, recorded = ["started"], dict(new)
                 else:
+                    if started:
+                        old = _new_goal_mark(new)
                     events, recorded = goal_events(
                         old,
                         new,
