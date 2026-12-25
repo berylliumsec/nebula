@@ -252,7 +252,7 @@ async def api_application(context: WorkerContext) -> AsyncIterator[Any]:
     # Imports stay local to the selected role. This path never imports the
     # execution kernel or constructs any producer or shared host service.
     from .api_worker import create_api_worker
-    from .runtime_delivery import RuntimeDelivery
+    from .runtime_delivery import MAX_INTENT_PAYLOAD_BYTES, RuntimeDelivery
     from .runtime_host_services import host_service_client
     from .runtime_routing import RuntimeRouting
     from .runtime_vault import RuntimeVault
@@ -274,7 +274,10 @@ async def api_application(context: WorkerContext) -> AsyncIterator[Any]:
     )
     delivery = RuntimeDelivery(
         context.coordinator.coordination,
-        RuntimeVault(Path(bootstrap.data_root) / "runtime" / "payloads"),
+        RuntimeVault(
+            Path(bootstrap.data_root) / "runtime" / "payloads",
+            maximum_bytes=MAX_INTENT_PAYLOAD_BYTES,
+        ),
     )
     host_services = host_service_client(bootstrap, context.secret)
 

@@ -1,6 +1,7 @@
 """Public authentication and real SQL delivery without an execution factory."""
 
 import asyncio
+import base64
 from datetime import timedelta
 import hashlib
 import json
@@ -18,7 +19,11 @@ from nebula.v3.database_pool import PoolSettings
 from nebula.v3.domain import Engagement, PairedDeviceSession, utc_now
 from nebula.v3.runtime_chat_stream import RuntimeChatJournal
 from nebula.v3.runtime_coordination import RuntimeCoordination
-from nebula.v3.runtime_delivery import DurableHttpRunner, RuntimeDelivery
+from nebula.v3.runtime_delivery import (
+    DurableHttpRunner,
+    MAX_INTENT_PAYLOAD_BYTES,
+    RuntimeDelivery,
+)
 from nebula.v3.runtime_ipc import (
     ProjectRuntimeUnavailable,
     RuntimeIpcError,
@@ -46,7 +51,7 @@ async def boundary(location, tmp_path):
     coordination = RuntimeCoordination(host.database)
     await coordination.register_runtime("execution", "v1")
     lease = await coordination.claim_project("project", "execution")
-    vault = RuntimeVault(tmp_path / "private")
+    vault = RuntimeVault(tmp_path / "private", maximum_bytes=MAX_INTENT_PAYLOAD_BYTES)
     stores, clients, apps = [], [], []
 
     async def project_for(_intent):
@@ -61,7 +66,8 @@ async def boundary(location, tmp_path):
         store = NebulaStore(Database(location, bootstrap=False, pool_settings=_POOL))
         stores.append(store)
         delivery = RuntimeDelivery(
-            RuntimeCoordination(store.database), RuntimeVault(vault.root)
+            RuntimeCoordination(store.database),
+            RuntimeVault(vault.root, maximum_bytes=vault.maximum_bytes),
         )
         app = create_api_worker(
             store,
@@ -1595,3 +1601,51 @@ def test_only_routes_whose_effects_are_project_writes_are_rerunnable():
     assert not rerunnable_request("POST", "/api/v1/mcp/servers/x/tools/y", b"{}")
     assert not rerunnable_request("POST", "/api/v1/chat/sessions/s/fork", b"{}")
     assert not rerunnable_request("POST", chat, b"not json")
+
+
+@pytest.mark.parametrize(
+    "method,path,mebibytes",
+    [
+        ("POST", "/api/v1/knowledge/ingest", 20),
+        ("POST", "/api/v1/chat/images", 20),
+        ("POST", "/api/v1/engagements/project/scope-imports", 20),
+        ("POST", "/api/v1/evidence/upload", 25),
+        ("PUT", "/api/v1/engagements/project/workspace/file", 25),
+    ],
+)
+async def test_uploads_are_saved_up_to_their_routes_own_file_limit(
+    boundary, method, path, mebibytes
+):
+    _, client = boundary.api()
+    file = b"x" * (mebibytes * 1024**2)
+    if path.endswith("/workspace/file"):
+        body, kind = file, "application/octet-stream"
+    else:
+        text = {"filename": "synthetic", "content": base64.b64encode(file).decode()}
+        body, kind = json.dumps(text).encode(), "application/json"
+
+    async def send(target, content, key):
+        return await client.request(
+            method,
+            target,
+            content=content,
+            headers={**_AUTH, "Idempotency-Key": key, "Content-Type": kind},
+        )
+
+    accepted = await send(path, body, "upload")
+    assert accepted.status_code == 202, accepted.text
+    received = []
+
+    async def execution(_scope, receive, reply_send):
+        received.append((await receive())["body"] == body)
+        await reply(_scope, receive, reply_send)
+
+    # The project's worker reads the same saved bytes.
+    assert await DurableHttpRunner(
+        boundary.delivery, execution, operator_token=_TOKEN
+    ).run_one(boundary.lease, lane="work")
+    assert received == [True]
+    over = await send(path, body + b" " * (512 * 1024), "over")
+    assert over.status_code == 413
+    ordinary = await send("/api/v1/synthetic", b"x" * (8 * 1024**2 + 1), "ordinary")
+    assert ordinary.status_code == 413 and "8 MiB" in ordinary.text

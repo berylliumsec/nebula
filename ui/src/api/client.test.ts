@@ -771,7 +771,7 @@ describe("ApiClient", () => {
       if (path.endsWith("/container-terminal/capacity")) {
         return new Response(JSON.stringify({ active_sessions: 1, available_sessions: 31, max_active_sessions: 32 }), { status: 200 });
       }
-      if (path.endsWith("/container-terminals/terminal-1") && init?.method === "DELETE") {
+      if (/\/(container-terminals\/terminal-1|debug-sessions\/debug-1)$/.test(path) && init?.method === "DELETE") {
         return new Response(null, { status: 204 });
       }
       return new Response(JSON.stringify({ detail: "not mocked" }), { status: 500 });
@@ -780,7 +780,8 @@ describe("ApiClient", () => {
 
     const recovered = await client.recoverContainerTerminals("project/one");
     const currentCapacity = await client.containerTerminalCapacity("project/one");
-    await client.closeContainerTerminal("terminal-1");
+    await client.closeContainerTerminal("project/one", "terminal-1");
+    await client.stopDebugSession("project/one", "debug-1", "ticket-1");
 
     expect(recovered.sessions[0]).toMatchObject({
       session: { sessionId: "terminal-1", createdAt: "2026-07-15T12:00:00Z" },
@@ -790,7 +791,8 @@ describe("ApiClient", () => {
     expect(fetchMock.mock.calls.map(([input, init]) => [String(input), init?.method ?? "GET"])).toEqual([
       ["http://127.0.0.1:8765/api/v1/engagements/project%2Fone/container-terminals/recover", "POST"],
       ["http://127.0.0.1:8765/api/v1/container-terminal/capacity?engagement_id=project%2Fone", "GET"],
-      ["http://127.0.0.1:8765/api/v1/container-terminals/terminal-1", "DELETE"],
+      ["http://127.0.0.1:8765/api/v1/container-terminals/terminal-1?engagement_id=project%2Fone", "DELETE"],
+      ["http://127.0.0.1:8765/api/v1/debug-sessions/debug-1?engagement_id=project%2Fone", "DELETE"],
     ]);
   });
 

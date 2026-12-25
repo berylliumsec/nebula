@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Literal
 from urllib.parse import parse_qsl, unquote
@@ -45,6 +46,28 @@ _SOURCE_OWNED_STORAGE_KINDS = frozenset(
 )
 
 
+# The largest list of IDs a route accepts (2,000 scope import candidates), with
+# room for the other references of that request.
+MAX_REFERENCES = 2_000 + 256
+_QUERY_REFERENCES = 500
+
+# Fields holding a tool's arguments or an operator's free-form answer. Their
+# keys belong to that tool, so a "project_id" there is not a Nebula project.
+# The item named in the path decides the owner of these requests.
+_OPAQUE_FIELDS = (
+    (re.compile(r"/api/v1/approvals/[^/]+/decision"), "edited_arguments"),
+    (re.compile(r"/api/v1/harness-interactions/[^/]+/decision"), "response"),
+)
+
+
+def _without_opaque_fields(path: str, payload):
+    if isinstance(payload, dict):
+        for route, field in _OPAQUE_FIELDS:
+            if field in payload and route.fullmatch(path):
+                return {key: value for key, value in payload.items() if key != field}
+    return payload
+
+
 def _references(path: str, query: bytes, payload) -> tuple[set[str], set[str]]:
     segments = [unquote(part) for part in path.split("/") if part]
     if len(segments) > 64:
@@ -74,11 +97,11 @@ def _references(path: str, query: bytes, payload) -> tuple[set[str], set[str]]:
         raise CoordinationConflict(
             "Request query contains too many or invalid references"
         ) from None
-    pending, visited = [(payload, 0)], 0
+    pending, visited = [(_without_opaque_fields(path, payload), 0)], 0
     while pending:
         value, depth = pending.pop()
         visited += 1
-        if visited > 4096 or depth > 24 or len(references) > 256:
+        if visited > 4096 or depth > 24 or len(references) > MAX_REFERENCES:
             raise CoordinationConflict("Request contains too many nested references")
         if isinstance(value, dict):
             for key, child in value.items():
@@ -114,12 +137,19 @@ class RuntimeRouting:
 
     async def _project(self, path: str, query: bytes, payload=None) -> str:
         references, explicit = _references(path, query, payload)
+        ordered = sorted(references)
+        chunks = [
+            ordered[start : start + _QUERY_REFERENCES]
+            for start in range(0, len(ordered), _QUERY_REFERENCES)
+        ]
         async with self.coordination.database.session() as session:
-            rows = list(
-                await session.scalars(
-                    select(EntityRow).where(EntityRow.id.in_(references))
+            rows = [
+                row
+                for chunk in chunks
+                for row in await session.scalars(
+                    select(EntityRow).where(EntityRow.id.in_(chunk))
                 )
-            )
+            ]
             projects: set[str] = set()
             sources: set[str] = set()
             for row in rows:
@@ -148,22 +178,23 @@ class RuntimeRouting:
             known_projects = {row.id for row in rows if row.kind == "engagements"}
             if explicit - known_projects:
                 raise CoordinationConflict("The referenced project does not exist")
-            projects.update(
-                await session.scalars(
-                    select(RuntimeResourceRow.project_id).where(
-                        RuntimeResourceRow.id.in_(references),
-                        RuntimeResourceRow.state != "closed",
+            for chunk in chunks:
+                projects.update(
+                    await session.scalars(
+                        select(RuntimeResourceRow.project_id).where(
+                            RuntimeResourceRow.id.in_(chunk),
+                            RuntimeResourceRow.state != "closed",
+                        )
                     )
                 )
-            )
-            projects.update(
-                await session.scalars(
-                    select(MemoryJobRow.project_id).where(
-                        MemoryJobRow.id.in_(references),
-                        MemoryJobRow.project_id.is_not(None),
+                projects.update(
+                    await session.scalars(
+                        select(MemoryJobRow.project_id).where(
+                            MemoryJobRow.id.in_(chunk),
+                            MemoryJobRow.project_id.is_not(None),
+                        )
                     )
                 )
-            )
         if len(projects) > 1:
             raise CoordinationConflict(
                 "This request references multiple projects; choose one project"

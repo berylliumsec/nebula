@@ -469,6 +469,7 @@ class MissionService:
                 self.store,
                 list(dict.fromkeys(mcp_server_ids or ())),
                 bypass_permissions=scope.bypass_permissions,
+                engagement_id=engagement_id,
             )
         except (McpProbeError, ValueError) as exc:
             raise MissionConfigurationError(str(exc)) from exc
@@ -674,7 +675,11 @@ class MissionService:
             if self._closed:
                 raise MissionServiceUnavailable("mission service is shutting down")
             self._discard_finished_tasks()
-            if len(self._tasks) >= self.max_active_missions:
+            # A mission for later uses no capacity now, and waits for it when
+            # due (_scheduled_execute). Refusing it here would end a series.
+            if (scheduled_for is None or scheduled_for <= utc_now()) and len(
+                self._tasks
+            ) >= self.max_active_missions:
                 raise MissionCapacityError(
                     "local mission concurrency limit has been reached"
                 )

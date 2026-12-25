@@ -569,7 +569,7 @@ describe("ContainerTerminalPanel", () => {
     await user.click(screen.getByRole("button", { name: "Close Terminal 1" }));
     expect(screen.getByRole("dialog", { name: "Stop Terminal 1?" })).toBeVisible();
     await user.click(screen.getByRole("button", { name: "Stop and close" }));
-    await waitFor(() => expect(closeContainerTerminal).toHaveBeenCalledWith("terminal-1"));
+    await waitFor(() => expect(closeContainerTerminal).toHaveBeenCalledWith("engagement-1", "terminal-1"));
     expect(screen.queryByRole("tab", { name: /Terminal 1/ })).not.toBeInTheDocument();
     expect(screen.getByRole("tab", { name: /Terminal 2/ })).toBeVisible();
   });

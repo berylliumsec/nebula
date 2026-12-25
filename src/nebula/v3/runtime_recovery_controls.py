@@ -27,7 +27,11 @@ from .async_utils import finish_cleanup
 from .domain import ChatBackend, ChatTurn, ChatTurnStatus, utc_now
 from .recovery_markers import OPERATOR_RECOVERY_STOP
 from .runtime_coordination import ProjectLease
-from .runtime_delivery import DurableHttpRunner, RuntimeDelivery
+from .runtime_delivery import (
+    DurableHttpRunner,
+    MAX_INTENT_PAYLOAD_BYTES,
+    RuntimeDelivery,
+)
 from .runtime_vault import RuntimeVault
 from .storage import ConflictError, NebulaStore, NotFoundError
 
@@ -188,7 +192,10 @@ async def recovery_control_runner(context, lease: ProjectLease) -> AsyncIterator
         token = bootstrap.operator_token.get_secret_value()
         delivery = RuntimeDelivery(
             context.coordinator.coordination,
-            RuntimeVault(Path(bootstrap.data_root) / "runtime" / "payloads"),
+            RuntimeVault(
+                Path(bootstrap.data_root) / "runtime" / "payloads",
+                maximum_bytes=MAX_INTENT_PAYLOAD_BYTES,
+            ),
         )
         yield DurableHttpRunner(
             delivery,

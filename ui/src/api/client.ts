@@ -9552,11 +9552,12 @@ export class ApiClient {
   }
 
   containerTerminalPublicIp(
+    engagementId: string,
     sessionId: string,
     signal?: AbortSignal,
   ): Promise<ContainerTerminalPublicIpStatus> {
     return this.request<WireContainerTerminalPublicIpStatus>(
-      `container-terminals/${encodeURIComponent(sessionId)}/public-ip`,
+      `container-terminals/${encodeURIComponent(sessionId)}/public-ip?${new URLSearchParams({engagement_id: engagementId})}`,
       { signal },
     ).then((value) => ({
       address: value.address,
@@ -9579,12 +9580,14 @@ export class ApiClient {
     }));
   }
 
+  /** The project tells a public API worker which project worker holds the terminal. */
   closeContainerTerminal(
+    engagementId: string,
     sessionId: string,
     signal?: AbortSignal,
   ): Promise<void> {
     return this.request<void>(
-      `container-terminals/${encodeURIComponent(sessionId)}`,
+      `container-terminals/${encodeURIComponent(sessionId)}?${new URLSearchParams({engagement_id: engagementId})}`,
       { method: "DELETE", signal },
     );
   }
@@ -9956,8 +9959,8 @@ export class ApiClient {
   }
 
   /** Release a started debug session that no debugger will attach to. */
-  stopDebugSession(sessionId: string, websocketTicket: string): Promise<void> {
-    return this.request<void>(`debug-sessions/${encodeURIComponent(sessionId)}`, {
+  stopDebugSession(engagementId: string, sessionId: string, websocketTicket: string): Promise<void> {
+    return this.request<void>(`debug-sessions/${encodeURIComponent(sessionId)}?${new URLSearchParams({engagement_id: engagementId})}`, {
       method: "DELETE",
       headers: { "X-Nebula-Debug-Ticket": websocketTicket },
     });

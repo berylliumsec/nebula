@@ -4927,6 +4927,20 @@ class OpenAICompatibleProvider(ModelProvider):
                         operation="openrouter_credential_verification",
                         retry_transient_statuses=False,
                     )
+                    if key_response.is_error and key_response.status_code not in {
+                        401,
+                        403,
+                    }:
+                        # OpenRouter did not judge the credential.
+                        return ProviderHealth(
+                            provider_id=self.config.id,
+                            healthy=False,
+                            detail=(
+                                "OpenRouter is temporarily unavailable "
+                                f"(HTTP {key_response.status_code}), so the "
+                                "credential was not checked. Retry shortly."
+                            ),
+                        )
                     if key_response.is_error:
                         return ProviderHealth(
                             provider_id=self.config.id,

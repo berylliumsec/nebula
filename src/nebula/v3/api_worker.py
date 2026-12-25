@@ -46,6 +46,7 @@ from .runtime_delivery import (
     REQUEST_PENDING,
     REQUEST_STATE_HEADER,
     RuntimeDelivery,
+    http_intent_body_limit,
     replayed_headers,
 )
 from .runtime_http import HttpUpstream, RuntimeHttpProxy
@@ -769,10 +770,14 @@ def create_api_worker(
                 428, "A client-generated Idempotency-Key is required for this mutation"
             )
         body = bytearray()
+        limit = http_intent_body_limit(request.method, request.scope["path"])
         async for chunk in request.stream():
-            if len(body) + len(chunk) > MAX_REQUEST_BYTES:
+            if len(body) + len(chunk) > limit:
                 raise HTTPException(
-                    413, "The saved request exceeds the 8 MiB command bound"
+                    413,
+                    "The saved request exceeds the 8 MiB command bound"
+                    if limit == MAX_REQUEST_BYTES
+                    else f"The upload exceeds this route's {limit // 1024**2} MiB request bound",
                 )
             body.extend(chunk)
         try:

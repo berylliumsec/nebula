@@ -1572,14 +1572,20 @@ class RuntimeAutoAdmission:
             self._legacy_chat_cursor = None
             self._legacy_chat_scan_complete = False
         from .runtime_chat_acceptance import HTTP_INVOKE_COMMAND
-        from .runtime_delivery import HttpIntent, RuntimeDelivery
+        from .runtime_delivery import (
+            HttpIntent,
+            MAX_INTENT_PAYLOAD_BYTES,
+            RuntimeDelivery,
+        )
         from .runtime_vault import RuntimeVault
 
         vault_root = Path(data_root) / "runtime" / "payloads"
         if not (vault_root / "key").is_file():
             return
         if self._legacy_chat_vault is None:
-            self._legacy_chat_vault = RuntimeVault(vault_root)
+            self._legacy_chat_vault = RuntimeVault(
+                vault_root, maximum_bytes=MAX_INTENT_PAYLOAD_BYTES
+            )
         vault = self._legacy_chat_vault
         candidate_by_id: dict[str, tuple[str, str, dict, int]] = {}
         scan_exhausted = False

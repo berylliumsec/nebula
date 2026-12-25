@@ -5118,7 +5118,10 @@ async def test_fork_drops_subagent_and_temporary_markers(tmp_path):
             title="Ask Nebula",
             provider_profile_id=profile.id,
             model="model-a",
-            metadata={"temporary_assistant": True},
+            metadata={
+                "temporary_assistant": True,
+                "pending_context_message_id": "a-message-of-the-source",
+            },
         )
     )
     forks: dict[str, ChatSession] = {}
@@ -5143,6 +5146,8 @@ async def test_fork_drops_subagent_and_temporary_markers(tmp_path):
     assert forks["child"].metadata["forked_from_session_id"] == "child"
     # A branch of a temporary popup is neither hidden nor swept.
     assert "temporary_assistant" not in forks["popup"].metadata
+    # Its attached execution names a message of the source conversation.
+    assert "pending_context_message_id" not in forks["popup"].metadata
     listed = {item.id for item in (await store.list_entities(ChatSession))}
     assert forks["popup"].id in listed and forks["child"].id in listed
 

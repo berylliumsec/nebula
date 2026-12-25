@@ -21,7 +21,8 @@ from nebula.v3.runtime_ipc import (
     UnownedProjectRequest,
 )
 from nebula.v3.runtime_http import PrivateRuntimeHttp, RuntimeHttpProxy
-from nebula.v3.runtime_routing import RuntimeRouting
+from nebula.v3.runtime_routing import MAX_REFERENCES, RuntimeRouting
+from nebula.v3.scope_import import MAX_CANDIDATES, ScopeImportApplyRequest
 from tests.v3.test_runtime_coordination import cluster as cluster
 from tests.v3.test_runtime_coordination import location as location
 from tests.v3.test_runtime_http import server
@@ -281,7 +282,9 @@ async def test_reference_scanning_is_bounded_and_invalid_json_never_routes(
 ):
     (first, _), _, _clock = cluster
     routing = RuntimeRouting(first, tmp_path / "private")
-    oversized = intent(payload={"reference_ids": [str(i) for i in range(300)]})
+    oversized = intent(
+        payload={"reference_ids": [str(i) for i in range(MAX_REFERENCES + 1)]}
+    )
     with pytest.raises(CoordinationConflict, match="too many"):
         await routing.project_for(oversized)
     malformed = HttpIntent.capture(
@@ -356,3 +359,87 @@ async def test_promoted_api_controls_cross_first_hop_when_all_view_connections_a
             if requests:
                 await asyncio.gather(*requests, return_exceptions=True)
             await proxy.close()
+
+
+async def test_a_full_scope_import_routes_and_still_refuses_another_project(
+    cluster, tmp_path
+):
+    (first, _), stores, _clock = cluster
+    foreign = await stores[0].create(
+        ChatSession(
+            # Sorts last, so only the final query chunk finds it.
+            id="zz-foreign",
+            engagement_id="other",
+            title="Synthetic foreign chat",
+            model="synthetic-model",
+            provider_profile_id="synthetic-provider",
+        )
+    )
+    routing = RuntimeRouting(first, tmp_path / "private")
+    path = "/api/v1/engagements/project/scope-imports/synthetic/apply"
+    body = {
+        "candidate_ids": [f"candidate-{i:05}" for i in range(MAX_CANDIDATES)],
+        "expected_scope_revision": 1,
+    }
+    ScopeImportApplyRequest.model_validate(body)
+    assert await routing.project_for(intent(path, payload=body)) == "project"
+    body["candidate_ids"][-1] = foreign.id
+    with pytest.raises(CoordinationConflict, match="multiple projects"):
+        await routing.project_for(intent(path, payload=body))
+
+
+async def test_edited_tool_arguments_are_not_nebula_references(cluster, tmp_path):
+    (first, _), stores, _clock = cluster
+    await stores[0].create(
+        ChatSession(
+            id="approval",
+            engagement_id="project",
+            title="Synthetic owner of the decided item",
+            model="synthetic-model",
+            provider_profile_id="synthetic-provider",
+        )
+    )
+    routing = RuntimeRouting(first, tmp_path / "private")
+    decision = "/api/v1/approvals/approval/decision"
+    foreign = {"project_id": "acme-gcp", "nested": {"engagement_id": "other"}}
+    assert (
+        await routing.project_for(
+            intent(
+                decision, payload={"decision": "approve", "edited_arguments": foreign}
+            )
+        )
+        == "project"
+    )
+    # A real reference beside the arguments, or the same field on any other
+    # route, is still checked.
+    with pytest.raises(CoordinationConflict, match="multiple projects"):
+        await routing.project_for(
+            intent(decision, payload={"edited_arguments": {}, "engagement_id": "other"})
+        )
+    with pytest.raises(CoordinationConflict, match="does not exist"):
+        await routing.project_for(
+            intent(
+                "/api/v1/chat/sessions/approval/goal",
+                payload={"edited_arguments": foreign},
+            )
+        )
+
+
+async def test_a_debug_session_release_reaches_its_project_with_its_ticket(
+    cluster, tmp_path
+):
+    (first, _), _, _clock = cluster
+    routing = RuntimeRouting(first, tmp_path / "private")
+    headers = [(b"x-nebula-debug-ticket", b"synthetic-ticket")]
+    release = HttpIntent.capture(
+        "DELETE",
+        "/api/v1/debug-sessions/synthetic",
+        b"engagement_id=project",
+        headers,
+        b"",
+    )
+    assert await routing.project_for(release) == "project"
+    assert release.headers == [("x-nebula-debug-ticket", "synthetic-ticket")]
+    # The proof is kept for that one route only.
+    other = HttpIntent.capture("DELETE", "/api/v1/chat-sessions/x", b"", headers, b"")
+    assert other.headers == []

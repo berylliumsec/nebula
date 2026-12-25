@@ -38,7 +38,13 @@ from nebula.v3.domain import (
     Task,
     utc_now,
 )
-from nebula.v3.missions import RECURRENCE_PENDING, MissionService
+from nebula.v3.missions import (
+    RECURRENCE_PENDING,
+    MissionCapacityError,
+    MissionConfigurationError,
+    MissionService,
+)
+from nebula.v3.notebook_mcp import NotebookMcpTools
 from nebula.v3.orchestration import MissionNotCheckpointed
 from nebula.v3.storage import NebulaStore
 from tests.v3.test_missions import (
@@ -611,3 +617,39 @@ async def test_a_browser_mission_releases_its_lease_after(tmp_path, path):
     [waiting] = await _run_leases(store, successor.id, project.id)
     assert waiting.status == BrowserAutomationLeaseStatus.ACTIVE
     await service.shutdown()
+
+
+async def test_a_series_continues_while_other_missions_fill_the_capacity(tmp_path):
+    store, engagement, profile, provider = await _project(tmp_path)
+    service = _service(store, tmp_path, provider, "approval", max_active_missions=1)
+    daily = await _start(service, engagement, profile, repeat_interval_seconds=DAY)
+    waiting = await _until(store, daily.id, RunStatus.WAITING_APPROVAL)
+    busy = _service(store, tmp_path, provider, "block")
+    service.runtime_factory = busy.runtime_factory
+    blocker = await _start(service, engagement, profile)
+    try:
+        await _until(store, blocker.id, RunStatus.PLANNING)
+        with pytest.raises(MissionCapacityError):
+            await _start(service, engagement, profile)
+        # The approved run finishes while the other mission holds the only slot.
+        await _approve(store, service, waiting)
+        await _until(store, daily.id, RunStatus.COMPLETE)
+        await _settled(store, daily.id)
+        [successor] = await _successors(store, daily.id)
+        assert successor.status == RunStatus.QUEUED
+        assert "recurrence_error" not in (await store.get(AgentRun, daily.id)).metadata
+    finally:
+        await service.shutdown()
+
+
+async def test_a_native_mission_uses_only_its_own_projects_notebook(tmp_path):
+    store, engagement, profile, provider = await _project(tmp_path)
+    other = await store.create(Engagement(name="Other"))
+    service = _service(store, tmp_path, provider)
+    own = await NotebookMcpTools.ensure_profile(store, engagement.id)
+    foreign = await NotebookMcpTools.ensure_profile(store, other.id)
+    with pytest.raises(MissionConfigurationError, match="another project"):
+        await _start(service, engagement, profile, mcp_server_ids=[foreign.id])
+    # Selected: the next check is the budget, which this mission leaves at zero.
+    with pytest.raises(MissionConfigurationError, match="executable mission tools"):
+        await _start(service, engagement, profile, mcp_server_ids=[own.id])

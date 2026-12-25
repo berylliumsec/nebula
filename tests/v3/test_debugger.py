@@ -115,6 +115,10 @@ async def test_debug_service_freezes_source_and_read_only_runtime(monkeypatch) -
             workspace_service=_Workspace(source), runtime_resolver=resolve
         )
         started = await service.start("engagement-1", _request(source))
+        # The API worker finds the session's worker by its project.
+        assert started.websocket_path == (
+            f"/api/v1/debug-sessions/{started.session_id}/ws?engagement_id=engagement-1"
+        )
         assert started.workspace_access == "read-only"
         assert started.network == "none"
         assert launches[0].workspace_access is SandboxWorkspaceAccess.READ
