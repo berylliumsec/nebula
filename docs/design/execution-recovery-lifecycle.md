@@ -302,7 +302,8 @@ first pass: a harness turn completes only in the process that ran it, so the
 settle that would start its next turn ran or died with that process, for
 example when a deployment evicted the worker between the completion and the
 next turn. Interrupted and failed turns keep the two passes, because this
-owner's startup recovery settles them and arms their retry. A harness goal
+owner's startup recovery settles them, charges the usage they had streamed
+to the chat turn and goal once, and arms their retry. A harness goal
 whose latest turn completed and whose conversation holds a posted subagent
 report the harness has not received (`reported_at` unset) is also continued on
 the first pass: the delivery that posted the

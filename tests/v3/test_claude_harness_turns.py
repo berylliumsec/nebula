@@ -25,6 +25,7 @@ import pytest
 from nebula.v3.credentials import CredentialStore
 from nebula.v3.domain import (
     ChatMessage,
+    ChatSession,
     ChatTurn,
     Engagement,
     HarnessKind,
@@ -329,6 +330,7 @@ class ScriptedAdapter(HarnessAdapter):
     def __init__(self, clis: Callable[[], ScriptedCli]) -> None:
         self.clis = clis
         self.opened: list[ScriptedCli] = []
+        self.resumed: list[str | None] = []
 
     async def probe(self, profile: Any, credential_store: Any) -> HarnessHealth:
         raise NotImplementedError
@@ -336,6 +338,7 @@ class ScriptedAdapter(HarnessAdapter):
     async def open(self, request: AdapterOpenRequest) -> HarnessConnection:
         cli = self.clis()
         self.opened.append(cli)
+        self.resumed.append(request.session.external_session_id)
         return await _connection(cli, request.workspace)
 
 
@@ -949,3 +952,113 @@ async def test_failed_turn_whose_interrupt_fails_discards_the_connection(
 
 
 pytestmark = pytest.mark.anyio
+
+
+async def _edited_chat(tmp_path: Path, *scripts: list[list[Any]]) -> Chat:
+    """A chat with one answered turn, then an edit that needs a fresh session."""
+
+    clis = iter([ScriptedCli([answer("blue-7")]), *map(ScriptedCli, scripts)])
+    chat = await Chat.create(tmp_path, lambda: next(clis))
+    await chat.send("Which host?")
+    assert chat.chat_id is not None
+    saved = await chat.store.get(ChatSession, chat.chat_id)
+    await chat.service.rewind_chat_session(saved)
+    chat.harness_session_id = None
+    return chat
+
+
+async def test_claude_handoff_is_delivered_once_the_cli_names_its_session(
+    tmp_path: Path,
+) -> None:
+    # The CLI dies before it answers anything: nothing can be resumed, so the
+    # replacement needs the conversation again. The next one dies mid-answer
+    # and is resumed instead.
+    chat = await _edited_chat(
+        tmp_path,
+        [[("EXIT", 1)]],
+        [[*stream_text("partial"), ("EXIT", 1)]],
+        [answer("done")],
+    )
+    for prompt in ("one", "two", "three"):
+        await chat.send(prompt)
+    prompts = [cli.prompts[0] for cli in chat.adapter.opened[1:]]
+    assert ["user: Which host?" in prompt for prompt in prompts] == [True, True, False]
+    assert chat.adapter.resumed[1:] == [None, None, SESSION]
+
+
+async def test_command_nebula_answers_itself_keeps_the_handoff(tmp_path: Path) -> None:
+    chat = await _edited_chat(tmp_path, [answer("one"), answer("two")])
+    await chat.send("/usage")
+    await chat.send("next")
+    await chat.send("last")
+    first, second = chat.adapter.opened[1].prompts
+    assert "user: Which host?" in first
+    assert "Nebula conversation handoff" not in second
+
+
+def _call(number: int, *, parent: str | None = None) -> list[dict[str, Any]]:
+    """One model call: two content frames repeat its counts, then the final output."""
+
+    counts = {"input_tokens": 10, "cache_read_input_tokens": 1_000, "output_tokens": 1}
+    frames = []
+    for block in ("a", "b"):
+        frame = assistant(
+            [{"type": "text", "text": f"{number}{block}"}],
+            parent=parent,
+            message_id=f"{parent or 'main'}-{number}",
+        )
+        frame["message"]["usage"] = counts
+        frames.append(frame)
+    if parent is not None:
+        return frames
+    return [
+        message_start(f"main-{number}"),
+        *frames,
+        _stream_event({"type": "message_delta", "usage": {"output_tokens": 90}}),
+    ]
+
+
+CALLS = [*_call(1), *_call(2), *_call(1, parent="agent"), *_call(3)]
+
+
+@pytest.mark.parametrize("ending", ["result", "zeroed", "exit", "stop"])
+async def test_unfinished_claude_turn_counts_every_model_call_once(
+    tmp_path: Path, ending: str
+) -> None:
+    totals = {
+        "input_tokens": 30,
+        "cache_read_input_tokens": 3_000,
+        "output_tokens": 270,
+    }
+    last: list[Any] = {
+        "result": [result("error_max_turns", is_error=True, text=None, usage=totals)],
+        "zeroed": [
+            result("error_during_execution", is_error=True, text=None, usage={})
+        ],
+        "exit": [assistant([{"type": "text", "text": "x"}]), ("EXIT", 1)],
+        "stop": [WAIT],
+    }[ending]
+    # An unfinished call's output is known only from its last stream event, so
+    # a turn cut off without a result ends on a call that has reported it.
+    calls = CALLS if ending in {"result", "zeroed"} else [*CALLS, *_call(3)[1:3]]
+    cli = ScriptedCli([[*calls, *last]])
+    chat = await Chat.create(tmp_path, lambda: cli)
+    _owner, turn = await chat.prepare("scan")
+    task = await chat.service.start_chat_turn(turn.id)
+    if ending == "stop":
+
+        async def all_counted() -> bool:
+            events = (await chat.service.activity_events(turn.id)).events
+            return any(
+                event.usage and event.usage.output_tokens == 270 for event in events
+            )
+
+        await _until(all_counted)
+        await chat.service.cancel_turn(turn.id, reason="Operator stop")
+    await asyncio.wait({task}, timeout=TURN_DEADLINE_SECONDS)
+    usage = (await chat.store.get(HarnessTurn, turn.id)).usage
+    assert (usage.input_tokens, usage.output_tokens, usage.total_tokens) == (
+        3_030,
+        270,
+        3_300,
+    )

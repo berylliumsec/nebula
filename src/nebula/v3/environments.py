@@ -14,7 +14,7 @@ import hashlib
 import os
 import re
 import signal
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -338,14 +338,25 @@ async def enabled_snapshot_ssh_ids(store: NebulaStore, hosts: Any) -> list[str]:
     failing that turn, and nothing outside the recorded hosts is added.
     """
 
+    return await enabled_ssh_ids(
+        store,
+        [
+            host.get("id") if isinstance(host, dict) else None
+            for host in (hosts if isinstance(hosts, list) else [])
+        ],
+    )
+
+
+async def enabled_ssh_ids(store: NebulaStore, host_ids: Iterable[Any]) -> list[str]:
+    """The given host ids that are still saved and enabled, in order."""
+
     ids: list[str] = []
-    for host in hosts if isinstance(hosts, list) else []:
-        host_id = host.get("id") if isinstance(host, dict) else None
+    for host_id in host_ids:
         if not isinstance(host_id, str):
             continue
         try:
             environment = await store.get(SshEnvironment, host_id)
-        except NotFoundError:  # diagnostic-expected: the host was removed since that turn; the new turn runs without it
+        except NotFoundError:  # diagnostic-expected: the host was removed since it was chosen; the turn runs without it
             continue
         if environment.enabled:
             ids.append(host_id)

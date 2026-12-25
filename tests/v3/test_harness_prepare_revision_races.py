@@ -217,7 +217,7 @@ async def test_edit_handoff_is_applied_once_after_a_peer_message(tmp_path):
             chat.metadata.get("harness_context_handoff_pending") is True
         ),
     )
-    saved, _, _ = await _send_with_peer_write(
+    saved, _, turn = await _send_with_peer_write(
         store,
         sender,
         tmp_path,
@@ -227,6 +227,11 @@ async def test_edit_handoff_is_applied_once_after_a_peer_message(tmp_path):
         "handoff",
     )
     try:
+        # The vendor has not accepted the prompt that carries it yet.
+        assert "Nebula conversation handoff" in turn.prompt
+        assert saved.metadata["harness_context_handoff_pending"] is True
+        await (await runtime.start_chat_turn(turn.id))
+        saved = await store.get(ChatSession, parent.id)
         assert saved.metadata["harness_context_handoff_pending"] is False
         assert saved.metadata["harness_context_handoff_applied"] is True
         assert "Edited question." in await _user_messages(store, parent.id)

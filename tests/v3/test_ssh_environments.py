@@ -691,3 +691,115 @@ async def test_cancelled_remote_command_stops_the_process(monkeypatch, tmp_path)
 
 
 pytestmark = pytest.mark.anyio
+
+
+class _HarnessChat:
+    """A harness chat whose project offers the command tool."""
+
+    def __init__(self, env):
+        self.env = env
+        self.id = None
+
+    async def hosts(self, prompt="hello", ids=None):
+        """Send one message and return the hosts its turn was given."""
+
+        from tests.v3.test_harness_failover import CODEX_MODEL
+
+        chat, owner, turn = await self.env.runtime.prepare_chat(
+            engagement_id="project",
+            profile_id="codex",
+            model=CODEX_MODEL,
+            prompt=prompt,
+            chat_session_id=self.id,
+            harness_session_id=None,
+            mcp_server_ids=[],
+            ssh_environment_ids=ids,
+        )
+        self.id = chat.id
+        self.turn_id = turn.id
+        await self.env.runtime.start_chat_turn(turn.id)
+        await self.env.settled()
+        return owner.request_snapshot["ssh_environment_ids"]
+
+    async def host(self, alias):
+        return (
+            await self.env.store.create(SshEnvironment(alias=alias, enabled=True))
+        ).id
+
+    async def enable(self, host_id, enabled):
+        await self.env.store.update(SshEnvironment, host_id, {"enabled": enabled})
+
+
+@pytest.fixture
+async def harness_chat(tmp_path, monkeypatch):
+    from tests.v3.test_harness_failover import _env
+
+    monkeypatch.setattr(
+        ssh_environments, "discover_hosts", lambda _path=None: SimpleNamespace(hosts=[])
+    )
+    env = await _env(tmp_path)
+    snapshot = type(env.runtime)._oci_snapshot
+
+    def with_command_tool(components):
+        value = snapshot(components)
+        return {**value, "tool_names": [*value["tool_names"], "run_command"]}
+
+    monkeypatch.setattr(env.runtime, "_oci_snapshot", with_command_tool)
+    yield _HarnessChat(env)
+    await env.close()
+
+
+@pytest.mark.anyio
+async def test_harness_chat_without_a_host_choice_follows_the_enabled_hosts(
+    harness_chat,
+):
+    one = await harness_chat.host("one")
+    assert await harness_chat.hosts() == [one]
+    two = await harness_chat.host("two")
+    assert await harness_chat.hosts() == [one, two]
+    await harness_chat.enable(one, False)
+    assert await harness_chat.hosts() == [two]
+    await harness_chat.env.store.delete(SshEnvironment, two)
+    assert await harness_chat.hosts() == []
+
+
+@pytest.mark.anyio
+async def test_harness_chat_host_choice_is_kept_and_never_widened(harness_chat):
+    one, two = await harness_chat.host("one"), await harness_chat.host("two")
+    assert await harness_chat.hosts(ids=[one]) == [one]
+    assert await harness_chat.hosts() == [one]
+    await harness_chat.enable(one, False)
+    # The chosen host is gone for now: nothing takes its place.
+    assert await harness_chat.hosts() == []
+    with pytest.raises(ValueError, match="not enabled"):
+        await harness_chat.hosts(ids=[one])
+    await harness_chat.enable(one, True)
+    assert await harness_chat.hosts() == [one]
+    assert await harness_chat.hosts(ids=[]) == []
+    assert await harness_chat.hosts() == []
+    assert two
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("chosen", [False, True])
+async def test_harness_retry_keeps_the_host_choice(harness_chat, chosen):
+    from nebula.v3.domain import ChatSession, HarnessKind, HarnessTurn
+    from nebula.v3.harnesses import HarnessTurnFailedError
+
+    one = await harness_chat.host("one")
+    harness_chat.env.adapters[HarnessKind.CODEX_APP_SERVER].failures.append(
+        HarnessTurnFailedError("failed", reason_code="dependency_unavailable")
+    )
+    await harness_chat.hosts(ids=[one] if chosen else None)
+    await harness_chat.enable(one, False)
+    two = await harness_chat.host("two")
+    env = harness_chat.env
+    retried = await env.runtime.retry_turn(harness_chat.turn_id)
+    await env.settled()
+    turn = await env.store.get(HarnessTurn, retried.id)
+    owner = await env.store.get(ChatTurn, turn.chat_turn_id)
+    assert owner.request_snapshot["ssh_environment_ids"] == ([] if chosen else [two])
+    chat = await env.store.get(ChatSession, harness_chat.id)
+    assert chat.metadata["core_tool_selection"]["ssh_environment_ids"] == (
+        [one] if chosen else None
+    )

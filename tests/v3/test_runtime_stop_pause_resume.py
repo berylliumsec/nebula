@@ -176,6 +176,59 @@ async def test_harness_goal_pause_names_what_stopped(tmp_path, deployment, runni
     await runtime.shutdown()
 
 
+@pytest.mark.parametrize("harness_turn_already_ended", [False, True])
+async def test_restart_charges_the_interrupted_turn_and_its_goal_once(
+    tmp_path, harness_turn_already_ended
+):
+    store, engagement, profile, _mcp, _adapter, runtime = await _runtime(tmp_path)
+    goals = ChatGoalService(store, runtime)
+    created = await _new_goal(goals)
+    started = await goals.write(
+        created.session.id,
+        GoalWrite(expected_revision=created.goal.revision, action="start"),
+    )
+    _chat, turn, harness_turn = await runtime.prepare_chat(
+        engagement_id=engagement.id,
+        profile_id=profile.id,
+        model="test-model",
+        prompt="Accepted before the stop",
+        chat_session_id=created.session.id,
+        goal_id=created.goal.id,
+        harness_session_id=None,
+        mcp_server_ids=None,
+        include_knowledge=False,
+    )
+    usage = {"input_tokens": 90_000, "output_tokens": 20_000, "total_tokens": 110_000}
+    await store.append_operation_event(
+        harness_turn.id,
+        "harness_turn",
+        engagement.id,
+        "harness.usage",
+        {"type": "usage", "usage": usage},
+    )
+    await store.update(
+        HarnessTurn,
+        harness_turn.id,
+        # Ended with its usage saved, but its worker died before the chat turn.
+        {"status": "interrupted", "error": "Worker stopped", "usage": usage}
+        if harness_turn_already_ended
+        else {"status": "running"},
+        expected_revision=harness_turn.revision,
+    )
+    await runtime.startup()
+    await runtime.startup()
+
+    chat_turn = await store.get(ChatTurn, turn.id)
+    goal = await goals.get(created.session.id)
+    assert chat_turn.status == ChatTurnStatus.INTERRUPTED
+    assert chat_turn.usage.total_tokens == 110_000
+    assert goal.usage.total_tokens == started.usage.total_tokens + 110_000
+    assert goal.status == ChatGoalStatus.RUNNING
+    assert goal.execution_claim_id is None
+    assert _goal_retry_armed(goal, chat_turn)
+    await runtime.shutdown()
+
+
 async def test_runtime_stop_continue_is_unbounded(tmp_path):
     store, engagement, profile, _mcp, _adapter, runtime = await _runtime(tmp_path)
     goals = ChatGoalService(store, runtime)

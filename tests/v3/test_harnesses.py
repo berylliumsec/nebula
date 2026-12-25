@@ -567,7 +567,7 @@ async def test_harness_conversation_rewind_keeps_identity_and_replays_retained_h
     assert "Replaced question" not in context
     assert "Replaced answer" not in context
 
-    chat, _chat_turn, _harness_turn = await runtime.prepare_chat(
+    chat, _chat_turn, harness_turn = await runtime.prepare_chat(
         engagement_id=engagement.id,
         profile_id=profile.id,
         model="test-model",
@@ -577,7 +577,9 @@ async def test_harness_conversation_rewind_keeps_identity_and_replays_retained_h
         mcp_server_ids=[],
     )
     assert chat.id == rewound.id
-    assert chat.metadata["harness_context_handoff_pending"] is False
+    assert "Retained question" in harness_turn.prompt
+    # It stays pending until the vendor accepts the prompt that carries it.
+    assert chat.metadata["harness_context_handoff_pending"] is True
     appended = sorted(
         (
             item
@@ -7403,4 +7405,6 @@ async def test_stop_closes_the_chat_turn_of_an_already_ended_harness_turn(tmp_pa
     await runtime.cancel_turn(turn.id, reason="Stopped by Butler")
     stopped = await store.get(ChatTurn, chat_turn.id)
     assert stopped.status == ChatTurnStatus.CANCELLED
-    assert (await store.get(HarnessTurn, turn.id)).status == HarnessTurnStatus.INTERRUPTED
+    assert (
+        await store.get(HarnessTurn, turn.id)
+    ).status == HarnessTurnStatus.INTERRUPTED
