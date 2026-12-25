@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -37,11 +37,12 @@ vi.mock("../components/structured-result/ProjectSnapshotPanel", () => ({ Project
 </div> }));
 vi.mock("./ButlerPhoneFiles", () => ({ ButlerPhoneFiles: ({ projectId, openPath }: { projectId: string; openPath?: string }) => <p>{`Phone files ${projectId} ${openPath ?? ""}`}</p> }));
 vi.mock("./ButlerProjectsList", () => ({ ButlerProjectsList: ({ onOpenSnapshot }: { onOpenSnapshot: (project: { id: string; name: string }) => void }) => <button type="button" onClick={() => onOpenSnapshot({ id: "p1", name: "Research" })}>Research: open Project Snapshot</button> }));
-vi.mock("./ButlerChatBrief", () => ({ ButlerChatBrief: ({ onAsk, asking, onBack, onOpenSnapshot, sessionId, butlerCase }: { onAsk: (value: unknown) => void; asking?: boolean; onBack: () => void; onOpenSnapshot?: (project: { id: string; name: string }) => void; sessionId: string; butlerCase?: { stage: { label: string }; onOpen?: () => void } }) => <>
+vi.mock("./ButlerChatBrief", () => ({ ButlerChatBrief: ({ onAsk, asking, onBack, onOpenSnapshot, sessionId, butlerCase, proposalActions }: { onAsk: (value: unknown) => void; asking?: boolean; onBack: () => void; onOpenSnapshot?: (project: { id: string; name: string }) => void; sessionId: string; proposalActions?: React.ReactNode; butlerCase?: { stage: { label: string }; onOpen?: () => void } }) => <>
   <button type="button" onClick={() => onAsk(undefined)}>{asking ? "Added to question" : "Ask Butler about this"}</button>
   <button type="button" onClick={onBack}>Back to board</button>
   {onOpenSnapshot && <button type="button" onClick={() => onOpenSnapshot({ id: "p1", name: "Research" })}>Project Snapshot</button>}
   {butlerCase && <p>{`Brief ${sessionId} · Butler · ${butlerCase.stage.label}${butlerCase.onOpen ? " · opens check" : ""}`}</p>}
+  {proposalActions}
 </> }));
 
 const research = { id: "p1", name: "Research" };
@@ -969,4 +970,95 @@ it("shows Core's full goal beside a card on hover and hides it when the pointer 
   fireEvent.pointerLeave(summary);
   await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
   matchMedia.mockRestore();
+});
+
+it("keeps the phone keyboard on the composer from the first character to an empty box again", async () => {
+  layout.compact = true;
+  requestIfChanged.mockImplementation(async (path: string) => path.startsWith("butler/threads")
+    ? { value: { items: [{ session_id: "one", title: "First answer", project: bounty, state: "idle", updated_at: "2026-11-20T10:00:00Z" }] }, etag: '"t"' }
+    : { value: poll, etag: '"b"' });
+  render(<MemoryRouter initialEntries={["/butler?tab=threads"]}><ButlerModePage /></MemoryRouter>);
+  await screen.findByRole("navigation", { name: "Butler threads" });
+  const composer = screen.getByRole("textbox", { name: "Message Butler" });
+  await userEvent.click(composer);
+  await userEvent.keyboard("hi");
+  expect(composer).toHaveValue("hi");
+  expect(composer).toHaveFocus();
+  expect(screen.queryByRole("navigation", { name: "Butler threads" })).toBeNull();
+  await userEvent.keyboard("{Backspace}{Backspace}");
+  expect(screen.getByRole("navigation", { name: "Butler threads" })).toBeVisible();
+  expect(composer).toHaveFocus();
+});
+
+it("keeps the thread opened while Core archives another one", async () => {
+  let items = ["Alpha", "Beta"].map((title) => ({ session_id: title, title, project: bounty, state: "idle", updated_at: "2026-11-20T10:00:00Z" }));
+  let finish: () => void = () => undefined;
+  setChatSessionArchived.mockImplementation(() => new Promise<void>((resolve) => { finish = () => { items = items.filter((item) => item.title !== "Alpha"); resolve(); }; }));
+  requestIfChanged.mockImplementation(async (path: string) => path.startsWith("butler/threads")
+    ? { value: { items }, etag: `"t${items.length}"` }
+    : { value: poll, etag: '"b"' });
+  render(<MemoryRouter initialEntries={["/butler?thread=Alpha"]}><ButlerModePage /></MemoryRouter>);
+  await userEvent.click(within(await screen.findByRole("region", { name: "Thread: Alpha" })).getByRole("button", { name: "Archive" }));
+  await userEvent.click(within(screen.getByRole("navigation", { name: "Butler threads" })).getByRole("button", { name: /^Beta/ }));
+  await screen.findByRole("region", { name: "Thread: Beta" });
+  await act(async () => finish());
+  await waitFor(() => expect(screen.queryByRole("button", { name: /^Alpha/ })).toBeNull());
+  expect(screen.getByRole("region", { name: "Thread: Beta" })).toBeVisible();
+});
+
+it("adds a proposal's Edit request under the question already typed", async () => {
+  requestIfChanged.mockImplementation(async (path: string) => path.startsWith("butler/threads")
+    ? { value: { items: [] }, etag: '"t"' }
+    : { value: { ...poll, items: [{ ...wire("Fuzz parser", research, "idle", "idle", "paused"), attention: { kind: "proposal", summary: "Proposed" } }] }, etag: '"b"' });
+  render(<MemoryRouter initialEntries={["/butler?chat=Fuzz%20parser"]}><ButlerModePage /></MemoryRouter>);
+  const composer = screen.getByRole("textbox", { name: "Message Butler" });
+  await userEvent.type(composer, "Unsent question");
+  const edit = await screen.findByRole("button", { name: "Edit" });
+  await userEvent.click(edit);
+  await userEvent.click(edit);
+  expect(composer).toHaveValue('Unsent question\n\nChange the proposed goal chat "Fuzz parser": ');
+});
+
+describe("reversing a bulk change with the same chats still ticked", () => {
+  // Core's record of the ticked chat, and whether the board read lists it afterwards.
+  const chat = { revision: 3, priority: null as string | null, pin: null as string | null, listed: true };
+  beforeEach(() => {
+    Object.assign(chat, { revision: 3, priority: null, pin: null, listed: true });
+    let read = 0;
+    requestIfChanged.mockImplementation(async (path: string) => path.startsWith("butler/threads")
+      ? { value: { items: [] }, etag: '"t"' }
+      : { value: { ...poll, items: chat.listed ? [{ ...wire("Fuzz parser", research, "active", "working", "running", "Working"), session_revision: chat.revision, priority: chat.priority, runtime_pin: chat.pin }] : [] }, etag: `"b${read++}"` });
+    setChatSessionPriority.mockImplementation(async (_id: string, change: { priority: string }) => {
+      chat.priority = change.priority === "high" ? "high" : null;
+      chat.revision += 1;
+      return { revision: chat.revision };
+    });
+    request.mockImplementation(async (path: string, init?: { body?: string }) => {
+      if (path.endsWith("/goal/runtime-route")) chat.pin = JSON.parse(init?.body ?? "{}").route === "release" ? "operator" : null;
+      return {};
+    });
+  });
+  const settle = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 100)); });
+
+  it.each([["lists", true], ["no longer lists", false]])("clears priority at Core's current revision when the board %s the chat", async (_name, listed) => {
+    mount();
+    await userEvent.click(await screen.findByRole("checkbox", { name: "Select Fuzz parser" }));
+    chat.listed = listed;
+    await userEvent.click(screen.getByRole("button", { name: "High priority 1" }));
+    await settle();
+    await userEvent.click(await screen.findByRole("button", { name: "Clear priority 1" }));
+    await waitFor(() => expect(setChatSessionPriority.mock.calls).toEqual([
+      ["Fuzz parser", { priority: "high" }, 3],
+      ["Fuzz parser", { priority: "normal" }, 4],
+    ]));
+  });
+
+  it("unpins the runtime it just pinned", async () => {
+    mount();
+    await userEvent.click(await screen.findByRole("checkbox", { name: "Select Fuzz parser" }));
+    await userEvent.click(screen.getByRole("button", { name: "Pin runtime 1" }));
+    await settle();
+    await userEvent.click(await screen.findByRole("button", { name: "Unpin 1" }));
+    await waitFor(() => expect(chat.pin).toBeNull());
+  });
 });
