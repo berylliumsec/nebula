@@ -998,10 +998,19 @@ async def decide_main_approval(
     )
     if decision != "stop":
         await shell.detach()
-        view.cursor = Cursor(
-            turn_id=selected["turn_id"], harness_turn_id=turn.get("harness_turn_id")
-        )
-        provider = not turn.get("harness_turn_id")
+        view.decided.add(selected["id"])
+        harness_turn_id = turn.get("harness_turn_id")
+        provider = not harness_turn_id
+        # A harness turn's events are replayed after the cursor, so keep the
+        # position already shown. A provider turn's resume is a new stream.
+        if (
+            provider
+            or view.cursor.turn_id != selected["turn_id"]
+            or view.cursor.harness_turn_id != harness_turn_id
+        ):
+            view.cursor = Cursor(
+                turn_id=selected["turn_id"], harness_turn_id=harness_turn_id
+            )
         shell.stream_task = asyncio.create_task(
             shell.stream(
                 view,

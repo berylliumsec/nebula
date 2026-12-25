@@ -185,6 +185,18 @@ class Connection(HarnessConnection):
                     rationale="Synthetic review only; the fixture never writes a file",
                 )
             )
+            # As above: the adapter announces the approval on the turn's stream.
+            yield HarnessEvent(
+                type="approval_required",
+                approval_id=ticket.approval_id,
+                tool_call_id=ticket.tool_call_id,
+                item_id=ticket.tool_call_id or ticket.approval_id,
+                item_kind="tool",
+                item_status="waiting_approval",
+                title="mcp__fixture__confirm",
+                summary="The harness is waiting for an operator decision.",
+                payload={"category": "mcp", "arguments": {"record": "synthetic"}},
+            )
             await ticket.decision
             await ticket.acknowledge_handoff("sent")
         yield HarnessEvent(type="message_delta", delta="Synthetic harness answer.")
@@ -1153,27 +1165,31 @@ def test_paired_tui_finds_and_opens_child_project(lan_core):
 
 def test_paired_tui_shows_loading_while_selected_project_and_chat_open(lan_core):
     data = lan_core
-    second = data["store"].create(
-        Engagement(
-            id="second-project",
-            name="Second Project",
-            workspace_path=str(data["workspace"]),
-            assistant_defaults={
-                "backend": "provider",
-                "provider_id": "provider-a",
-                "model": "model-a",
-            },
+    second = asyncio.run(
+        data["store"].create(
+            Engagement(
+                id="second-project",
+                name="Second Project",
+                workspace_path=str(data["workspace"]),
+                assistant_defaults={
+                    "backend": "provider",
+                    "provider_id": "provider-a",
+                    "model": "model-a",
+                },
+            )
         )
     )
-    data["store"].create(
-        ChatSession(
-            id="slow-chat",
-            engagement_id=second.id,
-            title="Slow chat",
-            backend="provider",
-            provider_profile_id="provider-a",
-            model="model-a",
-            metadata={"initial_title_state": "operator"},
+    asyncio.run(
+        data["store"].create(
+            ChatSession(
+                id="slow-chat",
+                engagement_id=second.id,
+                title="Slow chat",
+                backend="provider",
+                provider_profile_id="provider-a",
+                model="model-a",
+                metadata={"initial_title_state": "operator"},
+            )
         )
     )
     delayed = data["delayed_read"]
@@ -1506,7 +1522,8 @@ def test_terminal_queue_detach_approval_and_ctrl_c_use_core_state(lan_core):
     reopened.send("/stop", expect="Turn cancelled.")
     from nebula.v3.domain import ChatTurn
 
-    assert data["store"].get(ChatTurn, active["turn_id"]).status.value == "cancelled"
+    stopped = asyncio.run(data["store"].get(ChatTurn, active["turn_id"]))
+    assert stopped.status.value == "cancelled"
     reopened.send("/chats", expect="Harness chat")
     reopened.send("Harness chat", expect="Ready for your next message")
     reopened.send("request fixture approval", expect="Action required")
@@ -1528,9 +1545,14 @@ def test_terminal_queue_detach_approval_and_ctrl_c_use_core_state(lan_core):
     terminal_tty.send("/status", expect="Working.")
     active = admin.get(path + "/state").json()
     assert active["busy"]
+    # The first Ctrl-C only asks; a second one within four seconds stops the turn.
+    os.write(terminal_tty.input_fd, b"\x03")
+    terminal_tty.expect("again to stop turn")
+    assert admin.get(path + "/state").json()["busy"]
     os.write(terminal_tty.input_fd, b"\x03")
     terminal_tty.expect("Turn cancelled.")
-    assert data["store"].get(ChatTurn, active["turn_id"]).status.value == "cancelled"
+    stopped = asyncio.run(data["store"].get(ChatTurn, active["turn_id"]))
+    assert stopped.status.value == "cancelled"
     terminal_tty.close()
     print(
         json.dumps(
