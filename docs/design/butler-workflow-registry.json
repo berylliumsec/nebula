@@ -5802,6 +5802,10 @@
       "count": 1
     },
     {
+      "key": "ui/src/components/reports/useReportButler.ts::cancelChatTurn",
+      "count": 1
+    },
+    {
       "key": "ui/src/components/reports/useReportButler.ts::getChatAssistantConfig",
       "count": 1
     },

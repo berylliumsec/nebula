@@ -42,8 +42,9 @@ function queueAnswer(path: string) {
 }
 
 vi.mock("../state/WorkspaceContext", () => ({
-  useWorkspace: () => ({ api, coreState: "online", engagement: project, engagements: [project], providers: [provider], harnesses: [], resourceStatus: { providers: { state: "ready" }, harnesses: { state: "empty" } }, retryResource: vi.fn(), selectEngagement: vi.fn() }),
+  useWorkspace: () => ({ api, coreState, engagement: project, engagements: [project], providers: [provider], harnesses: [], resourceStatus: { providers: { state: "ready" }, harnesses: { state: "empty" } }, retryResource: vi.fn(), selectEngagement: vi.fn() }),
 }));
+let coreState = "online";
 let bridge: { unsavedSettings?: { projectId: string; savedModel?: string } } | null = null;
 vi.mock("../state/ButlerPanelBridge", () => ({ useButlerPanelBridge: () => bridge }));
 vi.mock("../components/DialogSystem", () => ({ useConfirmation: () => vi.fn() }));
@@ -58,6 +59,7 @@ beforeEach(() => {
   localStorage.clear();
   sessionStorage.clear();
   bridge = null;
+  coreState = "online";
   threadQueue = { revision: 0, paused: false, items: [] };
   queueWrites.length = 0;
   request.mockImplementation(async (path: string, init?: { method?: string; body?: string }) => {
@@ -523,3 +525,13 @@ it("does not report an accepted queued reply as not queued after switching threa
   expect(screen.queryByText(/not queued/)).not.toBeInTheDocument();
   expect(streamChat).toHaveBeenCalledTimes(1);
 }, 20000);
+
+it("reports Core unavailable only when it is offline, not while the page connects", () => {
+  coreState = "checking";
+  const page = mount();
+  expect(screen.queryByText(/Core is unavailable/)).not.toBeInTheDocument();
+  page.unmount();
+  coreState = "offline";
+  mount();
+  expect(screen.getByRole("alert")).toHaveTextContent("Core is unavailable");
+});

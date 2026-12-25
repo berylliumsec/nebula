@@ -2377,7 +2377,7 @@ export function ButlerModePage() {
       {!nativeShell && <button type="button" className={styles.iconButton} aria-label="Exit Butler mode" title="Exit Butler mode (Esc)" onClick={exit}><X size={17} aria-hidden="true" /></button>}
     </header>
     {/* Butler mode covers the app's own connection banner, so it offers the retry itself. */}
-    {coreState !== "online" && <div className={styles.error} role="alert"><span>Core is unavailable. Butler mode reconnects and reads the board again when Core answers.</span><button type="button" className="button quiet" onClick={reconnect}>Retry connection</button></div>}
+    {coreState === "offline" && <div className={styles.error} role="alert"><span>Core is unavailable. Butler mode reconnects and reads the board again when Core answers.</span><button type="button" className="button quiet" onClick={reconnect}>Retry connection</button></div>}
     {compact ? <>
       <div className={styles.tabs} role="tablist" aria-label="Butler mode">
         <button type="button" role="tab" aria-selected={phoneTab === "board" && section === "board"} onClick={() => setSection("board")}>Board{states?.waiting ? <span className={styles.tabCount} data-state="waiting">{states.waiting}</span> : null}</button>
