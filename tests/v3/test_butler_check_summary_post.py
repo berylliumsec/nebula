@@ -146,7 +146,12 @@ def _agent(store: NebulaStore, parent: ChatSession, reply: str, steps: list[dict
                 await store.update(
                     ButlerRecoveryCase,
                     claimed.id,
-                    {"steps": steps, "investigation_session_id": child.id},
+                    {
+                        "steps": steps,
+                        "investigation_session_id": child.id,
+                        # No open goals here: the initialized checklist is empty.
+                        "goal_checklist_started_at": utc_now(),
+                    },
                     expected_revision=current.revision,
                 )
             )

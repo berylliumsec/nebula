@@ -848,6 +848,10 @@ async def test_provider_goal_completion_saves_final_answer_and_stops_continuatio
                 ProviderProfile,
                 profile.id,
                 {
+                    # The project's Work, report and goal tools no longer fit the
+                    # 8,192-token window Core assumes for an unverified model.
+                    "provider_type": "vllm",
+                    "metadata": {"options": {"context_window": 32_768}},
                     "capabilities": capabilities,
                     "capability_verifications": {
                         "model": {"model": "model", "status": "verified"}

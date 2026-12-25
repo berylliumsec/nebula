@@ -274,8 +274,17 @@ async def test_empty_explicit_capacity_is_held_without_claiming_a_service_owner(
         await services.close()
 
 
+@pytest.fixture(scope="module")
+def generated_index():
+    """The index is a generated, ignored file: absent or old in a checkout."""
+
+    from scripts.build_product_knowledge import ensure
+
+    ensure()
+
+
 async def test_host_synchronizes_current_product_guidance_and_preserves_it_on_restart(
-    managed, tmp_path
+    generated_index, managed, tmp_path
 ):
     from nebula.v3.knowledge_index import ChromaKnowledgeIndex
     from nebula.v3.product_knowledge import packaged_product_passages
@@ -308,7 +317,7 @@ async def test_host_synchronizes_current_product_guidance_and_preserves_it_on_re
 
 
 async def test_guidance_mirror_failure_is_reported_while_packaged_help_remains_available(
-    managed, tmp_path, monkeypatch
+    generated_index, managed, tmp_path, monkeypatch
 ):
     from nebula.v3.knowledge_index import ChromaKnowledgeIndex, KnowledgeIndexError
     from nebula.v3.product_knowledge import search_product_knowledge

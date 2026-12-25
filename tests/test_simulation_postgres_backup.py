@@ -3,9 +3,10 @@
 import importlib.util
 import json
 import os
-from pathlib import Path
 import sqlite3
 import sys
+from pathlib import Path
+from urllib.error import HTTPError
 
 import pytest
 
@@ -220,6 +221,17 @@ def test_rollback_preserves_failed_postgres_and_recovers_files_for_retry(
         deployer, "service", lambda action: events.append("service:" + action)
     )
     monkeypatch.setattr(deployer, "require_stopped", lambda: None)
+
+    class LegacyCore:
+        """An inert Core from before the deployment protocol; no request leaves."""
+
+        def get(self, path, **_):
+            if path == "deployment/status":
+                raise HTTPError("http://inert", 404, "legacy", {}, None)
+            assert path == "health"
+            return {"status": "ok", "commit": "new"}
+
+    monkeypatch.setattr(deployer, "api", LegacyCore)
     monkeypatch.setattr(deployer, "switch_to", lambda release: None)
     monkeypatch.setattr(deployer, "wait_ready", lambda commit: events.append("healthy"))
 

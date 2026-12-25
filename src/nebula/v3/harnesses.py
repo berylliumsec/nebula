@@ -16720,67 +16720,80 @@ class HarnessRuntimeService:
                     )
                 )
             finally:
-                if (
-                    context_sent
-                    and not context_delivered
-                    and connection.external_session_id
-                ):
-                    # The vendor named its session only while the stop settled.
-                    (await self._deliver_prompt_context(turn, connection))
-                (
-                    await self._account_terminal_chat_usage(
-                        turn,
-                        usage,
-                        usage_reported=usage_reported or not prompt_accepted,
-                    )
-                )
-                self._active.pop(session.id, None)
-                self._gateway_core_components.pop(turn.id, None)
-                self._gateway_execution_gates.pop(turn.id, None)
-                self._gateway_target_gates = {
-                    key: gate
-                    for key, gate in self._gateway_target_gates.items()
-                    if key[0] != turn.id
-                }
-                try:
-                    settled = await self.store.get(HarnessTurn, turn.id)
-                    if settled.status in {
-                        HarnessTurnStatus.COMPLETE,
-                        HarnessTurnStatus.FAILED,
-                        HarnessTurnStatus.CANCELLED,
-                        HarnessTurnStatus.INTERRUPTED,
-                    }:
-                        stopped = settled.status == HarnessTurnStatus.CANCELLED
+
+                async def settle_ended_turn() -> list[asyncio.Task[Any]]:
+                    try:
+                        if (
+                            context_sent
+                            and not context_delivered
+                            and connection.external_session_id
+                        ):
+                            # The vendor named its session only while the stop settled.
+                            (await self._deliver_prompt_context(turn, connection))
                         (
-                            await self._retire_turn_requests(
-                                settled,
-                                reason=(settled.error or "Turn stopped")
-                                if stopped
-                                else "The harness finished this turn before a "
-                                "decision arrived.",
-                                stopped=stopped,
+                            await self._account_terminal_chat_usage(
+                                turn,
+                                usage,
+                                usage_reported=usage_reported or not prompt_accepted,
                             )
                         )
-                except Exception as retire_error:
-                    record_caught_exception(
-                        "harnesses",
-                        "harnesses.turn.requests_not_retired",
-                        "A finished harness turn's pending requests could not be settled.",
-                        retire_error,
-                        stage="turn-cleanup",
-                        metadata={"entity_type": "harness_turn", "entity_id": turn.id},
-                    )
-                # Whatever gateway work the harness left running ends with the
-                # turn, so it stops acting and frees the session's gateway.
-                stopped_work = self._cancel_gateway_work(turn.id)
-                # The terminal status is written without a ledger event;
-                # followers must not wait out their idle interval to see it.
-                self._wake_activity_followers(turn.id)
-                if coalesced is not None:
-                    # Close last: after any vendor interrupt and the cleanup
-                    # above, so a stop racing this await cannot skip either,
-                    # and an early exit never leaves the pending read behind.
-                    await coalesced.aclose()
+                        self._active.pop(session.id, None)
+                        self._gateway_core_components.pop(turn.id, None)
+                        self._gateway_execution_gates.pop(turn.id, None)
+                        self._gateway_target_gates = {
+                            key: gate
+                            for key, gate in self._gateway_target_gates.items()
+                            if key[0] != turn.id
+                        }
+                        try:
+                            settled = await self.store.get(HarnessTurn, turn.id)
+                            if settled.status in {
+                                HarnessTurnStatus.COMPLETE,
+                                HarnessTurnStatus.FAILED,
+                                HarnessTurnStatus.CANCELLED,
+                                HarnessTurnStatus.INTERRUPTED,
+                            }:
+                                stopped = settled.status == HarnessTurnStatus.CANCELLED
+                                (
+                                    await self._retire_turn_requests(
+                                        settled,
+                                        reason=(settled.error or "Turn stopped")
+                                        if stopped
+                                        else "The harness finished this turn before a "
+                                        "decision arrived.",
+                                        stopped=stopped,
+                                    )
+                                )
+                        except Exception as retire_error:
+                            record_caught_exception(
+                                "harnesses",
+                                "harnesses.turn.requests_not_retired",
+                                "A finished harness turn's pending requests could not be settled.",
+                                retire_error,
+                                stage="turn-cleanup",
+                                metadata={
+                                    "entity_type": "harness_turn",
+                                    "entity_id": turn.id,
+                                },
+                            )
+                        # Whatever gateway work the harness left running ends with the
+                        # turn, so it stops acting and frees the session's gateway.
+                        stopped_work = self._cancel_gateway_work(turn.id)
+                        # The terminal status is written without a ledger event;
+                        # followers must not wait out their idle interval to see it.
+                        self._wake_activity_followers(turn.id)
+                        return stopped_work
+                    finally:
+                        if coalesced is not None:
+                            # Close last, after any vendor interrupt and the
+                            # cleanup above; an early exit never leaves the
+                            # pending read behind.
+                            await coalesced.aclose()
+
+                # A Stop or shutdown can cancel this producer while it settles
+                # a turn that already ended. Finish first, or the turn's usage
+                # is never charged and its requests and stream stay open.
+                stopped_work = await finish_cleanup(settle_ended_turn())
                 if stopped_work:
                     await asyncio.wait(
                         stopped_work, timeout=GATEWAY_CANCEL_GRACE_SECONDS
@@ -21491,22 +21504,29 @@ class HarnessRuntimeService:
     ) -> HarnessPermissionDecision:
         if not approval.tool_call_id:
             raise HarnessStateError("broker approval has no tool call")
-        (await self._attach_gateway_tool_call(turn, approval.tool_call_id))
+        # The card is already visible, and linking its call to this turn lets
+        # a decision look for the waiter. Register before any write: a decision
+        # that finds no waiter is failed, and this call would wait forever.
         future: asyncio.Future[HarnessPermissionDecision] = (
             asyncio.get_running_loop().create_future()
         )
         self._approval_futures[approval.id] = future
         self._broker_approval_ids.add(approval.id)
-        (
-            await self._show_waiting_approval(
-                turn, turn.harness_session_id, approval_id=approval.id
-            )
-        )
-
-        future.add_done_callback(
-            async_done_callback(lambda done: self._restore_approval_wait(turn, done))
-        )
         try:
+            try:
+                await self._attach_gateway_tool_call(turn, approval.tool_call_id)
+                await self._show_waiting_approval(
+                    turn, turn.harness_session_id, approval_id=approval.id
+                )
+            except Exception:
+                self._approval_futures.pop(approval.id, None)
+                self._broker_approval_ids.discard(approval.id)
+                raise
+            future.add_done_callback(
+                async_done_callback(
+                    lambda done: self._restore_approval_wait(turn, done)
+                )
+            )
             return await future
         except asyncio.CancelledError:
             (

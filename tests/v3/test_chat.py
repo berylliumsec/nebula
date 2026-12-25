@@ -4790,7 +4790,14 @@ async def test_core_update_auto_resumes_uncertain_and_crashed_turns(tmp_path):
     (await scenario())
 
 
-async def test_core_restart_recovery_bounds_concurrent_provider_turns(tmp_path):
+async def test_core_restart_recovery_bounds_concurrent_provider_turns(
+    tmp_path, monkeypatch
+):
+    """Recovered background turns share ordinary background provider capacity."""
+
+    monkeypatch.setenv("NEBULA_PROVIDER_CONCURRENCY", "3")
+    monkeypatch.setenv("NEBULA_BACKGROUND_CONCURRENCY", "2")
+
     async def scenario() -> None:
         store = NebulaStore(tmp_path / "bounded-auto-resume.db")
         engagement = await store.create(Engagement(name="Bounded recovery"))
@@ -4814,7 +4821,7 @@ async def test_core_restart_recovery_bounds_concurrent_provider_turns(tmp_path):
                         provider_profile_id=profile.id,
                         model="model-a",
                         status=ChatTurnStatus.INTERRUPTED,
-                        # Background recovery (subagents, goals) uses the gate.
+                        # Subagents and goals recover in the background lane.
                         capacity_lane="background",
                         request_snapshot={
                             "model_request": ModelRequest(
@@ -4864,13 +4871,13 @@ async def test_core_restart_recovery_bounds_concurrent_provider_turns(tmp_path):
     (await scenario())
 
 
-async def test_recovered_turns_waiting_for_recovery_capacity_hold_no_provider_slot(
+async def test_recovered_turns_waiting_for_background_capacity_hold_no_provider_slot(
     tmp_path, monkeypatch
 ):
     """Automatic recovery never starves an operator turn of provider capacity."""
 
     monkeypatch.setenv("NEBULA_PROVIDER_CONCURRENCY", "3")
-    monkeypatch.setenv("NEBULA_BACKGROUND_CONCURRENCY", "3")
+    monkeypatch.setenv("NEBULA_BACKGROUND_CONCURRENCY", "2")
 
     async def scenario() -> None:
         store = NebulaStore(tmp_path / "recovery-capacity.db")
@@ -4895,7 +4902,7 @@ async def test_recovered_turns_waiting_for_recovery_capacity_hold_no_provider_sl
                         provider_profile_id=profile.id,
                         model="model-a",
                         status=ChatTurnStatus.INTERRUPTED,
-                        # Background recovery (subagents, goals) uses the gate.
+                        # Subagents and goals recover in the background lane.
                         capacity_lane="background",
                         request_snapshot={
                             "model_request": ModelRequest(
@@ -4918,7 +4925,7 @@ async def test_recovered_turns_waiting_for_recovery_capacity_hold_no_provider_sl
         assert len((await service.resume_turns_stopped_by_core())) == 4
         await provider.wait_until_started(2)
         await asyncio.sleep(0.05)
-        # Two recoveries run; the two waiting for the recovery gate hold none
+        # Two recoveries run; the two waiting for background capacity hold none
         # of the three provider slots.
         assert (await service.provider_scheduler.metrics())["active"] == 2
 

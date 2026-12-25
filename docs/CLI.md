@@ -62,8 +62,12 @@ The activity strip and header animate while connecting, opening a project or
 conversation, reading a catalog page, sending a turn, reconnecting, or following
 active Core work. They show the current step and local elapsed time where known;
 they stop when the operation ends. `NEBULA_CHAT_REDUCED_MOTION=1` keeps the same
-labels and feedback with a stationary indicator. The transcript, activity strip,
-and composer fill the available terminal pane beside the conversation rail.
+labels and feedback with a stationary indicator.
+
+### Screen layout and copying
+
+The transcript, activity strip, and composer fill the available terminal pane
+beside the conversation rail.
 The transcript gives You, Assistant, and status notes separate visual markers
 and keeps long messages at a readable line length. Exact repeated long user
 requests are summarized after their first appearance. F10 Source shows every

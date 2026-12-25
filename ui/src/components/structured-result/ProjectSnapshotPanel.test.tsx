@@ -103,8 +103,9 @@ describe("the floating Project Snapshot", () => {
     const dialog = screen.getByRole("dialog", { name: "Project Snapshot" });
     expect(dialog).toHaveFocus();
     expect(dialog).toHaveTextContent("Network review");
-    const progress = await screen.findByRole("region", { name: "Current progress" });
-    expect(progress).toHaveTextContent(workUpdate.summary);
+    const progress = screen.getByRole("region", { name: "Current progress" });
+    // The region is there from the start and says it is loading.
+    await waitFor(() => expect(progress).toHaveTextContent(workUpdate.summary));
     expect(progress).toHaveTextContent(`Next: ${workUpdate.next_step}`);
     expect(progress).toHaveTextContent("In progress · normal priority");
     expect(progress.getElementsByTagName("time")[0]).toHaveAttribute("dateTime", workUpdate.created_at);
@@ -240,8 +241,9 @@ describe("the floating Project Snapshot", () => {
     setNarrow(true);
     const onAsk = vi.fn();
     panel({ onAsk, sessionId: "session-1" });
-    const progress = await screen.findByRole("region", { name: "Current progress" });
-    expect(progress).toHaveTextContent(workUpdate.summary);
+    const progress = screen.getByRole("region", { name: "Current progress" });
+    // The region is there from the start and says it is loading.
+    await waitFor(() => expect(progress).toHaveTextContent(workUpdate.summary));
     // No project pages behind it: no work item or dashboard links; the chat itself still opens.
     expect(screen.queryByRole("link", { name: "Open work item" })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "Open dashboard" })).not.toBeInTheDocument();

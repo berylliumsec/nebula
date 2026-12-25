@@ -12,6 +12,7 @@ import pytest
 
 from nebula.v3.api import create_app
 from nebula.v3.domain import Approval, ChatSession, ChatTurn, HarnessTurn, ToolCall
+from nebula.v3.storage import revise_latest
 from tests.v3.test_harnesses import _runtime
 
 
@@ -164,24 +165,12 @@ async def test_cancelled_waiter_does_not_resurrect_terminal_turn(tmp_path):
         _, store, runtime, approval, turn, owner = await fixture(tmp_path)
         task = asyncio.create_task(runtime._wait_for_broker_approval(turn, approval))
         await asyncio.sleep(0)
-        current = await store.get(HarnessTurn, turn.id)
-        (
-            await store.update(
-                HarnessTurn,
-                current.id,
-                {"status": "cancelled"},
-                expected_revision=current.revision,
+        # The waiter is still saving its bookkeeping on the turn, so end both
+        # records on their newest revision, as Stop does.
+        for model, entity_id in ((HarnessTurn, turn.id), (ChatTurn, owner.id)):
+            await revise_latest(
+                store, model, entity_id, lambda _latest: {"status": "cancelled"}
             )
-        )
-        current_owner = await store.get(ChatTurn, owner.id)
-        (
-            await store.update(
-                ChatTurn,
-                owner.id,
-                {"status": "cancelled"},
-                expected_revision=current_owner.revision,
-            )
-        )
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -240,16 +229,53 @@ async def test_resolving_one_request_keeps_the_other_pending(tmp_path):
         )
         await runtime.resolve_approval(decided)
         await first_task
+        # The owner moves on to the other request in the waiter's callback.
+        async with asyncio.timeout(30):
+            while (await store.get(ChatTurn, owner.id)).approval_id != second.id:
+                await asyncio.sleep(0.01)
         assert (
             await store.get(HarnessTurn, turn.id)
         ).status.value == "waiting_approval"
-        assert (await store.get(ChatTurn, owner.id)).approval_id == second.id
         assert not second_task.done()
         second_task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await second_task
 
     (await scenario())
+
+
+async def test_decision_while_the_waiter_links_its_call_reaches_the_waiter(
+    tmp_path, monkeypatch
+):
+    """The card is visible before the waiter has saved anything on the turn."""
+
+    app, store, runtime, approval, turn, _ = await fixture(tmp_path)
+    linking, release = asyncio.Event(), asyncio.Event()
+    attach = runtime._attach_gateway_tool_call
+
+    async def held_attach(*args):
+        linking.set()
+        await release.wait()
+        return await attach(*args)
+
+    monkeypatch.setattr(runtime, "_attach_gateway_tool_call", held_attach)
+    waiter = asyncio.create_task(runtime._wait_for_broker_approval(turn, approval))
+    async with asyncio.timeout(30):
+        await linking.wait()
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+            headers={"Authorization": "Bearer fixture"},
+        ) as client:
+            response = await client.post(
+                f"/api/v1/approvals/{approval.id}/decision",
+                json={"decision": "approve"},
+            )
+        release.set()
+        assert response.status_code == 200, response.text
+        assert response.json()["continuation"]["status"] == "delivered"
+        assert (await waiter).allowed is True
+    assert (await store.get(HarnessTurn, turn.id)).status.value != "interrupted"
 
 
 async def test_activity_write_failure_reconciles_waiter_without_execution(

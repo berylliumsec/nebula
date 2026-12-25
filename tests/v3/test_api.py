@@ -199,11 +199,21 @@ async def test_provider_chat_goal_api_persists_explicit_lifecycle(
     )
     assert started.status_code == 200, started.text
     assert started.json()["status"] == ChatGoalStatus.RUNNING.value
-    assert started.json()["current_step"] == 1
 
-    active = (
-        await client.get("/api/v1/chat/sessions/goal-session/goal", headers=_auth())
-    ).json()
+    # The action answers once the goal is saved as running; its first turn is
+    # prepared in the background and counts as step 1 when it is accepted.
+    async with asyncio.timeout(30):
+        while True:
+            active = (
+                await client.get(
+                    "/api/v1/chat/sessions/goal-session/goal", headers=_auth()
+                )
+            ).json()
+            if active["current_step"]:
+                break
+            await asyncio.sleep(0.02)
+    assert active["current_step"] == 1
+    assert active["status"] == ChatGoalStatus.RUNNING.value
     running_edit = await client.patch(
         "/api/v1/chat/sessions/goal-session/goal",
         headers=_auth(),

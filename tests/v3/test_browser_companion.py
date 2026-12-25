@@ -1972,7 +1972,7 @@ async def test_harness_gateway_reports_another_projects_browser_as_unavailable(
 
     class Gateway(HarnessRuntimeService):
         def __init__(self):
-            pass
+            self.store = store
 
         async def _active_gateway_turn(self, session_id):
             return None

@@ -251,9 +251,12 @@ async def test_provider_butler_turn_carries_terminal_surface_end_to_end(
     profile = await store.create(
         ProviderProfile(
             name="Local",
-            provider_type="ollama",
+            provider_type="vllm",
             is_local=True,
             model_allowlist=["model-a"],
+            # Butler's tools no longer fit the 8,192-token window Core assumes
+            # for an unverified model.
+            metadata={"options": {"context_window": 32_768}},
             capability_verifications={
                 "model-a": {"model": "model-a", "status": "verified"}
             },
