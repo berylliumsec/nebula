@@ -682,6 +682,38 @@ async def test_approved_background_command_waits_for_its_callback(tmp_path):
     (await scenario())
 
 
+async def test_interrupted_turn_returns_to_its_approved_call(tmp_path):
+    """A stop between claiming the turn and starting its call keeps the decision."""
+
+    _, store, chat, turn, _, prepared_for = await _approved_background_command_chat(
+        tmp_path
+    )
+    events = [item async for item in chat.stream(prepared_for(turn))]
+    assert events[-1][0] == "approval_required"
+    paused = await _approve_pending(store, turn.id)
+    calls = await store.list_entities(DurableToolCall)
+
+    parked = await chat._interrupt_orphaned_turn(
+        paused, calls, [], cause="Core restarted"
+    )
+    assert parked.status == ChatTurnStatus.INTERRUPTED
+    assert parked.request_snapshot["recovery"]["unknown_tool_call_ids"] == []
+    assert await chat._recovered_turn_status(parked) == ChatTurnStatus.WAITING_APPROVAL
+
+    # Once the call has run, recovery continues with the model.
+    returned = await store.update(
+        ChatTurn,
+        turn.id,
+        {"status": ChatTurnStatus.WAITING_APPROVAL, "error": None},
+        expected_revision=parked.revision,
+    )
+    events = [item async for item in chat.stream(prepared_for(returned))]
+    assert events[-1][0] == "callback_required"
+    ran = await store.get(ChatTurn, turn.id)
+    assert await chat._recovered_turn_status(ran) == ChatTurnStatus.ROUTING
+    await chat.shutdown()
+
+
 async def test_approval_and_results_webhook_resume_through_provider_admission(tmp_path):
     """The operator's resume and the webhook wake both reach their parked step.
 

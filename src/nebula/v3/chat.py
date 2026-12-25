@@ -2872,6 +2872,10 @@ _STALE_APPROVED_CALL_AGE = timedelta(minutes=10)
 # A Stop saves its approval before it cancels the turn. The recovery pass
 # finishes one that never did, and leaves one this recent to its own request.
 _APPROVAL_STOP_SETTLE = timedelta(minutes=1)
+# The recovery pass starts an approved call on its own only while the decision
+# is this recent. An older one no longer says the operator wants it run now, so
+# its turn stays parked until the operator repeats the decision or stops it.
+_APPROVAL_RESUME_AGE = timedelta(days=1)
 # Turns that own their in-flight calls; the settled-callback scan skips them.
 _CALLBACK_SCAN_ACTIVE_TURN_STATUSES = frozenset(
     {
@@ -6750,8 +6754,9 @@ class ChatService:
 
         Core can stop, or the resume can fail, between saving a decision and
         starting the turn; a project hold defers it. An approved, edited,
-        rejected or expired approval resumes the turn. A cancelled one is a
-        Stop that did not reach the turn, so the turn is cancelled.
+        rejected or expired approval resumes the turn, unless it was decided
+        too long ago to act on unasked. A cancelled one is a Stop that did not
+        reach the turn, so the turn is cancelled.
         """
 
         parked: list[tuple[str, Approval]] = []
@@ -6790,6 +6795,11 @@ class ChatService:
                         # The Stop that cancelled it may still be running.
                         continue
                     await self.stop_turn_for_approval(approval, repeated=True)
+                elif (
+                    utc_now() - (approval.decided_at or approval.updated_at)
+                    > _APPROVAL_RESUME_AGE
+                ):
+                    continue
                 elif not await self.resume_decided_approval(turn_id, approval.id):
                     continue
                 moved.append(turn_id)
@@ -17068,6 +17078,21 @@ class ChatService:
         if hold is not None:
             raise ProjectHeld(held_detail(hold))
 
+    async def _recovered_turn_status(self, turn: ChatTurn) -> ChatTurnStatus:
+        """Where an interrupted turn continues.
+
+        Core can stop after a decided approval's turn was claimed and before
+        its call started. The turn then goes back to that call: asking the
+        model again would lose the decision. A call that did start is recorded
+        with its outcome or as unknown, so it is no longer the waiting step.
+        """
+
+        if turn.tools_enabled and turn.approval_id is not None:
+            history = await self._turn_history(turn)
+            if history and history[-1].get("status") == "waiting_approval":
+                return ChatTurnStatus.WAITING_APPROVAL
+        return ChatTurnStatus.ROUTING
+
     async def prepare_resume(self, turn_id: str) -> PreparedChat:
         # Refused before reconciling effects or reactivating the turn.
         held_turn = await self.store.get(ChatTurn, turn_id)
@@ -17159,7 +17184,7 @@ class ChatService:
                 ChatTurn,
                 candidate.id,
                 {
-                    "status": ChatTurnStatus.ROUTING,
+                    "status": await self._recovered_turn_status(candidate),
                     "error": None,
                     "request_snapshot": {
                         **candidate.request_snapshot,

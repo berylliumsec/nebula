@@ -247,3 +247,21 @@ async def test_recovery_pass_finishes_a_stop_that_never_reached_the_turn(
     assert (await store.get(ChatTurn, "turn")).status == ChatTurnStatus.CANCELLED
     assert broker.approved_runs == 0
     await service.shutdown()
+
+
+async def test_recovery_pass_leaves_an_old_decision_to_the_operator(
+    tmp_path, monkeypatch
+):
+    store, broker = await _parked(tmp_path, monkeypatch)
+    await _decide(store, ApprovalStatus.APPROVED, age=timedelta(days=2))
+    async with _client(store) as client:
+        service = ChatService(store, worker_id="next-core")
+        assert await service.reconcile_decided_approvals() == []
+        parked = await store.get(ChatTurn, "turn")
+        assert parked.status == ChatTurnStatus.WAITING_APPROVAL
+        assert broker.approved_runs == 0
+        # Deciding again is a fresh request to run it.
+        await client.post(DECIDE, json={"decision": "approve"})
+        await _settled(store, ChatTurnStatus.COMPLETE)
+        assert broker.approved_runs == 1
+        await service.shutdown()

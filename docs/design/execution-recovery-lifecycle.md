@@ -131,8 +131,11 @@ chat's own resume and the recovery pass. All of them hold one lock per turn from
 the check that nothing runs it until the run is registered, and skip a turn that
 is running, claimed, or no longer waiting on that approval. Behind that, the
 admission row admits one of them and the tool ledger refuses a call that already
-started, so the approved call runs at most once. Stop on an approval ends its
-turn as well.
+started, so the approved call runs at most once. The recovery pass acts only on
+a decision made within the last day: an older turn stays parked until the
+operator repeats the decision or stops it. A turn interrupted after it was
+claimed but before its approved call started returns to that call. Stop on an approval ends its turn as
+well.
 
 | Resume path | Queued in | After admission |
 | --- | --- | --- |
