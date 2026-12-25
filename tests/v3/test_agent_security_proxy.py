@@ -115,6 +115,23 @@ async def test_agent_proxy_scopes_captures_and_intercepts_without_visible_browse
                     pass
                 assert len(hits) == 1
 
+                # A name in scope never stands in for the server contacted, and
+                # a server in scope is not asked for a name outside it.
+                for contacted, name in (
+                    (f"127.0.0.1:{port + 1}", f"127.0.0.1:{port}"),
+                    (f"127.0.0.1:{port}", "outside.test"),
+                ):
+                    try:
+                        spoofed = await client.get(
+                            f"http://{contacted}/spoofed", headers={"Host": name}
+                        )
+                        assert spoofed.status_code >= 400
+                    except httpx.HTTPError:
+                        # mitmdump may close a denied flow without a response.
+                        pass
+                assert len(hits) == 1
+                assert len((await security.workspace(project.id)).traffic) == 1
+
                 session = await store.get(BrowserSession, session.id)
                 (
                     await store.update(

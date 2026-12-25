@@ -3,6 +3,11 @@
 The addon has no Project policy of its own. Every outbound HTTP request,
 redirect, and WebSocket handshake asks Core for a fresh scope decision. A lost
 bridge fails closed. It sends bounded metadata to Core for durable capture.
+
+Scope is decided on the address mitmproxy connects to. The Host header, the
+HTTP/2 :authority, an absolute request target and the TLS server name are only
+claims by the client: they never stand in for the destination, and each one
+must be in scope as well, because a shared front can route on any of them.
 """
 
 from __future__ import annotations
@@ -12,6 +17,7 @@ import base64
 import hashlib
 import json
 import os
+from urllib.parse import urlsplit
 
 from mitmproxy import http
 
@@ -23,6 +29,47 @@ MAX_BODY_CAPTURE_BYTES = 1_048_576
 
 class CoreBridgeError(RuntimeError):
     pass
+
+
+def _url(scheme: str, host: str, port: int, path: str) -> str:
+    # mitmproxy leaves an IPv6 address without the brackets a URL needs.
+    name = f"[{host}]" if ":" in host else host
+    if port != {"http": 80, "https": 443}.get(scheme):
+        name = f"{name}:{port}"
+    return f"{scheme}://{name}{path}"
+
+
+def destination_url(request: http.Request) -> str:
+    """The URL of the server mitmproxy will really contact."""
+    path = "" if request.path == "*" else request.path
+    return _url(request.scheme, request.host, request.port, path)
+
+
+def _claimed_name(authority: str, default_port: int) -> tuple[str, int]:
+    if not authority or any(
+        character in "/?#@\\," or character.isspace() for character in authority
+    ):
+        raise CoreBridgeError("the request names no single server")
+    parsed = urlsplit(f"//{authority}")
+    if not parsed.hostname:
+        raise CoreBridgeError("the request names no single server")
+    return parsed.hostname, default_port if parsed.port is None else parsed.port
+
+
+def claimed_urls(flow: http.HTTPFlow) -> list[str]:
+    """URLs for the names the client gives the server, where they differ."""
+    request = flow.request
+    hosts = request.headers.get_all("Host")
+    if len(hosts) > 1:
+        raise CoreBridgeError("the request has more than one Host header")
+    path = "" if request.path == "*" else request.path
+    claims = {_claimed_name(value, request.port) for value in hosts}
+    if request.authority:
+        claims.add(_claimed_name(request.authority, request.port))
+    if request.scheme == "https" and flow.client_conn.sni:
+        claims.add((flow.client_conn.sni.lower(), request.port))
+    claims.discard((request.host.lower(), request.port))
+    return sorted(_url(request.scheme, host, port, path) for host, port in claims)
 
 
 class AgentSecurityAddon:
@@ -90,6 +137,15 @@ class AgentSecurityAddon:
             # Unsupported binary or compressed bodies remain metadata-only.
             return None
 
+    async def _authorize(self, flow: http.HTTPFlow) -> dict:
+        """Ask Core about the real destination, then every name it is given."""
+        if flow.request.method == "CONNECT":
+            raise CoreBridgeError("a request cannot become a tunnel")
+        decision = await self._call("authorize", {"url": destination_url(flow.request)})
+        for url in claimed_urls(flow):
+            await self._call("authorize", {"url": url})
+        return decision
+
     async def _wait_for_decision(self, intercept_id: str) -> dict | None:
         for _ in range(300):
             await asyncio.sleep(0.2)
@@ -109,7 +165,7 @@ class AgentSecurityAddon:
 
     async def requestheaders(self, flow: http.HTTPFlow) -> None:
         try:
-            decision = await self._call("authorize", {"url": flow.request.pretty_url})
+            decision = await self._authorize(flow)
             if decision.get("interception_enabled"):
                 item = await self._call(
                     "intercept_start",
@@ -117,7 +173,7 @@ class AgentSecurityAddon:
                         "transaction_id": f"{flow.id}:request",
                         "phase": "request",
                         "method": flow.request.method,
-                        "url": flow.request.pretty_url,
+                        "url": destination_url(flow.request),
                         "headers": list(flow.request.headers.items())[:MAX_HEADERS],
                         "timeout_seconds": 60,
                     },
@@ -134,8 +190,8 @@ class AgentSecurityAddon:
                     flow.request.headers.clear()
                     for name, value in state["headers"]:
                         flow.request.headers.add(name, value)
-                # An edit can change authority; recheck before forwarding.
-                await self._call("authorize", {"url": flow.request.pretty_url})
+                # An edit can change the destination or a name; recheck both.
+                await self._authorize(flow)
         except (CoreBridgeError, OSError, ValueError, TimeoutError, KeyError):
             flow.kill()
 
@@ -143,8 +199,8 @@ class AgentSecurityAddon:
         if flow.response is None or flow.error is not None:
             return
         try:
-            request_url = flow.request.pretty_url
-            decision = await self._call("authorize", {"url": request_url})
+            request_url = destination_url(flow.request)
+            decision = await self._authorize(flow)
             if decision.get("interception_enabled"):
                 item = await self._call(
                     "intercept_start",
