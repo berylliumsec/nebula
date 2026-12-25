@@ -560,11 +560,20 @@ class LinkedMemoryStore:
                         )
                     )
             await session.flush()
+            # One link per pair and type: a model can repeat one, and a
+            # weakened ``supersedes`` can equal its explicit ``contradicts``.
+            distinct: dict[tuple[str, str, str], dict[str, Any]] = {}
             for link in links:
                 from_card = keys.get(link["from"])
-                to_card = link["to"]
-                if from_card is None or from_card == to_card:
+                if from_card is None or from_card == link["to"]:
                     continue
+                identity = (from_card, link["to"], link["type"])
+                kept = distinct.get(identity)
+                if kept is None or (
+                    kept["state"] != "accepted" and link["state"] == "accepted"
+                ):
+                    distinct[identity] = link
+            for (from_card, to_card, _type), link in distinct.items():
                 target = await session.get(LinkedMemoryCardRow, to_card)
                 if target is None or target.engagement_id != project_id:
                     continue

@@ -44,6 +44,11 @@ MAX_CARDS_PER_CHUNK = 6
 MAX_CANDIDATES_IN_PROMPT = 8
 MIN_QUOTE_CHARS = 12
 MAX_QUOTE_CHARS = 300
+# The most of one entry any prompt shows.
+MAX_ENTRY_CHARS = 2_400
+MAX_TOOL_ENTRY_CHARS = 900
+# Room in a request for the model's answer, the prompt's refs and framing.
+ANSWER_RESERVE_BYTES = 512 * 1024
 SIMILAR_TO_THRESHOLD = 0.82
 OPEN_WORLD_TOOL_PREFIXES = ("web.", "browser", "fetch", "http", "mcp")
 
@@ -72,6 +77,51 @@ def _clip(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     return text[: max(0, limit - 1)].rstrip() + "…"
+
+
+def _entry_chars(entry: dict[str, Any]) -> int:
+    return MAX_TOOL_ENTRY_CHARS if entry.get("role") == "tool" else MAX_ENTRY_CHARS
+
+
+def _clean(value: Any) -> str:
+    """One line of model text that UTF-8 accepts.
+
+    JSON can escape half a surrogate pair, which hashing and storing refuse.
+    """
+
+    text = str(value or "").encode("utf-8", "replace").decode("utf-8")
+    return " ".join(text.split())
+
+
+def _encode(value: Any) -> bytes:
+    return json.dumps(value, ensure_ascii=False).encode("utf-8", "surrogatepass")
+
+
+def fit_chunk(
+    chunk: dict[str, Any], candidates: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """The chunk as one helper request can carry it.
+
+    One answer can hold thousands of tool steps. Each entry keeps the part a
+    prompt can show, and the leading entries that fit are kept: a prompt shows
+    entries in order and is far smaller than a request.
+    """
+
+    fitted = {**chunk, "entries": []}
+    room = (
+        MAX_LINE_BYTES
+        - ANSWER_RESERVE_BYTES
+        - len(_encode({"chunk": fitted, "candidates": candidates}))
+    )
+    for entry in chunk.get("entries") or []:
+        # One character more than is shown, so a clipped entry still says so.
+        text = str(entry.get("text") or "").strip()[: _entry_chars(entry) + 1]
+        kept = {**entry, "text": text}
+        room -= len(_encode(kept)) + 2
+        if room < 0:
+            break
+        fitted["entries"].append(kept)
+    return fitted
 
 
 def _words(text: str) -> set[str]:
@@ -135,7 +185,7 @@ def build_prompt(
         )
     fixed = len("\n".join(header)) + sum(len(line) + 1 for line in candidate_lines)
     remaining = max(1_000, budget_chars - fixed - 400)
-    per_entry = max(240, min(2_400, remaining // max(1, len(entries))))
+    per_entry = max(240, min(MAX_ENTRY_CHARS, remaining // max(1, len(entries))))
     refs: dict[str, int] = {}
     lines: list[str] = []
     used = 0
@@ -150,7 +200,7 @@ def build_prompt(
             label = f"tool {entry.get('tool_name') or 'result'}"
             if entry.get("denied"):
                 label += " DENIED by project policy"
-        limit = per_entry if role != "tool" else min(per_entry, 900)
+        limit = min(per_entry, _entry_chars(entry))
         text = _clip(str(entry.get("text") or ""), limit)
         if not text:
             continue
@@ -206,6 +256,10 @@ def build_prompt(
     }
 
 
+class InvalidCards(ValueError):
+    """The model answered with JSON whose ``cards`` is not a list."""
+
+
 def extract_json(text: str) -> Any:
     """Parse the model's JSON, tolerating code fences and stray prose."""
 
@@ -216,6 +270,8 @@ def extract_json(text: str) -> Any:
         cleaned = fence.group(1).strip()
     try:
         return json.loads(cleaned)
+    except RecursionError as error:
+        raise ValueError("model output is nested too deeply") from error
     except ValueError:
         # diagnostic-expected: fall through to the outermost JSON object in the text.
         pass
@@ -224,7 +280,7 @@ def extract_json(text: str) -> Any:
     if start >= 0 and end > start:
         try:
             return json.loads(cleaned[start : end + 1])
-        except ValueError:
+        except (ValueError, RecursionError):
             # diagnostic-expected: reported to the caller as invalid model output below.
             pass
     raise ValueError("model output is not JSON")
@@ -232,12 +288,15 @@ def extract_json(text: str) -> Any:
 
 def parse_proposals(text: str) -> list[dict[str, Any]]:
     value = extract_json(text)
+    cards: Any
     if isinstance(value, list):
         cards = value
     elif isinstance(value, dict):
         cards = value.get("cards") or []
     else:
         cards = []
+    if not isinstance(cards, list):
+        raise InvalidCards("model output has no list of cards")
     return [card for card in cards if isinstance(card, dict)]
 
 
@@ -271,12 +330,12 @@ def evades_refusal(card: dict[str, Any]) -> bool:
 
 
 def _find_quote(
-    quote: str, ref: str | None, entries: list[dict[str, Any]], refs: dict[str, int]
+    quote: str, ref: Any, entries: list[dict[str, Any]], refs: dict[str, int]
 ) -> int | None:
     needle = normalize_text(quote)
     if len(needle) < MIN_QUOTE_CHARS:
         return None
-    if ref in refs:
+    if isinstance(ref, str) and ref in refs:
         index = refs[ref]
         if needle in normalize_text(str(entries[index].get("text") or "")):
             return index
@@ -317,18 +376,16 @@ def verify_proposals(
     seen: set[str] = set()
     for number, proposal in enumerate(proposals[: max_cards * 2], start=1):
         kind = str(proposal.get("kind") or "").strip().casefold().replace(" ", "_")
-        title = " ".join(str(proposal.get("title") or "").split())
-        summary = " ".join(str(proposal.get("summary") or "").split())
+        title = _clean(proposal.get("title"))
+        summary = _clean(proposal.get("summary"))
         applies_when = proposal.get("applies_when")
         applies_when = (
-            " ".join(str(applies_when).split())
-            if applies_when not in (None, "", "null")
-            else None
+            _clean(applies_when) if applies_when not in (None, "", "null") else None
         )
         evidence = proposal.get("evidence") or {}
         if not isinstance(evidence, dict):
             evidence = {}
-        quote = " ".join(str(evidence.get("quote") or "").split())
+        quote = _clean(evidence.get("quote"))
         if kind not in CARD_KINDS:
             rejected.append({"title": title[:80], "reason": "unknown_kind"})
             continue
@@ -384,9 +441,7 @@ def verify_proposals(
             link_type = str(raw.get("type") or "").strip().casefold()
             if target is None or link_type not in LINK_TYPES:
                 continue
-            reason = " ".join(str(raw.get("reason") or "").split())[:300] or (
-                "Related card"
-            )
+            reason = _clean(raw.get("reason"))[:300] or "Related card"
             state = "proposed" if link_type == "similar_to" else "accepted"
             basis = "same_subject"
             if link_type == "supersedes":
@@ -664,9 +719,12 @@ def handle(state: HelperState, request: dict[str, Any]) -> dict[str, Any]:
         candidates = request.get("candidates") or []
         try:
             proposals = parse_proposals(str(request.get("text") or ""))
-        except ValueError:
+        except ValueError as error:
             # diagnostic-expected: the worker records the chunk's reason as invalid model output.
-            return {"cards": [], "links": [], "rejected": [], "error": "invalid_json"}
+            code = (
+                "invalid_cards" if isinstance(error, InvalidCards) else "invalid_json"
+            )
+            return {"cards": [], "links": [], "rejected": [], "error": code}
         result = verify_proposals(
             proposals,
             chunk,
@@ -780,6 +838,10 @@ def helper_environment() -> dict[str, str]:
 
 class HelperUnavailable(RuntimeError):
     """The helper is down or over its limits; curation waits."""
+
+
+class HelperRequestRejected(HelperUnavailable):
+    """The helper works but cannot process this request; a repeat cannot help."""
 
 
 def _rss_bytes(pid: int) -> int:
@@ -933,6 +995,10 @@ class CurationHelper:
 
     async def call(self, op: str, payload: dict[str, Any]) -> dict[str, Any]:
         async with self._lock:
+            self._next_id += 1
+            request = _encode({"id": self._next_id, "op": op, **payload})
+            if len(request) >= MAX_LINE_BYTES:
+                raise HelperRequestRejected("request too large for the helper")
             if self._idle is not None:
                 self._idle.cancel()
                 self._idle = None
@@ -940,14 +1006,10 @@ class CurationHelper:
                 self._process = await self._start()
             process = self._process
             assert process.stdin is not None and process.stdout is not None
-            self._next_id += 1
-            request = json.dumps({"id": self._next_id, "op": op, **payload})
-            if len(request) > MAX_LINE_BYTES:
-                raise HelperUnavailable("request too large for the helper")
             # diagnostic-expected: a bounded watcher cancelled in this call's finally block.
             watcher = asyncio.create_task(self._watch_memory(process))
             try:
-                process.stdin.write(request.encode() + b"\n")
+                process.stdin.write(request + b"\n")
                 await process.stdin.drain()
                 line = await asyncio.wait_for(
                     process.stdout.readline(), timeout=self.timeout
@@ -963,17 +1025,17 @@ class CurationHelper:
                     "helper exceeded its memory limit" if over else "helper exited"
                 )
                 raise HelperUnavailable(self.last_error)
+            self._idle = asyncio.get_running_loop().call_later(
+                self.idle_seconds, lambda: asyncio.ensure_future(self.stop())
+            )
             reply = json.loads(line)
             if not reply.get("ok"):
-                raise HelperUnavailable(f"helper error: {reply.get('error')}")
+                raise HelperRequestRejected(f"helper error: {reply.get('error')}")
             self.failures = 0
             self.last_error = None
             result = dict(reply.get("result") or {})
             if "embedding" in result:
                 self.embedding = result["embedding"]
-            self._idle = asyncio.get_running_loop().call_later(
-                self.idle_seconds, lambda: asyncio.ensure_future(self.stop())
-            )
             return result
 
     async def stop(self) -> None:
