@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import queue
 import sys
 import traceback
 from typing import Any
 
 from jupyter_client import AsyncKernelManager
+
+# How often a silent cell's kernel is checked for having died.
+KERNEL_CHECK_SECONDS = 5
 
 
 class Worker:
@@ -42,9 +46,19 @@ class Worker:
             await self.send({"type": "ack", "run_id": run_id})
             idle = False
             while not idle:
-                message = await asyncio.wait_for(
-                    self.client.get_iopub_msg(), timeout=900
-                )
+                try:
+                    message = await self.client.get_iopub_msg(
+                        timeout=KERNEL_CHECK_SECONDS
+                    )
+                except queue.Empty:
+                    # A cell may print nothing for hours; only a dead kernel
+                    # ends the wait.
+                    if await self.kernel.is_alive():
+                        continue
+                    raise RuntimeError(
+                        "The kernel stopped while this cell ran. The cell's "
+                        "outcome is unknown. Restart the kernel before the next cell."
+                    ) from None
                 if message.get("parent_header", {}).get("msg_id") != message_id:
                     continue
                 kind = message.get("msg_type")

@@ -414,6 +414,7 @@ async def test_butler_notebook_restart_reports_absence_and_requires_current_idle
             instance_id="a" * 32,
             generation=1,
             restart_uncertain=False,
+            dead=False,
             active_run=None,
             policy_revision=runtime.policy.revision,
             workspace_path=(await notebooks._workspace_path(selected.id)),

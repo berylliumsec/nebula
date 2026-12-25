@@ -72,6 +72,8 @@ async def _capabilities(tmp_path):
     app = create_app(
         store, auth_token="test-token", artifact_store=artifacts, tool_platform=runtime
     )
+    # No lifespan runs here, and Core's turns wait for its startup to finish.
+    app.state.harness_runtime_service.startup_complete.set()
     selected = await store.create(Engagement(name="Selected"))
     other = await store.create(Engagement(name="Other"))
     provider = await store.create(

@@ -724,4 +724,42 @@ async def test_specialist_resumes_an_approval_from_the_durable_ledger_row(tmp_pa
     assert broker.approvals[0].id == approval.id
 
 
+class _FailingFetchBroker(RecordingBroker):
+    async def execute(self, invocation, scope):
+        result = await super().execute(invocation, scope)
+        if invocation.tool_name == "browser.fetch":
+            return result.model_copy(update={"exit_code": 1})
+        return result
+
+
+async def test_an_unchanged_failed_call_keeps_the_rest_of_its_batch(tmp_path):
+    provider = ScriptedRoutingProvider(
+        [
+            [_call("call-1", "browser.fetch", {"page": 1})],
+            [
+                _call("call-2", "nmap.tcp"),
+                _call("call-3", "browser.fetch", {"page": 1}),
+                _call("call-4", "browser.fetch", {"page": 2}),
+            ],
+        ]
+    )
+    broker = _FailingFetchBroker()
+    specialist = _specialist(tmp_path, provider, broker)
+    first = await specialist.run(_context())
+
+    second = await specialist.run(_context(prior_turns=[first], turn_index=2))
+
+    assert [(call.tool_name, call.arguments) for call in broker.calls] == [
+        ("browser.fetch", {"page": 1}),
+        ("nmap.tcp", {}),
+        ("browser.fetch", {"page": 2}),
+    ]
+    ran, repeat, _changed = second.output["calls"]
+    assert ran["status"] == "complete"
+    assert repeat["status"] == "failed"
+    assert repeat["routing_error"] == "unchanged_failed_call"
+    assert "was not run" in repeat["provider_result"]["detail"]
+    assert second.tool_calls == 2
+
+
 pytestmark = pytest.mark.anyio
