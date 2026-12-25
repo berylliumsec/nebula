@@ -107,6 +107,50 @@ async def test_notebook_documents_are_atomic_and_reject_stale_cell_edits(tmp_pat
     (await scenario())
 
 
+async def test_saving_a_notebook_keeps_its_mode_and_writes_through_a_link(tmp_path):
+    _store, project, notebooks = await _project(tmp_path)
+    workspace = tmp_path / "workspace"
+    await notebooks.create(project.id, "research/real.ipynb")
+    real = workspace / "research/real.ipynb"
+    real.chmod(0o664)
+    link = workspace / "linked.ipynb"
+    link.symlink_to(real)
+
+    opened = await notebooks.read(project.id, "linked.ipynb")
+    await notebooks.upsert_cell(
+        project.id,
+        "linked.ipynb",
+        cell_id=None,
+        source="print(1)",
+        expected_revision=opened["revision"],
+        expected_source_hash=None,
+    )
+
+    assert link.is_symlink()
+    assert json.loads(real.read_text())["cells"][0]["source"] == "print(1)"
+    assert real.stat().st_mode & 0o777 == 0o664
+
+
+async def test_a_link_redirected_during_a_save_cannot_write_outside(tmp_path):
+    _store, project, notebooks = await _project(tmp_path)
+    workspace = tmp_path / "workspace"
+    await notebooks.create(project.id, "real.ipynb")
+    outside = tmp_path / "outside.ipynb"
+    outside.write_text("private")
+    link = workspace / "linked.ipynb"
+    link.symlink_to(workspace / "real.ipynb")
+
+    checked = await notebooks.documents.path(project.id, "linked.ipynb")
+    link.unlink()
+    link.symlink_to(outside)
+    notebooks.documents._atomic_write(checked, {"cells": []})
+
+    assert outside.read_text() == "private"
+    assert json.loads((workspace / "real.ipynb").read_text()) == {"cells": []}
+    with pytest.raises(Exception, match="escapes"):
+        await notebooks.documents.path(project.id, "linked.ipynb")
+
+
 async def test_legacy_notebook_cells_get_stable_ids_without_writing_on_read(tmp_path):
     _, project, notebooks = await _project(tmp_path)
     path = tmp_path / "workspace" / "legacy.ipynb"

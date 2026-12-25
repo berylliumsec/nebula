@@ -195,6 +195,38 @@ async def test_final_outcome_closes_at_its_stage_with_history_and_reopens(tmp_pa
     assert paused.status == "in_progress" and paused.outcome == "paused"
 
 
+async def test_a_retried_edit_keeps_a_status_set_in_the_meantime(tmp_path, monkeypatch):
+    store = NebulaStore(tmp_path / "core.db")
+    service = WorkService(store)
+    project = await _project(store, service)
+    item = await service.create(project.id, WorkCreate(title="Globex"), actor_id="op")
+    await service.patch(
+        project.id, item.id, WorkPatch(outcome="rejected", outcome_reason="Too slow.")
+    )
+    checked = service._checked
+    raced = False
+
+    async def agent_checks_in_first(*arguments):
+        nonlocal raced
+        state = await checked(*arguments)
+        if not raced:
+            raced = True
+            await WorkService(store).check_in(
+                project.id,
+                item.id,
+                WorkCheckIn(summary="Reopened.", blocker="No API key", reopen=True),
+                actor_kind="agent",
+                actor_id="chat-1",
+            )
+        return state
+
+    monkeypatch.setattr(service, "_checked", agent_checks_in_first)
+    saved = await service.patch(project.id, item.id, WorkPatch(outcome=None))
+
+    assert raced
+    assert (saved.status, saved.outcome) == ("blocked", None)
+
+
 async def test_a_parent_stays_open_while_a_child_is_open(tmp_path):
     store = NebulaStore(tmp_path / "core.db")
     service = WorkService(store)

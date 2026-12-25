@@ -340,18 +340,42 @@ def export_mcp_config(profiles: list[McpServerProfile]) -> McpExportReport:
 
     Environment references keep their variable name. Vault and session
     references cannot leave this host, so they become ``${NAME}`` placeholders
-    that the receiving host must provide in its environment.
+    that the receiving host must provide in its environment. Different secrets
+    never share a placeholder: a name already taken gets its server's name in
+    front, then a number.
     """
 
     servers: dict[str, Any] = {}
     warnings: list[str] = []
 
+    # Which reference each exported variable name stands for. The names of real
+    # environment references are fixed, so they are taken before any other.
+    taken = {
+        reference.removeprefix("env:"): reference
+        for profile in profiles
+        for reference in (
+            profile.bearer_secret_ref,
+            *profile.environment_secret_refs.values(),
+            *profile.header_secret_refs.values(),
+        )
+        if reference and reference.startswith("env:")
+    }
+
+    def variable(text: str) -> str:
+        name = re.sub(r"[^A-Za-z0-9_]", "_", text).upper().strip("_") or "SECRET"
+        return name if _IDENTIFIER.fullmatch(name) else f"MCP_{name}"
+
     def placeholder(server: str, reference: str, fallback: str) -> str:
         if reference.startswith("env:"):
             return "${" + reference.removeprefix("env:") + "}"
-        name = re.sub(r"[^A-Za-z0-9_]", "_", fallback).upper().strip("_") or "SECRET"
-        if not _IDENTIFIER.fullmatch(name):
-            name = f"MCP_{name}"
+        name = variable(fallback)
+        if taken.get(name, reference) != reference:
+            name = qualified = variable(f"{server}_{fallback}")
+            number = 2
+            while taken.get(name, reference) != reference:
+                name = f"{qualified}_{number}"
+                number += 1
+        taken[name] = reference
         warnings.append(
             f"{server}: a stored credential was exported as ${{{name}}}; "
             "set that environment variable where the file is imported"

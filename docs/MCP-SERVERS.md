@@ -390,7 +390,9 @@ all servers in the `mcpServers` format with a `nebula` block for any
 non-default settings. Environment references are written as `${NAME}`. Secrets
 stored in the credential vault are written as `${NAME}` placeholders and listed
 as warnings: set those environment variables on the host where the file is
-imported.
+imported. When two servers keep different secrets under the same name, the
+second placeholder starts with its server's name, for example
+`${GITHUB_PERSONAL_GITHUB_TOKEN}`.
 
 ## API
 
