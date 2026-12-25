@@ -24,10 +24,15 @@ from nebula.v3.domain import (
     ResourceRelationSet,
     utc_now,
 )
+from nebula.v3.api_validation import ApiEntityValidator
+from nebula.v3.execution_scope import execution_context
 from nebula.v3.relations import ResourceRelationService
+from nebula.v3.runtime_coordination import RuntimeCoordination
 from nebula.v3.storage import ConflictError, NebulaStore, NotFoundError
 from sqlalchemy import func, select
-from nebula.v3.database import ResourceRelationRow
+from nebula.v3.database import Database, ResourceRelationRow
+from nebula.v3.database_pool import PoolSettings
+from tests.v3.test_runtime_coordination import location as location
 
 
 def _ref(project_id: str, kind: ResourceKind, entity) -> ResourceRef:
@@ -685,3 +690,62 @@ async def test_a_signed_report_keeps_a_deleted_finding_it_included(tmp_path):
 
     assert signed.finding_ids == [finding.id]
     assert draft.finding_ids == []
+
+
+async def test_relation_checks_run_inside_an_execution_worker(location):
+    """A worker adds its project criteria to every statement it runs."""
+
+    pool = PoolSettings(5, 12, 2, 5)
+    control = NebulaStore(Database(location, pool_settings=pool))
+    worker = None
+    try:
+        project = await control.create(Engagement(name="Worker relations"))
+        kept = await control.create(Asset(engagement_id=project.id, name="Kept"))
+        gone = await control.create(Asset(engagement_id=project.id, name="Gone"))
+        free = await control.create(Asset(engagement_id=project.id, name="Free"))
+        service = ResourceRelationService(control)
+        finding = await service.create_legacy_entity(
+            Finding(
+                engagement_id=project.id, title="Issue", asset_ids=[kept.id, gone.id]
+            )
+        )
+        signed = await service.create_legacy_entity(
+            Report(
+                engagement_id=project.id,
+                title="Signed",
+                status=ReportStatus.FINAL,
+                finding_ids=[finding.id],
+                signed_off_by="operator-1",
+                signed_off_at=utc_now(),
+            )
+        )
+        await control.delete(Asset, gone.id)
+        coordinator = RuntimeCoordination(control.database)
+        await coordinator.register_runtime("runtime", "fixture")
+        lease = await coordinator.claim_project(project.id, "runtime")
+        worker = NebulaStore(
+            Database(
+                location,
+                bootstrap=False,
+                execution_runtime_id="runtime",
+                pool_settings=pool,
+            )
+        )
+        service = ResourceRelationService(worker)
+
+        with execution_context(lease):
+            assert await service.referencing_field(kept) == "findings.asset_ids"
+            assert await service.referencing_field(finding) == "reports.finding_ids"
+            assert await service.referencing_field(free) is None
+            with pytest.raises(ConflictError, match="findings.asset_ids"):
+                await ApiEntityValidator(worker).validate_delete(kept)
+            await ApiEntityValidator(worker).validate_delete(free)
+            [listed] = await service.project_legacy_many([finding])
+            [report] = await service.project_legacy_many([signed])
+
+        assert listed.asset_ids == [kept.id]
+        assert report.finding_ids == [finding.id]
+    finally:
+        for store in filter(None, (worker, control)):
+            await store.event_history.close()
+            await store.database.dispose()

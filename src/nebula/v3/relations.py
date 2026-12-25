@@ -4,8 +4,7 @@ from __future__ import annotations
 
 from uuid import uuid4
 
-from sqlalchemy import or_, select
-from sqlalchemy.orm import aliased
+from sqlalchemy import case, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -443,9 +442,12 @@ class ResourceRelationService:
 
         Such an edge is a reference like any stored one, but it can exist only
         in the relations table, where a scan of entity payloads misses it.
+
+        The query names ``EntityRow`` itself, not an alias or a subquery: in an
+        execution worker, ``ExecutionSQLScope`` refuses project tables found
+        only in a subquery, and its criteria do not fit an aliased join.
         """
 
-        holder = aliased(EntityRow)
         async with self.store.database.session() as session:
             for source, predicate, end, source_holds, field in PROJECTED_FIELDS:
                 referenced = end if source_holds else source
@@ -457,8 +459,8 @@ class ResourceRelationService:
                     else (ResourceRelationRow.target_id, ResourceRelationRow.source_id)
                 )
                 found = await session.scalar(
-                    select(ResourceRelationRow.id)
-                    .join(holder, holder.id == held_id)
+                    select(EntityRow.id)
+                    .join(ResourceRelationRow, held_id == EntityRow.id)
                     .where(
                         ResourceRelationRow.project_id == entity_engagement_id(target),
                         ResourceRelationRow.source_kind == source.value,
@@ -472,34 +474,6 @@ class ResourceRelationService:
                     kind = RESOURCE_ENTITY_KINDS[source if source_holds else end]
                     return f"{kind}.{field}"
         return None
-
-    @staticmethod
-    def _live_edge_filter():
-        """Leave out edges whose other end was deleted.
-
-        Projecting one would give an entity a missing reference, which every
-        later edit of it is refused for. The next edit removes the edge. A
-        final report is never edited and keeps what it was signed with.
-        """
-
-        def exists(entity_id):
-            row = aliased(EntityRow)
-            return select(row.id).where(row.id == entity_id).exists()
-
-        report = aliased(EntityRow)
-        signed = (
-            select(report.id)
-            .where(
-                report.id == ResourceRelationRow.source_id,
-                report.payload["status"].as_string() == ReportStatus.FINAL.value,
-            )
-            .exists()
-        )
-        return or_(
-            exists(ResourceRelationRow.source_id)
-            & exists(ResourceRelationRow.target_id),
-            (ResourceRelationRow.source_kind == ResourceKind.REPORT.value) & signed,
-        )
 
     @staticmethod
     def _controlled_relation_filter(
@@ -859,6 +833,11 @@ class ResourceRelationService:
         projects retain exactly the single-record projection rules. Chunk IDs
         below SQLite's parameter limit; stream every matching edge without the
         public relation-list cap. Ordering within each entity stays unchanged.
+
+        An edge whose other end was deleted is left out. Projecting it would
+        give the entity a missing reference, which every later edit is refused
+        for; the next edit removes the edge. A final report is never edited and
+        keeps what it was signed with.
         """
 
         groups: dict[tuple[str, str], list[Entity]] = {}
@@ -877,19 +856,36 @@ class ResourceRelationService:
                     rows_by_id: dict[str, list[ResourceRelationRow]] = {
                         entity.id: [] for entity in batch
                     }
-                    statement = (
-                        select(ResourceRelationRow)
-                        .where(
-                            self._controlled_relation_filter(
-                                batch[0], list(rows_by_id)
+                    signed = {
+                        entity.id
+                        for entity in batch
+                        if isinstance(entity, Report)
+                        and entity.status == ReportStatus.FINAL
+                    }
+                    other_end = (
+                        case(
+                            (
+                                ResourceRelationRow.predicate
+                                == RelationPredicate.SUPPORTS.value,
+                                ResourceRelationRow.source_id,
                             ),
-                            self._live_edge_filter(),
+                            else_=ResourceRelationRow.target_id,
+                        )
+                        if isinstance(batch[0], Finding)
+                        else ResourceRelationRow.target_id
+                    )
+                    # Plain ``EntityRow``: see ``referencing_field``.
+                    statement = (
+                        select(ResourceRelationRow, EntityRow.id)
+                        .outerjoin(EntityRow, EntityRow.id == other_end)
+                        .where(
+                            self._controlled_relation_filter(batch[0], list(rows_by_id))
                         )
                         .order_by(
                             ResourceRelationRow.created_at, ResourceRelationRow.id
                         )
                     )
-                    for row in (await session.scalars(statement)).yield_per(
+                    for row, live_id in (await session.execute(statement)).yield_per(
                         LEGACY_EDGE_PAGE
                     ):
                         identity = (
@@ -898,7 +894,8 @@ class ResourceRelationService:
                             and row.predicate == RelationPredicate.SUPPORTS.value
                             else row.source_id
                         )
-                        rows_by_id[identity].append(row)
+                        if live_id is not None or identity in signed:
+                            rows_by_id[identity].append(row)
                     for entity in batch:
                         projected[entity.id] = entity.model_copy(
                             update=self._legacy_projection(
