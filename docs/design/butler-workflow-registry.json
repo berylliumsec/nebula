@@ -6510,7 +6510,7 @@
     },
     {
       "key": "ui/src/pages/butlerBulkRuntime.ts::updateChatAssistantConfig",
-      "count": 2
+      "count": 1
     },
     {
       "key": "ui/src/pages/chatBulkActions.ts::deleteChatSession",

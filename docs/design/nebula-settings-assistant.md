@@ -2083,7 +2083,9 @@ switched** with the reason, such as "Already on this runtime" or a model
 without that effort, and the button counts only the rest ("Switch 5 of 7").
 Moving between a provider and a harness keeps each chat's Nebula transcript;
 the harness starts a fresh session from it, and a former harness session
-closes.
+closes. A harness chat moving to a provider keeps the effort and subagents
+chosen with the switch, also when it waits for the turn to end; provider
+choices it only carried over are reset.
 
 Each chat is one Core Assistant settings write, so Core checks it exactly as
 the chat's own settings would (enabled profile, listed model, tool
