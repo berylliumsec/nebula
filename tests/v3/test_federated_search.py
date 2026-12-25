@@ -8,6 +8,10 @@ from tests.v3.async_test_support import (
 import base64
 
 from tests.v3.async_test_support import AsyncTestClient as TestClient
+from tests.v3.test_postgresql_core import (
+    postgresql_store as postgresql_store,
+    postgresql_url as postgresql_url,
+)
 from sqlalchemy import select, update
 
 from nebula.v3.api import create_app
@@ -83,6 +87,32 @@ async def test_search_is_active_project_first_and_paginates(tmp_path):
     ).json()
     assert second_page["items"][0]["project"] == "Beta"
     assert any(action["id"] == "open" for action in all_projects["items"][0]["actions"])
+
+
+async def _assert_non_ascii_names_are_found(store: NebulaStore) -> None:
+    names = ["\u00dcbersicht", "\u00c9TUDE r\u00e9seau", "Stra\u00dfe", "Plain Name"]
+    await store.create_many([Engagement(name=name) for name in names])
+    client = TestClient(create_app(store, auth_token="test-token"))
+    for query, name in [
+        *((name, name) for name in names),
+        ("\u00c9TUDE", "\u00c9TUDE r\u00e9seau"),
+        ("STRA\u00dfE", "Stra\u00dfe"),
+        ("PLAIN", "Plain Name"),
+    ]:
+        found = await client.get(
+            "/api/v1/search",
+            params={"query": query, "scope": "all"},
+            headers=_auth(),
+        )
+        assert [item["label"] for item in found.json()["items"]] == [name], query
+
+
+async def test_search_finds_non_ascii_names(tmp_path):
+    await _assert_non_ascii_names_are_found(NebulaStore(tmp_path / "search.db"))
+
+
+async def test_search_finds_non_ascii_names_on_postgresql(postgresql_store):
+    await _assert_non_ascii_names_are_found(postgresql_store)
 
 
 async def test_search_projection_excludes_secrets_outputs_and_url_queries(tmp_path):

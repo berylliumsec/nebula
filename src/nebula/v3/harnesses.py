@@ -184,7 +184,6 @@ from .work import (
     WORK_ITEM_SCHEMA_PROPERTIES,
     WORK_OUTCOME_PROPERTIES,
     WORK_REOPEN_PROPERTY,
-    WORK_SCHEMA_RULES,
     WorkCheckIn,
     WorkCreate,
     WorkGetRequest,
@@ -20000,11 +19999,7 @@ class HarnessRuntimeService:
                     target_id,
                     offset=list_request.offset,
                     limit=list_request.limit,
-                    envelope=(
-                        {**schema.agent_view(), "schema_rules": WORK_SCHEMA_RULES}
-                        if schema.stages
-                        else None
-                    ),
+                    schema=schema,
                 )
             elif name == "work.get":
                 get_request = WorkGetRequest.model_validate(arguments)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
@@ -439,23 +440,72 @@ class WorkSchema:
         found = self.outcome(key)
         return found is not None and found.final
 
-    def agent_view(self) -> dict[str, object]:
-        """The schema as agents read it: keys, labels and entry criteria."""
+    def agent_view(
+        self, *, text_limit: int | None = None, labels: bool = True
+    ) -> dict[str, object]:
+        """The schema as agents read it: keys, labels and entry criteria.
+
+        ``text_limit`` shortens criteria and descriptions, marked with "…".
+        """
+
+        def entry(values: dict[str, object], text_key: str) -> dict[str, object]:
+            text = str(values.pop(text_key, "") or "")
+            if text_limit is not None and len(text) > text_limit:
+                text = f"{text[:text_limit]}…" if text_limit else ""
+            if not labels:
+                values.pop("label", None)
+            return values | ({text_key: text} if text else {})
 
         return {
             "stages": [
-                {"key": stage.key, "label": stage.label}
-                | ({"criteria": stage.criteria} if stage.criteria else {})
+                entry(
+                    {
+                        "key": stage.key,
+                        "label": stage.label,
+                        "criteria": stage.criteria,
+                    },
+                    "criteria",
+                )
                 for stage in self.stages
             ],
             "kinds": [
-                kind.model_dump(mode="json", exclude_defaults=True)
+                entry(
+                    kind.model_dump(mode="json", exclude_defaults=True), "description"
+                )
                 for kind in self.kinds
             ],
             "outcomes": [
-                {"key": item.key, "label": item.label, "final": item.final}
+                {"key": item.key}
+                | ({"label": item.label} if labels else {})
+                | {"final": item.final}
                 for item in self.outcomes
             ],
+        }
+
+    def agent_envelopes(self) -> Iterator[dict[str, object]]:
+        """What work.list says about the schema, whole first, then ever shorter.
+
+        A schema within its documented limits can exceed a whole agent result.
+        A shortened one keeps every key and leaves half the result for items.
+        """
+
+        if not self.stages:
+            yield {}
+            return
+        yield {**self.agent_view(), "schema_rules": WORK_SCHEMA_RULES}
+        rules = f"{WORK_SCHEMA_RULES} {WORK_SCHEMA_SHORTENED}"
+        for text_limit in (240, 120, 60, 0):
+            shortened = {
+                **self.agent_view(text_limit=text_limit),
+                "schema_truncated": True,
+                "schema_rules": rules,
+            }
+            if model_result_bytes(shortened) <= MAX_EXCERPT_BYTES // 2:
+                yield shortened
+        yield {
+            **self.agent_view(text_limit=0, labels=False),
+            "schema_truncated": True,
+            "schema_rules": rules,
         }
 
 
@@ -741,14 +791,17 @@ class WorkService:
         offset: int = 0,
         limit: int = 20,
         envelope: dict[str, object] | None = None,
+        schema: WorkSchema | None = None,
     ) -> dict[str, object]:
-        """A byte-fitted page of Work summaries for either agent transport."""
+        """A byte-fitted page of Work summaries for either agent transport.
+
+        A ``schema`` too long to leave room for an item is shortened to fit.
+        """
 
         if offset < 0 or not 1 <= limit <= 100:
             raise ValueError("offset must be nonnegative and limit between 1 and 100")
-        envelope = envelope or {}
         rows = await self.list(engagement_id, offset=offset, limit=limit + 1)
-        items: list[dict[str, object]] = []
+        summaries: list[dict[str, object]] = []
         for item in rows[:limit]:
             summary = item.model_dump(mode="json", exclude={"description"})
             for key in _SCHEMA_FIELDS:
@@ -757,24 +810,28 @@ class WorkService:
                     summary.pop(key, None)
             summary["description_preview"] = item.description[:256]
             summary["description_truncated"] = len(item.description) > 256
-            next_count = len(items) + 1
-            candidate = {
-                **envelope,
-                "items": [*items, summary],
+            summaries.append(summary)
+
+        def page(described: dict[str, object], count: int) -> dict[str, object]:
+            return {
+                **(envelope or {}),
+                **described,
+                "items": summaries[:count],
                 "offset": offset,
-                "next_offset": offset + next_count if len(rows) > next_count else None,
+                "next_offset": offset + count if len(rows) > count else None,
             }
-            if model_result_bytes(candidate) > MAX_EXCERPT_BYTES:
-                break
-            items.append(summary)
-        if rows and not items:
-            raise ValueError("Work item summary exceeds the model-delivery bound")
-        return {
-            **envelope,
-            "items": items,
-            "offset": offset,
-            "next_offset": offset + len(items) if len(rows) > len(items) else None,
-        }
+
+        for described in schema.agent_envelopes() if schema else iter([{}]):
+            count = 0
+            while (
+                count < len(summaries)
+                and model_result_bytes(page(described, count + 1)) <= MAX_EXCERPT_BYTES
+            ):
+                count += 1
+            result = page(described, count)
+            if count or (not rows and model_result_bytes(result) <= MAX_EXCERPT_BYTES):
+                return result
+        raise ValueError("Work item summary exceeds the model-delivery bound")
 
     async def agent_get_item(
         self,
@@ -1002,7 +1059,10 @@ class WorkService:
         state = await self._checked(
             engagement_id,
             None,
-            {"status": data.status, **{key: getattr(data, key) for key in _SCHEMA_FIELDS}},
+            {
+                "status": data.status,
+                **{key: getattr(data, key) for key in _SCHEMA_FIELDS},
+            },
         )
         fields = {
             "engagement_id": engagement_id,
@@ -1569,7 +1629,9 @@ class WorkService:
                 if ancestor is None or ancestor.parent_item_id is None:
                     break
                 if before is not None and ancestor.parent_item_id == before.id:
-                    raise WorkRuleError("That parent would put this item inside itself.")
+                    raise WorkRuleError(
+                        "That parent would put this item inside itself."
+                    )
                 try:
                     ancestor = await self.get(engagement_id, ancestor.parent_item_id)
                 except NotFoundError:
@@ -1607,9 +1669,7 @@ class WorkService:
             )
         if state.get("outcome") != before.outcome:
             if state.get("outcome") is None:
-                parts.append(
-                    f"Reopened (was {schema.outcome_label(before.outcome)})."
-                )
+                parts.append(f"Reopened (was {schema.outcome_label(before.outcome)}).")
             else:
                 reason = str(state.get("outcome_reason") or "no reason given").strip()
                 parts.append(
@@ -1829,9 +1889,8 @@ class WorkService:
                 "outcome": entry.outcome,
                 "outcome_reason": entry.outcome_reason,
             }.items()
-            if (
-                "parent_external_id" if key == "parent_item_id" else key
-            ) in entry.model_fields_set
+            if ("parent_external_id" if key == "parent_item_id" else key)
+            in entry.model_fields_set
         }
         item, created = await self.create_with_outcome(
             engagement_id,
@@ -2121,6 +2180,11 @@ WORK_SCHEMA_RULES = (
     "outcome ends or pauses it without moving it. A final outcome closes the "
     "item and needs outcome_reason. A parent stays open while any child is open."
 )
+WORK_SCHEMA_SHORTENED = (
+    "This project's schema is too long for one result: long criteria and "
+    "descriptions are cut (…) or left out here. Ask the operator for the full "
+    "text when a stage decision depends on it."
+)
 # Item fields an agent may set on create (also used by Butler and the gateway).
 WORK_ITEM_SCHEMA_PROPERTIES: dict[str, dict[str, object]] = {
     "kind": {
@@ -2186,11 +2250,7 @@ class WorkBroker:
                         target_id,
                         offset=list_request.offset,
                         limit=list_request.limit,
-                        envelope=(
-                            {**schema.agent_view(), "schema_rules": WORK_SCHEMA_RULES}
-                            if schema.stages
-                            else None
-                        ),
+                        schema=schema,
                     )
                 )
             )

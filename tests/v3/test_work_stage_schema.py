@@ -17,6 +17,7 @@ from nebula.v3.domain import (
     WorkUpdate,
 )
 from nebula.v3.storage import ConflictError, NebulaStore
+from nebula.v3.tool_results import MAX_EXCERPT_BYTES, model_result_bytes
 from nebula.v3.tools import ToolInvocation
 from nebula.v3.work import (
     WorkCheckIn,
@@ -51,9 +52,7 @@ OUTCOMES = [
 
 async def _project(store: NebulaStore, service: WorkService) -> Engagement:
     project = await store.create(Engagement(name="Supplier search"))
-    return await service.set_stages(
-        project.id, STAGES, kinds=KINDS, outcomes=OUTCOMES
-    )
+    return await service.set_stages(project.id, STAGES, kinds=KINDS, outcomes=OUTCOMES)
 
 
 async def test_schema_is_validated_and_stage_only_saves_keep_kinds(tmp_path):
@@ -142,9 +141,7 @@ async def test_items_refuse_unknown_keys_and_stages_outside_their_kind(tmp_path)
     )
     assert (candidate.kind, candidate.parent_item_id) == ("candidate", track.id)
     with pytest.raises(WorkRuleError, match="own parent"):
-        await service.patch(
-            project.id, track.id, WorkPatch(parent_item_id=track.id)
-        )
+        await service.patch(project.id, track.id, WorkPatch(parent_item_id=track.id))
 
 
 async def test_final_outcome_closes_at_its_stage_with_history_and_reopens(tmp_path):
@@ -164,7 +161,11 @@ async def test_final_outcome_closes_at_its_stage_with_history_and_reopens(tmp_pa
         WorkPatch(outcome="rejected", outcome_reason="Seal failed the drop test."),
         actor_id="op",
     )
-    assert (closed.status, closed.stage, closed.outcome) == ("done", "trial", "rejected")
+    assert (closed.status, closed.stage, closed.outcome) == (
+        "done",
+        "trial",
+        "rejected",
+    )
     history = await store.find_entities(WorkUpdate, {"item_id": item.id})
     assert [entry.summary for entry in history] == [
         "Outcome: Rejected — Seal failed the drop test."
@@ -370,7 +371,10 @@ async def test_agent_tools_read_the_schema_and_record_outcomes(tmp_path):
         actor_id="op",
     )
     components = work_components(
-        service, project.id, tmp_path, ScopePolicy(id=f"scope:{project.id}", engagement_id=project.id)
+        service,
+        project.id,
+        tmp_path,
+        ScopePolicy(id=f"scope:{project.id}", engagement_id=project.id),
     )
     check_in_schema = components.specs["work_check_in"].input_schema["properties"]
     assert {"outcome", "outcome_reason", "reopen"} <= set(check_in_schema)
@@ -415,6 +419,57 @@ async def test_agent_tools_read_the_schema_and_record_outcomes(tmp_path):
     )
     saved = await service.get(project.id, item.id)
     assert (saved.outcome, saved.status, saved.stage) == ("rejected", "done", "trial")
+
+
+@pytest.mark.parametrize("letter", ["a", "\u754c"])
+@pytest.mark.parametrize("item_count", [0, 3])
+async def test_work_list_shortens_a_schema_at_its_documented_limits(
+    tmp_path, letter, item_count
+):
+    store = NebulaStore(tmp_path / "core.db")
+    service = WorkService(store)
+    project = await store.create(Engagement(name="Supplier search"))
+    stages = [
+        WorkStage(key=f"stage-{i}", label=letter * 60, criteria=letter * 500)
+        for i in range(12)
+    ]
+    kinds = [
+        WorkKind(key=f"kind-{i}", label=letter * 60, description=letter * 500)
+        for i in range(12)
+    ]
+    outcomes = [WorkOutcome(key=f"end-{i}", label=letter * 60) for i in range(16)]
+    await service.set_stages(project.id, stages, kinds=kinds, outcomes=outcomes)
+    for i in range(item_count):
+        await service.create(project.id, WorkCreate(title=f"Item {i}"), actor_id="op")
+    components = work_components(
+        service, project.id, tmp_path, ScopePolicy(engagement_id=project.id)
+    )
+    titles: list[str] = []
+    offset: int | None = 0
+    while offset is not None:
+        listed = await components.broker.execute(
+            ToolInvocation(
+                tool_name="work_list",
+                arguments={"offset": offset},
+                engagement_id=project.id,
+                run_id="run-1",
+                workspace=tmp_path,
+            ),
+            components.scope,
+        )
+        assert model_result_bytes(listed.output) <= MAX_EXCERPT_BYTES
+        assert listed.output["schema_truncated"] is True
+        for name, entries in (
+            ("stages", stages),
+            ("kinds", kinds),
+            ("outcomes", outcomes),
+        ):
+            assert [row["key"] for row in listed.output[name]] == [
+                entry.key for entry in entries
+            ]
+        titles += [row["title"] for row in listed.output["items"]]
+        offset = listed.output["next_offset"]
+    assert sorted(titles) == [f"Item {i}" for i in range(item_count)]
 
 
 def test_harness_gateway_work_tools_accept_stage_and_outcome():
