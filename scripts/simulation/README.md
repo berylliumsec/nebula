@@ -239,9 +239,14 @@ When a version predates #1023 and the Core supports project holds (#1232),
 until no held project has chat work (up to the hold grace plus
 `PROJECT_HOLD_WAIT_SECONDS`), restarts the supervisor and then releases those
 holds, also when activation fails. `hold --reason <why> [--project <id>]...`
-and `release-holds` place and release holds for a stop or wind-down; every
+and `release-holds` place and release holds for a stop or wind-down. With
+`--project` only the named projects are held and waited for. Every
 placed hold is saved in `project-holds.json` until Core confirms its release,
-and a host restart releases only the holds it placed.
+and a host restart releases only the holds it placed. The entry is written
+before the request is sent, so a hold whose answer was lost is still found.
+`hold` can be run again after a failure or timeout. It lists projects that
+somebody else holds under `held_by_others` and never saves or releases those
+holds.
 
 A deployment runs to completion without an operator restarting it. Core reads
 time out after 60 s and are asked again (up to four times), because deployment
@@ -343,7 +348,10 @@ without this linkage remain held, and an older host without this endpoint report
 that limitation explicitly. Do not substitute process-list absence for this proof.
 
 A rollback can replace an unfinished promotion once its original operations have
-terminal receipts, while preserving its complete journal. It restores compatible code, API and project targets without downgrading
+terminal receipts, while preserving its complete journal. An operation that was
+never sent, because Core refused every connection or the run stopped before
+sending it, does not block the rollback. If Core has no record of an operation
+that may have been sent, run the same promotion again to settle it first. It restores compatible code, API and project targets without downgrading
 or restoring the database. Completed host activation is read back against its own
 journaled later API promotion, so rerunning promotion does not reject its own API.
 

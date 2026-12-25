@@ -100,11 +100,16 @@ reports and Butler's own checks keep starting work.
 
 Place the holds with the deployer: `python3 -m nebula_deployer hold --reason
 "<why>"` holds every project that has an execution worker, or pass
-`--project <id>` once per affected project. `--grace-seconds` (default 180)
+`--project <id>` once per affected project to hold only those.
+`--grace-seconds` (default 180)
 is how long running turns may finish before Core stops them. The command
 returns once no held project has chat work, and saves each hold in
-`project-holds.json` beside the deployer state. A host restart for older
-workers places and releases its own holds automatically.
+`project-holds.json` beside the deployer state. If the command fails or times
+out, run it again: it uses the holds it already placed. A project somebody else
+already holds is waited for and listed under `held_by_others`; its hold is not
+saved, `release-holds` never releases it, and its owner can release it at any
+time. A host restart for older workers places and releases its own holds
+automatically.
 
 While a project is held, no chat turn starts from any source, its running
 goals are paused with the hold's mark, and only that hold's release resumes
@@ -121,7 +126,8 @@ release-holds --reason "<why>"`. It resumes exactly the goals each hold
 paused and reports `restored_goals`. A goal whose budget is spent, or that
 cannot resume for another reason, stays paused without the hold's mark;
 report it for operator resolution. A release Core did not confirm stays in
-`project-holds.json`; run the command again. Then verify in Core that the
+`project-holds.json`; run the command again. `not_held` lists saved placements
+that Core never carried out. Then verify in Core that the
 restored goals run. Never put Core authentication secrets in the deployment
 record or PR.
 

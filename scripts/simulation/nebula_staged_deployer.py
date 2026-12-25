@@ -7,6 +7,7 @@ import re
 import hashlib
 import time
 from typing import Callable
+from urllib.error import HTTPError
 from uuid import uuid4
 
 # Core's definite refusal for a stale expected revision: nothing changed, and a
@@ -46,6 +47,10 @@ STRUCTURAL_SETTLE_SECONDS = 30
 INVENTORY_RETRY = re.compile(
     r"(Project|Compute jobs) changed during handoff inventory; retry"
 )
+
+
+class OperationNotSent(RuntimeError):
+    """No attempt to submit this operation reached Core."""
 
 
 class StagedDeployer:
@@ -137,7 +142,20 @@ class StagedDeployer:
                 raise RuntimeError(
                     "Promotion has an incomplete operation identity; rollback remains held"
                 )
-            receipt = self.get("deployment/operations/" + operation_id)
+            if entry.get("dispatched") is False:
+                continue  # Never sent, so Core has no outcome to finish.
+            try:
+                receipt = self.get("deployment/operations/" + operation_id)
+            except HTTPError as error:
+                if error.code != 409:
+                    raise
+                # Core has no such operation, but the request may have been
+                # sent. That does not prove it had no effect.
+                raise RuntimeError(
+                    f"Core has no record of promotion operation {operation_id}, "
+                    "which may have been sent; run the same promotion again to "
+                    "settle it before rollback"
+                ) from error
             if (
                 isinstance(receipt, dict)
                 and receipt.get("state") == "uncertain"
@@ -180,6 +198,7 @@ class StagedDeployer:
             "operation_id": operation_id,
             "action": action,
             "parameters": parameters,
+            "dispatched": False,
         }
         if previous is not None:
             # A new operation ID: Core never dispatches a saved ID twice.
@@ -317,10 +336,21 @@ class StagedDeployer:
         return result
 
     def _send(self, entry: dict) -> dict:
-        receipt = self.post(
-            "deployment/operations",
-            {key: entry[key] for key in ("operation_id", "action", "parameters")},
-        )
+        # Saved before sending: a run that stops here leaves an unknown outcome.
+        # An entry without the mark predates it and may have been sent before.
+        first = entry.get("dispatched") is False
+        entry["dispatched"] = True
+        self.save(self.record)
+        try:
+            receipt = self.post(
+                "deployment/operations",
+                {key: entry[key] for key in ("operation_id", "action", "parameters")},
+            )
+        except OperationNotSent:
+            if first:
+                entry["dispatched"] = False
+                self.save(self.record)
+            raise
         if (
             not isinstance(receipt, dict)
             or receipt.get("operation_id") != entry["operation_id"]
@@ -1215,6 +1245,10 @@ class StagedDeployer:
                     # again from its new owner, under a new generation.
                     generations = journal.setdefault("handoff_generation", {})
                     generations[project_id] = generations.get(project_id, 0) + 1
+                    # A new owner gets its own grace period.
+                    journal.setdefault("handoff_started_at", {})[project_id] = (
+                        self.clock()
+                    )
                     source_by_project[project_id] = project["runtime_id"]
                     source_fence_by_project[project_id] = project["fencing_token"]
                     if project["runtime_id"] not in sources:
