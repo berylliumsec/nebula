@@ -9958,15 +9958,25 @@ def create_execution_kernel(
                 )
                 if lease.status == BrowserAutomationLeaseStatus.ACTIVE
             }
-            for run_id in run_ids:
-                stopped += await browser_automation.revoke_run(
-                    run_id,
-                    "Project browser and security approval revoked",
-                    x_nebula_actor,
-                )
+            revocations = await asyncio.gather(
+                *(
+                    browser_automation.revoke_run(
+                        run_id,
+                        "Project browser and security approval revoked",
+                        x_nebula_actor,
+                    )
+                    for run_id in run_ids
+                ),
+                return_exceptions=True,
+            )
+            # The security tools stop even when a browser record could not.
             stopped += await agent_security_tools.stop(
                 engagement_id, reason="Project browser and security approval revoked"
             )
+            for revoked in revocations:
+                if isinstance(revoked, BaseException):
+                    raise revoked
+                stopped += revoked
         return {
             "allow_all": updated.browser_security_allow_all,
             "revision": updated.revision,
@@ -14470,14 +14480,15 @@ def create_execution_kernel(
         x_nebula_actor: str = Header(default="operator", alias="X-Nebula-Actor"),
     ) -> BrowserAutomationStatus:
         run = await store.get(AgentRun, run_id)
-        (
+        try:
             await browser_automation.revoke_run(
                 run_id, "Emergency stop requested by operator", x_nebula_actor
             )
-        )
-        await agent_security_tools.stop(
-            run.engagement_id, reason="Emergency stop requested by operator"
-        )
+        finally:
+            # The security tools stop even when a browser record could not.
+            await agent_security_tools.stop(
+                run.engagement_id, reason="Emergency stop requested by operator"
+            )
         return await browser_automation.status(run.engagement_id, run_id=run_id)
 
     @app.get(

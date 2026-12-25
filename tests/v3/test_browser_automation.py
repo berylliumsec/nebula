@@ -1,4 +1,5 @@
 from tests.v3.async_test_support import (
+    AsyncTestClient,
     anyio_backend as anyio_backend,
     close_database_handles as close_database_handles,
 )
@@ -7,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from nebula.v3.api import create_app
 from nebula.v3.browser_automation import (
     BrowserAutomationRequestError,
     BrowserAutomationService,
@@ -23,8 +25,10 @@ from nebula.v3.domain import (
     BrowserAutomationLeaseStatus,
     BrowserCommand,
     BrowserCommandStatus,
+    BrowserCrawlJob,
     BrowserIdentity,
     BrowserSession,
+    BrowserSiteNode,
     Engagement,
     ScopePolicy,
     utc_now,
@@ -643,3 +647,307 @@ async def test_scope_change_revokes_an_active_lease_after_a_page_of_history(tmp_
 
 
 pytestmark = pytest.mark.anyio
+
+
+async def _open_run(store: NebulaStore, tmp_path: Path):
+    """A run with two queued commands, a proxy rule and an enabled proxy."""
+
+    project, run, service, lease, _ = await _leased_service(store, tmp_path)
+    commands = [
+        await service.enqueue_command(
+            lease.id,
+            BrowserCommandCreateRequest(
+                tab_id="tab-1",
+                kind="browser.navigate",
+                arguments={"url": "https://app.example.test/"},
+            ),
+            "agent",
+        )
+        for _ in range(2)
+    ]
+    rule = await service.add_rule(
+        lease.id, BrowserProxyRuleRequest(action={"type": "block"}), "agent"
+    )
+    session = await store.get(BrowserSession, lease.session_id)
+    await store.update(
+        BrowserSession,
+        session.id,
+        {"proxy_enabled": True, "proxy_trust_acknowledged": True},
+        expected_revision=session.revision,
+    )
+    return project, run, service, lease, commands, rule
+
+
+def _change_each_record_after_it_is_listed(monkeypatch, store: NebulaStore) -> None:
+    """The desktop keeps saving to the records a stop has just read."""
+
+    find_entities = store.find_entities
+    changed: set[str] = set()
+
+    async def find_then_change(model, filters, **options):
+        rows = await find_entities(model, filters, **options)
+        for row in rows:
+            if row.entity_kind.startswith("browser_") and row.id not in changed:
+                changed.add(row.id)
+                latest = await store.get(model, row.id)
+                await store.update(
+                    model,
+                    row.id,
+                    {"metadata": {"touched": True}}
+                    if "metadata" in model.model_fields
+                    else {"engagement_id": latest.engagement_id},
+                    expected_revision=latest.revision,
+                )
+        return rows
+
+    monkeypatch.setattr(store, "find_entities", find_then_change)
+
+
+async def _assert_stopped(store, lease, commands, rule) -> None:
+    assert (
+        await store.get(BrowserAutomationLease, lease.id)
+    ).status == BrowserAutomationLeaseStatus.REVOKED
+    for command in commands:
+        assert (
+            await store.get(BrowserCommand, command.id)
+        ).status == BrowserCommandStatus.CANCELLED
+    assert (await store.get(type(rule), rule.id)).enabled is False
+
+
+async def test_emergency_stop_finishes_while_the_browser_saves(tmp_path, monkeypatch):
+    store = NebulaStore(tmp_path / "nebula.db")
+    _, run, service, lease, commands, rule = await _open_run(store, tmp_path)
+    _change_each_record_after_it_is_listed(monkeypatch, store)
+
+    assert await service.revoke_run(run.id, "Emergency stop", "operator") == 1
+
+    await _assert_stopped(store, lease, commands, rule)
+    session = await store.get(BrowserSession, lease.session_id)
+    assert session.proxy_enabled is False
+    # A repeated stop finds nothing left to end.
+    assert await service.revoke_run(run.id, "Emergency stop", "operator") == 0
+
+
+async def test_emergency_stop_runs_every_step_past_one_that_fails(
+    tmp_path, monkeypatch
+):
+    store = NebulaStore(tmp_path / "nebula.db")
+    _, run, service, lease, commands, rule = await _open_run(store, tmp_path)
+    update = store.update_with_operation_event
+
+    async def refuse_first_command(model, entity_id, changes, **options):
+        if entity_id == commands[0].id:
+            raise RuntimeError("the record cannot be saved")
+        return await update(model, entity_id, changes, **options)
+
+    monkeypatch.setattr(store, "update_with_operation_event", refuse_first_command)
+
+    with pytest.raises(RuntimeError, match="cannot be saved"):
+        await service.revoke_run(run.id, "Emergency stop", "operator")
+
+    await _assert_stopped(store, lease, commands[1:], rule)
+    session = await store.get(BrowserSession, lease.session_id)
+    assert session.proxy_enabled is False
+
+
+async def test_emergency_stop_route_stops_security_tools_when_a_record_fails(
+    tmp_path, monkeypatch
+):
+    from nebula.v3.agent_security_tools import SecurityToolsRuntime
+
+    store = NebulaStore(tmp_path / "nebula.db")
+    _, run, _, _, _, _ = await _open_run(store, tmp_path)
+    stopped: list[str] = []
+
+    async def refuse(self, *_args):
+        raise RuntimeError("the record cannot be saved")
+
+    async def stop(self, engagement_id, *, reason):
+        stopped.append(engagement_id)
+        return 0
+
+    monkeypatch.setattr(BrowserAutomationService, "revoke_run", refuse)
+    monkeypatch.setattr(SecurityToolsRuntime, "stop", stop)
+    client = AsyncTestClient(
+        create_app(store, auth_token="test-token"), raise_server_exceptions=False
+    )
+    response = await client.post(
+        f"/api/v1/runs/{run.id}/browser-automation/stop",
+        headers={"Authorization": "Bearer test-token"},
+    )
+    assert response.status_code == 500
+    assert stopped == [run.engagement_id]
+
+
+@pytest.mark.parametrize("path", ["scope_change", "status_poll", "expiry"])
+async def test_ended_lease_drops_its_commands_while_the_browser_saves(
+    tmp_path, monkeypatch, path
+):
+    store = NebulaStore(tmp_path / "nebula.db")
+    project, run, service, lease, commands, rule = await _open_run(store, tmp_path)
+    if path == "expiry":
+        latest = await store.get(BrowserAutomationLease, lease.id)
+        await store.update(
+            BrowserAutomationLease,
+            lease.id,
+            {"expires_at": latest.created_at + timedelta(milliseconds=1)},
+            expected_revision=latest.revision,
+        )
+    elif path == "status_poll":
+        scope = await store.get(ScopePolicy, project.scope_policy_id)
+        await store.update(
+            ScopePolicy,
+            scope.id,
+            {"allowed_ports": [443, 8443]},
+            expected_revision=scope.revision,
+        )
+    _change_each_record_after_it_is_listed(monkeypatch, store)
+
+    if path == "scope_change":
+        assert (
+            await service.invalidate_scope_revision(
+                project.id, lease.scope_policy_revision + 1, "operator"
+            )
+            == 1
+        )
+    else:
+        await service.status(project.id, run.id)
+
+    for command in commands:
+        assert (
+            await store.get(BrowserCommand, command.id)
+        ).status == BrowserCommandStatus.CANCELLED
+    assert (await store.get(type(rule), rule.id)).enabled is False
+    assert (await store.get(BrowserAutomationLease, lease.id)).status != (
+        BrowserAutomationLeaseStatus.ACTIVE
+    )
+
+
+async def test_late_result_is_kept_until_another_claim_takes_the_command(tmp_path):
+    store = NebulaStore(tmp_path / "nebula.db")
+    _, _, service, _, (first, second), _ = await _open_run(store, tmp_path)
+
+    async def claim_and_expire(command_id: str) -> BrowserCommand:
+        claimed = await service.claim_command(
+            command_id, BrowserCommandClaimRequest(device_id="desktop-1")
+        )
+        return await store.update(
+            BrowserCommand,
+            command_id,
+            {"claim_expires_at": utc_now() - timedelta(seconds=1)},
+            expected_revision=claimed.revision,
+        )
+
+    def result(claimed: BrowserCommand, **changes) -> BrowserCommandResultRequest:
+        return BrowserCommandResultRequest(
+            **{
+                "device_id": "desktop-1",
+                "claim_token": claimed.claim_token,
+                "state": "complete",
+                "result": {"page": "loaded"},
+                **changes,
+            }
+        )
+
+    slow = await claim_and_expire(first.id)
+    with pytest.raises(BrowserAutomationRequestError):
+        await service.finish_command(first.id, result(slow, claim_token="another"))
+    with pytest.raises(BrowserAutomationRequestError):
+        await service.finish_command(first.id, result(slow, device_id="desktop-2"))
+    finished = await service.finish_command(first.id, result(slow))
+    assert finished.status == BrowserCommandStatus.COMPLETE
+    assert finished.result == {"page": "loaded"}
+
+    lost = await claim_and_expire(second.id)
+    again = await service.claim_command(
+        second.id, BrowserCommandClaimRequest(device_id="desktop-1")
+    )
+    assert again.claim_token != lost.claim_token
+    with pytest.raises(BrowserAutomationRequestError, match="does not match"):
+        await service.finish_command(second.id, result(lost))
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        {"match": {"path": "/subscriptions"}, "action": {"type": "block"}},
+        {"match": {"path": "/scripts/app.js"}, "action": {"type": "block"}},
+        {"action": {"type": "remove_header", "name": "X-Description"}},
+        {"action": {"type": "redirect", "url": "https://app.example.test/transcripts"}},
+        {"action": {"type": "replace_body", "body": '{"subscriptions": []}'}},
+    ],
+)
+def test_proxy_rule_accepts_ordinary_words_containing_script(rule):
+    assert BrowserProxyRuleRequest(**rule).action == rule["action"]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "<script>x</script>",
+        "<ScRiPt src=//x>",
+        "\\u003cscript\\u003e",
+        "%3Cscript%3E",
+        "<svg:script>",
+        "javascript:x()",
+        "vbscript:x",
+        "text/ecmascript",
+        "script-src *",
+        "subscription <script>",
+        "<descript<script>",
+    ],
+)
+@pytest.mark.parametrize("kind", ["replace_body", "set_header", "ws_replace"])
+def test_proxy_rule_still_refuses_script_that_can_reach_a_page(value, kind):
+    with pytest.raises(ValueError, match="executable scripts"):
+        BrowserProxyRuleRequest(action={"type": kind, "name": "X-A", "value": value})
+    with pytest.raises(ValueError, match="executable scripts"):
+        BrowserProxyRuleRequest(match={"path": "javascript:"}, action={"type": "block"})
+
+
+async def test_target_observe_returns_the_newest_nodes_and_crawls(tmp_path):
+    store = NebulaStore(tmp_path / "nebula.db")
+    project, run, service, lease, scope = await _leased_service(store, tmp_path)
+    session = await store.get(BrowserSession, lease.session_id)
+    started = utc_now() - timedelta(hours=1)
+    common = {
+        "engagement_id": project.id,
+        "session_id": session.id,
+        "identity_id": session.identity_id,
+    }
+    await store.create_many(
+        [
+            BrowserSiteNode(
+                **common,
+                scope_policy_id=scope.id,
+                scope_policy_revision=scope.revision,
+                url=f"https://app.example.test/{index}",
+                created_at=started + timedelta(seconds=index),
+            )
+            for index in range(505)
+        ]
+        + [
+            BrowserCrawlJob(
+                **common,
+                start_url=f"https://app.example.test/{index}",
+                created_at=started + timedelta(seconds=index),
+            )
+            for index in range(105)
+        ]
+    )
+    result = await BrowserAutomationBroker(store, service).execute(
+        ToolInvocation(
+            engagement_id=project.id,
+            run_id=run.id,
+            tool_name="target.observe",
+            arguments={},
+            workspace=tmp_path,
+            idempotency_key="observe-1",
+        ),
+        scope,
+    )
+    nodes, crawls = result.output["site_nodes"], result.output["crawl_jobs"]
+    assert (len(nodes), len(crawls)) == (500, 100)
+    assert nodes[0]["url"].endswith("/5") and nodes[-1]["url"].endswith("/504")
+    assert crawls[0]["start_url"].endswith("/5")
+    assert crawls[-1]["start_url"].endswith("/104")

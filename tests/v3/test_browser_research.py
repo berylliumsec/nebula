@@ -3,6 +3,7 @@ from tests.v3.async_test_support import (
     anyio_backend as anyio_backend,
     close_database_handles as close_database_handles,
 )
+import asyncio
 import base64
 from datetime import timedelta
 
@@ -749,3 +750,61 @@ async def test_har_export_reads_the_content_type_in_any_case(tmp_path):
     assert [
         entry["response"]["content"]["mimeType"] for entry in har["log"]["entries"]
     ] == ["text/html", "text/html", "application/octet-stream"]
+
+
+async def _capture(client, session, **changes):
+    return await client.post(
+        f"/api/v1/browser-sessions/{session['id']}/traffic",
+        headers=_auth(),
+        json={
+            "tab_id": "tab-1",
+            "method": "GET",
+            "url": "https://app.example.test/poll",
+            "status_code": 200,
+            "response_headers": {"Content-Type": "application/json"},
+            **changes,
+        },
+    )
+
+
+async def test_parallel_requests_to_one_url_are_all_recorded_on_one_node(tmp_path):
+    store, client, project, _, session = await _setup(tmp_path)
+    # Both the first sight of the URL and later sights of a known one race.
+    for _ in range(2):
+        captures = await asyncio.gather(*(_capture(client, session) for _ in range(6)))
+        assert {capture.status_code for capture in captures} == {201}
+    assert await store.count(BrowserTrafficExchange, engagement_id=project.id) == 12
+    [node] = await store.list_entities(BrowserSiteNode, engagement_id=project.id)
+    assert node.status_code == 200
+    assert node.last_exchange_id is not None
+
+
+async def test_long_content_type_is_recorded(tmp_path):
+    store, client, project, _, session = await _setup(tmp_path)
+    content_type = "text/html; x=" + "y" * 600
+    capture = await _capture(
+        client, session, response_headers={"Content-Type": content_type}
+    )
+    assert capture.status_code == 201, capture.text
+    [node] = await store.list_entities(BrowserSiteNode, engagement_id=project.id)
+    assert node.content_type == content_type[:500]
+    [exchange] = await store.list_entities(
+        BrowserTrafficExchange, engagement_id=project.id
+    )
+    assert exchange.response_headers["Content-Type"] == content_type
+
+
+async def test_failed_reload_keeps_what_the_site_map_knew(tmp_path):
+    store, client, project, _, session = await _setup(tmp_path)
+    assert (await _capture(client, session)).status_code == 201
+    failed = await _capture(
+        client,
+        session,
+        status_code=None,
+        response_headers={},
+        error="connection reset",
+    )
+    assert failed.status_code == 201, failed.text
+    [node] = await store.list_entities(BrowserSiteNode, engagement_id=project.id)
+    assert (node.status_code, node.content_type) == (200, "application/json")
+    assert node.last_exchange_id == failed.json()["id"]

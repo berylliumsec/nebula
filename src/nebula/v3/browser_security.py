@@ -20,6 +20,7 @@ from urllib.parse import parse_qsl, urlencode
 from pydantic import Field, field_validator
 
 from .artifacts import ArtifactStore
+from .diagnostics import record_caught_exception
 from .domain import (
     Artifact,
     BrowserAction,
@@ -781,11 +782,21 @@ class BrowserSecurityService:
         # evidence but is deliberately excluded from the in-scope map.
         from .browser_research import BrowserResearchService
 
-        (
+        try:
             await BrowserResearchService(
                 self.store, self, self.artifact_store
             ).record_exchange(created, actor_id)
-        )
+        except Exception as exc:
+            # The exchange is saved, so this request succeeded; reporting a
+            # failure would invite a duplicate. The next one maps the URL.
+            record_caught_exception(
+                "capture",
+                "capture.site_map.update_failed",
+                "Captured traffic was saved, but the site map was not updated.",
+                exc,
+                stage="site-map",
+                metadata={"entity_id": created.id, "kind": created.entity_kind},
+            )
         return created
 
     async def record_websocket_frame(
