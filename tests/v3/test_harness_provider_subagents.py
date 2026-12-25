@@ -1794,3 +1794,56 @@ async def test_retry_of_a_harness_turn_follows_the_chats_current_runtime(tmp_pat
         await chat.shutdown()
 
     (await scenario())
+
+
+async def test_harness_message_to_a_just_finished_subagent_returns_its_unread_report(
+    tmp_path,
+):
+    store, project, harness, chat, adapter, runtime = await _setup(tmp_path)
+    seen: dict = {}
+
+    async def cannot_steer(_session_id: str, _text: str) -> bool:
+        return False
+
+    # Like Grok: the report waits for the harness's next Nebula call.
+    chat.subagents.harness_steer = cannot_steer
+
+    async def script(connection: ScriptedConnection, prompt: str) -> str:
+        if "Count route files" in prompt:
+            return "ROUND-ONE: three routes."
+        if "after your last report" in prompt:
+            return "ROUND-TWO: four routes."
+        started = _payload(
+            await connection.call(
+                "subagent.start", task="Count route files", name="Routes"
+            )
+        )
+        while (
+            await store.get(ChatSubagent, started["subagent_id"])
+        ).status != ChatSubagentStatus.COMPLETED:
+            await asyncio.sleep(0.01)
+        seen["message"] = _payload(
+            await connection.call(
+                "subagent.message",
+                subagent_id=started["subagent_id"],
+                message="Count again.",
+            )
+        )
+        seen["wait"] = _payload(await connection.call("subagent.wait"))
+        return "Counted twice."
+
+    adapter.script = script
+    _, _, turn = await _prepare(
+        runtime,
+        project,
+        harness,
+        "Delegate the work.",
+        setting={"harness_profile_id": harness.id, "model": "gpt-test"},
+    )
+    await asyncio.wait_for(await runtime.start_chat_turn(turn.id), 20)
+
+    assert seen["message"]["delivery"] == "new_round"
+    (update,) = seen["message"]["updates"]
+    assert "ROUND-ONE" in update["messages"][0]["content"]
+    assert "ROUND-ONE" not in str(seen["wait"])
+    assert seen["wait"]["subagents"][0]["report"] == "ROUND-TWO: four routes."

@@ -26,7 +26,7 @@ and then pausing them one by one. It did not hold:
 | Holding | No chat turn starts in the project. Operator and API sends, resumes, goal starts and resumes answer 409 with code `project_held`. Background producers defer without failing anything. Running turns may finish until `grace_until`. |
 | Grace ends | Core's 15-second chat pass stops every turn that is still active, using the same stop an operator uses, and records each stop. Stops run in the background, up to 8 at a time and outside the project's lock, because each one waits for its turn's in-flight step and subagents to unwind. Placing, releasing and reading a hold never stop turns and never wait for a stop. |
 | Held | Once no turn is active the hold is `held` and `held_at` is set. `GET .../hold` reports `held`, `active_turns` and `running_goals`. |
-| Release | `POST .../hold/{hold}/release`. Core resumes exactly the goals carrying this hold's mark and starts their work. Goals paused before the hold stay paused. A goal that cannot resume (for example, its budget is spent) stays paused without the mark, so its operator can resume it normally. Deferred subagent reports and queued follow-ups are woken. |
+| Release | `POST .../hold/{hold}/release`. Core resumes exactly the goals carrying this hold's mark and starts their work. Goals paused before the hold stay paused, and a child goal that was already blocked, awaiting closure review or paused keeps that state. A goal resumed (or started) with an instruction that no turn had carried yet starts with that instruction. A goal that cannot resume (for example, its budget is spent) stays paused without the mark, so its operator can resume it normally. Deferred subagent reports and queued follow-ups are woken. |
 
 ## What defers while held
 

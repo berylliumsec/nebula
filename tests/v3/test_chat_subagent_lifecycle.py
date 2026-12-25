@@ -1087,3 +1087,137 @@ async def test_goal_read_reports_the_open_stretch_once(
 
 
 pytestmark = pytest.mark.anyio
+
+
+# -- A finished child's debit never holds or loses its report ----------------
+
+
+async def _waiting_parent(tmp_path: Path):
+    """A goal's parent turn parked on one child that is about to answer."""
+
+    provider = RoutedProvider(
+        parent=[
+            _call("s", "start_subagent", task="Job", name="Worker", context=None),
+            _call("w", "wait_subagents", subagent_ids=None, mode=None),
+            _call("f", "finish_response"),
+            _response(text="All done."),
+        ],
+        child=[_response(text="Report.")],
+    )
+    provider.child_gate = asyncio.Event()
+    store, project, _, chat = await _setup(tmp_path, provider)
+    session = await _session(store)
+    _, goal = await _running_goal(store, session)
+    prepared = await chat.prepare_async(
+        _request(
+            project,
+            content="Go.",
+            session_id=session.id,
+            goal_id=goal.id,
+            allow_subagents=True,
+        )
+    )
+    turn_id = await chat.start_provider_turn(prepared)
+
+    async def parked() -> bool:
+        turn = await store.get(ChatTurn, turn_id)
+        return (
+            bool(provider.child_requests)
+            and turn.status == ChatTurnStatus.WAITING_CALLBACK
+        )
+
+    await _until(parked)
+
+    async def finished() -> bool:
+        turn = await store.get(ChatTurn, turn_id)
+        return turn.status == ChatTurnStatus.COMPLETE
+
+    return store, chat, provider, goal, finished
+
+
+async def _assert_charged_once(store: NebulaStore, goal: ChatGoal) -> None:
+    (record,) = await store.list_entities(ChatSubagent)
+    child_turn = await store.get(ChatTurn, record.child_turn_id)
+    (charge,) = await store.list_entities(ChatGoalUsageCharge)
+    parent_turns = [
+        turn for turn in await store.list_entities(ChatTurn) if turn.goal_id == goal.id
+    ]
+    assert record.pending_goal_charge_turn_id is None
+    assert child_turn.usage.total_tokens > 0
+    assert charge.usage == child_turn.usage
+    assert (await store.get(ChatGoal, goal.id)).usage.total_tokens == (
+        sum(turn.usage.total_tokens for turn in parent_turns)
+        + child_turn.usage.total_tokens
+    )
+
+
+async def test_child_debit_that_keeps_losing_to_siblings_lands_and_wakes_the_parent(
+    tmp_path: Path,
+) -> None:
+    store, chat, provider, goal, finished = await _waiting_parent(tmp_path)
+    service = chat.subagents
+    real_charge, real_get = service._true_up_goal_charge, store.get
+    debiting = False
+    losses = 0
+
+    async def charge(*args):
+        nonlocal debiting
+        debiting = True
+        try:
+            await real_charge(*args)
+        finally:
+            debiting = False
+
+    async def get(model, entity_id, *args, **kwargs):
+        # A sibling's debit saves the goal after every read this one makes.
+        nonlocal losses
+        value = await real_get(model, entity_id, *args, **kwargs)
+        if debiting and model is ChatGoal:
+            losses += 1
+            await store.update(
+                ChatGoal,
+                entity_id,
+                {"consecutive_stalls": 0},
+                expected_revision=value.revision,
+            )
+        return value
+
+    service._true_up_goal_charge = charge
+    store.get = get
+    provider.child_gate.set()
+
+    await _until(finished)
+
+    assert losses > 3
+    await _assert_charged_once(store, goal)
+    await chat.shutdown()
+
+
+async def test_failed_child_debit_still_reports_and_is_charged_once_after_restart(
+    tmp_path: Path,
+) -> None:
+    store, chat, provider, goal, finished = await _waiting_parent(tmp_path)
+    service = chat.subagents
+    real_charge = service._true_up_goal_charge
+
+    async def unavailable(*_args):
+        raise RuntimeError("storage is unavailable")
+
+    service._true_up_goal_charge = unavailable
+    provider.child_gate.set()
+
+    await _until(finished)
+
+    (record,) = await store.list_entities(ChatSubagent)
+    assert record.status == ChatSubagentStatus.COMPLETED
+    assert record.pending_goal_charge_turn_id == record.child_turn_id
+    assert await store.list_entities(ChatGoalUsageCharge) == []
+
+    # A repair pass that cannot charge either leaves it for the next one.
+    await service.reconcile_after_restart()
+    service._true_up_goal_charge = real_charge
+    await service.reconcile_after_restart()
+    await service.reconcile_after_restart()
+
+    await _assert_charged_once(store, goal)
+    await chat.shutdown()

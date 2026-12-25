@@ -44,7 +44,7 @@ from uuid import uuid4
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
-from .chat_goals import ChatGoalService
+from .chat_goals import ChatGoalService, saved_goal_dispatch
 from .diagnostics import create_diagnostic_task, record_caught_exception
 from .domain import (
     ChatBackend,
@@ -358,7 +358,7 @@ class ProjectHoldService:
         try:
             resumed = await self.goals.write_latest(goal.session_id, "resume")
             outcome = "resumed"
-            starts.append((goal.session_id, resumed.resume_instruction))
+            starts.append((goal.session_id, _resume_turn(resumed)))
         except Exception as exc:
             # diagnostic-expected: the refusal is the outcome the operator sees.
             outcome = f"left paused: {str(exc)[:300] or type(exc).__name__}"
@@ -697,7 +697,7 @@ class ProjectHoldService:
                     check=lambda latest: _require_marked(latest, hold.id),
                 )
                 outcome = "resumed"
-                starts.append((goal.session_id, resumed.resume_instruction))
+                starts.append((goal.session_id, _resume_turn(resumed)))
             except Exception as exc:
                 # diagnostic-expected: the refusal is recorded in the hold's
                 # restored_goals. A goal that cannot resume (a spent budget,
@@ -830,6 +830,13 @@ def _status_change(
 
 def _grace_until(hold: ProjectHold) -> datetime:
     return hold.grace_until or hold.created_at + timedelta(seconds=hold.grace_seconds)
+
+
+def _resume_turn(goal: ChatGoal) -> str:
+    """The instruction the resume saved on the goal, with what it answers."""
+
+    saved = saved_goal_dispatch(goal)
+    return saved[1] if saved is not None else goal.resume_instruction
 
 
 def _goal_depth(goal: ChatGoal, goals: list[ChatGoal]) -> int:

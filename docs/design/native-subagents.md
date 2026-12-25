@@ -146,7 +146,10 @@ Static mockups; names, steps and token counts are illustrative.
 - Child token usage is charged to the parent's goal as it accrues, after each
   provider response of the child. One durable charge per (goal, child turn)
   records what was debited, so the settle and restart repairs add only the
-  rest. The goal's remaining token budget bounds every child request, and a
+  rest. Children that finish together all get charged: a debit that keeps
+  losing to other writers locks the goal. A debit that fails never holds the
+  child's report; `pending_goal_charge_turn_id` keeps it for the next round's
+  start or the restart repair. The goal's remaining token budget bounds every child request, and a
   budget pause stops the goal's running children.
 
 ## Talking both ways
@@ -160,7 +163,8 @@ Parent and child exchange durable `ChatSubagentMessage` records
   state) runs another round in the same child conversation, which keeps its
   earlier work (`ChatSubagent.rounds`). A message that lands while the child
   writes its report starts the next round right after it, and that report
-  reaches the parent as a message. The operator's running-at-once limit
+  reaches the parent as a message. So does a finished round's report the
+  parent had not received when its message started the next round. The operator's running-at-once limit
   applies to a new round.
 - Every subagent turn gets `message_parent` and `read_parent_messages`, so it
   always routes tools. `message_parent` with `wait_for_reply` pauses the child
