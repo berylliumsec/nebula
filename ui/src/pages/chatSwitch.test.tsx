@@ -1,0 +1,359 @@
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { BrowserRouter } from "react-router-dom";
+import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { App } from "../App";
+import { DialogProvider } from "../components/DialogSystem";
+import { ThemeProvider } from "../state/ThemeContext";
+import { WorkspaceProvider } from "../state/WorkspaceContext";
+import { mockChatViewport } from "../test/chatViewport";
+
+// Work started in one chat (Alpha, s1) and finished after the operator opened
+// another (Beta, s2) must never land in the chat that is open by then.
+
+const entity = { created_at: "2026-07-12T10:00:00Z", updated_at: "2026-07-12T11:00:00Z", revision: 1 };
+const goalOf = (session: string, objective: string, status = "running") => ({
+  ...entity, id: `goal-${session}`, engagement_id: "e1", session_id: session, objective, completion_criteria: ["done"],
+  plan: [], status, current_step: 1, usage: {}, metadata: {}, skill_snapshots: [],
+});
+type Reply = (body: any, init?: RequestInit) => unknown;
+let replies: Record<string, Reply>;
+let goals: Record<string, ReturnType<typeof goalOf> | undefined>;
+let requests: { at: string; body: any }[];
+let secretRef: string | null;
+let backend: "provider" | "harness";
+let streams: Record<string, { signal: AbortSignal; send(event: unknown): void; fail(error: Error): void }>;
+
+const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
+const sent = (at: string) => requests.filter((item) => item.at === at);
+const chat = (id: string, title: string) => ({
+  ...entity, id, engagement_id: "e1", title, model: "m", backend,
+  ...(backend === "harness" ? { harness_profile_id: "h1", harness_session_id: `hs-${id}` } : { provider_profile_id: "p1" }),
+  metadata: { message_count: 1 },
+});
+const saved = (session: string, role = "user", content = `Saved in ${session}`, extra = {}) => ({
+  ...entity, id: `m-${session}`, engagement_id: "e1", session_id: session, sequence: 1, role, content, citations: [], usage: {}, ...extra,
+});
+
+/** Hold one route's answer until the test opens it. */
+function hold(at: string, reply: Reply) {
+  let open!: () => void;
+  const gate = new Promise<void>((resolve) => { open = resolve; });
+  replies[at] = async (body, init) => { await gate; return reply(body, init); };
+  return async () => {
+    expect(sent(at)).not.toHaveLength(0);
+    await act(async () => { open(); await new Promise((resolve) => setTimeout(resolve, 150)); });
+  };
+}
+
+function streamReply(body: any, init?: RequestInit) {
+  const session = body.session_id ?? "s3";
+  return new Response(new ReadableStream({
+    start(controller) {
+      let sequence = 0;
+      const send = (event: any) => controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ epoch: "e", sequence: ++sequence, turn_id: `turn-${session}`, ...event })}\n\n`));
+      const fail = (error: Error) => { try { controller.error(error); } catch { /* already closed */ } };
+      streams[session] = { signal: init!.signal!, send, fail };
+      init!.signal!.addEventListener("abort", () => fail(new DOMException("aborted", "AbortError")));
+      send({ type: "started", session_id: session, model: "m", ...(backend === "harness" ? { harness_turn_id: `ht-${session}`, harness_session_id: `hs-${session}` } : {}) });
+    },
+  }), { status: 200, headers: { "Content-Type": "text/event-stream" } });
+}
+
+beforeAll(async () => { await import("./SessionsPage"); }, 60_000);
+
+beforeEach(() => {
+  localStorage.clear();
+  sessionStorage.clear();
+  mockChatViewport();
+  replies = { "POST chat/completions": streamReply };
+  goals = {};
+  requests = [];
+  streams = {};
+  secretRef = null;
+  backend = "provider";
+  URL.createObjectURL = () => "blob:preview";
+  URL.revokeObjectURL = () => undefined;
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    const path = url.pathname.replace(/^.*\/api\/v1\//, "");
+    const at = `${init?.method ?? "GET"} ${path}`;
+    const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+    requests.push({ at, body });
+    if (replies[at]) {
+      const answer = await replies[at](body, init);
+      return answer instanceof Response ? answer : json(answer);
+    }
+    if (Number(url.searchParams.get("offset")) > 0) return json([]);
+    const chats = [chat("s1", "Chat Alpha"), chat("s2", "Chat Beta")];
+    if (path.endsWith("health")) return json({ status: "ok", version: "3.0.0", mode: "local", runner: "unavailable", human_pty: "unavailable" });
+    if (path === "engagements") return json([{ ...entity, id: "e1", name: "Project", description: "", status: "active", tags: [], metadata: {} }]);
+    if (path === "providers") return json([{ ...entity, id: "p1", name: "Local", provider_type: "vllm", endpoint: null, enabled: true, is_local: true, secret_ref: secretRef, model_allowlist: ["m"], capabilities: { streaming: true, vision: true, image_input: true }, privacy: { local_only: true, residency: [], permits_sensitive_data: false }, metadata: { default_model: "m" } }]);
+    if (path === "harnesses") return json(backend === "harness" ? [{ ...entity, id: "h1", name: "Harness", kind: "codex_app_server", connection_mode: "spawn", transport: "stdio", executable: "codex", auth_mode: "existing_session", enabled: true, default_model: "m", privacy: { local_only: true, permits_sensitive_data: true }, capabilities: { models: ["m"], checked_at: entity.updated_at, authentication_state: "verified", steering: true, interruption: true } }] : []);
+    if (path === "chat-sessions") return json(chats);
+    const listed = chats.find((item) => path === `chat-sessions/${item.id}`);
+    if (listed) return json(listed);
+    const messages = /^chat\/sessions\/(s\d)\/messages$/.exec(path);
+    if (messages) return json([saved(messages[1])]);
+    const goal = /^chat\/sessions\/(s\d)\/goal$/.exec(path);
+    if (goal) return goals[goal[1]] ? json(goals[goal[1]]) : json({ detail: "Goal not found" }, 404);
+    if (/^harness-sessions\/.*\/activity$/.test(path)) return json({ session_id: path.split("/")[1], session_status: "idle", busy: false, live: false, detail: "Ready", observed_at: entity.updated_at });
+    if (path.endsWith("/queue")) return json({ revision: 1, paused: false, items: [] });
+    if (path.endsWith("/pending-turn")) return json(null);
+    if (path.endsWith("/task-plans")) return json({ plans: [], directives: [] });
+    return json([]);
+  }));
+});
+
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+const openSession = () => new URLSearchParams(location.search).get("session");
+const settle = (ms = 150) => act(async () => { await new Promise((resolve) => setTimeout(resolve, ms)); });
+const composer = () => screen.getByRole("textbox", { name: "Message the analyst assistant" });
+const type = (text: string) => fireEvent.change(composer(), { target: { value: text } });
+const transcript = () => document.querySelector(".chat-scroll")?.textContent ?? "";
+
+async function open() {
+  window.history.replaceState({}, "", "/projects/e1/workbench?view=chat&session=s1");
+  render(<BrowserRouter><ThemeProvider><WorkspaceProvider><DialogProvider><App /></DialogProvider></WorkspaceProvider></ThemeProvider></BrowserRouter>);
+  await screen.findByText("Saved in s1", {}, { timeout: 8_000 });
+  await waitFor(() => expect(composer()).toBeEnabled());
+  const show = screen.queryByRole("button", { name: "Show conversations" });
+  if (show) fireEvent.click(show);
+  await settle();
+}
+
+async function pick(name: "Alpha" | "Beta") {
+  const id = name === "Alpha" ? "s1" : "s2";
+  const list = await screen.findByLabelText("Conversations");
+  fireEvent.click((await within(list).findByTitle(`Chat ${name}`)).closest("button")!);
+  await waitFor(() => expect(openSession()).toBe(id));
+  await screen.findByText(`Saved in ${id}`);
+  await settle();
+}
+
+async function say(text: string, session: string) {
+  type(text);
+  fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() => expect(streams[session]).toBeDefined());
+  await settle();
+}
+
+const imageReply = () => ({ artifact_id: "img-1", preview_artifact_id: "img-1p", media_type: "image/png", width: 1, height: 1 });
+const attach = () => fireEvent.change(screen.getByLabelText("Choose image attachments"), { target: { files: [new File(["x"], "alpha.png", { type: "image/png" })] } });
+
+it("keeps an unsent image with the chat it was attached in", async () => {
+  replies["POST chat/images"] = imageReply;
+  await open();
+  attach();
+  await screen.findByAltText("alpha.png");
+  await pick("Beta");
+  expect(screen.queryByAltText("alpha.png")).toBeNull();
+  await say("Hello Beta", "s2");
+  expect(JSON.stringify(sent("POST chat/completions")[0].body)).not.toContain("img-1");
+  await pick("Alpha");
+  expect(screen.getByAltText("alpha.png")).toBeInTheDocument();
+  await say("Hello Alpha", "s1");
+  expect(JSON.stringify(sent("POST chat/completions")[1].body)).toContain("img-1");
+  expect(screen.queryByRole("list", { name: "Image attachments" })).toBeNull();
+}, 30_000);
+
+it("attaches an image that finishes uploading after a switch to its own chat, without holding the open one", async () => {
+  const finish = hold("POST chat/images", imageReply);
+  await open();
+  attach();
+  await waitFor(() => expect(sent("POST chat/images")).toHaveLength(1));
+  await pick("Beta");
+  type("Hello Beta");
+  expect(screen.getByRole("button", { name: "Send message" })).toBeEnabled();
+  await finish();
+  expect(screen.queryByAltText("alpha.png")).toBeNull();
+  await pick("Alpha");
+  expect(screen.getByAltText("alpha.png")).toBeInTheDocument();
+}, 30_000);
+
+it("a slow Stop leaves the chat opened meanwhile streaming", async () => {
+  await open();
+  await say("Question for Alpha", "s1");
+  const finish = hold("POST chat/turns/turn-s1/cancel", () => ({ ...entity, id: "turn-s1", session_id: "s1", engagement_id: "e1", status: "cancelled" }));
+  fireEvent.click(screen.getByRole("button", { name: "Stop response" }));
+  await pick("Beta");
+  await say("Question for Beta", "s2");
+  await finish();
+  expect(sent("POST chat/turns/turn-s1/cancel")).toHaveLength(1);
+  expect(streams.s2.signal.aborted).toBe(false);
+  expect(screen.getByRole("button", { name: "Stop response" })).toBeInTheDocument();
+}, 30_000);
+
+it("a slow harness Stop neither ends the open chat's response nor reopens its own chat", async () => {
+  backend = "harness";
+  await open();
+  await say("Question for Alpha", "s1");
+  const finish = hold("POST harness-turns/ht-s1/stop", () => ({}));
+  fireEvent.click(screen.getByRole("button", { name: "Stop response" }));
+  await waitFor(() => expect(sent("POST harness-turns/ht-s1/stop")).toHaveLength(1));
+  await pick("Beta");
+  await say("Question for Beta", "s2");
+  const reads = sent("GET chat/sessions/s1/messages").length;
+  await finish();
+  expect(streams.s2.signal.aborted).toBe(false);
+  expect(sent("GET chat/sessions/s1/messages")).toHaveLength(reads);
+  expect(openSession()).toBe("s2");
+}, 30_000);
+
+it("a slow goal Pause does not show its goal in the chat opened meanwhile", async () => {
+  goals.s1 = goalOf("s1", "Alpha objective");
+  await open();
+  const finish = hold("POST chat/sessions/s1/goal/actions", () => ({ ...goals.s1, status: "paused", revision: 2 }));
+  fireEvent.click(await screen.findByRole("button", { name: "Pause" }));
+  await pick("Beta");
+  await finish();
+  expect(screen.queryAllByText("Alpha objective")).toHaveLength(0);
+}, 30_000);
+
+it("a slow goal Resume does not reopen its chat", async () => {
+  goals.s1 = goalOf("s1", "Alpha objective", "paused");
+  await open();
+  const finish = hold("POST chat/sessions/s1/goal/actions", () => ({ ...goals.s1, status: "running", revision: 2 }));
+  fireEvent.click(await screen.findByRole("button", { name: "Resume" }));
+  await pick("Beta");
+  const reads = sent("GET chat/sessions/s1/messages").length;
+  await finish();
+  expect(openSession()).toBe("s2");
+  expect(sent("GET chat/sessions/s1/messages")).toHaveLength(reads);
+}, 30_000);
+
+it("leaving a goal's streaming turn does not carry its goal into the next chat", async () => {
+  goals.s1 = goalOf("s1", "Alpha objective");
+  await open();
+  await screen.findAllByText("Alpha objective");
+  await say("Work on it", "s1");
+  // Any read of Alpha's goal from here on answers after Beta's own.
+  replies["GET chat/sessions/s1/goal"] = async () => { await new Promise((resolve) => setTimeout(resolve, 400)); return goals.s1; };
+  await pick("Beta");
+  await settle(600);
+  expect(screen.queryAllByText("Alpha objective")).toHaveLength(0);
+}, 30_000);
+
+it("a slow goal clone does not leave the chat opened meanwhile", async () => {
+  goals.s1 = goalOf("s1", "Alpha objective");
+  await open();
+  const finish = hold("POST chat/goal-conversations", () => ({ session: chat("s3", "Clone"), goal: goalOf("s3", "Cloned objective", "draft") }));
+  replies["POST chat/sessions/s3/goal/actions"] = () => goalOf("s3", "Cloned objective");
+  fireEvent.click(await screen.findByRole("button", { name: "Clone goal" }));
+  fireEvent.click(screen.getByRole("button", { name: "Start in new chat" }));
+  await waitFor(() => expect(sent("POST chat/goal-conversations")).toHaveLength(1));
+  await pick("Beta");
+  await finish();
+  await waitFor(() => expect(sent("POST chat/sessions/s3/goal/actions")).toHaveLength(1));
+  await settle(300);
+  expect(openSession()).toBe("s2");
+  expect(screen.queryAllByText("Cloned objective")).toHaveLength(0);
+}, 30_000);
+
+it("a message still being checked when another chat opens is kept unsent in its own chat", async () => {
+  secretRef = "vault:key";
+  const status = { available: true, state: "available", persistence: "vault" };
+  await open();
+  const finish = hold("GET credentials/vault%3Akey/status", () => status);
+  type("Meant for Alpha");
+  fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() => expect(sent("GET credentials/vault%3Akey/status")).toHaveLength(1));
+  await pick("Beta");
+  type("Beta draft");
+  await finish();
+  expect(transcript()).not.toContain("Meant for Alpha");
+  expect(composer()).toHaveValue("Beta draft");
+  expect(sent("POST chat/completions")).toHaveLength(0);
+  expect(screen.getByText(/Not sent: another chat was opened first/)).toBeInTheDocument();
+  await pick("Alpha");
+  expect(composer()).toHaveValue("Meant for Alpha");
+}, 30_000);
+
+it("a failed response's history read does not replace the chat opened meanwhile", async () => {
+  await open();
+  await say("Question for Alpha", "s1");
+  const finish = hold("GET chat/sessions/s1/messages", () => [saved("s1")]);
+  const reads = sent("GET chat/sessions/s1/messages").length;
+  streams.s1.send({ type: "error", detail: "Provider failed", code: "provider_failed" });
+  await waitFor(() => expect(sent("GET chat/sessions/s1/messages").length).toBeGreaterThan(reads));
+  await pick("Beta");
+  await finish();
+  expect(openSession()).toBe("s2");
+  expect(transcript()).toContain("Saved in s2");
+}, 30_000);
+
+it("slow harness guidance does not clear the draft of the chat opened meanwhile", async () => {
+  backend = "harness";
+  await open();
+  await say("Question for Alpha", "s1");
+  const finish = hold("POST harness-turns/ht-s1/steer", () => ({}));
+  type("Guidance");
+  fireEvent.submit(composer().closest("form")!);
+  await waitFor(() => expect(sent("POST harness-turns/ht-s1/steer")).toHaveLength(1));
+  await pick("Beta");
+  type("Beta draft");
+  await finish();
+  expect(composer()).toHaveValue("Beta draft");
+}, 30_000);
+
+it("a slow message edit does not replace the transcript of the chat opened meanwhile", async () => {
+  await open();
+  const finish = hold("POST chat/sessions/s1/rewind", () => ({ session: chat("s1", "Chat Alpha"), messages: [], replaced: [saved("s1")] }));
+  fireEvent.click(screen.getByRole("button", { name: "Edit message" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "Edit message" }), { target: { value: "Reworded for Alpha" } });
+  fireEvent.submit(screen.getByRole("textbox", { name: "Edit message" }).closest("form")!);
+  await waitFor(() => expect(sent("POST chat/sessions/s1/rewind")).toHaveLength(1));
+  await pick("Beta");
+  await finish();
+  expect(transcript()).toContain("Saved in s2");
+  expect(transcript()).not.toContain("Reworded for Alpha");
+  expect(sent("POST chat/completions")).toHaveLength(0);
+  await pick("Alpha");
+  expect(composer()).toHaveValue("Reworded for Alpha");
+}, 30_000);
+
+it("a slow fork does not leave the chat opened meanwhile", async () => {
+  await open();
+  const finish = hold("POST chat/sessions/s1/fork", () => ({ ...chat("s3", "Fork of Alpha"), parent_session_id: "s1" }));
+  fireEvent.click(screen.getByRole("button", { name: /fork|branch/i }));
+  await waitFor(() => expect(sent("POST chat/sessions/s1/fork")).toHaveLength(1));
+  await pick("Beta");
+  await finish();
+  expect(openSession()).toBe("s2");
+}, 30_000);
+
+it("a slow harness retry does not reopen its chat", async () => {
+  backend = "harness";
+  await open();
+  await say("Question for Alpha", "s1");
+  // The failed turn stays on screen while its saved history cannot be read.
+  replies["GET chat/sessions/s1/messages"] = () => json({ detail: "Unavailable" }, 500);
+  streams.s1.send({ type: "error", detail: "Harness failed", code: "harness_failed" });
+  const retry = await screen.findByRole("button", { name: "Retry as linked turn" });
+  const finish = hold("POST harness-turns/ht-s1/retry", () => ({}));
+  fireEvent.click(retry);
+  fireEvent.click(await screen.findByRole("button", { name: "Start retry" }));
+  await waitFor(() => expect(sent("POST harness-turns/ht-s1/retry")).toHaveLength(1));
+  await pick("Beta");
+  await finish();
+  expect(openSession()).toBe("s2");
+}, 30_000);
+
+it("a slow Always allow on this host still approves the command but does not take over the open chat", async () => {
+  const approval = { ...entity, id: "a1", engagement_id: "e1", status: "pending", exact_request: { tool_name: "ssh.lab.run_command", arguments: { command: "id" } }, expected_effects: [] };
+  replies["GET chat/sessions/s1/pending-turn"] = () => ({ ...entity, id: "turn-s1", session_id: "s1", status: "waiting_approval", approval_id: "a1", tool_call_ids: ["c1"] });
+  replies["GET chat/sessions/s1/state"] = () => ({ schema: "nebula.session-state/v1", session_id: "s1", revision: 1, turn_id: "turn-s1", harness_turn_id: null, execution: "waiting_approval", busy: true, detail: "", connection: "connected", actions: [], decisions: [], pending: [{ id: "a1", kind: "approval", status: "pending", turn_id: "turn-s1" }] });
+  replies["GET approvals/a1"] = () => approval;
+  replies["POST approvals/a1/decision"] = () => ({ ...approval, status: "approved" });
+  replies["POST chat/turns/turn-s1/resume"] = (_body, init) => streamReply({ session_id: "s1" }, init);
+  await open();
+  const finish = hold(`PUT ssh-environments/lab`, () => ({ ...entity, alias: "lab" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Always allow on this host" }));
+  await waitFor(() => expect(sent("PUT ssh-environments/lab")).toHaveLength(1));
+  await pick("Beta");
+  await finish();
+  await waitFor(() => expect(sent("POST approvals/a1/decision")).toHaveLength(1));
+  await settle(300);
+  type("Hello Beta");
+  expect(screen.getByRole("button", { name: "Send message" })).toBeEnabled();
+}, 30_000);

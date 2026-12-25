@@ -25,6 +25,7 @@ import { ResolvedApprovalNotice } from "../components/ResolvedApprovalNotice";
 import { isPendingRequest, pendingApprovalId, useSessionState } from "./useSessionState";
 import { RefreshCw } from "lucide-react";
 import { ChatEvidence } from "../components/ChatEvidence";
+import { useChatImageDrafts } from "./useChatImageDrafts";
 import { useChatQueue, type QueueItem } from "./useChatQueue";
 import { newEditorBufferId, useAdoptWorkbenchEditorSession } from "../state/WorkbenchEditorContext";
 import { readStorage, writeStorage } from "../state/browserStorage";
@@ -156,7 +157,6 @@ import type {
   ChatGoal,
   ChatTaskPlan,
   ChatPlanDirective,
-  ChatContentBlock,
   ChatSessionActivity,
   ChatSubagentView,
   ChatSessionSummary,
@@ -535,12 +535,6 @@ async function listWorkbenchConversationPage(api: ApiClient, projectId: string, 
 interface ConversationMessage extends ReconciledConversationMessage {
   /** The order thinking and progress text streamed in, for a live provider turn. */
   liveWork?: LiveWorkSegment[];
-}
-
-interface PendingChatImage {
-  block: ChatContentBlock;
-  previewUrl: string;
-  filename: string;
 }
 
 function AssistantLedgerEntryDetails({ entry }: { entry: ActivityLedgerEntry }) {
@@ -1525,6 +1519,10 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
   const [sessionId, setSessionId] = useState("");
   const activeSessionIdRef = useRef(sessionId);
   activeSessionIdRef.current = sessionId;
+  // Whether the chat this render shows is still the one open. An operation
+  // that awaited asks this before it touches the transcript, composer or URL,
+  // which may show another chat by then.
+  const chatIsOpen = () => activeEngagementIdRef.current === engagement?.id && activeSessionIdRef.current === sessionId;
   // A deep link can render the composer before its Core session is selected.
   // Keep it unavailable until the URL and active draft owner agree.
   const requestedSessionPending = Boolean(requestedSessionId && requestedSessionId !== sessionId);
@@ -1781,8 +1779,6 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
   const [contextStatusLoading, setContextStatusLoading] = useState(false);
   const [contextRefreshKey, setContextRefreshKey] = useState(0);
   const [messageActionStatus, setMessageActionStatus] = useState<string>();
-  const [pendingImages, setPendingImages] = useState<PendingChatImage[]>([]);
-  const [uploadingImage, setUploadingImage] = useState(false);
   const [sending, setSending] = useState(false);
   const subagentState = useChatSubagents(api, sessionId, {
     enabled: Boolean(sessionId) && !historyRequestPending,
@@ -1940,11 +1936,12 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     if (!api || !sessionId) return undefined;
     try {
       const goal = await api.getChatGoal(sessionId, signal);
+      if (activeSessionIdRef.current !== sessionId) return undefined;
       setProviderGoal((current) => sameJson(current, goal) ? current : goal);
       setProviderGoalError(undefined);
       return goal;
     } catch (caught) {
-      if (signal?.aborted) return undefined; // diagnostic-expected: superseded by a newer session load
+      if (signal?.aborted || activeSessionIdRef.current !== sessionId) return undefined; // diagnostic-expected: superseded by a newer session load
       if (caught instanceof ApiError && caught.status === 404) {
         setProviderGoal(undefined); // diagnostic-expected: this conversation has no goal yet
         return undefined;
@@ -2130,6 +2127,9 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
   const activeFollowUpStorageKey = engagement
     ? chatFollowUpStorageKey(engagement.id, sessionId || undefined, storageScope?.key)
     : "";
+  const imageDrafts = useChatImageDrafts(activeDraftStorageKey);
+  const pendingImages = imageDrafts.images;
+  const uploadingImage = imageDrafts.uploading;
   useEffect(() => {
     if (!activeDraftStorageKey || draftStorageKeyRef.current !== activeDraftStorageKey) return;
     draftStore.write(activeDraftStorageKey, draft);
@@ -2142,11 +2142,13 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     let nextDraft = activeDraftStorageKey ? draftStore.read(activeDraftStorageKey) : "";
     let carried = false;
     if (previousKey && previousKey !== activeDraftStorageKey) {
-      carried = Boolean(draft) && draftFollowsKeyChange(previous, next, {
+      const sameChat = draftFollowsKeyChange(previous, next, {
         lastPersistentScope: lastPersistentDraftScopeRef.current,
         namedSessionId: draftNamedSessionRef.current,
         abandonedSessionId: draftAbandonedSessionRef.current,
       });
+      if (sameChat) imageDrafts.move(previousKey, activeDraftStorageKey);
+      carried = Boolean(draft) && sameChat;
       if (carried) {
         // The same conversation was re-keyed while it loaded: the text being
         // typed stays in the composer and is saved under the new key. A new
@@ -3311,8 +3313,9 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
 
   const createGoalConversation = async (draft: ProviderGoalDraft): Promise<ChatGoal> => {
     const created = await startGoalConversation(draft);
-    setProviderGoal(created.goal);
-    await refreshSessions(created.session.id);
+    const open = chatIsOpen();
+    if (open) setProviderGoal(created.goal);
+    await refreshSessions(open ? created.session.id : undefined);
     return created.goal;
   };
 
@@ -3330,9 +3333,11 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       startError = error;
       void logCaughtDiagnostic("interface.sessions_page.goal_clone_start_failed", "A cloned goal was saved in a new chat but could not start.", error, "sessions_page");
     }
-    await refreshSessions(created.session.id);
-    setProviderGoal(goal);
-    if (startError) setChatError(`The goal was copied to this new chat but did not start: ${startError instanceof Error ? startError.message : "try Start again"}.`);
+    // The new chat opens only from the chat it was cloned in; otherwise it waits in the list.
+    const open = chatIsOpen();
+    if (open) setProviderGoal(goal);
+    await refreshSessions(open ? created.session.id : undefined);
+    if (startError) setChatError(`The goal was copied to ${open ? "this" : "a"} new chat but did not start: ${startError instanceof Error ? startError.message : "try Start again"}.`);
   };
 
   // Core answers 304 while the project's activity is unchanged, and the page
@@ -3497,6 +3502,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       chatImagePreviews.delete(session.id);
       if (engagement) {
         draftStore.clear(chatDraftStorageKey(engagement.id, session.id, storageScope?.key));
+        imageDrafts.discard(chatDraftStorageKey(engagement.id, session.id, storageScope?.key));
         clearChatFollowUps(scopedChatStorage, chatFollowUpStorageKey(engagement.id, session.id, storageScope?.key));
       }
       setSessions((current) => current.filter((item) => item.id !== session.id));
@@ -3545,6 +3551,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     if (engagement) {
       for (const deletedId of deletedIds) {
         draftStore.clear(chatDraftStorageKey(engagement.id, deletedId, storageScope?.key));
+        imageDrafts.discard(chatDraftStorageKey(engagement.id, deletedId, storageScope?.key));
         clearChatFollowUps(scopedChatStorage, chatFollowUpStorageKey(engagement.id, deletedId, storageScope?.key));
       }
     }
@@ -3738,6 +3745,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
           chatPreviews.delete(id);
           chatImagePreviews.delete(id);
           draftStore.clear(chatDraftStorageKey(projectId, id, storageScope?.key));
+          imageDrafts.discard(chatDraftStorageKey(projectId, id, storageScope?.key));
           clearChatFollowUps(scopedChatStorage, chatFollowUpStorageKey(projectId, id, storageScope?.key));
         }
         if (sessionId && result.succeededIds.includes(sessionId)) {
@@ -4791,10 +4799,11 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     try {
       const fork = await api.forkChatSession(sessionId, message.id);
       setSessions((current) => [fork, ...current.filter((item) => item.id !== fork.id)]);
-      await selectSession(fork.id);
+      if (chatIsOpen()) await selectSession(fork.id);
+      else setMessageActionStatus("The fork is saved in Conversations.");
     } catch (error) {
       void logCaughtDiagnostic("interface.sessions_page.fork", "Conversation fork failed.", error, "sessions_page");
-      setChatError(error instanceof Error ? error.message : "Could not fork the conversation.");
+      if (chatIsOpen()) setChatError(error instanceof Error ? error.message : "Could not fork the conversation.");
     }
   };
 
@@ -4952,6 +4961,14 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     composerRef.current?.focus();
   };
 
+  // The operator opened another chat before this one's message was sent. The
+  // composer's own text is already saved with its chat; an edited message's
+  // text joins it there when that composer is empty.
+  const keepUnsentText = (edited?: string) => {
+    if (edited && activeDraftStorageKey && !draftStore.read(activeDraftStorageKey).trim()) draftStore.write(activeDraftStorageKey, edited);
+    setMessageActionStatus("Not sent: another chat was opened first. The message is kept in its own chat.");
+  };
+
   // Editing rewinds this conversation instead of branching: Core retracts the
   // edited message and everything it produced, then the edited wording is sent
   // as the next message of the same conversation.
@@ -4967,7 +4984,15 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       rewound = await api.rewindChatSession(sessionId, editing.messageId);
     } catch (error) {
       void logCaughtDiagnostic("interface.assistant_chat.edit_rewind_failed", "The edited message could not replace the saved conversation.", error, "assistant_chat");
-      setMessageEdit({...editing, busy: false, error: error instanceof Error ? error.message : "Could not replace this message. The conversation is unchanged."});
+      setMessageEdit((current) => current && current.messageId !== editing.messageId ? current : {...editing, busy: false, error: error instanceof Error ? error.message : "Could not replace this message. The conversation is unchanged."});
+      return;
+    }
+    if (!chatIsOpen()) {
+      // The rewind is saved, and nothing was sent after it: the new wording
+      // waits in its own chat's composer.
+      setSessions((current) => current.map((item) => item.id === rewound.session.id ? rewound.session : item));
+      setMessageEdit((current) => current?.messageId === editing.messageId ? undefined : current);
+      keepUnsentText(text);
       return;
     }
     setMessages(rewound.messages.map(persistedMessage));
@@ -5632,7 +5657,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       setChatError("A message can contain up to four images. Remove one before adding another.");
       return;
     }
-    setUploadingImage(true);
+    const upload = imageDrafts.beginUpload(activeDraftStorageKey);
     setChatError(undefined);
     try {
       const acceptedFiles = files.slice(0, remaining);
@@ -5669,15 +5694,14 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
           },
         };
       }));
-      setPendingImages((current) => [...current, ...uploaded]);
-      if (files.length > acceptedFiles.length) {
+      imageDrafts.finishUpload(upload, uploaded);
+      if (files.length > acceptedFiles.length && chatIsOpen()) {
         setChatError(`Attached ${acceptedFiles.length} image${acceptedFiles.length === 1 ? "" : "s"}; a message can contain up to four.`);
       }
     } catch (error) {
       logCaughtDiagnostic("interface.chat.image_upload_failed", "A chat image could not be attached.", error, "chat-media");
-      setChatError(error instanceof Error ? error.message : "The image could not be attached.");
-    } finally {
-      setUploadingImage(false);
+      imageDrafts.finishUpload(upload);
+      if (chatIsOpen()) setChatError(error instanceof Error ? error.message : "The image could not be attached.");
     }
   };
 
@@ -5702,11 +5726,10 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
   };
 
   const removePendingImage = (index: number) => {
-    setPendingImages((current) => {
-      const target = current[index];
-      if (target) URL.revokeObjectURL(target.previewUrl);
-      return current.filter((_, currentIndex) => currentIndex !== index);
-    });
+    const target = pendingImages[index];
+    if (!target) return;
+    URL.revokeObjectURL(target.previewUrl);
+    imageDrafts.update(activeDraftStorageKey, (current) => current.filter((image) => image !== target));
   };
 
   const selectHarnessSkill = (skill: HarnessSkillSummary) => {
@@ -5779,11 +5802,20 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
         : item));
     };
 
+    // Nothing reached Core and another chat is open now. A queued write names
+    // its own chat, so it goes on; anything else would land in the open one.
+    const leftBeforeSend = () => {
+      if (queueOptions || chatIsOpen()) return false;
+      keepUnsentText(resent?.text);
+      return true;
+    };
+
     // Nothing reached Core. Say so in place and keep the operator's words
     // where they can send them again: the composer, or the queued entry. An
     // edited message's conversation is already rewound, so its text returns
     // to an empty composer.
     const refuseBeforeSend = (detail: string) => {
+      if (leftBeforeSend()) return;
       if (queuedFollowUp) {
         setChatError(detail);
         failQueuedFollowUp(detail);
@@ -5868,11 +5900,14 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
         : undefined;
     } catch (attachmentError) {
       void logCaughtDiagnostic("interface.sessions_page.caught_failure_12", "A handled interface operation failed.", attachmentError, "sessions_page");
+      if (leftBeforeSend()) return;
       const detail = attachmentError instanceof Error ? attachmentError.message : "Could not attach the selected text.";
       setChatError(detail);
       failQueuedFollowUp(detail);
       return;
     }
+
+    if (leftBeforeSend()) return;
 
     // Core returns an archived conversation to the active list when the operator writes to it.
     if (sessionId) setSessions((current) => current.map((item) => item.id === sessionId && item.archivedAt ? { ...item, archivedAt: undefined } : item));
@@ -5978,6 +6013,10 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       if (!sessionId) { setChatError("Send the first message to save this conversation before queueing follow-ups."); return; }
       const accepted = await coreQueue.enqueue(chatRequest, queueOptions);
       if (!accepted) return;
+      if (!queuedFollowUp) {
+        pendingImages.forEach(image => URL.revokeObjectURL(image.previewUrl));
+        imageDrafts.update(activeDraftStorageKey, current => current.filter(image => !pendingImages.includes(image)));
+      }
       if (activeSessionIdRef.current !== sessionId) {
         // Another chat is open now: keep its composer, and drop only the queued text from this one's saved draft.
         if (!queuedFollowUp && activeDraftStorageKey && draftStore.read(activeDraftStorageKey).trim() === content) draftStore.clear(activeDraftStorageKey);
@@ -5985,8 +6024,6 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       }
       if (!queuedFollowUp) {
         setDraft(current => current.trim() === content ? "" : current);
-        pendingImages.forEach(image => URL.revokeObjectURL(image.previewUrl));
-        setPendingImages([]);
         clearSubmittedContext();
       }
       setMessageActionStatus("Saved in Core. Queued work continues after all browser tabs close.");
@@ -6003,7 +6040,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     if (composerSend) {
       if (activeDraftStorageKey) draftStore.clear(activeDraftStorageKey);
       setDraft("");
-      setPendingImages([]);
+      imageDrafts.update(activeDraftStorageKey, () => []);
       clearSubmittedContext();
     }
     setChatError(undefined);
@@ -6070,6 +6107,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
           const recovered = await recoverHarnessHistory(
             recent.active.map(persistedMessage), turnId => api.getHarnessTurn(turnId),
           );
+          if (detachedStreamsRef.current.has(controller)) return;
           setHistoryBeforeId(recent.beforeId);
           setHasOlderHistory(recent.hasOlder);
           setReplacedMessages(recent.replaced);
@@ -6100,7 +6138,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
             if (activeDraftStorageKey) draftStore.write(activeDraftStorageKey, submittedDraft);
             return submittedDraft;
           });
-          if (submittedImages.length) setPendingImages((current) => current.length ? current : submittedImages);
+          if (submittedImages.length) imageDrafts.update(activeDraftStorageKey, (current) => current.length ? current : submittedImages);
           // A skill whose files needed the consent stays selected with its words.
           if (chatRequest.skill || chatRequest.harnessSkill) setHarnessSkillPath(harnessSkillPath);
         }
@@ -6144,9 +6182,12 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       if (returnedSessionId && !cancelled) {
         try {
           const recent = await readRecentChatHistory(api, returnedSessionId);
+          // Another chat opened during this read owns the transcript now.
+          if (detachedStreamsRef.current.has(controller)) return;
           const authoritative = recent.active;
           if (authoritative.length) {
             const recovered = await recoverHarnessHistory(authoritative.map(persistedMessage), turnId => api.getHarnessTurn(turnId));
+            if (detachedStreamsRef.current.has(controller)) return;
             setHistoryBeforeId(recent.beforeId);
             setHasOlderHistory(recent.hasOlder);
             setReplacedMessages(recent.replaced);
@@ -6159,6 +6200,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
           await refreshSessions(returnedSessionId);
         } catch (caughtError) {
           void logCaughtDiagnostic("interface.sessions_page.caught_failure_14", "A handled interface operation failed.", caughtError, "sessions_page");
+          if (detachedStreamsRef.current.has(controller)) return;
           // Keep the visible safe error when Core history cannot be refreshed.
           setSessionId(initialSessionId ?? "");
         }
@@ -6180,7 +6222,10 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
         setChatReconnecting(false);
         setSending(false);
       }
-      if (chatRequest.goalId && !requestCompleted) {
+      if (chatRequest.goalId && detachedStreamsRef.current.has(controller)) {
+        // The chat opened instead reads its own goal and counts its own stream.
+        liveGoalStreamBytesRef.current = 0;
+      } else if (chatRequest.goalId && !requestCompleted) {
         void readProviderGoal().finally(() => {
           liveGoalStreamBytesRef.current = 0;
           setLiveGoalTokenEstimate(0);
@@ -6193,18 +6238,20 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
 
   const alwaysAllowSshHost = async (alias: string) => {
     if (!api || approvalDecisionBusy) return;
+    const selectionGeneration = sessionSelectionGenerationRef.current;
     try {
       await api.saveSshEnvironment(alias, { commandApproval: "allow" });
     } catch (saveError) {
       void logCaughtDiagnostic("interface.sessions.ssh_always_allow_failed", "A handled interface operation failed.", saveError, "sessions");
-      setChatError(saveError instanceof Error ? saveError.message : "Could not update the host's approval setting.");
+      if (chatIsOpen()) setChatError(saveError instanceof Error ? saveError.message : "Could not update the host's approval setting.");
       return;
     }
-    await decideInlineApproval("approve");
+    await decideInlineApproval("approve", selectionGeneration);
   };
-  const decideInlineApproval = async (decision: "approve" | "edit" | "reject" | "stop") => {
+  // The decision always reaches Core; the page follows it only while the
+  // selection it was made in is still the open one.
+  const decideInlineApproval = async (decision: "approve" | "edit" | "reject" | "stop", selectionGeneration = sessionSelectionGenerationRef.current) => {
     if (!pendingResponse || !api || approvalDecisionBusy) return;
-    const selectionGeneration = sessionSelectionGenerationRef.current;
     const selectionIsCurrent = () => sessionSelectionGenerationRef.current === selectionGeneration;
     const approvalId = typeof pendingResponse.approval.id === "string"
       ? pendingResponse.approval.id
@@ -6213,7 +6260,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       setChatError("The pending approval is missing its durable ID.");
       return;
     }
-    setApprovalDecisionBusy(true);
+    if (selectionIsCurrent()) setApprovalDecisionBusy(true);
     let resumeViewer: ReturnType<typeof beginGuardedStream> | undefined;
     try {
       let editedArguments: Record<string, unknown> | undefined;
@@ -6504,7 +6551,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
           await api.stopHarnessTurn(turnId);
         } catch (error) {
           void logCaughtDiagnostic("interface.sessions_page.harness_stop", "Could not stop harness turn.", error, "sessions_page");
-          setChatError(error instanceof Error ? error.message : "Could not stop the harness turn.");
+          if (chatIsOpen()) setChatError(error instanceof Error ? error.message : "Could not stop the harness turn.");
           return false;
         }
       }
@@ -6516,12 +6563,17 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
           await api.cancelChatTurn(turnId);
         } catch (error) {
           void logCaughtDiagnostic("interface.sessions_page.provider_stop", "Could not stop provider turn.", error, "sessions_page");
-          setChatError(error instanceof Error ? error.message : "Could not stop the provider turn.");
+          if (chatIsOpen()) setChatError(error instanceof Error ? error.message : "Could not stop the provider turn.");
           return false;
         }
         // The page settles a live turn itself; its outcome needs no reload.
         if (!stoppedRecovery) finishedProviderTurnsRef.current.add(turnId);
       }
+    }
+    // The stop is saved in Core. Everything below settles the open chat, whose
+    // stream, turn and goal are another conversation's once the operator left.
+    if (!chatIsOpen()) return true;
+    if (runtimeKind === "provider" && api) {
       setInterruptedRecovery(undefined);
       setWaitingCallback(undefined);
     }
@@ -6539,9 +6591,10 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     } else if (api && reloadSessionId) {
       if (stoppedRecovery) await selectSession(reloadSessionId, false, true);
       try {
-        setProviderGoal(await api.getChatGoal(reloadSessionId));
+        const goal = await api.getChatGoal(reloadSessionId);
+        if (chatIsOpen()) setProviderGoal(goal);
       } catch (error) {
-        if (!(error instanceof ApiError && error.status === 404)) {
+        if (chatIsOpen() && !(error instanceof ApiError && error.status === 404)) {
           void logCaughtDiagnostic("interface.sessions.goal_stop_refresh_failed", "The paused goal could not be refreshed after stopping its response.", error, "goal");
           setProviderGoalError(error instanceof Error ? error.message : "Goal status could not be refreshed.");
         }
@@ -6584,11 +6637,11 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     try {
       await api.steerHarnessTurn(turnId, text);
       if (activeDraftStorageKey) draftStore.clear(activeDraftStorageKey);
-      setDraft("");
+      if (chatIsOpen()) setDraft("");
       setMessageActionStatus("Guidance sent to the active harness turn.");
     } catch (error) {
       void logCaughtDiagnostic("interface.sessions_page.harness_steer", "The active harness turn could not be steered.", error, "sessions_page");
-      setChatError(error instanceof Error ? error.message : "Could not steer the harness turn.");
+      if (chatIsOpen()) setChatError(error instanceof Error ? error.message : "Could not steer the harness turn.");
     } finally {
       setHarnessControlBusy(false);
     }
@@ -6605,11 +6658,12 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     setHarnessControlBusy(true);
     try {
       await api.retryHarnessTurn(message.harnessTurnId);
+      if (!chatIsOpen()) return;
       setHarnessProgress({ phase: "queued", detail: "Linked retry queued.", turnId: message.harnessTurnId });
       if (sessionId) await selectSession(sessionId);
     } catch (error) {
       void logCaughtDiagnostic("interface.sessions_page.harness_retry", "The harness turn could not be retried.", error, "sessions_page");
-      setChatError(error instanceof Error ? error.message : "Could not retry the harness turn.");
+      if (chatIsOpen()) setChatError(error instanceof Error ? error.message : "Could not retry the harness turn.");
     } finally {
       setHarnessControlBusy(false);
     }
@@ -6972,8 +7026,9 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     liveTokenEstimate={liveGoalTokenEstimate}
     tokenBudgetAvailable={runtimeKind === "provider" || selectedHarness?.capabilities?.detailedUsage === true}
     settingsBusy={assistantSettingsBusy} showFullGoal={studioGoalOpen}
-    onCreate={createGoalConversation} onClone={cloneGoalToConversation} onChange={setProviderGoal}
-    onWorkDispatched={async () => { if (sessionId) await selectSession(sessionId, false); }} />;
+    onCreate={createGoalConversation} onClone={cloneGoalToConversation}
+    onChange={(goal) => { if (goal.sessionId === activeSessionIdRef.current) setProviderGoal(goal); }}
+    onWorkDispatched={async () => { if (sessionId && chatIsOpen()) await selectSession(sessionId, false); }} />;
   const conversationActions = (
         <div className="session-toolbar-actions" role="toolbar" aria-label="Conversation actions">
           {view === "chat" && conversationOpen && transcriptSearchAction}
