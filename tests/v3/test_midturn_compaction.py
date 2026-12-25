@@ -412,8 +412,8 @@ async def test_a_rejection_clearing_cannot_fix_compacts_the_conversation(tmp_pat
 
 
 async def test_a_rejection_after_clearing_compacts_the_conversation_once_more(tmp_path):
-    """The retry with older results cleared was refused too: the conversation
-    is compacted for one more retry; a third refusal would fail the turn."""
+    """The retry with its new result cut was refused too: the conversation is
+    compacted for one more retry; a third refusal would fail the turn."""
 
     # Results that leave the turn room below its target, so the conversation
     # is still whole when the provider refuses.
@@ -428,7 +428,9 @@ async def test_a_rejection_after_clearing_compacts_the_conversation_once_more(tm
     first, second = provider.rejected
     assert "context_length_recovery" not in first.metadata
     assert second.metadata["context_length_recovery"] == "cleared_tool_results"
-    assert second.tool_results[-1].output["output_cleared"] is True
+    # The model has not seen this result: it is cut, never cleared.
+    assert second.tool_results[-1].output["output_truncated"] is True
+    assert second.tool_results[-1].output["content"]
     retry = _recovered(provider, "compacted_conversation")
     assert _compacted(retry)
     assert [r.call_id for r in retry.tool_results] == [

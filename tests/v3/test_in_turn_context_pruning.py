@@ -537,6 +537,118 @@ async def test_cleared_results_stay_cleared_so_the_prefix_changes_once_per_cross
     assert 1 <= changes <= len(routing) // 4
 
 
+class BatchProvider(LongTurnProvider):
+    """Issues ``calls`` calls in its first response, then ``singles`` more."""
+
+    def __init__(self, calls: int, singles: int = 0) -> None:
+        super().__init__(calls)
+        self.singles = singles
+
+    async def complete(self, request: ModelRequest):
+        if (
+            self.issued
+            or request.metadata.get("operation")
+            or request.tool_choice == ToolChoice.NONE
+        ):
+            return await super().complete(request)
+        self.requests.append(request)
+        self.issued, self.calls = self.calls, self.calls + self.singles
+        return _response(
+            calls=[
+                ToolCall(
+                    id=f"call-{index}",
+                    name="safe_read",
+                    arguments={"value": str(index)},
+                )
+                for index in range(1, self.issued + 1)
+            ]
+        )
+
+
+async def test_a_batch_of_results_is_sent_whole_before_any_is_cleared(tmp_path):
+    """Ten parallel results past the target but within the capacity: the first
+    ones came back as receipts the model had never seen the output of."""
+
+    provider = BatchProvider(calls=10, singles=1)
+    _, service, prepared = await _long_turn(tmp_path, provider, ScanBroker())
+
+    assert (await service.complete(prepared)).message.content == ANSWER
+
+    _, first, second, *_ = _turn_requests(provider)
+    assert len(first.tool_results) == 10
+    assert all(result.output["observations"] for result in first.tool_results)
+    target = resolve_context_limits(
+        prepared.provider_profile,
+        model=first.model,
+        requested_output_tokens=first.max_output_tokens,
+        required_parameters={"tools"},
+    ).target_input_tokens
+    assert target < estimate_model_request(first) <= _capacity(prepared, first)
+    # Seen once, they are folded or cleared like any other.
+    assert second.tool_results[-1].output["observations"]
+    assert estimate_model_request(second) <= target
+
+
+async def test_unseen_results_that_do_not_fit_are_cut_not_cleared(tmp_path):
+    provider = BatchProvider(calls=16)
+    _, service, prepared = await _long_turn(tmp_path, provider, ScanBroker())
+
+    assert (await service.complete(prepared)).message.content == ANSWER
+
+    request = _turn_requests(provider)[1]
+    assert estimate_model_request(request) <= _capacity(prepared, request)
+    assert len(request.tool_results) == 16
+    for index, result in enumerate(request.tool_results, 1):
+        assert not _cleared(result)
+        assert result.output["output_truncated"] is True
+        assert result.output["artifact_ids"] == [f"artifact-{index}"]
+        assert "tool_output.read" in result.output["note"]
+        assert len(result.output["content"]) > 1_000
+
+
+async def test_a_rejected_batch_is_retried_cut_not_cleared(tmp_path):
+    from nebula.v3.providers import ProviderContextLengthError
+
+    class Refusing(BatchProvider):
+        refused: ModelRequest | None = None
+
+        async def complete(self, request):
+            if request.tool_results and self.refused is None:
+                self.refused = request
+                raise ProviderContextLengthError("maximum context length exceeded")
+            return await super().complete(request)
+
+    provider = Refusing(calls=3)
+    _, service, prepared = await _long_turn(tmp_path, provider, ScanBroker())
+
+    assert (await service.complete(prepared)).message.content == ANSWER
+
+    assert provider.refused is not None
+    retry = _turn_requests(provider)[1]
+    assert [r.call_id for r in retry.tool_results] == ["call-1", "call-2", "call-3"]
+    for result in retry.tool_results:
+        assert not _cleared(result)
+        assert result.output["output_truncated"] and result.output["content"]
+    assert estimate_model_request(retry) < estimate_model_request(provider.refused)
+
+
+def test_a_cut_result_says_how_to_go_on_and_never_to_repeat_the_call():
+    entry = {"tool_call_id": "tool-1", "status": "complete"}
+    rows = [{"id": index, "text": "x" * 100} for index in range(10)]
+    page = {"items": rows, "offset": 20, "next_offset": None}
+
+    cut = chat_module._partial_tool_result(entry, page, 900)
+
+    kept = len(cut["items"])
+    assert 0 < kept < 10 and cut["items"] == rows[:kept]
+    assert cut["next_offset"] == 20 + kept
+    # Nothing useful fits: it says so.
+    empty = chat_module._partial_tool_result(entry, "y" * 5_000, 50)
+    assert "content" not in empty
+    assert "None of this output fits" in empty["note"]
+    assert "Repeating this call will not show more" in empty["note"]
+
+
 async def _large_window_turn(tmp_path, provider, broker, **options):
     """A turn whose model publishes a 1M-token window (no configured cap)."""
 

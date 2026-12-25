@@ -916,7 +916,8 @@ async def test_tool_result_clearing_keeps_the_loaded_definition_in_managed_conte
     ]
     prepared = await service.prepare_async(request)
     await service.complete(prepared)
-    assert prepared.cleared_tool_calls
+    # The search result the model had not seen yet is cut, not cleared.
+    assert prepared.partial_tool_results
     final = _chat_requests(provider)[-1]
     assert _section(final)["loaded"][0]["name"] == MCP_TOOL
     assert (

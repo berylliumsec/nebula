@@ -1275,6 +1275,13 @@ class PreparedChat:
     # changes an earlier result only when it crosses the target again. A
     # turn resumed in a new process recomputes them.
     cleared_tool_calls: set[str] = field(default_factory=set)
+    # Provider call ids of results a routing request the provider answered has
+    # carried. Until then a result is never replaced by a receipt
+    # (``_unseen_calls``). None before the turn's first answered request here.
+    seen_tool_calls: set[str] | None = None
+    # Results that did not fit whole before the model saw them, as delivered
+    # (``_partial_tool_result``). Replayed so until cleared.
+    partial_tool_results: dict[str, dict[str, Any]] = field(default_factory=dict)
     # Routing responses whose reasoning the turn no longer replays: every
     # response but the newest, as of the last time clearing results alone
     # could not reach the watermark (``_budgeted_reasoning``). Sticky like
@@ -3268,6 +3275,22 @@ def _keeps_load(result: ModelToolResult) -> bool:
     return result.name == "tool_catalog.load" and not result.is_error
 
 
+def _entry_artifact_ids(entry: Mapping[str, Any]) -> list[str]:
+    """The artifacts that hold a step's full output."""
+
+    artifact_ids: list[str] = []
+    for reference in entry.get("artifacts") or []:
+        artifact_id = (
+            reference.get("artifact_id") if isinstance(reference, dict) else None
+        )
+        if isinstance(artifact_id, str) and artifact_id not in artifact_ids:
+            artifact_ids.append(artifact_id)
+    result_artifact_id = entry.get("result_artifact_id")
+    if isinstance(result_artifact_id, str) and result_artifact_id not in artifact_ids:
+        artifact_ids.append(result_artifact_id)
+    return artifact_ids
+
+
 def _cleared_tool_result(
     entry: Mapping[str, Any], output: dict[str, Any] | str
 ) -> dict[str, Any] | str:
@@ -3284,16 +3307,7 @@ def _cleared_tool_result(
 
     if entry.get("name") == "tool_catalog.load" and entry.get("status") == "complete":
         return output
-    artifact_ids: list[str] = []
-    for reference in entry.get("artifacts") or []:
-        artifact_id = (
-            reference.get("artifact_id") if isinstance(reference, dict) else None
-        )
-        if isinstance(artifact_id, str) and artifact_id not in artifact_ids:
-            artifact_ids.append(artifact_id)
-    result_artifact_id = entry.get("result_artifact_id")
-    if isinstance(result_artifact_id, str) and result_artifact_id not in artifact_ids:
-        artifact_ids.append(result_artifact_id)
+    artifact_ids = _entry_artifact_ids(entry)
     note = (
         "This earlier output was cleared from the request to fit the model's "
         "context window. "
@@ -3346,6 +3360,180 @@ def _cleared_tool_result(
         receipt["found"] = found
     whole = output if isinstance(output, str) else json.dumps(output, sort_keys=True)
     return receipt if len(json.dumps(receipt)) < len(whole) else output
+
+
+# The least of a cut output worth sending: less says nothing of the result.
+MIN_PARTIAL_RESULT_CHARS = 200
+
+
+def _result_chars(output: dict[str, Any] | str) -> int:
+    return len(
+        output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)
+    )
+
+
+def _partial_page(output: dict[str, Any] | str, limit: int) -> dict[str, Any] | None:
+    """The first rows of a paged result, its ``next_offset`` moved to match.
+
+    None when ``output`` is not one page of rows (``offset``, ``next_offset``
+    and a single list of objects) or not even its first row fits ``limit``.
+    """
+
+    if not isinstance(output, dict) or "next_offset" not in output:
+        return None
+    offset, following = output.get("offset"), output["next_offset"]
+    lists = [key for key, value in output.items() if isinstance(value, list) and value]
+    if type(offset) is not int or len(lists) != 1:
+        return None
+    key = lists[0]
+    rows = output[key]
+    if not all(isinstance(row, dict) for row in rows) or (
+        following is not None and following != offset + len(rows)
+    ):
+        return None
+
+    def page(count: int) -> dict[str, Any]:
+        return {
+            **output,
+            key: rows[:count],
+            "next_offset": offset + count,
+            "output_truncated": True,
+            "note": (
+                f"Only the first {count} of this page's {len(rows)} {key} fit the "
+                "model's context window. Continue from next_offset for the rest."
+            ),
+        }
+
+    count = 0
+    while count + 1 < len(rows) and _result_chars(page(count + 1)) <= limit:
+        count += 1
+    return page(count) if count else None
+
+
+def _partial_tool_result(
+    entry: Mapping[str, Any], output: dict[str, Any] | str, limit: int
+) -> dict[str, Any]:
+    """A result the model has not seen, cut to about ``limit`` characters.
+
+    Unlike a cleared result's receipt it never suggests the same call again:
+    that output would not fit either, so the model would call forever.
+    """
+
+    page = _partial_page(output, limit)
+    if page is not None:
+        return page
+    whole = (
+        output
+        if isinstance(output, str)
+        else json.dumps(output, ensure_ascii=False, sort_keys=True)
+    )
+    artifact_ids = _entry_artifact_ids(entry)
+    shown = whole[:limit] if limit >= MIN_PARTIAL_RESULT_CHARS else ""
+    note = (
+        (
+            f"Only the first {len(shown)} of this output's {len(whole)} characters "
+            "fit the model's context window."
+            if shown
+            else "None of this output fits the model's context window."
+        )
+        + " Repeating this call will not show more. "
+        + (
+            "Read small parts with tool_output.search (this tool_call_id) or "
+            "tool_output.read (these artifact_ids)."
+            if artifact_ids
+            else "Ask for a smaller part if the tool can, or go on without the rest "
+            "and say so."
+        )
+    )
+    return {
+        "status": str(entry.get("status") or "complete")[:100],
+        "output_truncated": True,
+        **(
+            {
+                "tool_call_id": str(entry.get("tool_call_id") or ""),
+                "artifact_ids": artifact_ids[:12],
+            }
+            if artifact_ids
+            else {}
+        ),
+        "note": note,
+        **({"content": shown} if shown else {}),
+    }
+
+
+def _fit_partial_results(
+    results: Sequence[ModelToolResult],
+    entries: Mapping[str, Mapping[str, Any]],
+    fits: Callable[[Mapping[str, dict[str, Any] | str]], bool],
+) -> dict[str, dict[str, Any]]:
+    """The largest cut of ``results`` that ``fits``: one length bounds them all,
+    so short results stay whole and the long ones share the room."""
+
+    whole = {result.call_id: result.output for result in results}
+
+    def cut(limit: int) -> dict[str, dict[str, Any]]:
+        partial: dict[str, dict[str, Any]] = {}
+        for result in results:
+            size = _result_chars(result.output)
+            if size > limit:
+                shorter = _partial_tool_result(
+                    entries[result.call_id], result.output, limit
+                )
+                if _result_chars(shorter) < size:
+                    partial[result.call_id] = shorter
+        return partial
+
+    low, high = 0, max((_result_chars(result.output) for result in results), default=0)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if fits({**whole, **cut(middle)}):
+            low = middle
+        else:
+            high = middle - 1
+    return cut(low)
+
+
+def _with_outputs(
+    results: Sequence[ModelToolResult], outputs: Mapping[str, dict[str, Any] | str]
+) -> list[ModelToolResult]:
+    return [
+        result.model_copy(update={"output": outputs[result.call_id]})
+        if result.call_id in outputs
+        else result
+        for result in results
+    ]
+
+
+def _unseen_calls(
+    prepared: "PreparedChat", calls: Sequence[tuple[str, str]]
+) -> set[str]:
+    """Which of the turn's ``calls`` (id and response group, in order) carry a
+    result no answered request has shown the model.
+
+    A turn that has had no answered request in this process (it just started,
+    or resumed) counts its newest response's calls, and what Core delivered
+    after them.
+    """
+
+    seen = prepared.seen_tool_calls
+    if seen is None:
+        groups = [group for _, group in calls]
+        issued = [group for group in groups if not group.startswith("core-")]
+        seen = {
+            call_id for call_id, _ in calls[: groups.index(issued[-1]) if issued else 0]
+        }
+    return {call_id for call_id, _ in calls if call_id not in seen}
+
+
+def _recut_unseen(prepared: "PreparedChat") -> None:
+    """Room was made: results cut before the model saw them are fitted again."""
+
+    seen = prepared.seen_tool_calls or set()
+    prepared.partial_tool_results = {
+        call_id: partial
+        for call_id, partial in prepared.partial_tool_results.items()
+        if call_id in seen
+    }
 
 
 def _reasoning_group(result: ModelToolResult) -> str:
@@ -10544,6 +10732,8 @@ class ChatService:
                 ),
             },
         )
+        if cause != "provider_rejected":
+            _recut_unseen(prepared)
         return updated
 
     async def _compacted_rejected_tool_request(
@@ -10586,7 +10776,17 @@ class ChatService:
         replayed = await self._replayed_tool_history(
             prepared, turn, entries=replay_entries
         )
-        prepared.cleared_tool_calls.update(result.call_id for result in replayed[:-1])
+        unseen = _unseen_calls(
+            prepared,
+            [(result.call_id, _reasoning_group(result)) for result in replayed],
+        )
+        prepared.cleared_tool_calls.update(
+            result.call_id for result in replayed[:-1] if result.call_id not in unseen
+        )
+        if len(unseen) > 1 or unseen.intersection(prepared.partial_tool_results):
+            # Refused although the new results were already cut, or with more
+            # than the newest whole.
+            await self._halve_unseen_results(prepared, turn, replay_entries, unseen)
         # The provider refused even the cleared request: earlier reasoning
         # goes as well.
         prepared.reasoning_dropped.update(_earlier_groups(replayed))
@@ -11500,6 +11700,9 @@ class ChatService:
                     requested_at = utc_now()
                     response = await self._complete_routing_step(prepared, routing)
                     responded_at = utc_now()
+                    prepared.seen_tool_calls = (prepared.seen_tool_calls or set()) | {
+                        result.call_id for result in routing.tool_results
+                    }
                     turn = await self._assert_execution_owner(prepared)
                     if addendum_unheard:
                         addendum_unheard = False
@@ -13169,7 +13372,10 @@ class ChatService:
         every call. Older screenshots are not resent.
         """
 
-        history = await self._provider_tool_history(turn, entries=entries)
+        history = _with_outputs(
+            await self._provider_tool_history(turn, entries=entries),
+            prepared.partial_tool_results,
+        )
         if prepared.tool_manifest is not None:
             history = [
                 managed_load_result(item, prepared.tool_manifest) for item in history
@@ -13183,6 +13389,33 @@ class ChatService:
             if result.call_id == call_id
             else result
             for result in history
+        ]
+
+    async def _tool_receipts(
+        self,
+        prepared: PreparedChat,
+        turn: ChatTurn,
+        entries: Sequence[dict[str, Any]],
+    ) -> list[ModelToolResult]:
+        """Every replayed result as it is once cleared.
+
+        A result delivered cut stays as it was when that is no larger than its
+        receipt, or when none of it was shown.
+        """
+
+        return [
+            receipt.model_copy(update={"output": partial})
+            if (partial := prepared.partial_tool_results.get(receipt.call_id))
+            is not None
+            and (
+                "content" not in partial
+                and "next_offset" not in partial
+                or _result_chars(partial) <= _result_chars(receipt.output)
+            )
+            else receipt
+            for receipt in await self._provider_tool_history(
+                turn, cleared=len(entries), entries=entries
+            )
         ]
 
     @staticmethod
@@ -13249,6 +13482,7 @@ class ChatService:
         *,
         advance: bool = False,
         recent_groups: int = RECENT_RESPONSE_GROUPS,
+        min_groups: int = 1,
         messages: Sequence[ModelMessage] = (),
         cache_discount: float | None = None,
     ) -> tuple[TurnCheckpoint | None, list[dict[str, Any]]]:
@@ -13276,6 +13510,7 @@ class ChatService:
             turn,
             advance=advance,
             recent_groups=recent_groups,
+            min_groups=min_groups,
             recent_tokens=recent_window_tokens(limits.working_input_capacity),
             byte_limit=checkpoint_byte_limit(limits.working_input_capacity),
             working_notes=notes,
@@ -13328,6 +13563,7 @@ class ChatService:
         )
         if checkpoint is None or checkpoint == before:
             return False
+        _recut_unseen(prepared)
         record_diagnostic(
             "warning",
             "chat",
@@ -13486,13 +13722,26 @@ class ChatService:
             )
 
         async def receipts_for(entries: list[dict[str, Any]]) -> list[ModelToolResult]:
-            return await self._provider_tool_history(
-                turn, cleared=len(entries), entries=entries
-            )
+            return await self._tool_receipts(prepared, turn, entries)
 
+        history = [
+            (
+                str(entry.get("model_call_id")),
+                str(
+                    entry.get("response_group") or f"call:{entry.get('model_call_id')}"
+                ),
+            )
+            for entry in await self._turn_history(turn)
+        ]
+        unseen = _unseen_calls(prepared, history)
+        # Steps the model has not seen never fold into the checkpoint.
+        unseen_groups = max(
+            1, len({group for call_id, group in history if call_id in unseen})
+        )
         checkpoint, replay_entries = await self._compacted_turn_history(
             turn,
             limits,
+            min_groups=unseen_groups,
             messages=request.messages,
             cache_discount=self._cache_discount(prepared),
         )
@@ -13531,6 +13780,7 @@ class ChatService:
                 for retrieval in (False, True)
                 for result in whole[:-1]
                 if result.call_id not in sticky
+                and result.call_id not in unseen
                 and not _keeps_load(result)
                 and (result.name in RETRIEVAL_TOOL_NAMES) == retrieval
             ]
@@ -13643,6 +13893,7 @@ class ChatService:
                 turn,
                 limits,
                 advance=True,
+                min_groups=unseen_groups,
                 messages=request.messages,
                 cache_discount=self._cache_discount(prepared),
             )
@@ -13655,12 +13906,27 @@ class ChatService:
                     return current
                 candidates, earlier, clearing, plan = ladder(fitted, receipts)
         decided = choose(current, candidates, clearing, plan, folded=False)
+        # Results of the newest calls beside the last one.
+        batch_unseen = any(
+            result.call_id in unseen and not _keeps_load(result)
+            for result in fitted.tool_results[:-1]
+        )
+        if (
+            decided is None
+            and batch_unseen
+            and measured(current, hard=True) <= capacity
+        ):
+            # Only results the model has yet to see keep the request above its
+            # target. It goes out once as it is, changing no earlier bytes;
+            # the next request clears them like any other.
+            return current
         if decided is None:
             advanced, advanced_entries = await self._compacted_turn_history(
                 turn,
                 limits,
                 advance=True,
-                recent_groups=1,
+                recent_groups=unseen_groups,
+                min_groups=unseen_groups,
                 messages=request.messages,
                 cache_discount=self._cache_discount(prepared),
             )
@@ -13719,6 +13985,9 @@ class ChatService:
             # history once, sized by the request at its smallest.
             prepared.room_due = True
             return smallest
+        if batch_unseen and runs_on:
+            # Above the target only until the model has seen the batch.
+            runs_on = short
         if runs_on and not short:
             record_diagnostic(
                 "debug",
@@ -13758,12 +14027,43 @@ class ChatService:
                     "limit": watermark,
                 },
             )
-        if (
-            measured(clearing(low), hard=True) > capacity
-            and whole[-1].call_id not in sticky
-        ):
-            # Even the newest result no longer fits whole.
-            newly.add(whole[-1].call_id)
+        partial = False
+        if measured(clearing(low), hard=True) > capacity:
+            if unseen.intersection(result.call_id for result in whole):
+                # The results the model has yet to see do not fit whole: as
+                # much of them as does is sent, marked as cut.
+                sticky.update(newly)
+                partial = await self._cut_unseen_results(
+                    prepared,
+                    turn,
+                    replay_entries,
+                    unseen,
+                    lambda outputs: (
+                        measured(
+                            self._with_completion_hook_feedback(
+                                cleared(
+                                    fitted.model_copy(
+                                        update={
+                                            "tool_results": _with_outputs(
+                                                whole, outputs
+                                            )
+                                        }
+                                    ),
+                                    receipts,
+                                    sticky,
+                                ),
+                                turn,
+                            ),
+                            hard=True,
+                        )
+                        # Room for what a dispatch still adds (a goal's time
+                        # reminder).
+                        <= capacity - capacity // 50
+                    ),
+                )
+            elif whole[-1].call_id not in sticky:
+                # Even the newest result no longer fits whole.
+                newly.add(whole[-1].call_id)
         if newly:
             sticky.update(newly)
             record_diagnostic(
@@ -13788,7 +14088,78 @@ class ChatService:
                     "limit": watermark,
                 },
             )
+        if partial:
+            fitted = await replayed(checkpoint, replay_entries)
+            receipts = await receipts_for(replay_entries)
         return cleared(fitted, receipts, sticky)
+
+    async def _halve_unseen_results(
+        self,
+        prepared: PreparedChat,
+        turn: ChatTurn,
+        entries: Sequence[dict[str, Any]],
+        unseen: Collection[str],
+    ) -> bool:
+        """Cut the ``unseen`` results to half of what they were last sent as.
+
+        For a provider that refused them: how much it takes is not known.
+        """
+
+        sent = sum(
+            _result_chars(result.output)
+            for result in await self._replayed_tool_history(
+                prepared, turn, entries=entries
+            )
+            if result.call_id in unseen and not _keeps_load(result)
+        )
+        return await self._cut_unseen_results(
+            prepared,
+            turn,
+            entries,
+            unseen,
+            lambda outputs: sum(map(_result_chars, outputs.values())) <= sent // 2,
+        )
+
+    async def _cut_unseen_results(
+        self,
+        prepared: PreparedChat,
+        turn: ChatTurn,
+        entries: Sequence[dict[str, Any]],
+        unseen: Collection[str],
+        fits: Callable[[Mapping[str, dict[str, Any] | str]], bool],
+    ) -> bool:
+        """Cut the ``unseen`` results to what ``fits``, for the rest of the turn.
+
+        Whether any was cut. The full outputs stay in the turn's ledger.
+        """
+
+        results = [
+            result
+            for result in await self._provider_tool_history(turn, entries=entries)
+            if result.call_id in unseen and not _keeps_load(result)
+        ]
+        by_call = {str(entry["model_call_id"]): entry for entry in entries}
+        outputs = _fit_partial_results(results, by_call, fits)
+        for result in results:
+            prepared.partial_tool_results.pop(result.call_id, None)
+        prepared.partial_tool_results.update(outputs)
+        if outputs:
+            record_diagnostic(
+                "warning",
+                "chat",
+                "chat.tool_history.truncated",
+                "New tool results did not fit the model's context window whole; "
+                "the model was sent as much of them as fits.",
+                outcome="fallback",
+                stage="chat",
+                metadata={
+                    "provider": prepared.provider_profile.id,
+                    "model_id": prepared.resolved_model,
+                    "count": len(outputs),
+                    "item_count": len(results),
+                },
+            )
+        return bool(outputs)
 
     async def _cleared_tool_history_retry(
         self, prepared: PreparedChat, turn: ChatTurn, failed_request: ModelRequest
@@ -13798,7 +14169,9 @@ class ChatService:
         The provider counted more than Core estimated. Nothing runs again: the
         retry replays every call the rejected request did, all but the newest
         result cleared, or the newest too when nothing else is left to clear.
-        None when clearing cannot make the request smaller.
+        Results the model has not seen are cut to half their size together
+        instead of cleared, unless the newest is the only one and clearing the
+        others already helps. None when the request cannot be made smaller.
         """
 
         _, replay_entries = await self._compacted_turn_history(
@@ -13814,16 +14187,31 @@ class ChatService:
             result.call_id for result in failed_request.tool_results
         ]:
             return None
-        receipts = await self._provider_tool_history(
-            turn, cleared=len(whole), entries=replay_entries
-        )
+        receipts = await self._tool_receipts(prepared, turn, replay_entries)
         rejected = estimate_model_request(failed_request)
+        unseen = _unseen_calls(
+            prepared, [(result.call_id, _reasoning_group(result)) for result in whole]
+        )
         for kept in (1, 0):
-            cleared = len(whole) - kept
+            if kept and len(unseen) > 1:
+                continue
+            if not kept and unseen:
+                await self._halve_unseen_results(prepared, turn, replay_entries, unseen)
+                whole = await self._replayed_tool_history(
+                    prepared, turn, entries=replay_entries
+                )
+            cleared_ids = {
+                result.call_id
+                for result in whole[: len(whole) - kept]
+                if result.call_id not in unseen
+            }
             retry = failed_request.model_copy(
                 update={
                     "tool_results": _budgeted_reasoning(
-                        [*receipts[:cleared], *whole[cleared:]],
+                        [
+                            receipt if result.call_id in cleared_ids else result
+                            for result, receipt in zip(whole, receipts, strict=True)
+                        ],
                         prepared.reasoning_dropped,
                     ),
                     "metadata": {
@@ -13853,9 +14241,7 @@ class ChatService:
                 # The provider counts more than Core estimates for this
                 # request, so later steps keep these cleared too rather than
                 # being rejected once more each.
-                prepared.cleared_tool_calls.update(
-                    result.call_id for result in whole[:cleared]
-                )
+                prepared.cleared_tool_calls.update(cleared_ids)
                 record_diagnostic(
                     "warning",
                     "chat",
@@ -13871,7 +14257,7 @@ class ChatService:
                     metadata={
                         "provider": prepared.provider_profile.id,
                         "model_id": prepared.resolved_model,
-                        "count": cleared,
+                        "count": len(cleared_ids),
                         "item_count": len(whole),
                     },
                 )
