@@ -728,6 +728,20 @@ class MissionRuntime:
     async def _plan(self, state: MissionState) -> MissionState:
         if state.get("plan"):
             return {}
+        saved = await self.store.replay_events(
+            state["run_id"], event_type_prefix="run.planned", limit=1
+        )
+        if saved:
+            # The previous Core saved this plan and its tasks but not the
+            # checkpoint after them. A second plan would leave the first one's
+            # tasks pending forever.
+            plan = MissionPlan.model_validate(saved[0].payload)
+            return {
+                "plan": plan.model_dump(mode="json"),
+                "task_status": {
+                    task.id: TaskStatus.PENDING.value for task in plan.tasks
+                },
+            }
         budget = RunBudget.model_validate(state["budget"])
         plan = await self.supervisor.plan(
             state["objective"], state.get("context", {}), budget
@@ -737,8 +751,8 @@ class MissionRuntime:
         ):
             raise BudgetExceeded("planned delegation depth exceeds mission budget")
         statuses = {task.id: TaskStatus.PENDING.value for task in plan.tasks}
-        for item in plan.tasks:
-            candidate = Task(
+        tasks = [
+            Task(
                 id=item.id,
                 engagement_id=state["engagement_id"],
                 run_id=state["run_id"],
@@ -749,40 +763,13 @@ class MissionRuntime:
                 depends_on=item.depends_on,
                 risk_class=item.risk_class,
             )
-            try:
-                (await self.store.create(candidate))
-            except ConflictError as exc:
-                record_caught_exception(
-                    "missions",
-                    "missions.orchestration.caught_failure_002",
-                    "A handled missions operation raised an exception.",
-                    exc,
-                    stage="orchestration",
-                )
-                existing = await self.store.get(Task, candidate.id)
-                stable_fields = {
-                    "id",
-                    "engagement_id",
-                    "run_id",
-                    "parent_task_id",
-                    "specialist_role",
-                    "title",
-                    "instructions",
-                    "depends_on",
-                    "risk_class",
-                }
-                if any(
-                    getattr(existing, field) != getattr(candidate, field)
-                    for field in stable_fields
-                ):
-                    raise MissionError(
-                        f"planned task {candidate.id} conflicts with durable state"
-                    ) from exc
-        run = await self.store.get(AgentRun, state["run_id"])
-        (
-            await self.store.update_with_event(
-                AgentRun,
-                state["run_id"],
+            for item in plan.tasks
+        ]
+        # The tasks and the event that records their plan are one unit, so a
+        # crash leaves either nothing or a plan recovery can read back.
+        await self.store.revise_run_with_event(
+            state["run_id"],
+            lambda run: (
                 {
                     "status": RunStatus.RUNNING,
                     "metadata": {
@@ -795,16 +782,15 @@ class MissionRuntime:
                         "tool_calls": 0,
                     },
                 },
-                expected_revision=run.revision,
-                run_id=state["run_id"],
-                event_type="run.planned",
-                event_payload={
+                {
                     "summary": plan.summary,
                     "rationale": plan.rationale,
                     "tasks": [task.model_dump(mode="json") for task in plan.tasks],
                 },
-                idempotency_key="run:planned",
-            )
+            ),
+            event_type="run.planned",
+            idempotency_key="run:planned",
+            entities=tasks,
         )
         return {"plan": plan.model_dump(mode="json"), "task_status": statuses}
 

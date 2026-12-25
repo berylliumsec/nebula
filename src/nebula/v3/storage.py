@@ -3396,8 +3396,12 @@ class NebulaStore:
         *,
         event_type: str,
         idempotency_key: str,
+        entities: Sequence[Entity] = (),
     ) -> tuple[AgentRun, bool]:
         """Commit internal run bookkeeping and its event from one locked read.
+
+        ``entities`` are records the event announces, created with it or not
+        at all.
 
         The planner is synchronous and must not execute a tool or replay work.
         Client-facing updates retain their strict expected-revision checks.
@@ -3435,6 +3439,8 @@ class NebulaStore:
             if planned is None:
                 return run, False
             changes, payload = planned
+            for entity in entities:
+                await transaction.add(entity)
             updated = await transaction.update(
                 AgentRun, run.id, changes, expected_revision=run.revision
             )

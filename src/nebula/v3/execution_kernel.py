@@ -14661,7 +14661,7 @@ def create_execution_kernel(
         dependencies=[Depends(require_auth)],
     )
     async def browser_compare(request: CompareRequest) -> dict[str, Any]:
-        return browser_research.compare(request)
+        return await browser_research.compare(request)
 
     @app.post(
         f"{API_PREFIX}/engagements/{{engagement_id}}/browser-token-analyses",
