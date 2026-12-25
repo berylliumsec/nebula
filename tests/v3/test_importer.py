@@ -274,3 +274,43 @@ async def test_legacy_external_chroma_refusal_warns_once_without_a_sentinel_path
 
 
 pytestmark = pytest.mark.anyio
+
+
+async def test_legacy_urls_the_scope_rejects_are_skipped_with_a_warning(tmp_path):
+    root = tmp_path / "legacy"
+    _make_legacy_engagement(root)
+    unusable = [
+        "example.com/login",
+        "ftp://files.example.com/",
+        "http://[bad",
+        "https://h.example.com:port/",
+        "https://user:hunter2@h.example.com/",
+        "https://h.example.com/#part",
+    ]
+    details = json.loads((root / "engagement_details.json").read_text())
+    details["urls"] = [
+        "https://app.example.com/login",
+        "https://my_host.example.com/",
+        "https://10.0.9.9/x",
+        *unusable,
+    ]
+    (root / "engagement_details.json").write_text(json.dumps(details))
+    store = NebulaStore(tmp_path / "import.db")
+
+    report = await LegacyEngagementImporter(
+        store, ArtifactStore(tmp_path / "artifacts")
+    ).import_engagement(root)
+
+    assert report.status == "completed", report.errors
+    scope = (await store.list_entities(ScopePolicy))[0]
+    assert scope.allowed_urls == [
+        "https://10.0.9.9/x",
+        "https://app.example.com/login",
+        "https://my_host.example.com/",
+    ]
+    assert scope.allowed_domains == ["app.example.com"]
+    assert "10.0.9.9/32" in scope.allowed_cidrs
+    skipped = [item for item in report.warnings if item.startswith("skipped URL")]
+    assert len(skipped) == len(unusable)
+    assert any("my_host.example.com" in item for item in report.warnings)
+    assert "hunter2" not in " ".join(report.warnings)

@@ -6,6 +6,8 @@ Each delete runs in a project execution worker on SQLite and PostgreSQL.
 import pytest
 from sqlalchemy import func, select
 
+from nebula.v3.browser_research import BrowserResearchService
+from nebula.v3.browser_security import BrowserSecurityService
 from nebula.v3.database import (
     LinkedMemoryCardRow,
     LinkedMemoryCardSourceRow,
@@ -16,6 +18,8 @@ from nebula.v3.database import (
 )
 from nebula.v3.domain import (
     AgentRun,
+    BrowserRepeaterResult,
+    BrowserRepeaterTab,
     ChatGoalUsageCharge,
     ChatGoal,
     ChatPlanDirective,
@@ -325,3 +329,43 @@ async def test_project_delete_removes_its_linked_memory(execution, archived):
         await control.get(Engagement, "mine")
     assert await _linked_memory_counts(control, "mine") == [0] * 6
     assert await _linked_memory_counts(control, "other") == [1, 1, 1, 2, 2, 1]
+
+
+async def test_repeater_tab_and_results_are_deleted_together_or_not_at_all(execution):
+    control, runtime, _, lease = execution
+    for tab_id in ("tab", "other-tab"):
+        await control.create(
+            BrowserRepeaterTab(
+                id=tab_id,
+                engagement_id="mine",
+                session_id="browser",
+                identity_id="identity",
+                name="Inert fixture",
+                method="GET",
+                url="https://app.example.test/",
+            )
+        )
+        for sequence in range(2):
+            await control.create(
+                BrowserRepeaterResult(
+                    engagement_id="mine", tab_id=tab_id, sequence=sequence
+                )
+            )
+    service = BrowserResearchService(runtime, BrowserSecurityService(runtime))
+
+    async def results(tab_id):
+        return len(
+            await control.find_entities(
+                BrowserRepeaterResult, {"tab_id": tab_id}, engagement_id="mine"
+            )
+        )
+
+    with execution_context(lease):
+        with pytest.raises(ConflictError):
+            await service.delete_repeater_tab("tab", 6)
+        assert await results("tab") == 2
+        await service.delete_repeater_tab("tab", 1)
+
+    with pytest.raises(NotFoundError):
+        await control.get(BrowserRepeaterTab, "tab")
+    assert (await results("tab"), await results("other-tab")) == (0, 2)

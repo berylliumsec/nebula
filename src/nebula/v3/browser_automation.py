@@ -794,8 +794,16 @@ class BrowserAutomationService:
         )
         return await self._create(rule, "browser_proxy_rule.created", actor_id)
 
-    async def remove_rule(self, rule_id: str, actor_id: str) -> BrowserProxyRule:
+    async def remove_rule(
+        self, rule_id: str, actor_id: str, *, lease_id: str | None = None
+    ) -> BrowserProxyRule:
+        """Disable one rule. A run passes its own lease; the operator passes none."""
+
         rule = await self.store.get(BrowserProxyRule, rule_id)
+        if lease_id is not None and rule.lease_id != lease_id:
+            raise BrowserAutomationRequestError(
+                "browser proxy rule belongs to another automation lease"
+            )
         (await self._active_lease(rule.lease_id))
         updated, _ = await self.store.update_with_operation_event(
             BrowserProxyRule,

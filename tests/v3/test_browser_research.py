@@ -689,3 +689,63 @@ async def test_retired_workflows_are_absent_from_core_and_discovery(tmp_path):
         )
     ).json()
     assert "attacks" not in workspace and "attack_results" not in workspace
+
+
+@pytest.mark.parametrize("damage", ["truncated", "corrupt", "oversized"])
+async def test_gzip_decoder_reports_unusable_input(tmp_path, damage):
+    import gzip
+
+    from nebula.v3.browser_research import BrowserResearchService, DecoderRequest
+    from nebula.v3.browser_security import BrowserSecurityService, BrowserWorkflowError
+
+    store = NebulaStore(tmp_path / "decoder.db")
+    service = BrowserResearchService(store, BrowserSecurityService(store))
+    raw = gzip.compress(b"hello world" * 50)
+
+    def decode(value):
+        return service.decode(
+            DecoderRequest(
+                operation="gzip_decompress", value=base64.b64encode(value).decode()
+            )
+        )["result"]
+
+    assert decode(raw) == "hello world" * 50
+    damaged = {
+        "truncated": raw[:-12],
+        "corrupt": raw[:12] + b"\xff" * 6 + raw[18:],
+        "oversized": gzip.compress(b"\0" * 1_048_577),
+    }[damage]
+    with pytest.raises(BrowserWorkflowError):
+        decode(damaged)
+
+
+async def test_har_export_reads_the_content_type_in_any_case(tmp_path):
+    from nebula.v3.browser_research import BrowserResearchService
+    from nebula.v3.browser_security import BrowserSecurityService
+    from nebula.v3.domain import BrowserTrafficExchange
+
+    store, _client, project, identity, session = await _setup(tmp_path)
+    for name in ("Content-Type", "content-type", "X-Other"):
+        await store.create(
+            BrowserTrafficExchange(
+                engagement_id=project.id,
+                session_id=session["id"],
+                tab_id="tab",
+                identity_id=identity["id"],
+                scope_state="in_scope",
+                scope_policy_id="scope",
+                scope_policy_revision=1,
+                method="GET",
+                url="https://app.example.test/",
+                status_code=200,
+                response_headers={name: "text/html"},
+            )
+        )
+
+    har = await BrowserResearchService(store, BrowserSecurityService(store)).export_har(
+        project.id, session["id"]
+    )
+
+    assert [
+        entry["response"]["content"]["mimeType"] for entry in har["log"]["entries"]
+    ] == ["text/html", "text/html", "application/octet-stream"]

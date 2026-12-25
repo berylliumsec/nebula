@@ -89,6 +89,7 @@ from .linked_memory_deletion import (
     delete_chat_linked_memory,
     delete_project_linked_memory,
 )
+from .nul_text import stored_payload_equals
 from .stored_entities import (
     decode_stored,
     dump_with_unknown,
@@ -1107,7 +1108,7 @@ class StoreTransaction:
                 event.operation_kind != operation_kind
                 or event.engagement_id != engagement_id
                 or event.event_type != event_type
-                or event.payload != (payload or {})
+                or not stored_payload_equals(event.payload, payload or {})
                 or event.actor_id != actor_id
             ):
                 raise ConflictError(
@@ -4480,7 +4481,7 @@ class NebulaStore:
                         event.operation_kind != operation_kind
                         or event.engagement_id != engagement_id
                         or event.event_type != event_type
-                        or event.payload != (payload or {})
+                        or not stored_payload_equals(event.payload, payload or {})
                         or event.actor_id != actor_id
                     ):
                         raise ConflictError(
@@ -4792,7 +4793,7 @@ class NebulaStore:
     ) -> None:
         if (
             event.event_type != event_type
-            or event.payload != (payload or {})
+            or not stored_payload_equals(event.payload, payload or {})
             or event.actor_id != actor_id
         ):
             raise ConflictError("idempotency key was reused for a different run event")

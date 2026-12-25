@@ -666,7 +666,9 @@ class BrowserAutomationBroker(ToolBroker):
                 }
             elif invocation.tool_name == "proxy.remove_rule":
                 rule = await self.automation.remove_rule(
-                    str(invocation.arguments["rule_id"]), invocation.requested_by
+                    str(invocation.arguments["rule_id"]),
+                    invocation.requested_by,
+                    lease_id=lease_id,
                 )
                 output = {
                     "status": "complete",
