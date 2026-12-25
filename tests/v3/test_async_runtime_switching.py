@@ -328,6 +328,59 @@ async def test_metadata_only_settings_writer_uses_the_same_runtime_switch(tmp_pa
     (await exercise())
 
 
+@pytest.mark.parametrize("named", [True, False])
+@pytest.mark.parametrize("busy", [False, True])
+async def test_provider_switch_keeps_only_the_choices_it_names(tmp_path, busy, named):
+    async with fixture(tmp_path) as (store, chat, session, provider):
+        session = await store.update(
+            ChatSession,
+            session.id,
+            {"metadata": {**session.metadata, "reasoning_effort": "low"}},
+            expected_revision=session.revision,
+        )
+        turn = await store.create(
+            ChatTurn(
+                engagement_id=session.engagement_id,
+                session_id=session.id,
+                backend=ChatBackend.HARNESS,
+                model="fixture-model",
+                status=ChatTurnStatus.WAITING_APPROVAL
+                if busy
+                else ChatTurnStatus.COMPLETE,
+            )
+        )
+        saved = await update_chat_assistant_config(
+            store,
+            session,
+            ChatAssistantConfigPatch(
+                backend="provider",
+                profile_id=provider.id,
+                model="model-a",
+                **(
+                    {"reasoning_effort": "high", "allow_subagents": True}
+                    if named
+                    else {}
+                ),
+            ),
+            expected_revision=session.revision,
+            workspace_resolver=lambda _: tmp_path,
+        )
+        if busy:
+            assert saved.backend == ChatBackend.HARNESS
+            await store.update(
+                ChatTurn,
+                turn.id,
+                {"status": ChatTurnStatus.COMPLETE},
+                expected_revision=turn.revision,
+            )
+            saved = await _settled_session(store, session.id)
+        assert saved.backend == ChatBackend.PROVIDER
+        effort = "high" if named else None
+        assert saved.metadata["reasoning_effort"] == effort
+        assert saved.metadata["assistant_config"]["reasoning_effort"] == effort
+        assert saved.metadata["allow_subagents"] is named
+
+
 async def test_explicit_resume_repairs_legacy_split_runtime_without_a_message(tmp_path):
     async def exercise():
         async with fixture(tmp_path) as (store, chat, session, provider):

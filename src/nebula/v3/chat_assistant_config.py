@@ -370,6 +370,12 @@ async def _drop_unfit_carried_choices(
         selected["allow_subagents"] = False
 
 
+# Moving a harness chat to a provider resets these unless the request names them.
+PROVIDER_CHOICES = frozenset(
+    {"reasoning_effort", "allow_subagents", "mcp_server_ids", "hook_ids"}
+)
+
+
 async def update_chat_assistant_config(
     store: NebulaStore,
     session: ChatSession,
@@ -393,7 +399,8 @@ async def update_chat_assistant_config(
 
     ``preserve_selection`` keeps the MCP, hook and subagent choices of this
     selection when it moves a harness chat to a provider, which otherwise
-    resets them; goal runtime routing passes the goal's own selection.
+    resets those this patch does not name; goal runtime routing passes the
+    goal's own selection.
     """
 
     if (
@@ -531,6 +538,7 @@ async def update_chat_assistant_config(
             switcher.binding(selected),
             expected_revision=expected_revision,
             preserve_selection=preserve_selection,
+            chosen=PROVIDER_CHOICES & changes.keys(),
             confirmation_token=confirmation_token,
             reviewed=reviewed,
             accept_compaction=accept_compaction,

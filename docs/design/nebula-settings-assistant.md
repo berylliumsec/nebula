@@ -885,7 +885,8 @@ leave operator-only decisions pending and collect questions for one morning
 summary, plus the operator's optional night instructions. The operator sets a
 nightly window (start, end, IANA time zone), or uses Go to sleep now (asleep
 until the next end time) and I'm awake (inside the window, awake until it
-ends); the moon button in Butler mode's header does the same in one tap.
+ends); the moon button in Butler mode's header does the same in one tap, and
+returns to Core's last reported state with the reason when Core did not save it.
 Saving a new end time or time zone also moves a manual sleep or wake that is
 still running; a new end that has already passed ends it. The first sleep from
 either place saves this device's time zone. With
@@ -2083,7 +2084,9 @@ switched** with the reason, such as "Already on this runtime" or a model
 without that effort, and the button counts only the rest ("Switch 5 of 7").
 Moving between a provider and a harness keeps each chat's Nebula transcript;
 the harness starts a fresh session from it, and a former harness session
-closes.
+closes. A harness chat moving to a provider keeps the effort and subagents
+chosen with the switch, also when it waits for the turn to end; provider
+choices it only carried over are reset.
 
 Each chat is one Core Assistant settings write, so Core checks it exactly as
 the chat's own settings would (enabled profile, listed model, tool
@@ -2294,7 +2297,10 @@ Workbench state. On phones, Full screen is also in More workbench views.
 
 In Butler mode, choose **Notes** and select the project. The Notes tab browses
 and edits the same saved project notes as the Workbench. On a phone, selecting
-a note opens its editor and Project notes returns to the list.
+a note opens its editor and Project notes returns to the list. When a note was
+saved elsewhere while the operator has unsaved text, the editor keeps that text,
+stops autosave and asks: **Keep my version** or **Use saved version**. A note
+without a title is not saved; leaving it asks for a title or offers to discard.
 
 Under **Settings → Automation → Tool follow-up**, save **Take notes** and
 **Suggest next steps** together with the analysis runtime. The Workbench checks

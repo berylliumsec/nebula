@@ -117,9 +117,10 @@ describe("applyBulkRuntime", () => {
     const plans = planBulkRuntime(items, { backend: "provider", profileId: "router", model: "pro", effort: "high" }, catalog);
     const outcomes = await applyBulkRuntime(api, plans, undefined, undefined, 1);
 
-    // Harness → provider: Core clears provider effort, so it follows in a second write.
-    expect(updateChatAssistantConfig).toHaveBeenNthCalledWith(1, "a", 3, { backend: "provider", profileId: "router", model: "pro" });
-    expect(updateChatAssistantConfig).toHaveBeenNthCalledWith(2, "a", 4, { reasoningEffort: "high" });
+    // Harness → provider: the effort goes with the switch, in one write.
+    expect(updateChatAssistantConfig.mock.calls.filter(([id]) => id === "a")).toEqual([
+      ["a", 3, { backend: "provider", profileId: "router", model: "pro", reasoningEffort: "high" }],
+    ]);
     // A revision conflict is read again and retried once.
     expect(updateChatAssistantConfig).toHaveBeenCalledWith("b", 5, { backend: "provider", profileId: "router", model: "pro", reasoningEffort: "high" });
     expect(bulkRuntimeTally(outcomes)).toEqual({ switched: 1, queued: 1, failed: 1 });
@@ -130,6 +131,16 @@ describe("applyBulkRuntime", () => {
       ["a", { backend: "harness", profileId: "claude", model: "opus" }, { field: "harnessReasoningEffort", value: "high" }],
       ["b", { backend: "provider", profileId: "router", model: "flash" }, { field: "reasoningEffort", value: "low" }],
     ]);
+  });
+
+  it("sends a busy harness chat's chosen effort with its queued move to a provider", async () => {
+    const getChatSession = vi.fn(async () => ({ id: "a", revision: 1, backend: "harness", harnessProfileId: "claude", model: "opus", assistantConfig: { harnessReasoningEffort: "low" } }));
+    const updateChatAssistantConfig = vi.fn(async () => ({ sessionId: "a", revision: 2, settings: {}, session: { pendingRuntimeSwitch: { status: "waiting_for_idle" } } }));
+    const api = { getChatSession, updateChatAssistantConfig } as unknown as ApiClient;
+    const items = [item("a", { backend: "harness", harnessProfileId: "claude", model: "opus", turnId: "turn", state: "working" })];
+    const outcomes = await applyBulkRuntime(api, planBulkRuntime(items, { backend: "provider", profileId: "router", model: "pro", effort: "high" }, catalog));
+    expect(updateChatAssistantConfig.mock.calls).toEqual([["a", 1, { backend: "provider", profileId: "router", model: "pro", reasoningEffort: "high" }]]);
+    expect(outcomes[0]).toMatchObject({ queued: true, previous: { runtime: { backend: "harness", profileId: "claude", model: "opus" } } });
   });
 
   it("names the current runtime again to withdraw a switch still pending (Undo)", async () => {

@@ -30,7 +30,7 @@ vi.mock("../hooks/useCompactLayout", () => ({ useCompactLayout: () => layout.com
 vi.mock("../components/NebulaVoice", () => ({ MicrophoneIcon: () => null }));
 vi.mock("../components/ButlerOversight", () => ({ ButlerOversight: () => null }));
 vi.mock("../components/ButlerMemory", () => ({ ButlerMemory: () => null }));
-vi.mock("../components/ButlerNightToggle", () => ({ ButlerNightToggle: () => null }));
+vi.mock("../components/ButlerNightToggle", () => ({ ButlerNightToggle: ({ onError }: { onError: (message?: string) => void }) => <button type="button" onClick={() => onError("Going to sleep was not saved. Try again. Core refused")}>Night toggle</button> }));
 vi.mock("../diagnostics", () => ({ logCaughtDiagnostic: vi.fn() }));
 vi.mock("../components/structured-result/ProjectSnapshotPanel", () => ({ ProjectSnapshotPanel: ({ projectId, projectName, sessionId, layerClassName, minimized, onClose }: { projectId: string; projectName?: string; sessionId?: string; layerClassName?: string; minimized: boolean; onClose: () => void }) => <div role="dialog" aria-label="Project Snapshot" data-layer={layerClassName}>
   {`${projectName} ${projectId} ${sessionId} ${minimized ? "minimized" : "open"}`}<button type="button" onClick={onClose}>Close Project Snapshot</button>
@@ -416,6 +416,15 @@ describe("the All projects link", () => {
     <Route path="/butler" element={<ButlerModePage />} />
     <Route path="/projects" element={<h1>Projects page</h1>} />
   </Routes></MemoryRouter>);
+
+  it("shows a refused Sleep or Wake under the header until dismissed", async () => {
+    const user = userEvent.setup();
+    mount();
+    await user.click(await screen.findByRole("button", { name: "Night toggle" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("Going to sleep was not saved. Try again. Core refused");
+    await user.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
 
   it("opens All projects from the top bar", async () => {
     mountWithProjects();

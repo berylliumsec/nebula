@@ -258,20 +258,15 @@ async function applyOne(api: ApiClient, plan: BulkRuntimePlan): Promise<BulkRunt
       };
       // Naming the current runtime again also cancels a switch still pending on it (Undo).
       const to = plan.to && (!sameRuntime(from, plan.to) || session.pendingRuntimeSwitch) ? plan.to : undefined;
-      // Core clears provider effort when a harness chat moves to a provider,
-      // so the effort follows in a second write once the switch has applied.
-      const effortAfter = Boolean(to && from.backend === "harness" && to.backend === "provider" && plan.effort);
+      // One write: Core keeps the effort and subagents named with a switch,
+      // also while the switch waits for the chat's turn to end.
       const patch: Record<string, unknown> = {};
       if (to) Object.assign(patch, { backend: to.backend, profileId: to.profileId, model: to.model });
-      if (plan.effort && !effortAfter) patch[plan.effort.field] = plan.effort.value;
+      if (plan.effort) patch[plan.effort.field] = plan.effort.value;
       if (plan.subagents) Object.assign(patch, plan.subagents);
-      if (!Object.keys(patch).length && !effortAfter) return { sessionId, previous };
+      if (!Object.keys(patch).length) return { sessionId, previous };
       const result = await api.updateChatAssistantConfig(sessionId, session.revision, patch);
-      const queued = Boolean(result.session?.pendingRuntimeSwitch);
-      if (effortAfter && plan.effort && !queued) {
-        await api.updateChatAssistantConfig(sessionId, result.revision, { [plan.effort.field]: plan.effort.value });
-      }
-      return { sessionId, previous, queued };
+      return { sessionId, previous, queued: Boolean(result.session?.pendingRuntimeSwitch) };
     } catch (caught) { // diagnostic-expected: a refused switch returns Core's reason to its card; the board logs the batch's refusals
       if (attempt === 0 && isRevisionConflict(caught)) continue;
       return { sessionId, error: caughtMessage(caught, "Core did not switch the runtime.") };

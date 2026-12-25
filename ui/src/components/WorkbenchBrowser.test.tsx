@@ -24,6 +24,7 @@ const browserMocks = vi.hoisted(() => ({
   control: vi.fn(),
   create: vi.fn(),
   discardDownload: vi.fn(),
+  executeAction: vi.fn(),
   importDownload: vi.fn(),
   navigate: vi.fn(),
   proxyCaStatus: vi.fn(),
@@ -644,8 +645,8 @@ describe("WorkbenchBrowser", () => {
     expect(createMission).not.toHaveBeenCalled();
     expect(screen.getByRole("alert")).toHaveTextContent("Request budget must be a whole number from 1 through 1000000.");
 
-    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
-    await waitFor(() => expect(screen.getByLabelText("Duration (minutes)")).toHaveValue(4));
+    // The form stays open under the error, with everything already typed.
+    expect(screen.getByLabelText("Duration (minutes)")).toHaveValue(4);
     fireEvent.change(screen.getByLabelText("Request budget"), { target: { value: "250" } });
     fireEvent.submit(screen.getByLabelText("Duration (minutes)").closest("form")!);
     await waitFor(() => expect(createMission).toHaveBeenCalledTimes(1));
@@ -694,8 +695,9 @@ describe("WorkbenchBrowser", () => {
     browserMocks.configureProxy.mockRejectedValueOnce(new Error("native connector unavailable"));
     fireEvent.change(screen.getByLabelText("Capture detail"), { target: { value: "bodies" } });
     expect(await screen.findByRole("alert")).toHaveTextContent("Capture detail was saved, but the native proxy could not apply it: native connector unavailable");
-    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     await waitFor(() => expect(screen.getByLabelText("Capture detail")).toHaveValue("bodies"));
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss research error" }));
+    expect(screen.queryByRole("alert")).toBeNull();
 
     for (const action of ["Rotate", "Revoke"] as const) {
       update.mockRejectedValueOnce(new Error("Core unavailable"));
@@ -704,8 +706,9 @@ describe("WorkbenchBrowser", () => {
       expect(await screen.findByRole("alert")).toHaveTextContent("Core unavailable");
       expect(browserMocks.rotateProxyCa).not.toHaveBeenCalled();
       expect(browserMocks.revokeProxyCa).not.toHaveBeenCalled();
-      fireEvent.click(screen.getByRole("button", { name: "Try again" }));
-      await waitFor(() => expect(screen.getByText("Capture proxy: On · Interception: Off")).toBeVisible());
+      expect(screen.getByText("Capture proxy: On · Interception: Off")).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+      await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
     }
 
   });
@@ -745,7 +748,6 @@ describe("WorkbenchBrowser", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("The previous interception setting was restored");
     await waitFor(() => expect(browserMocks.configureProxy).toHaveBeenCalledTimes(2));
     expect(browserMocks.configureProxy.mock.calls.map((call) => call[4])).toEqual([true, false]);
-    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     await screen.findByText("Capture proxy: On · Interception: Off");
 
     fireEvent.click(screen.getByText("Protected upstream proxy"));
@@ -755,6 +757,69 @@ describe("WorkbenchBrowser", () => {
     fireEvent.click(screen.getByRole("button", { name: "Apply upstream settings" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Upstream settings were saved, but the native proxy could not apply them: upstream connector unavailable");
     expect(update).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ upstreamProxyEnabled: true, upstreamProxyUrl: "http://proxy.example:8080" }));
+  });
+
+  async function openResearch(api: ApiClient, view: string) {
+    runtimeMocks.isTauriRuntime.mockReturnValue(true);
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      return new DOMRect(0, 0, 900, this.classList.contains("browser-toolbar") ? 48 : 600);
+    });
+    renderBrowser(undefined, undefined, scope, undefined, api);
+    await openPage();
+    fireEvent.click(screen.getByRole("button", { name: "Security research workbench" }));
+    fireEvent.click(await screen.findByRole("button", { name: new RegExp(`^${view}`) }));
+  }
+
+  it("keeps Emergency stop usable when stopping an autonomous run fails", async () => {
+    const api = browserApi();
+    const lease = { id: "lease-1", runId: "run-123456789012", sessionId: "browser-session-1", status: "active", scopePolicyRevision: 4, commandsUsed: 0, maxCommands: 5, requestsUsed: 0, maxRequests: 5, allowedRiskClasses: ["passive"] };
+    const stop = vi.fn().mockRejectedValueOnce(new Error("Core timed out")).mockResolvedValue({ leases: [], commands: [], rules: [] });
+    Object.assign(api, { getSecurityBrowserAutomation: vi.fn(async () => ({ leases: [lease], commands: [], rules: [] })), stopSecurityBrowserAutomation: stop });
+    await openResearch(api, "Session");
+    fireEvent.click(await screen.findByRole("button", { name: "Emergency stop" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Core timed out");
+    fireEvent.click(screen.getByRole("button", { name: "Emergency stop" }));
+    await waitFor(() => expect(stop).toHaveBeenCalledTimes(2));
+    expect(screen.queryByText("Core timed out")).toBeNull();
+  });
+
+  it("keeps the loaded research state on screen when a refresh of it fails", async () => {
+    const api = browserApi();
+    const workspace = await api.getSecurityBrowserWorkspace("project-1");
+    const proposed = { id: "action-1", sessionId: "browser-session-1", tabId: "tab-durable", kind: "click", status: "proposed", actionSha256: "0123456789abcdef", proposal: "Click the menu", pageUrl: "https://docs.example.com/guide", scopePolicyRevision: 4, locator: {}, arguments: {}, revision: 2 };
+    let offline = false;
+    api.getSecurityBrowserWorkspace = vi.fn(async () => { if (offline) throw new Error("Core offline"); return { ...workspace, actions: [proposed] }; }) as never;
+    api.decideSecurityBrowserAction = vi.fn(async () => { offline = true; return proposed; }) as never;
+    await openResearch(api, "Actions");
+    fireEvent.click(await screen.findByRole("button", { name: "Approve action" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Research state could not be refreshed: Core offline");
+    expect(screen.getByText("Click the menu")).toBeVisible();
+    offline = false;
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  });
+
+  it("starts an approved action once on a double click and records its result", async () => {
+    const api = browserApi();
+    const workspace = await api.getSecurityBrowserWorkspace("project-1");
+    const approved = { id: "action-1", sessionId: "browser-session-1", tabId: "tab-durable", kind: "click", status: "approved", actionSha256: "0123456789abcdef", proposal: "Click it", pageUrl: "https://docs.example.com/guide", scopePolicyRevision: 4, locator: {}, arguments: {}, revision: 2 };
+    api.getSecurityBrowserWorkspace = vi.fn(async () => ({ ...workspace, actions: [approved] })) as never;
+    const start = vi.fn(async (value: object) => {
+      if (start.mock.calls.length > 1) throw new Error("Browser action is not approved");
+      return { ...value, status: "executing", revision: 3 };
+    });
+    const finish = vi.fn(async (value: object, request: { state: string }) => ({ ...value, status: request.state }));
+    Object.assign(api, { startSecurityBrowserAction: start, finishSecurityBrowserAction: finish });
+    await openResearch(api, "Actions");
+    const execute = await screen.findByRole("button", { name: "Execute once" });
+    fireEvent.click(execute);
+    expect(execute).toHaveTextContent("Starting…");
+    fireEvent.click(execute);
+    await waitFor(() => expect(browserMocks.executeAction).toHaveBeenCalledTimes(1));
+    act(() => eventMocks.handlers.get("nebula-browser-action")?.({ payload: { actionId: "action-1", state: "succeeded" } }));
+    await waitFor(() => expect(finish).toHaveBeenCalledWith(expect.objectContaining({ status: "executing", revision: 3 }), expect.objectContaining({ state: "succeeded" })));
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("answers a native page selection inline and continues the same durable conversation", async () => {

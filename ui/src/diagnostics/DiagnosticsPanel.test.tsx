@@ -43,6 +43,8 @@ vi.mock("../state/WorkspaceContext", () => ({
   useWorkspace: () => mocks.workspace,
 }));
 
+vi.mock("./PerformancePanel", () => ({ PerformancePanel: () => null }));
+
 vi.mock("./logger", () => ({
   diagnosticErrorPresentation: () => undefined,
   diagnosticsFallbackErrors: () => [],
@@ -217,6 +219,18 @@ describe("DiagnosticsPanel", () => {
       confirmLabel: "Export diagnostics",
     }));
     await waitFor(() => expect(mocks.api.exportDiagnostics).toHaveBeenCalledOnce());
+  });
+
+  it("keeps an unsaved log level when the failure filter changes", async () => {
+    const user = userEvent.setup();
+    render(<DiagnosticsPanel />);
+    await screen.findByText("A chat stream could not complete.");
+    await user.click(screen.getByText("Advanced diagnostics and logging"));
+    await user.selectOptions(screen.getByLabelText("Global level"), "debug");
+    await user.selectOptions(screen.getByLabelText("Filter diagnostic errors by feature"), "chat");
+    await waitFor(() => expect(mocks.api.diagnosticErrors).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.getByLabelText("Global level")).toBeEnabled());
+    expect(screen.getByLabelText("Global level")).toHaveValue("debug");
   });
 
   it("confirms every protected reveal and copy and keeps detail out of exports", async () => {

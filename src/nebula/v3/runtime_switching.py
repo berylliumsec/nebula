@@ -144,7 +144,14 @@ class RuntimeSwitchService:
         }
 
     @staticmethod
-    def normalize_metadata(session, metadata, binding, *, preserve_selection=False):
+    def normalize_metadata(
+        session, metadata, binding, *, preserve_selection=False, chosen=()
+    ):
+        """Bind the settings to the new runtime.
+
+        A harness chat's carried provider choices are reset when it moves to a
+        provider; the ones this request names (``chosen``) are kept.
+        """
         metadata = dict(metadata)
         metadata.pop("pending_runtime_switch", None)
         backend = binding["backend"]
@@ -177,7 +184,8 @@ class RuntimeSwitchService:
             session.backend == ChatBackend.HARNESS
             and binding["backend"] == ChatBackend.PROVIDER
         ):
-            metadata.pop("provider_subagent", None)
+            if "allow_subagents" not in chosen:
+                metadata.pop("provider_subagent", None)
             reset = {
                 "allow_subagents": False,
                 "mcp_server_ids": [],
@@ -188,6 +196,7 @@ class RuntimeSwitchService:
                 "harness_mode": None,
                 "harness_cyber_access_program": None,
             }
+            reset = {k: v for k, v in reset.items() if k not in chosen}
             metadata.update(
                 {k: v for k, v in reset.items() if not k.startswith("harness_")}
             )
@@ -294,6 +303,7 @@ class RuntimeSwitchService:
         max_output_tokens=None,
         confirmation_revision=None,
         preserve_selection=False,
+        chosen=(),
         reviewed=None,
         accept_compaction=False,
     ) -> ChatSession:
@@ -326,7 +336,11 @@ class RuntimeSwitchService:
 
         binding = {**binding, "backend": ChatBackend(binding["backend"])}
         metadata = self.normalize_metadata(
-            session, metadata, binding, preserve_selection=preserve_selection
+            session,
+            metadata,
+            binding,
+            preserve_selection=preserve_selection,
+            chosen=chosen,
         )
         selected_session = session.model_copy(update={**binding, "metadata": metadata})
         selected = await chat_assistant_config(self.store, selected_session)
@@ -415,6 +429,7 @@ class RuntimeSwitchService:
                     "activation_revision": expected_revision + 1,
                     "max_output_tokens": max_output_tokens,
                     **({"preserve_selection": True} if preserve_selection else {}),
+                    **({"chosen": sorted(chosen)} if chosen else {}),
                 }
                 changes = {
                     "metadata": {**current.metadata, "pending_runtime_switch": desired}
@@ -586,6 +601,7 @@ class RuntimeSwitchService:
                 if session.revision == pending.get("activation_revision")
                 else None,
                 preserve_selection=pending.get("preserve_selection") is True,
+                chosen=pending.get("chosen") or (),
             )
             return None if saved.metadata.get("pending_runtime_switch") else saved
         except ConflictError:  # diagnostic-expected: another turn or runtime selection won the revision claim.

@@ -336,6 +336,14 @@ export function DiagnosticsPanel({ hidden = false }: { hidden?: boolean } = {}) 
   const confirm = useConfirmation();
   const [settings, setSettings] = useState<DiagnosticSettings>();
   const [draft, setDraft] = useState<DiagnosticSettings>();
+  // The settings the draft started from; a refresh replaces only an unedited draft.
+  const draftBaseRef = useRef("");
+  const adoptSettings = useCallback((next: DiagnosticSettings) => {
+    const base = draftBaseRef.current;
+    draftBaseRef.current = JSON.stringify(next);
+    setSettings(next);
+    setDraft((current) => !current || JSON.stringify(current) === base ? next : current);
+  }, []);
   const [status, setStatus] = useState<DiagnosticStatus>();
   const [liveHealth, setLiveHealth] = useState<HealthResponse>();
   const [liveSetup, setLiveSetup] = useState<SetupStatus>();
@@ -381,9 +389,7 @@ export function DiagnosticsPanel({ hidden = false }: { hidden?: boolean } = {}) 
         ]);
         if (stale()) return;
         if (settingsResult.status === "fulfilled") {
-          const normalized = normalizeDiagnosticSettings(settingsResult.value);
-          setSettings(normalized);
-          setDraft(normalized);
+          adoptSettings(normalizeDiagnosticSettings(settingsResult.value));
         } else noteFailure("logging preferences", settingsResult.reason);
         if (statusResult.status === "fulfilled") setStatus(statusResult.value);
         else noteFailure("logger health", statusResult.reason);
@@ -444,8 +450,7 @@ export function DiagnosticsPanel({ hidden = false }: { hidden?: boolean } = {}) 
         if (settingsResult.status === "fulfilled") {
           const normalized = normalizeDiagnosticSettings(settingsResult.value);
           setDiagnosticSettings(normalized);
-          setSettings(normalized);
-          setDraft(normalized);
+          adoptSettings(normalized);
         } else noteFailure("logging preferences", settingsResult.reason);
         if (filesResult.status === "fulfilled") {
           setStatus(filesResult.value?.health);
@@ -600,6 +605,7 @@ export function DiagnosticsPanel({ hidden = false }: { hidden?: boolean } = {}) 
       if (!updated) throw new Error("Nebula Core is not connected.");
       const normalizedSettings = normalizeDiagnosticSettings(updated);
       setDiagnosticSettings(normalizedSettings);
+      draftBaseRef.current = JSON.stringify(normalizedSettings);
       setSettings(normalizedSettings);
       setDraft(normalizedSettings);
       announceSettingsSaved("Diagnostic logging preferences updated.");

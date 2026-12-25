@@ -1,5 +1,6 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
-import { StrictMode } from "react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { StrictMode, useState } from "react";
+import { flushSync } from "react-dom";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { ApiClient } from "../api/client";
@@ -432,5 +433,147 @@ describe("NotesPanel", () => {
     render(panel([{ ...note, id: "late-note", title: "Late", body: "Body" }]));
     expect(await screen.findByRole("region", { name: "Edit Late" })).toBeVisible();
     expect(screen.getByText("Saved")).toBeVisible();
+  });
+
+  const showList = (api: Partial<ApiClient>, compactEditor = false) => render(<DialogProvider><NotesPanel compactEditor={compactEditor} api={api as ApiClient} engagementId="eng-1" /></DialogProvider>);
+  const listed = (...items: ObservationSummary[]) => ({ items, total: items.length });
+  const settle = (ms: number) => act(async () => { await new Promise((resolve) => setTimeout(resolve, ms)); });
+  const editor = async (value: string) => {
+    const body = await screen.findByRole("textbox", { name: "Note body" });
+    await waitFor(() => expect(body).toHaveValue(value));
+    return body;
+  };
+
+  it("keeps the caret in a new note when autosave creates it", async () => {
+    const user = userEvent.setup();
+    const updateObservation = vi.fn(async (_id, request) => ({ ...note, ...request, id: "new-note", revision: 2 }));
+    showList({ listObservations: vi.fn().mockResolvedValue(listed()), createObservation: vi.fn(async (request) => ({ ...note, ...request, id: "new-note" })) as never, updateObservation: updateObservation as never });
+    await user.click(await screen.findByRole("button", { name: "New note" }));
+    await user.type(screen.getByLabelText("Note title"), "T");
+    await user.type(screen.getByLabelText("Note body"), "Hello");
+    await screen.findByText("Saved", {}, { timeout: 2500 });
+    await user.keyboard(" world");
+    expect(screen.getByLabelText("Note body")).toHaveValue("Hello world");
+    await waitFor(() => expect(updateObservation).toHaveBeenCalledWith("new-note", expect.objectContaining({ body: "Hello world" })), { timeout: 2500 });
+    await screen.findByText("Saved");
+    await user.click(screen.getByRole("button", { name: "Create note" }));
+    expect(screen.getByLabelText("Note body")).toHaveValue("");
+  });
+
+  it("asks which version to keep when a refresh brings another save, and saves neither by itself", async () => {
+    const user = userEvent.setup();
+    const elsewhere = { ...note, body: "from elsewhere", revision: 2 };
+    const updateObservation = vi.fn(async (_id, request) => ({ ...elsewhere, ...request, revision: 3 }));
+    showList({ listObservations: vi.fn().mockResolvedValueOnce(listed(note)).mockResolvedValue(listed(elsewhere)), updateObservation: updateObservation as never });
+    const body = await editor(note.body);
+    await user.type(body, " mine");
+    await user.click(screen.getByRole("button", { name: "Refresh notes" }));
+    const notice = await screen.findByRole("alert");
+    expect(notice).toHaveTextContent("This note was changed elsewhere");
+    expect(notice).toHaveTextContent("from elsewhere");
+    await user.type(body, "!");
+    await settle(800);
+    expect(body).toHaveValue(`${note.body} mine!`);
+    expect(updateObservation).not.toHaveBeenCalled();
+    await user.click(within(notice).getByRole("button", { name: "Keep my version" }));
+    await waitFor(() => expect(updateObservation).toHaveBeenCalledWith("note-1", expect.objectContaining({ body: `${note.body} mine!`, expectedRevision: 2 })));
+    await screen.findByText("Saved");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("reads the newer version when Core refuses a stale save, and can switch to it", async () => {
+    const user = userEvent.setup();
+    const elsewhere = { ...note, title: "Renamed elsewhere", revision: 2 };
+    const updateObservation = vi.fn().mockRejectedValue(Object.assign(new Error("revision conflict"), { status: 409 }));
+    showList({ listObservations: vi.fn().mockResolvedValue(listed(note)), updateObservation, getObservation: vi.fn().mockResolvedValue(elsewhere) });
+    const body = await editor(note.body);
+    await user.type(body, " mine");
+    const notice = await screen.findByRole("alert", {}, { timeout: 2500 });
+    expect(notice).toHaveTextContent("This note was changed elsewhere");
+    expect(body).toHaveValue(`${note.body} mine`);
+    await user.click(within(notice).getByRole("button", { name: "Use saved version" }));
+    expect(screen.getByLabelText("Note title")).toHaveValue("Renamed elsewhere");
+    expect(screen.getByLabelText("Note body")).toHaveValue(note.body);
+    await settle(800);
+    expect(updateObservation).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps unsaved text when its note was deleted elsewhere", async () => {
+    const user = userEvent.setup();
+    const other = { ...note, id: "note-2", title: "Other note" };
+    const createObservation = vi.fn(async (request) => ({ ...note, ...request, id: "note-3" }));
+    showList({ listObservations: vi.fn().mockResolvedValueOnce(listed(note, other)).mockResolvedValue(listed(other)), createObservation: createObservation as never });
+    await user.type(await editor(note.body), " mine");
+    await user.click(screen.getByRole("button", { name: "Refresh notes" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("This note was deleted elsewhere");
+    expect(screen.getByLabelText("Note body")).toHaveValue(`${note.body} mine`);
+    await settle(800);
+    expect(createObservation).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(createObservation).toHaveBeenCalledWith(expect.objectContaining({ body: `${note.body} mine` })));
+  });
+
+  it("leaves an emptied new note on the phone, and explains one that needs a title", async () => {
+    const user = userEvent.setup();
+    showList({ listObservations: vi.fn().mockResolvedValue(listed(note)) }, true);
+    await user.click(await screen.findByRole("button", { name: "Create note" }));
+    await user.type(screen.getByLabelText("Note body"), "x");
+    await user.click(screen.getByRole("button", { name: "Project notes" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("Add a title to save this note");
+    expect(screen.getByLabelText("Note title")).toHaveFocus();
+    await user.clear(screen.getByLabelText("Note body"));
+    await user.click(screen.getByRole("button", { name: "Project notes" }));
+    expect(screen.queryByRole("button", { name: "Project notes" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Create note" }));
+    await user.type(screen.getByLabelText("Note body"), "y");
+    await user.click(screen.getByRole("button", { name: "Project notes" }));
+    await user.click(screen.getByRole("button", { name: "Discard note" }));
+    await user.click(screen.getByRole("button", { name: /Initial note/ }));
+    expect(screen.getByLabelText("Note body")).toHaveValue(note.body);
+  });
+
+  it("starts a new note after deleting the only note, whose save had failed", async () => {
+    const user = userEvent.setup();
+    showList({ listObservations: vi.fn().mockResolvedValue(listed(note)), updateObservation: vi.fn().mockRejectedValue(new Error("offline")), observationDependencies: vi.fn().mockResolvedValue({ deletable: true, reports: [] }), deleteObservation: vi.fn().mockResolvedValue(undefined) });
+    await user.type(await editor(note.body), "z");
+    await screen.findByText("Save failed", {}, { timeout: 2500 });
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    await user.click(await screen.findByRole("button", { name: "Delete note" }));
+    await user.click(await screen.findByRole("button", { name: "New note" }));
+    expect(screen.getByLabelText("Note title")).toHaveValue("");
+  });
+
+  it("holds autosave while a deletion is being confirmed and resumes it when cancelled", async () => {
+    const user = userEvent.setup();
+    const updateObservation = vi.fn(async (_id, request) => ({ ...note, ...request, revision: 2 }));
+    const deleteObservation = vi.fn().mockResolvedValue(undefined);
+    showList({ listObservations: vi.fn().mockResolvedValue(listed(note)), updateObservation: updateObservation as never, observationDependencies: vi.fn().mockResolvedValue({ deletable: true, reports: [] }), deleteObservation });
+    await user.type(await editor(note.body), "z");
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    await screen.findByRole("button", { name: "Delete note" });
+    await settle(800);
+    expect(updateObservation).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(updateObservation).toHaveBeenCalledTimes(1), { timeout: 2500 });
+    await screen.findByText("Saved");
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    await user.click(await screen.findByRole("button", { name: "Delete note" }));
+    await waitFor(() => expect(deleteObservation).toHaveBeenCalledWith("note-1", 2));
+  });
+
+  it("opens the next note after deleting one with unsaved text through the workspace", async () => {
+    const user = userEvent.setup();
+    const other = { ...note, id: "note-2", title: "Other note", body: "Other body" };
+    function Workspace() {
+      const [notes, setNotes] = useState([note, other]);
+      return <NotesPanel api={{ observationDependencies: vi.fn().mockResolvedValue({ deletable: true, reports: [] }) } as unknown as ApiClient} engagementId="eng-1" initialNotes={notes} initialNotesReady
+        deleteObservation={async (id) => { flushSync(() => setNotes((current) => current.filter((item) => item.id !== id))); }} />;
+    }
+    render(<DialogProvider><Workspace /></DialogProvider>);
+    await user.type(await editor(note.body), "z");
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    await user.click(await screen.findByRole("button", { name: "Delete note" }));
+    await editor("Other body");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });

@@ -236,7 +236,10 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
   const [workspace, setWorkspace] = useState<SecurityBrowserWorkspace>();
   const [workspaceLoading, setWorkspaceLoading] = useState(true);
   const [sessionHydrated, setSessionHydrated] = useState(false);
+  // A failed load of the saved research state, apart from a failed action on it.
   const [workspaceError, setWorkspaceError] = useState<string>();
+  const [researchError, setResearchError] = useState<string>();
+  const [startingActionId, setStartingActionId] = useState<string>();
   const [nativeScopeSignals, setNativeScopeSignals] = useState<Record<string, string | null>>({});
   const [sessionId, setSessionId] = useState<string | undefined>(() => searchParams.get("browserSession") ?? undefined);
   const [retiredResearchView] = useState(() => searchParams.has("assessment") || searchParams.has("candidate") || ["intruder", "automate"].includes(searchParams.get("tool") ?? searchParams.get("browserTool") ?? ""));
@@ -661,43 +664,43 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
     event.preventDefault();
     if (automationBusy || !activeSession || !activeIdentity || !activeTab?.created) return;
     if (!deviceId || activeSession.deviceOwner !== deviceId) {
-      setWorkspaceError("This desktop browser is not paired to the selected session yet. Keep the session open, then retry after its device owner is saved.");
+      setResearchError("This desktop browser is not paired to the selected session yet. Keep the session open, then retry after its device owner is saved.");
       return;
     }
     const target = automationTarget.trim() || activeTab.url || "";
     const targetDecision = evaluateBrowserScope(target, scope);
     if (targetDecision.state !== "in_scope") {
-      setWorkspaceError(`The autonomous run was not started because its target is not in Project scope. ${targetDecision.detail}`);
+      setResearchError(`The autonomous run was not started because its target is not in Project scope. ${targetDecision.detail}`);
       return;
     }
     const runtime = selectedAutomationRuntime;
     const model = automationModel.trim() || runtime?.defaultModel || runtime?.models[0] || "";
     if (!runtime || !model) {
-      setWorkspaceError("Choose a healthy provider or harness and model before starting the autonomous web test.");
+      setResearchError("Choose a healthy provider or harness and model before starting the autonomous web test.");
       return;
     }
     const credentialRefs = automationCredentialRefs.split(",").map((value) => value.trim()).filter(Boolean);
     if (automationRisks.includes("credential_use") && !credentialRefs.length) {
-      setWorkspaceError("Credential use is selected, but no credential reference was supplied. Enter an existing vault reference; never enter the secret itself.");
+      setResearchError("Credential use is selected, but no credential reference was supplied. Enter an existing vault reference; never enter the secret itself.");
       return;
     }
     const durationMinutes = integerBudget(automationDuration);
     const maxCommands = integerBudget(automationMaxCommands);
     const maxRequests = integerBudget(automationMaxRequests);
     if (!Number.isInteger(durationMinutes) || durationMinutes < 1 || durationMinutes > 60) {
-      setWorkspaceError("Duration must be a whole number of minutes from 1 through 60.");
+      setResearchError("Duration must be a whole number of minutes from 1 through 60.");
       return;
     }
     if (!Number.isInteger(maxCommands) || maxCommands < 1 || maxCommands > 100) {
-      setWorkspaceError("Tool-call budget must be a whole number from 1 through 100.");
+      setResearchError("Tool-call budget must be a whole number from 1 through 100.");
       return;
     }
     if (!Number.isInteger(maxRequests) || maxRequests < 1 || maxRequests > 1_000_000) {
-      setWorkspaceError("Request budget must be a whole number from 1 through 1000000.");
+      setResearchError("Request budget must be a whole number from 1 through 1000000.");
       return;
     }
     setAutomationBusy(true);
-    setWorkspaceError(undefined);
+    setResearchError(undefined);
     try {
       const run = await api.createMission({
         engagementId: projectId,
@@ -726,7 +729,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
       await refreshAutomationStatus();
     } catch (caught) {
       void logCaughtDiagnostic("interface.security_browser.automation_start_failed", "The autonomous browser test could not be started.", caught, "workbench_browser");
-      setWorkspaceError(`${errorMessage(caught)} No browser lease was started.`);
+      setResearchError(`${errorMessage(caught)} No browser lease was started.`);
     } finally {
       setAutomationBusy(false);
     }
@@ -764,6 +767,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
     setWorkspaceLoading(true);
     setSessionHydrated(false);
     setWorkspaceError(undefined);
+    setResearchError(undefined);
     setSessionId(undefined);
     hydratedProjectRef.current = undefined;
     void refreshWorkspace();
@@ -805,7 +809,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
           await api.finishSecurityBrowserHandoff(claimed, "failed", errorMessage(caught), deviceId).catch((receiptCaught) => {
             void logCaughtDiagnostic("interface.security_browser.handoff_receipt_failed", "A failed browser handoff could not be recorded.", receiptCaught, "workbench_browser");
           });
-          setWorkspaceError(errorMessage(caught));
+          setResearchError(errorMessage(caught));
         }
         await refreshWorkspace();
       } catch (caught) {
@@ -1051,7 +1055,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
               else artifactIds.responseBodyArtifactId = artifact.id;
             } catch (caught) {
               void logCaughtDiagnostic("interface.security_browser.body_artifact_failed", "A bounded browser body could not be redacted and stored as an artifact.", caught, "workbench_browser");
-              setWorkspaceError(`${errorMessage(caught)} The traffic metadata was retained without the unsafe body.`);
+              setResearchError(`${errorMessage(caught)} The traffic metadata was retained without the unsafe body.`);
             }
           }
           const exchange = await listenerContextRef.current.api.recordSecurityBrowserTraffic(payload.sessionId, {
@@ -1077,7 +1081,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
         };
         void save().catch((caught) => {
           void logCaughtDiagnostic("interface.security_browser.traffic_persist_failed", "Captured browser traffic could not be persisted.", caught, "workbench_browser");
-          setWorkspaceError(`${errorMessage(caught)} Traffic remained local to the native capture event and was not added to the durable timeline.`);
+          setResearchError(`${errorMessage(caught)} Traffic remained local to the native capture event and was not added to the durable timeline.`);
         });
       }),
       listen<BrowserWebSocketFrameEvent>("nebula-browser-websocket-frame", ({ payload }) => {
@@ -1110,7 +1114,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
         } : current))).catch((caught) => {
           websocketExchangeRef.current.delete(key);
           void logCaughtDiagnostic("interface.security_browser.websocket_persist_failed", "A WebSocket frame could not be persisted.", caught, "workbench_browser");
-          setWorkspaceError(`${errorMessage(caught)} The frame was not added to the durable timeline.`);
+          setResearchError(`${errorMessage(caught)} The frame was not added to the durable timeline.`);
         });
       }),
       listen<BrowserActionEvent>("nebula-browser-action", ({ payload }) => {
@@ -1126,7 +1130,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
           actions: current.actions.map((action) => action.id === updated.id ? updated : action),
         } : current)).catch((caught) => {
           void logCaughtDiagnostic("interface.security_browser.action_receipt_failed", "A browser action receipt could not be persisted.", caught, "workbench_browser");
-          setWorkspaceError(`${errorMessage(caught)} The native action result requires recovery before another action runs.`);
+          setResearchError(`${errorMessage(caught)} The native action result requires recovery before another action runs.`);
         });
       }),
     ]).then((unlisteners) => { if (disposed) unlisteners.forEach((stop) => stop()); else stops.push(...unlisteners); });
@@ -1182,7 +1186,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
         } : current))
         .catch((caught) => {
           void logCaughtDiagnostic("interface.security_browser.session_sync_failed", "Browser tabs could not be persisted.", caught, "workbench_browser");
-          setWorkspaceError(`${errorMessage(caught)} Refresh the research session and retry.`);
+          setResearchError(`${errorMessage(caught)} Refresh the research session and retry.`);
         });
     }, 350);
     return () => window.clearTimeout(timer);
@@ -1455,7 +1459,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
       await selectResearchSession(session);
     } catch (caught) {
       void logCaughtDiagnostic("interface.security_browser.identity_session_select_failed", "A browser session could not be created for the selected identity.", caught, "workbench_browser");
-      setWorkspaceError(errorMessage(caught));
+      setResearchError(errorMessage(caught));
     } finally {
       setIdentityBusy(false);
     }
@@ -1466,7 +1470,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
     const name = identityName.trim();
     if (!name || identityBusy) return;
     setIdentityBusy(true);
-    setWorkspaceError(undefined);
+    setResearchError(undefined);
     try {
       const identity = await api.createSecurityBrowserIdentity(projectId, { name });
       const session = await api.createSecurityBrowserSession(projectId, {
@@ -1483,7 +1487,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
       await selectResearchSession(session);
     } catch (caught) {
       void logCaughtDiagnostic("interface.security_browser.identity_create_failed", "A browser identity and its initial session could not be created.", caught, "workbench_browser");
-      setWorkspaceError(errorMessage(caught));
+      setResearchError(errorMessage(caught));
     } finally {
       setIdentityBusy(false);
     }
@@ -1491,7 +1495,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
 
   const updateCaptureMode = async (captureMode: SecurityBrowserSession["captureMode"]) => {
     if (!activeSession) return;
-    setWorkspaceError(undefined);
+    setResearchError(undefined);
     let saved = false;
     try {
       const updated = await api.updateSecurityBrowserCapture(activeSession, {
@@ -1518,7 +1522,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
     } catch (caught) {
       void logCaughtDiagnostic("interface.security_browser.capture_mode_update_failed", "The browser capture detail could not be updated.", caught, "workbench_browser");
       if (saved) await refreshWorkspace();
-      setWorkspaceError(saved
+      setResearchError(saved
         ? `Capture detail was saved, but the native proxy could not apply it: ${errorMessage(caught)} Reopen the tab or retry this setting.`
         : errorMessage(caught));
     }
@@ -1526,7 +1530,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
 
   const updateUpstreamProxy = async () => {
     if (!activeSession) return;
-    setWorkspaceError(undefined);
+    setResearchError(undefined);
     let saved = false;
     try {
       const updated = await api.updateSecurityBrowserCapture(activeSession, {
@@ -1554,7 +1558,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
     } catch (caught) {
       void logCaughtDiagnostic("interface.security_browser.upstream_proxy_update_failed", "The upstream proxy configuration could not be applied.", caught, "workbench_browser");
       if (saved) await refreshWorkspace();
-      setWorkspaceError(saved
+      setResearchError(saved
         ? `Upstream settings were saved, but the native proxy could not apply them: ${errorMessage(caught)} Reopen the tab or retry these settings.`
         : `${errorMessage(caught)} No upstream credentials were returned to the UI or AI.`);
     }
@@ -1572,7 +1576,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
       });
       if (!approved) { setInterceptionUpdating(false); return; }
     }
-    setWorkspaceError(undefined);
+    setResearchError(undefined);
     try {
       const resumedTransactionIds = await workbenchBrowser.configureProxy(projectId, activeSession.id, {
         enabled: activeSession.upstreamProxyEnabled,
@@ -1601,7 +1605,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
             .map((intercept) => api.decideSecurityBrowserIntercept(intercept, "forward", operatorId)));
         } catch (caught) {
           void logCaughtDiagnostic("interface.security_browser.intercept_resume_reconcile_failed", "A resumed native request could not be reconciled with its durable queue entry.", caught, "workbench_browser");
-          setWorkspaceError("Requests resumed in the native browser, but the Intercept queue could not refresh. Reopen the research workbench to reconcile its saved state.");
+          setResearchError("Requests resumed in the native browser, but the Intercept queue could not refresh. Reopen the research workbench to reconcile its saved state.");
         }
       }
       setNotice({ kind: "info", message: interceptionEnabled ? "Interception enabled. In-scope requests now pause durably for up to 60 seconds." : "Interception disabled. New requests pass through the capture proxy without pausing." });
@@ -1614,11 +1618,11 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
           credentialRef: activeSession.upstreamProxyCredentialRef,
         }, activeSession.captureMode === "bodies", activeSession.interceptionEnabled);
         await refreshWorkspace();
-        setWorkspaceError(`${errorMessage(caught)} The previous interception setting was restored. Retry from Session.`);
+        setResearchError(`${errorMessage(caught)} The previous interception setting was restored. Retry from Session.`);
       } catch (restoreError) {
         void logCaughtDiagnostic("interface.security_browser.interception_restore_failed", "The previous native interception setting could not be restored.", restoreError, "workbench_browser");
         await refreshWorkspace();
-        setWorkspaceError(`${errorMessage(caught)} Native interception may differ from the saved setting: ${errorMessage(restoreError)} Reopen the browser session before making another request.`);
+        setResearchError(`${errorMessage(caught)} Native interception may differ from the saved setting: ${errorMessage(restoreError)} Reopen the browser session before making another request.`);
       }
     } finally { setInterceptionUpdating(false); }
   };
@@ -1630,7 +1634,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
       try { path = await workbenchBrowser.revealProxyCa(projectId); }
       catch (caught) {
         void logCaughtDiagnostic("interface.security_browser.proxy_ca_reveal_failed", "The Project capture proxy CA could not be revealed.", caught, "workbench_browser");
-        setWorkspaceError(errorMessage(caught)); return false;
+        setResearchError(errorMessage(caught)); return false;
       }
       const approved = await confirm({
         title: "Enable Project capture proxy?",
@@ -1640,7 +1644,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
       if (!approved) return false;
       setCaTrustAcknowledged(true);
     }
-    setWorkspaceError(undefined);
+    setResearchError(undefined);
     let saved = false;
     try {
       const updated = await api.updateSecurityBrowserCapture(activeSession, {
@@ -1669,7 +1673,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
     } catch (caught) {
       void logCaughtDiagnostic("interface.security_browser.proxy_update_failed", "The browser capture proxy setting could not be updated.", caught, "workbench_browser");
       if (saved) await refreshWorkspace();
-      setWorkspaceError(saved
+      setResearchError(saved
         ? `Capture proxy setting was saved, but the native tab could not switch: ${errorMessage(caught)} Reopen the tab to use the saved mode.`
         : errorMessage(caught));
       return false;
@@ -1692,7 +1696,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
       setNotice({ kind: "info", message: "The Project CA was rotated. Trust the new certificate before enabling HTTPS capture." });
     } catch (caught) {
       void logCaughtDiagnostic("interface.security_browser.proxy_ca_rotate_failed", "The Project browser CA could not be rotated.", caught, "workbench_browser");
-      setWorkspaceError(errorMessage(caught));
+      setResearchError(errorMessage(caught));
     }
   };
 
@@ -1703,7 +1707,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
       setNotice({ kind: "info", message: `Project certificate revealed at ${path}. Import only this certificate into the OS trust store.` });
     } catch (caught) {
       void logCaughtDiagnostic("interface.security_browser.proxy_ca_reveal_failed", "The Project capture proxy CA could not be revealed.", caught, "workbench_browser");
-      setWorkspaceError(errorMessage(caught));
+      setResearchError(errorMessage(caught));
     }
   };
 
@@ -1723,18 +1727,22 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
       setNotice({ kind: "info", message: "The Project CA was revoked and HTTPS capture is disabled." });
     } catch (caught) {
       void logCaughtDiagnostic("interface.security_browser.proxy_ca_revoke_failed", "The Project browser CA could not be revoked.", caught, "workbench_browser");
-      setWorkspaceError(errorMessage(caught));
+      setResearchError(errorMessage(caught));
     }
   };
 
   const executeApprovedAction = async (action: import("../api/types").SecurityBrowserAction) => {
-    if (!desktop) { setWorkspaceError("Approved actions execute only in the desktop browser that owns the live tab."); return; }
+    if (!desktop) { setResearchError("Approved actions execute only in the desktop browser that owns the live tab."); return; }
     const tab = tabsRef.current.find((item) => item.id === action.tabId);
     if (!tab?.created || tab.url !== action.pageUrl) {
-      setWorkspaceError("The approved action's exact live tab and page are not open. Restore that tab or propose the action again.");
+      setResearchError("The approved action's exact live tab and page are not open. Restore that tab or propose the action again.");
       return;
     }
-    setWorkspaceError(undefined);
+    // Claimed before Core answers: a second click must not start it again and drop the first run's result.
+    if (actionExecutionRef.current.has(action.id)) return;
+    actionExecutionRef.current.set(action.id, action);
+    setStartingActionId(action.id);
+    setResearchError(undefined);
     let executing: import("../api/types").SecurityBrowserAction | undefined;
     try {
       executing = await api.startSecurityBrowserAction(action);
@@ -1760,7 +1768,9 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
           void logCaughtDiagnostic("interface.security_browser.action_start_recovery_failed", "A failed browser action could not be reconciled.", receiptError, "workbench_browser");
         }
       }
-      setWorkspaceError(errorMessage(caught));
+      setResearchError(errorMessage(caught));
+    } finally {
+      setStartingActionId(undefined);
     }
   };
 
@@ -1777,7 +1787,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
 
   const saveExchangeToRepeater = async (exchange: SecurityBrowserExchange) => {
     if (!activeSession || !activeIdentity) return;
-    setWorkspaceError(undefined);
+    setResearchError(undefined);
     try {
       const forbidden = /authorization|proxy-authorization|cookie|set-cookie|csrf|xsrf|api[-_]?key|token/i;
       const headers = Object.entries(exchange.requestHeaders)
@@ -1795,7 +1805,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
       setNotice({ kind: "info", message: "The captured request is now a durable Repeater request. Secret headers were excluded; the native identity retains cookies." });
     } catch (caught) {
       void logCaughtDiagnostic("interface.security_browser.repeater_import_failed", "A captured request could not be saved to Repeater.", caught, "workbench_browser");
-      setWorkspaceError(`${errorMessage(caught)} The captured exchange was not changed.`);
+      setResearchError(`${errorMessage(caught)} The captured exchange was not changed.`);
     }
   };
 
@@ -1803,7 +1813,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
     event.preventDefault();
     if (!activeSession || !activeTab?.created || !activeTab.url || !replayExchange || replayBusy) return;
     setReplayBusy(true);
-    setWorkspaceError(undefined);
+    setResearchError(undefined);
     try {
       const headers = JSON.parse(replayHeaders) as unknown;
       if (!headers || Array.isArray(headers) || typeof headers !== "object" || !Object.values(headers).every((value) => typeof value === "string")) {
@@ -1824,7 +1834,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
       setNotice({ kind: "info", message: "Replay proposal is ready for exact operator approval. No request has been sent." });
     } catch (caught) {
       void logCaughtDiagnostic("interface.security_browser.replay_proposal_failed", "The edited browser request could not be prepared for approval.", caught, "workbench_browser");
-      setWorkspaceError(errorMessage(caught));
+      setResearchError(errorMessage(caught));
     } finally {
       setReplayBusy(false);
     }
@@ -1868,7 +1878,9 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
       <button type="button" className={researchView === "session" ? "active" : ""} onClick={() => setResearchView("session")}><History size={14} /> Session</button>
     </nav>}
   >
-    {workspaceLoading ? <div className="browser-research-empty"><LoaderCircle className="spin" size={18} /> Loading durable browser state…</div> : workspaceError ? <div className="browser-research-empty error" role="alert"><strong>Research state is unavailable</strong><span>{workspaceError}</span><button className="button secondary" type="button" onClick={() => void refreshWorkspace()}>Try again</button></div> : (["target", "intercepts", "repeater"] as const).includes(researchView as "target" | "intercepts" | "repeater") || researchView === "analyze" ? <BrowserResearchSuite draftStore={repeaterDraftStore.current} onOpenRepeater={() => setResearchView("repeater")} api={api} desktop={desktop} identity={activeIdentity} operatorId={operatorId} projectId={projectId} session={activeSession} view={(researchView === "analyze" ? "utilities" : researchView) as BrowserResearchToolView} /> : researchView === "traffic" ? <div className="browser-traffic-workbench">
+    {researchError && <div className="browser-notice error" role="alert"><span>{researchError}</span><button type="button" title="Read the saved research state again" onClick={() => { setResearchError(undefined); void refreshWorkspace(); }}>Refresh</button><button className="browser-notice-dismiss" type="button" aria-label="Dismiss research error" title="Dismiss" onClick={() => setResearchError(undefined)}><X size={14} /></button></div>}
+    {workspaceError && workspace && <div className="browser-notice error" role="alert"><span>Research state could not be refreshed: {workspaceError}</span><button type="button" onClick={() => void refreshWorkspace()}>Try again</button></div>}
+    {workspaceLoading ? <div className="browser-research-empty"><LoaderCircle className="spin" size={18} /> Loading durable browser state…</div> : workspaceError && !workspace ? <div className="browser-research-empty error" role="alert"><strong>Research state is unavailable</strong><span>{workspaceError}</span><button className="button secondary" type="button" onClick={() => void refreshWorkspace()}>Try again</button></div> : (["target", "intercepts", "repeater"] as const).includes(researchView as "target" | "intercepts" | "repeater") || researchView === "analyze" ? <BrowserResearchSuite draftStore={repeaterDraftStore.current} onOpenRepeater={() => setResearchView("repeater")} api={api} desktop={desktop} identity={activeIdentity} operatorId={operatorId} projectId={projectId} session={activeSession} view={(researchView === "analyze" ? "utilities" : researchView) as BrowserResearchToolView} /> : researchView === "traffic" ? <div className="browser-traffic-workbench">
       <div className="browser-research-toolbar"><span>Metadata and redacted headers</span><button type="button" disabled={selectedExchangeIds.length !== 2} onClick={() => setSelectedExchangeIds([])}><GitCompareArrows size={13} /> {selectedExchangeIds.length === 2 ? "Clear comparison" : "Select two to compare"}</button></div>
       {comparison && <div className="browser-exchange-diff"><strong>Authorization response diff</strong><span>Status: {comparison.status}</span><span>Bytes: {comparison.bytes}</span><span>{comparison.changedHeaders.length ? `${comparison.changedHeaders.length} response headers changed: ${comparison.changedHeaders.join(", ")}` : "Response headers are identical."}</span></div>}
       {sessionTraffic.length ? <ol className="browser-traffic-list">{[...sessionTraffic].reverse().map((exchange) => <li key={exchange.id} className={selectedExchangeIds.includes(exchange.id) ? "selected" : ""}>
@@ -1877,7 +1889,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
       </li>)}</ol> : <div className="browser-research-empty"><Network size={20} /><strong>No captured traffic</strong><span>Traffic appears here when the native interception proxy is available and capture is enabled.</span></div>}
       {replayExchange && <form className="browser-replay-editor" onSubmit={proposeReplay}><header><strong>Edit request · no request sent yet</strong><button type="button" aria-label="Close request editor" onClick={() => setReplayExchange(undefined)}><X size={14} /></button></header><label>Method<input value={replayMethod} maxLength={16} onChange={(event) => setReplayMethod(event.target.value.toUpperCase())} /></label><label>URL<input value={replayUrl} maxLength={16384} onChange={(event) => setReplayUrl(event.target.value)} /></label><label>Headers JSON<textarea value={replayHeaders} rows={5} onChange={(event) => setReplayHeaders(event.target.value)} /></label><label>Body<textarea value={replayBody} rows={5} maxLength={65536} onChange={(event) => setReplayBody(event.target.value)} /></label><p>Cookies remain inside the selected identity and are attached by the system webview. Reusable secret headers are never copied into this editor.</p><button className="button primary" type="submit" disabled={replayBusy || !replayUrl.trim()}>{replayBusy ? <LoaderCircle className="spin" size={14} /> : <Sparkles size={14} />} Create approval proposal</button></form>}
     </div> : researchView === "actions" ? <div className="browser-action-list">
-      {(workspace?.actions.filter((action) => action.sessionId === activeSession?.id).length ?? 0) > 0 ? workspace?.actions.filter((action) => action.sessionId === activeSession?.id).map((action) => <article key={action.id}><header><span className={`browser-action-status ${action.status}`}>{action.status.replace("_", " ")}</span><strong>{action.kind}</strong><code>{action.actionSha256.slice(0, 12)}</code></header><p>{action.proposal}</p><small>{action.pageUrl} · scope r{action.scopePolicyRevision}</small>{action.status === "proposed" && <div><button className="button secondary" type="button" onClick={() => void api.decideSecurityBrowserAction(action, "reject", operatorId).then(refreshWorkspace).catch((caught) => { void logCaughtDiagnostic("interface.security_browser.action_reject_failed", "The browser action could not be rejected.", caught, "workbench_browser"); setWorkspaceError(errorMessage(caught)); })}>Reject</button><button className="button primary" type="button" onClick={() => void api.decideSecurityBrowserAction(action, "approve", operatorId).then(refreshWorkspace).catch((caught) => { void logCaughtDiagnostic("interface.security_browser.action_approve_failed", "The browser action could not be approved.", caught, "workbench_browser"); setWorkspaceError(errorMessage(caught)); })}>Approve action</button></div>}{action.status === "approved" && <div><button className="button primary" type="button" disabled={!desktop || actionExecutionRef.current.size > 0} onClick={() => void executeApprovedAction(action)}>Execute once</button></div>}</article>) : <div className="browser-research-empty"><Sparkles size={20} /><strong>No browser action proposals</strong><span>AI suggestions are inert until they appear here and you approve them.</span></div>}
+      {(workspace?.actions.filter((action) => action.sessionId === activeSession?.id).length ?? 0) > 0 ? workspace?.actions.filter((action) => action.sessionId === activeSession?.id).map((action) => <article key={action.id}><header><span className={`browser-action-status ${action.status}`}>{action.status.replace("_", " ")}</span><strong>{action.kind}</strong><code>{action.actionSha256.slice(0, 12)}</code></header><p>{action.proposal}</p><small>{action.pageUrl} · scope r{action.scopePolicyRevision}</small>{action.status === "proposed" && <div><button className="button secondary" type="button" onClick={() => { setResearchError(undefined); void api.decideSecurityBrowserAction(action, "reject", operatorId).then(refreshWorkspace).catch((caught) => { void logCaughtDiagnostic("interface.security_browser.action_reject_failed", "The browser action could not be rejected.", caught, "workbench_browser"); setResearchError(errorMessage(caught)); }); }}>Reject</button><button className="button primary" type="button" onClick={() => { setResearchError(undefined); void api.decideSecurityBrowserAction(action, "approve", operatorId).then(refreshWorkspace).catch((caught) => { void logCaughtDiagnostic("interface.security_browser.action_approve_failed", "The browser action could not be approved.", caught, "workbench_browser"); setResearchError(errorMessage(caught)); }); }}>Approve action</button></div>}{action.status === "approved" && <div><button className="button primary" type="button" disabled={!desktop || actionExecutionRef.current.size > 0} aria-busy={startingActionId === action.id} onClick={() => void executeApprovedAction(action)}>{startingActionId === action.id ? "Starting…" : "Execute once"}</button></div>}</article>) : <div className="browser-research-empty"><Sparkles size={20} /><strong>No browser action proposals</strong><span>AI suggestions are inert until they appear here and you approve them.</span></div>}
     </div> : researchView === "identities" ? <div className="browser-identity-workbench">
       <label>Active identity<select value={activeIdentity?.id ?? ""} disabled={identityBusy} onChange={(event) => void selectIdentity(event.target.value)}>{workspace?.identities.filter((identity) => !identity.revokedAt).map((identity) => <option key={identity.id} value={identity.id}>{identity.name}{identity.isDefault ? " · default" : ""}</option>)}</select></label>
       <p>Each identity has a separate cookie jar, cache, and site storage partition. Switching identities closes the visible native tabs before restoring that identity's durable session.</p>
@@ -1917,7 +1929,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
         {activeAutomationLease ? <>
           <dl><div><dt>Run</dt><dd><code>{activeAutomationLease.runId.slice(0, 12)}</code></dd></div><div><dt>Scope revision</dt><dd>{activeAutomationLease.scopePolicyRevision}</dd></div><div><dt>Commands</dt><dd>{activeAutomationLease.commandsUsed} / {activeAutomationLease.maxCommands}</dd></div><div><dt>Requests</dt><dd>{activeAutomationLease.requestsUsed} / {activeAutomationLease.maxRequests}</dd></div></dl>
           <p>Allowed risks: {activeAutomationLease.allowedRiskClasses.join(", ") || "none"}. Native commands remain desktop-only; this panel can monitor from mobile.</p>
-          <div className="browser-proxy-controls"><button className="button danger" type="button" onClick={() => void api.stopSecurityBrowserAutomation(activeAutomationLease.runId).then((next) => { setAutomationStatus(next); setNotice({ kind: "info", message: "Emergency stop requested. Pending commands and run-owned proxy rules are being revoked." }); }).catch((caught) => { void logCaughtDiagnostic("interface.security_browser.automation_stop_failed", "The autonomous browser run could not be stopped.", caught, "workbench_browser"); setWorkspaceError(errorMessage(caught)); })}>Emergency stop</button></div>
+          <div className="browser-proxy-controls"><button className="button danger" type="button" onClick={() => { setResearchError(undefined); void api.stopSecurityBrowserAutomation(activeAutomationLease.runId).then((next) => { setAutomationStatus(next); setNotice({ kind: "info", message: "Emergency stop requested. Pending commands and run-owned proxy rules are being revoked." }); }).catch((caught) => { void logCaughtDiagnostic("interface.security_browser.automation_stop_failed", "The autonomous browser run could not be stopped.", caught, "workbench_browser"); setResearchError(errorMessage(caught)); }); }}>Emergency stop</button></div>
           <details><summary>Recent autonomous activity ({sessionAutomationCommands.length} commands · {sessionAutomationRules.filter((rule) => rule.enabled).length} active rules)</summary><ol>{[...sessionAutomationCommands].slice(-8).reverse().map((command) => <li key={command.id}><span className={`browser-action-status ${command.status}`}>{command.status}</span><code>{command.kind}</code><small>{command.error ?? ""}</small></li>)}</ol></details>
         </> : <>
           <p>Start only after opening the intended in-scope page in this desktop identity. The run survives closing this panel, uses credential references only, and cannot expand scope.</p>
@@ -1935,7 +1947,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
         </>}
       </section>
       {desktop && capabilities?.devtools && <button className="button secondary" type="button" disabled={!activeTab?.created} onClick={() => activeTab && void workbenchBrowser.openDevtools(activeTab.id, projectId).catch((caught) => { void logCaughtDiagnostic("interface.security_browser.devtools_open_failed", "Browser DevTools could not be opened.", caught, "workbench_browser"); setError(errorMessage(caught)); })}><Bug size={14} /> Open DevTools</button>}
-      {!desktop && activeSession && deviceAddress?.url && <button className="button primary" type="button" onClick={() => void api.createSecurityBrowserHandoff(activeSession.id, { requestedByDeviceId: "paired-browser", command: "navigate", tabId: activeTab.id, url: deviceAddress.url }).then(() => { setNotice({ kind: "info", message: "Navigation queued for the desktop browser for five minutes." }); return refreshWorkspace(); }).catch((caught) => { void logCaughtDiagnostic("interface.security_browser.handoff_create_failed", "A browser navigation handoff could not be queued for the desktop.", caught, "workbench_browser"); setWorkspaceError(errorMessage(caught)); })}>Send page to desktop</button>}
+      {!desktop && activeSession && deviceAddress?.url && <button className="button primary" type="button" onClick={() => { setResearchError(undefined); void api.createSecurityBrowserHandoff(activeSession.id, { requestedByDeviceId: "paired-browser", command: "navigate", tabId: activeTab.id, url: deviceAddress.url }).then(() => { setNotice({ kind: "info", message: "Navigation queued for the desktop browser for five minutes." }); return refreshWorkspace(); }).catch((caught) => { void logCaughtDiagnostic("interface.security_browser.handoff_create_failed", "A browser navigation handoff could not be queued for the desktop.", caught, "workbench_browser"); setResearchError(errorMessage(caught)); }); }}>Send page to desktop</button>}
     </div>}
   </SecurityBrowserWorkspacePanel> : null;
 

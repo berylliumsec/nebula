@@ -345,13 +345,14 @@ export function ImageEditor({
 
   const addOperation = useCallback((operation: ImageEditOperation) => {
     try {
-      setHistory((current) => appendImageEdit(current, operation, operationLimit));
+      // Appended here, not in a state updater: an updater's error would escape this catch and crash the editor.
+      setHistory(appendImageEdit(history, operation, operationLimit));
       setError(undefined);
     } catch (reason) {
       void logCaughtDiagnostic("interface.image_editor.caught_failure_04", "A handled interface operation failed.", reason, "image_editor");
       setError(reason instanceof Error ? reason.message : "The edit could not be added.");
     }
-  }, [operationLimit]);
+  }, [history, operationLimit]);
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLCanvasElement>) => {
     if (event.button !== 0 || !dimensions) return;

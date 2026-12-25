@@ -1988,6 +1988,10 @@ button.harness-status-summary:focus-visible { outline: 2px solid var(--focus); o
 .inline-validation-notice > span { min-width: 0; overflow-wrap: anywhere; }
 .workspace-reset-blocker, .note-dependency-blocker { grid-column: 1 / -1; border-color: color-mix(in srgb, var(--orange) 35%, var(--border)); background: color-mix(in srgb, var(--orange) 7%, var(--surface)); }
 .workspace-reset-blocker > svg, .note-dependency-blocker > svg { color: var(--orange); }
+.note-draft-notice { flex-wrap: wrap; margin-bottom: 10px; }
+.note-draft-notice > div { flex: 1 1 200px; }
+.note-draft-notice > .note-draft-actions { display: flex; flex: 0 1 auto; flex-wrap: wrap; gap: 8px; }
+.note-draft-notice summary { cursor: pointer; font-size: 11px; }
 .diagnostic-fatal {
   display: grid;
   min-height: 100vh;
