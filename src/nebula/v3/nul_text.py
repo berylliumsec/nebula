@@ -62,7 +62,13 @@ def _clean_parameters(
 ) -> tuple[str, Any]:
     if not parameters:
         return statement, parameters
-    if executemany:
+    # SQLAlchemy also sets ``executemany`` when it folds many rows into one
+    # INSERT, and then sends one set of parameters rather than a list of sets.
+    if (
+        executemany
+        and isinstance(parameters, (list, tuple))
+        and isinstance(parameters[0], (dict, list, tuple))
+    ):
         return statement, [_clean(values) for values in parameters]
     return statement, _clean(parameters)
 
