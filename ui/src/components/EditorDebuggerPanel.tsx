@@ -13,7 +13,7 @@ import {
   X,
 } from "lucide-react";
 import type { ApiClient } from "../api/client";
-import type { WorkspaceDebugConfiguration } from "../api/types";
+import type { DebugSessionStart, WorkspaceDebugConfiguration } from "../api/types";
 import { DebugTransport, type DebugTransportState } from "../api/debugger";
 import { DiagnosticErrorNotice, logCaughtDiagnostic } from "../diagnostics";
 import { InlineValidationNotice } from "./InlineValidationNotice";
@@ -24,10 +24,11 @@ interface EditorDebuggerPanelProps {
   path: string;
   expectedSha256?: string;
   dirty: boolean;
-  breakpoints: number[];
+  /** Breakpoint lines by workspace path; a session keeps using its own file's. */
+  breakpoints: Record<string, number[]>;
   cursorLine: number;
   onToggleBreakpoint(line: number): void;
-  onReveal(line: number): void;
+  onReveal(line: number, path: string): void;
   onUseWithAssistant?(context: DebugSnapshotContext): void;
   onClose(): void;
 }
@@ -55,6 +56,28 @@ interface DebugSnapshotInput {
   variables: VariableGroup[];
   output: string[];
 }
+
+/** The file a session was launched from. It stays the same when the editor tab changes. */
+interface DebugSource {
+  path: string;
+  sha256: string;
+  arguments: string[];
+}
+
+/** One launch. Callbacks and replies from any other launch are ignored. */
+interface DebugLaunch {
+  source?: DebugSource;
+  threadId?: number;
+  configured: boolean;
+  inspection: number;
+  sentBreakpoints?: string;
+}
+
+const NO_BREAKPOINTS: number[] = [];
+
+/** The workspace file a frame belongs to; undefined for library and generated code. */
+const frameWorkspacePath = (frame: DebugProtocol.StackFrame) =>
+  frame.source?.path?.startsWith("/workspace/") ? frame.source.path.slice("/workspace/".length) : undefined;
 
 const clipSnapshotText = (value: string, limit: number) =>
   value.length > limit ? `${value.slice(0, limit)}\u2026` : value;
@@ -134,13 +157,13 @@ export function EditorDebuggerPanel({
   onClose,
 }: EditorDebuggerPanelProps) {
   const transportRef = useRef<DebugTransport | undefined>(undefined);
-  const launchRef = useRef<{
-    threadId?: number;
-    configured: boolean;
-    sentBreakpoints?: string;
-  }>({ configured: false });
+  const launchRef = useRef<DebugLaunch>({ configured: false, inspection: 0 });
   const breakpointsRef = useRef(breakpoints);
   breakpointsRef.current = breakpoints;
+  const openFileRef = useRef({ path, onReveal });
+  openFileRef.current = { path, onReveal };
+  const [source, setSource] = useState<DebugSource>();
+  const [pausing, setPausing] = useState(false);
   const [state, setState] = useState<
     DebugTransportState | "idle" | "running" | "stopped" | "ended"
   >("idle");
@@ -163,7 +186,22 @@ export function EditorDebuggerPanel({
   const [profilesError, setProfilesError] = useState<string>();
   const [profilesRevision, setProfilesRevision] = useState(0);
 
-  useEffect(() => () => transportRef.current?.close(), []);
+  /** End the current launch, so nothing it still has in flight can act here. */
+  const release = () => {
+    launchRef.current = { configured: false, inspection: 0 };
+    transportRef.current?.close();
+    transportRef.current = undefined;
+    setPausing(false);
+  };
+
+  useEffect(() => release, []);
+
+  useEffect(() => {
+    // A failed start belongs to the file it was for.
+    if (state !== "failed") return;
+    setState("idle");
+    setError(undefined);
+  }, [path]);
 
   useEffect(() => {
     if (typeof api.workspaceDebugConfigurations !== "function") return;
@@ -191,8 +229,11 @@ export function EditorDebuggerPanel({
   }, [api, engagementId, path, profilesRevision]);
 
   const request = async (command: string, args?: object) => {
+    const transport = transportRef.current;
+    if (!transport) return undefined;
     try {
-      return await transportRef.current?.request(command, args);
+      const response = await transport.request(command, args);
+      return transportRef.current === transport ? response : undefined;
     } catch (caughtError) {
       void logCaughtDiagnostic(
         "interface.code_debugger.request",
@@ -200,6 +241,7 @@ export function EditorDebuggerPanel({
         caughtError,
         "code_debugger",
       );
+      if (transportRef.current !== transport) return undefined;
       setError(
         caughtError instanceof Error
           ? caughtError.message
@@ -209,71 +251,92 @@ export function EditorDebuggerPanel({
     }
   };
 
-  const inspectStoppedThread = async (threadId: number) => {
-    launchRef.current.threadId = threadId;
+  /** The thread to act on: the last one that stopped while it lives, else the first. */
+  const liveThread = async (): Promise<number | undefined> => {
+    const launch = launchRef.current;
+    const response = (await request("threads")) as DebugProtocol.ThreadsResponse | undefined;
+    if (!response) return undefined;
+    const threads = response.body?.threads ?? [];
+    const thread = threads.find((candidate) => candidate.id === launch.threadId) ?? threads[0];
+    if (!thread) setError("The program has no thread to control yet. Try again in a moment.");
+    return thread?.id;
+  };
+
+  const inspectStop = async (stoppedThreadId?: number) => {
+    const launch = launchRef.current;
+    const inspection = ++launch.inspection;
+    const current = () => launchRef.current === launch && launch.inspection === inspection;
+    const threadId = stoppedThreadId ?? await liveThread();
+    if (threadId === undefined || !current()) return;
+    launch.threadId = threadId;
     const response = (await request("stackTrace", {
       threadId,
       startFrame: 0,
       levels: 50,
     })) as DebugProtocol.StackTraceResponse | undefined;
+    if (!current()) return;
     const frames = response?.body.stackFrames ?? [];
     setStack(frames);
-    if (frames[0]) {
-      if (frames[0].line) onReveal(frames[0].line);
-      const scopesResponse = (await request("scopes", {
-        frameId: frames[0].id,
-      })) as DebugProtocol.ScopesResponse | undefined;
-      const groups = await Promise.all(
-        (scopesResponse?.body.scopes ?? []).map(async (scope) => {
-          const variablesResponse = (await request("variables", {
-            variablesReference: scope.variablesReference,
-            start: 0,
-            count: 200,
-          })) as DebugProtocol.VariablesResponse | undefined;
-          return {
-            name: scope.name,
-            variables: variablesResponse?.body.variables ?? [],
-          };
-        }),
-      );
-      setVariables(groups);
-    }
+    const [top] = frames;
+    if (!top) return;
+    // Follow the stop only in the file it happened in; never move another file's cursor.
+    if (top.line && frameWorkspacePath(top) === openFileRef.current.path) openFileRef.current.onReveal(top.line, openFileRef.current.path);
+    const scopesResponse = (await request("scopes", {
+      frameId: top.id,
+    })) as DebugProtocol.ScopesResponse | undefined;
+    const groups = await Promise.all(
+      (scopesResponse?.body.scopes ?? []).map(async (scope) => {
+        const variablesResponse = (await request("variables", {
+          variablesReference: scope.variablesReference,
+          start: 0,
+          count: 200,
+        })) as DebugProtocol.VariablesResponse | undefined;
+        return {
+          name: scope.name,
+          variables: variablesResponse?.body.variables ?? [],
+        };
+      }),
+    );
+    if (current()) setVariables(groups);
   };
 
-  const sendBreakpoints = async (lines: number[]) => {
+  const sendBreakpoints = async (sessionPath: string, lines: number[]) => {
     launchRef.current.sentBreakpoints = lines.join(",");
     await request("setBreakpoints", {
-      source: { name: path.split("/").at(-1), path: `/workspace/${path}` },
+      source: { name: sessionPath.split("/").at(-1), path: `/workspace/${sessionPath}` },
       breakpoints: lines.map((line) => ({ line })),
       sourceModified: false,
     });
   };
 
   const configure = async () => {
-    if (launchRef.current.configured) return;
-    launchRef.current.configured = true;
-    await sendBreakpoints(breakpointsRef.current);
+    const launch = launchRef.current;
+    if (launch.configured || !launch.source) return;
+    launch.configured = true;
+    await sendBreakpoints(launch.source.path, breakpointsRef.current[launch.source.path] ?? NO_BREAKPOINTS);
     await request("configurationDone");
   };
 
   const sessionLive = ["ready", "running", "stopped"].includes(state);
+  const sessionBreakpoints = (source && breakpoints[source.path]) ?? NO_BREAKPOINTS;
   useEffect(() => {
     // DAP accepts setBreakpoints at any time after `initialized`, so a gutter
     // toggle during a session replaces the adapter's set instead of only
     // moving the marker. `sentBreakpoints` keeps unrelated renders quiet.
-    if (!sessionLive || !launchRef.current.configured) return;
-    if (launchRef.current.sentBreakpoints === breakpoints.join(",")) return;
-    void sendBreakpoints(breakpoints);
-  }, [breakpoints, sessionLive]);
+    if (!source || !sessionLive || !launchRef.current.configured) return;
+    if (launchRef.current.sentBreakpoints === sessionBreakpoints.join(",")) return;
+    void sendBreakpoints(source.path, sessionBreakpoints);
+  }, [sessionBreakpoints, sessionLive, source]);
 
   const onEvent = (event: DebugProtocol.Event) => {
     if (event.event === "initialized") void configure();
     else if (event.event === "stopped") {
       const stopped = event as DebugProtocol.StoppedEvent;
+      setPausing(false);
       setState("stopped");
-      if (stopped.body.threadId)
-        void inspectStoppedThread(stopped.body.threadId);
+      void inspectStop(stopped.body.threadId);
     } else if (event.event === "continued") {
+      launchRef.current.inspection += 1;
       setState("running");
       setStack([]);
       setVariables([]);
@@ -281,13 +344,27 @@ export function EditorDebuggerPanel({
       const item = event as DebugProtocol.OutputEvent;
       setOutput((current) => [...current, item.body.output].slice(-500));
     } else if (event.event === "terminated" || event.event === "exited") {
+      setPausing(false);
       setState("ended");
     }
   };
 
-  const start = async () => {
-    transportRef.current?.close();
-    launchRef.current = { configured: false };
+  /** Core holds the project for a session until a debugger attaches or it is released. */
+  const abandon = async (session: DebugSessionStart) => {
+    try {
+      await api.stopDebugSession(session.sessionId, session.websocketTicket);
+    } catch (caughtError) {
+      void logCaughtDiagnostic(
+        "interface.code_debugger.release",
+        "A debug session that was closed while starting could not be released; Core ends it at its attach deadline.",
+        caughtError,
+        "code_debugger",
+      );
+    }
+  };
+
+  const start = async (restartArguments?: string[]) => {
+    release();
     setStack([]);
     setVariables([]);
     setOutput([]);
@@ -302,7 +379,7 @@ export function EditorDebuggerPanel({
     }
     let parsedArguments: string[];
     try {
-      const parsed = JSON.parse(argumentText) as unknown;
+      const parsed = restartArguments ?? JSON.parse(argumentText) as unknown;
       if (
         !Array.isArray(parsed) ||
         parsed.some((item) => typeof item !== "string")
@@ -316,6 +393,12 @@ export function EditorDebuggerPanel({
       );
       return;
     }
+    const launchSource: DebugSource = { path, sha256: expectedSha256, arguments: parsedArguments };
+    const launch: DebugLaunch = { source: launchSource, configured: false, inspection: 0 };
+    launchRef.current = launch;
+    const current = () => launchRef.current === launch;
+    setSource(launchSource);
+    setSessionDetail(undefined);
     setState("connecting");
     try {
       const session = await api.startDebugSession(engagementId, {
@@ -323,6 +406,10 @@ export function EditorDebuggerPanel({
         expectedSha256,
         arguments: parsedArguments,
       });
+      if (!current()) {
+        await abandon(session);
+        return;
+      }
       setSessionDetail({
         id: session.sessionId,
         digest: session.imageDigest,
@@ -332,17 +419,26 @@ export function EditorDebuggerPanel({
         apiBaseUrl: api.baseUrl,
         token: api.getToken(),
         session,
-        onEvent,
-        onAdapterOutput: (text) =>
-          setOutput((current) => [...current, text].slice(-500)),
+        onEvent: (event) => { if (current()) onEvent(event); },
+        onAdapterOutput: (text) => {
+          if (current()) setOutput((lines) => [...lines, text].slice(-500));
+        },
         onState: (next, detail) => {
+          if (!current()) return;
           if (next === "failed") setError(detail);
-          if (next === "closed" && state !== "ended") setState("ended");
+          else if (next === "closed") setState("ended");
           else if (next === "ready") setState("ready");
         },
       });
       transportRef.current = transport;
-      await transport.connect();
+      try {
+        await transport.connect();
+      } catch (connectError) {
+        // diagnostic-expected: the outer handler reports it once the unattached session is released.
+        void abandon(session);
+        throw connectError;
+      }
+      if (!current()) return;
       await transport.request("initialize", {
         clientID: "nebula",
         clientName: "Nebula Security Workbench",
@@ -354,6 +450,7 @@ export function EditorDebuggerPanel({
         supportsVariablePaging: true,
         supportsRunInTerminalRequest: false,
       });
+      if (!current()) return;
       void transport
         .request("launch", {
           name: `Debug ${path}`,
@@ -372,6 +469,7 @@ export function EditorDebuggerPanel({
             launchError,
             "code_debugger",
           );
+          if (!current()) return;
           setError(
             launchError instanceof Error
               ? launchError.message
@@ -380,12 +478,15 @@ export function EditorDebuggerPanel({
         });
       setState("running");
     } catch (caughtError) {
+      // diagnostic-expected: closing or stopping the debugger abandons a start that has not finished.
+      if (!current()) return;
       void logCaughtDiagnostic(
         "interface.code_debugger.start",
         "The isolated debugger could not start.",
         caughtError,
         "code_debugger",
       );
+      release();
       setState("failed");
       setError(
         caughtError instanceof Error
@@ -395,18 +496,30 @@ export function EditorDebuggerPanel({
     }
   };
 
-  const control = async (
-    command: "continue" | "next" | "stepIn" | "stepOut" | "pause",
-  ) => {
-    const threadId = launchRef.current.threadId;
-    if (!threadId) return;
-    await request(command, { threadId });
-    if (command !== "pause") setState("running");
+  const control = async (command: "continue" | "next" | "stepIn" | "stepOut") => {
+    setError(undefined);
+    const launch = launchRef.current;
+    const threadId = launch.threadId ?? await liveThread();
+    if (threadId === undefined) return;
+    // The program stays stopped, and steppable, unless the adapter accepts.
+    if (!await request(command, { threadId })) return;
+    launch.inspection += 1;
+    setState((current) => current === "stopped" ? "running" : current);
+  };
+
+  const pause = async () => {
+    setError(undefined);
+    setPausing(true);
+    const threadId = await liveThread();
+    if (threadId === undefined || !await request("pause", { threadId })) setPausing(false);
   };
 
   const stop = async () => {
-    await request("disconnect", { restart: false, terminateDebuggee: true });
-    transportRef.current?.close();
+    const launch = launchRef.current;
+    // Nothing is attached while connecting, so there is only the start to abandon.
+    if (state !== "connecting") await request("disconnect", { restart: false, terminateDebuggee: true });
+    if (launchRef.current !== launch) return;
+    release();
     setState("ended");
   };
 
@@ -422,11 +535,11 @@ export function EditorDebuggerPanel({
   };
 
   const askNebula = () => {
-    if (!onUseWithAssistant || !sessionDetail || !expectedSha256) return;
+    if (!onUseWithAssistant || !sessionDetail || !source) return;
     onUseWithAssistant(buildDebugSnapshot({
       sessionId: sessionDetail.id,
-      path,
-      sourceSha256: expectedSha256,
+      path: source.path,
+      sourceSha256: source.sha256,
       imageDigest: sessionDetail.digest,
       state,
       stack,
@@ -436,6 +549,15 @@ export function EditorDebuggerPanel({
   };
 
   const active = !["idle", "failed"].includes(state);
+  const openBreakpoints = breakpoints[path] ?? NO_BREAKPOINTS;
+  const otherFileOpen = source !== undefined && source.path !== path;
+  const debugOpenFile = () => {
+    release();
+    setSource(undefined);
+    setSessionDetail(undefined);
+    setError(undefined);
+    setState("idle");
+  };
   return (
     <section
       className="editor-debugger"
@@ -447,7 +569,7 @@ export function EditorDebuggerPanel({
         <span>
           <Bug size={16} />
           <strong>Python debugger</strong>
-          <small>{path}</small>
+          <small>{active && source ? source.path : path}</small>
         </span>
         <button
           className="icon-button subtle"
@@ -479,7 +601,7 @@ export function EditorDebuggerPanel({
             </div>
             <div>
               <dt>Breakpoints</dt>
-              <dd>{breakpoints.length || "None"}</dd>
+              <dd>{openBreakpoints.length || "None"}</dd>
             </div>
             <div>
               <dt>Runtime</dt>
@@ -528,7 +650,7 @@ export function EditorDebuggerPanel({
             <button
               className="button quiet"
               type="button"
-              aria-pressed={breakpoints.includes(cursorLine)}
+              aria-pressed={openBreakpoints.includes(cursorLine)}
               onClick={() => onToggleBreakpoint(cursorLine)}
             >
               Toggle breakpoint at line {cursorLine}
@@ -564,7 +686,7 @@ export function EditorDebuggerPanel({
               type="button"
               aria-label="Pause"
               disabled={state !== "running"}
-              onClick={() => void control("pause")}
+              onClick={() => void pause()}
             >
               <Pause size={15} />
             </button>
@@ -595,7 +717,9 @@ export function EditorDebuggerPanel({
             <button type="button" aria-label="Stop" disabled={state === "ended"} onClick={() => void stop()}>
               <CircleStop size={15} />
             </button>
-            {state === "ended" && <button type="button" aria-label="Restart debugger" onClick={() => void start()}><RotateCcw size={15} /></button>}
+            {state === "ended" && (otherFileOpen
+              ? <button type="button" aria-label={`Debug ${path.split("/").at(-1)}`} title={`Debug ${path}`} onClick={debugOpenFile}><Bug size={15} /></button>
+              : <button type="button" aria-label="Restart debugger" onClick={() => void start(source?.arguments)}><RotateCcw size={15} /></button>)}
             <button
               type="button"
               aria-label="Ask Nebula about debugger state"
@@ -606,7 +730,7 @@ export function EditorDebuggerPanel({
               <MessageSquareText size={15} />
             </button>
             <span>
-              {state}
+              {pausing ? "pausing" : state}
               {sessionDetail
                 ? ` · ${sessionDetail.digest.slice(0, 18)}… · expires ${new Date(sessionDetail.expiresAt).toLocaleTimeString()}`
                 : ""}
@@ -623,11 +747,14 @@ export function EditorDebuggerPanel({
             <section>
               <h3>Call stack</h3>
               {stack.length ? (
-                stack.map((frame) => (
-                  <button
+                stack.map((frame) => {
+                  const framePath = frameWorkspacePath(frame);
+                  return <button
                     type="button"
                     key={frame.id}
-                    onClick={() => frame.line && onReveal(frame.line)}
+                    disabled={!framePath || !frame.line}
+                    title={framePath ? undefined : "This frame is outside the project files."}
+                    onClick={() => { if (framePath) onReveal(frame.line, framePath); }}
                   >
                     <strong>{frame.name}</strong>
                     <small>
@@ -635,8 +762,8 @@ export function EditorDebuggerPanel({
                         "Python"}
                       :{frame.line}
                     </small>
-                  </button>
-                ))
+                  </button>;
+                })
               ) : (
                 <p>
                   {state === "stopped"

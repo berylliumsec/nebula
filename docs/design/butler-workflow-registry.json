@@ -1795,6 +1795,7 @@
       "ui_calls": [
         "ui/src/components/EditorDebuggerPanel.tsx::getToken",
         "ui/src/components/EditorDebuggerPanel.tsx::startDebugSession",
+        "ui/src/components/EditorDebuggerPanel.tsx::stopDebugSession",
         "ui/src/components/EditorDebuggerPanel.tsx::workspaceDebugConfigurations",
         "ui/src/components/EditorEnvironmentDialog.tsx::containerTerminalCapabilities",
         "ui/src/components/EditorTasksDialog.tsx::workspaceTasks",
@@ -4637,6 +4638,10 @@
     },
     {
       "key": "ui/src/components/EditorDebuggerPanel.tsx::startDebugSession",
+      "count": 1
+    },
+    {
+      "key": "ui/src/components/EditorDebuggerPanel.tsx::stopDebugSession",
       "count": 1
     },
     {

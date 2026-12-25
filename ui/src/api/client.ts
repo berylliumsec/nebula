@@ -9947,6 +9947,14 @@ export class ApiClient {
     }));
   }
 
+  /** Release a started debug session that no debugger will attach to. */
+  stopDebugSession(sessionId: string, websocketTicket: string): Promise<void> {
+    return this.request<void>(`debug-sessions/${encodeURIComponent(sessionId)}`, {
+      method: "DELETE",
+      headers: { "X-Nebula-Debug-Ticket": websocketTicket },
+    });
+  }
+
   sourceControlStatus(
     engagementId: string,
     signal?: AbortSignal,

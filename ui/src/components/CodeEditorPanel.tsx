@@ -33,6 +33,7 @@ import type { FindingDraftRequest } from "../state/WorkbenchDraftContext";
 import { useEditorSidebarWidth } from "./useEditorSidebarWidth";
 import { FileGlyphIcon } from "./fileIcons";
 import { EditorMarkdownPreview } from "./EditorMarkdownPreview";
+import { normalizeLineEndings, withLineEndingsOf } from "./editorLineEndings";
 
 const MAX_EDITOR_BYTES = 1024 * 1024;
 /** Long enough that a pause between words is not mistaken for a stop. */
@@ -195,7 +196,7 @@ export function CodeEditorPanel({ active, api, engagementId, editorSessionKey, w
   const [environmentOpen, setEnvironmentOpen] = useState(false);
   // Why a reopened tab has no content yet. Until its file loads the tab is not editable.
   const [restoreProblems, setRestoreProblems] = useState<Record<string, RestoreProblem>>({});
-  const [navigation, setNavigation] = useState<{ line: number; column: number; request: number }>();
+  const [navigation, setNavigation] = useState<{ path: string; line: number; column: number; request: number }>();
   const [preserving, setPreserving] = useState(false);
   const [preservedEvidence, setPreservedEvidence] = useState<Record<string, { evidenceId: string; sha256: string }>>({});
   const [languageServerState, setLanguageServerState] = useState<LanguageServerState>("connecting");
@@ -456,7 +457,7 @@ export function CodeEditorPanel({ active, api, engagementId, editorSessionKey, w
     if (!skipDirtyCheck && open) {
       activateBuffer(open.id);
       navigate(parentPath(entry.path), entry.path, true);
-      if (line) setNavigation({ line, column, request: Date.now() });
+      if (line) setNavigation({ path: entry.path, line, column, request: Date.now() });
       setMobileFilesOpen(false);
       setSidebarMode("files");
       return;
@@ -493,7 +494,7 @@ export function CodeEditorPanel({ active, api, engagementId, editorSessionKey, w
         return next;
       });
       setCursor({ line: 1, column: 1 });
-      if (line) setNavigation({ line, column, request: Date.now() });
+      if (line) setNavigation({ path: entry.path, line, column, request: Date.now() });
       setSidebarMode("files");
       setMobileFilesOpen(false);
     } catch (error) {
@@ -678,14 +679,16 @@ export function CodeEditorPanel({ active, api, engagementId, editorSessionKey, w
     if (selection) {
       // The suggestion was reviewed against the selected range, so it is
       // spliced there rather than into the first identical text in the file.
-      if (buffer.content.slice(selection.from, selection.to) !== selection.text) {
+      // Editor offsets count every line break as one character.
+      const draft = normalizeLineEndings(buffer.content);
+      if (draft.slice(selection.from, selection.to) !== selection.text) {
         setError("The selected code changed while the suggestion was being prepared. Select it again before applying.");
         setSuggestionOpen(false);
         return;
       }
-      updateBuffer({ content: `${buffer.content.slice(0, selection.from)}${result.content}${buffer.content.slice(selection.to)}` });
+      updateBuffer({ content: withLineEndingsOf(buffer.content, `${draft.slice(0, selection.from)}${result.content}${draft.slice(selection.to)}`) });
     } else {
-      updateBuffer({ content: result.content });
+      updateBuffer({ content: withLineEndingsOf(buffer.content, result.content) });
     }
     setNotice("Suggestion applied to the editor draft. Review it, then save explicitly.");
     setSuggestionOpen(false);
@@ -965,9 +968,14 @@ export function CodeEditorPanel({ active, api, engagementId, editorSessionKey, w
     };
   }, [active, buffer, buffers, closeSplit, onManageFiles, onRun, openPalette, preferences.keybindings, save, secondaryBuffer, splitEditor]);
 
+  const storeViewport = (candidate: WorkbenchEditorBuffer, value: EditorViewport) => {
+    viewport.current.set(candidate.id, value);
+    // The jump was made. Reopening this tab returns to where the operator left it.
+    setNavigation((current) => current?.path === candidate.filePath ? undefined : current);
+  };
   const editorPane = (candidate: WorkbenchEditorBuffer, pane: "primary" | "secondary") => <div className={`code-editor-pane${candidate.id === buffer?.id ? " active" : ""}`} key={`${pane}:${candidate.id}`}>
     {secondaryBuffer && <header><button className="code-editor-pane-focus" type="button" aria-label={`Focus ${candidate.filePath} editor`} aria-pressed={candidate.id === buffer?.id} onClick={() => focusPane(candidate.id)}><span>{candidate.filePath}</span></button>{pane === "secondary" && <button className="icon-button subtle" type="button" aria-label="Close split editor" onClick={closeSplit}><X size={14} /></button>}</header>}
-    {candidate.restoreFromCore ? <EditorRestorePane filePath={candidate.filePath} problem={restoreProblems[candidate.id]} onRetry={() => retryRestore(candidate.id)} /> : isMarkdownPath(candidate.filePath) && previewBufferIds.has(candidate.id) ? <EditorMarkdownPreview content={candidate.content} filePath={candidate.filePath} /> : <CodeMirrorSurface active={active && sidebarMode === "files" && (!sidebarSize.compact || !mobileFilesOpen)} ariaLabel={secondaryBuffer ? `${pane === "primary" ? "Primary" : "Secondary"} code editor: ${candidate.filePath}` : "Code editor"} filePath={candidate.filePath} fontSize={preferences.fontSize} tabSize={preferences.tabSize} wordWrap={sidebarSize.compact ? preferences.compactWordWrap : preferences.wordWrap} initialViewport={viewport.current.get(candidate.id)} onStoreViewport={(value) => viewport.current.set(candidate.id, value)} saveKey={codeMirrorKey(preferences.keybindings.save)} value={candidate.content} changeMarks={changeMarks?.[candidate.filePath]} breakpointLines={breakpoints[candidate.filePath] ?? []} onToggleBreakpoint={(line) => toggleBreakpoint(candidate.filePath, line)} definitionRequest={candidate.id === buffer?.id ? definitionRequest : 0} findRequest={candidate.id === buffer?.id ? findRequest : 0} gotoLineRequest={candidate.id === buffer?.id ? gotoLineRequest : 0} bracketPairColors={preferences.bracketPairColors} indentGuides={preferences.indentGuides} minimap={preferences.minimap && !sidebarSize.compact} stickyScroll={preferences.stickyScroll && !sidebarSize.compact} problemsRequest={candidate.id === buffer?.id ? problemsRequest : 0} formatRequest={candidate.id === buffer?.id ? formatRequest : 0} referencesRequest={candidate.id === buffer?.id ? referencesRequest : 0} renameRequest={candidate.id === buffer?.id ? renameRequest : 0} reveal={candidate.id === buffer?.id ? navigation : undefined} onFocus={() => focusPane(candidate.id)} onChange={(content) => updateBufferById(candidate.id, { content })} onSelectionChange={(text, from, to) => { if (candidate.id === buffer?.id) setSelection(text ? { text, from, to } : undefined); }} completionSource={candidate.filePath.endsWith(".py") ? undefined : completionSource} languageServer={candidate.filePath.endsWith(".py") ? { apiBaseUrl: api.baseUrl ?? "/api/v1", engagementId, token: api.getToken?.(), onState: setLanguageServerState } : undefined} onCursorChange={(line, column) => { if (candidate.id === buffer?.id) setCursor({ line, column }); }} onSave={() => void save(false, candidate)} />}
+    {candidate.restoreFromCore ? <EditorRestorePane filePath={candidate.filePath} problem={restoreProblems[candidate.id]} onRetry={() => retryRestore(candidate.id)} /> : isMarkdownPath(candidate.filePath) && previewBufferIds.has(candidate.id) ? <EditorMarkdownPreview content={candidate.content} filePath={candidate.filePath} /> : <CodeMirrorSurface active={active && sidebarMode === "files" && (!sidebarSize.compact || !mobileFilesOpen)} ariaLabel={secondaryBuffer ? `${pane === "primary" ? "Primary" : "Secondary"} code editor: ${candidate.filePath}` : "Code editor"} filePath={candidate.filePath} fontSize={preferences.fontSize} tabSize={preferences.tabSize} wordWrap={sidebarSize.compact ? preferences.compactWordWrap : preferences.wordWrap} initialViewport={viewport.current.get(candidate.id)} onStoreViewport={(value) => storeViewport(candidate, value)} saveKey={codeMirrorKey(preferences.keybindings.save)} value={candidate.content} changeMarks={changeMarks?.[candidate.filePath]} breakpointLines={breakpoints[candidate.filePath] ?? []} onToggleBreakpoint={(line) => toggleBreakpoint(candidate.filePath, line)} definitionRequest={candidate.id === buffer?.id ? definitionRequest : 0} findRequest={candidate.id === buffer?.id ? findRequest : 0} gotoLineRequest={candidate.id === buffer?.id ? gotoLineRequest : 0} bracketPairColors={preferences.bracketPairColors} indentGuides={preferences.indentGuides} minimap={preferences.minimap && !sidebarSize.compact} stickyScroll={preferences.stickyScroll && !sidebarSize.compact} problemsRequest={candidate.id === buffer?.id ? problemsRequest : 0} formatRequest={candidate.id === buffer?.id ? formatRequest : 0} referencesRequest={candidate.id === buffer?.id ? referencesRequest : 0} renameRequest={candidate.id === buffer?.id ? renameRequest : 0} reveal={navigation?.path === candidate.filePath ? navigation : undefined} onFocus={() => focusPane(candidate.id)} onChange={(content) => updateBufferById(candidate.id, { content })} onSelectionChange={(text, from, to) => { if (candidate.id === buffer?.id) setSelection(text ? { text, from, to } : undefined); }} completionSource={candidate.filePath.endsWith(".py") ? undefined : completionSource} languageServer={candidate.filePath.endsWith(".py") ? { apiBaseUrl: api.baseUrl ?? "/api/v1", engagementId, token: api.getToken?.(), onState: setLanguageServerState } : undefined} onCursorChange={(line, column) => { if (candidate.id === buffer?.id) setCursor({ line, column }); }} onSave={() => void save(false, candidate)} />}
   </div>;
 
   const showEditor = () => { setSidebarMode("files"); setMobileFilesOpen(false); };
@@ -1124,7 +1132,7 @@ export function CodeEditorPanel({ active, api, engagementId, editorSessionKey, w
     {preferencesOpen && <EditorPreferencesDialog preferences={preferences} onApply={savePreferences} onClose={() => setPreferencesOpen(false)} />}
     {environmentOpen && <EditorEnvironmentDialog api={api} engagementId={engagementId} workspacePath={workspacePath} onOpenTerminal={onOpenTerminal} onClose={() => setEnvironmentOpen(false)} />}
     {tasksOpen && onRun && <EditorTasksDialog api={api} engagementId={engagementId} onClose={() => setTasksOpen(false)} onRun={onRun} />}
-    {debuggerOpen && buffer?.filePath.endsWith(".py") && <EditorDebuggerPanel api={api} engagementId={engagementId} path={buffer.filePath} expectedSha256={buffer.expectedSha256} dirty={dirty} breakpoints={breakpoints[buffer.filePath] ?? []} cursorLine={cursor.line} onToggleBreakpoint={(line) => toggleBreakpoint(buffer.filePath, line)} onReveal={(line) => setNavigation({ line, column: 1, request: Date.now() })} onUseWithAssistant={onUseWithAssistant} onClose={() => setDebuggerOpen(false)} />}
+    {debuggerOpen && buffer?.filePath.endsWith(".py") && <EditorDebuggerPanel api={api} engagementId={engagementId} path={buffer.filePath} expectedSha256={buffer.expectedSha256} dirty={dirty} breakpoints={breakpoints} cursorLine={cursor.line} onToggleBreakpoint={(line) => toggleBreakpoint(buffer.filePath, line)} onReveal={(line, path) => { if (path === buffer.filePath) setNavigation({ path, line, column: 1, request: Date.now() }); else void openPath(path, line); }} onUseWithAssistant={onUseWithAssistant} onClose={() => setDebuggerOpen(false)} />}
     {entryMenu && <WorkspaceEntryContextMenu menu={entryMenu} onClose={() => setEntryMenu(undefined)} onCopyPath={copyPath} onCopyContents={copyContents} onRename={renameEntry} onDelete={deleteEntry} />}
   </div>;
 }
