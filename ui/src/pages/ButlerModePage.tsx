@@ -263,7 +263,8 @@ export function ButlerModePage() {
   // Chats just held, for Undo; holding never asks first because release restores exactly what was held.
   const [heldUndo, setHeldUndo] = useState<{ placed: PlacedHold[]; count: number }>();
   const [holdBusy, setHoldBusy] = useState(false);
-  const [resolvingRequest, setResolvingRequest] = useState<string>();
+  // Each request being answered; the others stay answerable meanwhile.
+  const [resolvingRequests, setResolvingRequests] = useState<ReadonlySet<string>>(new Set());
   const [requestError, setRequestError] = useState("");
 
   const [threads, setThreads] = useState<ButlerThread[]>([]);
@@ -1018,8 +1019,8 @@ export function ButlerModePage() {
   };
   const refreshBoard = () => { boardEtag.current = undefined; boardPoll.current?.poke(); };
   const resolveRequest = async (request: OperatorActionRequest, outcome: OperatorActionOutcome) => {
-    if (!api || resolvingRequest) return;
-    setResolvingRequest(request.id);
+    if (!api || resolvingRequests.has(request.id)) return;
+    setResolvingRequests((current) => new Set(current).add(request.id));
     setRequestError("");
     try {
       await resolveOperatorAction(api, request, outcome);
@@ -1028,9 +1029,9 @@ export function ButlerModePage() {
       refreshBoard();
     } catch (caught) {
       void logCaughtDiagnostic("interface.butler_mode.operator_action_failed", "Butler mode could not close an operator action request.", caught, "butler_mode");
-      setRequestError(`${caught instanceof Error ? caught.message : "Core could not save that."} The request is still open.`);
+      setRequestError(`${request.title}: ${caught instanceof Error ? caught.message : "Core could not save that."} The request is still open.`);
     } finally {
-      setResolvingRequest(undefined);
+      setResolvingRequests((current) => new Set([...current].filter((id) => id !== request.id)));
     }
   };
   const heldCount = (placed: PlacedHold[]) => placed.reduce((sum, entry) => sum + entry.sessionIds.length, 0);
@@ -1858,7 +1859,7 @@ export function ButlerModePage() {
       {board?.truncated && <span className={styles.muted}>Showing the first {board.items.length} goal chats; search to narrow.</span>}
     </div>
     {activeSelectionNote && <p className={styles.resumeStatus} data-failed={activeSelectionNote.failed || undefined} role={activeSelectionNote.failed ? "alert" : "status"}>{activeSelectionNote.text}</p>}
-    {board && board.operatorActions.length > 0 && <OperatorActionsPanel requests={board.operatorActions} busy={resolvingRequest} error={requestError} onResolve={(request, outcome) => void resolveRequest(request, outcome)} />}
+    {board && board.operatorActions.length > 0 && <OperatorActionsPanel requests={board.operatorActions} busy={resolvingRequests} error={requestError} onResolve={(request, outcome) => void resolveRequest(request, outcome)} />}
     {resumeRun && <p className={styles.resumeStatus} role="status">Resuming {resumeRun.done.toLocaleString()} of {resumeRun.total.toLocaleString()}…</p>}
     {runtimeRun && <p className={styles.resumeStatus} role="status">{runtimeRun.undo ? "Undoing" : "Switching"} {runtimeRun.done.toLocaleString()} of {runtimeRun.total.toLocaleString()}… <button type="button" className={styles.link} onClick={() => { runtimeStop.current = true; }}>Stop the rest</button></p>}
     {!runtimeRun && runtimeResult && (() => {
@@ -2446,7 +2447,7 @@ export function ButlerModePage() {
 const URGENCY_LABEL: Record<OperatorActionRequest["urgency"], string> = { blocking: "Blocking", high: "High", normal: "Normal", low: "Low" };
 
 /** Things only the operator can do, at the top of the board until done, cancelled or closed by their auto-check. */
-function OperatorActionsPanel({ requests, busy, error, onResolve }: { requests: OperatorActionRequest[]; busy?: string; error: string; onResolve: (request: OperatorActionRequest, outcome: OperatorActionOutcome) => void }) {
+function OperatorActionsPanel({ requests, busy, error, onResolve }: { requests: OperatorActionRequest[]; busy: ReadonlySet<string>; error: string; onResolve: (request: OperatorActionRequest, outcome: OperatorActionOutcome) => void }) {
   return <section className={styles.operatorActions} aria-label="Needs you">
     <h2 className={styles.operatorActionsHead}>Needs you <span className={styles.muted}>{requests.length.toLocaleString()} {requests.length === 1 ? "request" : "requests"}</span></h2>
     {error && <div className={styles.error} role="alert">{error}</div>}
@@ -2464,12 +2465,12 @@ function OperatorActionsPanel({ requests, busy, error, onResolve }: { requests: 
         <Timestamp value={request.createdAt} prefix="Asked " />
       </div>
       {request.approval ? <div className={styles.operatorActionButtons}>
-        <button type="button" className={styles.primary} disabled={busy !== undefined} aria-label={`Approve: ${request.title}`} onClick={() => onResolve(request, "approved")}>{busy === request.id ? "Saving…" : "Approve"}</button>
-        <button type="button" className={styles.secondary} disabled={busy !== undefined} aria-label={`Deny: ${request.title}`} onClick={() => onResolve(request, "denied")}>Deny</button>
-        <button type="button" className={styles.link} disabled={busy !== undefined} aria-label={`Cancel request: ${request.title}`} onClick={() => onResolve(request, "cancelled")}>Cancel request</button>
+        <button type="button" className={styles.primary} disabled={busy.has(request.id)} aria-label={`Approve: ${request.title}`} onClick={() => onResolve(request, "approved")}>{busy.has(request.id) ? "Saving…" : "Approve"}</button>
+        <button type="button" className={styles.secondary} disabled={busy.has(request.id)} aria-label={`Deny: ${request.title}`} onClick={() => onResolve(request, "denied")}>Deny</button>
+        <button type="button" className={styles.link} disabled={busy.has(request.id)} aria-label={`Cancel request: ${request.title}`} onClick={() => onResolve(request, "cancelled")}>Cancel request</button>
       </div> : <div className={styles.operatorActionButtons}>
-        <button type="button" className={styles.primary} disabled={busy !== undefined} aria-label={`Mark done: ${request.title}`} onClick={() => onResolve(request, "done")}>{busy === request.id ? "Saving…" : "Done"}</button>
-        <button type="button" className={styles.secondary} disabled={busy !== undefined} aria-label={`Cancel request: ${request.title}`} onClick={() => onResolve(request, "cancelled")}>Cancel</button>
+        <button type="button" className={styles.primary} disabled={busy.has(request.id)} aria-label={`Mark done: ${request.title}`} onClick={() => onResolve(request, "done")}>{busy.has(request.id) ? "Saving…" : "Done"}</button>
+        <button type="button" className={styles.secondary} disabled={busy.has(request.id)} aria-label={`Cancel request: ${request.title}`} onClick={() => onResolve(request, "cancelled")}>Cancel</button>
       </div>}
     </li>)}</ul>
   </section>;

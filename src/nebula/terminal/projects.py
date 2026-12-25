@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -567,6 +568,18 @@ def _listed(value: str) -> list[str]:
     ]
 
 
+def _listed_urls(value: str) -> list[str]:
+    """One URL per line. A URL may hold commas, so only ``, http`` splits a line."""
+    parts = re.split(r"\n|,\s+(?=https?://)", value, flags=re.IGNORECASE)
+    return [item.strip() for item in parts if item.strip()]
+
+
+def _scope_time(raw: str) -> str:
+    """The time as Core takes it: a zone is required, so assume the operator's."""
+    value = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    return (value if value.tzinfo else value.astimezone()).isoformat()
+
+
 async def scope(shell: Shell, project: dict[str, Any]) -> None:
     """The GUI's Network scope form: a whole-scope write with Core readback."""
     path = f"engagements/{key(project['id'])}/scope"
@@ -657,11 +670,16 @@ async def scope(shell: Shell, project: dict[str, Any]) -> None:
                 "bypass_permissions": target == "bypass",
             }
         elif selected in lists:
+            urls = selected == "allowed_urls"
             raw = await shell.ui.ask(
-                lists[selected] + " (comma-separated; blank clears)",
-                default=", ".join(str(item) for item in current.get(selected) or []),
+                lists[selected]
+                + f" ({'one per line' if urls else 'comma-separated'}; blank clears)",
+                default=("\n" if urls else ", ").join(
+                    str(item) for item in current.get(selected) or []
+                ),
+                multiline=urls,
             )
-            values: list[Any] = _listed(raw)
+            values: list[Any] = _listed_urls(raw) if urls else _listed(raw)
             if selected == "allowed_ports":
                 try:
                     values = [int(item) for item in values]
@@ -677,14 +695,15 @@ async def scope(shell: Shell, project: dict[str, Any]) -> None:
             ):
                 raw = (
                     await shell.ui.ask(
-                        f"{label} (YYYY-MM-DD or ISO time; blank for none)",
+                        f"{label} (YYYY-MM-DD for 00:00 that day, or ISO time; "
+                        "your time zone unless given; blank for none)",
                         default=current.get(name) or "",
                     )
                 ).strip()
                 if raw:
                     try:
-                        datetime.fromisoformat(raw.replace("Z", "+00:00"))
-                    except ValueError as exc:
+                        raw = _scope_time(raw)
+                    except (ValueError, OverflowError) as exc:
                         raise ClientError(f"{label} is not a date.") from exc
                 change[name] = raw or None
         elif selected == "max_concurrency":

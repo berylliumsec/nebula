@@ -497,3 +497,49 @@ it("a slow rename does not close the name field opened since on another chat", a
   await finish();
   expect(field()).toHaveValue("Beta typed");
 }, 30_000);
+
+it("the artifact panel ignores a read that finishes after another command's artifacts were opened", async () => {
+  const artifact = (id: string) => ({ id, sha256: "a".repeat(64), size: 4, filename: `${id}.txt`, media_type: "text/plain", metadata: { kind: "stdout", searchable: true } });
+  const read = (id: string) => ({ artifact_id: id, filename: `${id}.txt`, searchable: true, starting_line: 1, lines: [{ line: 1, text: `text of ${id}` }] });
+  for (const n of ["1", "2"]) replies[`GET tool-calls/c${n}/artifacts`] = () => [artifact(`out${n}`)];
+  replies["POST artifacts/out2/output/read"] = () => read("out2");
+  await open();
+  await say("Question for Alpha", "s1");
+  for (const n of ["1", "2"]) {
+    streams.s1.send({ type: "tool_started", tool_call_id: `c${n}`, capability: `tool${n}`, arguments: {} });
+    streams.s1.send({ type: "tool_completed", tool_call_id: `c${n}`, capability: `tool${n}`, status: "succeeded", summary: "ok", evidence_ids: [], artifacts: [] });
+  }
+  await settle();
+  fireEvent.click(screen.getByRole("button", { name: /Show work/ }));
+  await settle();
+  const [first, second] = screen.getAllByRole("button", { name: "Artifacts" });
+  const finish = hold("POST artifacts/out1/output/read", () => read("out1"));
+  fireEvent.click(first);
+  await waitFor(() => expect(screen.getByRole("button", { name: "Read excerpt" })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: "Read excerpt" }));
+  await waitFor(() => expect(sent("POST artifacts/out1/output/read")).toHaveLength(1));
+  fireEvent.click(screen.getByRole("button", { name: "Close artifact inspector" }));
+  fireEvent.click(second);
+  const panel = await screen.findByRole("dialog", { name: "tool2 artifacts" });
+  await waitFor(() => expect(within(panel).getByRole("button", { name: "Read excerpt" })).toBeEnabled());
+  fireEvent.click(within(panel).getByRole("button", { name: "Read excerpt" }));
+  await within(panel).findByText("1: text of out2");
+  await finish();
+  expect(within(panel).getByText("1: text of out2")).toBeInTheDocument();
+  expect(within(panel).queryByText("1: text of out1")).toBeNull();
+}, 30_000);
+
+it("names the conversation when an action on one that is not open fails", async () => {
+  replies["PATCH chat-sessions/s2"] = () => json({ detail: "The chat is still working." }, 409);
+  await open();
+  fireEvent.click(screen.getByRole("button", { name: "More actions for Chat Beta" }));
+  fireEvent.click(within(await screen.findByRole("menu", { name: "Actions for Chat Beta" })).getByRole("menuitem", { name: "Archive" }));
+  const notice = () => document.querySelector(".chat-recovery-notice [role=alert]");
+  await waitFor(() => expect(notice()).toHaveTextContent("Chat Beta: The chat is still working."));
+  // The open conversation's own failure needs no name.
+  replies["PATCH chat-sessions/s1"] = () => json({ detail: "The chat is still working." }, 409);
+  fireEvent.click(screen.getByRole("button", { name: "More actions for Chat Alpha" }));
+  fireEvent.click(within(await screen.findByRole("menu", { name: "Actions for Chat Alpha" })).getByRole("menuitem", { name: "Archive" }));
+  await waitFor(() => expect(notice()).toHaveTextContent("The chat is still working."));
+  expect(notice()).not.toHaveTextContent(/Chat (Alpha|Beta)/);
+}, 30_000);

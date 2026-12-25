@@ -5,13 +5,16 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
+import httpx
 from prompt_toolkit.application import create_app_session
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
+from nebula.terminal.state import Draft
 from nebula.terminal.tui import TuiUI
 from nebula.terminal.ui import TerminalUI
 from nebula.terminal.workflows import goal_fields
+from tests.test_terminal_shell import make_shell
 
 
 def test_space_toggles_only_before_a_search_is_typed() -> None:
@@ -214,5 +217,53 @@ def test_a_kept_draft_survives_typing_while_a_function_key_command_runs() -> Non
         await asyncio.gather(task, return_exceptions=True)
         assert await (await prompt("Draft\ntyped")) == "/status"
         assert ui.composer.text == "Draft\ntyped more"
+
+    asyncio.run(run())
+
+
+def test_a_message_core_rejects_after_the_prompt_returned_is_shown_again(
+    tmp_path,
+) -> None:
+    def refuse(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(422, json={"detail": "The model is not available."})
+
+    async def run() -> None:
+        ui = TuiUI()
+        shell = make_shell(tmp_path, refuse, ui=ui)
+        view = shell.current()
+
+        async def rejected(typed: str) -> asyncio.Task[str]:
+            task = asyncio.create_task(ui.ask("You", main=True))
+            await asyncio.sleep(0)
+            ui.composer.text = typed
+            view.pending_draft, view.draft = Draft("Long question"), Draft()
+            await shell.stream(view, "POST", "chat/completions", {})
+            assert view.draft.text == "Long question"
+            return task
+
+        task = await rejected("typed meanwhile")
+        assert ui.composer.text == "Long question\ntyped meanwhile"
+        ui._submit_main()
+        assert await task == "Long question\ntyped meanwhile"
+
+        # A command typed meanwhile runs alone; the message returns after it.
+        task = await rejected("/status")
+        assert ui.composer.text == "/status"
+        ui._submit_main()
+        assert await task == "/status"
+        task = asyncio.create_task(ui.ask("You", default=view.draft.text, main=True))
+        await asyncio.sleep(0)
+        assert ui.composer.text == "Long question"
+        ui._complete_main(EOFError())
+        await asyncio.gather(task, return_exceptions=True)
+        await shell.api.close()
+
+        # Plain mode cannot change the open prompt, so it prints the message.
+        shell = make_shell(tmp_path, refuse)
+        view = shell.current()
+        view.pending_draft = Draft("Long question")
+        await shell.stream(view, "POST", "chat/completions", {})
+        assert any("Long question" in line for line in shell.ui.output)
+        await shell.api.close()
 
     asyncio.run(run())

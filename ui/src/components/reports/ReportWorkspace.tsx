@@ -87,13 +87,18 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
   const [noteTransforms, setNoteTransforms] = useState<ReportNoteTransform[]>([]);
   const [summaryProvenance, setSummaryProvenance] = useState<AIWritingProvenance>();
   const [dirty, setDirty] = useState(false);
-  const [saving, setSaving] = useState(false);
+  // The reports being saved: a slow save holds only its own report's button.
+  const [savingIds, setSavingIds] = useState<ReadonlySet<string>>(new Set());
+  const saving = savingIds.has(selectedId);
   // Which persisted record the form currently presents, so a same-report
   // refresh (the save's own response, a poll) does not overwrite the fields.
   // Save sends its revision, so someone else's change to the content is a
   // conflict rather than silently overwritten.
   const loadedRef = useRef<{ id: string; revision: number; content: string } | undefined>(undefined);
-  const savingRef = useRef(false);
+  // Counts the times a record was loaded into the form. A save belongs to the
+  // form it was sent from, and must not touch one loaded since.
+  const formRef = useRef(0);
+  const savingFormRef = useRef<number | undefined>(undefined);
   // Counts edits so a save can tell whether anything was typed while it was in flight.
   const editSequence = useRef(0);
   const routePromptRef = useRef<string | undefined>(undefined);
@@ -170,6 +175,7 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
 
   useEffect(() => {
     if (!selected) {
+      formRef.current += 1;
       loadedRef.current = undefined;
       setTitle("");
       setSummary("");
@@ -182,7 +188,7 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
     }
     if (loadedRef.current?.id === selected.id) {
       if (loadedRef.current.revision === selected.revision) return;
-      if (savingRef.current) {
+      if (savingFormRef.current === formRef.current) {
         // The save's own refresh: keystrokes typed while it was in flight stay in the form.
         loadedRef.current = { id: selected.id, revision: selected.revision, content: contentKey(selected) };
         return;
@@ -195,6 +201,7 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
         return;
       }
     }
+    formRef.current += 1;
     loadedRef.current = { id: selected.id, revision: selected.revision, content: contentKey(selected) };
     setTitle(selected.title);
     setStatus(selected.status);
@@ -272,8 +279,11 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
   const save = async () => {
     if (!selected || selected.status === "final" || !title.trim()) return;
     const editsAtSave = editSequence.current;
-    setSaving(true);
-    savingRef.current = true;
+    const reportId = selected.id;
+    const form = formRef.current;
+    const formIsShown = () => shownRef.current.mounted && formRef.current === form;
+    setSavingIds((current) => new Set(current).add(reportId));
+    savingFormRef.current = form;
     setError(undefined);
     try {
       const updated = await updateReport(selected.id, {
@@ -286,15 +296,18 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
         executiveSummaryProvenance: summaryProvenance ?? null,
         expectedRevision: loadedRef.current?.id === selected.id ? loadedRef.current.revision : selected.revision,
       });
+      if (!formIsShown()) return;
       loadedRef.current = { id: updated.id, revision: updated.revision, content: contentKey(updated) };
       // Anything typed while the request was in flight is still unsaved.
       setDirty(editSequence.current !== editsAtSave);
     } catch (saveError) {
       void logCaughtDiagnostic("interface.reports_page.caught_failure_02", "A handled interface operation failed.", saveError, "reports_page");
-      setError(saveError instanceof Error ? saveError.message : "Could not save the report.");
+      const message = saveError instanceof Error ? saveError.message : "Could not save the report.";
+      if (formIsShown()) setError(message);
+      else if (projectIsShown(selected.engagementId)) setError(`${selected.title} was not saved: ${message}`);
     } finally {
-      savingRef.current = false;
-      setSaving(false);
+      if (savingFormRef.current === form) savingFormRef.current = undefined;
+      setSavingIds((current) => new Set([...current].filter((id) => id !== reportId)));
     }
   };
 

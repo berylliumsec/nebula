@@ -237,6 +237,48 @@ describe("report editor", () => {
     expect(screen.getByText("Unsaved changes")).toBeVisible();
   });
 
+  it.each(["before", "after"])("leaves a report edited %s another report's slow save finishes alone", async (typed) => {
+    let finish!: (value: ReportSummary) => void;
+    workspace.updateReport.mockImplementation(() => new Promise<ReportSummary>((resolve) => { finish = resolve; }));
+    const cloud = report("report-2", "Cloud review");
+    workspace.reports = [report("report-1", "Perimeter assessment"), cloud];
+    const user = userEvent.setup();
+    const { showReports } = renderReports("/projects/project-1/reports/report-1");
+    await user.type(screen.getByRole("textbox", { name: "Report title" }), " v2");
+    await user.click(screen.getByRole("button", { name: "Save report" }));
+    await user.click(screen.getByRole("button", { name: "Navigate to /projects/project-1/reports/report-2" }));
+    await user.click(within(await screen.findByRole("dialog", { name: "Discard unsaved changes?" })).getByRole("button", { name: "Discard changes" }));
+    const title = await screen.findByDisplayValue("Cloud review");
+    if (typed === "before") await user.type(title, " draft");
+    const saved = report("report-1", "Perimeter assessment v2", { revision: 2 });
+    await act(async () => { showReports([saved, cloud]); finish(saved); });
+    if (typed === "after") await user.type(title, " draft");
+    // An agent's change to the open report arrives over the operator's edits.
+    await act(async () => { showReports([saved, { ...cloud, executiveSummary: "Agent text", revision: 2 }]); });
+    expect(title).toHaveValue("Cloud review draft");
+    expect(screen.getByText("Unsaved changes")).toBeVisible();
+  });
+
+  it("shows what a slow save stored in a report reopened before it finished", async () => {
+    let finish!: (value: ReportSummary) => void;
+    workspace.updateReport.mockImplementation(() => new Promise<ReportSummary>((resolve) => { finish = resolve; }));
+    const cloud = report("report-2", "Cloud review");
+    workspace.reports = [report("report-1", "Perimeter assessment"), cloud];
+    const user = userEvent.setup();
+    const { showReports } = renderReports("/projects/project-1/reports/report-1");
+    await user.type(screen.getByRole("textbox", { name: "Report title" }), " v2");
+    await user.click(screen.getByRole("button", { name: "Save report" }));
+    await user.click(screen.getByRole("button", { name: "Navigate to /projects/project-1/reports/report-2" }));
+    await user.click(within(await screen.findByRole("dialog", { name: "Discard unsaved changes?" })).getByRole("button", { name: "Discard changes" }));
+    await screen.findByDisplayValue("Cloud review");
+    await user.click(within(screen.getByRole("navigation", { name: "Reports" })).getByTitle("Perimeter assessment"));
+    await waitFor(() => expect(screen.getByLabelText("Router path")).toHaveTextContent("/projects/project-1/reports/report-1"));
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Report title" })).toHaveValue("Perimeter assessment"));
+    const saved = report("report-1", "Perimeter assessment v2", { revision: 2 });
+    await act(async () => { showReports([saved, cloud]); finish(saved); });
+    expect(screen.getByRole("textbox", { name: "Report title" })).toHaveValue("Perimeter assessment v2");
+  });
+
   it("asks before a route change discards unsaved edits, like the in-page list does", async () => {
     workspace.reports = [report("report-1", "Perimeter assessment"), report("report-2", "Internal assessment")];
     const user = userEvent.setup();

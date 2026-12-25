@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import time
 
 import httpx
 import pytest
@@ -315,7 +316,10 @@ def test_scope_values_core_normalizes_are_confirmed(tmp_path):
         "allowed_domains": ("Zeta.example, alpha.example", ["alpha.example"]),
         "allowed_cidrs": ("192.0.2.9/24, 10.0.0.1", ["10.0.0.1/32"]),
         "allowed_ports": ("8443, 443, 443", [443, 8443]),
-        "allowed_urls": ("HTTPS://Example.test", ["https://example.test/"]),
+        "allowed_urls": (
+            "HTTPS://Example.test/a,b?q=1,2\nhttps://two.example",
+            ["https://example.test/a,b?q=1,2", "https://two.example/"],
+        ),
     }
 
     async def run():
@@ -352,6 +356,62 @@ def test_scope_values_core_normalizes_are_confirmed(tmp_path):
         return read
 
     asyncio.run(run())
+
+
+def test_scope_window_dates_and_url_commas_reach_core_unchanged(tmp_path, monkeypatch):
+    """A plain date is the operator's own midnight; a URL keeps its commas."""
+    monkeypatch.setenv("TZ", "America/New_York")
+    time.tzset()
+    url = "https://example.test/a,b?q=1,2"
+    scope = ScopePolicy(
+        engagement_id="project-a", revision=5, allowed_urls=[url]
+    ).model_dump(mode="json")
+
+    def handler(request):
+        nonlocal scope
+        if request.method == "PUT":
+            body = json.loads(request.content)
+            body["revision"] = body.pop("expected_revision") + 1
+            try:
+                saved = ScopePolicy.model_validate({**scope, **body})
+            except ValueError as exc:
+                return httpx.Response(422, json={"detail": str(exc)})
+            scope = saved.model_dump(mode="json")
+        return httpx.Response(200, json=scope)
+
+    class EditingUI(UI):
+        async def ask(self, label, **kwargs):
+            answer = await super().ask(label, **kwargs)
+            return kwargs["default"] + answer if label.startswith("URL") else answer
+
+    async def run():
+        shell = shell_for(
+            tmp_path,
+            handler,
+            ui=EditingUI(
+                choices=["window", "allowed_urls", "__done"],
+                answers=[
+                    "2026-12-01",
+                    "2026-12-31T18:00",
+                    "\nhttps://two.example, https://three.example",
+                ],
+            ),
+        )
+        await projects.scope(shell, {"id": "project-a"})
+        assert scope["not_before"] == "2026-12-01T05:00:00Z"
+        assert scope["not_after"] == "2026-12-31T23:00:00Z"
+        assert scope["allowed_urls"] == [
+            url,
+            "https://three.example/",
+            "https://two.example/",
+        ]
+        await shell.api.close()
+
+    try:
+        asyncio.run(run())
+    finally:
+        monkeypatch.undo()
+        time.tzset()
 
 
 def test_navigation_rail_and_restore_skip_archived_projects(tmp_path):

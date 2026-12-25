@@ -1612,6 +1612,12 @@ class Shell:
         if view.pending_draft is not None:
             if view.draft == Draft():
                 view.draft, view.pending_draft = view.pending_draft, None
+                if self.view is view and view.draft.text:
+                    # The next prompt may already be open, without this text.
+                    if isinstance(self.ui, TuiUI):
+                        self.ui.show_draft(view.draft.text)
+                    else:
+                        self.ui.say("\nYour unsent message:\n" + view.draft.text)
             elif self.view is view:
                 self.ui.say(
                     "The previous submission remains in memory. /draft reviews it; nothing was resent."
