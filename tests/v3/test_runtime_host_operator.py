@@ -2,10 +2,12 @@
 
 import asyncio
 import json
+import os
 import socket
 from threading import Event
 from types import SimpleNamespace
 
+from fastapi import HTTPException
 import httpx
 import pytest
 from sqlalchemy import func, select
@@ -526,3 +528,21 @@ async def test_authenticated_nonloopback_host_folder_journey(settings, tmp_path)
         server.should_exit = True
         await asyncio.wait_for(task, 10)
         listener.close()
+
+
+async def test_a_folder_name_that_is_not_utf8_does_not_break_the_picker(tmp_path):
+    (tmp_path / "engagements").mkdir()
+    latin1 = os.fsencode(tmp_path) + b"/caf\xe9"
+    try:
+        os.mkdir(latin1)
+    except OSError:
+        pytest.skip("this filesystem accepts only UTF-8 names")
+    (tmp_path / "link").symlink_to(os.fsdecode(latin1))
+
+    listing = await host_folders.list_host_workspace_folders(str(tmp_path))
+
+    assert [row["name"] for row in listing["directories"]] == ["engagements"]
+    json.dumps(listing, ensure_ascii=False).encode()
+    with pytest.raises(HTTPException) as refused:
+        await host_folders.list_host_workspace_folders(str(tmp_path / "link"))
+    assert refused.value.status_code == 422

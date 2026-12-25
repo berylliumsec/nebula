@@ -44,6 +44,7 @@ from .domain import (
 from .credentials import CredentialStore
 from .executions import (
     ExecutionService,
+    WorkspaceOperationLock,
     _digest_json,
 )
 from .sandbox import (
@@ -386,6 +387,8 @@ class _TerminalReservation:
     parser_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     finished: asyncio.Event = field(default_factory=asyncio.Event)
     cleanup_error: Exception | None = None
+    # Output the audit parser could not take, such as on a full disk.
+    audit_error: Exception | None = None
     replay: deque["ContainerTerminalOutput"] = field(default_factory=deque)
     replay_bytes: int = 0
     next_sequence: int = 1
@@ -584,7 +587,9 @@ class ContainerTerminalService:
             )
         ).get_secret_value()
 
-    def workspace_lock(self, engagement_id: str) -> asyncio.Lock:
+    def workspace_lock(
+        self, engagement_id: str
+    ) -> asyncio.Lock | WorkspaceOperationLock:
         if self.execution_service is not None:
             return self.execution_service.engagement_lock(engagement_id)
         return self._workspace_locks.setdefault(engagement_id, asyncio.Lock())
@@ -1498,14 +1503,29 @@ class ContainerTerminalService:
                 failure_message="A terminal supervision task failed during cleanup.",
                 stage="cleanup",
             )
+        tail = TerminalCommandParseResult(b"")
         async with session.parser_lock:
-            tail, unfinished_capture = await asyncio.to_thread(
-                _finish_terminal_parser,
-                session.parser,
-                exit_code,
-                outcome,
-                detail,
-            )
+            unrecorded = session.parser.active_command
+            try:
+                tail, unfinished_capture = await asyncio.to_thread(
+                    _finish_terminal_parser,
+                    session.parser,
+                    exit_code,
+                    outcome,
+                    detail,
+                )
+            except Exception as exc:
+                # A full disk fails this last spool sync too. The terminal must
+                # still end; the gap is recorded below and the spool stays for
+                # recovery when Core next starts.
+                record_caught_exception(
+                    "terminal-audit",
+                    "terminal-audit.parser.finish_failed",
+                    "The last terminal command could not be recorded.",
+                    exc,
+                    stage="audit-integrity",
+                )
+                session.audit_error = session.audit_error or exc
         if tail.passthrough:
             self._publish_output_locked(session, tail.passthrough)
         if session.attachment is not None:
@@ -1545,6 +1565,22 @@ class ContainerTerminalService:
             session.audit_task = None
         elif unfinished_capture is not None:
             await self._persist_capture(session, unfinished_capture)
+        if session.audit_error is not None and self.command_history is not None:
+            sequence, command = unrecorded or (None, None)
+            await self._record_audit_gap(
+                session,
+                session.audit_error,
+                {
+                    "shell_sequence": sequence,
+                    "command_sha256": hashlib.sha256(
+                        command.encode("utf-8")
+                    ).hexdigest()
+                    if command is not None
+                    else None,
+                    "output_sha256": None,
+                },
+                key="audit-gap-parser",
+            )
         async with self._lock:
             session.cleanup_error = cleanup_error
             if cleanup_error is None:
@@ -1770,7 +1806,12 @@ class ContainerTerminalService:
                         return
                     session.last_activity = monotonic()
                 async with session.parser_lock:
-                    parsed = await _feed_terminal_parser(session.parser, data)
+                    try:
+                        parsed = await _feed_terminal_parser(session.parser, data)
+                    except Exception as exc:
+                        # diagnostic-expected: recorded by the outer handler; finish() records the audit gap.
+                        session.audit_error = exc
+                        raise
                 async with self._lock:
                     still_active = (
                         self._sessions.get(session_id) is session
@@ -1868,32 +1909,47 @@ class ContainerTerminalService:
                 session.id,
                 type(exc).__name__,
             )
-            try:
-                (
-                    await self._event(
-                        session,
-                        "container_terminal.audit_gap",
-                        {
-                            "status": "capture_failed",
-                            "shell_sequence": capture.shell_sequence,
-                            "command_sha256": hashlib.sha256(
-                                capture.command.encode("utf-8")
-                            ).hexdigest(),
-                            "output_sha256": capture.output_sha256,
-                            "error": type(exc).__name__,
-                        },
-                        key=f"audit-gap-{capture.shell_sequence}",
-                    )
-                )
-            except Exception as caught_error:
-                record_caught_exception(
-                    "terminal-audit",
-                    "terminal-audit.gap_event.caught_failure_014",
-                    "A terminal audit integrity gap could not be persisted.",
-                    caught_error,
-                    stage="audit-integrity",
-                )
-                LOGGER.exception("terminal audit-gap event persistence also failed")
+            await self._record_audit_gap(
+                session,
+                exc,
+                {
+                    "shell_sequence": capture.shell_sequence,
+                    "command_sha256": hashlib.sha256(
+                        capture.command.encode("utf-8")
+                    ).hexdigest(),
+                    "output_sha256": capture.output_sha256,
+                },
+                key=f"audit-gap-{capture.shell_sequence}",
+            )
+
+    async def _record_audit_gap(
+        self,
+        session: _TerminalReservation,
+        error: Exception,
+        payload: dict[str, object],
+        *,
+        key: str,
+    ) -> None:
+        try:
+            await self._event(
+                session,
+                "container_terminal.audit_gap",
+                {
+                    "status": "capture_failed",
+                    **payload,
+                    "error": type(error).__name__,
+                },
+                key=key,
+            )
+        except Exception as caught_error:
+            record_caught_exception(
+                "terminal-audit",
+                "terminal-audit.gap_event.caught_failure_014",
+                "A terminal audit integrity gap could not be persisted.",
+                caught_error,
+                stage="audit-integrity",
+            )
+            LOGGER.exception("terminal audit-gap event persistence also failed")
 
     def _publish_output_locked(
         self,

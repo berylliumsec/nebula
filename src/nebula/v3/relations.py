@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from uuid import uuid4
 
-from sqlalchemy import or_, select
+from sqlalchemy import case, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -135,6 +135,55 @@ INVERSE_LABELS: dict[RelationPredicate, str] = {
     RelationPredicate.PRODUCED_BY: "produced",
     RelationPredicate.DERIVED_FROM: "source of",
 }
+
+# The entity field each controlled edge is projected into, and which end of the
+# edge holds that field. The entity at the other end is the one it references.
+PROJECTED_FIELDS: tuple[
+    tuple[ResourceKind, RelationPredicate, ResourceKind, bool, str], ...
+] = (
+    (
+        ResourceKind.FINDING,
+        RelationPredicate.AFFECTS,
+        ResourceKind.ASSET,
+        True,
+        "asset_ids",
+    ),
+    (
+        ResourceKind.EVIDENCE,
+        RelationPredicate.SUPPORTS,
+        ResourceKind.FINDING,
+        True,
+        "finding_id",
+    ),
+    (
+        ResourceKind.EVIDENCE,
+        RelationPredicate.SUPPORTS,
+        ResourceKind.FINDING,
+        False,
+        "evidence_ids",
+    ),
+    (
+        ResourceKind.NOTE,
+        RelationPredicate.REFERENCES,
+        ResourceKind.EVIDENCE,
+        True,
+        "evidence_ids",
+    ),
+    (
+        ResourceKind.REPORT,
+        RelationPredicate.INCLUDES,
+        ResourceKind.FINDING,
+        True,
+        "finding_ids",
+    ),
+    (
+        ResourceKind.REPORT,
+        RelationPredicate.INCLUDES,
+        ResourceKind.NOTE,
+        True,
+        "observation_ids",
+    ),
+)
 
 LEGACY_RELATION_MODELS = (Observation, Evidence, Finding, Report)
 LEGACY_EDGE_PAGE = 500
@@ -387,6 +436,44 @@ class ResourceRelationService:
                     )
                 )
             ]
+
+    async def referencing_field(self, target: Entity) -> str | None:
+        """Name one existing entity's field that an edge fills with ``target``.
+
+        Such an edge is a reference like any stored one, but it can exist only
+        in the relations table, where a scan of entity payloads misses it.
+
+        The query names ``EntityRow`` itself, not an alias or a subquery: in an
+        execution worker, ``ExecutionSQLScope`` refuses project tables found
+        only in a subquery, and its criteria do not fit an aliased join.
+        """
+
+        async with self.store.database.session() as session:
+            for source, predicate, end, source_holds, field in PROJECTED_FIELDS:
+                referenced = end if source_holds else source
+                if RESOURCE_ENTITY_KINDS[referenced] != target.entity_kind:
+                    continue
+                held_id, target_id = (
+                    (ResourceRelationRow.source_id, ResourceRelationRow.target_id)
+                    if source_holds
+                    else (ResourceRelationRow.target_id, ResourceRelationRow.source_id)
+                )
+                found = await session.scalar(
+                    select(EntityRow.id)
+                    .join(ResourceRelationRow, held_id == EntityRow.id)
+                    .where(
+                        ResourceRelationRow.project_id == entity_engagement_id(target),
+                        ResourceRelationRow.source_kind == source.value,
+                        ResourceRelationRow.predicate == predicate.value,
+                        ResourceRelationRow.target_kind == end.value,
+                        target_id == target.id,
+                    )
+                    .limit(1)
+                )
+                if found is not None:
+                    kind = RESOURCE_ENTITY_KINDS[source if source_holds else end]
+                    return f"{kind}.{field}"
+        return None
 
     @staticmethod
     def _controlled_relation_filter(
@@ -746,6 +833,11 @@ class ResourceRelationService:
         projects retain exactly the single-record projection rules. Chunk IDs
         below SQLite's parameter limit; stream every matching edge without the
         public relation-list cap. Ordering within each entity stays unchanged.
+
+        An edge whose other end was deleted is left out. Projecting it would
+        give the entity a missing reference, which every later edit is refused
+        for; the next edit removes the edge. A final report is never edited and
+        keeps what it was signed with.
         """
 
         groups: dict[tuple[str, str], list[Entity]] = {}
@@ -764,8 +856,28 @@ class ResourceRelationService:
                     rows_by_id: dict[str, list[ResourceRelationRow]] = {
                         entity.id: [] for entity in batch
                     }
+                    signed = {
+                        entity.id
+                        for entity in batch
+                        if isinstance(entity, Report)
+                        and entity.status == ReportStatus.FINAL
+                    }
+                    other_end = (
+                        case(
+                            (
+                                ResourceRelationRow.predicate
+                                == RelationPredicate.SUPPORTS.value,
+                                ResourceRelationRow.source_id,
+                            ),
+                            else_=ResourceRelationRow.target_id,
+                        )
+                        if isinstance(batch[0], Finding)
+                        else ResourceRelationRow.target_id
+                    )
+                    # Plain ``EntityRow``: see ``referencing_field``.
                     statement = (
-                        select(ResourceRelationRow)
+                        select(ResourceRelationRow, EntityRow.id)
+                        .outerjoin(EntityRow, EntityRow.id == other_end)
                         .where(
                             self._controlled_relation_filter(batch[0], list(rows_by_id))
                         )
@@ -773,7 +885,7 @@ class ResourceRelationService:
                             ResourceRelationRow.created_at, ResourceRelationRow.id
                         )
                     )
-                    for row in (await session.scalars(statement)).yield_per(
+                    for row, live_id in (await session.execute(statement)).yield_per(
                         LEGACY_EDGE_PAGE
                     ):
                         identity = (
@@ -782,7 +894,8 @@ class ResourceRelationService:
                             and row.predicate == RelationPredicate.SUPPORTS.value
                             else row.source_id
                         )
-                        rows_by_id[identity].append(row)
+                        if live_id is not None or identity in signed:
+                            rows_by_id[identity].append(row)
                     for entity in batch:
                         projected[entity.id] = entity.model_copy(
                             update=self._legacy_projection(

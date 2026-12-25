@@ -1543,6 +1543,13 @@ class Osc633CommandParser:
     def pending_bytes(self) -> int:
         return len(self._pending)
 
+    @property
+    def active_command(self) -> tuple[str, str] | None:
+        """The shell sequence and text of the command being captured, if any."""
+        if self._active is None:
+            return None
+        return self._active.shell_sequence, self._active.command
+
     def feed(self, chunk: bytes) -> TerminalCommandParseResult:
         """Parse with an injected synchronous policy, for offline consumers."""
         return self._feed(chunk, self.policy_provider)
