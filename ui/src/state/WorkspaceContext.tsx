@@ -213,6 +213,9 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
   // The selected project now, for reads that finish after the operator switched projects.
   const selectedProjectIdRef = useRef<string | undefined>(undefined);
   selectedProjectIdRef.current = engagement?.id;
+  // A read or write can finish after the operator selected another project. Its
+  // records join the project collections only while their own project is shown.
+  const showsProject = useCallback((projectId: string) => selectedProjectIdRef.current === projectId, []);
   const [run, setRun] = useState<AgentRunSummary>();
   const [runs, setRuns] = useState<AgentRunSummary[]>([]);
   const [streamState, setStreamState] = useState<StreamState>("closed");
@@ -226,7 +229,7 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
   const evidence = evidenceState.items;
   const evidenceStateRef = useRef(evidenceState);
   evidenceStateRef.current = evidenceState;
-  const evidenceMoreLoad = useRef<Promise<void> | undefined>(undefined);
+  const evidenceMoreLoad = useRef<{ projectId: string; load: Promise<void> } | undefined>(undefined);
   const [observations, setObservations] = useState<ObservationSummary[]>([]);
   const [reports, setReports] = useState<ReportSummary[]>([]);
   const [providers, setProviders] = useState<ProviderHealth[]>([]);
@@ -738,7 +741,7 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
     // A project collection read that finishes after the operator selected another
     // project belongs to the previous project: keep it out of the new one.
     const projectId = engagement?.id;
-    const switched = () => projectId !== undefined && selectedProjectIdRef.current !== projectId;
+    const switched = () => projectId !== undefined && !showsProject(projectId);
     try {
       let count = 1;
       if (resource === "projects") { const value = await api.listEngagements(); setEngagements(value.items); count = value.items.length; }
@@ -776,7 +779,7 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
       setResourceStatus((current) => ({ ...current, [resource]: { state: "failed", error } }));
       throw error;
     }
-  }, [api, awaitProjectRuntime, engagement, refreshHarnesses]);
+  }, [api, awaitProjectRuntime, engagement, refreshHarnesses, showsProject]);
 
   useProjectRuntimeRecovery(api, resourceRuntimeWait, () => {
     const resources = [...runtimeWaitingResources.current];
@@ -835,9 +838,9 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
     const saved = await api.renameEngagementAtRevision(id, name, expectedRevision);
     const refreshed = await api.listEngagements();
     setEngagements(refreshed.items);
-    if (id === selectedEngagementId) setEngagement(saved);
+    setEngagement((current) => current?.id === id ? saved : current);
     return saved;
-  }, [api, coreState, selectedEngagementId]);
+  }, [api, coreState]);
 
   const refreshProjectLifecycle = useCallback(async (id: string) => {
     if (coreState !== "online" || !api) throw new Error("Nebula Core must be online to refresh a project.");
@@ -863,8 +866,8 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
     const refreshed = await api.listEngagements();
     setEngagements(refreshed.items);
     const available = refreshed.items.filter((item) => item.status !== "archived");
-    const nextId = available.find((item) => item.id === selectedEngagementId)?.id ?? available[0]?.id;
-    if (archived && id === selectedEngagementId) {
+    const nextId = available.find((item) => item.id === selectedProjectIdRef.current)?.id ?? available[0]?.id;
+    if (archived && showsProject(id)) {
       if (nextId) rememberProject(continuityScopeRef.current, nextId);
       else forgetNavigation(continuityScopeRef.current);
       setSelectedEngagementId(nextId ?? "");
@@ -872,7 +875,7 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
       setEngagement(available.find((item) => item.id === nextId));
     }
     return nextId;
-  }, [api, coreState, selectedEngagementId]);
+  }, [api, coreState, showsProject]);
 
   const setEngagementPriority = useCallback(async (id: string, high: boolean) => {
     if (coreState !== "online" || !api) throw new Error("Nebula Core must be online to update a project.");
@@ -1025,18 +1028,18 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
       throw new Error("Nebula Core must be online to add an asset.");
     }
     const created = await api.createAsset(request);
-    setAssets((current) => [created, ...current.filter((item) => item.id !== created.id)]);
+    if (showsProject(request.engagementId)) setAssets((current) => [created, ...current.filter((item) => item.id !== created.id)]);
     return created;
-  }, [api, coreState]);
+  }, [api, coreState, showsProject]);
 
   const createFinding = useCallback(async (request: FindingCreateRequest) => {
     if (coreState !== "online" || !api) {
       throw new Error("Nebula Core must be online to create a finding.");
     }
     const created = await api.createFinding(request);
-    setFindings((current) => [created, ...current.filter((finding) => finding.id !== created.id)]);
+    if (showsProject(request.engagementId)) setFindings((current) => [created, ...current.filter((finding) => finding.id !== created.id)]);
     return created;
-  }, [api, coreState]);
+  }, [api, coreState, showsProject]);
 
   const updateFinding = useCallback(async (id: string, request: FindingUpdateRequest) => {
     if (coreState !== "online" || !api) {
@@ -1048,24 +1051,26 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
   }, [api, coreState]);
 
   const loadMoreEvidence = useCallback(async () => {
-    if (evidenceMoreLoad.current) return evidenceMoreLoad.current;
-    const cursor = evidenceStateRef.current.cursor;
     const projectId = engagement?.id;
+    if (evidenceMoreLoad.current && evidenceMoreLoad.current.projectId === projectId) return evidenceMoreLoad.current.load;
+    const cursor = evidenceStateRef.current.cursor;
     if (!api || !projectId || cursor === undefined) return;
     const load = api.listEvidence(projectId, undefined, cursor).then((page) => {
+      if (!showsProject(projectId)) return;
       setEvidenceState((current) => current.cursor !== cursor
         ? current
         : { items: mergeEvidencePages(current.items, page.items), cursor: page.nextCursor });
-    }).finally(() => { evidenceMoreLoad.current = undefined; });
-    evidenceMoreLoad.current = load;
+    }).finally(() => { if (evidenceMoreLoad.current?.load === load) evidenceMoreLoad.current = undefined; });
+    evidenceMoreLoad.current = { projectId, load };
     return load;
-  }, [api, engagement?.id]);
+  }, [api, engagement?.id, showsProject]);
 
   const uploadEvidence = useCallback(async (request: EvidenceUploadRequest) => {
     if (coreState !== "online" || !api) {
       throw new Error("Nebula Core must be online to add evidence.");
     }
     const created = await api.uploadEvidence(request);
+    if (!showsProject(request.engagementId)) return created;
     setEvidenceState((current) => ({ ...current, items: [created, ...current.items.filter((item) => item.id !== created.id)] }));
     if (request.findingId) {
       setFindings((current) => current.map((finding) => {
@@ -1077,16 +1082,16 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
       }));
     }
     return created;
-  }, [api, coreState]);
+  }, [api, coreState, showsProject]);
 
   const createObservation = useCallback(async (request: ObservationCreateRequest) => {
     if (coreState !== "online" || !api) {
       throw new Error("Nebula Core must be online to create a note.");
     }
     const created = await api.createObservation(request);
-    setObservations((current) => [created, ...current.filter((item) => item.id !== created.id)]);
+    if (showsProject(request.engagementId)) setObservations((current) => [created, ...current.filter((item) => item.id !== created.id)]);
     return created;
-  }, [api, coreState]);
+  }, [api, coreState, showsProject]);
 
   const updateObservation = useCallback(async (id: string, request: ObservationUpdateRequest) => {
     if (coreState !== "online" || !api) {
@@ -1110,6 +1115,7 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
       throw new Error("Nebula Core must be online to start a mission.");
     }
     const created = await api.createMission(request);
+    if (!showsProject(request.engagementId)) return created;
     writeStorage("nebula.mission", created.id);
     writeMissionIdToUrl(created.id);
     setSelectedMissionId(created.id);
@@ -1117,24 +1123,26 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
     setRun(created);
     setResourceStatus((current) => current.activity.state === "ready" ? current : { ...current, activity: { state: "ready" } });
     return created;
-  }, [api, coreState]);
+  }, [api, coreState, showsProject]);
 
   const stopMission = useCallback(async (id: string, request: RunStopRequest = {}) => {
     if (coreState !== "online" || !api) {
       throw new Error("Nebula Core must be online to stop a mission.");
     }
     const updated = await api.stopRun(id, request);
+    if (!showsProject(updated.engagementId)) return updated;
     setRuns((current) => current.map((item) => item.id === id ? updated : item));
     setRun(updated);
     setStreamAttempt((value) => value + 1);
     return updated;
-  }, [api, coreState]);
+  }, [api, coreState, showsProject]);
 
   const retryMission = useCallback(async (id: string, allowCloudToolResults = false) => {
     if (coreState !== "online" || !api) {
       throw new Error("Nebula Core must be online to retry a mission.");
     }
     const created = await api.retryMission(id, allowCloudToolResults);
+    if (!showsProject(created.engagementId)) return created;
     writeStorage("nebula.mission", created.id);
     writeMissionIdToUrl(created.id);
     setSelectedMissionId(created.id);
@@ -1143,7 +1151,7 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
     setEvents([]);
     setResourceStatus((current) => current.activity.state === "ready" ? current : { ...current, activity: { state: "ready" } });
     return created;
-  }, [api, coreState]);
+  }, [api, coreState, showsProject]);
 
   const deleteMission = useCallback(async (id: string) => {
     if (coreState !== "online" || !api) {
@@ -1195,9 +1203,9 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
       throw new Error("Nebula Core must be online to create a report.");
     }
     const created = await api.createReport(request);
-    setReports((current) => [created, ...current.filter((item) => item.id !== created.id)]);
+    if (showsProject(request.engagementId)) setReports((current) => [created, ...current.filter((item) => item.id !== created.id)]);
     return created;
-  }, [api, coreState]);
+  }, [api, coreState, showsProject]);
 
   const updateReport = useCallback(async (id: string, request: ReportUpdateRequest) => {
     if (coreState !== "online" || !api) {
@@ -1209,7 +1217,7 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
   }, [api, coreState]);
 
   const adoptConfirmedReport = useCallback((report: ReportSummary) => {
-    if (engagement?.id !== report.engagementId) return;
+    if (!showsProject(report.engagementId)) return;
     setReports((current) => {
       const existing = current.find((item) => item.id === report.id);
       if (!existing) return [report, ...current];
@@ -1217,7 +1225,7 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
       if (existing.revision >= report.revision) return current;
       return current.map((item) => item.id === report.id ? report : item);
     });
-  }, [engagement?.id]);
+  }, [showsProject]);
 
   const deleteReport = useCallback(async (id: string, engagementId: string, expectedRevision: number) => {
     if (coreState !== "online" || !api || engagement?.id !== engagementId) {
@@ -1251,10 +1259,10 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
         throw new Error("Nebula Core must be online to add a knowledge source.");
       }
       const created = await api.ingestKnowledgeSource(request);
-      setKnowledgeSources((current) => [created, ...current.filter((item) => item.id !== created.id)]);
+      if (showsProject(request.engagementId)) setKnowledgeSources((current) => [created, ...current.filter((item) => item.id !== created.id)]);
       return created;
     },
-    [api, coreState],
+    [api, coreState, showsProject],
   );
 
   const ingestKnowledgeUrlSource = useCallback(
@@ -1263,10 +1271,10 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
         throw new Error("Nebula Core must be online to add a knowledge source.");
       }
       const created = await api.ingestKnowledgeUrlSource(request);
-      setKnowledgeSources((current) => [created, ...current.filter((item) => item.id !== created.id)]);
+      if (showsProject(request.engagementId)) setKnowledgeSources((current) => [created, ...current.filter((item) => item.id !== created.id)]);
       return created;
     },
-    [api, coreState],
+    [api, coreState, showsProject],
   );
 
   const reindexKnowledgeSource = useCallback(

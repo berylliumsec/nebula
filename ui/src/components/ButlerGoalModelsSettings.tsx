@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Copy, Plus, RotateCcw, X } from "lucide-react";
 import type { ApiClient } from "../api/client";
 import {
@@ -71,6 +71,15 @@ function payload(rows: Rows, order: string[]): { default: GoalModelRow | null; s
 
 function hasHarness(row?: DraftRow): boolean {
   return Boolean(row?.main) && [row!.main, ...(row!.alternatives ?? [])].some((item) => item?.backend === "harness");
+}
+
+/** What the operator edits here; Core's applied time, goals and counts change without touching it. */
+function sameSetting(a: ButlerGoalModels, b: ButlerGoalModels): boolean {
+  const setting = (data: ButlerGoalModels) => {
+    const rows = rowsFrom(data);
+    return JSON.stringify([payload(rows, Object.keys(rows.stages).sort()), data.bulk_check_in_tool_calls ?? CHECK_IN_DEFAULT]);
+  };
+  return setting(a) === setting(b);
 }
 
 interface Choice {
@@ -172,6 +181,8 @@ export function RuntimePicker({ id, label, value, empty, harnesses, providers, d
 export function ButlerGoalModelsSettings({ api, previewMode = false }: { api?: ApiClient; previewMode?: boolean }) {
   const { harnesses, providers } = useWorkspace();
   const [data, setData] = useState<ButlerGoalModels>();
+  // The setting the edits started from. Save sends its revision, so a change made elsewhere is a conflict, not overwritten.
+  const [base, setBase] = useState<ButlerGoalModels>();
   const [rows, setRows] = useState<Rows>({ default: { stage: "" }, stages: {} });
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -182,6 +193,14 @@ export function ButlerGoalModelsSettings({ api, previewMode = false }: { api?: A
   const [pinning, setPinning] = useState<string>();
   const [checkIn, setCheckIn] = useState<string>(String(CHECK_IN_DEFAULT));
 
+  const editsRef = useRef<{ base?: ButlerGoalModels; edited: boolean }>({ edited: false });
+
+  const adopt = useCallback((next: ButlerGoalModels) => {
+    setBase(next);
+    setRows(rowsFrom(next));
+    setCheckIn(String(next.bulk_check_in_tool_calls ?? CHECK_IN_DEFAULT));
+  }, []);
+
   const load = useCallback((signal?: AbortSignal) => {
     if (!api || previewMode) return Promise.resolve();
     setLoading(true);
@@ -189,8 +208,10 @@ export function ButlerGoalModelsSettings({ api, previewMode = false }: { api?: A
       .then((next) => {
         if (signal?.aborted) return;
         setData(next);
-        setRows(rowsFrom(next));
-        setCheckIn(String(next.bulk_check_in_tool_calls ?? CHECK_IN_DEFAULT));
+        const { base: editedFrom, edited } = editsRef.current;
+        // Pinning a goal or a change elsewhere rereads Core; unsaved edits stay until Save or Discard.
+        if (!edited || !editedFrom) adopt(next);
+        else if (sameSetting(editedFrom, next)) setBase(next);
         setError(undefined);
       })
       .catch((caught) => {
@@ -199,7 +220,7 @@ export function ButlerGoalModelsSettings({ api, previewMode = false }: { api?: A
         setError(caught instanceof Error ? caught.message : "Could not load goal models.");
       })
       .finally(() => { if (!signal?.aborted) setLoading(false); });
-  }, [api, previewMode]);
+  }, [adopt, api, previewMode]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -221,8 +242,14 @@ export function ButlerGoalModelsSettings({ api, previewMode = false }: { api?: A
   }, [data]);
   const catalog = useMemo(() => new Map((data?.stage_catalog ?? []).map((item) => [key(item.label), item])), [data]);
   const checkInValue = /^\d{1,6}$/.test(checkIn.trim()) ? Math.min(Number(checkIn.trim()), 100_000) : undefined;
-  const checkInChanged = Boolean(data) && checkInValue !== undefined && checkInValue !== (data!.bulk_check_in_tool_calls ?? CHECK_IN_DEFAULT);
-  const dirty = Boolean(data) && (checkInChanged || JSON.stringify(payload(rows, order)) !== JSON.stringify(payload(rowsFrom(data!), order)));
+  const checkInChanged = Boolean(base) && checkInValue !== undefined && checkInValue !== (base!.bulk_check_in_tool_calls ?? CHECK_IN_DEFAULT);
+  const rowsChanged = Boolean(base) && JSON.stringify(payload(rows, order)) !== JSON.stringify(payload(rowsFrom(base!), order));
+  const dirty = checkInChanged || rowsChanged;
+  // Edits that cannot be saved yet: a model slot without a model, or a check-in that is not a number.
+  const unfinished = Boolean(base) && (checkInValue === undefined || [rows.default, ...Object.values(rows.stages)].some((row) => row.alternatives?.includes(null)));
+  const edited = dirty || unfinished;
+  editsRef.current = { base, edited };
+  const changedElsewhere = Boolean(base && data) && !sameSetting(base!, data!);
   const editable = Boolean(api) && !previewMode && !loading && !saving && Boolean(data);
 
   const change = (label: string | null, edit: (row: DraftRow) => DraftRow) => {
@@ -248,15 +275,13 @@ export function ButlerGoalModelsSettings({ api, previewMode = false }: { api?: A
   });
 
   const save = async () => {
-    if (!api || !data) return;
+    if (!api || !base) return;
     setSaving(true);
     setError(undefined);
-    const rowsChanged = JSON.stringify(payload(rows, order)) !== JSON.stringify(payload(rowsFrom(data), order));
     try {
-      const next = await saveButlerGoalModels(api, payload(rows, order), data.revision, checkInChanged ? checkInValue : undefined);
+      const next = await saveButlerGoalModels(api, payload(rows, order), base.revision, checkInChanged ? checkInValue : undefined);
       setData(next);
-      setRows(rowsFrom(next));
-      setCheckIn(String(next.bulk_check_in_tool_calls ?? CHECK_IN_DEFAULT));
+      adopt(next);
       setNotice(rowsChanged ? "Saved. Butler applies it at its next check-in." : "Saved. The bulk check-in applies now.");
       announceSettingsSaved("Goal models saved");
     } catch (caught) {
@@ -346,12 +371,13 @@ export function ButlerGoalModelsSettings({ api, previewMode = false }: { api?: A
         <p>The models each goal may run on, by its Work stage, first preferred. A goal on any listed model stays there, so Butler can move goals between them by quota and credits. Butler applies a change at its next check-in; a goal on none of them switches to the first after its running turn.</p>
       </div>
       <div className={styles.actions}>
-        <button type="button" className="icon-button subtle" disabled={!dirty || saving} onClick={() => data && setRows(rowsFrom(data))} aria-label="Discard goal model changes" title="Discard changes"><RotateCcw size={16} aria-hidden="true" /></button>
+        <button type="button" className="icon-button subtle" disabled={!(edited || changedElsewhere) || saving} onClick={() => data && adopt(data)} aria-label="Discard goal model changes" title="Discard changes"><RotateCcw size={16} aria-hidden="true" /></button>
         <button type="button" className="button primary" disabled={!dirty || !editable} onClick={() => void save()}>{saving ? "Saving…" : "Save"}</button>
       </div>
     </div>
     {error && <p className="form-error" role="alert">{error}</p>}
     {notice && <p className="setup-footnote" role="status">{notice}</p>}
+    {changedElsewhere && <p className={styles.warning} role="status">Goal models changed elsewhere. Discard your changes to load the saved ones.</p>}
     {loading && !data && <p className="setup-footnote">Reading goal models…</p>}
     {data && <>
       {data.environment_policy && <p className={styles.warning} role="status">Core's service environment sets goal routing (NEBULA_GOAL_RUNTIME_ROUTING), so it wins over these rows until it is turned off.</p>}

@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useId, useMemo, useState, type FormEvent } from "react";
+import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 import { ArrowLeft, ArrowRight, ChevronDown, ChevronRight, CircleAlert, Clock3, Columns3, ListTodo, LoaderCircle, Plus, RefreshCw, X } from "lucide-react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { ApiError } from "../api/client";
@@ -42,6 +42,8 @@ type WorkAgentActivity = {
   session_id: string; engagement_id: string; title: string;
   state: "working" | "waiting"; turn_id: string;
 };
+/** An unsent check-in. No status means the operator left the item's own. */
+type CheckInDraft = { summary: string; nextStep: string; blocker: string; status?: Status };
 type SummaryView = "working" | "waiting" | "in_progress" | "blocked" | "review";
 
 const columns: { id: Status; label: string }[] = [
@@ -52,6 +54,7 @@ const columns: { id: Status; label: string }[] = [
 const label = (status: Status) => columns.find((column) => column.id === status)?.label ?? status;
 const time = (value: string | null | undefined) => value ? new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(value)) : "No update yet";
 const errorText = (value: unknown) => value instanceof Error ? value.message : "Core could not load Work. Try again.";
+const emptyCheckIn: CheckInDraft = { summary: "", nextStep: "", blocker: "" };
 const workPageSize = 500;
 const visibleProjectLimit = 80;
 const trackRequestLimit = 50;
@@ -147,11 +150,10 @@ export function WorkPage() {
   const [outcomeChoice, setOutcomeChoice] = useState("");
   const [outcomeReason, setOutcomeReason] = useState("");
   const [stageFilter, setStageFilter] = useState<"all" | "gap" | "blocked">("all");
-  const [summary, setSummary] = useState("");
-  const [nextStep, setNextStep] = useState("");
-  const [blocker, setBlocker] = useState("");
-  // The status the operator picked, for the item it was picked on; a live update to that item does not replace it.
-  const [statusChoice, setStatusChoice] = useState<{ itemId: string; status: Status }>();
+  // Each item keeps its own unsent check-in, so one is never saved to another item; a live update does not replace it.
+  const [checkInDrafts, setCheckInDrafts] = useState<Record<string, CheckInDraft>>({});
+  const { summary, nextStep, blocker, status: chosenStatus } = checkInDrafts[itemId ?? ""] ?? emptyCheckIn;
+  const editCheckIn = (id: string, change: Partial<CheckInDraft>) => setCheckInDrafts((current) => ({ ...current, [id]: { ...(current[id] ?? emptyCheckIn), ...change } }));
   const blockerHintId = useId();
   // Core saves any check-in with a blocker as Blocked, so the form shows that status instead of the operator's choice.
   const blocked = blocker.trim() !== "";
@@ -195,14 +197,13 @@ export function WorkPage() {
     return next;
   }, { replace: true });
   const selectedItem = items.find((item) => item.id === itemId);
-  const chosenStatus = selectedItem && statusChoice?.itemId === selectedItem.id ? statusChoice.status : undefined;
   const nextStatus: Status = chosenStatus ?? selectedItem?.status ?? "in_progress";
   const checkInStatus: Status = blocked ? "blocked" : nextStatus;
   const selectedUpdates = itemUpdates.filter((update) => update.item_id === itemId && update.engagement_id === projectId);
   const latestUpdate = selectedUpdates[0];
 
   const refresh = useCallback(async (signal?: AbortSignal) => {
-    if (!api) return;
+    if (!api || signal?.aborted) return;
     // A project's board reads its worker: while it starts, stay loading and read again when it answers.
     const projectRead = <T,>(read: () => Promise<T>) => readWhenProjectReady(api.projectRuntime, read, signal);
     // Core's shared listing of every project's items, read in pages.
@@ -276,6 +277,10 @@ export function WorkPage() {
     }
   }, [api, projectId, itemId, hasChildren]);
 
+  // Reads the view on screen now. A save can finish after the operator opened another item or project.
+  const readShownView = useRef<() => Promise<void>>(async () => undefined);
+  const reloadView = () => readShownView.current();
+
   useEffect(() => { setEnabled(selectedProject?.workEnabled ?? false); }, [projectId, selectedProject?.workEnabled]);
   useEffect(() => { setOutcomeChoice(""); setOutcomeReason(""); }, [itemId]);
   useEffect(() => { setSummaryView(projectId ? "working" : null); }, [projectId]);
@@ -283,7 +288,8 @@ export function WorkPage() {
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true);
-    void refresh(controller.signal);
+    readShownView.current = () => refresh(controller.signal);
+    void readShownView.current();
     return () => controller.abort();
   }, [refresh]);
 
@@ -532,7 +538,7 @@ export function WorkPage() {
           throw new Error("This conversation has too many finished items to track another. Link an existing item instead.");
         }
       }
-      await refresh();
+      await reloadView();
       setTrackingAgent(null);
     } catch (failure) {
       void logCaughtDiagnostic("interface.work_page.track_failed", "A conversation could not be linked to Work.", failure, "work_page");
@@ -556,7 +562,7 @@ export function WorkPage() {
         }),
       });
       setTitle(""); setDescription(""); setCreateStage(""); setCreateKind(""); setCreateParent(""); setShowCreate(false);
-      await refresh();
+      await reloadView();
       navigate(projectSurface(target, "work", item.id));
     } catch (failure) {
       void logCaughtDiagnostic("interface.work_page.create_failed", "A Work task could not be created.", failure, "work_page");
@@ -574,9 +580,9 @@ export function WorkPage() {
         // An untouched status is left out (unless a blocker makes it Blocked), so Core keeps the item's latest status instead of this page's older copy.
         method: "POST", body: JSON.stringify({ summary: summary.trim(), next_step: nextStep.trim() || null, blocker: blocker.trim() || null, status: blocked ? "blocked" : chosenStatus }),
       });
-      setSummary(""); setNextStep(""); setBlocker("");
-      await refresh();
-      setStatusChoice(undefined);
+      editCheckIn(selectedItem.id, { summary: "", nextStep: "", blocker: "" });
+      await reloadView();
+      editCheckIn(selectedItem.id, { status: undefined });
     } catch (failure) {
       void logCaughtDiagnostic("interface.work_page.check_in_failed", "A Work update could not be saved.", failure, "work_page");
       setError(errorText(failure));
@@ -591,11 +597,11 @@ export function WorkPage() {
       await api.request<WorkItem>(`engagements/${encodeURIComponent(projectId)}/work/${encodeURIComponent(selectedItem.id)}`, {
         method: "PATCH", body: JSON.stringify({ stage: stage || null, expected_revision: selectedItem.revision }),
       });
-      await refresh();
+      await reloadView();
     } catch (failure) {
       void logCaughtDiagnostic("interface.work_page.stage_failed", "A Work item's stage could not be changed.", failure, "work_page");
       setError(failure instanceof ApiError && failure.status === 409 ? "This item changed. Its latest version is shown; choose the stage again." : errorText(failure));
-      await refresh();
+      await reloadView();
     } finally { setBusy(false); }
   };
 
@@ -610,11 +616,11 @@ export function WorkPage() {
         method: "PATCH", body: JSON.stringify({ outcome: chosenOutcome.key, outcome_reason: outcomeReason.trim() || null, expected_revision: selectedItem.revision }),
       });
       setOutcomeChoice(""); setOutcomeReason("");
-      await refresh();
+      await reloadView();
     } catch (failure) {
       void logCaughtDiagnostic("interface.work_page.outcome_failed", "A Work item's outcome could not be saved.", failure, "work_page");
       setError(failure instanceof ApiError && failure.status === 409 && !/open/i.test(failure.message) ? "This item changed. Its latest version is shown; set the outcome again." : errorText(failure));
-      await refresh();
+      await reloadView();
     } finally { setBusy(false); }
   };
 
@@ -625,11 +631,11 @@ export function WorkPage() {
       await api.request<WorkItem>(`engagements/${encodeURIComponent(projectId)}/work/${encodeURIComponent(selectedItem.id)}`, {
         method: "PATCH", body: JSON.stringify({ outcome: null, expected_revision: selectedItem.revision }),
       });
-      await refresh();
+      await reloadView();
     } catch (failure) {
       void logCaughtDiagnostic("interface.work_page.reopen_failed", "A Work item could not be reopened.", failure, "work_page");
       setError(errorText(failure));
-      await refresh();
+      await reloadView();
     } finally { setBusy(false); }
   };
 
@@ -656,7 +662,7 @@ export function WorkPage() {
         method: "PATCH", body: JSON.stringify({ enabled: !enabled }),
       });
       setEnabled(saved.work_enabled);
-      await refresh();
+      await reloadView();
     } catch (failure) {
       void logCaughtDiagnostic("interface.work_page.setting_failed", "Work agent access could not be changed.", failure, "work_page");
       setError(errorText(failure));
@@ -674,14 +680,14 @@ export function WorkPage() {
       </div>
       <div className="work-head-actions">
         <span className={`work-live-state ${liveState}`} role="status">{liveState === "live" ? "Live" : liveState === "connecting" ? "Connecting…" : liveState === "offline" ? "Offline" : "Reconnecting…"}</span>
-        <button className="button quiet work-refresh" type="button" aria-label="Refresh Work" title="Refresh Work" onClick={() => void refresh()}><RefreshCw size={16} /></button>
+        <button className="button quiet work-refresh" type="button" aria-label="Refresh Work" title="Refresh Work" onClick={() => void reloadView()}><RefreshCw size={16} /></button>
         {projectId && <button className="button quiet work-agent-tools-switch" type="button" aria-label={enabled ? "Disable agent tools" : "Enable agent tools"} title={enabled ? "Agent tools are on" : "Agent tools are off"} data-state={enabled ? "on" : "off"} disabled={busy || coreState !== "online"} onClick={() => void toggle()}><span>Agent tools</span><span className="work-switch-track" aria-hidden="true" /></button>}
         <button className="button primary" type="button" disabled={!api || coreState !== "online" || (!projectId && !activeProjects.length)} onClick={() => setShowCreate(true)}><Plus size={16} /> New item</button>
       </div>
     </header>
     {projectId && <p className="work-setting-note">{enabled ? "Agents can update this project through Nebula's built-in MCP. New updates appear live." : "Agent tools are off. Existing Work records remain visible. Enable them when agents should post updates."}</p>}
     {projectId && selectedProject?.parentEngagementId && projectById.has(selectedProject.parentEngagementId) && <Link className="work-parent-link" to={projectSurface(selectedProject.parentEngagementId, "work")}><ArrowLeft size={14} /> {projectById.get(selectedProject.parentEngagementId)?.name}</Link>}
-    {error && <div className="work-error" role="alert"><CircleAlert size={17} /><span>{error}</span><button type="button" className="button quiet" onClick={() => void refresh()}>Retry</button></div>}
+    {error && <div className="work-error" role="alert"><CircleAlert size={17} /><span>{error}</span><button type="button" className="button quiet" onClick={() => void reloadView()}>Retry</button></div>}
     {loading ? <div className="work-loading" role="status">Loading Work…</div> : <>
       <section className="work-summary" aria-label="Work summary">
         {summaryOptions.map((option) => <button key={option.id} type="button" aria-label={`${option.count} ${option.label}`} aria-pressed={summaryView === option.id} aria-controls={summaryView ? "work-summary-detail" : undefined} data-empty={option.count === 0 ? "true" : undefined} onClick={() => setSummaryView(option.id)}><strong>{option.count}</strong><span>{option.label}</span></button>)}
@@ -812,7 +818,7 @@ export function WorkPage() {
                 <button className="button" type="submit" disabled={busy || !chosenOutcome || (chosenOutcome.final && (!outcomeReason.trim() || openChildren.length > 0))}>{chosenOutcome?.final ? `Close as ${chosenOutcome.label}` : "Save outcome"}</button>
                 {finalOutcomes.length > 0 && <small className="work-field-hint">A final outcome closes the item at its current stage. It stays on the record.</small>}
               </form>)}
-              <form className="work-checkin-form" onSubmit={(event) => void checkIn(event)}><h3>Post an update</h3><label>Progress<textarea required maxLength={4000} value={summary} onChange={(event) => setSummary(event.target.value)} placeholder="What changed?" /></label><label>Next step<input maxLength={2000} value={nextStep} onChange={(event) => setNextStep(event.target.value)} /></label><label>Blocker<input maxLength={2000} value={blocker} onChange={(event) => setBlocker(event.target.value)} /></label><label>Status<select value={checkInStatus} disabled={blocked} aria-describedby={blocked ? blockerHintId : undefined} onChange={(event) => setStatusChoice({ itemId: selectedItem.id, status: event.target.value as Status })}>{columns.map((column) => <option key={column.id} value={column.id}>{column.label}</option>)}</select>{blocked && <small id={blockerHintId} className="work-field-hint">A blocker saves this update as Blocked.</small>}</label><button className="button primary" type="submit" disabled={busy || !summary.trim()}>Save update</button></form>
+              <form className="work-checkin-form" onSubmit={(event) => void checkIn(event)}><h3>Post an update</h3><label>Progress<textarea required maxLength={4000} value={summary} onChange={(event) => editCheckIn(selectedItem.id, { summary: event.target.value })} placeholder="What changed?" /></label><label>Next step<input maxLength={2000} value={nextStep} onChange={(event) => editCheckIn(selectedItem.id, { nextStep: event.target.value })} /></label><label>Blocker<input maxLength={2000} value={blocker} onChange={(event) => editCheckIn(selectedItem.id, { blocker: event.target.value })} /></label><label>Status<select value={checkInStatus} disabled={blocked} aria-describedby={blocked ? blockerHintId : undefined} onChange={(event) => editCheckIn(selectedItem.id, { status: event.target.value as Status })}>{columns.map((column) => <option key={column.id} value={column.id}>{column.label}</option>)}</select>{blocked && <small id={blockerHintId} className="work-field-hint">A blocker saves this update as Blocked.</small>}</label><button className="button primary" type="submit" disabled={busy || !summary.trim()}>Save update</button></form>
             </> : <div role="alert" className="work-empty-inline">This item is unavailable. <Link to={projectSurface(projectId, "work")}>Return to board</Link></div>}
           </aside>}
         </div>
