@@ -77,4 +77,9 @@ Mission starting without a supervisor chat) see only project-wide holds.
   period ends.
 - Stopped turns and subagents are not restarted on release. Their goals
   resume, and each goal decides its next step from its durable progress.
-- A Mission's duration budget keeps counting while its project is held.
+- A Mission's duration budget keeps counting while its project is held, also
+  when the Mission is waiting for an approval, which otherwise does not count
+  (see "Mission run" in
+  [execution recovery](execution-recovery-lifecycle.md)). A native or harness
+  Mission is charged for the hold when the approval is decided; a delegated
+  one while it is held.

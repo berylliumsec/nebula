@@ -109,6 +109,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .work_priority import is_high
+from .mission_time import MissionTimeLimit, OpenHarnessWork, stage_seconds
 from .project_hold_gate import active_hold, held_detail, is_held
 from .project_instructions import (
     ProjectInstructionsError,
@@ -10344,6 +10345,7 @@ class _ActiveTurn:
     turn_id: str
     connection: HarnessConnection
     task: asyncio.Task[Any] | None = None
+    work: OpenHarnessWork = field(default_factory=OpenHarnessWork)
 
 
 # Activity items whose latest value the session status rail shows.
@@ -10503,7 +10505,7 @@ class HarnessRuntimeService:
         self._mission_tasks: dict[str, asyncio.Task[None]] = {}
         self._scheduled_mission_tasks: dict[str, asyncio.Task[None]] = {}
         # Duration limit of each executing Mission, by run.
-        self._mission_limits: dict[str, asyncio.Timeout] = {}
+        self._mission_limits: dict[str, MissionTimeLimit] = {}
         # Scheduled Missions whose timer is still sleeping. Nothing has run:
         # the queued run and its turns in SQL are the whole state, and a new
         # project owner re-arms them at startup, so a handoff need not wait.
@@ -16397,6 +16399,8 @@ class HarnessRuntimeService:
                             "model": session.model,
                         }
                     )
+                    active.work.note(event)
+                    await self._update_mission_limit(turn)
                     if event.external_turn_id:
                         external_turn_id = event.external_turn_id
                     if event.type in {"started", "completed"}:
@@ -17335,7 +17339,7 @@ class HarnessRuntimeService:
             allowed = run.budget.max_duration_seconds
             if allowed is not None:
                 allowed = max(0.0, allowed - await self._mission_seconds_spent(run))
-            limit = asyncio.timeout(allowed)
+            limit = MissionTimeLimit(self.store, run, allowed)
             self._mission_limits[run_id] = limit
             try:
                 with diagnostic_context(
@@ -17354,6 +17358,7 @@ class HarnessRuntimeService:
                                 break
                             async for _event in self.stream_turn(turn_id):
                                 pass
+                            await limit.update(turn_id, None)
             except TimeoutError as caught_error:
                 record_caught_exception(
                     "harnesses",
@@ -17404,11 +17409,24 @@ class HarnessRuntimeService:
             {"run_id": run.id, "status": HarnessTurnStatus.COMPLETE.value},
             engagement_id=run.engagement_id,
         )
-        return sum(
-            (turn.completed_at - turn.started_at).total_seconds()
-            for turn in ended
-            if turn.started_at is not None and turn.completed_at is not None
+        return sum(stage_seconds(turn) for turn in ended)
+
+    def open_work(self, turn_id: str) -> OpenHarnessWork | None:
+        """What a live turn has open; None once it no longer runs here."""
+
+        return next(
+            (item.work for item in self._active.values() if item.turn_id == turn_id),
+            None,
         )
+
+    async def _update_mission_limit(
+        self, turn: HarnessTurn, *, recount: bool = False
+    ) -> None:
+        """Stop a Mission's limit while it only waits for an approval."""
+
+        limit = self._mission_limits.get(turn.run_id or "")
+        if limit is not None:
+            await limit.update(turn.id, self.open_work(turn.id), recount=recount)
 
     async def _schedule_harness_recurrence(self, prior: AgentRun) -> None:
         interval = prior.metadata.get("repeat_interval_seconds")
@@ -24314,6 +24332,7 @@ class HarnessRuntimeService:
         # and write the owner is read again, and a stopped owner is left as it
         # is instead of failing the producer.
         await self._retry_stale_write(save_owner_start)
+        await self._update_mission_limit(turn, recount=True)
 
     async def _waiting_owner(
         self, turn: HarnessTurn, *, approval_id: str | None = None
@@ -24349,6 +24368,7 @@ class HarnessRuntimeService:
                     ),
                 )
             )
+            await self._update_mission_limit(turn, recount=True)
 
     async def _show_waiting_approval(
         self,

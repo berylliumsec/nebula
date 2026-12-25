@@ -1728,3 +1728,15 @@ def test_product_help_finds_background_bundle_export(monkeypatch):
     assert "builds the bundle in the background" in text
     assert "next worker starts the export again" in text
     assert "leave out artifact files" in text
+
+
+def test_product_help_explains_what_a_mission_time_limit_counts(monkeypatch):
+    monkeypatch.setattr("nebula.v3.product_knowledge._dense_query", lambda _: None)
+    matches = search_product_knowledge(
+        "Does the Mission duration limit count time waiting for my approval"
+    )
+    assert any(
+        "waits for the operator to approve or reject a request does not count"
+        in match["text"]
+        for match in matches
+    )
