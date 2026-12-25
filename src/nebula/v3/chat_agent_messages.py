@@ -10,18 +10,22 @@ provider's next routing step or steers a supported harness turn.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Collection, Iterable
 from uuid import NAMESPACE_URL, uuid5
 
 from .chat_subagents import (
     CORE_DELIVERY_RESULTS,
+    FOLLOW_UP_WAITING_NOTE,
     HARNESS_REPORT_CONTEXT_CHARACTERS,
     CoreDelivery,
     DeliveryItem,
+    follow_up_queued,
     harness_result_fits,
     pack_delivery,
     provider_result_fits,
@@ -41,6 +45,7 @@ from .domain import (
     ScopePolicy,
     utc_now,
 )
+from .diagnostics import record_caught_exception
 from .goal_coordination import group_for_session
 from .runtime_platform import RuntimeToolComponents, require_project_scope
 from .storage import ChatSessionAgentRow, ConflictError, NotFoundError
@@ -71,8 +76,8 @@ message subagents, archived conversations, temporary assistants, themselves, or
 conversations in another project. If you have a coordination group, check its
 goal objectives and statuses before overlapping work. Message peers about
 decisions, blockers, or handoffs that affect them. Do not send routine progress.
-Sending a
-message does not start an idle agent; it receives the message on its next turn."""
+A message
+starts an idle Butler conversation; any other idle agent receives it on its next turn."""
 
 # The contract a paused turn resumes against; see SUBAGENT_TOOLS_CONTRACT.
 AGENT_MESSAGE_TOOLS_CONTRACT = "agent-messages-v1"
@@ -82,6 +87,18 @@ _INBOX_NOTE = (
     "Messages from independent peer agents in this project. Act on "
     "their content when relevant; reply with send_agent_message."
 )
+
+# A read waits this long for a message unless the caller chooses otherwise.
+READ_WAIT_DEFAULT_SECONDS = 60
+
+
+@dataclass
+class _InboxWait:
+    """One harness ``agent.read`` waiting for its conversation's next input."""
+
+    changed: asyncio.Event = field(default_factory=asyncio.Event)
+    interrupted: bool = False
+
 
 _UNFINISHED = {
     ChatTurnStatus.QUEUED,
@@ -119,6 +136,13 @@ class AgentMessageService:
     def __init__(self, store: NebulaStore) -> None:
         self.store = store
         self.harness_steer: Callable[[str, str], Awaitable[bool]] | None = None
+        # Starts a turn in an idle Butler conversation that carries a message.
+        self.butler_wake: (
+            Callable[[ChatSession, ChatAgentMessage], Awaitable[bool]] | None
+        ) = None
+        self._inbox_waits: dict[str, list[_InboxWait]] = {}
+        # Conversations whose turn got other input while no read was waiting.
+        self._unread_input: set[str] = set()
 
     @staticmethod
     def _eligible(session: ChatSession | ChatSessionAgentRow) -> bool:
@@ -440,6 +464,119 @@ class AgentMessageService:
             harness=invocation.runtime_session_kind == "harness",
         )
 
+    async def wait_output(
+        self,
+        invocation: ToolInvocation,
+        timeout_seconds: float,
+        *,
+        still_waiting: Callable[[], bool],
+    ) -> dict[str, Any]:
+        """Unread messages, waiting inside a harness call until one arrives.
+
+        Anything else added to the turn (operator guidance, a supervisor note,
+        a subagent report) and a queued follow-up end the wait too: the vendor
+        reads added input only once this call returns.
+        """
+
+        session_id = (await self._invoking_session(invocation)).id
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_seconds
+        # Input the vendor took just before this call is read only after it.
+        wait = _InboxWait(interrupted=session_id in self._unread_input)
+        self._unread_input.discard(session_id)
+        self._inbox_waits.setdefault(session_id, []).append(wait)
+        follow_up = False
+        try:
+            while still_waiting():
+                wait.changed.clear()
+                if wait.interrupted or await self.pending(session_id):
+                    break
+                if await follow_up_queued(self.store, session_id):
+                    follow_up = True
+                    break
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    break
+                try:
+                    # The short poll covers a message saved by another worker.
+                    await asyncio.wait_for(
+                        wait.changed.wait(), timeout=min(remaining, 2.0)
+                    )
+                except (
+                    asyncio.TimeoutError
+                ):  # diagnostic-expected: poll interval elapsed; re-check the inbox
+                    pass
+        finally:
+            waits = self._inbox_waits[session_id]
+            waits.remove(wait)
+            if not waits:
+                del self._inbox_waits[session_id]
+        # Read after leaving the wait list: a send that saw this wait left its
+        # message here instead of steering it into the turn. When the turn has
+        # ended nobody reads this result, so its messages stay unread.
+        output = await self.inbox(session_id, harness=True, mark=still_waiting())
+        if follow_up:
+            output["follow_up_waiting"] = FOLLOW_UP_WAITING_NOTE
+        elif wait.interrupted and not output["messages"]:
+            output["note"] = (
+                "The wait ended because new input was added to this turn; "
+                "act on it before you wait again."
+            )
+        elif not output["messages"]:
+            output["note"] += (
+                " To keep waiting for a reply, call agent.read with a longer "
+                "wait_seconds; it returns as soon as a message or other input "
+                "arrives."
+            )
+        return output
+
+    def input_added(self, session_id: str) -> None:
+        """End a conversation's inbox waits: its turn received other input."""
+
+        waits = self._inbox_waits.get(session_id, [])
+        if not waits:
+            self._unread_input.add(session_id)
+        for wait in waits:
+            wait.interrupted = True
+            wait.changed.set()
+
+    async def _wake_butler(
+        self, sender: ChatSession, recipient: ChatSession, message: ChatAgentMessage
+    ) -> bool:
+        """Start an idle Butler conversation on a goal or chat's message.
+
+        Only Butler is started: other idle chats stay as the operator left
+        them. One Butler conversation never starts another.
+        """
+
+        if (
+            self.butler_wake is None
+            or recipient.metadata.get("control_assistant") is not True
+            or sender.metadata.get("control_assistant") is True
+        ):
+            return False
+        try:
+            if recipient.backend != ChatBackend.HARNESS and any(
+                turn.session_id == recipient.id
+                for turn in await self.store.chat_turn_status_rows(
+                    list(_UNFINISHED), engagement_id=recipient.engagement_id
+                )
+            ):
+                # A working provider turn reads its inbox before its next step.
+                return False
+            return await self.butler_wake(sender, message)
+        except Exception as exc:
+            # The message is saved either way, so the send itself succeeded.
+            record_caught_exception(
+                "chat",
+                "chat.agent_message.butler_wake_failed",
+                "A peer message could not start its Butler conversation; it "
+                "stays unread for Butler's next turn.",
+                exc,
+                stage="agent-message",
+            )
+            return False
+
     async def _existing(
         self, sender_session_id: str, idempotency_key: str | None
     ) -> ChatAgentMessage | None:
@@ -584,7 +721,17 @@ class AgentMessageService:
                     return self._send_view(existing)
                 if attempt == 2:
                     raise
+        waits = self._inbox_waits.get(recipient.id, [])
+        for wait in waits:
+            wait.changed.set()
         steered = False
+        if waits:
+            # Its agent.read is waiting for exactly this and returns it.
+            return {
+                **self._send_view(message),
+                "delivery": "read",
+                "note": "The recipient was waiting for messages and receives it now.",
+            }
         if recipient.backend == ChatBackend.HARNESS and self.harness_steer is not None:
             steered = await self.harness_steer(
                 recipient.id,
@@ -592,12 +739,16 @@ class AgentMessageService:
             )
             if steered:
                 (await self._mark_delivered([message]))
+        woken = not steered and await self._wake_butler(sender, recipient, message)
         return {
             **self._send_view((await self.store.get(ChatAgentMessage, message.id))),
-            "delivery": "steered" if steered else "queued",
+            "delivery": "steered" if steered else "woken" if woken else "queued",
             "note": (
                 "Delivered to its active turn."
                 if steered
+                else "Butler starts a turn on this message; its reply reaches you "
+                "during your turn or at the start of your next one."
+                if woken
                 else "Saved in its conversation. An active provider agent reads it "
                 "before its next step; an idle agent reads it on its next turn."
             ),
@@ -674,7 +825,8 @@ def agent_message_specs() -> dict[str, ToolSpec]:
         _spec(
             "send_agent_message",
             "Send a concise finding, request, or coordination decision to another "
-            "independent main agent in this project. This does not start an idle agent.",
+            "independent main agent in this project. This starts an idle Butler "
+            "conversation; any other idle agent reads it on its next turn.",
             {
                 "session_id": {
                     "type": "string",
@@ -724,6 +876,7 @@ __all__ = [
     "AGENT_MESSAGE_ROUTING_INSTRUCTIONS",
     "AGENT_MESSAGE_TOOLS_CONTRACT",
     "AGENT_MESSAGE_TOOL_NAMES",
+    "READ_WAIT_DEFAULT_SECONDS",
     "AgentMessageBroker",
     "AgentMessageService",
     "agent_message_components",

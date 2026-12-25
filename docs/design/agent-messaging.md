@@ -28,7 +28,9 @@ no missing fonts, placeholders, or child overflow in the four frames.
 5. An active provider turn receives unread messages before its next routing
    step. A steerable active harness receives the message as guidance. If the
    active turn cannot accept it, or the peer is idle, the message remains queued
-   for the next turn; sending never starts an idle peer.
+   for the next turn. Sending starts an idle peer only when it is a live Butler
+   conversation and the sender is not: Butler is who goals ask and then wait
+   for. Other idle chats stay as the operator left them.
 6. The recipient transcript labels the sender as a **main agent**. The recipient
    can reply through the same scoped capability.
 
@@ -62,7 +64,9 @@ to send it a message.
 | Discover | Only eligible project peers appear | Hidden targets are never named in errors |
 | Send to active provider | Peer message is injected before the next tool step, in numbered parts when too long for one 8 KiB result | A message arriving after history load stays pending for routing; it is marked once the step is saved |
 | Send to active harness | Current turn is steered when supported | Failed/unavailable steering leaves the durable message queued |
-| Send to idle peer | Transcript callout appears; peer remains idle | Next turn receives the exact queued snapshot; a harness marks it once the vendor accepted that prompt, so a failed start or its retry keeps it |
+| Send to idle Butler | Butler starts a turn that carries the message, shown as a compact card | The turn is a durable follow-up keyed by the message, so project holds and restarts apply as for monitor checks; if it cannot be queued the message stays unread for Butler's next turn |
+| Harness waits for a reply | `agent.read` waits up to `wait_seconds` (default 60, at most 600; 0 only checks) instead of returning empty | A message, other input added to the turn, a queued follow-up or the end of the turn ends the wait at once |
+| Send to other idle peer | Transcript callout appears; peer remains idle | Next turn receives the exact queued snapshot; a harness marks it once the vendor accepted that prompt, so a failed start or its retry keeps it |
 | Retry/reconnect | One message and one transcript entry | Stable sender-scoped idempotency key |
 | Disable/archive | Conversation disappears from future discovery | Already-sent transcript entries remain visible |
 | Delete sender | Recipient retains content and sender ID | UI falls back to `Deleted conversation` for unread delivery |

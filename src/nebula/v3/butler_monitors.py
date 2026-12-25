@@ -53,6 +53,7 @@ from .domain import (
     MONITOR_DEFAULT_EVENTS,
     MONITOR_EVENTS,
     ButlerMonitor,
+    ChatAgentMessage,
     ChatBackend,
     ChatGoal,
     ChatGoalStatus,
@@ -143,6 +144,16 @@ WAKE_INSTRUCTIONS = (
 # nothing ran it. After a thread reply that promises a step, Core queues one
 # check that has Butler take the step or hold it in a monitor.
 PROMISE_KEY_PREFIX = WAKE_KEY_PREFIX + "promise:"
+MESSAGE_KEY_PREFIX = WAKE_KEY_PREFIX + "message:"
+# A context attachment holds at most 20,000 characters.
+MESSAGE_PACKET_CHARACTERS = 19_500
+MESSAGE_INSTRUCTIONS = (
+    "Core sent this because another agent in the project messaged this "
+    "conversation while it was idle, and may be waiting for the answer. It is "
+    "not an operator message. Handle it under your mandate, then answer the "
+    "sender with agent.send (send_agent_message) and its sender_session_id. If "
+    "it needs no answer, say so here in one short line."
+)
 PROMISE_INSTRUCTIONS = (
     "Core sent this because your last reply in this thread promised the steps "
     "below, and Core runs nothing a reply only promises. It is not an operator "
@@ -834,6 +845,72 @@ class ButlerMonitorService:
         )
         await self._queue_core_turn(followed, key, content, text, message.id)
         return True
+
+    async def wake_for_message(
+        self, sender: ChatSession, message: ChatAgentMessage
+    ) -> bool:
+        """Queue one Butler turn on a peer message its idle conversation got.
+
+        The turn carries the message itself: the unread inbox is delivered
+        oldest first, so a long backlog would keep this one from Butler. The
+        message also stays unread until an inbox delivery marks it.
+        """
+
+        if self.queue is None:
+            return False
+        session = await self.store.get(ChatSession, message.recipient_session_id)
+        metadata = session.metadata
+        if (
+            metadata.get("control_assistant") is not True
+            or metadata.get("butler_recovery_case_id")
+            or metadata.get("archived_at")
+            or metadata.get("temporary_assistant")
+        ):
+            return False
+        key = MESSAGE_KEY_PREFIX + message.id
+        if await self._queue_item(session.id, key) is not None:
+            return True
+        packet: dict[str, Any] = {
+            "instructions": MESSAGE_INSTRUCTIONS,
+            "monitors": [],
+            "agent_message": {
+                "message_id": message.id,
+                "sender_session_id": sender.id,
+                "sender_title": sender.title,
+                "content": message.content,
+            },
+        }
+        text = json.dumps(packet, ensure_ascii=False, indent=1)
+        if len(text) > MESSAGE_PACKET_CHARACTERS:
+            # Escapes lengthen the text, so measure it serialized.
+            packet["agent_message"]["content_clipped"] = (
+                "Cut to fit; the full message is in this conversation."
+            )
+            keep = len(message.content)
+            while len(text) > MESSAGE_PACKET_CHARACTERS:
+                keep = keep * 3 // 4
+                packet["agent_message"]["content"] = message.content[:keep]
+                text = json.dumps(packet, ensure_ascii=False, indent=1)
+        for attempt in range(5):
+            followed = await self._follow_butler_runtime(session)
+            if followed is None:
+                return False
+            try:
+                await self._queue_core_turn(
+                    followed,
+                    key,
+                    f"Message from {_clip(sender.title, 120)}",
+                    text,
+                    message.id,
+                )
+                return True
+            except ConflictError:
+                # diagnostic-expected: another sender or the operator changed
+                # the queue first; queue this turn on its new revision.
+                if attempt == 4:
+                    raise
+                session = await self.store.get(ChatSession, session.id)
+        return False
 
     async def _tick_thread(
         self, session_id: str, monitors: list[ButlerMonitor]

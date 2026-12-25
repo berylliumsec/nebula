@@ -230,3 +230,12 @@ consecutive failures, after which it moves past that activity and notes it. A
 stopped or failed earlier turn does not hold a monitor check for review. The
 wake key hashes the monitors, their counts and the offered marks, so two passes
 over the same state (old and new workers during a deploy) queue one wake.
+
+## Messages from goals
+
+A goal or chat that messages an idle Butler conversation (`agent.send`) may be
+waiting for the answer. `wake_for_message` queues one turn there per message,
+with the monitor wake's queue key prefix and card (`agent_message` in the
+packet). The packet carries the message itself, because the unread inbox is
+delivered oldest first and a backlog would keep the new message from Butler. See
+[agent messaging](agent-messaging.md).
