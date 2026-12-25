@@ -71,6 +71,8 @@ At narrow widths the rail hides, leaving the transcript and composer usable.
 If macOS Terminal has a split pane open, press Shift-Command-D to close it and
 give the Assistant the full window height.
 
+### Conversation status in the rail
+
 The rail labels the selected chat **Running**, **Waiting for action**, **Idle**,
 or **State unknown** using Core's turn state. Waiting calls for `/status` to
 inspect the next action; unknown is never treated as idle. Only the selected
@@ -81,6 +83,8 @@ indicator. Other chats' action notices stay out of the current transcript;
 F3 marks those waiting for action. At narrow terminal widths, F3 shows
 compact RUN/WAIT/IDLE labels.
 
+### Project Snapshot
+
 Open `/snapshot` or press F11 for the selected project's Core-owned summary:
 latest Work check-in, asset and finding totals, the latest mission's status,
 progress and model cost, and pending approvals. The full-screen panel scrolls;
@@ -88,6 +92,8 @@ press R to refresh it and Escape to return to the same chat. It reads project
 data only on open or refresh. The plain terminal prints the same summary when
 `/snapshot` runs. `/status` remains the selected conversation's turn state, and
 `/results` remains published results rather than this dashboard summary.
+
+### Work board
 
 Open `/board` or choose it from F4 Commands to view the selected project's Work
 board without leaving chat. Tasks are grouped into Backlog, Ready, In Progress,
@@ -114,6 +120,8 @@ plain terminal prints tasks grouped by status when `/board` runs; run it again t
 refresh, and use `/board new`, `/board update`, `/board track`, `/board link` or
 `/board tools` for the same actions.
 
+### Project Notes
+
 Open `/notes` to browse the selected project's saved Notes without leaving the
 chat. The full-screen panel loads notes on open and refresh only. Up/Down selects
 a note, Tab moves between the list, title and Markdown body, and Ctrl-N starts a
@@ -125,12 +133,16 @@ copying; press Ctrl-R twice to discard it and reload Core's version. Chat work
 continues while Notes is open. Notes editing requires an interactive full-screen
 terminal.
 
+### Answer timing and thinking
+
 Each answer heading shows the turn's elapsed time and token usage from Core, for
 example `ASSISTANT · 8.2s · 1,234 tokens`; a stopped answer shows `Stopped`.
 The model's thinking stays collapsed to one `Thinking · N words` line while it
 streams and in saved history. `/thinking` shows the full thinking above each
 answer and reads saved thinking from Core on demand for the latest 20 answers;
 run it again to collapse it.
+
+### Edit, retry and search messages
 
 `/chat edit` puts a sent message back in the composer without changing Core.
 Enter rewinds the conversation to that message and sends the edited text, keeping
@@ -150,6 +162,8 @@ attachments. Its menu lists the conversation's side chats, starts a new one,
 returns to the main chat, or closes and discards the current side chat. F3 and
 `/chats` mark pinned, flagged and archived conversations, list pinned ones first
 and archived ones last, and search every conversation in the project.
+
+### Follow-up queue, model and MCP choices
 
 `/queue` lists the conversation's follow-ups in the order Core will send them,
 numbered, with the queue's paused state. Its menu adds a follow-up (sent after the
@@ -175,6 +189,8 @@ until it is turned off in Settings. For a new harness chat, `/settings` offers
 **Resume a harness session** to continue a saved or external harness session.
 `/attachments` can remove every pending attachment at once.
 
+### Goals, approvals and subagents
+
 `/goal complete` asks for a completion summary and at least one evidence item
 (one per prompt; a blank entry finishes) and records each as operator
 confirmation, which Core requires before a goal can complete. A goal action that
@@ -189,6 +205,8 @@ allow on** that host, which saves the host's approval setting before approving.
 one to read its result, open its conversation to read or message it, or stop it,
 or stop all running subagents at once. Subagent and child-goal conversations open
 like any other chat.
+
+### Projects and execution policy
 
 F2 and `/projects` list active projects only, as the GUI's project switcher does;
 **Archived projects** restores an archived project or deletes it permanently after
@@ -215,6 +233,8 @@ permit sensitive data and needs an explicit confirmation that redacted tool
 output may be sent to it. Each change saves the whole setting with the project's
 revision and is read back from Core.
 
+### Typing ahead and multi-select menus
+
 If you press Enter while a command or send is still finishing, the entry is kept
 as the next input instead of being dropped: the footer shows **Next:** with the
 text, it runs as soon as the shell is ready, and Ctrl-C puts it back in the
@@ -222,6 +242,8 @@ composer for editing. In multi-select menus, Space toggles the highlighted row
 until you start typing a search; after that Space is part of the search, so
 multi-word searches such as `Select all` work. Enter always toggles. A prompt
 that opens with a suggested answer puts the cursor at its end, so typing adds to it.
+
+### Catch up, evidence and tool results
 
 Opening a conversation summarizes what changed since this terminal last read it:
 new answers, results, failed responses and actions waiting for you. `/catchup` lists them; choosing one opens the answer or the failed
@@ -240,6 +262,8 @@ sensitive. For a harness conversation, `/activity` also offers **Stop subagent**
 the harness's own running subagent tasks when the harness advertises subagent
 control, and **Rewind files** to a checkpoint while idle when it advertises
 checkpoint rewind.
+
+### Menus and slash commands
 
 Searchable menus include **New conversation** and **Butler**. The client remembers
 the last selected project/chat separately for each paired Core and validates
@@ -268,6 +292,8 @@ or redirected input, use numbered menus, `/next` and `/back` to browse pages;
 | `/attach`, `/attachments` | Upload a client document/image, browse Core files/knowledge, preview exact excerpts, or remove pending attachments |
 | `/status`, `/follow`, `/detach`, `/steer`, `/stop`, `/quit` | Read state, attach/detach output, guide a supported active harness, stop a selected turn, or exit |
 
+### Sending, skills and settings
+
 Enter sends; Escape followed by Enter inserts a newline. Pasted multiline text
 requires a separate send. While a turn is active, ordinary text queues a durable
 follow-up; `/steer` explicitly guides a supported running harness. In the
@@ -294,12 +320,16 @@ attention in Core before they can be added to a conversation.
 The `/settings` menu stays open after each change and rereads Core before the
 next choice. Select **Done · return to chat** or press Ctrl-G to leave it.
 
+### Attachments and local files
+
 Local attachment/export paths refer to the client. Workspace and skill paths
 refer to Core. Documents are uploaded to the project's Core knowledge library;
 preview the exact bounded excerpt before attaching it. Image bytes are validated
 by Core and require an image-capable runtime. Pending attachments and unsent drafts
 stay in client memory; uploaded sources remain on Core after removing a draft
 attachment. No provider keys or transcript mirror are stored on the client.
+
+### Reconnecting and uncertain requests
 
 Output follows Core sequence/epoch cursors. Network recovery attaches only to
 known existing turns; an uncertain submission is never automatically resent.
@@ -312,6 +342,8 @@ editors, notebooks and embedded terminals still use their existing interfaces.
 For cloud tools, a provider or harness profile's standing tool-result consent
 avoids a confirmation on every message; otherwise the client asks for that
 turn. Project knowledge consent follows the saved chat setting separately.
+
+### Plain terminals
 
 `NO_COLOR`, terminal resizing and plain numbered menus are supported. Set
 `NEBULA_CHAT_PLAIN=1` for a scrolling prompt. Ctrl-G or Ctrl-C closes a full-screen

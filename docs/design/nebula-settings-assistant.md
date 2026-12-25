@@ -21,6 +21,8 @@ results. Plain terminal `/board` prints status-grouped tasks, and `/board new`,
 Settings > Paired devices remains the destination for pairing/revoking this
 client; no new Settings action or browser handoff is needed for board reads.
 
+### Terminal transcript scrolling
+
 Terminal transcript scrolling is a local viewer action, not a Core setting.
 Butler can explain wheel/trackpad scrolling and Page Up/Page Down directly from
 the composer. Ctrl-Home selects the first loaded line; Ctrl-End returns to the
@@ -28,6 +30,8 @@ latest output and resumes automatic following. Incoming output preserves an
 earlier reading position. Tab returns to the unsent draft. F12 Copy disables
 mouse reporting for native drag selection; F12 Scroll restores it. F10 Source
 exposes original Markdown. These controls do not mutate Core's saved messages.
+
+### Project runtime recovery
 
 Project runtime recovery is a Core lifecycle operation, not a memory-budget
 setting. An expired project process can leave chat delivery unavailable while
@@ -39,6 +43,8 @@ step; requests that owner was running fail without retry. Butler must not sugges
 clearing ownership, replaying an uncertain operation or restarting all of Core
 as a substitute for reading deployment status and the recorded recovery outcome.
 There is no new Settings destination or browser-side recovery mutation.
+
+### Memory budget guidance
 
 Memory budgets include the observed resident-runtime reserve and minimum Core
 reserve. Butler reads these through the same API as Settings. It must not lower
@@ -65,6 +71,8 @@ acknowledgement; a memory failure never authorizes automatic retry, a larger
 budget or goal resume. See [Compute memory budgets](../MEMORY_BUDGETS.md) for
 precedence, units, scope and runner dependencies.
 
+### Host command queue
+
 Host commands are a host-wide Settings section under Memory budgets (catalog
 entry `settings.host-commands`, target `host-command-settings`). Commands from
 every project share one Core queue, and each running command holds its memory
@@ -82,6 +90,8 @@ assistant finds this section through the catalog; typed Butler read, limit and
 cancel actions for the queue do not exist yet. See
 [Host command queue](host-command-queue.md).
 
+### Local search memory
+
 Local search has one persistent `web_search_service` entry in the aggregate job
 budget, with no per-query or additional runtime-reserve charge. Butler reports
 its frozen effective policy and observed kernel evidence, including failed or
@@ -96,6 +106,8 @@ job roster; use `verify_memory_job` for full saved evidence. Profile metadata
 may be previewed, while the policy retains unrelated overrides within its
 bounded structured response. Never construct a policy update from a truncated
 excerpt or treat missing measurements as zero usage.
+
+### Opening the assistant and operator journeys
 
 Entry: the persistent assistant icon in the shared shell opens one movable,
 hideable control conversation. Closing the window preserves its Core transcript.
@@ -197,6 +209,8 @@ Settings assistant and the complete destination catalog.
 | Fail over to another Claude account at a usage limit | On by default per project (`harness_failover` in Assistant defaults). A Claude chat or goal turn stopped by a usage limit moves to another Claude profile and continues once on Claude `claude-sonnet-5-5` medium, subagents low on the same model; a Codex chat stopped by a limit also moves to Claude. A Butler chat on Claude moves to another Claude account with its own model and effort, and Butler's shared runtime follows. Codex is never a target: it is kept for independent review. The chat stays there. Change it with `nebula.work.set_assistant_defaults`; no browser control yet (`docs/design/harness-failover.md`) | Core Assistant defaults and settings writer, chat record, project events | `tests/v3/test_harness_failover.py` |
 | Draft and refine reports | Open Reports on the project or in Butler mode (the same workspace), choose a template under New report, link the goals the report is about, and select text to **Ask Butler to change** it. Butler reads `nebula.reports.goal_context` and answers with `nebula.reports.propose_edit`; the operator accepts, edits or rejects each proposal. Import templates in Settings → Project Policy → Report templates (`nebula.reports.templates`). The Readiness rail checks the template's limits and shows each assembled field with copy buttons; sign-off waits until it passes and no proposals remain. **Preview**, beside Export PDF, shows the saved revision's rendered PDF in a dialog, the same file Export PDF downloads; it is disabled while edits are unsaved and Butler can only point the operator to it | Core report templates, report snapshot, proposals and readiness; browser owns the selection request and accept or reject | Core capability/API, component, production LAN browser |
 
+### PostgreSQL storage migration
+
 PostgreSQL storage migration is a host administration workflow. Butler can explain
 `nebula-core migrate-to-postgresql` and the procedure in
 `docs/postgresql-migration.md`, including source inspection, stopping Core, an
@@ -207,6 +221,8 @@ perform the offline copy through a browser Settings action. A successful copy
 preserves source data and configuration until the administrator switches Core.
 The same data directory retains artifacts, workspaces, credentials and separate
 memory, checkpoint and vector stores.
+
+### Settings catalog and typed Settings actions
 
 The setting catalog lists every Settings section, Butler's Voice control, and
 the Nebula-wide Butler instruction editor. Dedicated actions handle
@@ -849,6 +865,9 @@ the same choice with
 `butler-check-interval` PUT body with the current revision. A chosen chat that
 is deleted or archived falls back to the next default, and Settings shows the
 last fallback and its reason.
+
+### Butler night mode
+
 Settings → Automation → Butler night mode tells Butler when the operator is
 asleep. It changes no work: goals, checks and the check interval keep running.
 While asleep, every Butler chat, harness chat, scheduled check and event turn
@@ -869,6 +888,9 @@ assistant discover `butler-night-mode`, read `GET /api/v1/butler/night-mode`,
 save with `PUT` and the current `expected_revision`, or switch with
 `POST /api/v1/butler/night-mode/toggle` `{state: "asleep" | "awake"}`; Core
 readback must confirm `status.asleep`.
+
+### Goal models by Work stage
+
 Settings → Automation → Goal models assigns the runtime goals run on by Work
 stage: one row per stage label the projects define, plus Any stage for goals
 whose stage has no row, goals without a stage, and new goals Butler starts.
@@ -912,6 +934,9 @@ the `PUT` body; Core readback confirms the saved rows. `{{nebula.goal_models}}`
 in BUTLER.md is replaced with the applied rows each time Core gives BUTLER.md
 to Butler. When `NEBULA_GOAL_RUNTIME_ROUTING_ENABLED` is on, the service
 environment's policy wins and the section says so.
+
+### Independent reviewers by Work stage
+
 Settings → Automation → Independent reviewer lists, per Work stage label plus
 Any stage, the harness or provider models that review a goal's completion
 proposal before Butler closes it, tried in order. Core reads the setting on
@@ -926,6 +951,9 @@ rows with the current revision in the `PUT` body; Core readback confirms them.
 the selected model advertises it; Core sends the choice on the fresh reviewer
 turn. The model-only picker keeps effort unset.
 `{{nebula.goal_models}}` also lists each stage's reviewers.
+
+### How a Nebula-wide Butler check runs
+
 The Nebula-wide check chat contains a Core goal for that check. Its standing
 prompt is the pinned BUTLER.md plus a short tool and roster frame. If Butler
 ends a turn without completing the goal, the same check continues in another
@@ -1673,8 +1701,14 @@ Butler tab is the same Butler mode page; it has no **Exit** or **Open full
 Nebula**, and a chat's **Open full chat** opens it as a popup there. There is no separate floating Butler panel on the web or
 desktop.
 
+The top bar counts the goal chats that need you, are working or have failed,
+across every project. When Butler or an agent asks for something only the
+operator can do, **Needs you** at the top of the **Board** lists each request
+with its urgency, reason, project and goal; answer it there with **Approve** or
+**Deny**, or **Done**, or cancel it.
+
 Butler's threads stay on the left. The top bar's sections switch the right
-side: **Board** (the status board), **Check-ins** (`?section=checkins`, below),
+side: **Board** (the status board), **Check-ins** (`?section=checkins`, see "Check-ins in Butler mode"),
 **Code & files**, **Oversight** (incidents,
 authority, watched goals, decisions and resources; `?section=oversight`),
 **Memory** and **Settings** (Butler's model, effort, cyber access, subagents,
@@ -1688,39 +1722,11 @@ is in the top bar, next to **All projects**, which opens the Projects page
 (`/projects`): every project's Work status and, where projects define them,
 their stage cells and Missing a stage filter.
 
-**Check-ins** shows a running Nebula-wide scheduled check above the history.
-Its elapsed timer starts from the time Core began the check and continues
-across reloads. Open the running check chat to see its activity. The live row
-stays visible when you filter finished results and disappears when the check
-finishes. Below it, finished checks from nonarchived projects appear newest
-first, grouped by day. A check is listed when Core posted its summary
-to a Butler chat (or would have, but the summary queue was full); checks Core
-does not post, such as "No change" or a check that never ran, are left out.
-Each row shows the finish time in the chosen time zone, the project or
-**Nebula-wide**, what the check was about, the first line of Butler's reply and
-a result label: **Needs you**, **Uncertain**, **Resolved** or **Closed**.
-Expand a Nebula-wide scheduled check to see its **Project roster**. Core saves
-the eligible projects at the start, including idle projects, and counts the
-assessed goals separately. Expand a project to see each eligible goal's
-verdict, observed Core evidence and next step, with a link to its goal chat.
-Expand **No eligible goals** to see the remaining projects on that saved roster.
-Core includes running, paused and blocked main goals and excludes goals under
-an explicit project or chat hold. The result shows held exclusions and missing
-assessments. Core requires a saved assessment for every eligible goal before
-scheduled completion. An interrupted check can end **Uncertain**. Older checks
-may have goal assessments only, or no saved roster or assessments.
-Filters choose the project, **Last 24 hours**, **Last 7 days** (default) or
-**Last 30 days**, and results, each chip with its count. Clicking a row expands
-Butler's full reply with **Open check chat**, **Open** the chat the check was
-about, and **Ask Butler about this**, which starts the composer with that
-check. If the main agent saves its reply after a check closes, the expanded
-check shows that arrival alongside Core's original outcome. The tab badge
-counts Needs you check-ins from the last 24 hours, so an
-older backlog does not inflate it. Core
-serves the list from `GET /api/v1/butler/check-ins` (`project_id`, repeatable
-`status`, `days` of 1, 7 or 30, `offset`, `limit` up to 100); its `counts` ignore
-the result filter. Nothing new is stored: each row is a finished Butler
-recovery case.
+**Threads** run Butler conversations in parallel. With no thread open, a
+message starts a new thread in the project chosen beside the composer, and
+Butler answers each one at once; **New** in the Threads list starts another.
+With a thread open, the composer always replies to it (a reply queues while
+Butler answers).
 
 The rail's **Projects** picker holds each project's one ongoing Butler
 conversation (the same conversation the small panel shows), with its request
@@ -1776,6 +1782,99 @@ the full chat). The pop-up reads the newest messages and older ones on request,
 and re-reads only while the chat runs. A decision or stop is reported only
 after the next board read from Core shows the change.
 
+Click a board card in Butler mode to open its **brief**, which Core serves as
+`GET /api/v1/butler/sessions/{session_id}/brief` (Butler's own conversations,
+side chats and archived chats or projects are not found). The brief shows the
+chat's state, model, turn count, billed cost when the route reported it,
+subagent count, its goal with the plan step the agent is on, what needs the
+operator (for an approval, the exact command), the chat's turns as one line
+each and its 50 most recently changed files. Each turn's line is derived
+without a model: the first sentence of its answer, else a phrase from its
+tool calls (for example "Ran 3 commands · edited fuzz.c"), else its failure.
+Each turn also shows command, edit, approval and tool counts and the files it
+changed. Turns come 30 at a time (at most 100), newest last; `before` and
+`older_before` page back. Files come from Core's workspace observations and
+from the paths of file-editing tool calls, so a runtime that reports neither
+shows none. The active plan step is reported by the agent: `report_progress`
+takes an optional 0-based `plan_index`, and the goal's
+`PATCH /api/v1/chat/sessions/{session_id}/goal` accepts `active_plan_index`
+(null clears it). It is an agent claim, separate from `current_step`, which
+counts turns. A turn's plan step is the last one reported in it, else the one
+in effect when it started.
+
+**Side chats** follow a different line of reasoning without disturbing the
+thread. **Start a side chat** (branch icon) in the thread header branches from
+Butler's latest finished reply; **Branch from here** on any Butler reply
+branches from that reply. A side chat is a full Butler thread with the same
+runtime, tools and project: Core copies the thread up to that reply
+(`POST /api/v1/chat/sessions/{id}/fork` with `butler_side_chat`) and the side
+chat then runs on its own, even while the thread is still answering, and
+several can run at once. Side chats sit under their thread in the Threads list
+and as tabs (**Main thread**, then each side chat) over the transcript; a side
+chat says which thread or side chat it branched from and how many messages it
+copied, with the copied messages dimmed. Butler names a side chat from its own
+first exchange. × on a side chat's tab archives it; archiving or deleting a
+thread does the same to its side chats. Threads use the project's saved Butler settings (runtime, model,
+tools and subagents); a project with no Butler conversation yet asks the
+operator to open the Butler panel once to choose them. Threads are separate
+Butler conversations, so the Butler panel keeps its own conversation. Butler in
+a thread acts only inside that thread's project. A step that needs this
+browser (for example a picker or opening a setting) shows a note to finish it
+in the Butler panel. The open thread and the phone tab are in the URL
+(`?thread=` and `?tab=`), so reload and back return to them. On a phone,
+**Board** and **Threads** tabs share one composer.
+
+To archive or delete a Butler thread, open it and use **Archive** or
+**Delete** in its header. Archive hides the thread from Butler mode at once and
+Core keeps it in the project's archived chats, where it can be restored. Delete
+first asks "Delete this thread and its messages? This can't be undone." (naming
+its side chats when it has any) and
+then removes it from Core. Both wait until Butler has finished answering.
+
+While Butler works on a thread, the thread shows the same **Activity** card as
+a normal chat: its tool steps as they run, or **Queued** with Core's reason and
+queue position when the turn waits for capacity (for example a turn Core
+resumed after a restart). The card comes back from Core after a reload or on
+another device. A finished answer keeps a collapsed card of its steps. While
+Butler answers the open thread, the send button becomes **Stop response**,
+which stops that answer like Stop in a normal chat.
+
+### Check-ins in Butler mode
+
+**Check-ins** shows a running Nebula-wide scheduled check above the history.
+Its elapsed timer starts from the time Core began the check and continues
+across reloads. Open the running check chat to see its activity. The live row
+stays visible when you filter finished results and disappears when the check
+finishes. Below it, finished checks from nonarchived projects appear newest
+first, grouped by day. A check is listed when Core posted its summary
+to a Butler chat (or would have, but the summary queue was full); checks Core
+does not post, such as "No change" or a check that never ran, are left out.
+Each row shows the finish time in the chosen time zone, the project or
+**Nebula-wide**, what the check was about, the first line of Butler's reply and
+a result label: **Needs you**, **Uncertain**, **Resolved** or **Closed**.
+Expand a Nebula-wide scheduled check to see its **Project roster**. Core saves
+the eligible projects at the start, including idle projects, and counts the
+assessed goals separately. Expand a project to see each eligible goal's
+verdict, observed Core evidence and next step, with a link to its goal chat.
+Expand **No eligible goals** to see the remaining projects on that saved roster.
+Core includes running, paused and blocked main goals and excludes goals under
+an explicit project or chat hold. The result shows held exclusions and missing
+assessments. Core requires a saved assessment for every eligible goal before
+scheduled completion. An interrupted check can end **Uncertain**. Older checks
+may have goal assessments only, or no saved roster or assessments.
+Filters choose the project, **Last 24 hours**, **Last 7 days** (default) or
+**Last 30 days**, and results, each chip with its count. Clicking a row expands
+Butler's full reply with **Open check chat**, **Open** the chat the check was
+about, and **Ask Butler about this**, which starts the composer with that
+check. If the main agent saves its reply after a check closes, the expanded
+check shows that arrival alongside Core's original outcome. The tab badge
+counts Needs you check-ins from the last 24 hours, so an
+older backlog does not inflate it. Core
+serves the list from `GET /api/v1/butler/check-ins` (`project_id`, repeatable
+`status`, `days` of 1, 7 or 30, `offset`, `limit` up to 100); its `counts` ignore
+the result filter. Nothing new is stored: each row is a finished Butler
+recovery case.
+
 ### Asking about several goals
 
 On the Butler **Board**, tick the checkboxes next to the goal chats you want
@@ -1821,69 +1920,6 @@ or waiting for input. Reloading restores the original question and its saved
 project replies. **Open thread** shows the full conversation and work for that
 project. **Combined answer** returns to the group. Follow-up replies in a
 project's thread go to that project.
-
-Click a board card in Butler mode to open its **brief**, which Core serves as
-`GET /api/v1/butler/sessions/{session_id}/brief` (Butler's own conversations,
-side chats and archived chats or projects are not found). The brief shows the
-chat's state, model, turn count, billed cost when the route reported it,
-subagent count, its goal with the plan step the agent is on, what needs the
-operator (for an approval, the exact command), the chat's turns as one line
-each and its 50 most recently changed files. Each turn's line is derived
-without a model: the first sentence of its answer, else a phrase from its
-tool calls (for example "Ran 3 commands · edited fuzz.c"), else its failure.
-Each turn also shows command, edit, approval and tool counts and the files it
-changed. Turns come 30 at a time (at most 100), newest last; `before` and
-`older_before` page back. Files come from Core's workspace observations and
-from the paths of file-editing tool calls, so a runtime that reports neither
-shows none. The active plan step is reported by the agent: `report_progress`
-takes an optional 0-based `plan_index`, and the goal's
-`PATCH /api/v1/chat/sessions/{session_id}/goal` accepts `active_plan_index`
-(null clears it). It is an agent claim, separate from `current_step`, which
-counts turns. A turn's plan step is the last one reported in it, else the one
-in effect when it started.
-
-**Threads** run Butler conversations in parallel. With no thread open, a
-message starts a new thread in the project chosen beside the composer, and
-Butler answers each one at once; **New** in the Threads list starts another.
-With a thread open, the composer always replies to it (a reply queues while
-Butler answers).
-
-**Side chats** follow a different line of reasoning without disturbing the
-thread. **Start a side chat** (branch icon) in the thread header branches from
-Butler's latest finished reply; **Branch from here** on any Butler reply
-branches from that reply. A side chat is a full Butler thread with the same
-runtime, tools and project: Core copies the thread up to that reply
-(`POST /api/v1/chat/sessions/{id}/fork` with `butler_side_chat`) and the side
-chat then runs on its own, even while the thread is still answering, and
-several can run at once. Side chats sit under their thread in the Threads list
-and as tabs (**Main thread**, then each side chat) over the transcript; a side
-chat says which thread or side chat it branched from and how many messages it
-copied, with the copied messages dimmed. Butler names a side chat from its own
-first exchange. × on a side chat's tab archives it; archiving or deleting a
-thread does the same to its side chats. Threads use the project's saved Butler settings (runtime, model,
-tools and subagents); a project with no Butler conversation yet asks the
-operator to open the Butler panel once to choose them. Threads are separate
-Butler conversations, so the Butler panel keeps its own conversation. Butler in
-a thread acts only inside that thread's project. A step that needs this
-browser (for example a picker or opening a setting) shows a note to finish it
-in the Butler panel. The open thread and the phone tab are in the URL
-(`?thread=` and `?tab=`), so reload and back return to them. On a phone,
-**Board** and **Threads** tabs share one composer.
-
-To archive or delete a Butler thread, open it and use **Archive** or
-**Delete** in its header. Archive hides the thread from Butler mode at once and
-Core keeps it in the project's archived chats, where it can be restored. Delete
-first asks "Delete this thread and its messages? This can't be undone." (naming
-its side chats when it has any) and
-then removes it from Core. Both wait until Butler has finished answering.
-
-While Butler works on a thread, the thread shows the same **Activity** card as
-a normal chat: its tool steps as they run, or **Queued** with Core's reason and
-queue position when the turn waits for capacity (for example a turn Core
-resumed after a restart). The card comes back from Core after a reload or on
-another device. A finished answer keeps a collapsed card of its steps. While
-Butler answers the open thread, the send button becomes **Stop response**,
-which stops that answer like Stop in a normal chat.
 
 ### Butler-proposed goal chats
 

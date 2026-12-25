@@ -27,10 +27,13 @@ def test_packaged_product_index_has_current_source_digest():
         connection.deserialize(database_bytes())
         metadata = dict(connection.execute("SELECT key, value FROM metadata"))
         count = connection.execute("SELECT count(*) FROM passages").fetchone()[0]
-    assert metadata["schema"] == "nebula.product-knowledge/v1"
+    assert metadata["schema"] == "nebula.product-knowledge/v2"
     assert metadata["source_digest"] == source_digest(source_paths())
     assert count == int(metadata["passage_count"])
-    assert 50 <= count <= 600
+    # A sanity range: a broken splitter yields a handful of passages or
+    # thousands of fragments, and dense search scans every one. The file size
+    # below is the real budget as the guides grow.
+    assert 50 <= count <= 1_000
     # The public commit guard refuses files over 1,024,000 bytes; split the
     # index before it outgrows this margin.
     assert OUTPUT.stat().st_size < 1_020_000
@@ -339,7 +342,7 @@ def test_product_search_finds_headless_core_and_paired_butler_cli(monkeypatch):
         ),
         (
             "How can I select and copy text from the nebula-chat screen?",
-            "Drag across the chat screen",
+            "F12 Copy temporarily disables mouse reporting",
         ),
         (
             "nebula-chat standing tool-result consent",
@@ -370,6 +373,61 @@ def test_product_passages_keep_short_sentences_at_chunk_boundaries(
         len(text) <= builder.MAX_CHARS + len("Assistant\n\n")
         for _, _, _, text in entries
     )
+
+
+def test_product_passages_keep_phrases_words_and_code_whole(tmp_path, monkeypatch):
+    from scripts import build_product_knowledge as builder
+
+    monkeypatch.setattr(builder, "ROOT", tmp_path)
+    source = tmp_path / "guide.md"
+    source.write_text(
+        "# Setup\n\nTurn on **Delegate longer\nwork to subagents** here.\n"
+        "- first item\n  continues\n- second item\n\n"
+        "```sh\n# not a heading\nrun one\n\nrun two\n```\n\n"
+        + "Uncommonly-long-token " * 200,
+        encoding="utf-8",
+    )
+    entries = builder.passages([source])
+    assert {heading for _, _, heading, _ in entries} == {"Setup"}
+    assert "**Delegate longer work to subagents** here." in entries[0][3]
+    assert "\n- first item continues\n- second item" in entries[0][3]
+    assert "# not a heading\nrun one\n\nrun two" in entries[0][3]
+    for _, _, _, text in entries[1:]:
+        assert text.startswith("Setup\n\nUncommonly-long-token")
+        assert text.endswith("Uncommonly-long-token")
+
+
+def test_changed_passage_splitter_rebuilds_the_index(tmp_path, monkeypatch):
+    from scripts import build_product_knowledge as builder
+
+    before = builder.source_digest([])
+    changed = tmp_path / "builder.py"
+    changed.write_text("# another splitter", encoding="utf-8")
+    monkeypatch.setattr(builder, "__file__", str(changed))
+    assert builder.source_digest([]) != before
+
+
+def test_product_search_matches_word_stems_and_key_names(monkeypatch):
+    from nebula.v3 import product_knowledge
+
+    texts = [
+        "Archiving old threads keeps them in the project",
+        "Press F4 for the menu",
+        "See and get what you want from every other thing",
+    ]
+    rows = tuple(
+        {"rowid": n, "id": str(n), "source_path": "g", "heading": "", "text": text}
+        for n, text in enumerate(texts, 1)
+    )
+    monkeypatch.setattr(product_knowledge, "_rows", lambda: rows)
+    product_knowledge._lexical_bytes.cache_clear()
+    try:
+        ranks = product_knowledge._lexical_ranks
+        assert ranks("How do I see an archived thread?") == {1: 0}
+        assert ranks("What does F4 do?") == {2: 0}
+        assert ranks("How can I get this?") == {}
+    finally:
+        product_knowledge._lexical_bytes.cache_clear()
 
 
 def test_product_search_finds_docker_host_access_guidance(monkeypatch):
@@ -1407,7 +1465,7 @@ def test_product_help_finds_butler_mode_board_and_parallel_threads(monkeypatch):
         for item in search_product_knowledge("Butler mode status board threads")
     ).lower()
     assert "/butler" in text
-    assert "reply in this thread" in text
+    assert "with a thread open, the composer always replies to it" in text
     stages = search_product_knowledge(
         "How do I get from Butler mode to every project's stages?"
     )
