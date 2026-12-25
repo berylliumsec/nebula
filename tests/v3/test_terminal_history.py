@@ -1356,3 +1356,69 @@ async def test_history_search_matches_non_ascii_text_case_insensitively(
 
 
 pytestmark = pytest.mark.anyio
+
+
+async def _interrupted_spool(tmp_path, *names: str):
+    """Core stopped while one command ran in each named project."""
+
+    store = NebulaStore(tmp_path / "spools.db")
+    history = TerminalCommandHistory(
+        store.database,
+        store=store,
+        artifact_store=ArtifactStore(tmp_path / "artifacts"),
+    )
+    projects = []
+    for name in names:
+        project = await store.create(Engagement(name=name))
+        projects.append(project)
+        nonce = "terminalsharedspool"
+        history.new_parser(
+            nonce=nonce,
+            engagement_id=project.id,
+            session_id=f"session-{name}",
+            operator_id="operator-1",
+        ).feed(
+            _audit_frame(
+                "Start",
+                nonce,
+                "1",
+                base64.b64encode(b"/workspace"),
+                base64.b64encode(b"cat notes.txt"),
+            )
+            + b"output that was not selected"
+        )
+    return history, projects
+
+
+async def test_a_project_worker_recovers_only_its_own_spools(tmp_path):
+    history, (mine, other) = await _interrupted_spool(tmp_path, "mine", "other")
+
+    assert await history.recover_spools(mine.id) == 1
+    assert (await history.status(mine.id)).record_count == 1
+    assert (await history.status(other.id)).record_count == 0
+    # The other project's files are whole and its own worker recovers them.
+    assert len(list(history.spool_root.iterdir())) == 2
+    assert await history.recover_spools(other.id) == 1
+    assert (await history.status(other.id)).record_count == 1
+    assert list(history.spool_root.iterdir()) == []
+
+
+async def test_a_failed_save_keeps_the_command_but_not_its_unselected_output(
+    tmp_path, monkeypatch
+):
+    history, (project,) = await _interrupted_spool(tmp_path, "failed-save")
+    insert = history._insert_metadata_record
+
+    async def unavailable(**_values):
+        raise OSError("database unavailable")
+
+    monkeypatch.setattr(history, "_insert_metadata_record", unavailable)
+    assert await history.recover_spools() == 0
+    assert [path.suffix for path in history.spool_root.iterdir()] == [".json"]
+
+    monkeypatch.setattr(history, "_insert_metadata_record", insert)
+    assert await history.recover_spools() == 1
+    [record] = (await history.list(project.id)).records
+    assert record.command == "cat notes.txt"
+    assert record.raw_output_available is False
+    assert list(history.spool_root.iterdir()) == []

@@ -71,7 +71,7 @@ restart uncertainty itself is not one.
 | Subagent startup reconciliation | Running children parked on an approval or a question are retained; a child whose turn Core is recovering stays running; a settled child turn is reported; any other running child is marked interrupted and reported. Terminal records re-run delivery and goal charging. | This is a child-record policy, separate from whether the child turn itself has a recoverable effect. |
 | Harness startup | Queued, running and waiting harness turns become interrupted with their chat turn; an interrupted Mission's browser lease is revoked; pending approval deliveries fail; pending questions are cancelled; scheduled harness Missions are restored. An unscheduled Mission, or one between stages, continues at its first queued stage when every earlier stage completed, because a stage is saved as running before its prompt is sent; otherwise the Mission is interrupted and its unstarted stages are cancelled. | The vendor may have acted on the last request; a retry is a new linked turn. |
 | Mission startup reconciliation | Stale API-owned runs are queued for checkpoint continuation under a new recovery generation; a `cancelling` run is finalized `cancelled`; a queued run proven never to have started keeps its schedule, or starts under the normal concurrency limit; a completed recurring run whose next occurrence was not saved (`recurrence_pending`) gets it now. | Run state and effect outcome remain separate; ambiguous ledger rows refuse the deterministic repeated invocation. |
-| Periodic recovery tick (15 s) | `recovery_tick` runs its scans off the event loop: resume interrupted turns Core owns, close settled callback rows, wake callback waits whose producer is terminal (the turn stays `waiting_callback` until it can resume, so a provider that is off is retried by a later pass), settle approved calls whose owners ended, and close admissions of turns that ended while queued or parked. Due schedules are dispatched first through `start_provider_turn` and never hold the tick. Idle running goals are continued or paused by their own 15 s task, so a slow scan here cannot delay them. | Each scan reads only rows that can still need recovery, filtered in SQL. |
+| Periodic recovery tick (15 s) | `recovery_tick` runs its scans off the event loop: resume interrupted turns Core owns, close settled callback rows, wake callback waits whose producer is terminal (the turn stays `waiting_callback` until it can resume, so a provider that is off is retried by a later pass), settle approved calls whose owners ended, resume a provider turn still parked on a decided approval (the decision was saved while the project was held, or just before a restart), end one whose approval was stopped, and close admissions of turns that ended while queued or parked. Due schedules are dispatched first through `start_provider_turn` and never hold the tick. Idle running goals are continued or paused by their own 15 s task, so a slow scan here cannot delay them. | Each scan reads only rows that can still need recovery, filtered in SQL. |
 
 ## State machines
 
@@ -126,9 +126,20 @@ row closes; a restart-recovery resume instead returns to `interrupted` with its
 automatic retry pending, and the next recovery pass retries it. A turn another
 runtime or worker owns, or one that already ended, is left as it is.
 
+A decided approval can reach its turn from three places: the decision, the open
+chat's own resume and the recovery pass. All of them hold one lock per turn from
+the check that nothing runs it until the run is registered, and skip a turn that
+is running, claimed, or no longer waiting on that approval. Behind that, the
+admission row admits one of them and the tool ledger refuses a call that already
+started, so the approved call runs at most once. The recovery pass acts only on
+a decision made within the last day: an older turn stays parked until the
+operator repeats the decision or stops it. A turn interrupted after it was
+claimed but before its approved call started returns to that call. Stop on an approval ends its turn as
+well.
+
 | Resume path | Queued in | After admission |
 | --- | --- | --- |
-| Operator approves (`POST /approvals/{id}/decision`, then `POST /chat/turns/{id}/resume`) | `waiting_approval` | `_resume_pending_call` runs the approved call once, or records the denial. |
+| Operator decides (`POST /approvals/{id}/decision`) | `waiting_approval` | Core resumes the turn itself, wherever the decision was made; `_resume_pending_call` runs the approved call once, or records the denial. `POST /chat/turns/{id}/resume` from an open chat then only follows that run. |
 | Results webhook or terminal producer (`continue_after_tool_callback`, periodic callback reconciliation) | `waiting_callback` | The v2 callback receipt, or the `missing_callback` failure, is committed to the step before routing. |
 | Subagent wait satisfied, or a child question answered or closed (`_resume_waiting_turn`) | `waiting_callback` | `_resume_subagent_wait` returns the packed wait result or the reply. |
 | Final-answer retry | `failed` → `finalizing` (`routing` for a tool-free turn) | Synthesis only; no tool routing. |

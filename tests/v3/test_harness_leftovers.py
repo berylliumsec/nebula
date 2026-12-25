@@ -588,6 +588,37 @@ async def test_codex_withdrawn_request_ends_the_wait_instead_of_hanging(
     (await scenario())
 
 
+@pytest.mark.parametrize("resolved_order", [(61, 62), (62, 61)])
+async def test_codex_withdrawal_read_before_its_card_opens_ends_that_wait(
+    resolved_order: tuple[int, int],
+):
+    rpc = ScriptedCodexRpc([_command_approval(61), _command_approval(62)])
+    pending = PendingDecisions()
+    connection = CodexAppServerConnection(
+        rpc,  # type: ignore[arg-type]
+        external_session_id=THREAD,
+        permission_handler=pending.permission,
+    )
+    consumer = asyncio.ensure_future(
+        _collect(connection.run_turn("scan", model="gpt-test"))
+    )
+    await _until(lambda: bool(pending.approvals))
+    # Codex resolves both requests while only the first card is open.
+    for request_id in resolved_order:
+        rpc.events.put_nowait(
+            _notification("serverRequest/resolved", requestId=request_id)
+        )
+    rpc.events.put_nowait(_turn_completed("interrupted"))
+
+    events = await asyncio.wait_for(consumer, DEADLINE_SECONDS)
+
+    withdrawn = [event for event in events if event.payload.get("withdrawn")]
+    assert [event.approval_id for event in withdrawn] == ["approval-61", "approval-62"]
+    assert rpc.responses == []
+    assert events[-1].type == "interrupted"
+    assert not connection._backlog
+
+
 async def test_codex_answer_still_goes_out_when_another_request_is_resolved():
     async def scenario() -> None:
         rpc = ScriptedCodexRpc([_command_approval(61)])

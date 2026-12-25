@@ -42,6 +42,7 @@ from .domain import (
     utc_now,
 )
 from .credentials import CredentialStore
+from .execution_scope import current_execution_lease
 from .executions import (
     ExecutionService,
     WorkspaceOperationLock,
@@ -442,6 +443,13 @@ class _PublicIpRead:
     failure: tuple[str, str, int] | None = None
 
 
+def _terminal_container_prefix(project_id: str) -> str:
+    """Start of the container names of one project's terminals."""
+
+    digest = hashlib.sha256(project_id.encode("utf-8")).hexdigest()[:12]
+    return f"nebula-terminal-{digest}-"
+
+
 class ContainerTerminalService:
     """Owns short-lived terminal review, tickets, capacity, and cleanup."""
 
@@ -498,15 +506,35 @@ class ContainerTerminalService:
         self._shutting_down = False
 
     async def startup(self) -> None:
+        # A project worker shares the container runtime and the spool directory
+        # with the workers of every other project, whose terminals are live.
+        lease = current_execution_lease()
+        project_id = lease.project_id if lease is not None else None
         if self.command_history is not None:
-            recovered = await self.command_history.recover_spools()
+            recovered = await self.command_history.recover_spools(project_id)
             if recovered:
                 LOGGER.warning(
                     "recovered %d interrupted terminal audit spool(s)", recovered
                 )
         if self.tool_platform is not None:
-            await self.tool_platform.cleanup_operator_terminals()
+            await self.tool_platform.cleanup_operator_terminals(
+                None
+                if project_id is None
+                else await self._owned_terminal_names(project_id)
+            )
         await self._recover_interrupted_events()
+
+    async def _owned_terminal_names(self, project_id: str) -> Callable[[str], bool]:
+        prefix = _terminal_container_prefix(project_id)
+        # Containers started before names carried their project.
+        unmarked = {
+            f"nebula-terminal-{event.operation_id.replace('-', '')[:40]}"
+            for event in await self.store.open_container_terminal_events()
+            if event.engagement_id == project_id
+        }
+        return lambda name: (
+            name.startswith(prefix) or name.removesuffix("-egress") in unmarked
+        )
 
     def bind_execution_service(self, service: ExecutionService) -> None:
         if service.store is not self.store:
@@ -1192,14 +1220,7 @@ class ContainerTerminalService:
             session.state = "claimed"
             self._rotate_ticket_locked(session)
             self._cancel_session_task_locked(session, "expiry_task")
-        (
-            await self._event(
-                session,
-                "container_terminal.claimed",
-                {"status": "connecting"},
-                key="claimed",
-            )
-        )
+        await self._record_claim(session)
         return session.request.engagement_id
 
     async def launch(self, session_id: str) -> SandboxTerminalProcess:
@@ -1264,14 +1285,7 @@ class ContainerTerminalService:
                 session.state = "launching"
                 launch_required = True
         if launch_required:
-            (
-                await self._event(
-                    session,
-                    "container_terminal.claimed",
-                    {"status": "connecting"},
-                    key="claimed",
-                )
-            )
+            await self._record_claim(session)
             try:
                 await self._launch_session(session_id, expected_state="launching")
             except asyncio.CancelledError as caught_error:
@@ -1301,6 +1315,48 @@ class ContainerTerminalService:
                 await self.detach(attachment)
                 raise
         return attachment
+
+    async def _record_claim(self, session: _TerminalReservation) -> None:
+        """Record a claim; a session whose claim is not saved ends here.
+
+        Its ticket is spent and no timer runs, so nothing else would free it.
+        """
+
+        try:
+            await self._event(
+                session,
+                "container_terminal.claimed",
+                {"status": "connecting"},
+                key="claimed",
+            )
+        except BaseException as error:
+            record_caught_exception(
+                "terminal",
+                "terminal.container_terminal.claim_unrecorded",
+                "A terminal was closed because its connection was not recorded.",
+                error,
+                stage="container_terminal",
+            )
+            try:
+                await asyncio.shield(
+                    self.finish(
+                        session.id,
+                        outcome="failed",
+                        detail="the terminal connection could not be recorded",
+                        error_code="claim_unrecorded",
+                    )
+                )
+            except Exception as finish_error:
+                # The store that refused the claim may refuse this event too.
+                # The session is already released; the next start records it.
+                record_caught_exception(
+                    "terminal",
+                    "terminal.container_terminal.claim_end_unrecorded",
+                    "The end of an unrecorded terminal was not saved.",
+                    finish_error,
+                    stage="container_terminal",
+                )
+            raise
 
     async def _abandon_launch(self, session_id: str) -> None:
         """Release a session whose attach was cancelled mid-launch."""
@@ -1652,8 +1708,10 @@ class ContainerTerminalService:
             ):
                 process = await prepared.resolution.runner.open_terminal(
                     sandbox_request,
-                    container_name="nebula-terminal-"
-                    + session.id.replace("-", "")[:40],
+                    container_name=_terminal_container_prefix(
+                        session.request.engagement_id
+                    )
+                    + session.id.replace("-", "")[:32],
                     columns=session.request.columns,
                     rows=session.request.rows,
                     vpn_config=prepared.vpn_config,

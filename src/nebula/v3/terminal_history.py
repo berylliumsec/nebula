@@ -738,8 +738,13 @@ class TerminalCommandHistory:
             _optional_utc(row.updated_at),
         )
 
-    async def recover_spools(self) -> int:
-        """Commit bounded output left by an interrupted Core process."""
+    async def recover_spools(self, project_id: str | None = None) -> int:
+        """Commit bounded output left by an interrupted Core process.
+
+        Project workers share the spool directory, so a worker names the one
+        project it owns and leaves every other project's files, which may still
+        be in use, to that project's own worker.
+        """
 
         if self.spool_root is None:
             return 0
@@ -748,6 +753,12 @@ class TerminalCommandHistory:
             metadata: dict[str, Any] | None = None
             try:
                 metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                if (
+                    project_id is not None
+                    and isinstance(metadata, dict)
+                    and metadata.get("engagement_id") not in (None, project_id)
+                ):
+                    continue
                 raw_path = self.spool_root / f"{metadata_path.stem}.raw"
                 output = raw_path.read_bytes() if raw_path.exists() else b""
                 recorded_observed = int(
@@ -1036,7 +1047,7 @@ class TerminalCommandHistory:
             raise ValueError("terminal output hash does not match captured bytes")
         if capture.capture_decision in {"not_selected", "classification_failed"}:
             try:
-                return await self._insert_metadata_record(
+                recorded = await self._insert_metadata_record(
                     engagement_id=engagement_id,
                     session_id=session_id,
                     operator_id=operator_id,
@@ -1055,8 +1066,15 @@ class TerminalCommandHistory:
                     runtime_image_digest=capture.runtime_image_digest,
                     record_id=capture.record_id,
                 )
-            finally:
-                self._cleanup_spool(capture)
+            except BaseException:
+                # This output was not selected for keeping, so it never
+                # outlives the command. The description stays: the next start
+                # still records that the command ran.
+                if capture.spool_path is not None:
+                    capture.spool_path.unlink(missing_ok=True)
+                raise
+            self._cleanup_spool(capture)
+            return recorded
         if self.store is None or self.artifact_store is None:
             return await self._insert_metadata_record(
                 engagement_id=engagement_id,

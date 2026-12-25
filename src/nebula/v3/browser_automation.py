@@ -12,8 +12,9 @@ import hashlib
 import ipaddress
 import json
 import os
+import re
 import secrets
-from collections.abc import Sequence
+from collections.abc import Awaitable, Sequence
 from datetime import datetime, timedelta
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -37,6 +38,7 @@ from .domain import (
     ScopePolicy,
     utc_now,
 )
+from .operation_revisions import revise_latest_with_event
 from .policy import PolicyEffect, PolicyEngine, PolicyRequest, url_path_within
 from .storage import (
     REVISE_ATTEMPTS,
@@ -61,6 +63,9 @@ RULE_MAX_DURATION_SECONDS = 3_600
 OPEN_COMMAND_STATUSES = (
     BrowserCommandStatus.QUEUED.value,
     BrowserCommandStatus.CLAIMED.value,
+)
+_ENDED_LEASE_STATUSES = frozenset(
+    {BrowserAutomationLeaseStatus.REVOKED, BrowserAutomationLeaseStatus.EXPIRED}
 )
 
 DEFAULT_AUTONOMOUS_RISKS = (
@@ -199,6 +204,13 @@ class BrowserCommandResultRequest(BaseModel):
         return self
 
 
+# Ordinary words such as "subscriptions" or "description". No script tag, scheme
+# or type can have one of these syllables directly before "script".
+_WORDS_ENDING_IN_SCRIPT = re.compile(
+    r"(?:con|de|in|manu|post|pre|pro|sub|super|tran)script"
+)
+
+
 class BrowserProxyRuleRequest(BaseModel):
     match: dict[str, Any] = Field(default_factory=dict)
     action: dict[str, Any] = Field(default_factory=dict)
@@ -224,7 +236,11 @@ class BrowserProxyRuleRequest(BaseModel):
         encoded = json.dumps({"match": self.match, "action": self.action})
         if len(encoded) > 32_000:
             raise ValueError("proxy rule payload is too large")
-        if "script" in encoded.lower() or "javascript" in encoded.lower():
+        # Only the action's values can reach a page; a match is compared with
+        # request URLs, so /scripts/app.js is a legitimate path to match. The
+        # native proxy refuses "javascript" anywhere in a rule.
+        action_text = _WORDS_ENDING_IN_SCRIPT.sub(" ", json.dumps(self.action).lower())
+        if "javascript" in encoded.lower() or "script" in action_text:
             raise ValueError("proxy rules cannot contain executable scripts")
         return self
 
@@ -266,6 +282,25 @@ def _safe_json(value: Any, *, limit: int) -> dict[str, Any]:
             "sha256": hashlib.sha256(json.dumps(cleaned).encode()).hexdigest(),
         }
     return cleaned
+
+
+class _FinishEveryStep:
+    """Run each step of a stop even when one fails, then raise the first failure."""
+
+    def __init__(self) -> None:
+        self.failure: Exception | None = None
+
+    async def run(self, step: Awaitable[Any]) -> Any:
+        try:
+            return await step
+        except Exception as exc:
+            # diagnostic-expected: kept, and raised once every step has run.
+            self.failure = self.failure or exc
+            return None
+
+    def finish(self) -> None:
+        if self.failure is not None:
+            raise self.failure
 
 
 class BrowserAutomationService:
@@ -751,10 +786,9 @@ class BrowserAutomationService:
             raise BrowserAutomationRequestError(
                 "browser command claim does not match the paired device"
             )
-        if command.claim_expires_at and command.claim_expires_at <= utc_now():
-            raise BrowserAutomationRequestError(
-                "browser command claim expired; retry the command"
-            )
+        # The claim's expiry only lets another claim take the command over, and
+        # that replaces this token. Until then the action ran exactly once, and
+        # refusing its late result would lose what it did.
         status = (
             BrowserCommandStatus.COMPLETE
             if request.state == "complete"
@@ -773,8 +807,16 @@ class BrowserAutomationService:
         )
 
     async def revoke_run(self, run_id: str, reason: str, actor_id: str) -> int:
+        """Stop all browser control of a run.
+
+        The browser keeps changing these records while it is being stopped, so
+        each one is settled on its newest revision, and a step that fails does
+        not keep the others from running. The first failure is raised at the end.
+        """
+
         run = await self.store.get(AgentRun, run_id)
         count = 0
+        steps = _FinishEveryStep()
         lease_ids: set[str] = set()
         session_ids: set[str] = set()
         for lease in await self.store.find_entities(
@@ -788,45 +830,105 @@ class BrowserAutomationService:
                 # A lease that never began did not touch its session, which
                 # another run may be using now.
                 session_ids.add(lease.session_id)
-            if lease.status not in {
-                BrowserAutomationLeaseStatus.REVOKED,
-                BrowserAutomationLeaseStatus.EXPIRED,
-            }:
-                (
-                    await self._update_lease(
-                        lease,
-                        {
-                            "status": BrowserAutomationLeaseStatus.REVOKED,
-                            "revoked_at": utc_now(),
-                            "stop_reason": reason,
-                        },
-                        "browser_automation_lease.revoked",
-                        actor_id,
+            if lease.status not in _ENDED_LEASE_STATUSES:
+                _, ended = (
+                    await steps.run(
+                        self._end_lease(
+                            lease,
+                            BrowserAutomationLeaseStatus.REVOKED,
+                            reason,
+                            "browser_automation_lease.revoked",
+                            actor_id,
+                        )
                     )
-                )
-                count += 1
-            for command in await self._commands_for_lease(
-                lease, statuses=OPEN_COMMAND_STATUSES
+                ) or (None, False)
+                count += int(ended)
+            await steps.run(self._cancel_open_commands(lease, reason, actor_id, steps))
+
+        async def disable_rules() -> None:
+            for rule in await self.store.find_entities(
+                BrowserProxyRule,
+                {},
+                engagement_id=run.engagement_id,
+                automation_run_id=run_id,
             ):
-                (
-                    await self._update_command(
-                        command,
-                        {"status": BrowserCommandStatus.CANCELLED, "error": reason},
-                        "browser_command.cancelled",
-                        actor_id,
-                    )
-                )
-        for rule in await self.store.find_entities(
-            BrowserProxyRule,
-            {},
-            engagement_id=run.engagement_id,
-            automation_run_id=run_id,
-        ):
-            if rule.lease_id in lease_ids and rule.enabled:
-                (await self._disable_rule(rule, reason, actor_id))
+                if rule.lease_id in lease_ids and rule.enabled:
+                    await steps.run(self._disable_rule(rule, reason, actor_id))
+
+        await steps.run(disable_rules())
         for session_id in session_ids:
-            (await self._disable_session_proxy(session_id, reason, actor_id))
+            await steps.run(self._disable_session_proxy(session_id, reason, actor_id))
+        steps.finish()
         return count
+
+    async def _end_lease(
+        self,
+        lease: BrowserAutomationLease,
+        status: BrowserAutomationLeaseStatus,
+        reason: str,
+        event_type: str,
+        actor_id: str,
+    ) -> tuple[BrowserAutomationLease, bool]:
+        """End a lease on its newest revision; also whether this call ended it."""
+
+        ended = False
+
+        def plan(latest: BrowserAutomationLease) -> dict[str, Any] | None:
+            nonlocal ended
+            ended = latest.status not in _ENDED_LEASE_STATUSES
+            if not ended:
+                return None
+            changes: dict[str, Any] = {"status": status, "stop_reason": reason}
+            if status == BrowserAutomationLeaseStatus.REVOKED:
+                changes["revoked_at"] = utc_now()
+            return changes
+
+        updated = await revise_latest_with_event(
+            self.store,
+            BrowserAutomationLease,
+            lease.id,
+            plan,
+            operation_kind="browser_automation_lease",
+            engagement_id=lease.engagement_id,
+            event_type=event_type,
+            event_payload={"run_id": lease.run_id, "lease_id": lease.id},
+            actor_id=actor_id,
+        )
+        return updated, ended
+
+    async def _cancel_open_commands(
+        self,
+        lease: BrowserAutomationLease,
+        reason: str,
+        actor_id: str,
+        steps: _FinishEveryStep,
+    ) -> None:
+        def plan(latest: BrowserCommand) -> dict[str, Any] | None:
+            # A result saved meanwhile stands.
+            if latest.status.value not in OPEN_COMMAND_STATUSES:
+                return None
+            return {"status": BrowserCommandStatus.CANCELLED, "error": reason}
+
+        for command in await self._commands_for_lease(
+            lease, statuses=OPEN_COMMAND_STATUSES
+        ):
+            await steps.run(
+                revise_latest_with_event(
+                    self.store,
+                    BrowserCommand,
+                    command.id,
+                    plan,
+                    operation_kind="browser_command",
+                    engagement_id=command.engagement_id,
+                    event_type="browser_command.cancelled",
+                    event_payload={
+                        "run_id": command.run_id,
+                        "lease_id": command.lease_id,
+                        "command_id": command.id,
+                    },
+                    actor_id=actor_id,
+                )
+            )
 
     async def _disable_session_proxy(
         self, session_id: str, reason: str, actor_id: str
@@ -834,50 +936,21 @@ class BrowserAutomationService:
         """Make an emergency stop durable, not just a native worker signal."""
 
         session = await self.store.get(BrowserSession, session_id)
-        if not session.proxy_enabled and not session.proxy_trust_acknowledged:
-            return
-        try:
-            (
-                await self.store.update_with_operation_event(
-                    BrowserSession,
-                    session.id,
-                    {
-                        "proxy_enabled": False,
-                        "proxy_trust_acknowledged": False,
-                    },
-                    expected_revision=session.revision,
-                    operation_id=session.id,
-                    operation_kind="browser_session",
-                    engagement_id=session.engagement_id,
-                    event_type="browser_session.proxy_disabled_by_emergency_stop",
-                    event_payload={"reason": reason},
-                    actor_id=actor_id,
-                )
-            )
-        except (
-            ConflictError
-        ):  # diagnostic-expected: retry once against authoritative state
-            # A concurrent tab sync or operator change wins the revision race;
-            # reload and fail closed if the proxy is still durable-enabled.
-            current = await self.store.get(BrowserSession, session.id)
-            if current.proxy_enabled or current.proxy_trust_acknowledged:
-                (
-                    await self.store.update_with_operation_event(
-                        BrowserSession,
-                        current.id,
-                        {
-                            "proxy_enabled": False,
-                            "proxy_trust_acknowledged": False,
-                        },
-                        expected_revision=current.revision,
-                        operation_id=current.id,
-                        operation_kind="browser_session",
-                        engagement_id=current.engagement_id,
-                        event_type="browser_session.proxy_disabled_by_emergency_stop",
-                        event_payload={"reason": reason},
-                        actor_id=actor_id,
-                    )
-                )
+        await revise_latest_with_event(
+            self.store,
+            BrowserSession,
+            session_id,
+            lambda latest: (
+                {"proxy_enabled": False, "proxy_trust_acknowledged": False}
+                if latest.proxy_enabled or latest.proxy_trust_acknowledged
+                else None
+            ),
+            operation_kind="browser_session",
+            engagement_id=session.engagement_id,
+            event_type="browser_session.proxy_disabled_by_emergency_stop",
+            event_payload={"reason": reason},
+            actor_id=actor_id,
+        )
 
     async def invalidate_scope_revision(
         self, engagement_id: str, revision: int, actor_id: str
@@ -885,6 +958,8 @@ class BrowserAutomationService:
         """Revoke every active browser lease pinned to an older scope revision."""
 
         count = 0
+        steps = _FinishEveryStep()
+        reason = "Project scope policy revision changed"
         for lease in await self.store.find_entities(
             BrowserAutomationLease,
             {},
@@ -896,31 +971,22 @@ class BrowserAutomationService:
                 or lease.scope_policy_revision == revision
             ):
                 continue
-            try:
-                (
-                    await self._update_lease(
+            _, ended = (
+                await steps.run(
+                    self._end_lease(
                         lease,
-                        {
-                            "status": BrowserAutomationLeaseStatus.REVOKED,
-                            "revoked_at": utc_now(),
-                            "stop_reason": "Project scope policy revision changed",
-                        },
+                        BrowserAutomationLeaseStatus.REVOKED,
+                        reason,
                         "browser_automation_lease.scope_invalidated",
                         actor_id,
                     )
                 )
-                (
-                    await self._disable_lease_dependents(
-                        lease, "Project scope policy revision changed"
-                    )
-                )
-                count += 1
-            except (
-                ConflictError
-            ):  # diagnostic-expected: a concurrent revocation already won
-                # A concurrent status poll already revoked this lease. The
-                # durable state remains fail-closed, so continue the sweep.
-                continue
+            ) or (None, False)
+            count += int(ended)
+            # Also when a concurrent status poll ended the lease first: its
+            # commands and rules must not outlive it.
+            await steps.run(self._disable_lease_dependents(lease, reason))
+        steps.finish()
         return count
 
     async def add_rule(
@@ -1206,22 +1272,15 @@ class BrowserAutomationService:
     ) -> BrowserAutomationLease:
         if lease.status == BrowserAutomationLeaseStatus.ACTIVE:
             if lease.expires_at <= utc_now() and not await self._still_waiting(lease):
-                try:
-                    updated = await self._update_lease(
-                        lease,
-                        {
-                            "status": BrowserAutomationLeaseStatus.EXPIRED,
-                            "stop_reason": "lease expired",
-                        },
-                        "browser_automation_lease.expired",
-                        "system",
-                    )
-                    (await self._disable_lease_dependents(lease, "lease expired"))
-                    return updated
-                except (
-                    ConflictError
-                ):  # diagnostic-expected: reload the winning expiry update
-                    return await self.store.get(BrowserAutomationLease, lease.id)
+                updated, _ = await self._end_lease(
+                    lease,
+                    BrowserAutomationLeaseStatus.EXPIRED,
+                    "lease expired",
+                    "browser_automation_lease.expired",
+                    "system",
+                )
+                (await self._disable_lease_dependents(lease, "lease expired"))
+                return updated
             try:
                 current_scope = await self._scope(lease.engagement_id)
             except (
@@ -1232,27 +1291,16 @@ class BrowserAutomationService:
                 current_scope is None
                 or current_scope.revision != lease.scope_policy_revision
             ):
-                try:
-                    updated = await self._update_lease(
-                        lease,
-                        {
-                            "status": BrowserAutomationLeaseStatus.REVOKED,
-                            "revoked_at": utc_now(),
-                            "stop_reason": "Project scope policy revision changed",
-                        },
-                        "browser_automation_lease.scope_invalidated",
-                        "system",
-                    )
-                    (
-                        await self._disable_lease_dependents(
-                            lease, "Project scope policy revision changed"
-                        )
-                    )
-                    return updated
-                except (
-                    ConflictError
-                ):  # diagnostic-expected: reload the winning revocation update
-                    return await self.store.get(BrowserAutomationLease, lease.id)
+                reason = "Project scope policy revision changed"
+                updated, _ = await self._end_lease(
+                    lease,
+                    BrowserAutomationLeaseStatus.REVOKED,
+                    reason,
+                    "browser_automation_lease.scope_invalidated",
+                    "system",
+                )
+                (await self._disable_lease_dependents(lease, reason))
+                return updated
         return lease
 
     async def _commands_for_lease(
@@ -1288,53 +1336,50 @@ class BrowserAutomationService:
     async def _disable_lease_dependents(
         self, lease: BrowserAutomationLease, reason: str
     ) -> None:
-        for command in await self._commands_for_lease(
-            lease, statuses=OPEN_COMMAND_STATUSES
-        ):
-            (
-                await self._update_command(
-                    command,
-                    {"status": BrowserCommandStatus.CANCELLED, "error": reason},
-                    "browser_command.cancelled",
-                    "system",
-                )
-            )
-        for rule in await self.store.find_entities(
-            BrowserProxyRule,
-            {"lease_id": lease.id},
-            engagement_id=lease.engagement_id,
-            automation_run_id=lease.run_id,
-            automation_session_id=lease.session_id,
-        ):
-            if rule.enabled:
-                (await self._disable_rule(rule, reason, "system"))
+        steps = _FinishEveryStep()
+        await steps.run(self._cancel_open_commands(lease, reason, "system", steps))
+
+        async def disable_rules() -> None:
+            for rule in await self.store.find_entities(
+                BrowserProxyRule,
+                {"lease_id": lease.id},
+                engagement_id=lease.engagement_id,
+                automation_run_id=lease.run_id,
+                automation_session_id=lease.session_id,
+            ):
+                if rule.enabled:
+                    await steps.run(self._disable_rule(rule, reason, "system"))
+
+        await steps.run(disable_rules())
+        steps.finish()
 
     async def _reconcile_rule(self, rule: BrowserProxyRule) -> BrowserProxyRule:
         if not rule.enabled or rule.expires_at > utc_now():
             return rule
-        try:
-            return await self._disable_rule(rule, "proxy rule expired", "system")
-        except (
-            ConflictError
-        ):  # diagnostic-expected: reload the winning rule-expiry update
-            return await self.store.get(BrowserProxyRule, rule.id)
+        return await self._disable_rule(rule, "proxy rule expired", "system")
 
     async def _disable_rule(
         self, rule: BrowserProxyRule, reason: str, actor_id: str
     ) -> BrowserProxyRule:
-        updated, _ = await self.store.update_with_operation_event(
+        return await revise_latest_with_event(
+            self.store,
             BrowserProxyRule,
             rule.id,
-            {"enabled": False, "disabled_at": utc_now(), "disabled_reason": reason},
-            expected_revision=rule.revision,
-            operation_id=rule.id,
+            lambda latest: (
+                {
+                    "enabled": False,
+                    "disabled_at": utc_now(),
+                    "disabled_reason": reason,
+                }
+                if latest.enabled
+                else None
+            ),
             operation_kind="browser_proxy_rule",
             engagement_id=rule.engagement_id,
             event_type="browser_proxy_rule.disabled",
             event_payload={"rule_id": rule.id, "run_id": rule.run_id, "reason": reason},
             actor_id=actor_id,
         )
-        return updated
 
     async def _update_lease(
         self,

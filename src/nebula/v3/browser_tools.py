@@ -32,7 +32,9 @@ from .domain import (
     BrowserActionKind,
     BrowserCaptureMode,
     BrowserCommandStatus,
+    BrowserCrawlJob,
     BrowserSession,
+    BrowserSiteNode,
     BrowserTrafficExchange,
     Engagement,
     RiskClass,
@@ -503,19 +505,31 @@ class BrowserAutomationBroker(ToolBroker):
                 session = await self.store.get(BrowserSession, lease.session_id)
                 arguments = dict(invocation.arguments)
                 if invocation.tool_name == "target.observe":
-                    workspace = await research.workspace(lease.engagement_id)
+                    # The newest of this session, in the order they were found.
+                    site_nodes = await self.store.find_entities(
+                        BrowserSiteNode,
+                        {"session_id": lease.session_id},
+                        engagement_id=lease.engagement_id,
+                        newest_first=True,
+                        limit=500,
+                    )
+                    crawl_jobs = await self.store.find_entities(
+                        BrowserCrawlJob,
+                        {"session_id": lease.session_id},
+                        engagement_id=lease.engagement_id,
+                        newest_first=True,
+                        limit=100,
+                    )
                     output = {
                         "status": "complete",
                         "site_nodes": [
                             item.model_dump(mode="json")
-                            for item in workspace.site_nodes
-                            if item.session_id == lease.session_id
-                        ][:500],
+                            for item in reversed(site_nodes)
+                        ],
                         "crawl_jobs": [
                             item.model_dump(mode="json")
-                            for item in workspace.crawl_jobs
-                            if item.session_id == lease.session_id
-                        ][:100],
+                            for item in reversed(crawl_jobs)
+                        ],
                     }
                 elif invocation.tool_name == "target.crawl":
                     crawl = await research.create_crawl(

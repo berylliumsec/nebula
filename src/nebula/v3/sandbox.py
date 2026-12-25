@@ -2096,8 +2096,14 @@ class ContainerSandboxRunner(SandboxRunner):
             egress_lease=lease,
         )
 
-    async def cleanup_terminal_containers(self) -> None:
-        """Best-effort removal of terminals orphaned by a prior Core process."""
+    async def cleanup_terminal_containers(
+        self, owned: Callable[[str], bool] | None = None
+    ) -> None:
+        """Best-effort removal of terminals orphaned by a prior Core process.
+
+        ``owned`` says which container names belong to the caller. Without it
+        every Nebula terminal on this runtime is treated as an orphan.
+        """
 
         eligible, eligibility_detail = self.terminal_cleanup_eligibility()
         if not eligible:
@@ -2129,6 +2135,7 @@ class ContainerSandboxRunner(SandboxRunner):
             line.strip()
             for line in stdout.splitlines()
             if re.fullmatch(r"nebula-terminal-[a-z0-9][a-z0-9_.-]{0,53}", line.strip())
+            and (owned is None or owned(line.strip()))
         }
         for name in sorted(names):
             # A context or daemon can change after enumeration. Re-certify the

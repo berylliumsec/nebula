@@ -21,6 +21,7 @@ from collections import Counter
 from datetime import timedelta
 from typing import Any, Literal
 from urllib.parse import parse_qsl, unquote, quote, urlsplit, urlunsplit
+from uuid import NAMESPACE_URL, uuid5
 
 from pydantic import Field
 from sqlalchemy import and_, delete, select
@@ -50,7 +51,8 @@ from .domain import (
     Severity,
     utc_now,
 )
-from .storage import NebulaStore
+from .operation_revisions import revise_latest_with_event
+from .storage import ConflictError, NebulaStore
 from .text_compare import line_diff, similarity
 
 
@@ -414,41 +416,59 @@ class BrowserResearchService:
             engagement_id=session.engagement_id,
             limit=1,
         )
-        existing = matches[0] if matches else None
-        parameters = sorted(
-            set(request.parameter_names)
-            | {
+        parameters = {
+            *request.parameter_names,
+            *(
                 name
                 for name, _ in parse_qsl(
                     urlsplit(normalized).query, keep_blank_values=True
                 )
+            ),
+        }
+
+        def observe(latest: BrowserSiteNode) -> dict[str, Any]:
+            changes: dict[str, Any] = {
+                "parameter_names": sorted({*latest.parameter_names, *parameters})[:256],
+                "last_seen_at": utc_now(),
+                "evidence_ids": list(
+                    dict.fromkeys([*latest.evidence_ids, *request.evidence_ids])
+                )[:100],
+                "metadata": {**latest.metadata, **request.metadata},
             }
-        )[:256]
-        if existing is not None:
-            updated, _ = await self.store.update_with_operation_event(
+            # A request that failed or carried no response says nothing about
+            # what an earlier one found here.
+            if request.status_code is not None:
+                changes["status_code"] = request.status_code
+            if request.content_type is not None:
+                changes["content_type"] = request.content_type
+            if request.exchange_id is not None:
+                changes["last_exchange_id"] = request.exchange_id
+            return changes
+
+        async def observed(node_id: str) -> BrowserSiteNode:
+            # A page requests one URL several times at once.
+            return await revise_latest_with_event(
+                self.store,
                 BrowserSiteNode,
-                existing.id,
-                {
-                    "status_code": request.status_code,
-                    "parameter_names": parameters,
-                    "content_type": request.content_type,
-                    "last_exchange_id": request.exchange_id,
-                    "last_seen_at": utc_now(),
-                    "evidence_ids": list(
-                        dict.fromkeys([*existing.evidence_ids, *request.evidence_ids])
-                    )[:100],
-                    "metadata": {**existing.metadata, **request.metadata},
-                },
-                expected_revision=existing.revision,
-                operation_id=existing.id,
+                node_id,
+                observe,
                 operation_kind="browser_site_node",
-                engagement_id=existing.engagement_id,
+                engagement_id=session.engagement_id,
                 event_type="browser_site_node.observed",
                 event_payload={"url": normalized, "source": request.discovery_source},
                 actor_id=actor_id,
             )
-            return updated
+
+        if matches:
+            return await observed(matches[0].id)
         node = BrowserSiteNode(
+            # One location has one id, so simultaneous first requests meet.
+            id=str(
+                uuid5(
+                    NAMESPACE_URL,
+                    f"nebula:site-node:{session.id}:{request.method}:{normalized}",
+                )
+            ),
             engagement_id=session.engagement_id,
             session_id=session.id,
             identity_id=session.identity_id,
@@ -457,7 +477,7 @@ class BrowserResearchService:
             kind=request.kind,
             discovery_source=request.discovery_source,
             status_code=request.status_code,
-            parameter_names=parameters,
+            parameter_names=sorted(parameters)[:256],
             content_type=request.content_type,
             scope_policy_id=scope.id,
             scope_policy_revision=scope.revision,
@@ -465,7 +485,12 @@ class BrowserResearchService:
             evidence_ids=request.evidence_ids,
             metadata=request.metadata,
         )
-        return await self._create(node, "browser_site_node.created", actor_id)
+        try:
+            return await self._create(node, "browser_site_node.created", actor_id)
+        except (
+            ConflictError
+        ):  # diagnostic-expected: another request for this URL created it first
+            return await observed(node.id)
 
     async def record_exchange(
         self, exchange: BrowserTrafficExchange, actor_id: str
@@ -498,7 +523,8 @@ class BrowserResearchService:
                 kind=kind,
                 discovery_source="proxy",
                 status_code=exchange.status_code,
-                content_type=content_type,
+                # The exchange keeps the whole header; the map only labels it.
+                content_type=content_type[:500] if content_type else None,
                 exchange_id=exchange.id,
             ),
             actor_id,

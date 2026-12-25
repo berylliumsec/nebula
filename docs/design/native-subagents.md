@@ -122,7 +122,7 @@ Static mockups; names, steps and token counts are illustrative.
   and "never" (full auto-approval) apply to subagents exactly as to the parent.
   Pending child approvals stay on the child turn and are surfaced through the
   list API (`status: "waiting_approval"` with the exact command and rationale);
-  approving and resuming the child turn continues it. A blocked child belongs
+  deciding it continues the child turn. A blocked child belongs
   to its supervising response; once none runs (it blocks while the parent is
   idle, or the parent's response ends without acting), it is stopped and its
   report names the approval it was waiting for.

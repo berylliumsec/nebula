@@ -382,7 +382,11 @@ class ReportRenderService:
                     "render_failed",
                     "The PDF helper stopped before finishing the report"
                     + (f" (exit {code})" if code else "")
-                    + (f": {stderr.decode(errors='replace').strip()[-400:]}" if stderr else ""),
+                    + (
+                        f": {stderr.decode(errors='replace').strip()[-400:]}"
+                        if stderr
+                        else ""
+                    ),
                 )
             result = decode_reply(stdout)
             outcome = "completed"
@@ -1045,7 +1049,9 @@ def render_pdf_snapshot(
 
 
 def _fact_table(rows: list[list[Any]]) -> Table:
-    table = Table(rows, colWidths=[1.35 * inch, None], hAlign="LEFT")
+    # A value longer than a page, such as many affected assets, continues on the
+    # next one; without this the whole report fails to build.
+    table = Table(rows, colWidths=[1.35 * inch, None], hAlign="LEFT", splitInRow=1)
     table.setStyle(
         TableStyle(
             [
