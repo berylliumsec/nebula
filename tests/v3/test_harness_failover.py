@@ -51,6 +51,7 @@ from nebula.v3.harnesses import (
     HarnessConnection,
     HarnessEvent,
     HarnessRuntimeService,
+    HarnessStateError,
     HarnessTurnFailedError,
     _claude_turn_failure,
     _harness_goal_retryable_failure,
@@ -783,5 +784,46 @@ async def test_handoff_survives_a_turn_that_never_connected(
         first, second = [turn[1] for turn in adapter.turns[delivered:]]
         assert first.count("user: The staging host is blue-7.") == 1
         assert "Nebula conversation handoff" not in second
+    finally:
+        await env.close()
+
+
+@pytest.mark.anyio
+async def test_retry_restarts_a_failed_butler_turn_but_not_its_own_checks(tmp_path):
+    env = await _env(tmp_path)
+    try:
+        env.adapters[HarnessKind.CLAUDE_AGENT_SDK].failures.append(
+            HarnessTurnFailedError(
+                "API Error: 500", reason_code="dependency_unavailable"
+            )
+        )
+        chat, _owner, turn = await env.runtime.prepare_chat(
+            engagement_id="project",
+            profile_id="claude",
+            model=CLAUDE_MODEL,
+            prompt="Status?",
+            chat_session_id=None,
+            harness_session_id=None,
+            mcp_server_ids=[],
+            control_assistant=True,
+        )
+        await env.runtime.start_chat_turn(turn.id)
+        await env.settled()
+        again = await env.runtime.retry_turn(turn.id)
+        await env.settled()
+        again = await env.store.get(HarnessTurn, again.id)
+        assert again.status.value == "complete"
+        assert again.chat_session_id == chat.id
+        assert again.metadata["retry_of_turn_id"] == turn.id
+
+        failed = await env.store.get(HarnessTurn, turn.id)
+        await env.store.update(
+            HarnessTurn,
+            failed.id,
+            {"metadata": {**failed.metadata, "butler_recovery_case_id": "case"}},
+            expected_revision=failed.revision,
+        )
+        with pytest.raises(HarnessStateError, match="own checks"):
+            await env.runtime.retry_turn(failed.id)
     finally:
         await env.close()

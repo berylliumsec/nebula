@@ -994,3 +994,71 @@ async def test_command_nebula_answers_itself_keeps_the_handoff(tmp_path: Path) -
     first, second = chat.adapter.opened[1].prompts
     assert "user: Which host?" in first
     assert "Nebula conversation handoff" not in second
+
+
+def _call(number: int, *, parent: str | None = None) -> list[dict[str, Any]]:
+    """One model call: two content frames repeat its counts, then the final output."""
+
+    counts = {"input_tokens": 10, "cache_read_input_tokens": 1_000, "output_tokens": 1}
+    frames = []
+    for block in ("a", "b"):
+        frame = assistant(
+            [{"type": "text", "text": f"{number}{block}"}],
+            parent=parent,
+            message_id=f"{parent or 'main'}-{number}",
+        )
+        frame["message"]["usage"] = counts
+        frames.append(frame)
+    if parent is not None:
+        return frames
+    return [
+        message_start(f"main-{number}"),
+        *frames,
+        _stream_event({"type": "message_delta", "usage": {"output_tokens": 90}}),
+    ]
+
+
+CALLS = [*_call(1), *_call(2), *_call(1, parent="agent"), *_call(3)]
+
+
+@pytest.mark.parametrize("ending", ["result", "zeroed", "exit", "stop"])
+async def test_unfinished_claude_turn_counts_every_model_call_once(
+    tmp_path: Path, ending: str
+) -> None:
+    totals = {
+        "input_tokens": 30,
+        "cache_read_input_tokens": 3_000,
+        "output_tokens": 270,
+    }
+    last: list[Any] = {
+        "result": [result("error_max_turns", is_error=True, text=None, usage=totals)],
+        "zeroed": [
+            result("error_during_execution", is_error=True, text=None, usage={})
+        ],
+        "exit": [assistant([{"type": "text", "text": "x"}]), ("EXIT", 1)],
+        "stop": [WAIT],
+    }[ending]
+    # An unfinished call's output is known only from its last stream event, so
+    # a turn cut off without a result ends on a call that has reported it.
+    calls = CALLS if ending in {"result", "zeroed"} else [*CALLS, *_call(3)[1:3]]
+    cli = ScriptedCli([[*calls, *last]])
+    chat = await Chat.create(tmp_path, lambda: cli)
+    _owner, turn = await chat.prepare("scan")
+    task = await chat.service.start_chat_turn(turn.id)
+    if ending == "stop":
+
+        async def all_counted() -> bool:
+            events = (await chat.service.activity_events(turn.id)).events
+            return any(
+                event.usage and event.usage.output_tokens == 270 for event in events
+            )
+
+        await _until(all_counted)
+        await chat.service.cancel_turn(turn.id, reason="Operator stop")
+    await asyncio.wait({task}, timeout=TURN_DEADLINE_SECONDS)
+    usage = (await chat.store.get(HarnessTurn, turn.id)).usage
+    assert (usage.input_tokens, usage.output_tokens, usage.total_tokens) == (
+        3_030,
+        270,
+        3_300,
+    )

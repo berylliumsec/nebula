@@ -6042,6 +6042,9 @@ class ClaudeAgentSdkConnection(HarnessConnection):
         reasoning_items: set[str] = set()
         usage = ChatTokenUsage()
         detailed_usage = HarnessDetailedUsage()
+        # Usage of each model call since the last result, by message id. A call
+        # arrives as one frame per content block, each repeating its counts.
+        call_usage: dict[str, dict[str, int]] = {}
         checkpoint_id: str | None = None
         prompt_acknowledged = False
         # Answers of earlier CLI turns this Nebula turn followed for guidance.
@@ -6053,6 +6056,16 @@ class ClaudeAgentSdkConnection(HarnessConnection):
         session_cost: float | None = None
         guidance_deadline: float | None = None
         loop = asyncio.get_running_loop()
+
+        def calls_so_far() -> HarnessDetailedUsage:
+            """The turn's usage while no result has totalled its model calls."""
+
+            running = _claude_calls_usage(call_usage)
+            if earlier_usage is None:
+                return running
+            return _claude_combined_usage(earlier_usage, running).model_copy(
+                update={"cost_usd": earlier_usage.cost_usd}
+            )
 
         def close_narration() -> list[HarnessEvent]:
             nonlocal commentary_sequence
@@ -6102,6 +6115,16 @@ class ClaudeAgentSdkConnection(HarnessConnection):
                     event_type = str(event.get("type") or "")
                     index = int(event.get("index") or 0)
                     parent = getattr(message, "parent_tool_use_id", None) or None
+                    if (
+                        event_type == "message_delta"
+                        and parent is None
+                        and isinstance(event.get("usage"), dict)
+                    ):
+                        # The only place a call's final output count is given;
+                        # its content frames repeat a placeholder.
+                        _claude_count_call(
+                            call_usage, stream_message_ids.get(None), event["usage"]
+                        )
                     if event_type == "message_start":
                         stream_messages += 1
                         started = event.get("message")
@@ -6508,9 +6531,17 @@ class ClaudeAgentSdkConnection(HarnessConnection):
                                 payload={"block_type": block_name},
                             )
                     raw_message_usage = getattr(message, "usage", None)
-                    if isinstance(raw_message_usage, dict):
-                        message_detail = _claude_detailed_usage(raw_message_usage)
-                        if message_detail.total_tokens >= detailed_usage.total_tokens:
+                    # A subagent's calls are not in the result's usage, so they
+                    # are not part of an unfinished turn's either.
+                    if isinstance(raw_message_usage, dict) and parent is None:
+                        _claude_count_call(
+                            call_usage,
+                            getattr(message, "message_id", None)
+                            or stream_message_ids.get(None),
+                            raw_message_usage,
+                        )
+                        message_detail = calls_so_far()
+                        if message_detail.total_tokens > detailed_usage.total_tokens:
                             detailed_usage = message_detail
                             usage = message_detail.basic()
                             yield HarnessEvent(
@@ -6552,6 +6583,23 @@ class ClaudeAgentSdkConnection(HarnessConnection):
                         cost_usd=turn_cost,
                         model_usage=self._model_usage_growth,
                     )
+                    is_error = bool(getattr(message, "is_error", False))
+                    counted = _claude_calls_usage(call_usage)
+                    call_usage.clear()
+                    if is_error and counted.total_tokens > detailed_usage.total_tokens:
+                        # The result of a crashed session may carry zeroed totals.
+                        detailed_usage = counted.model_copy(
+                            update={
+                                name: getattr(detailed_usage, name)
+                                for name in (
+                                    "cost_usd",
+                                    "duration_ms",
+                                    "duration_api_ms",
+                                    "num_turns",
+                                    "model_usage",
+                                )
+                            }
+                        )
                     if earlier_usage is not None:
                         detailed_usage = _claude_combined_usage(
                             earlier_usage, detailed_usage
@@ -6560,7 +6608,6 @@ class ClaudeAgentSdkConnection(HarnessConnection):
                     denials = getattr(message, "permission_denials", None)
                     errors = getattr(message, "errors", None)
                     deferred = getattr(message, "deferred_tool_use", None)
-                    is_error = bool(getattr(message, "is_error", False))
                     if denials or errors or is_error:
                         yield HarnessEvent(
                             type="notice",
@@ -6592,6 +6639,12 @@ class ClaudeAgentSdkConnection(HarnessConnection):
                             ),
                         )
                     if is_error:
+                        yield HarnessEvent(
+                            type="usage",
+                            vendor=HarnessKind.CLAUDE_AGENT_SDK,
+                            usage=usage,
+                            detailed_usage=detailed_usage,
+                        )
                         raise _claude_turn_failure(message)
                     # Claude Code puts only the final assistant text here.
                     raw_result = getattr(message, "result", None)
@@ -7357,6 +7410,35 @@ def _claude_detailed_usage(
             else None
         ),
         model_usage=_bounded(model_usage or {}, limit=MAX_TOOL_RESULT_TEXT),
+    )
+
+
+_CLAUDE_TOKEN_COUNTS = (
+    "input_tokens",
+    "output_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+)
+
+
+def _claude_count_call(
+    calls: dict[str, dict[str, int]], message_id: str | None, usage: dict[str, Any]
+) -> None:
+    """Record one model call's counts; its repeated frames only raise them."""
+
+    call = calls.setdefault(message_id or "", {})
+    for name in _CLAUDE_TOKEN_COUNTS:
+        value = usage.get(name)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            call[name] = max(call.get(name, 0), int(value))
+
+
+def _claude_calls_usage(calls: Mapping[str, dict[str, int]]) -> HarnessDetailedUsage:
+    return _claude_detailed_usage(
+        {
+            name: sum(call.get(name, 0) for call in calls.values())
+            for name in _CLAUDE_TOKEN_COUNTS
+        }
     )
 
 
@@ -10813,7 +10895,7 @@ class HarnessRuntimeService:
             )
         )
         # The updated turn carries the stop reason to the owning chat turn.
-        (await self._interrupt_owner(interrupted_turn))
+        (await self._interrupt_and_charge_owner(interrupted_turn))
         if turn.chat_session_id and turn.chat_turn_id:
             chat_turn = await self.store.get(ChatTurn, turn.chat_turn_id)
             if chat_turn.goal_id:
@@ -12898,6 +12980,8 @@ class HarnessRuntimeService:
             if chat_session_id
             else None
         )
+        from .environments import enabled_ssh_ids, resolve_ssh_environments
+
         saved_tools = (
             saved_chat.metadata.get("core_tool_selection", {}) if saved_chat else {}
         )
@@ -12905,8 +12989,17 @@ class HarnessRuntimeService:
             allowed_tool_names = saved_tools["allowed_tool_names"]
         if not allow_mcp_catalog or saved_tools.get("allow_mcp_catalog") is False:
             allow_mcp_catalog = False
-        if ssh_environment_ids is None and "ssh_environment_ids" in saved_tools:
-            ssh_environment_ids = saved_tools["ssh_environment_ids"]
+        # None means every enabled host, resolved anew for each turn.
+        ssh_selection = ssh_environment_ids
+        if ssh_environment_ids is None:
+            ssh_selection = saved_tools.get("ssh_environment_ids")
+            if ssh_selection is not None:
+                # A saved list only limits the chat: hosts disabled or removed
+                # since are left out rather than refusing the message. Core
+                # once saved the resolved hosts of an unlimited chat the same
+                # way; such a list cannot be told from a choice, so it stays a
+                # limit and never gains a host the operator may have excluded.
+                ssh_environment_ids = await enabled_ssh_ids(self.store, ssh_selection)
         if skill_selections is None:
             skill_selections = saved_tools.get("skill_selections")
         from .native_hooks import discover_native_hooks, snapshot_native_hook
@@ -12918,7 +13011,6 @@ class HarnessRuntimeService:
         )
         from .mcp import catalog_mcp_profiles
         from .tool_catalog import on_demand_enabled
-        from .environments import resolve_ssh_environments
 
         workspace = await resolve_workspace(self.workspace_resolver, engagement_id)
         # Claude starts without project settings, so it never reads AGENTS.md
@@ -13869,6 +13961,7 @@ class HarnessRuntimeService:
                     if item.id not in session.mcp_server_ids
                 ],
                 "ssh_environment_ids": [item.id for item in ssh_hosts],
+                "ssh_environment_selection": ssh_selection,
                 "ssh_environment_snapshot": [
                     item.model_dump(mode="json") for item in ssh_hosts
                 ],
@@ -14090,7 +14183,7 @@ class HarnessRuntimeService:
             "core_tool_selection": {
                 "allowed_tool_names": allowed_tool_names,
                 "allow_mcp_catalog": allow_mcp_catalog,
-                "ssh_environment_ids": [item.id for item in ssh_hosts],
+                "ssh_environment_ids": ssh_selection,
                 "skill_selections": skill_selections or [],
             },
         }
@@ -17135,6 +17228,7 @@ class HarnessRuntimeService:
         profile = await self.store.get(HarnessProfile, session.harness_profile_id)
         if original.origin == HarnessTurnOrigin.CHAT:
             from .chat_assistant_config import chat_assistant_config
+            from .environments import enabled_ssh_ids
 
             chat = await self.store.get(ChatSession, original.chat_session_id or "")
             # A retry is the chat's next turn: it runs on the chat's CURRENT
@@ -17159,6 +17253,24 @@ class HarnessRuntimeService:
             original_chat_turn = await self.store.get(
                 ChatTurn, original.chat_turn_id or ""
             )
+            if original.metadata.get("butler_recovery_case_id"):
+                raise HarnessStateError(
+                    "Butler's own checks run again by themselves; this turn "
+                    "cannot be retried"
+                )
+            original_request = original_chat_turn.request_snapshot
+            ssh_selection = original_request.get(
+                "ssh_environment_selection",
+                original_request.get("ssh_environment_ids", []),
+            )
+            saved_selection = (chat.metadata.get("core_tool_selection") or {}).get(
+                "ssh_environment_ids"
+            )
+            if ssh_selection == saved_selection:
+                # The chat's own selection still applies, unlimited or not.
+                ssh_selection = None
+            elif ssh_selection is not None:
+                ssh_selection = await enabled_ssh_ids(self.store, ssh_selection)
             blocked_plan = await self.plans.for_turn(original_chat_turn.id)
             retry_profile_id = chat.harness_profile_id
             retry_model = chat.model
@@ -17231,9 +17343,8 @@ class HarnessRuntimeService:
                 allow_mcp_catalog=original_chat_turn.request_snapshot.get(
                     "allow_mcp_catalog", True
                 ),
-                ssh_environment_ids=original_chat_turn.request_snapshot.get(
-                    "ssh_environment_ids", []
-                ),
+                ssh_environment_ids=ssh_selection,
+                control_assistant=chat.metadata.get("control_assistant") is True,
                 planning_enabled=True if blocked_plan is not None else None,
             )
             replacement = await self.store.update(
@@ -24304,7 +24415,7 @@ class HarnessRuntimeService:
             return False
         if harness_turn.chat_turn_id != chat_turn.id:
             return False
-        (await self._interrupt_owner(harness_turn))
+        (await self._interrupt_and_charge_owner(harness_turn))
         if chat_turn.goal_id and harness_turn.chat_session_id:
             (
                 await self._continue_goal_after_stop(
@@ -24341,6 +24452,63 @@ class HarnessRuntimeService:
             metadata={"entity_id": chat_turn.id, "kind": "chat-turn"},
         )
         return True
+
+    async def _interrupt_and_charge_owner(self, turn: HarnessTurn) -> None:
+        """Interrupt the owner of a turn whose producer died, and charge its usage.
+
+        The producer normally charges the chat turn and goal as it ends
+        (_account_terminal_chat_usage). Recovery does it here in the write that
+        ends the chat turn, so a second recovery finds nothing left to charge.
+        The goal's status and claim stay with _continue_goal_after_stop.
+        """
+
+        async def charge() -> None:
+            owner = await self.store.get(ChatTurn, turn.chat_turn_id or "")
+            if owner.status in _ENDED_CHAT_TURN_STATUSES or owner.request_snapshot.get(
+                "harness_usage_accounted"
+            ):
+                return
+            usage = turn.usage
+            async with self.store.transaction() as transaction:
+                await transaction.update(
+                    ChatTurn,
+                    owner.id,
+                    {
+                        "status": ChatTurnStatus.INTERRUPTED,
+                        "error": turn.error,
+                        "usage": usage,
+                        "request_snapshot": {
+                            **owner.request_snapshot,
+                            "harness_usage_accounted": True,
+                            "harness_usage_reported": usage.total_tokens > 0,
+                        },
+                    },
+                    expected_revision=owner.revision,
+                )
+                if owner.goal_id and usage.total_tokens:
+                    try:
+                        goal = await self.store.get(ChatGoal, owner.goal_id)
+                    except NotFoundError:  # diagnostic-expected: the goal was removed; only the chat turn is charged
+                        return
+                    await transaction.update(
+                        ChatGoal,
+                        goal.id,
+                        {
+                            "usage": ChatTokenUsage(
+                                input_tokens=goal.usage.input_tokens
+                                + usage.input_tokens,
+                                output_tokens=goal.usage.output_tokens
+                                + usage.output_tokens,
+                                total_tokens=goal.usage.total_tokens
+                                + usage.total_tokens,
+                            )
+                        },
+                        expected_revision=goal.revision,
+                    )
+
+        if turn.origin == HarnessTurnOrigin.CHAT and turn.chat_turn_id:
+            (await self._retry_stale_write(charge))
+        (await self._interrupt_owner(turn))
 
     async def _interrupt_owner(self, turn: HarnessTurn) -> None:
         if turn.origin == HarnessTurnOrigin.CHAT and turn.chat_turn_id:
