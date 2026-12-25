@@ -1239,7 +1239,7 @@ def goal_precondition_refusal(response: Any) -> Exception | None:
         return None
 
     class GoalPreconditionRefused(GuidedToolError, ValueError):
-        pass
+        core_status_code = 409
 
     return GoalPreconditionRefused(
         f"Core rejected the work action (409): {detail}",
@@ -1266,7 +1266,7 @@ def goal_revision_changed(expected: Any, current: int, verb: str) -> Exception:
     from .tools import GuidedToolError
 
     class GoalRevisionChanged(GuidedToolError, ValueError):
-        pass
+        core_status_code = 409
 
     shown = expected if type(expected) is int else "none"
     return GoalRevisionChanged(
@@ -3108,7 +3108,7 @@ class ControlAssistantWork:
         """
 
         session = await self._chat(project_id, arguments.get("session_id"))
-        await self.goals.get(session.id)
+        goal = await self.goals.get(session.id)
         body = GoalNoteCreate.model_validate(
             {
                 "text": arguments.get("text"),
@@ -3122,7 +3122,14 @@ class ControlAssistantWork:
 
         # Core's API refuses this before saving, but its reason would reach
         # Butler only as "could not complete"; refuse here with it instead.
-        refused = gating_refusal(body.text, "butler", body.release_condition)
+        # A recorded review verdict is not a gate (see ChatGoalService.add_note).
+        from .butler_independent_review import is_recorded_verdict
+
+        refused = (
+            None
+            if purpose == "independent_review" and is_recorded_verdict(goal, body.text)
+            else gating_refusal(body.text, "butler", body.release_condition)
+        )
         if refused is not None:
             raise refused
         result = await self._request(
@@ -4928,13 +4935,18 @@ class ControlAssistantWork:
             refused = goal_precondition_refusal(response)
             if refused is not None:
                 raise refused
+
+            class WorkActionFailure(ValueError):
+                # Core's own caller reads this; the text stays as it was.
+                core_status_code = response.status_code
+
             if response.headers.get("X-Nebula-Model-Safe") == "1":
-                raise ValueError(
+                raise WorkActionFailure(
                     f"Core rejected the work action ({response.status_code}): "
                     f"{_error_detail(response, '')[:500]}"
                 )
 
-            class OpaqueWorkActionFailure(ValueError):
+            class OpaqueWorkActionFailure(WorkActionFailure):
                 _nebula_opaque = True
 
             raise OpaqueWorkActionFailure(

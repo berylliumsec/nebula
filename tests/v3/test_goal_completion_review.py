@@ -23,6 +23,7 @@ from nebula.v3.chat_goals import (
     GoalUpdate,
     GoalWrite,
     goals_router,
+    saved_goal_dispatch,
 )
 from nebula.v3.control_assistant_work import (
     CREATE_GOAL_SCHEMA,
@@ -410,3 +411,63 @@ async def test_review_choice_is_saved_on_update_and_kept_when_omitted(tmp_path):
         START_GOAL_CONVERSATION_SCHEMA,
     ):
         assert schema["properties"]["completion_requires_review"]["type"] == "boolean"
+
+
+@pytest.mark.parametrize("provider", [True, False])
+async def test_resume_reason_reaches_the_agent_once(tmp_path, provider):
+    """An operator's denial resumed the goal without telling it so."""
+
+    store, goals = await setup_goal(tmp_path)
+    draft = await goals.create(
+        "session", GoalCreate(objective="Patch it", completion_criteria=["Done"])
+    )
+    running = await goals.write(
+        "session", GoalWrite(expected_revision=draft.revision, action="start")
+    )
+    blocked = await goals.write(
+        "session",
+        GoalWrite(expected_revision=running.revision, action="block", reason="Asked"),
+    )
+    told: list[str] = []
+
+    async def dispatcher(session_id: str, instruction: str) -> str | None:
+        told.append(instruction)
+        return None
+
+    def schedule(goal) -> None:
+        dispatch = saved_goal_dispatch(goal)
+        assert dispatch is not None
+        told.append(dispatch[1])
+
+    app = FastAPI()
+    app.include_router(
+        goals_router(
+            store,
+            goal_dispatcher=dispatcher,
+            schedule_provider_goal=schedule if provider else None,
+        )
+    )
+    async with TestClient(app) as client:
+        response = await client.post(
+            "/chat/sessions/session/goal/actions",
+            json={
+                "expected_revision": blocked.revision,
+                "action": "resume",
+                "reason": "Operator denied: do not make that change.",
+            },
+        )
+        assert response.status_code == 200, response.text
+    resumed = await goals.get("session")
+    saved = saved_goal_dispatch(resumed)
+    assert saved is not None and told == [saved[1]]
+    assert "Operator denied: do not make that change." in told[0]
+    assert told[0].endswith(DEFAULT_GOAL_RESUME_INSTRUCTION)
+    assert resumed.resume_instruction == DEFAULT_GOAL_RESUME_INSTRUCTION
+    # A later resume without a reason does not repeat it.
+    paused = await goals.write(
+        "session", GoalWrite(expected_revision=resumed.revision, action="pause")
+    )
+    again = await goals.write(
+        "session", GoalWrite(expected_revision=paused.revision, action="resume")
+    )
+    assert saved_goal_dispatch(again)[1] == DEFAULT_GOAL_RESUME_INSTRUCTION

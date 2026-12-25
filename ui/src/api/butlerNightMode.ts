@@ -32,8 +32,23 @@ export function saveButlerNightMode(api: ApiClient, draft: ButlerNightModeDraft,
   });
 }
 
-/** Go to sleep until the next wake time, or wake up now. */
-export async function setButlerAsleep(api: ApiClient, state: "asleep" | "awake"): Promise<ButlerNightMode> {
+export function nightModeDraft(value: ButlerNightMode): ButlerNightModeDraft {
+  const {schedule_enabled, start, end, timezone, hold_alerts, instructions} = value;
+  // Nothing saved yet: use this device's clock, not Core's UTC default.
+  return {schedule_enabled, start, end, timezone: value.revision === 0 ? deviceTimeZone() : timezone, hold_alerts, instructions};
+}
+
+/**
+ * Go to sleep until the next wake time, or wake up now. Before the first save
+ * Core has only a UTC default, so sleeping first saves `draft` (or the defaults
+ * in this device's time zone).
+ */
+export async function setButlerAsleep(api: ApiClient, state: "asleep" | "awake", current: ButlerNightMode, draft?: ButlerNightModeDraft): Promise<ButlerNightMode> {
+  if (state === "asleep" && current.revision === 0) {
+    // This view may be older than a save made elsewhere.
+    const latest = await getButlerNightMode(api);
+    if (latest.revision === 0) await saveButlerNightMode(api, draft ?? nightModeDraft(latest), 0);
+  }
   const result = await api.request<ButlerNightMode>("butler/night-mode/toggle", {
     method: "POST", body: JSON.stringify({state}),
   });

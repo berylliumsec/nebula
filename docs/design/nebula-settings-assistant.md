@@ -857,7 +857,10 @@ leave operator-only decisions pending and collect questions for one morning
 summary, plus the operator's optional night instructions. The operator sets a
 nightly window (start, end, IANA time zone), or uses Go to sleep now (asleep
 until the next end time) and I'm awake (inside the window, awake until it
-ends); the moon button in Butler mode's header does the same in one tap. With
+ends); the moon button in Butler mode's header does the same in one tap.
+Saving a new end time or time zone also moves a manual sleep or wake that is
+still running; a new end that has already passed ends it. The first sleep from
+either place saves this device's time zone. With
 "Hold iPhone alerts until morning" the push dispatcher sends nothing while
 asleep; incidents still open at wake time alert then. Butler and the settings
 assistant discover `butler-night-mode`, read `GET /api/v1/butler/night-mode`,

@@ -1067,3 +1067,80 @@ async def test_board_done_through_the_api_closes_the_request_at_once(tmp_path):
         for event in await store.list_operation_events(project.id)
         if event.event_type == OPERATOR_DONE_EVENT
     ] == [OPERATOR_DONE_EVENT]
+
+
+@pytest.mark.parametrize("over_http", [False, True])
+async def test_done_during_a_hold_resumes_the_goal_after_release(tmp_path, over_http):
+    from nebula.v3.domain import ProjectHold
+    from nebula.v3.operator_action_requests import finish_operator_check_in
+
+    store = NebulaStore(tmp_path / "core.db")
+    project, profile = await _project(store)
+    work: Any = FakeWork(store)
+    if over_http:
+        # Butler's real gateway: Core's conflict reaches it as an HTTP 409.
+        from types import SimpleNamespace
+
+        from nebula.v3.api import create_app
+        from nebula.v3.control_assistant_work import ControlAssistantWork
+
+        async def nothing(*_args):
+            return None
+
+        async def chat(_project_id, session_id):
+            return await store.get(ChatSession, session_id)
+
+        async def detail(*_args):
+            return {}
+
+        gateway = ControlAssistantWork.__new__(ControlAssistantWork)
+        gateway.store, gateway.goals = store, ChatGoalService(store)
+        gateway.app, gateway.token = create_app(store, auth_token="t"), "t"
+        gateway._chat, gateway.goal_detail = chat, detail
+        gateway.chat = SimpleNamespace(pending_turn=nothing)
+    goals = []
+    for index in range(2):
+        goal = await _goal(store, project, profile)
+        created = await create_request(
+            store,
+            _arguments(
+                project.id,
+                device_or_host=f"lab-{index}",
+                goal_session_id=goal.session_id,
+                block_goal=True,
+            ),
+            evaluator=FixedEvaluator(False),
+            work=work,
+        )
+        goals.append((goal, created["request"]["id"]))
+    if over_http:
+        work = gateway
+    hold = await store.create(
+        ProjectHold(engagement_id=project.id, status="held", reason="deploy")
+    )
+    for _goal_row, request_id in goals:
+        await WorkService(store).check_in(
+            project.id,
+            request_id,
+            WorkCheckIn(summary="Operator marked this request done.", status="done"),
+            actor_kind="operator",
+            actor_id="operator",
+        )
+        closed = await finish_operator_check_in(
+            store, project.id, request_id, work=work, notifier=None
+        )
+        assert closed is not None and closed["resume"] == "resume_pending"
+        record = parse_record((await store.get(WorkItem, request_id)).description)
+        assert record is not None and record.resumed_at is None
+    await store.update(
+        ProjectHold, hold.id, {"status": "released"}, expected_revision=hold.revision
+    )
+    # A goal that ended meanwhile gets a final outcome, not endless retries.
+    ended = await store.get(ChatGoal, goals[1][0].id)
+    await ChatGoalService(store).write(
+        ended.session_id, GoalWrite(expected_revision=ended.revision, action="cancel")
+    )
+    swept = await sweep_operator_actions(store, work, notifier=None)
+    assert swept["counts"] == {"resume:resumed": 1, "resume:goal_cancelled": 1}
+    assert (await store.get(ChatGoal, goals[0][0].id)).status == ChatGoalStatus.RUNNING
+    assert (await sweep_operator_actions(store, work, notifier=None))["counts"] == {}

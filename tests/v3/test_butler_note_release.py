@@ -419,3 +419,55 @@ async def test_work_add_goal_note_refuses_a_gating_note_with_the_reason(tmp_path
     assert "release_condition" in refused.value.problem
     assert getattr(refused.value, "_nebula_before_execution", False) is True
     assert sent == []
+
+
+async def test_a_review_verdict_with_gating_words_reaches_the_goal(tmp_path):
+    from nebula.v3.butler_independent_review import ButlerIndependentReview
+    from nebula.v3.control_assistant_work import (
+        ADD_GOAL_NOTE_SCHEMA,
+        ControlAssistantWork,
+    )
+    from nebula.v3.tools import GuidedToolError
+
+    store = NebulaStore(tmp_path / "goals.db")
+    _project, _profile, session, goal = await _setup(store)
+    goals = ChatGoalService(store)
+    work = ControlAssistantWork.__new__(ControlAssistantWork)
+    work.goals = goals
+
+    async def _chat(project_id, session_id):
+        return session
+
+    async def _request(method, path, body):
+        result = await goals.add_note(session.id, GoalNoteCreate.model_validate(body))
+        return result.model_dump(mode="json")
+
+    async def goal_detail(*_args):
+        return {}
+
+    work._chat, work._request, work.goal_detail = _chat, _request, goal_detail
+    review = ButlerIndependentReview(store, work, "p1")
+    record = {
+        "id": "review-1",
+        "verdict": "NOT_READY",
+        "summary": "The control is missing.",
+        "must_do": ["Test the old build. Do not run it on the new one."],
+        "residuals": [],
+        "reviewer_model": "reviewer",
+    }
+    assert is_gating_text(record["must_do"][0])
+    recorded = await review._record(goal, record)
+    applied = await review._apply(session.id, recorded, record, "feed")
+    assert applied["note_added"] is True
+    saved = await goals.get(session.id)
+    assert record["must_do"][0] in goal_guidance_text(saved)
+
+    # Naming the purpose does not dodge the gate, through Butler's tool or
+    # with a request to the goal API: only the recorded verdict passes.
+    assert "purpose" not in ADD_GOAL_NOTE_SCHEMA["properties"]
+    dodge = {"text": GATE, "purpose": "independent_review"}
+    with pytest.raises(GuidedToolError):
+        await work.add_goal_note("p1", {"session_id": session.id, **dodge})
+    with pytest.raises(NoteReleaseError):
+        await goals.add_note(session.id, GoalNoteCreate(author="butler", **dodge))
+    assert (await goals.get(session.id)).supervisor_notes == saved.supervisor_notes
