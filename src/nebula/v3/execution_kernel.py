@@ -206,7 +206,6 @@ from .api_crud import (
     _invalidate_harness_home_verification as _invalidate_harness_home_verification,
     _invalidate_provider_verification as _invalidate_provider_verification,
     _observation_dependencies as _observation_dependencies,
-    _provider_contract_fingerprint as _provider_contract_fingerprint,
     _public_entity as _public_entity,
     _register_crud_routes as _register_crud_routes,
     _resolve_engagement_workspace_path as _resolve_engagement_workspace_path,

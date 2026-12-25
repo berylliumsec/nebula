@@ -865,3 +865,17 @@ async def test_discovery_resolves_hosts_off_the_event_loop(service, monkeypatch)
     assert gpulab.resolve_error == "synthetic resolve failure"
     # A setting saved while the hosts resolved is in the answer.
     assert labmac.environment.enabled and gpulab.environment.enabled
+
+
+def test_discover_ignores_a_comment_after_the_host_names(tmp_path):
+    config = write_config(
+        tmp_path,
+        """
+Host box # bob's lab machine
+    HostName 192.0.2.10
+Host lab build#2
+    HostName 192.0.2.20
+""",
+    )
+    hosts = discover_hosts(config).hosts
+    assert [host.aliases for host in hosts] == [("box",), ("lab", "build#2")]

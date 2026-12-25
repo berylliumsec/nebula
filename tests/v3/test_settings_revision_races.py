@@ -44,7 +44,7 @@ from nebula.v3.provider_settings import (
 )
 from nebula.v3.providers import ProviderHealth
 from nebula.v3.settings_assistant_tools import set_default_model
-from nebula.v3.storage import NebulaStore
+from nebula.v3.storage import ConflictError, NebulaStore
 from tests.v3.revision_window import before_update
 from tests.v3.test_butler_oversight import _start
 from tests.v3.test_harness_provider_subagents import _prepare, _setup
@@ -348,3 +348,53 @@ async def test_investigation_heartbeat_survives_oversight_replay_on_postgresql(
         assert state.lease_owner == worker.worker_id
     finally:
         await store.database.dispose()
+
+
+async def test_capability_check_is_saved_beside_a_provider_catalog(tmp_path):
+    store = NebulaStore(tmp_path / "check.db")
+    fresh = await _profile(store)
+    health = ProviderHealth(
+        provider_id=fresh.id,
+        healthy=True,
+        models=["model-a"],
+        model_descriptors=[
+            ModelDescriptor(id="model-a", name="A", context_window=32768)
+        ],
+    )
+
+    class SlowProbe(ProbeProvider):
+        async def complete(self, request):
+            # The health refresh saves its catalog while the probe runs.
+            current = await store.get(ProviderProfile, fresh.id)
+            await persist_provider_model_catalog(store, current, health)
+            return await super().complete(request)
+
+    response = await _verify_provider_capability(
+        store, fresh, "model-a", lambda _: SlowProbe(valid=True)
+    )
+    after = await store.get(ProviderProfile, fresh.id)
+    assert response.provider_revision == after.revision
+    assert after.capabilities.tool_calling is True
+    assert [item["id"] for item in after.metadata["model_descriptors"]] == ["model-a"]
+
+
+async def test_capability_check_of_replaced_settings_is_not_saved(tmp_path):
+    store = NebulaStore(tmp_path / "check.db")
+    fresh = await _profile(store)
+
+    class Repointed(ProbeProvider):
+        async def complete(self, request):
+            await store.update(
+                ProviderProfile,
+                fresh.id,
+                {"endpoint": "https://other.example.test/v1"},
+                expected_revision=fresh.revision,
+            )
+            return await super().complete(request)
+
+    with pytest.raises(ConflictError):
+        await _verify_provider_capability(
+            store, fresh, "model-a", lambda _: Repointed(valid=True)
+        )
+    after = await store.get(ProviderProfile, fresh.id)
+    assert after.capability_verifications == {}

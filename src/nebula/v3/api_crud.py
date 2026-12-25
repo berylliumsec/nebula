@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 from pathlib import Path
 from typing import Any, Callable
@@ -39,6 +38,7 @@ from .knowledge import knowledge_summary
 from .relations import LEGACY_RELATION_MODELS, ResourceRelationService
 from .setup import create_engagement_with_default_scope
 from .deployment_protocol import RESERVED_PROJECT_IDS
+from .provider_settings import provider_contract_fingerprint
 from .storage import ConflictError, NebulaStore, revision_conflict
 from .tool_results import without_results_api_key
 
@@ -146,20 +146,6 @@ def _resolve_engagement_workspace_path(workspace_path: str) -> str:
     return str(linked_workspace)
 
 
-def _provider_contract_fingerprint(profile: ProviderProfile) -> tuple[Any, ...]:
-    metadata = profile.metadata
-    options = metadata.get("options")
-    return (
-        profile.provider_type,
-        profile.endpoint,
-        profile.secret_ref,
-        profile.is_local,
-        tuple(profile.model_allowlist),
-        metadata.get("default_model"),
-        json.dumps(options, sort_keys=True, default=str),
-    )
-
-
 def _invalidate_harness_home_verification(
     current: HarnessProfile, candidate: HarnessProfile
 ) -> HarnessProfile:
@@ -226,7 +212,7 @@ def _invalidate_provider_verification(
 ) -> ProviderProfile:
     """Fail closed when any compatibility-sensitive provider field changes."""
 
-    changed = _provider_contract_fingerprint(current) != _provider_contract_fingerprint(
+    changed = provider_contract_fingerprint(current) != provider_contract_fingerprint(
         candidate
     )
     old_options = current.metadata.get("options") or {}

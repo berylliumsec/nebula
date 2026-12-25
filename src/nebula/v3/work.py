@@ -1354,7 +1354,11 @@ class WorkService:
                         else item.outcome
                     ),
                     "outcome_reason": (
-                        data.outcome_reason
+                        item.outcome_reason
+                        if outcome_set
+                        and data.outcome == item.outcome
+                        and data.outcome_reason is None
+                        else data.outcome_reason
                         if outcome_set
                         else None
                         if data.reopen

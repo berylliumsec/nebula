@@ -231,6 +231,16 @@ class ExecutionAIService:
             )
             if existing is not None and existing.status != GeneratedDraftStatus.FAILED:
                 return existing
+            draft_metadata = {
+                **metadata,
+                "backend_kind": request.backend_kind,
+                "strict_structured_output": bool(
+                    provider and profile.capabilities.strict_structured_output
+                ),
+                "suggest_next_steps": request.suggest_next_steps,
+                "take_notes": request.take_notes,
+                "automatic": request.automatic,
+            }
             if existing is None:
                 draft = GeneratedDraft(
                     engagement_id=execution.engagement_id,
@@ -239,16 +249,7 @@ class ExecutionAIService:
                     model=request.model,
                     prompt_version=PROMPT_VERSION,
                     context_fingerprint=fingerprint,
-                    metadata={
-                        **metadata,
-                        "backend_kind": request.backend_kind,
-                        "strict_structured_output": bool(
-                            provider and profile.capabilities.strict_structured_output
-                        ),
-                        "suggest_next_steps": request.suggest_next_steps,
-                        "take_notes": request.take_notes,
-                        "automatic": request.automatic,
-                    },
+                    metadata=draft_metadata,
                 )
                 (await self.store.create(draft))
             else:
@@ -261,13 +262,7 @@ class ExecutionAIService:
                         "provider_request_id": None,
                         "usage": None,
                         "error_detail": None,
-                        "metadata": {
-                            **metadata,
-                            "backend_kind": request.backend_kind,
-                            "suggest_next_steps": request.suggest_next_steps,
-                            "take_notes": request.take_notes,
-                            "automatic": request.automatic,
-                        },
+                        "metadata": draft_metadata,
                     },
                     expected_revision=existing.revision,
                 )
@@ -577,6 +572,31 @@ class ExecutionAIService:
         )
         return updated
 
+    async def _save_content(
+        self,
+        draft: GeneratedDraft,
+        changes: dict[str, Any],
+        observation: Observation | None,
+    ) -> GeneratedDraft:
+        """Save a finished draft together with its automatic note.
+
+        Written apart, an interruption left a note whose draft could still be
+        accepted, which saved the note twice.
+        """
+
+        if observation is not None:
+            changes = {
+                **changes,
+                "status": GeneratedDraftStatus.ACCEPTED,
+                "observation_id": observation.id,
+            }
+        async with self.store.transaction() as transaction:
+            if observation is not None:
+                await transaction.add(observation)
+            return await transaction.update(
+                GeneratedDraft, draft.id, changes, expected_revision=draft.revision
+            )
+
     async def reject(
         self, draft_id: str, request: DraftTransitionRequest
     ) -> GeneratedDraft:
@@ -768,30 +788,7 @@ class ExecutionAIService:
                     status_code=502,
                 ) from exc
             (await self._validate_evidence(draft, content))
-            ready = await self.store.update(
-                GeneratedDraft,
-                draft.id,
-                {
-                    "status": GeneratedDraftStatus.READY,
-                    "content": content,
-                    "provider_request_id": response.provider_request_id,
-                    "usage": ChatTokenUsage.model_validate(response.usage.model_dump()),
-                    "error_detail": None,
-                },
-                expected_revision=draft.revision,
-            )
-            (
-                await self._event(
-                    ready,
-                    "generated_draft.ready",
-                    {
-                        "provider_request_id": response.provider_request_id,
-                        "usage": ready.usage.model_dump(mode="json")
-                        if ready.usage
-                        else None,
-                    },
-                )
-            )
+            observation: Observation | None = None
             if draft.metadata.get("take_notes") and draft.metadata.get("automatic"):
                 observation = Observation(
                     engagement_id=draft.engagement_id,
@@ -815,16 +812,29 @@ class ExecutionAIService:
                         "provenance": "ai-generated",
                     },
                 )
-                (await self.store.create(observation))
-                ready = await self.store.update(
-                    GeneratedDraft,
-                    ready.id,
+            ready = await self._save_content(
+                draft,
+                {
+                    "status": GeneratedDraftStatus.READY,
+                    "content": content,
+                    "provider_request_id": response.provider_request_id,
+                    "usage": ChatTokenUsage.model_validate(response.usage.model_dump()),
+                    "error_detail": None,
+                },
+                observation,
+            )
+            (
+                await self._event(
+                    ready,
+                    "generated_draft.ready",
                     {
-                        "status": GeneratedDraftStatus.ACCEPTED,
-                        "observation_id": observation.id,
+                        "provider_request_id": response.provider_request_id,
+                        "usage": ready.usage.model_dump(mode="json")
+                        if ready.usage
+                        else None,
                     },
-                    expected_revision=ready.revision,
                 )
+            )
         except asyncio.CancelledError as caught_error:
             record_caught_exception(
                 "executions",
@@ -934,23 +944,7 @@ class ExecutionAIService:
             decoded = json.loads(_json_object(turn.response or ""))
             content = GeneratedDraftContent.model_validate(decoded)
             (await self._validate_evidence(draft, content))
-            ready = await self.store.update(
-                GeneratedDraft,
-                draft.id,
-                {
-                    "status": GeneratedDraftStatus.READY,
-                    "content": content,
-                    "provider_request_id": turn.id,
-                    "usage": turn.usage,
-                    "error_detail": None,
-                },
-                expected_revision=draft.revision,
-            )
-            (
-                await self._event(
-                    ready, "generated_draft.ready", {"harness_turn_id": turn.id}
-                )
-            )
+            observation: Observation | None = None
             if draft.metadata.get("take_notes") and draft.metadata.get("automatic"):
                 observation = Observation(
                     engagement_id=draft.engagement_id,
@@ -970,18 +964,22 @@ class ExecutionAIService:
                         "provenance": "ai-generated",
                     },
                 )
-                (await self.store.create(observation))
-                (
-                    await self.store.update(
-                        GeneratedDraft,
-                        ready.id,
-                        {
-                            "status": GeneratedDraftStatus.ACCEPTED,
-                            "observation_id": observation.id,
-                        },
-                        expected_revision=ready.revision,
-                    )
+            ready = await self._save_content(
+                draft,
+                {
+                    "status": GeneratedDraftStatus.READY,
+                    "content": content,
+                    "provider_request_id": turn.id,
+                    "usage": turn.usage,
+                    "error_detail": None,
+                },
+                observation,
+            )
+            (
+                await self._event(
+                    ready, "generated_draft.ready", {"harness_turn_id": turn.id}
                 )
+            )
         except asyncio.CancelledError:
             current = await self.store.get(GeneratedDraft, draft_id)
             if current.status == GeneratedDraftStatus.GENERATING:
