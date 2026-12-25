@@ -2152,6 +2152,14 @@ def _attach_error_id(
             setattr(exception, "_nebula_diagnostic_feature", feature)
 
 
+def _repeats_as_writer(exception: BaseException) -> bool:
+    """Whether a read-only attempt refused this and Core runs it again."""
+
+    from .execution_scope import is_retried_read_only_refusal
+
+    return is_retried_read_only_refusal(exception)
+
+
 def record_caught_exception(
     feature: str,
     event_code: str,
@@ -2186,6 +2194,11 @@ def record_caught_exception(
         outcome = "disconnected" if "disconnect" in lowered_name else "cancelled"
         retryable = False
         safe_cause = "The operation ended through expected control flow."
+    elif _repeats_as_writer(exception):
+        level = "debug"
+        outcome = "retrying"
+        retryable = True
+        safe_cause = "The read also writes; Core repeats it with write access."
     elif status_code is not None and status_code < 500:
         level = "warning"
         outcome = "denied"

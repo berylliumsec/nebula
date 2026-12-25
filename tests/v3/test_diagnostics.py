@@ -505,6 +505,37 @@ async def test_background_tasks_receive_child_correlation_and_persist_failures(
     assert "canary background exception" not in json.dumps(failures[0])
 
 
+def test_refused_write_that_core_repeats_is_not_an_error(
+    manager: DiagnosticManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nebula.v3.execution_scope import (
+        ReadOnlyExecutionWrite,
+        recording_read_only_refusals,
+    )
+
+    monkeypatch.setattr(diagnostics, "_manager", manager)
+    manager.update_settings(
+        {"schema": SETTINGS_SCHEMA, "global_level": "debug", "feature_levels": {}}
+    )
+
+    def record() -> dict:
+        record_caught_exception(
+            "storage",
+            "storage.test.refused_write",
+            "A handled storage operation raised an exception.",
+            ReadOnlyExecutionWrite("a read-only transaction cannot write"),
+            stage="storage",
+        )
+        assert manager.flush()
+        return _records(manager.log_dir / "storage.log")[-1]
+
+    with recording_read_only_refusals():
+        repeated = record()
+    assert (repeated["level"], repeated["outcome"]) == ("DEBUG", "retrying")
+    # Nothing repeats a refusal outside such an attempt: it stays a failure.
+    assert record()["level"] == "ERROR"
+
+
 def test_caught_exception_severity_uses_http_and_integrity_semantics(
     manager: DiagnosticManager, monkeypatch: pytest.MonkeyPatch
 ) -> None:
