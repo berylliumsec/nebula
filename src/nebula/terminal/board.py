@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 import httpx
 from prompt_toolkit.data_structures import Point
@@ -15,7 +17,7 @@ from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.layout.dimension import Dimension
 from prompt_toolkit.widgets import Frame, TextArea
 
-from .transport import ClientError, key, terminal_text
+from .transport import AcceptedRequest, ApiError, ClientError, key, terminal_text
 from .ui import CancelledInput
 
 if TYPE_CHECKING:
@@ -45,10 +47,20 @@ def _status(value: str) -> str:
     return value.replace("_", " ").title()
 
 
+class UnconfirmedWrite(ClientError):
+    """A write whose outcome is unknown, or that Core saved but could not show."""
+
+
 class ProjectBoard:
-    def __init__(self, api: AsyncApi, project_id: str) -> None:
+    def __init__(
+        self,
+        api: AsyncApi,
+        project_id: str,
+        unconfirmed: dict[str, str] | None = None,
+    ) -> None:
         self.api = api
         self.project_id = project_id
+        self.unconfirmed = {} if unconfirmed is None else unconfirmed
         self.path = f"engagements/{key(project_id)}/work"
 
     def _item(self, value: Any) -> dict[str, Any]:
@@ -61,6 +73,55 @@ class ProjectBoard:
         ):
             raise ClientError("Core returned an invalid project Work item.")
         return value
+
+    async def _write(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any],
+        *,
+        advice: str = "Check the board before retrying.",
+    ) -> Any:
+        """Send one write, telling a refusal from an outcome nobody knows."""
+        unknown = UnconfirmedWrite(
+            "Unconfirmed: Core may have saved this. " + advice,
+        )
+        try:
+            return await self.api.request(method, path, json=body)
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+            raise  # The request never reached Core.
+        except ApiError as exc:
+            if exc.status < 500 and exc.status != 408:
+                raise
+            raise unknown from exc
+        except (AcceptedRequest, httpx.HTTPError, ValueError) as exc:
+            raise unknown from exc
+
+    async def _add(self, path: str, body: dict[str, Any]) -> Any:
+        """Add an entry once, however often the operator repeats it.
+
+        Core returns the earlier entry for a repeated request ID, so the same
+        content keeps its ID until Core confirms it.
+        """
+        content = json.dumps([path, body], sort_keys=True)
+        request_id = self.unconfirmed.setdefault(content, str(uuid4()))
+        saved = await self._write(
+            "POST",
+            path,
+            {**body, "request_id": request_id},
+            advice="Check the board; the same entry is never added twice.",
+        )
+        self.unconfirmed.pop(content, None)
+        return saved
+
+    async def _saved(self, item_id: str) -> dict[str, Any]:
+        """Read back an item after Core accepted a write to it."""
+        try:
+            return await self.read(item_id)
+        except (ClientError, httpx.HTTPError, ValueError) as exc:
+            raise UnconfirmedWrite(
+                "Saved in Core, but it could not be read back. Press R to reload."
+            ) from exc
 
     async def items(self) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
@@ -83,14 +144,19 @@ class ProjectBoard:
     async def set_agent_tools(self, enabled: bool) -> bool:
         """Turn agent Work tools on or off, as the GUI's Work page does."""
         project = await self.api.request("GET", f"engagements/{key(self.project_id)}")
-        await self.api.request(
+        await self._write(
             "PATCH",
             f"{self.path}/setting",
-            json={"enabled": enabled, "expected_revision": project["revision"]},
+            {"enabled": enabled, "expected_revision": project["revision"]},
         )
-        observed = await self.work_enabled()
+        try:
+            observed = await self.work_enabled()
+        except (ClientError, httpx.HTTPError, ValueError) as exc:
+            raise UnconfirmedWrite(
+                "Saved in Core, but it could not be read back. Press R to reload."
+            ) from exc
         if observed != enabled:
-            raise ClientError("Core did not confirm the agent tools setting.")
+            raise UnconfirmedWrite("Core did not confirm the agent tools setting.")
         return observed
 
     async def read(self, item_id: str) -> dict[str, Any]:
@@ -99,13 +165,12 @@ class ProjectBoard:
     async def create(self, title: str, description: str) -> dict[str, Any]:
         """The GUI's New item: a ready task with Core's saved readback."""
         created = self._item(
-            await self.api.request(
-                "POST",
+            await self._add(
                 self.path,
-                json={"title": title, "description": description, "status": "ready"},
+                {"title": title, "description": description, "status": "ready"},
             )
         )
-        return await self.read(created["id"])
+        return await self._saved(created["id"])
 
     async def check_in(
         self,
@@ -117,17 +182,16 @@ class ProjectBoard:
         status: str,
     ) -> dict[str, Any]:
         """Save a check-in; Core decides the resulting status, read back here."""
-        await self.api.request(
-            "POST",
+        await self._add(
             f"{self.path}/{key(item_id)}/updates",
-            json={
+            {
                 "summary": summary,
                 "next_step": next_step,
                 "blocker": blocker,
                 "status": status,
             },
         )
-        return await self.read(item_id)
+        return await self._saved(item_id)
 
     async def link(self, item_id: str, session_id: str) -> dict[str, Any]:
         """Assign an item to a conversation, refusing one tracked elsewhere."""
@@ -138,18 +202,18 @@ class ProjectBoard:
                 "This Work item is linked to another conversation. Nothing changed."
             )
         if assigned != session_id:
-            await self.api.request(
+            await self._write(
                 "PATCH",
                 f"{self.path}/{key(item_id)}",
-                json={
+                {
                     "assignee_session_id": session_id,
                     "expected_revision": current["revision"],
                 },
             )
-        observed = await self.read(item_id)
-        if observed.get("assignee_session_id") != session_id:
-            raise ClientError("Core did not confirm the link. Press R to reload.")
-        return observed
+            current = await self._saved(item_id)
+        if current.get("assignee_session_id") != session_id:
+            raise UnconfirmedWrite("Core did not confirm the link. Press R to reload.")
+        return current
 
     async def conversation_title(self, session: dict[str, Any]) -> str:
         """Core's current title for the conversation.
@@ -187,10 +251,10 @@ class ProjectBoard:
         request_id = "track:" + session_id
         for _ in range(TRACK_CHAIN_LIMIT):
             created = self._item(
-                await self.api.request(
+                await self._write(
                     "POST",
                     self.path,
-                    json={
+                    {
                         "title": title,
                         "status": "in_progress",
                         "source_kind": "chat",
@@ -198,10 +262,11 @@ class ProjectBoard:
                         "assignee_session_id": session_id,
                         "request_id": request_id,
                     },
+                    advice="Check the board; tracking again adds no duplicate.",
                 )
             )
             if created["status"] != "done":
-                return await self.read(created["id"])
+                return await self._saved(created["id"])
             request_id = f"track:{session_id}:after:{created['id']}"
         raise ClientError(
             "Core kept returning finished Work items for this conversation, so "
@@ -621,6 +686,11 @@ class BoardScreen:
             self.status = "Cancelled; nothing was saved. " + self._summary()
             self.ui._invalidate()
             return
+        except UnconfirmedWrite as exc:
+            await self.refresh()
+            self.status = _label(exc)
+            self.ui._invalidate()
+            return
         except (ClientError, httpx.HTTPError) as exc:
             self.status = "Not saved: " + _label(exc)
             self.ui._invalidate()
@@ -678,7 +748,7 @@ async def show_project_board(shell: Shell, args: list[str] | None = None) -> Non
     from .tui import TuiUI
 
     view = shell.current()
-    service = ProjectBoard(shell.api, view.project_id)
+    service = ProjectBoard(shell.api, view.project_id, shell.unconfirmed_work)
     action = (args or [None])[0]
     if action is not None:
         if action not in ACTIONS:

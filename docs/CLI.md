@@ -44,8 +44,12 @@ return to your unsent draft. Up still moves within a multiline draft until its
 first line, and editing a recalled message starts a new draft. Recall uses the
 already loaded chat history and does not request another Core read. Ctrl-C clears
 unsent text. Press it again within four seconds to stop a supported selected
-turn; typing or submitting a new draft resets the sequence. In a full-screen
-menu, Ctrl-C closes the menu.
+turn; typing or submitting a new draft resets the sequence. While an earlier
+command or send finishes, Enter keeps what you typed as the next input, and
+Ctrl-C returns it to the composer above anything typed since. A draft kept while
+a function key's command runs comes back above text typed meanwhile; if you are
+typing a command, the draft returns after it. In a full-screen menu, Ctrl-C
+closes the menu.
 The view updates as Core accepts, queues, and works on a turn, before the first
 answer text arrives. A Core whose project worker is still starting may save a
 message or change before running it; the client then shows **Saved in Core;
@@ -114,7 +118,11 @@ selected item to the current conversation (refused when another conversation
 owns it); A turns agent Work tools on or off. Prompts open inside the board;
 Enter saves and Escape cancels without a write. The status line reports Core's
 result, including when Core's status differs from the one chosen (a check-in
-with a blocker is saved as Blocked). Tracking a conversation whose earlier item
+with a blocker is saved as Blocked). "Not saved" means Core refused the write or
+never received it. When the reply was lost, the line says the write is
+unconfirmed and the board reloads: check it before repeating. Repeating the same
+new item, check-in or tracked conversation from this terminal session adds no
+duplicate. Tracking a conversation whose earlier item
 is Done creates a new In Progress item, as the web page does. Work has no delete or title edit here or in the web page. The
 plain terminal prints tasks grouped by status when `/board` runs; run it again to
 refresh, and use `/board new`, `/board update`, `/board track`, `/board link` or
@@ -294,7 +302,8 @@ or redirected input, use numbered menus, `/next` and `/back` to browse pages;
 
 ### Sending, skills and settings
 
-Enter sends; Escape followed by Enter inserts a newline. Pasted multiline text
+Enter sends; Escape followed by Enter inserts a newline, also in the goal's
+completion criteria and plan steps (one per line). Pasted multiline text
 requires a separate send. While a turn is active, ordinary text queues a durable
 follow-up; `/steer` explicitly guides a supported running harness. In the
 full-screen view, the first Ctrl-C clears the draft and a second press within
@@ -352,7 +361,9 @@ turn. Project knowledge consent follows the saved chat setting separately.
 
 `NO_COLOR`, terminal resizing and plain numbered menus are supported. Set
 `NEBULA_CHAT_PLAIN=1` for a scrolling prompt. Ctrl-G or Ctrl-C closes a full-screen
-menu; `/cancel` or Ctrl-C closes a plain menu. Noninteractive prompt execution is
+menu; `/cancel` or Ctrl-C closes a plain menu. Prompts that take one entry per
+line, such as a goal's completion criteria, read lines until a blank one.
+Noninteractive prompt execution is
 deferred.
 
 ## Start headless Core

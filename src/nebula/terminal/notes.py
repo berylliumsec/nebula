@@ -170,6 +170,8 @@ class NotesScreen:
         self.rows: list[dict[str, Any]] = []
         self.index = 0
         self.offset = 0
+        # Notes created here that no loaded page has reached: Core lists them last.
+        self.unpaged: set[str] = set()
         self.more = False
         self.is_new = False
         self.create_marker: str | None = None
@@ -455,13 +457,15 @@ class NotesScreen:
             rows, offset, more = await self.service.page(0 if reset else self.offset)
             if reset:
                 self.rows = rows
+                self.unpaged.clear()
                 self.index = next(
                     (i for i, row in enumerate(rows) if row["id"] == previous_id), 0
                 )
                 self.is_new = False
                 self._show(self.selected)
             else:
-                self.rows.extend(rows)
+                self.rows.extend(row for row in rows if row["id"] not in self.unpaged)
+                self.unpaged.difference_update(row["id"] for row in rows)
             self.offset = offset
             self.more = more
             self.busy = False
@@ -537,7 +541,10 @@ class NotesScreen:
                 saved = await self.service.create(
                     title, body, self.create_marker, reconcile=attempted
                 )
-                self.rows.insert(0, saved)
+                others = [row for row in self.rows if row["id"] != saved["id"]]
+                if len(others) == len(self.rows):
+                    self.unpaged.add(saved["id"])
+                self.rows = [saved, *others]
                 self.index = 0
                 self.is_new = False
                 self.create_marker = None
@@ -599,6 +606,11 @@ class NotesScreen:
         try:
             await self.service.delete(note)
             self.rows.pop(self.index)
+            if note["id"] in self.unpaged:
+                self.unpaged.discard(note["id"])
+            else:
+                # Core pages by position, so every later note moved up one.
+                self.offset -= 1
             self.index = min(self.index, max(0, len(self.rows) - 1))
             self._show(self.selected)
             self._status("Deleted from Core. Linked evidence was retained.")

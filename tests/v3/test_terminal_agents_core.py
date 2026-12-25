@@ -71,7 +71,7 @@ def test_paired_tui_starts_child_goal_and_completes_goal_with_evidence(lan_core)
     terminal.send("/goal create")
     for prompt, answer in (
         ("Goal objective", "Prepare the synthetic release notes"),
-        ("Completion criteria", "Notes reviewed"),
+        ("Completion criteria", "Notes reviewed\x1b\rNotes linked"),
         ("Plan steps", ""),
         ("Resume instruction", ""),
         ("Token budget", ""),
@@ -82,6 +82,10 @@ def test_paired_tui_starts_child_goal_and_completes_goal_with_evidence(lan_core)
         terminal.expect_screen(prompt)
         terminal.send(answer)
     terminal.expect_screen("Goal saved in Core")
+    assert admin.get(goal_path).json()["completion_criteria"] == [
+        "Notes reviewed",
+        "Notes linked",
+    ]
     terminal.send("/goal start")
     terminal.expect_screen("Core goal status: running")
 

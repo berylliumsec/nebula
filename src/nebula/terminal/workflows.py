@@ -403,13 +403,12 @@ async def goal_fields(
         "Goal objective", default=existing.get("objective", "")
     )
     for name, label in (
-        (
-            "completion_criteria",
-            "Completion criteria (one per line; Esc+Enter adds a line)",
-        ),
+        ("completion_criteria", "Completion criteria (one per line)"),
         ("plan", "Plan steps (optional; one per line)"),
     ):
-        raw = await shell.ui.ask(label, default="\n".join(existing.get(name) or []))
+        raw = await shell.ui.ask(
+            label, default="\n".join(existing.get(name) or []), multiline=True
+        )
         fields[name] = [line.strip() for line in raw.splitlines() if line.strip()]
     fields["resume_instruction"] = (
         await shell.ui.ask(

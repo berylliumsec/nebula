@@ -775,8 +775,11 @@ def test_paired_terminal_direct_chats_skills_goal_attachments_and_reconnect(lan_
     assert changed.is_success, changed.text
     terminal.send("/goal create", expect="Goal objective")
     terminal.send("Retain a synthetic summary", expect="Completion criteria")
-    terminal.send("The summary is saved", expect="Plan steps")
-    terminal.send("Read the notes", expect="Resume instruction")
+    terminal.send("The summary is saved", expect="next line")
+    terminal.send("The notes are linked", expect="next line")
+    terminal.send("", expect="Plan steps")
+    terminal.send("Read the notes", expect="next line")
+    terminal.send("", expect="Resume instruction")
     terminal.send("", expect="Token budget")
     terminal.send("", expect="Active-time budget")
     terminal.send("", expect="Step budget")
@@ -786,6 +789,10 @@ def test_paired_terminal_direct_chats_skills_goal_attachments_and_reconnect(lan_
     terminal.send("review", expect="Goal skills")
     terminal.send("Done", expect="Core goal status")
     goal = admin.get(path + "/goal").json()
+    assert goal["completion_criteria"] == [
+        "The summary is saved",
+        "The notes are linked",
+    ]
     assert goal["skill_snapshots"][0]["name"] == "review"
     snapshot = goal["skill_snapshots"][0]["sha256"]
     data["skill"].write_text(
