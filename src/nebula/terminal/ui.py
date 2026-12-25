@@ -255,6 +255,7 @@ class TerminalUI:
         choices: list[str] | None = None,
         main: bool = False,
         path: bool = False,
+        multiline: bool = False,
     ) -> str:
         try:
             if self.plain:
@@ -267,9 +268,16 @@ class TerminalUI:
                 else:
                     if default:
                         self.say("Current value:\n" + default)
+                    if multiline:
+                        self.say("One per line; a blank line finishes.")
                     value = await asyncio.to_thread(input, terminal_text(label) + ": ")
                     if not value:
                         value = default
+                    elif multiline and value.strip() != "/cancel":
+                        while line := await asyncio.to_thread(input, "  next line: "):
+                            if line.strip() == "/cancel":
+                                raise CancelledInput()
+                            value += "\n" + line
             else:
                 session = (
                     PromptSession(history=DummyHistory()) if secret else self.session

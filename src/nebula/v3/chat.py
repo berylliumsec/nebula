@@ -7807,13 +7807,9 @@ class ChatService:
                 stored_messages, durable_incoming
             )
             # Peer messages are already present as system transcript entries, so
-            # this turn receives them through canonical history. Mark them before
-            # routing to avoid injecting the same content a second time.
-            (
-                await self.agent_messages.mark_history_delivered(
-                    session.id, {message.id for message in stored_messages}
-                )
-            )
+            # this turn receives them through canonical history. They count as
+            # received in the commit that saves it, before routing could inject
+            # them a second time; a send refused below leaves them unread.
         else:
             new_messages = durable_incoming
         # A saved choice is authoritative for a new turn, including automatic
@@ -21625,6 +21621,9 @@ class ChatService:
                     else None
                 )
             dispatch = saved_goal_dispatch(goal) if goal is not None else None
+            carried = await self.agent_messages.unread_in_history(
+                session.id, {message.id for message in prepared.stored_messages}
+            )
             if requested_at is not None and (
                 goal is None
                 or goal.status != ChatGoalStatus.RUNNING
@@ -21667,6 +21666,7 @@ class ChatService:
                 (await transaction.add_all(messages))
                 (await stage_snapshot_parts(transaction, snapshot_parts))
                 (await transaction.add(turn))
+                await self.agent_messages.stage_delivered(transaction, carried)
                 if requested_at is not None:
                     # A restart between preparation and launching the producer
                     # restores this exact turn from the saved admission.
@@ -22038,6 +22038,16 @@ class ChatService:
             # a failed message insert cannot leave the session ahead of history.
             last_error: Exception | None = None
             for _ in range(3):
+                # A saved turn already received the peer messages it carried;
+                # without one, this exchange is what receives them.
+                carried = (
+                    await self.agent_messages.unread_in_history(
+                        prepared.session.id,
+                        {message.id for message in prepared.stored_messages},
+                    )
+                    if prepared.turn is None
+                    else []
+                )
                 try:
                     async with self.store.transaction() as transaction:
                         if prepared.turn is not None:
@@ -22113,6 +22123,7 @@ class ChatService:
                                 transaction, prepared.session, prepared.tool_manifest
                             )
                         (await transaction.add_all(messages))
+                        await self.agent_messages.stage_delivered(transaction, carried)
                     last_error = None
                     break
                 except ConflictError as exc:  # diagnostic-expected: revision conflict is retried; exhaustion raises ChatHistoryConflict

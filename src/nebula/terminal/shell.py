@@ -79,6 +79,8 @@ class Shell:
         self._state_unavailable = False
         self._state_lock = asyncio.Lock()
         self._pending_kinds: set[str] = set()
+        # Request IDs of Work entries Core has not confirmed, by their content.
+        self.unconfirmed_work: dict[str, str] = {}
         # The open project tells Core it is in use, as the GUI's project views do.
         self.view_lease = ProjectViewLease(self._lease_notice)
 

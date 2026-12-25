@@ -708,12 +708,18 @@ async def scope(shell: Shell, project: dict[str, Any]) -> None:
             change[selected] = chosen
         body = {name: current.get(name) for name in SCOPE_FIELDS if name in current}
         body.update(change, expected_revision=current["revision"])
-        await shell.api.request("PUT", path, json=body)
+        saved = await shell.api.request("PUT", path, json=body)
         observed = await shell.api.request("GET", path)
-        if any(
-            observed.get(name) != value
+        # Core normalizes lists and times (order, case, duplicates, host bits),
+        # so its own answer to the write says what it saved for them.
+        if not isinstance(saved, dict) or any(
+            observed.get(name) != saved.get(name)
+            or (
+                bool(saved.get(name)) != bool(value)
+                if isinstance(value, list) or name in {"not_before", "not_after"}
+                else saved.get(name) != value
+            )
             for name, value in change.items()
-            if name not in {"not_before", "not_after"}
         ):
             raise ClientError("Core did not confirm the scope change. Reopen /project.")
         shell.ui.say("Saved the project scope in Core.")

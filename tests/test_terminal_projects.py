@@ -13,6 +13,7 @@ from nebula.terminal import projects
 from nebula.terminal.shell import Shell
 from nebula.terminal.state import View
 from nebula.terminal.transport import AsyncApi, ClientError, Settings
+from nebula.v3.domain import ScopePolicy
 from tests.test_terminal_shell import CONFIG, CORE, ENTRY, PROJECT, SESSION, UI
 
 
@@ -288,6 +289,67 @@ def test_scope_change_keeps_every_other_field_and_confirms_wide_access(tmp_path)
         assert puts[1]["allowed_ports"] == [443, 8443]
         assert puts[1]["expected_revision"] == 6
         await shell.api.close()
+
+    asyncio.run(run())
+
+
+def test_scope_values_core_normalizes_are_confirmed(tmp_path):
+    """Core's own validators decide what it saves; the reread must match that."""
+    scope = ScopePolicy(engagement_id="project-a", revision=5).model_dump(mode="json")
+    keep = True
+
+    def handler(request):
+        nonlocal scope
+        if request.method == "PUT":
+            body = json.loads(request.content)
+            revision = body.pop("expected_revision") + 1
+            saved = ScopePolicy.model_validate(
+                {**scope, **body, "revision": revision}
+            ).model_dump(mode="json")
+            if keep:
+                scope = saved
+            return httpx.Response(200, json=saved)
+        return httpx.Response(200, json=scope)
+
+    edits = {
+        "allowed_domains": ("Zeta.example, alpha.example", ["alpha.example"]),
+        "allowed_cidrs": ("192.0.2.9/24, 10.0.0.1", ["10.0.0.1/32"]),
+        "allowed_ports": ("8443, 443, 443", [443, 8443]),
+        "allowed_urls": ("HTTPS://Example.test", ["https://example.test/"]),
+    }
+
+    async def run():
+        nonlocal keep
+        ui = UI(
+            choices=[*edits, "window", "always_loaded_tools", ["b", "a"], "__done"],
+            answers=[
+                *(raw for raw, _ in edits.values()),
+                "2026-12-01T02:00:00+02:00",
+                "",
+            ],
+        )
+        shell = shell_for(tmp_path, handler, ui=ui)
+        shell.api.request = with_candidates(shell.api.request)
+        await projects.scope(shell, {"id": "project-a"})
+        for name, (_, expected) in edits.items():
+            assert set(expected) <= set(scope[name])
+        assert scope["always_loaded_tools"] == ["a", "b"]
+        assert ui.output == ["Saved the project scope in Core."] * 6
+
+        # A write that a later read does not show is still not confirmed.
+        keep = False
+        shell.ui = UI(choices=["allowed_domains"], answers=["other.example"])
+        with pytest.raises(ClientError, match="did not confirm"):
+            await projects.scope(shell, {"id": "project-a"})
+        await shell.api.close()
+
+    def with_candidates(request):
+        async def read(method, route, **kwargs):
+            if route.endswith("/tool-candidates"):
+                return []
+            return await request(method, route, **kwargs)
+
+        return read
 
     asyncio.run(run())
 

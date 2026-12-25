@@ -36,6 +36,7 @@ class WorkCore:
         }
         self.writes = []
         self.requests = {}
+        self.updates = {}
         # Makes every new item come back Done, to check the bounded chain.
         self.finished = False
         # Conversations as Core holds them now (Core names a chat after its
@@ -102,17 +103,18 @@ class WorkCore:
         if path.endswith("/updates"):
             if request.method == "GET":
                 return httpx.Response(200, json=[])
+            # A repeated request_id returns the earlier check-in unchanged.
+            if body["request_id"] in self.updates:
+                return httpx.Response(200, json=self.updates[body["request_id"]])
+            self.updates[body["request_id"]] = {
+                "id": f"update-{len(self.updates) + 1}",
+                "engagement_id": "project-a",
+                "item_id": identifier,
+                "summary": body["summary"],
+            }
             # Core forces status=blocked whenever a blocker is given.
             current["status"] = "blocked" if body.get("blocker") else body["status"]
-            return httpx.Response(
-                200,
-                json={
-                    "id": "update-1",
-                    "engagement_id": "project-a",
-                    "item_id": identifier,
-                    "summary": body["summary"],
-                },
-            )
+            return httpx.Response(200, json=self.updates[body["request_id"]])
         if request.method == "PATCH":
             assert body["expected_revision"] == current["revision"]
             current.update(
@@ -177,6 +179,7 @@ def test_new_item_is_ready_and_read_back(tmp_path):
                     "title": "Draft report",
                     "description": "Outline first",
                     "status": "ready",
+                    "request_id": next(iter(core.requests)),
                 },
             )
         ]
@@ -206,6 +209,7 @@ def test_check_in_reports_cores_resulting_status(tmp_path):
                 "next_step": "Write tests",
                 "blocker": "Waiting on logs",
                 "status": "in_progress",
+                "request_id": next(iter(core.updates)),
             },
         )
         # The status prompt defaults to the item's own status, with every choice.
@@ -455,6 +459,70 @@ def test_board_screen_prompts_inline_and_escape_saves_nothing(tmp_path):
         await screen.action_task
         assert len(core.writes) == writes
         assert screen.status.startswith("Cancelled; nothing was saved.")
+        await api.close()
+
+    run(go())
+
+
+@pytest.mark.parametrize(
+    "action,answers", [("new", ("Item", "")), ("update", ("Checked", "", "", "review"))]
+)
+@pytest.mark.parametrize("lost", ["timeout", "unavailable", "readback", "refused"])
+def test_a_lost_board_reply_is_not_reported_unsaved_or_repeated(
+    tmp_path, action, answers, lost
+):
+    core = WorkCore()
+    failing = True
+
+    def handler(request):
+        if failing and request.method == "POST" and lost == "refused":
+            return httpx.Response(422, json={"detail": "Refused"})
+        written = bool(core.writes)
+        reply = core(request)
+        if failing and request.method == "POST" and lost == "timeout":
+            raise httpx.ReadTimeout("timed out")
+        if failing and request.method == "POST" and lost == "unavailable":
+            return httpx.Response(503, json={"detail": "Busy"})
+        if failing and written and lost == "readback":
+            raise httpx.ReadTimeout("timed out")
+        return reply
+
+    async def go():
+        nonlocal failing
+        settings, api = _api(tmp_path, handler)
+        shell = Shell(settings, api=api, ui=TerminalUI(plain=True))
+
+        async def save():
+            # Each attempt reopens the board, as an operator may.
+            screen = BoardScreen(
+                TuiUI(),
+                "Project A",
+                ProjectBoard(api, "project-a", shell.unconfirmed_work),
+            )
+            screen.rows = screen.visible = [dict(core.items["work-a"])]
+            screen.ask = Prompter(*answers).ask
+            await screen.action(action)
+            return screen.status
+
+        items = len(core.items)
+        status = await save()
+        if lost == "refused":
+            assert status == "Not saved: Core (422): Refused"
+            assert core.writes == []
+        elif lost == "readback":
+            assert status.startswith("Saved in Core, but")
+        else:
+            assert status.startswith("Unconfirmed: Core may have saved this.")
+        failing = False
+        if lost in {"timeout", "unavailable"}:
+            assert (await save()).startswith(
+                "Created Item in" if action == "new" else "Check-in saved."
+            )
+            assert len(core.items) - items + len(core.updates) == 1
+            assert core.writes[0] == core.writes[1]
+            # Once confirmed, the same text is a new entry again.
+            await save()
+            assert len(core.items) - items + len(core.updates) == 2
         await api.close()
 
     run(go())

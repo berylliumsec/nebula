@@ -12,6 +12,8 @@ import pytest
 
 from nebula.v3.chat import (
     ChatCompletionRequest,
+    ChatError,
+    ChatHistoryConflict,
     ChatService,
     ChatToolResultConsentRequired,
     _stored_model_text,
@@ -20,6 +22,11 @@ from nebula.v3.chat_agent_messages import (
     AgentMessageService,
     agent_message_components,
     resolve_agent_messaging_choice,
+)
+from nebula.v3.chat_queue import (
+    MESSAGE_WAKE_KEY_PREFIX,
+    ChatQueue,
+    _received_message_wakes,
 )
 from nebula.v3.chat_goals import ChatGoalService, GoalConversationCreate
 from nebula.v3.credentials import CredentialStore
@@ -498,11 +505,11 @@ async def test_delivery_marks_only_the_exact_provider_or_harness_snapshot(tmp_pa
     )
     records = {item.id: item for item in (await store.list_entities(ChatAgentMessage))}
 
-    (
-        await service.mark_history_delivered(
-            recipient.id, {records[first["message_id"]].transcript_message_id}
-        )
+    carried = await service.unread_in_history(
+        recipient.id, {records[first["message_id"]].transcript_message_id}
     )
+    async with store.transaction(immediate=True) as transaction:
+        await service.stage_delivered(transaction, carried)
 
     assert (
         await store.get(ChatAgentMessage, first["message_id"])
@@ -514,6 +521,125 @@ async def test_delivery_marks_only_the_exact_provider_or_harness_snapshot(tmp_pa
     assert (
         await store.get(ChatAgentMessage, second["message_id"])
     ).status == ChatAgentMessageStatus.DELIVERED
+
+
+async def _wake_and_status(store, project_id, message_id):
+    queue = ChatQueue(
+        engagement_id=project_id,
+        session_id="unused",
+        items=[
+            {
+                "id": "wake",
+                "key": MESSAGE_WAKE_KEY_PREFIX + message_id,
+                "status": "queued",
+            }
+        ],
+    )
+    message = await store.get(ChatAgentMessage, message_id)
+    return message.status, await _received_message_wakes(store, queue)
+
+
+def _send(session, text="Continue", *, stream=True, blocks=None):
+    message = {"role": "user", "content": text}
+    if blocks:
+        message["content_blocks"] = blocks
+    return ChatCompletionRequest(
+        engagement_id=session.engagement_id,
+        session_id=session.id,
+        provider_id=session.provider_profile_id,
+        model="model-a",
+        messages=[message],
+        include_knowledge=False,
+        stream=stream,
+    )
+
+
+@pytest.mark.parametrize("stream", [True, False])
+async def test_only_a_saved_exchange_receives_the_peer_messages_it_carries(
+    tmp_path, stream
+):
+    store = NebulaStore(tmp_path / "refused.db")
+    project = await store.create(Engagement(name="Project"))
+    sender = await _session(store, project.id, "Goal chat")
+    recipient = await _session(store, project.id, "Butler")
+    service = ChatService(
+        store, provider_factory=lambda profile: FakeProvider(profile.id, local=True)
+    )
+    sent = await service.agent_messages.send(
+        _invocation(sender, tmp_path), recipient.id, "Blocked: please decide"
+    )
+    image = {"type": "image", "artifact_id": "img", "media_type": "image/png"}
+
+    with pytest.raises(ChatError):
+        await service.prepare_async(
+            _send(
+                recipient,
+                "look",
+                stream=stream,
+                blocks=[{"type": "text", "text": "look"}, image],
+            )
+        )
+
+    # Nothing acted on the message, so its queued Butler wake must survive.
+    assert await _wake_and_status(store, project.id, sent["message_id"]) == (
+        ChatAgentMessageStatus.PENDING,
+        set(),
+    )
+
+    prepared = await service.prepare_async(_send(recipient, stream=stream))
+    assert "Blocked: please decide" in prepared.model_request.model_dump_json()
+    if not stream:
+        # No turn is saved for this request; its saved answer receives it.
+        assert prepared.turn is None
+        assert (await _wake_and_status(store, project.id, sent["message_id"]))[
+            0
+        ] == ChatAgentMessageStatus.PENDING
+        await service.complete(prepared)
+    assert await _wake_and_status(store, project.id, sent["message_id"]) == (
+        ChatAgentMessageStatus.DELIVERED,
+        {"wake"},
+    )
+
+
+async def test_a_losing_concurrent_send_does_not_receive_a_peer_message(tmp_path):
+    store = NebulaStore(tmp_path / "concurrent.db")
+    project = await store.create(Engagement(name="Project"))
+    sender = await _session(store, project.id, "Goal chat")
+    recipient = await _session(store, project.id, "Butler")
+    service = ChatService(
+        store, provider_factory=lambda profile: FakeProvider(profile.id, local=True)
+    )
+    save = service._persist_turn_inputs
+    loaded, release = asyncio.Event(), asyncio.Event()
+    saves = 0
+
+    async def ordered_save(prepared):
+        nonlocal saves
+        saves += 1
+        if saves == 1:
+            loaded.set()
+            await release.wait()
+        else:
+            release.set()
+            await first
+        await save(prepared)
+
+    service._persist_turn_inputs = ordered_save
+    first = asyncio.create_task(service.prepare_async(_send(recipient, "First")))
+    await asyncio.wait_for(loaded.wait(), 10)
+    sent = await service.agent_messages.send(
+        _invocation(sender, tmp_path), recipient.id, "Blocked: please decide"
+    )
+
+    # The second send read the message, but the first turn, without it, wins.
+    with pytest.raises(ChatHistoryConflict, match="active response"):
+        await service.prepare_async(_send(recipient, "Second"))
+
+    assert "Blocked" not in (await first).model_request.model_dump_json()
+    assert await _wake_and_status(store, project.id, sent["message_id"]) == (
+        ChatAgentMessageStatus.PENDING,
+        set(),
+    )
 
 
 async def test_sender_must_still_be_an_opted_in_main_agent(tmp_path):

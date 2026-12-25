@@ -38,6 +38,7 @@ from prompt_toolkit.layout import (
 )
 from prompt_toolkit.layout.containers import DynamicContainer
 from prompt_toolkit.layout.controls import FormattedTextControl
+from prompt_toolkit.layout.dimension import Dimension
 from prompt_toolkit.layout.menus import CompletionsMenu
 from prompt_toolkit.lexers import Lexer
 from prompt_toolkit.styles import Style
@@ -275,6 +276,10 @@ class TuiUI(TerminalUI):
         self._modal_container: Any = Window(height=0)
         self._modal_visible = False
         self._preserved_draft = ""
+        # The draft the composer already holds, and one waiting behind a command
+        # being typed.
+        self._restored_draft = ""
+        self._held_draft = ""
         self.on_draft_cleared: Callable[[], None] | None = None
         self._interrupt_armed = False
         self._interrupt_timer: asyncio.TimerHandle | None = None
@@ -1442,6 +1447,42 @@ class TuiUI(TerminalUI):
         text = self._message_history[self._recall_index]
         self._show_recalled(Document(text, cursor_position=len(text)))
 
+    def _unsent_text(self) -> str:
+        """What the operator wrote, not a sent message being recalled over it."""
+        if self._recall_index is not None and self._recall_draft is not None:
+            return self._recall_draft.text
+        return self.composer.text
+
+    def _write_composer(self, *parts: str) -> None:
+        text = "\n".join(part for part in parts if part)
+        self.composer.buffer.set_document(Document(text, len(text)))
+
+    def _restore_draft(self, draft: str) -> None:
+        """Put a saved draft back without losing what was typed meanwhile."""
+        self._held_draft = ""
+        typed = self._unsent_text()
+        if not draft:
+            return
+        if typed:
+            if draft == self._restored_draft:
+                return  # The composer already holds it, perhaps edited since.
+            if typed == self._restored_draft and draft.startswith(typed):
+                typed = ""
+        if typed.startswith("/"):
+            # Joined, the command would become part of a message.
+            self._held_draft = draft
+            return
+        # Continue a restored or quoted draft at its end, as a text field does.
+        self._write_composer(draft, typed)
+        self._restored_draft = draft
+
+    def _submitted(self, value: str) -> None:
+        """Show a held draft once a message, not a command, is submitted."""
+        held, self._held_draft = self._held_draft, ""
+        if held and not value.startswith("/"):
+            self._write_composer(held, self.composer.text)
+            self._restored_draft = held
+
     def take_preserved_draft(self) -> str:
         value, self._preserved_draft = self._preserved_draft, ""
         return value
@@ -1458,6 +1499,7 @@ class TuiUI(TerminalUI):
             if value.strip() and self._typed_ahead is None:
                 self._typed_ahead = value
                 self.composer.text = ""
+                self._restored_draft = ""
                 self._invalidate()
             return
         value = self.composer.text
@@ -1470,6 +1512,8 @@ class TuiUI(TerminalUI):
             return
         self._disarm_interrupt()
         self.composer.text = ""
+        self._restored_draft = ""
+        self._submitted(value)
         self._begin_submission(value)
         self._main_future.set_result(value)
 
@@ -1500,12 +1544,11 @@ class TuiUI(TerminalUI):
         ):
             return
         self._disarm_interrupt()
-        self._preserved_draft = (
-            self._recall_draft.text
-            if self._recall_index is not None and self._recall_draft is not None
-            else self.composer.text
+        self._preserved_draft = "\n".join(
+            part for part in (self._held_draft, self._unsent_text()) if part
         )
         self.composer.text = ""
+        self._restored_draft = self._held_draft = ""
         self.begin_loading(f"Running /{name}…")
         self._main_future.set_result("/" + name)
 
@@ -1524,7 +1567,9 @@ class TuiUI(TerminalUI):
             self._cancel_modal()
             return
         if self._typed_ahead is not None:
-            self.composer.text, self._typed_ahead = self._typed_ahead, None
+            # The entry returns above anything typed since it was submitted.
+            ahead, self._typed_ahead = self._typed_ahead, None
+            self._write_composer(ahead, self._unsent_text())
             self._invalidate()
             return
         if (
@@ -1537,8 +1582,10 @@ class TuiUI(TerminalUI):
             return
         had_draft = bool(self.composer.text)
         if had_draft:
-            self.composer.text = ""
-            if self.on_draft_cleared is not None:
+            # Clearing a typed command leaves the draft that waited behind it.
+            held, self._held_draft = self._held_draft, ""
+            self.composer.text = self._restored_draft = held
+            if not held and self.on_draft_cleared is not None:
                 self.on_draft_cleared()
         if self._main_future is not None and not self._main_future.done():
             self._interrupt_armed = True
@@ -1640,13 +1687,12 @@ class TuiUI(TerminalUI):
         choices: list[str] | None = None,
         main: bool = False,
         path: bool = False,
+        multiline: bool = False,
     ) -> str:
         if main:
             self.clear_loading()
             self._disarm_interrupt()
-            if default and not self.composer.text:
-                # Continue a restored or quoted draft at its end, as a text field does.
-                self.composer.buffer.set_document(Document(default, len(default)))
+            self._restore_draft(default)
             self._mode = "main"
             self.app.layout.focus(
                 self.transcript if self._read_at_match else self.composer
@@ -1655,6 +1701,7 @@ class TuiUI(TerminalUI):
             self._main_future = asyncio.get_running_loop().create_future()
             if self._typed_ahead is not None:
                 ahead, self._typed_ahead = self._typed_ahead, None
+                self._submitted(ahead)
                 self._begin_submission(ahead)
                 self._main_future.set_result(ahead)
             self._invalidate()
@@ -1674,9 +1721,18 @@ class TuiUI(TerminalUI):
                 self.begin_loading("Processing answer…")
                 self._prompt_future.set_result(self._modal_input.text)
 
+        if multiline:
+
+            @prompt_keys.add("escape", "enter")
+            def newline(_event: Any) -> None:
+                assert self._modal_input is not None
+                self._modal_input.buffer.insert_text("\n")
+
         self._modal_input = TextArea(
             text=default,
-            multiline=False,
+            multiline=multiline,
+            height=Dimension(min=3, preferred=6, max=10) if multiline else None,
+            scrollbar=multiline,
             password=secret,
             history=DummyHistory(),
             completer=(
@@ -1693,6 +1749,8 @@ class TuiUI(TerminalUI):
         hint = (
             "Sensitive entry is hidden and never saved locally."
             if secret
+            else "Enter confirms · Esc+Enter adds a line · Ctrl-G cancels"
+            if multiline
             else "Enter confirms · Ctrl-G cancels"
         )
         self._modal_container = Frame(
@@ -1810,7 +1868,12 @@ class TuiUI(TerminalUI):
                 picker.items.extend(rows)
                 if not rows:
                     picker.more = None
-                picker.index = max(0, len(picker.items) - len(rows))
+                # A search shows only its matches: keep the selected one.
+                if not (self._modal_input and self._modal_input.text.strip()):
+                    picker.index = len(picker.items) - len(rows)
+                picker.index = max(
+                    0, min(picker.index, len(self._matching_items()) - 1)
+                )
         except (ClientError, OSError, httpx.HTTPError) as exc:
             picker.error = "Could not load more. Press Enter to retry: " + str(exc)
         finally:
