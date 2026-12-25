@@ -1,7 +1,8 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
-import type { ApiClient } from "../api/client";
+import { ApiError, type ApiClient } from "../api/client";
+import { BUTLER_GOAL_MODELS_CHANGED_EVENT } from "../api/butlerGoalModels";
 import type { ButlerReviewerModels } from "../api/butlerReviewerModels";
 import { ButlerReviewerSettings } from "./ButlerReviewerSettings";
 
@@ -113,4 +114,59 @@ it("saves Daybreak Blue for a Codex reviewer", async () => {
   expect(JSON.parse(put[1].body).default.reviewers).toEqual([{
     backend: "harness", profile_id: "codex", model: "gpt-6-sol", cyber_access_program: "daybreakBlue",
   }]);
+});
+
+const pickOpus = async () => {
+  await userEvent.click(await screen.findByRole("button", { name: "Add a reviewer to Any stage" }));
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: "Any stage reviewer 1" }), "harness|claude|opus");
+};
+const changedElsewhere = () => act(async () => {
+  window.dispatchEvent(new Event(BUTLER_GOAL_MODELS_CHANGED_EVENT));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+});
+const theirs = snapshot({ revision: 5, source: "settings", default: { stage: "", reviewers: [{ backend: "provider", profile_id: "router", model: "flash" }] } });
+
+it("keeps unsaved rows when only goal models change", async () => {
+  request.mockImplementation(async () => snapshot());
+  render(<ButlerReviewerSettings api={api} />);
+  await pickOpus();
+  await userEvent.click(screen.getByRole("button", { name: "Add a reviewer to Discovery" }));
+  await changedElsewhere();
+  expect(request).toHaveBeenCalledTimes(2);
+  expect(screen.getByRole("combobox", { name: "Any stage reviewer 1" })).toHaveValue("harness|claude|opus");
+  expect(screen.getByRole("combobox", { name: "Discovery reviewer 1" })).toBeVisible();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByRole("button", { name: "Save reviewers" })).toBeEnabled();
+});
+
+it("says so before unsaved rows replace reviewers saved elsewhere, and Discard shows those", async () => {
+  request.mockResolvedValueOnce(snapshot()).mockResolvedValue(theirs);
+  render(<ButlerReviewerSettings api={api} />);
+  await pickOpus();
+  await changedElsewhere();
+  expect(screen.getByRole("alert")).toHaveTextContent("Reviewers were saved elsewhere");
+  expect(screen.getByRole("combobox", { name: "Any stage reviewer 1" })).toHaveValue("harness|claude|opus");
+  expect(screen.queryByRole("button", { name: "Save reviewers" })).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Discard reviewer changes" }));
+  expect(screen.getByRole("combobox", { name: "Any stage reviewer 1" })).toHaveValue("provider|router|flash");
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("a save Core refuses as outdated keeps the rows and offers to replace the newer ones", async () => {
+  let current = snapshot();
+  request.mockImplementation(async (_path: string, init?: { method?: string; body?: string }) => {
+    if (init?.method !== "PUT") return current;
+    const body = JSON.parse(init.body ?? "{}");
+    if (body.expected_revision !== current.revision) throw new ApiError("Reviewers changed elsewhere; reload before saving", 409);
+    return snapshot({ default: body.default, revision: current.revision + 1, source: "settings" });
+  });
+  render(<ButlerReviewerSettings api={api} />);
+  await pickOpus();
+  current = theirs;
+  await userEvent.click(screen.getByRole("button", { name: "Save reviewers" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Reviewers were saved elsewhere");
+  await userEvent.click(screen.getByRole("button", { name: "Replace saved reviewers" }));
+  expect(await screen.findByText("Saved. The next review uses it.")).toBeVisible();
+  expect(screen.getByRole("combobox", { name: "Any stage reviewer 1" })).toHaveValue("harness|claude|opus");
+  expect(screen.queryByRole("alert")).toBeNull();
 });

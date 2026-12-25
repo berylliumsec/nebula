@@ -927,6 +927,44 @@ describe("NebulaControlAssistant", () => {
     expect(getChatAssistantConfig).toHaveBeenCalledWith("control");
   });
 
+  it.each(["saved", "refused"])("a slow settings save that is %s leaves the project opened meanwhile alone", async (outcome) => {
+    const user = userEvent.setup();
+    const session = (project: string) => ({ ...savedButler, id: `control-${project}`, engagementId: project });
+    const config = (id: string, effort: string) => ({ sessionId: id, revision: 1, settings: { backend: "harness", profileId: "local", model: "model", harnessReasoningEffort: effort } });
+    let finish!: () => void;
+    const updateChatAssistantConfig = vi.fn(() => new Promise<void>((resolve, reject) => {
+      finish = () => outcome === "saved" ? resolve() : reject(new Error("Project A refused"));
+    }));
+    const api = {
+      getControlAssistantSession: vi.fn(async (project: string) => session(project)),
+      getChatAssistantConfig: vi.fn(async (id: string) => config(id, id === "control-a" ? "low" : "high")),
+      updateChatAssistantConfig, listChatMessages: vi.fn().mockResolvedValue([]),
+    };
+    const shows = (project: string) => vi.mocked(useWorkspace).mockReturnValue({
+      api, engagement: { id: project, name: project }, providers: [],
+      harnesses: [{ id: "local", name: "Local", kind: "codex_app_server", enabled: true, healthy: true, localOnly: true, permitsSensitiveData: true, models: ["model"], defaultModel: "model",
+        modelOptions: [{ model: "model", reasoningEfforts: ["low", "high", "max"].map((id) => ({ id, label: id, description: "" })), serviceTiers: [] }] }],
+    } as unknown as ReturnType<typeof useWorkspace>);
+    shows("a");
+    const tree = () => <DialogProvider><ThemeProvider><NebulaControlAssistant onNavigate={vi.fn()} onOpenSetting={vi.fn()} /></ThemeProvider></DialogProvider>;
+    const view = render(tree());
+    const effort = () => screen.getByRole("combobox", { name: "Butler effort" });
+    await user.click(screen.getByRole("button", { name: "Open Butler" }));
+    await user.click(screen.getByRole("button", { name: "Butler settings" }));
+    await waitFor(() => expect(effort()).toHaveValue("low"));
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(updateChatAssistantConfig).toHaveBeenCalledTimes(1));
+    shows("b");
+    view.rerender(tree());
+    await user.click(screen.getByRole("button", { name: "Butler settings" }));
+    await waitFor(() => expect(effort()).toHaveValue("high"));
+    await user.selectOptions(effort(), "max");
+    await act(async () => { finish(); await new Promise((resolve) => setTimeout(resolve, 50)); });
+    expect(effort()).toHaveValue("max");
+    expect(screen.queryByText(/^Saved\. Applies/)).not.toBeInTheDocument();
+    expect(screen.queryByText("Project A refused")).not.toBeInTheDocument();
+  });
+
   it("sends provider effort without Codex-only settings after Core readback", async () => {
     const user = userEvent.setup();
     const saved = {

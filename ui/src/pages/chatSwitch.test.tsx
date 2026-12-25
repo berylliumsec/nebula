@@ -7,6 +7,10 @@ import { ThemeProvider } from "../state/ThemeContext";
 import { WorkspaceProvider } from "../state/WorkspaceContext";
 import { mockChatViewport } from "../test/chatViewport";
 
+vi.mock("../components/ExecutionHistory", () => ({
+  ExecutionHistory: ({ onChatAttached }: { onChatAttached: (id: string) => void }) => <button type="button" onClick={() => onChatAttached("s3")}>Attach to chat</button>,
+}));
+
 // Work started in one chat (Alpha, s1) and finished after the operator opened
 // another (Beta, s2) must never land in the chat that is open by then.
 
@@ -88,7 +92,7 @@ beforeEach(() => {
     if (path.endsWith("health")) return json({ status: "ok", version: "3.0.0", mode: "local", runner: "unavailable", human_pty: "unavailable" });
     if (path === "engagements") return json([{ ...entity, id: "e1", name: "Project", description: "", status: "active", tags: [], metadata: {} }]);
     if (path === "providers") return json([{ ...entity, id: "p1", name: "Local", provider_type: "vllm", endpoint: null, enabled: true, is_local: true, secret_ref: secretRef, model_allowlist: ["m"], capabilities: { streaming: true, vision: true, image_input: true }, privacy: { local_only: true, residency: [], permits_sensitive_data: false }, metadata: { default_model: "m" } }]);
-    if (path === "harnesses") return json(backend === "harness" ? [{ ...entity, id: "h1", name: "Harness", kind: "codex_app_server", connection_mode: "spawn", transport: "stdio", executable: "codex", auth_mode: "existing_session", enabled: true, default_model: "m", privacy: { local_only: true, permits_sensitive_data: true }, capabilities: { models: ["m"], checked_at: entity.updated_at, authentication_state: "verified", steering: true, interruption: true } }] : []);
+    if (path === "harnesses") return json(backend === "harness" ? [{ ...entity, id: "h1", name: "Harness", kind: "codex_app_server", connection_mode: "spawn", transport: "stdio", executable: "codex", auth_mode: "existing_session", enabled: true, default_model: "m", privacy: { local_only: true, permits_sensitive_data: true }, capabilities: { models: ["m"], checked_at: entity.updated_at, authentication_state: "verified", steering: true, interruption: true, subagent_control: true, checkpoint_rewind: true } }] : []);
     if (path === "chat-sessions") return json(chats);
     const listed = chats.find((item) => path === `chat-sessions/${item.id}`);
     if (listed) return json(listed);
@@ -356,4 +360,140 @@ it("a slow Always allow on this host still approves the command but does not tak
   await settle(300);
   type("Hello Beta");
   expect(screen.getByRole("button", { name: "Send message" })).toBeEnabled();
+}, 30_000);
+
+const failure = () => json({ detail: "Alpha's action failed" }, 500);
+const activity = (session: string, extra: object) => ({
+  schema_version: "nebula.harness-activity/v2", id: `event-${session}`, type: "item_upsert", vendor: "claude_agent_sdk",
+  harness_turn_id: `ht-${session}`, harness_session_id: `hs-${session}`, item_status: "in_progress", payload: {}, ...extra,
+});
+const conversationAction = async (title: string, action: string | RegExp) => {
+  fireEvent.click(screen.getByRole("button", { name: `More actions for ${title}` }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: action }));
+};
+
+it("a linked chat that opens slowly does not replace the chat chosen meanwhile", async () => {
+  await open();
+  const visit = async (query: string) => {
+    await act(async () => { window.history.pushState({}, "", `/projects/e1/workbench?${query}`); window.dispatchEvent(new PopStateEvent("popstate")); });
+  };
+  await visit("view=activity&session=s1");
+  const finish = hold("GET chat-sessions/s3", () => chat("s3", "Attached"));
+  fireEvent.click(await screen.findByRole("button", { name: "Attach to chat" }));
+  await waitFor(() => expect(sent("GET chat-sessions/s3")).toHaveLength(1));
+  await visit("view=chat&session=s2");
+  await screen.findByText("Saved in s2");
+  await finish();
+  expect(openSession()).toBe("s2");
+  expect(transcript()).toContain("Saved in s2");
+}, 30_000);
+
+it.each([
+  ["Stop subagent", "POST harness-turns/ht-s1/tasks/task-1/stop", { item_id: "task-1", item_kind: "subagent", item_status: "running", title: "Look around", payload: { task_id: "task-1", task_type: "local_agent", stoppable: true } }],
+  ["Rewind", "POST harness-sessions/hs-other/checkpoints/rewind", { type: "checkpoint", item_id: "cp-1", harness_session_id: "hs-other", item_status: "completed" }],
+] as const)("a failed %s is not reported in the chat opened meanwhile", async (name, route, event) => {
+  backend = "harness";
+  await open();
+  await say("Question for Alpha", "s1");
+  await act(async () => { streams.s1.send(activity("s1", event)); });
+  await settle();
+  document.querySelectorAll<HTMLButtonElement>(".chat-scroll button[aria-expanded='false']").forEach(button => fireEvent.click(button));
+  await settle();
+  document.querySelectorAll<HTMLButtonElement>(".chat-scroll button[aria-expanded='false']").forEach(button => fireEvent.click(button));
+  const finish = hold(route, failure);
+  fireEvent.click((await screen.findAllByRole("button", { name: new RegExp(name) }))[0]);
+  if (name === "Rewind") fireEvent.click(await screen.findByRole("button", { name: "Rewind files" }));
+  await waitFor(() => expect(sent(route)).toHaveLength(1));
+  await pick("Beta");
+  await finish();
+  expect(screen.queryByText(/Alpha's action failed/)).toBeNull();
+}, 30_000);
+
+it.each(["saved", "refused"])("a slow Continue as mission that is %s leaves the chat opened meanwhile alone", async (outcome) => {
+  backend = "harness";
+  await open();
+  const finish = hold("POST missions", () => outcome === "saved" ? { ...entity, id: "run-1", engagement_id: "e1", name: "Continue", objective: "x", status: "queued", metadata: {} } : failure());
+  await conversationAction("Chat Alpha", "Continue as mission");
+  await waitFor(() => expect(sent("POST missions")).toHaveLength(1));
+  await pick("Beta");
+  await finish();
+  expect(new URLSearchParams(location.search).get("view")).toBe("chat");
+  expect(screen.queryByText(/Alpha's action failed/)).toBeNull();
+}, 30_000);
+
+it("a slow side chat neither blocks nor reports in the chat opened meanwhile", async () => {
+  await open();
+  const finish = hold("POST chat/sessions/s1/fork", failure);
+  const openTools = () => fireEvent.click(screen.getByRole("button", { name: "Chat tools" }));
+  openTools();
+  fireEvent.click(screen.getByRole("button", { name: /^New side chat/ }));
+  await waitFor(() => expect(sent("POST chat/sessions/s1/fork")).toHaveLength(1));
+  await pick("Beta");
+  openTools();
+  expect(screen.getByRole("button", { name: /^New side chat/ })).toBeEnabled();
+  await finish();
+  expect(screen.queryByText(/Alpha's action failed/)).toBeNull();
+}, 30_000);
+
+it("a slow harness answer neither blocks nor reports in the chat opened meanwhile", async () => {
+  backend = "harness";
+  replies["GET harness-turns/ht-s1/interactions"] = () => [{ ...entity, id: "i1", harness_turn_id: "ht-s1", status: "pending", kind: "user_input", prompt: "Which host?", questions: [{ id: "host", question: "Host" }] }];
+  await open();
+  await say("Question for Alpha", "s1");
+  await act(async () => { streams.s1.send(activity("s1", { type: "interaction", item_id: "i1", item_status: "waiting_input" })); });
+  const finish = hold("POST harness-interactions/i1/decision", failure);
+  fireEvent.click(await screen.findByRole("button", { name: "Decline" }));
+  await waitFor(() => expect(sent("POST harness-interactions/i1/decision")).toHaveLength(1));
+  await pick("Beta");
+  await say("Question for Beta", "s2");
+  replies["POST harness-turns/ht-s2/steer"] = () => ({});
+  type("Guidance for Beta");
+  fireEvent.submit(composer().closest("form")!);
+  await waitFor(() => expect(sent("POST harness-turns/ht-s2/steer")).toHaveLength(1));
+  await finish();
+  expect(screen.queryByText(/Alpha's action failed/)).toBeNull();
+}, 30_000);
+
+it("Stop cancels the open chat's turn, not one remembered from the chat left", async () => {
+  const waiting = (session: string, approval: string) => ({ ...entity, id: `turn-${session}`, session_id: session, status: "waiting_approval", approval_id: approval, tool_call_ids: [] });
+  const approval = (id: string, status: string) => ({ ...entity, id, engagement_id: "e1", status, exact_request: { tool_name: "terminal.run", arguments: {} }, expected_effects: [] });
+  for (const session of ["s1", "s2"]) {
+    replies[`GET chat/sessions/${session}/pending-turn`] = () => waiting(session, `a-${session}`);
+    replies[`GET chat/sessions/${session}/state`] = () => ({ schema: "nebula.session-state/v1", session_id: session, revision: 1, turn_id: `turn-${session}`, harness_turn_id: null, execution: "waiting_approval", busy: true, detail: "", connection: "connected", actions: [], decisions: [], pending: [] });
+    replies[`POST chat/turns/turn-${session}/cancel`] = () => ({ ...waiting(session, `a-${session}`), engagement_id: "e1", status: "cancelled" });
+  }
+  // Alpha's decision is recorded, so its turn is known without a stream.
+  replies["GET approvals/a-s1"] = () => approval("a-s1", "approved");
+  replies["GET approvals/a-s2"] = () => approval("a-s2", "pending");
+  await open();
+  await pick("Beta");
+  fireEvent.click((await screen.findAllByRole("button", { name: /^Stop/ }))[0]);
+  await waitFor(() => expect(requests.filter(item => item.at.endsWith("/cancel")).map(item => item.at)).toEqual(["POST chat/turns/turn-s2/cancel"]));
+}, 30_000);
+
+it("a slow delete does not close the chat opened meanwhile or lose its draft", async () => {
+  await open();
+  const finish = hold("DELETE chat-sessions/s1", () => null);
+  await conversationAction("Chat Alpha", /^Delete(?! all)/);
+  fireEvent.click(await screen.findByRole("button", { name: "Delete conversation" }));
+  await waitFor(() => expect(sent("DELETE chat-sessions/s1")).toHaveLength(1));
+  await pick("Beta");
+  type("Beta draft");
+  await finish();
+  expect(openSession()).toBe("s2");
+  expect(composer()).toHaveValue("Beta draft");
+}, 30_000);
+
+it("a slow rename does not close the name field opened since on another chat", async () => {
+  await open();
+  const finish = hold("PATCH chat-sessions/s1", () => ({ ...chat("s1", "Alpha renamed"), revision: 2 }));
+  await conversationAction("Chat Alpha", /Rename/);
+  const field = () => screen.getByRole("textbox", { name: /^Rename conversation/ });
+  fireEvent.change(field(), { target: { value: "Alpha renamed" } });
+  fireEvent.submit(field().closest("form")!);
+  await waitFor(() => expect(sent("PATCH chat-sessions/s1")).toHaveLength(1));
+  await conversationAction("Chat Beta", /Rename/);
+  fireEvent.change(field(), { target: { value: "Beta typed" } });
+  await finish();
+  expect(field()).toHaveValue("Beta typed");
 }, 30_000);

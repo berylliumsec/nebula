@@ -629,12 +629,13 @@ export function ButlerModePage() {
         updated = await write();
       }
       setThreads((items) => items.map((item) => item.sessionId === sessionId ? { ...item, title: updated.title } : item));
-      setRename(undefined);
+      // Close only the field this save came from, not one opened since.
+      setRename((prior) => prior?.sessionId === sessionId && prior.busy ? undefined : prior);
       threadsEtag.current = undefined;
       threadsPoll.current?.poke();
     } catch (caught) {
       void logCaughtDiagnostic("interface.butler_mode.thread_rename_failed", "Butler mode could not rename a thread.", caught, "butler_mode");
-      setRename((prior) => prior && prior.sessionId === sessionId ? { ...prior, busy: false, error: `${caught instanceof Error ? caught.message : "Core could not rename this thread."} The name is unchanged.` } : prior);
+      setRename((prior) => prior?.sessionId === sessionId && prior.busy ? { ...prior, busy: false, error: `${caught instanceof Error ? caught.message : "Core could not rename this thread."} The name is unchanged.` } : prior);
     }
   };
   // Archives or deletes one thread in Core and drops it from Butler mode; throws when Core refuses.

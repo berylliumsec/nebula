@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -68,8 +68,9 @@ function reportsTree(route: string) {
     <Routes><Route path="/projects/:projectId/reports/:resourceId?" element={<>
       <ReportsPage />
       <NavigateButton to="/projects/project-1/reports/report-2" />
+      <NavigateButton to="/elsewhere" />
       <RouterPath />
-    </>} /></Routes>
+    </>} /><Route path="*" element={<RouterPath />} /></Routes>
   </DialogProvider></MemoryRouter>;
 }
 
@@ -101,6 +102,45 @@ describe("report editor", () => {
     const second = await screen.findByRole("dialog", {name: "Permanently delete Perimeter assessment?"});
     await user.click(within(second).getByRole("button", {name: "Delete report"}));
     await waitFor(() => expect(workspace.deleteReport).toHaveBeenCalledWith("report-1", "project-1", 1));
+  });
+
+  it.each(["leaving", "cancelling"])("creates a slow report without opening it after %s", async (how) => {
+    let finish!: (created: ReportSummary) => void;
+    workspace.createReport.mockReturnValue(new Promise<ReportSummary>((resolve) => { finish = resolve; }));
+    const user = userEvent.setup();
+    renderReports("/projects/project-1/reports/report-1");
+    await user.click(screen.getAllByRole("button", { name: /New report/ })[0]);
+    const dialog = await screen.findByRole("dialog", { name: "New report" });
+    await user.type(within(dialog).getByRole("textbox", { name: "Title" }), "Slow");
+    await user.click(within(dialog).getByRole("button", { name: "Create report" }));
+    if (how === "leaving") await user.click(screen.getByText("Navigate to /elsewhere"));
+    else {
+      await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+      await user.click(screen.getAllByRole("button", { name: /New report/ })[0]);
+      await user.type(within(await screen.findByRole("dialog", { name: "New report" })).getByRole("textbox", { name: "Title" }), "Another");
+    }
+    const path = screen.getByLabelText("Router path").textContent;
+    await act(async () => { finish(report("report-9", "Slow")); await new Promise((resolve) => setTimeout(resolve, 50)); });
+    expect(workspace.createReport).toHaveBeenCalledTimes(1);
+    expect(screen.getByLabelText("Router path")).toHaveTextContent(path!);
+    if (how === "cancelling") expect(within(screen.getByRole("dialog", { name: "New report" })).getByRole("textbox", { name: "Title" })).toHaveValue("Another");
+  });
+
+  it.each(["/elsewhere", "/projects/project-1/reports/report-2"])("deletes a slow report without leaving %s", async (to) => {
+    let finish!: () => void;
+    workspace.api = {};
+    workspace.reports = [report("report-1", "Perimeter assessment"), report("report-2", "Cloud review")];
+    workspace.deleteReport.mockReturnValue(new Promise<void>((resolve) => { finish = resolve; }));
+    const user = userEvent.setup();
+    renderReports("/projects/project-1/reports/report-1");
+    await user.click(screen.getByRole("button", { name: "Delete report" }));
+    await user.click(within(await screen.findByRole("dialog", { name: /Permanently delete/ })).getByRole("button", { name: "Delete report" }));
+    await waitFor(() => expect(workspace.deleteReport).toHaveBeenCalled());
+    await user.click(screen.getByText(`Navigate to ${to}`));
+    if (to !== "/elsewhere") await user.type(await screen.findByDisplayValue("Cloud review"), " draft");
+    await act(async () => { finish(); await new Promise((resolve) => setTimeout(resolve, 50)); });
+    expect(screen.getByLabelText("Router path")).toHaveTextContent(to);
+    if (to !== "/elsewhere") expect(screen.getByDisplayValue("Cloud review draft")).toBeInTheDocument();
   });
 
   it("keeps final reports and unsaved edits out of the deletion path", async () => {

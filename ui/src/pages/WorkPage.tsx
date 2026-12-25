@@ -130,6 +130,9 @@ export function WorkPage() {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
+  // Why an action was refused, kept with the item or board it was made on. A
+  // refresh does not clear it: the message explains what that refresh shows.
+  const [actionErrors, setActionErrors] = useState<Record<string, string>>({});
   const [liveState, setLiveState] = useState<"connecting" | "live" | "reconnecting" | "offline">("connecting");
   const [showCreate, setShowCreate] = useState(false);
   const [trackingAgent, setTrackingAgent] = useState<{ sessionId: string; projectId: string; title: string } | null>(null);
@@ -149,6 +152,21 @@ export function WorkPage() {
   const [projectStage, setProjectStage] = useState<ProjectStageRollup>();
   const [outcomeChoice, setOutcomeChoice] = useState("");
   const [outcomeReason, setOutcomeReason] = useState("");
+  const outcomeDraft = useRef({ choice: outcomeChoice, reason: outcomeReason });
+  outcomeDraft.current = { choice: outcomeChoice, reason: outcomeReason };
+  // What is on screen now. A save can finish after the operator moved on.
+  const place = `${projectId ?? ""}/${itemId ?? ""}`;
+  const shown = useRef({ mounted: true, projectId, place });
+  shown.current = { ...shown.current, projectId, place };
+  useEffect(() => {
+    shown.current.mounted = true;
+    return () => { shown.current.mounted = false; };
+  }, []);
+  const placeIsShown = () => shown.current.mounted && shown.current.place === place;
+  const setActionError = (message?: string) => setActionErrors(({ [place]: _previous, ...others }) => message ? { ...others, [place]: message } : others);
+  // Leaving drops a message already read; one that arrives later waits there.
+  useEffect(() => () => setActionErrors(({ [place]: _read, ...others }) => others), [place]);
+  const shownError = actionErrors[place] ?? error;
   const [stageFilter, setStageFilter] = useState<"all" | "gap" | "blocked">("all");
   // Each item keeps its own unsent check-in, so one is never saved to another item; a live update does not replace it.
   const [checkInDrafts, setCheckInDrafts] = useState<Record<string, CheckInDraft>>({});
@@ -550,8 +568,8 @@ export function WorkPage() {
     event.preventDefault();
     if (!api || !title.trim()) return;
     const target = projectId ?? createProjectId;
-    if (!target) { setError("Choose a project first."); return; }
-    setBusy(true); setError(undefined);
+    if (!target) { setActionError("Choose a project first."); return; }
+    setBusy(true); setActionError(undefined);
     try {
       const item = await api.request<WorkItem>(`engagements/${encodeURIComponent(target)}/work`, {
         method: "POST", body: JSON.stringify({
@@ -563,10 +581,10 @@ export function WorkPage() {
       });
       setTitle(""); setDescription(""); setCreateStage(""); setCreateKind(""); setCreateParent(""); setShowCreate(false);
       await reloadView();
-      navigate(projectSurface(target, "work", item.id));
+      if (placeIsShown()) navigate(projectSurface(target, "work", item.id));
     } catch (failure) {
       void logCaughtDiagnostic("interface.work_page.create_failed", "A Work task could not be created.", failure, "work_page");
-      setError(errorText(failure));
+      setActionError(errorText(failure));
     }
     finally { setBusy(false); }
   };
@@ -574,7 +592,7 @@ export function WorkPage() {
   const checkIn = async (event: FormEvent) => {
     event.preventDefault();
     if (!api || !projectId || !selectedItem || !summary.trim()) return;
-    setBusy(true); setError(undefined);
+    setBusy(true); setActionError(undefined);
     try {
       await api.request<WorkUpdate>(`engagements/${encodeURIComponent(projectId)}/work/${encodeURIComponent(selectedItem.id)}/updates`, {
         // An untouched status is left out (unless a blocker makes it Blocked), so Core keeps the item's latest status instead of this page's older copy.
@@ -585,14 +603,14 @@ export function WorkPage() {
       editCheckIn(selectedItem.id, { status: undefined });
     } catch (failure) {
       void logCaughtDiagnostic("interface.work_page.check_in_failed", "A Work update could not be saved.", failure, "work_page");
-      setError(errorText(failure));
+      setActionError(errorText(failure));
     }
     finally { setBusy(false); }
   };
 
   const changeStage = async (stage: string) => {
     if (!api || !projectId || !selectedItem) return;
-    setBusy(true); setError(undefined);
+    setBusy(true); setActionError(undefined);
     try {
       await api.request<WorkItem>(`engagements/${encodeURIComponent(projectId)}/work/${encodeURIComponent(selectedItem.id)}`, {
         method: "PATCH", body: JSON.stringify({ stage: stage || null, expected_revision: selectedItem.revision }),
@@ -600,7 +618,7 @@ export function WorkPage() {
       await reloadView();
     } catch (failure) {
       void logCaughtDiagnostic("interface.work_page.stage_failed", "A Work item's stage could not be changed.", failure, "work_page");
-      setError(failure instanceof ApiError && failure.status === 409 ? "This item changed. Its latest version is shown; choose the stage again." : errorText(failure));
+      setActionError(failure instanceof ApiError && failure.status === 409 ? "This item changed. Its latest version is shown; choose the stage again." : errorText(failure));
       await reloadView();
     } finally { setBusy(false); }
   };
@@ -610,23 +628,25 @@ export function WorkPage() {
     event.preventDefault();
     if (!api || !projectId || !selectedItem || !chosenOutcome) return;
     if (chosenOutcome.final && !outcomeReason.trim()) return;
-    setBusy(true); setError(undefined);
+    setBusy(true); setActionError(undefined);
     try {
       await api.request<WorkItem>(`engagements/${encodeURIComponent(projectId)}/work/${encodeURIComponent(selectedItem.id)}`, {
         method: "PATCH", body: JSON.stringify({ outcome: chosenOutcome.key, outcome_reason: outcomeReason.trim() || null, expected_revision: selectedItem.revision }),
       });
-      setOutcomeChoice(""); setOutcomeReason("");
+      if (placeIsShown() && outcomeDraft.current.choice === outcomeChoice && outcomeDraft.current.reason === outcomeReason) {
+        setOutcomeChoice(""); setOutcomeReason("");
+      }
       await reloadView();
     } catch (failure) {
       void logCaughtDiagnostic("interface.work_page.outcome_failed", "A Work item's outcome could not be saved.", failure, "work_page");
-      setError(failure instanceof ApiError && failure.status === 409 && !/open/i.test(failure.message) ? "This item changed. Its latest version is shown; set the outcome again." : errorText(failure));
+      setActionError(failure instanceof ApiError && failure.status === 409 && !/open/i.test(failure.message) ? "This item changed. Its latest version is shown; set the outcome again." : errorText(failure));
       await reloadView();
     } finally { setBusy(false); }
   };
 
   const reopen = async () => {
     if (!api || !projectId || !selectedItem) return;
-    setBusy(true); setError(undefined);
+    setBusy(true); setActionError(undefined);
     try {
       await api.request<WorkItem>(`engagements/${encodeURIComponent(projectId)}/work/${encodeURIComponent(selectedItem.id)}`, {
         method: "PATCH", body: JSON.stringify({ outcome: null, expected_revision: selectedItem.revision }),
@@ -634,7 +654,7 @@ export function WorkPage() {
       await reloadView();
     } catch (failure) {
       void logCaughtDiagnostic("interface.work_page.reopen_failed", "A Work item could not be reopened.", failure, "work_page");
-      setError(errorText(failure));
+      setActionError(errorText(failure));
       await reloadView();
     } finally { setBusy(false); }
   };
@@ -656,16 +676,16 @@ export function WorkPage() {
 
   const toggle = async () => {
     if (!api || !projectId) return;
-    setBusy(true); setError(undefined);
+    setBusy(true); setActionError(undefined);
     try {
       const saved = await api.request<{ work_enabled: boolean }>(`engagements/${encodeURIComponent(projectId)}/work/setting`, {
         method: "PATCH", body: JSON.stringify({ enabled: !enabled }),
       });
-      setEnabled(saved.work_enabled);
+      if (shown.current.projectId === projectId) setEnabled(saved.work_enabled);
       await reloadView();
     } catch (failure) {
       void logCaughtDiagnostic("interface.work_page.setting_failed", "Work agent access could not be changed.", failure, "work_page");
-      setError(errorText(failure));
+      setActionError(errorText(failure));
     }
     finally { setBusy(false); }
   };
@@ -687,7 +707,7 @@ export function WorkPage() {
     </header>
     {projectId && <p className="work-setting-note">{enabled ? "Agents can update this project through Nebula's built-in MCP. New updates appear live." : "Agent tools are off. Existing Work records remain visible. Enable them when agents should post updates."}</p>}
     {projectId && selectedProject?.parentEngagementId && projectById.has(selectedProject.parentEngagementId) && <Link className="work-parent-link" to={projectSurface(selectedProject.parentEngagementId, "work")}><ArrowLeft size={14} /> {projectById.get(selectedProject.parentEngagementId)?.name}</Link>}
-    {error && <div className="work-error" role="alert"><CircleAlert size={17} /><span>{error}</span><button type="button" className="button quiet" onClick={() => void reloadView()}>Retry</button></div>}
+    {shownError && <div className="work-error" role="alert"><CircleAlert size={17} /><span>{shownError}</span><button type="button" className="button quiet" onClick={() => { setActionError(undefined); void reloadView(); }}>Retry</button></div>}
     {loading ? <div className="work-loading" role="status">Loading Work…</div> : <>
       <section className="work-summary" aria-label="Work summary">
         {summaryOptions.map((option) => <button key={option.id} type="button" aria-label={`${option.count} ${option.label}`} aria-pressed={summaryView === option.id} aria-controls={summaryView ? "work-summary-detail" : undefined} data-empty={option.count === 0 ? "true" : undefined} onClick={() => setSummaryView(option.id)}><strong>{option.count}</strong><span>{option.label}</span></button>)}

@@ -260,6 +260,8 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
   const workspaceUploadAbort = useRef<AbortController | undefined>(undefined);
   const activeImageProject = useRef(engagement?.id);
   activeImageProject.current = engagement?.id;
+  // Counts the times the settings form was opened and read from Core.
+  const settingsVisit = useRef(0);
   const panel = useRef<HTMLDivElement>(null);
   const body = useRef<HTMLDivElement>(null);
   const transcript = useRef<HTMLDivElement>(null);
@@ -668,6 +670,7 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
   useEffect(() => {
     if (!settingsOpen) { setSettingsBusy(false); return; }
     if (!api || !engagement?.id) return;
+    settingsVisit.current += 1;
     let current = true;
     const settingsAbort = new AbortController();
     setSettingsBusy(true);
@@ -748,6 +751,11 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
 
   const saveSettings = async () => {
     if (!api || !selectedSettingsRuntime || settingsBusy || busy) return;
+    const projectId = engagement?.id;
+    const visit = settingsVisit.current;
+    // The save belongs to this project and this form. Another project's
+    // settings, or the form reopened since, hold their own values and edits.
+    const formIsShown = () => activeImageProject.current === projectId && settingsVisit.current === visit;
     setSettingsBusy(true);
     setSettingsError("");
     setSettingsStatus("");
@@ -773,6 +781,7 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
         : { ...model, harnessReasoningEffort: effortDraft || null, ...(cyberChoices.length ? { harnessCyberAccessProgram: cyberDraft } : {}), ...subagents };
       await api.updateChatAssistantConfig(targetSessionId, current.revision, patch);
       const saved = await api.getChatAssistantConfig(targetSessionId);
+      if (!formIsShown()) return;
       setSessionConfig(saved.settings);
       setSettingsRevision(saved.revision);
       setRuntimeDraft("");
@@ -788,10 +797,12 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
           : "Saved for Butler’s first message.");
     } catch (caught) {
       void logDiagnostic({ level: "error", eventCode: "interface.nebula_assistant.settings_save_failed", message: "Butler settings could not be saved.", outcome: "failure", stage: "settings", retryable: true, exception: caught });
+      if (!formIsShown()) return;
       setSettingsError(caught instanceof Error ? caught.message : "Could not save Butler settings. Reload and retry.");
       if (sessionId) {
         try {
           const saved = await api.getChatAssistantConfig(sessionId);
+          if (!formIsShown()) return;
           setSessionConfig(saved.settings);
           setSettingsRevision(saved.revision);
         } catch (refreshError) {
@@ -799,7 +810,7 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
           void logDiagnostic({ level: "warning", eventCode: "interface.nebula_assistant.settings_refresh_after_save_failed", message: "Butler settings could not be refreshed after a failed save.", outcome: "failure", stage: "settings", retryable: true, exception: refreshError });
         }
       }
-    } finally { setSettingsBusy(false); }
+    } finally { if (formIsShown()) setSettingsBusy(false); }
   };
 
   useEffect(() => {

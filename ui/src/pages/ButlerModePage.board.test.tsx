@@ -163,6 +163,27 @@ it("renames the open thread, keeps Butler's later name out, and keeps the old na
   expect(within(thread).getByRole("textbox", { name: "Thread name" })).toHaveValue("Board summary v2");
 });
 
+it("a slow rename does not close the name field opened since on another thread", async () => {
+  const items = ["t1", "t2"].map((id) => ({ session_id: id, title: `Thread ${id}`, project: bounty, state: "idle", updated_at: "2026-11-20T10:00:00Z" }));
+  requestIfChanged.mockImplementation(async (path: string) => path.startsWith("butler/threads")
+    ? { value: { items }, etag: '"threads"' }
+    : { value: poll, etag: '"board"' });
+  getChatSession.mockImplementation(async (id: string) => ({ id, title: `Thread ${id}`, revision: 1 }));
+  let finish!: (value: unknown) => void;
+  renameChatSession.mockReset().mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+  render(<MemoryRouter initialEntries={["/butler?thread=t1"]}><ButlerModePage /></MemoryRouter>);
+  const first = await screen.findByRole("region", { name: "Thread: Thread t1" });
+  await userEvent.click(within(first).getByRole("button", { name: "Rename thread" }));
+  await userEvent.type(within(first).getByRole("textbox", { name: "Thread name" }), " renamed{Enter}");
+  await waitFor(() => expect(renameChatSession).toHaveBeenCalledTimes(1));
+  await userEvent.click(within(screen.getByRole("navigation", { name: "Butler threads" })).getByRole("button", { name: /^Thread t2/ }));
+  const second = await screen.findByRole("region", { name: "Thread: Thread t2" });
+  await userEvent.click(within(second).getByRole("button", { name: "Rename thread" }));
+  await userEvent.type(within(second).getByRole("textbox", { name: "Thread name" }), " typed");
+  await act(async () => { finish({ id: "t1", title: "Thread t1 renamed", revision: 2 }); await new Promise((resolve) => setTimeout(resolve, 50)); });
+  expect(within(second).getByRole("textbox", { name: "Thread name" })).toHaveValue("Thread t2 typed");
+});
+
 it("marks a thread Butler never answered as not answered, and says so when opened", async () => {
   const items = [
     { session_id: "refused", title: "what is the status of this goal?", project: bounty, state: "idle", answered: false, updated_at: "2026-11-20T10:00:00Z" },

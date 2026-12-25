@@ -12,6 +12,7 @@ const socketSpies = vi.hoisted(() => ({
   dispose: vi.fn(),
   resize: vi.fn(),
   sendInput: vi.fn(),
+  output: undefined as ((data: Uint8Array) => void) | undefined,
 }));
 
 const terminalSpies = vi.hoisted(() => ({
@@ -24,8 +25,9 @@ const terminalSpies = vi.hoisted(() => ({
 
 vi.mock("../api/containerTerminal", () => ({
   ContainerTerminalSocket: class {
-    constructor(private readonly options: { session: unknown; onState?: (state: string) => void; onExit?: (result: { outcome: string }) => void }) {
+    constructor(private readonly options: { session: unknown; onState?: (state: string) => void; onExit?: (result: { outcome: string }) => void; onOutput?: (data: Uint8Array) => void }) {
       socketSpies.constructed(options.session);
+      socketSpies.output = options.onOutput;
     }
     connect = () => {
       socketSpies.connect();
@@ -395,6 +397,21 @@ describe("ContainerTerminalPanel", () => {
     expect(await screen.findByText(/Bridge networking is permitted, not guaranteed/)).toBeVisible();
     await user.click(screen.getByRole("button", { name: "Dismiss network boundary notice" }));
     expect(screen.queryByText(/Bridge networking is permitted, not guaranteed/)).not.toBeInTheDocument();
+  });
+
+  it("warns when the runtime prints that host forwarding is disabled", async () => {
+    const api = {
+      baseUrl: "http://127.0.0.1:8765/api/v1",
+      getToken: () => "test-token",
+      recoverContainerTerminals: vi.fn().mockResolvedValue({ sessions: [{ session: session("terminal-1"), runtime }] }),
+      containerTerminalCapacity: vi.fn().mockResolvedValue(capacity(1)),
+      terminalCommandHistoryStatus: vi.fn().mockResolvedValue({}),
+    } as unknown as ApiClient;
+    renderPanel(api);
+    await waitFor(() => expect(socketSpies.output).toBeDefined());
+    const line = new TextEncoder().encode("WARNING: IPv4 forwarding is disabled. Networking will not work.");
+    act(() => { socketSpies.output!(line.slice(0, 20)); socketSpies.output!(line.slice(20)); });
+    expect(await screen.findByText(/host IP forwarding is disabled/)).toBeVisible();
   });
 
   it("prepares and starts exactly one initial terminal during the StrictMode probe", async () => {
