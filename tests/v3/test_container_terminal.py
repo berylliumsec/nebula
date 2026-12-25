@@ -48,7 +48,9 @@ from nebula.v3.domain import (
     RunnerRuntime,
     VpnProfile,
 )
+from nebula.v3.execution_scope import execution_context
 from nebula.v3.exporter import export_engagement
+from nebula.v3.runtime_coordination import ProjectLease
 from nebula.v3.sandbox import (
     PreparedContainerImage,
     SandboxContainerUser,
@@ -261,8 +263,9 @@ class StubTerminalPlatform:
             security_tool_manifest_sha256="d" * 64,
         )
 
-    async def cleanup_operator_terminals(self) -> None:
+    async def cleanup_operator_terminals(self, owned=None) -> None:
         self.cleanup_calls += 1
+        self.cleanup_owned = owned
 
     def workspace_for(self, engagement_id: str):
         del engagement_id
@@ -2374,3 +2377,86 @@ async def test_idempotency_key_can_be_reused_after_the_session_finishes(tmp_path
 
 
 pytestmark = pytest.mark.anyio
+
+
+@async_test
+async def test_a_project_worker_sweeps_only_its_own_terminals(tmp_path):
+    store, engagement, runner, platform, service = await continuity_fixture(tmp_path)
+    other = await store.create(Engagement(name="Another project"))
+    platform.cleanup_owned = "unset"
+    await service.startup()
+    assert platform.cleanup_owned is None  # One Core owns every terminal.
+
+    started, attachment = await start_controllable_terminal(service, engagement)
+    name = runner.requests[0][1]
+    unmarked = f"nebula-terminal-{started.session_id.replace('-', '')}"
+    recovered: list[str | None] = []
+
+    class History:
+        async def recover_spools(self, project_id=None):
+            recovered.append(project_id)
+            return 0
+
+    async def owned_by(project_id):
+        successor = ContainerTerminalService(
+            store=store,
+            tool_platform=platform,  # type: ignore[arg-type]
+            command_history=History(),  # type: ignore[arg-type]
+        )
+        successor._recover_interrupted_events = _nothing  # type: ignore[method-assign]
+        with execution_context(ProjectLease(project_id, "runtime-1", 1)):
+            await successor.startup()
+        return platform.cleanup_owned
+
+    async def _nothing():
+        return None
+
+    mine = await owned_by(engagement.id)
+    for owned in (name, f"{name}-egress", unmarked, f"{unmarked}-egress"):
+        assert mine(owned)
+    theirs = await owned_by(other.id)
+    for foreign in (name, f"{name}-egress", unmarked, f"{unmarked}-egress"):
+        assert not theirs(foreign)
+    assert recovered == [engagement.id, other.id]
+    await service.detach(attachment)
+    await service.shutdown()
+
+
+@pytest.mark.parametrize("entry", ["attach", "claim"])
+@pytest.mark.parametrize("still_failing", [False, True])
+@async_test
+async def test_terminal_is_released_when_its_claim_is_not_saved(
+    tmp_path, entry, still_failing
+):
+    store, engagement, _runner, _platform, service = await continuity_fixture(tmp_path)
+    request = ContainerTerminalPreflightRequest(engagement_id=engagement.id)
+    preview = await service.preflight(request)
+    started = await service.start(
+        ContainerTerminalStartRequest(
+            **request.model_dump(),
+            preview_token=preview.preview_token,
+            preview_fingerprint=preview.preview_fingerprint,
+            client_idempotency_key="unsaved-claim",
+        )
+    )
+    save = service._event
+
+    async def refuse(session, event_type, payload, *, key):
+        if still_failing or key == "claimed":
+            raise OSError("database unavailable")
+        await save(session, event_type, payload, key=key)
+
+    service._event = refuse  # type: ignore[method-assign]
+    with pytest.raises(OSError, match="database unavailable"):
+        await getattr(service, entry)(started.session_id, started.websocket_ticket)
+    service._event = save  # type: ignore[method-assign]
+
+    assert await service.engagement_active(engagement.id) is False
+    if not still_failing:
+        events = await store.replay_operation_events(started.session_id)
+        assert events[-1].payload["error_code"] == "claim_unrecorded"
+    _, attachment = await start_controllable_terminal(
+        service, engagement, idempotency_key="unsaved-claim"
+    )
+    await service.detach(attachment)
+    await service.shutdown()

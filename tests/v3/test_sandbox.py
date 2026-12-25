@@ -1917,3 +1917,28 @@ async def test_stopped_image_build_ends_its_detached_step(tmp_path):
             return
         await asyncio.sleep(0.05)
     pytest.fail("the build step outlived its client")
+
+
+async def test_orphan_cleanup_leaves_terminals_the_caller_does_not_own(
+    tmp_path, monkeypatch
+):
+    runtime = tmp_path / "podman"
+    runtime.write_text("test runtime", encoding="utf-8")
+    runtime.chmod(0o755)
+    monkeypatch.setattr(ContainerSandboxRunner, "_trusted_runtime_paths", (runtime,))
+    runner = ContainerSandboxRunner(runtime=str(runtime))
+    removed: list[str] = []
+
+    async def capture(*arguments):
+        if arguments == ("--version",):
+            return "podman version 4.9.3", "", 0
+        return "nebula-terminal-mine-1\nnebula-terminal-other-1\n", "", 0
+
+    async def remove(name):
+        removed.append(name)
+
+    monkeypatch.setattr(runner, "_capture", capture)
+    monkeypatch.setattr(runner, "_force_remove", remove)
+    await runner.cleanup_terminal_containers(lambda name: "-mine-" in name)
+
+    assert removed == ["nebula-terminal-mine-1"]

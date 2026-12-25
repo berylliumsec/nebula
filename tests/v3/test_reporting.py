@@ -5,6 +5,7 @@ from tests.v3.async_test_support import (
 )
 
 import asyncio
+from io import BytesIO
 import time
 import zipfile
 from functools import wraps
@@ -24,7 +25,11 @@ from nebula.v3.domain import (
     ReportRender,
     ReportRenderStatus,
 )
-from nebula.v3.reporting import ReportRenderError, ReportRenderService
+from nebula.v3.reporting import (
+    ReportRenderError,
+    ReportRenderService,
+    _PdfRenderer,
+)
 from nebula.v3.storage import NebulaStore
 
 
@@ -228,7 +233,9 @@ async def test_report_and_bundle_api_are_authenticated_and_sensitive_export_is_e
         assert (
             await client.get(f"{exports}/{export_id}/download", headers=headers)
         ).status_code == 428
-        bundle = await client.get(f"{exports}/{export_id}/download", headers=acknowledged)
+        bundle = await client.get(
+            f"{exports}/{export_id}/download", headers=acknowledged
+        )
         assert bundle.status_code == 200
         assert bundle.headers["x-nebula-bundle-version"] == "3"
         bundle_path = tmp_path / "api.nebula.zip"
@@ -413,3 +420,46 @@ async def test_render_reports_a_corrupt_artifact_row_as_an_integrity_conflict(
 
 
 pytestmark = pytest.mark.anyio
+
+
+@pytest.mark.parametrize("asset_count", [3, 160, 900])
+def test_pdf_lists_every_asset_of_a_finding_across_pages(asset_count):
+    ids = [f"asset-{index}" for index in range(asset_count)]
+    snapshot = {
+        "report": {"title": "Many assets", "revision": 1, "status": "approved"},
+        # Every other value of a fact table comes from free text as well.
+        "engagement": {
+            "name": "Wide engagement",
+            "status": "active",
+            "client_name": "client " * asset_count,
+        },
+        "scope_policy": None,
+        "findings": [
+            {
+                "id": "finding-1",
+                "title": "Exposed service",
+                "severity": "high",
+                "status": "open",
+                "asset_ids": ids,
+                "description": "Reachable from the internet.",
+            }
+        ],
+        "observations": [],
+        "assets": [
+            {"id": asset_id, "name": f"host-{index}.internal.example.com"}
+            for index, asset_id in enumerate(ids)
+        ],
+        "remediations": [],
+        "evidence": [],
+        "artifacts": [],
+    }
+
+    pdf, _ = _PdfRenderer().build(snapshot)
+
+    text = "".join(
+        "".join((page.extract_text() or "").split())
+        for page in PdfReader(BytesIO(pdf)).pages
+    )
+    for index in (0, asset_count // 2, asset_count - 1):
+        assert f"host-{index}.internal.example.com" in text
+    assert "Reachablefromtheinternet." in text

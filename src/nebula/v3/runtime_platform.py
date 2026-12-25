@@ -554,7 +554,9 @@ class RuntimePlatform:
             scope = (
                 (await self.store.get(ScopePolicy, engagement.scope_policy_id))
                 if engagement.scope_policy_id
-                else ScopePolicy(id=f"scope:{engagement.id}", engagement_id=engagement.id)
+                else ScopePolicy(
+                    id=f"scope:{engagement.id}", engagement_id=engagement.id
+                )
             )
             scope = await effective_scope(self.store, engagement_id, scope)
         search_enabled = web_search_enabled(scope)
@@ -592,8 +594,12 @@ class RuntimePlatform:
                         operator_message=operator_message,
                         operator_turn_id=operator_turn_id,
                         background_case_id=background_case_id,
-                        instructions_root=getattr(self, "butler_instructions_root", None),
-                        background_runtime_local=bool(provider and provider.config.local),
+                        instructions_root=getattr(
+                            self, "butler_instructions_root", None
+                        ),
+                        background_runtime_local=bool(
+                            provider and provider.config.local
+                        ),
                         notebooks=self.mcp_service.notebook_tools.notebooks
                         if self.mcp_service is not None
                         and self.mcp_service.notebook_tools is not None
@@ -606,7 +612,9 @@ class RuntimePlatform:
             plugins = (
                 (await create_capabilities()).plugins()
                 if observer or background_case_id is not None
-                else ButlerCapabilities.deferred_interactive_plugins(create_capabilities)
+                else ButlerCapabilities.deferred_interactive_plugins(
+                    create_capabilities
+                )
             )
             for plugin in plugins:
                 registry.register(plugin)
@@ -856,7 +864,11 @@ class RuntimePlatform:
             "Kali runtime runner is ambiguous; name the preferred profile 'local'"
         )
 
-    async def cleanup_operator_terminals(self) -> None:
+    async def cleanup_operator_terminals(
+        self, owned: Callable[[str], bool] | None = None
+    ) -> None:
+        """Remove orphaned terminals; ``owned`` limits it to those names."""
+
         # Runs at startup: an unreadable profile is skipped, not fatal.
         profiles = self.store.iter_readable_entities(StoredRunnerProfile)
         seen: set[tuple[str, str | None, str, str, str | None]] = set()
@@ -898,7 +910,7 @@ class RuntimePlatform:
                 )
         if runners:
             await gather_diagnostic(
-                *(runner.cleanup_terminal_containers() for runner in runners),
+                *(runner.cleanup_terminal_containers(owned) for runner in runners),
                 feature="sandbox",
                 event_code="sandbox.orphan_cleanup.runner_failed",
                 failure_message="A runner could not complete orphan cleanup.",
