@@ -27,11 +27,12 @@ vi.mock("./AIWritingDialog", () => ({
 }));
 
 vi.mock("./CodeMirrorSurface", () => ({
-  CodeMirrorSurface: ({ ariaLabel = "Code editor", value, definitionRequest, findRequest, referencesRequest, fontSize, tabSize, wordWrap, onChange, onFocus, onSave, onSelectionChange }: { ariaLabel?: string; value: string; definitionRequest?: number; findRequest?: number; referencesRequest?: number; fontSize?: number; tabSize?: number; wordWrap?: boolean; onChange(value: string): void; onFocus?(): void; onSave(): void; onSelectionChange?(text: string, from: number, to: number): void }) => <textarea
+  CodeMirrorSurface: ({ ariaLabel = "Code editor", value, definitionRequest, findRequest, referencesRequest, reveal, fontSize, tabSize, wordWrap, onChange, onFocus, onSave, onSelectionChange }: { ariaLabel?: string; value: string; definitionRequest?: number; findRequest?: number; referencesRequest?: number; reveal?: { line: number }; fontSize?: number; tabSize?: number; wordWrap?: boolean; onChange(value: string): void; onFocus?(): void; onSave(): void; onSelectionChange?(text: string, from: number, to: number): void }) => <textarea
     aria-label={ariaLabel}
     data-find-request={findRequest}
     data-definition-request={definitionRequest}
     data-references-request={referencesRequest}
+    data-reveal-line={reveal?.line}
     data-font-size={fontSize}
     data-tab-size={tabSize}
     data-word-wrap={wordWrap}
@@ -157,6 +158,22 @@ describe("CodeEditorPanel", () => {
     const editor = await openDuplicateLineFile(user);
     await user.click(screen.getByRole("button", { name: "Apply mock suggestion" }));
     expect(editor).toHaveValue("print('a')\nprint('b')\nprint('patched')\n");
+  });
+
+  it("jumps to a requested line only in the file it was requested for", async () => {
+    const user = userEvent.setup();
+    const other = { ...pythonEntry, path: "other.py", name: "other.py" };
+    render(<DialogProvider><WorkbenchEditorProvider><CodeEditorPanel
+      active
+      api={{ listWorkspace: vi.fn().mockResolvedValue(listing([pythonEntry, other])), downloadWorkspaceFile: vi.fn().mockResolvedValue(new Blob(["a\nb\nc\n"])) } as unknown as ApiClient}
+      engagementId="project-1"
+      initialOpenPath="tool.py"
+      initialOpenLine={3}
+    /></WorkbenchEditorProvider></DialogProvider>);
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Code editor" })).toHaveAttribute("data-reveal-line", "3"));
+    await user.click(await screen.findByRole("treeitem", { name: /other\.py/ }));
+    await screen.findByRole("tab", { name: /other\.py/, selected: true });
+    expect(screen.getByRole("textbox", { name: "Code editor" })).not.toHaveAttribute("data-reveal-line");
   });
 
   it("refuses a suggestion when the selected range no longer holds the reviewed text", async () => {

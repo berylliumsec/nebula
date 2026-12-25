@@ -9,6 +9,7 @@ import { openLintPanel } from "@codemirror/lint";
 import { bracketPairColors, indentGuides } from "./editorDecorations";
 import { minimap } from "./editorMinimap";
 import { stickyScroll } from "./editorStickyScroll";
+import { editorText, lineEndings, lineEndingsField, normalizeLineEndings, readLineEndings, setLineEndings } from "./editorLineEndings";
 import { nebulaEditorTheme, nebulaHighlightStyle } from "./editorTheme";
 import { createLanguageServer, type LanguageServerState } from "../api/languageServer";
 import { findReferences, formatDocument, jumpToDefinition, renameSymbol } from "@codemirror/lsp-client";
@@ -251,12 +252,13 @@ export function CodeMirrorSurface({ active, ariaLabel = "Code editor", filePath,
     const lsp = filePath.endsWith(".py") && languageServerRef.current
       ? createLanguageServer(languageServerRef.current.apiBaseUrl, languageServerRef.current.engagementId, languageServerRef.current.token, languageServerRef.current.onState)
       : undefined;
+    const documentLength = normalizeLineEndings(value).length;
     const view = new EditorView({
       parent: mount,
       root,
       state: EditorState.create({
         doc: value,
-        selection: initialViewport ? EditorSelection.single(Math.min(initialViewport.anchor, value.length), Math.min(initialViewport.head, value.length)) : undefined,
+        selection: initialViewport ? EditorSelection.single(Math.min(initialViewport.anchor, documentLength), Math.min(initialViewport.head, documentLength)) : undefined,
         extensions: [
           // Do not use basicSetup/drawSelection here. Its synthetic cursor layer is
           // positioned on the wrong line by macOS WKWebView after Enter key updates.
@@ -268,6 +270,7 @@ export function CodeMirrorSurface({ active, ariaLabel = "Code editor", filePath,
           highlightActiveLineGutter(),
           highlightSpecialChars(),
           history(),
+          lineEndings(value),
           dropCursor(),
           rectangularSelection(),
           crosshairCursor(),
@@ -292,8 +295,9 @@ export function CodeMirrorSurface({ active, ariaLabel = "Code editor", filePath,
           lsp?.client.plugin(`file:///workspace/${filePath.split("/").map(encodeURIComponent).join("/")}`, "python") ?? [],
           keymapRef.current.of(editorKeymap(saveKey, () => onSaveRef.current())),
           EditorView.updateListener.of((update) => {
-            if (update.docChanged && !applyingExternalValueRef.current) {
-              const content = update.state.doc.toString();
+            const endingsChanged = update.startState.field(lineEndingsField) !== update.state.field(lineEndingsField);
+            if ((update.docChanged || endingsChanged) && !applyingExternalValueRef.current) {
+              const content = editorText(update.state);
               pendingLocalValuesRef.current.push(content);
               onChangeRef.current(content);
             }
@@ -341,7 +345,7 @@ export function CodeMirrorSurface({ active, ariaLabel = "Code editor", filePath,
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
-    if (view.state.doc.toString() === value) {
+    if (editorText(view.state) === value) {
       pendingLocalValuesRef.current = [];
       return;
     }
@@ -354,7 +358,10 @@ export function CodeMirrorSurface({ active, ariaLabel = "Code editor", filePath,
     pendingLocalValuesRef.current = [];
     applyingExternalValueRef.current = true;
     try {
-      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: value } });
+      const effects = setLineEndings.of(readLineEndings(value));
+      view.dispatch(view.state.doc.toString() === normalizeLineEndings(value)
+        ? { effects }
+        : { changes: { from: 0, to: view.state.doc.length, insert: value }, effects });
     } finally {
       applyingExternalValueRef.current = false;
     }

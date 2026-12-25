@@ -49,7 +49,7 @@ describe("optional presentation hints", () => {
 
   it("marks redaction without removing the value", () => {
     const plan = planFor(record, { redactFields: ["secret"] });
-    expect(plan.redacted).toEqual(["secret"]);
+    expect([...plan.redacted]).toEqual(["secret"]);
     expect(plan.analysis.overviewFields.some((field) => field.key === "secret")).toBe(true);
   });
 

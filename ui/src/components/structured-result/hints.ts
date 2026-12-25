@@ -13,7 +13,7 @@
 
 import type { ResultAnalysis, TableCandidate } from "./analyze";
 import { FORMAT_HINTS, type FormatHint } from "./format";
-import { pathSegments, type NormalizedResult, type ResultNode } from "./normalize";
+import { formatPath, pathSegments, type NormalizedResult, type ResultNode } from "./normalize";
 
 export interface PresentationHints {
   titleField?: string;
@@ -45,7 +45,8 @@ export interface PresentationPlan {
   labels: Record<string, string>;
   descriptions: Record<string, string>;
   formats: Record<string, FormatHint>;
-  redacted: string[];
+  /** Field names and full paths whose values are masked until revealed. */
+  redacted: ReadonlySet<string>;
   /** Human-readable reasons for every hint that was not used. */
   ignored: string[];
   hinted: boolean;
@@ -53,7 +54,17 @@ export interface PresentationPlan {
 
 const MAX_LIST = 200;
 
-function stringList(value: unknown, field: string, ignored: string[]): string[] | undefined {
+/** A hint for one field. A field may be called `constructor` or `__proto__`. */
+export function hintFor<T>(hints: Record<string, T>, key: string | number | undefined): T | undefined {
+  return Object.hasOwn(hints, String(key)) ? hints[String(key)] : undefined;
+}
+
+/** Accept `a.b` and `$.a.b` alike, as every other hinted path does. */
+function redactedFields(fields: string[]): ReadonlySet<string> {
+  return new Set(fields.flatMap((field) => /[.[]/.test(field) ? [field, formatPath(pathSegments(field))] : [field]));
+}
+
+function stringList(value: unknown, field: string, ignored: string[], limit = MAX_LIST): string[] | undefined {
   if (value === undefined) return undefined;
   if (!Array.isArray(value)) {
     ignored.push(`${field} was ignored: it is not a list of field names.`);
@@ -61,7 +72,7 @@ function stringList(value: unknown, field: string, ignored: string[]): string[] 
   }
   const items = value.filter((item): item is string => typeof item === "string" && item.length > 0);
   if (items.length !== value.length) ignored.push(`${field} ignored entries that were not field names.`);
-  return items.slice(0, MAX_LIST);
+  return items.slice(0, limit);
 }
 
 function stringMap(value: unknown, field: string, ignored: string[]): Record<string, string> | undefined {
@@ -103,7 +114,8 @@ export function readHints(raw: unknown): { hints: PresentationHints; ignored: st
     hiddenFields: stringList(source.hiddenFields, "hiddenFields", ignored),
     labels: stringMap(source.labels, "labels", ignored),
     descriptions: stringMap(source.descriptions, "descriptions", ignored),
-    redactFields: stringList(source.redactFields, "redactFields", ignored),
+    // Never cut short: a dropped entry would show a value the producer hid.
+    redactFields: stringList(source.redactFields, "redactFields", ignored, Number.POSITIVE_INFINITY),
   };
 
   if (source.tableColumns !== undefined) {
@@ -121,7 +133,7 @@ export function readHints(raw: unknown): { hints: PresentationHints; ignored: st
 
   if (source.formats !== undefined) {
     const map = stringMap(source.formats, "formats", ignored);
-    const formats: Record<string, FormatHint> = {};
+    const formats: Record<string, FormatHint> = Object.create(null) as Record<string, FormatHint>;
     for (const [field, value] of Object.entries(map ?? {})) {
       if (FORMAT_HINTS.includes(value as FormatHint)) formats[field] = value as FormatHint;
       else ignored.push(`formats[${field}] was ignored: ${value} is not a known format.`);
@@ -269,7 +281,7 @@ export function buildPlan(
     labels: hints.labels ?? {},
     descriptions: hints.descriptions ?? {},
     formats: hints.formats ?? {},
-    redacted: hints.redactFields ?? [],
+    redacted: redactedFields(hints.redactFields ?? []),
     ignored,
     hinted,
   };

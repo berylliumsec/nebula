@@ -1,11 +1,14 @@
 import { useMemo, useState } from "react";
 import { ArrowDown, ArrowUp, Columns3, PanelRight } from "lucide-react";
 import { IconAction } from "../IconAction";
+import { compareNumeric, isNumeric } from "../../api/exactJson";
 import type { TableCandidate } from "./analyze";
 import { compactValue, copyText, formatValue } from "./format";
-import type { PresentationPlan } from "./hints";
+import { hintFor, type PresentationPlan } from "./hints";
 import { isScalar, type NormalizedResult, type ResultNode } from "./normalize";
-import { fieldLabel, isRedacted, type NodeSelection } from "./PropertyGrid";
+import { fieldLabel, type NodeSelection } from "./PropertyGrid";
+import { renderRaw } from "./rawText";
+import { copyLabel, isRedacted } from "./redaction";
 import { CopyAction, ScalarValue } from "./ValueView";
 
 const PAGE_SIZES = [25, 50, 100];
@@ -15,16 +18,16 @@ const ORDERING_LIMIT = 20_000;
 type Direction = "ascending" | "descending";
 
 function cellValue(row: ResultNode, column: string): unknown {
-  return row.type === "object" ? (row.value as Record<string, unknown>)[column] : undefined;
+  return hasCell(row, column) ? (row.value as Record<string, unknown>)[column] : undefined;
+}
+
+function hasCell(row: ResultNode, column: string): boolean {
+  return row.type === "object" && Object.hasOwn(row.value as object, column);
 }
 
 function compare(left: unknown, right: unknown): number {
   if (left === right) return 0;
-  // Absent and null values sort last in either direction: their absence is
-  // reported, never treated as a low value.
-  if (left === undefined || left === null) return 1;
-  if (right === undefined || right === null) return -1;
-  if (typeof left === "number" && typeof right === "number") return left - right;
+  if (isNumeric(left) && isNumeric(right)) return compareNumeric(left, right);
   if (typeof left === "boolean" && typeof right === "boolean") return Number(left) - Number(right);
   return String(left).localeCompare(String(right), undefined, { numeric: true, sensitivity: "base" });
 }
@@ -55,17 +58,32 @@ export function TableView({ result, plan, table, selected, onSelect }: TableView
 
   const rows = useMemo(() => {
     const window = result.childWindow(table.node, 0, ordering ? ORDERING_LIMIT : Number.POSITIVE_INFINITY);
-    const filtered = needle
-      ? window.filter((row) => copyText(row.value).toLowerCase().includes(needle))
-      : window;
+    // Neither a filter nor the row order may answer questions about a value
+    // that is still hidden.
+    const text = (row: ResultNode) => plan.redacted.size === 0
+      ? copyText(row.value)
+      : renderRaw(row.value, { redacted: plan.redacted, path: row.path, hidden: isRedacted(plan, row) }).lines.join("\n");
+    const filtered = needle ? window.filter((row) => text(row).toLowerCase().includes(needle)) : window;
     if (!sort) return filtered;
     const direction = sort.direction === "ascending" ? 1 : -1;
-    return [...filtered].sort((left, right) => direction * compare(cellValue(left, sort.column), cellValue(right, sort.column)));
-  }, [needle, ordering, result, sort, table.node]);
+    const keyed = filtered.map((row) => {
+      const hidden = plan.redacted.size > 0 && hasCell(row, sort.column) && isRedacted(plan, result.childAt(row, sort.column));
+      const value = hidden ? undefined : cellValue(row, sort.column);
+      return { row, value, missing: value === undefined || value === null };
+    });
+    // Absent and null values sort last in either direction: their absence is
+    // reported, never treated as a low value.
+    keyed.sort((left, right) => left.missing || right.missing
+      ? Number(left.missing) - Number(right.missing)
+      : direction * compare(left.value, right.value));
+    return keyed.map(({ row }) => row);
+  }, [needle, ordering, plan, result, sort, table.node]);
 
   const pageCount = Math.max(1, Math.ceil(rows.length / pageSize));
   const current = Math.min(page, pageCount - 1);
   const visible = rows.slice(current * pageSize, current * pageSize + pageSize);
+
+  const columnHidden = (column: string) => plan.redacted.has(column) || isRedacted(plan, table.node);
 
   const toggleSort = (column: string) => {
     setPage(0);
@@ -94,7 +112,7 @@ export function TableView({ result, plan, table, selected, onSelect }: TableView
               checked={!hidden.includes(column)}
               onChange={() => setHidden(hidden.includes(column) ? hidden.filter((item) => item !== column) : [...hidden, column])}
             />
-            {plan.labels[column] ?? column}
+            {hintFor(plan.labels, column) ?? column}
           </label>)}
         </fieldset>}
       </div>
@@ -114,10 +132,11 @@ export function TableView({ result, plan, table, selected, onSelect }: TableView
           <tr>
             <th scope="col" className="structured-table-index">#</th>
             {columns.map((column) => {
+              if (columnHidden(column)) return <th key={column} scope="col" title="Hidden values are not sorted">{hintFor(plan.labels, column) ?? column}</th>;
               const active = sort?.column === column;
               return <th key={column} scope="col" aria-sort={active ? sort!.direction : "none"}>
                 <button type="button" onClick={() => toggleSort(column)}>
-                  {plan.labels[column] ?? column}
+                  {hintFor(plan.labels, column) ?? column}
                   {active
                     ? sort!.direction === "ascending" ? <ArrowUp size={13} aria-hidden="true" /> : <ArrowDown size={13} aria-hidden="true" />
                     : null}
@@ -135,7 +154,7 @@ export function TableView({ result, plan, table, selected, onSelect }: TableView
               <th scope="row" className="structured-table-index">{typeof row.key === "number" ? row.key : ""}</th>
               {columns.map((column) => {
                 const value = cellValue(row, column);
-                const present = row.type === "object" && column in (row.value as object);
+                const present = hasCell(row, column);
                 const child = present ? result.childAt(row, column) : undefined;
                 const numeric = formatValue(column, value).alignEnd;
                 return <td key={column} className={numeric ? "structured-cell-number" : undefined}>
@@ -143,14 +162,14 @@ export function TableView({ result, plan, table, selected, onSelect }: TableView
                     ? <span className="structured-absent" title={`${column} is not present in this row`}>not present</span>
                     : child && !isScalar(child.type)
                       ? <button type="button" className="structured-nested" onClick={(event) => onSelect(child, event.currentTarget)}>{compactValue(child.value)}</button>
-                      : <ScalarValue name={column} value={value} format={plan.formats[column]} redacted={child ? isRedacted(plan, child) : false} />}
+                      : <ScalarValue name={column} value={value} format={hintFor(plan.formats, column)} redacted={child ? isRedacted(plan, child) : false} />}
                 </td>;
               })}
               <td className="structured-table-actions">
                 {extras.length > 0 && <button type="button" className="structured-nested" onClick={(event) => onSelect(row, event.currentTarget)}>
                   +{extras.length} more {extras.length === 1 ? "field" : "fields"}
                 </button>}
-                <CopyAction text={copyText(row.value)} label={`Copy row ${row.key}`} />
+                <CopyAction text={copyText(row.value)} label={copyLabel(plan, row, `Copy row ${row.key}`)} />
                 <IconAction icon={PanelRight} label={`Inspect row ${row.key}`} onClick={(event) => onSelect(row, event.currentTarget)} />
               </td>
             </tr>;

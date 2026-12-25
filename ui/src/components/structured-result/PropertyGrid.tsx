@@ -2,8 +2,9 @@ import { useState } from "react";
 import { PanelRight } from "lucide-react";
 import { IconAction } from "../IconAction";
 import { copyText } from "./format";
-import type { PresentationPlan } from "./hints";
-import { isScalar, typeLabel, type NormalizedResult, type ResultNode } from "./normalize";
+import { hintFor, type PresentationPlan } from "./hints";
+import { isScalar, type NormalizedResult, type ResultNode } from "./normalize";
+import { copyLabel, isRedacted, shownType } from "./redaction";
 import { CopyAction, ScalarValue } from "./ValueView";
 
 const PAGE = 50;
@@ -15,7 +16,7 @@ export interface NodeSelection {
 
 export function fieldLabel(plan: PresentationPlan, node: ResultNode): string {
   const key = node.key === undefined ? "Result" : String(node.key);
-  return plan.labels[key] ?? key;
+  return hintFor(plan.labels, key) ?? key;
 }
 
 /**
@@ -23,20 +24,15 @@ export function fieldLabel(plan: PresentationPlan, node: ResultNode): string {
  * one. A generic name heuristic: with no sibling the block is still readable,
  * it simply carries no language label.
  */
-export function languageFor(result: NormalizedResult, node: ResultNode): string | undefined {
+export function languageFor(result: NormalizedResult, plan: PresentationPlan, node: ResultNode): string | undefined {
   const parent = node.parentPath === undefined ? undefined : result.nodeAt(node.parentPath);
   if (!parent || parent.type !== "object") return undefined;
   const record = parent.value as Record<string, unknown>;
   for (const key of ["language", "lang", "syntax", "dialect"]) {
     const value = record[key];
-    if (typeof value === "string" && value.length > 0 && value.length <= 30) return value;
+    if (typeof value === "string" && value.length > 0 && value.length <= 30 && !isRedacted(plan, result.childAt(parent, key))) return value;
   }
   return undefined;
-}
-
-export function isRedacted(plan: PresentationPlan, node: ResultNode): boolean {
-  const key = node.key === undefined ? "" : String(node.key);
-  return plan.redacted.includes(key) || plan.redacted.includes(node.path);
 }
 
 interface PropertyGridProps extends NodeSelection {
@@ -62,7 +58,7 @@ export function PropertyGrid({ result, node, plan, entries, emptyLabel = "No pro
     <dl className="structured-properties">
       {visible.map((child) => {
         const label = fieldLabel(plan, child);
-        const description = plan.descriptions[String(child.key)];
+        const description = hintFor(plan.descriptions, child.key);
         return <div className="structured-property" key={child.path} data-selected={selected?.path === child.path ? "true" : undefined}>
           <dt>
             <span className="structured-property-name">{label}</span>
@@ -70,12 +66,12 @@ export function PropertyGrid({ result, node, plan, entries, emptyLabel = "No pro
           </dt>
           <dd>
             {isScalar(child.type)
-              ? <ScalarValue name={child.key} value={child.value} format={plan.formats[String(child.key)]} redacted={isRedacted(plan, child)} language={languageFor(result, child)} />
+              ? <ScalarValue name={child.key} value={child.value} format={hintFor(plan.formats, child.key)} redacted={isRedacted(plan, child)} language={languageFor(result, plan, child)} />
               : <button type="button" className="structured-nested" onClick={(event) => onSelect(child, event.currentTarget)}>
-                  {typeLabel(child)}
+                  {shownType(plan, child)}
                 </button>}
             <span className="structured-property-actions">
-              <CopyAction text={copyText(child.value)} label={`Copy ${label}`} />
+              <CopyAction text={copyText(child.value)} label={copyLabel(plan, child, `Copy ${label}`)} />
               <IconAction icon={PanelRight} label={`Inspect ${label}`} onClick={(event) => onSelect(child, event.currentTarget)} />
             </span>
           </dd>

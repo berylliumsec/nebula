@@ -91,10 +91,17 @@ It derives, it does not interpret:
   collection with `edges`/`links`/`relationships`, or a collection whose
   entries carry `source`/`target`, `src`/`dst`, `from`/`to` or
   `source_id`/`target_id`. Missing relationships are never manufactured, and
-  every relationship view has a table beside it.
+  every relationship view has a table beside it that lists every relationship,
+  including those the picture is too small to draw.
 - The tree and the raw JSON are always available, whatever the shape.
+- `redactFields` names a field or a path (`api_key`, `$.auth`, `auth.token`) and
+  covers everything beneath it. A hidden value is masked in every view,
+  including Raw, until it is revealed; searching, filtering, sorting, references
+  and the relationship picture do not use it. Copy and Download still carry the
+  exact published value, and their labels or the page say so.
 - Numeric precision and exact string contents are preserved everywhere,
-  including in copied values. Long values are truncated for preview only, and
+  including in copied values. A number keeps the digits Core sent, even when a
+  browser number could not hold them. Long values are truncated for preview only, and
   the full value is always one control away.
 - Result text is data. It is rendered as text, never as markup, and only
   `http`, `https` and `mailto` links are ever made clickable.

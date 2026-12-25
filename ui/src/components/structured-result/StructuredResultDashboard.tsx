@@ -144,7 +144,7 @@ export function StructuredResultDashboard({ value, hints, title, view, onViewCha
                 </option>)}
               </select>
             </label>}
-            <TableView result={result} plan={plan} table={table} selected={selected} onSelect={select} />
+            <TableView key={table.path} result={result} plan={plan} table={table} selected={selected} onSelect={select} />
           </>}
 
           {current === "relationships" && graph && <>
@@ -157,7 +157,7 @@ export function StructuredResultDashboard({ value, hints, title, view, onViewCha
               </select>
             </label>}
             <Suspense fallback={<p role="status">Preparing the relationship view…</p>}>
-              <GraphView result={result} plan={plan} graph={graph} selected={selected} onSelect={select} />
+              <GraphView key={graph.id} result={result} plan={plan} graph={graph} selected={selected} onSelect={select} />
             </Suspense>
           </>}
 
@@ -169,7 +169,7 @@ export function StructuredResultDashboard({ value, hints, title, view, onViewCha
             initialExpanded={selected ? [selected.path] : []}
           />}
 
-          {current === "raw" && <RawView value={value} title={title} anchorPath={anchorPath} />}
+          {current === "raw" && <RawView value={value} title={title} anchorPath={anchorPath} redacted={plan.redacted} />}
         </ViewBoundary>
 
         {plan.ignored.length > 0 && <details className="structured-hint-notice">

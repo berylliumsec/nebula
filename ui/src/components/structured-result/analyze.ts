@@ -8,6 +8,7 @@
  * stays reachable in the table and the tree regardless of what was sampled.
  */
 
+import { isNumeric } from "../../api/exactJson";
 import { isScalar, type NormalizedResult, type ResultNode } from "./normalize";
 
 /** How many items of a collection are inspected before classifying it. */
@@ -125,7 +126,7 @@ function scalarType(value: unknown) {
   if (value === null) return "null" as const;
   const kind = typeof value;
   if (kind === "string") return "string" as const;
-  if (kind === "number") return "number" as const;
+  if (isNumeric(value)) return "number" as const;
   if (kind === "boolean") return "boolean" as const;
   return "object" as const;
 }

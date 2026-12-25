@@ -2,9 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, 
 import { ChevronRight, PanelRight, Search } from "lucide-react";
 import { IconAction } from "../IconAction";
 import { compactValue, copyText } from "./format";
-import type { PresentationPlan } from "./hints";
-import { isScalar, typeLabel, type NormalizedResult, type ResultNode } from "./normalize";
-import { fieldLabel, isRedacted, type NodeSelection } from "./PropertyGrid";
+import { hintFor, type PresentationPlan } from "./hints";
+import { isScalar, type NormalizedResult, type ResultNode } from "./normalize";
+import { fieldLabel, type NodeSelection } from "./PropertyGrid";
+import { copyLabel, isRedacted, shownType } from "./redaction";
 import { CopyAction, ScalarValue } from "./ValueView";
 
 /** Children rendered per container before a "show more" row takes over. */
@@ -13,8 +14,6 @@ const CHILD_PAGE = 100;
 const SEARCH_SLICE = 2_000;
 /** Upper bound on one search, reported to the operator when it is reached. */
 const SEARCH_LIMIT = 50_000;
-/** Children examined per container while a search filters the tree. */
-const SEARCH_SCAN_CAP = 5_000;
 
 interface TreeSearch {
   matches: Set<string> | undefined;
@@ -30,7 +29,7 @@ interface TreeSearch {
  * The walk runs in slices and every effect cleanup cancels the run in flight,
  * so a new keystroke abandons the previous search instead of racing it.
  */
-export function useTreeSearch(result: NormalizedResult, query: string): TreeSearch {
+export function useTreeSearch(result: NormalizedResult, plan: PresentationPlan, query: string): TreeSearch {
   const [state, setState] = useState<TreeSearch>({ matches: undefined, visible: undefined, scanning: false, truncated: false, count: 0 });
   useEffect(() => {
     const needle = query.trim().toLowerCase();
@@ -50,7 +49,7 @@ export function useTreeSearch(result: NormalizedResult, query: string): TreeSear
     const record = (node: ResultNode) => {
       matches.add(node.path);
       let path: string | undefined = node.path;
-      while (path) {
+      while (path && !visible.has(path)) {
         visible.add(path);
         path = result.nodeAt(path)?.parentPath;
       }
@@ -65,7 +64,8 @@ export function useTreeSearch(result: NormalizedResult, query: string): TreeSear
         steps += 1;
         scanned += 1;
         const name = node.key === undefined ? "" : String(node.key);
-        const text = isScalar(node.type) ? String(node.value) : "";
+        // A match must not confirm a guess about a value that is still hidden.
+        const text = isScalar(node.type) && !isRedacted(plan, node) ? String(node.value) : "";
         if (name.toLowerCase().includes(needle) || text.toLowerCase().includes(needle)) record(node);
         if (node.type === "object" || node.type === "array") {
           for (const child of result.childWindow(node, 0, SEARCH_LIMIT)) queue.push(child);
@@ -86,8 +86,26 @@ export function useTreeSearch(result: NormalizedResult, query: string): TreeSear
       cancelled = true;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [query, result]);
+  }, [plan, query, result]);
   return state;
+}
+
+/** The nodes a search keeps, under their containers and in published order. */
+function visibleChildren(result: NormalizedResult, visible: Set<string>): Map<string, ResultNode[]> {
+  const groups = new Map<string, ResultNode[]>();
+  for (const path of visible) {
+    const node = result.nodeAt(path);
+    if (node?.parentPath === undefined) continue;
+    const siblings = groups.get(node.parentPath);
+    if (siblings) siblings.push(node);
+    else groups.set(node.parentPath, [node]);
+  }
+  for (const [path, children] of groups) {
+    if (children.length < 2) continue;
+    const order = new Map(result.childKeys(result.nodeAt(path)!).map((key, index) => [key, index]));
+    children.sort((left, right) => order.get(left.key!)! - order.get(right.key!)!);
+  }
+  return groups;
 }
 
 interface TreeRow {
@@ -118,7 +136,7 @@ export function TreeView({ result, plan, selected, onSelect, initialExpanded = [
   const [query, setQuery] = useState("");
   const [focused, setFocused] = useState<string>("$");
   const listRef = useRef<HTMLUListElement>(null);
-  const search = useTreeSearch(result, query);
+  const search = useTreeSearch(result, plan, query);
 
   useEffect(() => {
     for (const path of initialExpanded) {
@@ -137,18 +155,16 @@ export function TreeView({ result, plan, selected, onSelect, initialExpanded = [
 
   const rows = useMemo(() => {
     const collected: TreeRow[] = [];
+    const found = search.visible && visibleChildren(result, search.visible);
     const walk = (node: ResultNode, depth: number) => {
       const hasChildren = result.hasChildren(node);
       const open = expanded.has(node.path) || (search.visible !== undefined && search.visible.has(node.path));
       const limit = shown[node.path] ?? CHILD_PAGE;
-      const available = search.visible === undefined
-        ? result.childKeys(node).length
-        : result.childWindow(node, 0, SEARCH_SCAN_CAP).filter((child) => search.visible!.has(child.path)).length;
+      const kept = found && (found.get(node.path) ?? []);
+      const available = kept ? kept.length : result.childKeys(node).length;
       collected.push({ node, depth, hasChildren, expanded: hasChildren && open, shown: Math.min(limit, available), available });
       if (!hasChildren || !open) return;
-      const children = search.visible === undefined
-        ? result.childWindow(node, 0, limit)
-        : result.childWindow(node, 0, SEARCH_SCAN_CAP).filter((child) => search.visible!.has(child.path)).slice(0, limit);
+      const children = kept ? kept.slice(0, limit) : result.childWindow(node, 0, limit);
       for (const child of children) walk(child, depth + 1);
     };
     walk(result.root, 0);
@@ -202,17 +218,15 @@ export function TreeView({ result, plan, selected, onSelect, initialExpanded = [
                 ? <ChevronRight size={14} aria-hidden="true" className={row.expanded ? "structured-chevron open" : "structured-chevron"} />
                 : <span className="structured-chevron" aria-hidden="true" />}
               <span className="structured-tree-name">{label}</span>
-              <span className="structured-tree-type">{typeLabel(row.node)}</span>
+              <span className="structured-tree-type">{shownType(plan, row.node)}</span>
               {isScalar(row.node.type)
-                ? <span className="structured-tree-value">{String(row.node.value ?? "").includes("\n")
-                    ? <span className="structured-mono">{compactValue(String(row.node.value).replace(/\n/g, " ⏎ "))}</span>
-                    : <ScalarValue name={row.node.key} value={row.node.value} format={plan.formats[String(row.node.key)]} redacted={isRedacted(plan, row.node)} />}</span>
+                ? <span className="structured-tree-value"><ScalarValue inline name={row.node.key} value={row.node.value} format={hintFor(plan.formats, row.node.key)} redacted={isRedacted(plan, row.node)} /></span>
                 : <span className="structured-tree-value structured-mono">{compactValue(row.node.value)}</span>}
               <span className="sr-only">{row.node.path}</span>
             </button>
             <span className="structured-tree-actions">
               <CopyAction text={row.node.path} label={`Copy path of ${label}`} />
-              <CopyAction text={copyText(row.node.value)} label={`Copy value of ${label}`} />
+              <CopyAction text={copyText(row.node.value)} label={copyLabel(plan, row.node, `Copy value of ${label}`)} />
               <IconAction icon={PanelRight} label={`Inspect ${label}`} onClick={(event) => onSelect(row.node, event.currentTarget)} />
             </span>
           </div>

@@ -2,9 +2,10 @@ import { useEffect, useRef } from "react";
 import { FileJson, X } from "lucide-react";
 import { IconAction } from "../IconAction";
 import { copyText } from "./format";
-import type { PresentationPlan } from "./hints";
-import { isScalar, typeLabel, type NormalizedResult, type ResultNode } from "./normalize";
-import { fieldLabel, isRedacted, languageFor, PropertyGrid } from "./PropertyGrid";
+import { hintFor, type PresentationPlan } from "./hints";
+import { isScalar, type NormalizedResult, type ResultNode } from "./normalize";
+import { fieldLabel, languageFor, PropertyGrid } from "./PropertyGrid";
+import { copyLabel, isRedacted, shownType } from "./redaction";
 import { structuralReferences } from "./references";
 import { CopyAction, ScalarValue } from "./ValueView";
 
@@ -32,8 +33,8 @@ export function InspectorPanel({ result, plan, node, onSelect, onClose, onShowIn
   }, [node.path]);
 
   const label = fieldLabel(plan, node);
-  const references = structuralReferences(result, plan.analysis, node);
-  const description = plan.descriptions[String(node.key)];
+  const references = structuralReferences(result, plan, node);
+  const description = hintFor(plan.descriptions, node.key);
 
   return <aside className="structured-inspector" aria-labelledby="structured-inspector-title">
     <header>
@@ -52,7 +53,7 @@ export function InspectorPanel({ result, plan, node, onSelect, onClose, onShowIn
       </div>
       <div>
         <dt>Type</dt>
-        <dd>{typeLabel(node)}</dd>
+        <dd>{shownType(plan, node)}</dd>
       </div>
     </dl>
 
@@ -60,20 +61,20 @@ export function InspectorPanel({ result, plan, node, onSelect, onClose, onShowIn
       <h4>Value</h4>
       {isScalar(node.type)
         ? <p className="structured-inspector-value">
-            <ScalarValue name={node.key} value={node.value} format={plan.formats[String(node.key)]} redacted={isRedacted(plan, node)} language={languageFor(result, node)} />
-            <CopyAction text={copyText(node.value)} label="Copy value" />
+            <ScalarValue key={node.path} name={node.key} value={node.value} format={hintFor(plan.formats, node.key)} redacted={isRedacted(plan, node)} language={languageFor(result, plan, node)} />
+            <CopyAction text={copyText(node.value)} label={copyLabel(plan, node, "Copy value")} />
           </p>
         : node.note
           ? <p className="structured-empty">{node.note}</p>
           : <p className="structured-inspector-value">
-              <span>{typeLabel(node)}</span>
-              <CopyAction text={copyText(node.value)} label="Copy value" />
+              <span>{shownType(plan, node)}</span>
+              <CopyAction text={copyText(node.value)} label={copyLabel(plan, node, "Copy value")} />
             </p>}
     </section>
 
     {!isScalar(node.type) && !node.note && <section aria-label="Nested properties">
       <h4>Nested properties</h4>
-      <PropertyGrid result={result} node={node} plan={plan} onSelect={onSelect} emptyLabel="This container is empty." />
+      <PropertyGrid key={node.path} result={result} node={node} plan={plan} onSelect={onSelect} emptyLabel="This container is empty." />
     </section>}
 
     {references.length > 0 && <section aria-label="References">
