@@ -1,4 +1,5 @@
 import { sha256Hex } from "../../sha256";
+import { REPORT_SELECTION_KIND, type ReportSelectionContext } from "./reportSelection";
 
 export const SELECTION_TEXT_LIMIT = 20_000;
 /** Most an operator's note on one excerpt can hold. */
@@ -29,6 +30,8 @@ export interface SelectionActionDraft {
   truncated: boolean;
   source: SelectionSource;
   anchor: SelectionAnchor;
+  /** The text beside selected report text, so a change to repeated text has one place. */
+  context?: ReportSelectionContext;
   /** The operator's own note on this excerpt, when they wrote one. */
   note?: string;
 }
@@ -162,6 +165,16 @@ function rangeRect(range: Range, fallback?: Element | null): SelectionAnchor {
   return anchorFromRect(fallback?.getBoundingClientRect());
 }
 
+const REPORT_CONTEXT_LENGTH = 160;
+
+function withReportContext(draft: SelectionActionDraft | undefined, before: () => string, after: () => string): SelectionActionDraft | undefined {
+  if (draft?.source.kind !== REPORT_SELECTION_KIND) return draft;
+  // Array.from splits by code point, so no surrogate pair is cut.
+  const lead = Array.from(before()).slice(-REPORT_CONTEXT_LENGTH).join("");
+  const tail = Array.from(after()).slice(0, REPORT_CONTEXT_LENGTH).join("");
+  return { ...draft, context: { before: lead, after: tail } };
+}
+
 /**
  * Reads an ordinary DOM selection without modifying or clearing it. Selections
  * that touch a sensitive boundary are rejected as a whole.
@@ -181,7 +194,16 @@ export function readDomSelection(
     source: (options.resolveSource ?? defaultSource)(sourceElement),
     anchorRect: rangeRect(range, sourceElement),
   }, options.limit);
-  return draft;
+  const beside = (start: boolean) => {
+    const holder = sourceElement?.closest("[data-selection-source-kind]");
+    if (!holder) return "";
+    const side = document.createRange();
+    side.selectNodeContents(holder);
+    if (start) side.setEnd(range.startContainer, range.startOffset);
+    else side.setStart(range.endContainer, range.endOffset);
+    return side.toString();
+  };
+  return withReportContext(draft, () => beside(true), () => beside(false));
 }
 
 export type SelectableTextControl = HTMLInputElement | HTMLTextAreaElement;
@@ -202,11 +224,12 @@ export function readTextControlSelection(
   const end = control.selectionEnd;
   if (start === null || end === null || start === end) return undefined;
   const source = (options.resolveSource ?? defaultSource)(control);
-  return createSelectionDraft({
-    text: control.value.slice(Math.min(start, end), Math.max(start, end)),
+  const [from, to] = [Math.min(start, end), Math.max(start, end)];
+  return withReportContext(createSelectionDraft({
+    text: control.value.slice(from, to),
     source,
     anchorRect: control.getBoundingClientRect(),
-  }, options.limit);
+  }, options.limit), () => control.value.slice(0, from), () => control.value.slice(to));
 }
 
 export async function copySelectionText(text: string): Promise<void> {

@@ -56,6 +56,15 @@ describe("selection actions", () => {
     });
   });
 
+  it("reads the text beside a report selection, so repeated text has one place", () => {
+    render(<div data-selection-source-kind="report_section" data-selection-source-id="r1:steps">{"Device: [Not provided]\nBuild: [Not provided]\n"}</div>);
+    const node = screen.getByText(/Device:/).firstChild!;
+    expect(readDomSelection(selectNodeText(node, 30, 44))).toMatchObject({
+      text: "[Not provided]",
+      context: { before: "Device: [Not provided]\nBuild: ", after: "\n" },
+    });
+  });
+
   it("does not split a Unicode surrogate pair at the limit", () => {
     const draft = createSelectionDraft({
       text: "a😀b",

@@ -5950,6 +5950,9 @@ class ReportProposedEdit(NebulaModel):
     created_by: str = Field(default="butler", min_length=1, max_length=200)
     created_at: datetime = Field(default_factory=utc_now)
     base_revision: int = Field(ge=1)
+    # The whole target's text when an edit that replaces all of it was proposed;
+    # absent on proposals saved before it existed.
+    target_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
     @model_validator(mode="after")
     def one_target(self) -> "ReportProposedEdit":

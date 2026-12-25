@@ -481,10 +481,12 @@ Butler never changes report text directly. `nebula.reports.propose_edit`
 records a proposed replacement for one section or one text value at the
 current revision, with the exact original text (or empty for the whole part),
 the operator's request and its sources. Core refuses a proposal whose original
-text is no longer present. The Reports workspace shows each proposal under its
+text is no longer present or appears more than once in that part; a request on
+selected text therefore carries the text around the selection. The Reports workspace shows each proposal under its
 section as a diff with Accept, Edit and Reject; Core applies it through
 `POST /api/v1/reports/{id}/proposed-edits/{edit_id}/resolve` at the revision
-the operator saw and refuses it if the replaced text changed. `GET
+the operator saw and refuses it if the replaced text changed; for a proposal
+that replaces a whole part, any later change to that part counts. `GET
 /api/v1/reports/{id}/readiness` returns each field and section check and every
 assembled field with its length; sign-off is refused while a check fails or a
 proposal is unresolved.

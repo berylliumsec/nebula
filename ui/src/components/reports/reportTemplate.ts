@@ -1,3 +1,4 @@
+import type { ReportSelectionContext } from "../selection/reportSelection";
 import type {
   ReportFieldValue,
   ReportLimitEnforcement,
@@ -145,7 +146,7 @@ export function parseTemplateFile(text: string): ParsedTemplate {
  * the report and the part to change, the selected text, and the rules for
  * answering with a proposed edit instead of rewriting the report.
  */
-export function butlerReportRequest(report: Pick<ReportSummary, "id" | "title" | "revision" | "goalSessionIds">, target: { sectionKey?: string; fieldKey?: string; heading?: string; selection?: string }, request: string): string {
+export function butlerReportRequest(report: Pick<ReportSummary, "id" | "title" | "revision" | "goalSessionIds">, target: { sectionKey?: string; fieldKey?: string; heading?: string; selection?: string; selectionContext?: ReportSelectionContext }, request: string): string {
   const part = target.sectionKey ? `section "${target.heading ?? target.sectionKey}" (section_key ${target.sectionKey})`
     : target.fieldKey ? `form value "${target.heading ?? target.fieldKey}" (field_key ${target.fieldKey})`
       : "the whole report";
@@ -153,11 +154,14 @@ export function butlerReportRequest(report: Pick<ReportSummary, "id" | "title" |
     ? `It is linked to ${report.goalSessionIds.length} goal chat(s); read them with nebula.reports.goal_context first.`
     : "It has no linked goal; work from the report and project records you can read.";
   const selection = target.selection ? `\nSelected text:\n"""\n${target.selection}\n"""` : "";
+  const place = target.selection && target.selectionContext
+    ? `\nText just before the selection:\n"""\n${target.selectionContext.before}\n"""\nText just after the selection:\n"""\n${target.selectionContext.after}\n"""`
+    : "";
   return [
     `About the report "${report.title}" (report ${report.id}, revision ${report.revision}). ${goals}`,
-    `Change requested for ${part}:${selection}`,
+    `Change requested for ${part}:${selection}${place}`,
     request.trim(),
-    "Answer with nebula.reports.propose_edit for each change (original = the exact text replaced, or empty for the whole part); do not edit the report directly. Cite where each fact comes from, keep the template's length limits, and write [Not provided] for facts you cannot find.",
+    "Answer with nebula.reports.propose_edit for each change (original = the exact text replaced, or empty for the whole part); original must match only one place, so when the text appears more than once in that part, include the text around it in original and repeat it in proposed. Do not edit the report directly. Cite where each fact comes from, keep the template's length limits, and write [Not provided] for facts you cannot find.",
   ].join("\n\n");
 }
 

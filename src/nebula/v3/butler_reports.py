@@ -665,7 +665,7 @@ class ButlerReports:
             ),
             (
                 "nebula.reports.propose_edit",
-                "Propose replacement text for one report section (section_key) or one text form value (field_key) at the report's current revision. original is the exact text to replace (the operator's highlighted selection); leave it empty to replace the whole section or value, e.g. to draft an empty section. Respect the template's length limits; when nebula.reports.detail says limit_enforcement is strict, Core refuses a proposal that leaves text over a maximum. Core saves a proposal only; the report changes when the operator accepts it. Use this instead of nebula.reports.update for any prose change.",
+                "Propose replacement text for one report section (section_key) or one text form value (field_key) at the report's current revision. original is the exact text to replace and must match only one place in that part: when the operator's highlighted selection appears more than once, include enough of the text around it in original and repeat that text in proposed. Leave original empty to replace the whole section or value, e.g. to draft an empty section. Respect the template's length limits; when nebula.reports.detail says limit_enforcement is strict, Core refuses a proposal that leaves text over a maximum. Core saves a proposal only; the report changes when the operator accepts it. Use this instead of nebula.reports.update for any prose change.",
                 _PROPOSE,
                 RiskClass.WORKSPACE_WRITE,
                 self.propose_edit,

@@ -4,6 +4,7 @@ import { ApiError } from "../../api/client";
 import { logCaughtDiagnostic } from "../../diagnostics";
 import { butlerThreadRequest, butlerThreadReservation, butlerThreadRuntime } from "../../pages/butlerThreads";
 import { useWorkspace } from "../../state/WorkspaceContext";
+import type { ReportSelectionContext } from "../selection/reportSelection";
 import { butlerReportRequest } from "./reportTemplate";
 
 /** The report's own Butler thread, saved in report metadata so every device reuses it. */
@@ -14,6 +15,7 @@ export interface ReportButlerTarget {
   fieldKey?: string;
   heading?: string;
   selection?: string;
+  selectionContext?: ReportSelectionContext;
 }
 
 export type ReportButlerState =

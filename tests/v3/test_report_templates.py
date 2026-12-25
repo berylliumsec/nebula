@@ -28,7 +28,7 @@ from nebula.v3.domain import (
     ReportTemplate,
     ReportTemplateSpec,
 )
-from nebula.v3.storage import NebulaStore
+from nebula.v3.storage import ConflictError, NebulaStore
 
 # A made-up program: Nebula ships no real program's form.
 SPEC = {
@@ -461,3 +461,87 @@ async def test_template_report_api_goal_context_and_proposed_edits(tmp_path: Pat
             sources=[],
             created_by="butler",
         )
+
+
+async def _summary_report(tmp_path: Path, body: str):
+    store = NebulaStore(tmp_path / "core.db")
+    project = await store.create(Engagement(name="Selected"))
+    report = await store.create(
+        Report(
+            engagement_id=project.id,
+            title="Bypass",
+            template_snapshot=ReportTemplateSpec.model_validate(SPEC),
+            sections=[{"key": "summary", "heading": "Summary", "body": body}],
+        )
+    )
+
+    async def propose(original: str, proposed: str):
+        return await report_workspace.propose_edit(
+            store,
+            report.id,
+            engagement_id=project.id,
+            section_key="summary",
+            field_key=None,
+            original=original,
+            proposed=proposed,
+        )
+
+    async def write(body: str):
+        current = await store.get(Report, report.id)
+        sections = [{"key": "summary", "heading": "Summary", "body": body}]
+        return await store.update(
+            Report,
+            report.id,
+            {"sections": sections},
+            expected_revision=current.revision,
+        )
+
+    return store, propose, write
+
+
+async def test_a_proposed_edit_of_repeated_text_needs_one_place(tmp_path: Path):
+    text = "Device: [Not provided]\nBuild: [Not provided]"
+    store, propose, write = await _summary_report(tmp_path, text)
+    with pytest.raises(ValueError, match="surrounding text"):
+        await propose("[Not provided]", "23A345")
+    report, build = await propose("Build: [Not provided]", "Build: 23A345")
+    report, device = await propose("Device: [Not provided]", "Device: Phone")
+    assert [edit.id for edit in report.proposed_edits] == [build.id, device.id]
+    report = await report_workspace.resolve_edit(
+        store, report.id, build.id, accept=True, expected_revision=report.revision
+    )
+    assert report.sections[0].body == "Device: [Not provided]\nBuild: 23A345"
+
+    # A place that was unique when proposed can repeat by the time it is accepted.
+    report = await write(f"{text}\n{text}")
+    with pytest.raises(ConflictError, match="more than once"):
+        await report_workspace.resolve_edit(
+            store, report.id, device.id, accept=True, expected_revision=report.revision
+        )
+
+
+async def test_a_whole_section_edit_keeps_text_written_after_it(tmp_path: Path):
+    store, propose, write = await _summary_report(tmp_path, "")
+    _report, edit = await propose("", "Butler draft")
+    report = await write("Written by the operator")
+    with pytest.raises(ConflictError, match="changed after"):
+        await report_workspace.resolve_edit(
+            store, report.id, edit.id, accept=True, expected_revision=report.revision
+        )
+    assert (await store.get(Report, report.id)).sections[
+        0
+    ].body == "Written by the operator"
+
+    # A proposal saved before fingerprints existed is still accepted.
+    legacy = edit.model_dump(mode="json")
+    del legacy["target_sha256"]
+    report = await store.update(
+        Report,
+        report.id,
+        {"proposed_edits": [legacy]},
+        expected_revision=report.revision,
+    )
+    report = await report_workspace.resolve_edit(
+        store, report.id, edit.id, accept=True, expected_revision=report.revision
+    )
+    assert report.sections[0].body == "Butler draft"

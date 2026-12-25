@@ -8,6 +8,13 @@ export interface ReportSelectionRequest {
   sourceId: string;
   text: string;
   truncated: boolean;
+  context?: ReportSelectionContext;
+}
+
+/** The report text beside a selection; it tells repeated text apart. */
+export interface ReportSelectionContext {
+  before: string;
+  after: string;
 }
 
 export function reportSelectionId(reportId: string, sectionKey: string): string {

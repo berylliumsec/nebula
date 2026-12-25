@@ -233,28 +233,45 @@ class EngagementExportService:
             expected_revision=export.revision,
         )
         directory = self._directory(export.engagement_id)
-        await asyncio.to_thread(directory.mkdir, parents=True, exist_ok=True)
         file_name = f"{export.id}-{attempt}.nebula.zip"
         destination = directory / file_name
         try:
+            await asyncio.to_thread(directory.mkdir, parents=True, exist_ok=True)
             outcome = await self._build(export, destination)
         except asyncio.CancelledError:
             destination.unlink(missing_ok=True)
             await asyncio.to_thread(self._sweep_partial, export.engagement_id)
             raise
-        if outcome.get("event") != "done":
-            destination.unlink(missing_ok=True)
-            await self._settle(
-                export.id,
-                {
-                    "status": EngagementExportStatus.FAILED,
-                    "completed_at": utc_now(),
-                    "error_detail": str(
-                        outcome.get("detail")
-                        or "The bundle export stopped before it finished."
-                    )[:4000],
-                },
+        except Exception as caught_error:
+            # Nothing builds this export any more, so it must not stay active:
+            # a new request would join it and wait forever.
+            record_caught_exception(
+                "reports",
+                "exports.build_failed",
+                "An engagement bundle export could not run.",
+                caught_error,
+                stage="exports",
             )
+            outcome = {
+                "event": "failed",
+                "detail": "The bundle export could not run: "
+                f"{caught_error or type(caught_error).__name__}",
+            }
+        if outcome.get("event") != "done":
+            try:
+                await self._settle(
+                    export.id,
+                    {
+                        "status": EngagementExportStatus.FAILED,
+                        "completed_at": utc_now(),
+                        "error_detail": str(
+                            outcome.get("detail")
+                            or "The bundle export stopped before it finished."
+                        )[:4000],
+                    },
+                )
+            finally:
+                destination.unlink(missing_ok=True)
             return
         manifest = outcome.get("manifest") or {}
         counts = manifest.get("entity_counts") or {}
