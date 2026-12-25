@@ -178,6 +178,9 @@ and whether the outcome closes the item).
 
 Agent tools carry the same schema. `work_list` (and the harness gateway's
 `work.list`) returns the stages with criteria, kinds, outcomes and the rules.
+When a long schema would leave no room for an item in the bounded result, the
+list keeps every key, shortens or leaves out criteria, descriptions and, last,
+labels, and sets `schema_truncated`.
 `work_create` accepts kind and parent, and `work_check_in` and the gateway's
 `work.check_in` accept stage, outcome, outcome reason and `reopen`. Butler's
 `nebula.work.work_stages` also returns the derived `project_stage`.

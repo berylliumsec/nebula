@@ -205,6 +205,9 @@ _EXTENSION_FORMATS: dict[str, tuple[str, str]] = {
     ".conf": ("text", "text/plain"),
 }
 
+# Container formats have their own parsers; every other format is decoded text.
+_BINARY_SOURCE_TYPES = frozenset({"pdf", "docx", "xlsx"})
+
 _MEDIA_FORMATS: dict[str, tuple[str, str]] = {
     "text/plain": ("text", "text/plain"),
     "text/markdown": ("markdown", "text/markdown"),
@@ -270,7 +273,14 @@ def extract_document(
     supplied_media_type = (media_type or "").partition(";")[0].strip().lower()
     detected = _EXTENSION_FORMATS.get(extension)
     from_media = _MEDIA_FORMATS.get(supplied_media_type)
-    if detected and from_media and detected[0] != from_media[0]:
+    # Raw file hosts serve every text file as text/plain, so that type only says
+    # "text": the extension names the format unless it is a binary one.
+    generic_text = (
+        supplied_media_type == "text/plain"
+        and detected is not None
+        and detected[0] not in _BINARY_SOURCE_TYPES
+    )
+    if detected and from_media and detected[0] != from_media[0] and not generic_text:
         raise UnsupportedDocumentError(
             f"filename extension {extension} does not match media type {supplied_media_type}"
         )
@@ -331,6 +341,7 @@ def build_chunks(
     """Build stable, bounded chunks that retain page and artifact provenance."""
 
     chunks: list[dict[str, Any]] = []
+    occurrences: dict[str, int] = {}
     for section in document.sections:
         # Spreadsheet rows repeat verbatim across sheets (shared headers, the
         # same host on two tabs); the location keeps their ids distinct so the
@@ -340,6 +351,14 @@ def build_chunks(
             identity = hashlib.sha256(
                 f"{source_id}\0{section.page or 0}\0{location}\0{text}".encode("utf-8")
             ).hexdigest()[:24]
+            # Text can also repeat inside one section (a log's repeated lines).
+            # The first occurrence keeps its id; later ones add their ordinal.
+            occurrence = occurrences.get(identity, 0)
+            occurrences[identity] = occurrence + 1
+            if occurrence:
+                identity = hashlib.sha256(
+                    f"{identity}\0{occurrence}".encode("utf-8")
+                ).hexdigest()[:24]
             chunk: dict[str, Any] = {
                 "id": identity,
                 "text": text,

@@ -3,6 +3,7 @@ from tests.v3.async_test_support import (
     close_database_handles as close_database_handles,
 )
 import base64
+import hashlib
 import io
 import socket
 import zipfile
@@ -21,6 +22,7 @@ from nebula.v3.knowledge import (
     FetchedUrlDocument,
     InvalidSourceUrlError,
     SourceFetchError,
+    UnsupportedDocumentError,
     build_chunks,
     extract_document,
     fetch_url_document,
@@ -662,6 +664,58 @@ def test_xlsx_extraction_preserves_sheet_rows_and_never_executes_formulas():
     assert "B7: 192.0.2.7" in extracted.sections[0].text
     assert '=HYPERLINK("https://example.test")' in extracted.sections[0].text
     assert extracted.sections[1].location == "Excluded (hidden), row 2"
+
+
+def test_repeated_log_text_gets_distinct_chunk_ids_and_keeps_existing_ones():
+    line = "connection refused by login service, retrying in 5 seconds\n"
+    extracted = extract_document((line * 2000).encode(), filename="retry.log")
+
+    def build():
+        return build_chunks(extracted, source_id="source-1", artifact_id="artifact-1")
+
+    chunks = build()
+    ids = [chunk["id"] for chunk in chunks]
+    assert len({chunk["text"] for chunk in chunks}) < len(chunks)
+    assert len(set(ids)) == len(ids)
+    assert [chunk["id"] for chunk in build()] == ids
+    # Ids already in an index stay valid: a first occurrence hashes as before.
+    legacy = hashlib.sha256(
+        f"source-1\x000\x00\x00{chunks[0]['text']}".encode()
+    ).hexdigest()[:24]
+    assert ids[0] == legacy
+
+
+@pytest.mark.parametrize(
+    ("filename", "data", "source_type"),
+    [
+        ("README.md", b"# Title", "markdown"),
+        ("data.json", b'{"a": 1}', "json"),
+        ("hosts.csv", b"host,port", "csv"),
+        ("tool.py", b"print(1)", "script"),
+    ],
+)
+def test_text_documents_served_as_plain_text_use_their_extension(
+    filename, data, source_type
+):
+    extracted = extract_document(
+        data, filename=filename, media_type="text/plain; charset=utf-8"
+    )
+    assert extracted.source_type == source_type
+
+
+@pytest.mark.parametrize(
+    ("filename", "media_type"),
+    [
+        ("report.pdf", "text/plain"),
+        ("report.docx", "text/plain"),
+        ("report.xlsx", "text/plain"),
+        ("notes.md", "application/pdf"),
+        ("notes.md", "application/json"),
+    ],
+)
+def test_mismatched_document_types_stay_refused(filename, media_type):
+    with pytest.raises(UnsupportedDocumentError, match="does not match media type"):
+        extract_document(b"text", filename=filename, media_type=media_type)
 
 
 def test_repeated_spreadsheet_rows_get_distinct_chunk_ids():

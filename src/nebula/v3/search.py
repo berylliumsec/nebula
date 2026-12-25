@@ -628,7 +628,8 @@ class FederatedSearch:
     ) -> SearchResponse:
         offset = _decode_search_cursor(cursor)
         repaired = await self._repair_for_search()
-        terms = [term.casefold() for term in query.split() if term]
+        words = query.split()
+        terms = [word.casefold() for word in words]
         async with self.store.database.session(bulk=True) as session:
             # Ranking needs these scalar projection fields, not 2,000 ORM
             # identities per request. Keep the same candidate bound and order.
@@ -676,13 +677,25 @@ class FederatedSearch:
                 statement = statement.where(
                     SearchDocumentRow.resource_kind.in_([kind.value for kind in kinds])
                 )
-            for term in terms:
-                pattern = f"%{term}%"
+            for word in words:
+                # SQLite, and PostgreSQL under the C locale, lower only ASCII, and
+                # no database folds as Python does ("ß" to "ss"). Lowering the word
+                # as typed with the same SQL function always finds an exact name.
+                forms = {word.lower(), word.casefold()}
+                if not word.isascii():
+                    forms.add(word)
+                patterns = [func.lower(f"%{form}%") for form in sorted(forms)]
                 statement = statement.where(
                     or_(
-                        func.lower(SearchDocumentRow.label).like(pattern),
-                        func.lower(SearchDocumentRow.description).like(pattern),
-                        func.lower(SearchDocumentRow.content).like(pattern),
+                        *(
+                            func.lower(column).like(pattern)
+                            for column in (
+                                SearchDocumentRow.label,
+                                SearchDocumentRow.description,
+                                SearchDocumentRow.content,
+                            )
+                            for pattern in patterns
+                        )
                     )
                 )
             candidates = list((await session.execute(statement.limit(2000))))
