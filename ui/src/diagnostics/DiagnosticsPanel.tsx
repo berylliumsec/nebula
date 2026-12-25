@@ -133,6 +133,7 @@ function FailureCard({
     ["Run reference", record.run_id],
     ["Execution reference", record.execution_id],
     ["Session reference", record.session_id],
+    ["Worker reference", record.worker],
   ].filter((item): item is [string, string] => Boolean(item[1]));
 
   const copyDetails = async () => {
@@ -230,7 +231,9 @@ function FailureCard({
           {sensitiveDetail && <pre aria-label="Sensitive diagnostic detail">{sensitiveDetail}</pre>}
         </div>
       ) : (
-        <p className="diagnostic-sensitive-unavailable">Protected source detail was not captured for this incident. Historical incidents cannot recover it.</p>
+        <p className="diagnostic-sensitive-unavailable">{record.worker
+          ? "Protected source detail is not available for this incident. A project worker's detail can be opened here only when it was saved to the encrypted vault."
+          : "Protected source detail was not captured for this incident. Historical incidents cannot recover it."}</p>
       )}
       <details className="diagnostic-technical-details" open={targeted || undefined}>
         <summary>Technical details</summary>

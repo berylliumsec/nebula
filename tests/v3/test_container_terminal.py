@@ -2460,3 +2460,34 @@ async def test_terminal_is_released_when_its_claim_is_not_saved(
     )
     await service.detach(attachment)
     await service.shutdown()
+
+
+@async_test
+async def test_a_cancelled_close_still_records_how_the_terminal_ended(
+    tmp_path, monkeypatch
+):
+    # The WebSocket cancels its input pump, which is inside the close, as soon
+    # as the exit frame is sent and before the end record is saved.
+    store, engagement, runner, _platform, service = await continuity_fixture(tmp_path)
+    started, attachment = await start_controllable_terminal(service, engagement)
+    saving, release = asyncio.Event(), asyncio.Event()
+    record = service._event
+
+    async def slow_record(session, event_type, payload, *, key):
+        if key == "terminal":
+            saving.set()
+            await release.wait()
+        await record(session, event_type, payload, key=key)
+
+    monkeypatch.setattr(service, "_event", slow_record)
+    closing = asyncio.create_task(service.close_attachment(attachment))
+    await asyncio.wait_for(saving.wait(), timeout=5)
+    closing.cancel()
+    # The caller leaves at once, though the record is not saved yet.
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(closing, timeout=1)
+    release.set()
+    await service.shutdown()
+
+    unsettled = await store.open_container_terminal_events()
+    assert started.session_id not in {event.operation_id for event in unsettled}

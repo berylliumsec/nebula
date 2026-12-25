@@ -89,6 +89,16 @@ and Critical frames over the supervised stderr channel for aggregation. In a
 headless launch, Core owns every file. `nebula-core-startup.log` is a separate,
 bounded emergency capture used before normal logging is ready.
 
+Each project and API worker writes the same files in its own folder,
+`runtime/workers/<worker>/logs`, beside the host's. The viewer, incident actions
+and support bundle on the host read those folders too, and show each record's
+worker. Because retired workers keep their folders, these reads are bounded:
+recent failures read at most 16 MiB, newest files first; the file list covers
+the 100 most recently failing workers; and a bundle takes at most about 64 MiB
+of worker logs. `metadata.json` in the bundle counts what was left out. Protected detail of a
+worker's failure can be revealed only when that worker saved it to the encrypted
+vault, not when it kept the detail in its own memory.
+
 Current files rotate at 5 MiB with two retained generations. Rotations older
 than 14 days are removed, and the log directory is capped at 256 MiB. Files are
 pre-created for the current user only. Error/Critical appends are synchronously

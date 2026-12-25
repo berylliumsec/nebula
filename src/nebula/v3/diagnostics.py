@@ -36,9 +36,11 @@ from typing import Any, Literal, TypeVar
 from uuid import uuid4
 
 from .diagnostic_sensitive import (
+    SensitiveDetailExpired,
     SensitiveDetailUnavailable,
     SensitiveDiagnosticStore,
 )
+from .diagnostic_worker_logs import MAX_EXPORT_BYTES, WorkerLogFile, WorkerLogs
 from .version import __version__, build_metadata
 
 DIAGNOSTIC_SCHEMA = "nebula.diagnostic/v1"
@@ -444,6 +446,9 @@ class DiagnosticManager:
             .expanduser()
             .resolve()
         )
+        # Project and API workers log beside the host's own folder. A worker's
+        # own data directory has none of these.
+        self.worker_logs = WorkerLogs(self.data_dir / "runtime" / "workers")
         self.desktop_parent = desktop_parent
         self.launch_id = _new_id("launch")
         self._settings = DiagnosticSettings()
@@ -1619,6 +1624,17 @@ class DiagnosticManager:
                     .replace("+00:00", "Z"),
                 }
             )
+        for item in self.worker_logs.files()[0]:
+            files.append(
+                {
+                    "name": item.label,
+                    "worker": item.worker,
+                    "size_bytes": item.size,
+                    "modified_at": datetime.fromtimestamp(item.modified, UTC)
+                    .isoformat(timespec="milliseconds")
+                    .replace("+00:00", "Z"),
+                }
+            )
         return files
 
     def _read_log_records(self, path: Path) -> list[dict[str, Any]]:
@@ -1653,12 +1669,12 @@ class DiagnosticManager:
         return records
 
     def _report_unreadable_lines(
-        self, path: Path, *, event_code: str, stage: str
+        self, name: str, *, event_code: str, stage: str
     ) -> None:
-        skipped = self._unreadable_lines.get(path.name, 0)
-        if skipped <= self._unreadable_reported.get(path.name, 0):
+        skipped = self._unreadable_lines.get(name, 0)
+        if skipped <= self._unreadable_reported.get(name, 0):
             return
-        self._unreadable_reported[path.name] = skipped
+        self._unreadable_reported[name] = skipped
         self.record(
             "error",
             "diagnostics",
@@ -1676,7 +1692,7 @@ class DiagnosticManager:
                 "The unreadable lines were skipped. Every other record in the "
                 "file was read normally."
             ),
-            metadata={"component": path.name, "count": skipped},
+            metadata={"component": name, "count": skipped},
         )
 
     def recent_errors(
@@ -1687,6 +1703,78 @@ class DiagnosticManager:
         limit: int = 100,
     ) -> list[dict[str, Any]]:
         normalized_feature = _normalize_feature(feature) if feature else None
+
+        def matches(item: Mapping[str, Any]) -> bool:
+            return (
+                not normalized_feature or item.get("feature") == normalized_feature
+            ) and (not after or str(item.get("timestamp", "")) > after)
+
+        return self._matching_errors(matches, after=after, limit=limit)
+
+    def _worker_errors(
+        self,
+        matches: Callable[[Mapping[str, Any]], bool],
+        *,
+        after: str | None,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        """Recent failures from worker folders, sanitized and naming their worker."""
+
+        names: list[str] = []
+
+        def failed(file: WorkerLogFile, error: OSError) -> None:
+            self.record(
+                "error",
+                "diagnostics",
+                "diagnostics.viewer_read_failed",
+                "Recent diagnostic errors could not be read.",
+                outcome="failure",
+                stage="viewer-read",
+                retryable=True,
+                exception=error,
+                metadata={"component": file.label},
+            )
+
+        def unreadable(file: WorkerLogFile, count: int) -> None:
+            names.append(file.label)
+            self._unreadable_lines[file.label] = count
+
+        found = self.worker_logs.errors(
+            limit=limit,
+            after=after,
+            matches=matches,
+            failed=failed,
+            unreadable=unreadable,
+        )
+        for name in names:
+            self._report_unreadable_lines(
+                name,
+                event_code="diagnostics.viewer_record_invalid",
+                stage="viewer-read",
+            )
+            if not self._unreadable_lines.get(name):
+                self._unreadable_lines.pop(name, None)
+        records: list[dict[str, Any]] = []
+        for file, item in found:
+            record = self._sanitize_export_record(item)
+            if not isinstance(record.get("sequence"), int):
+                record["sequence"] = 0
+            record["worker"] = file.worker
+            if record.get("sensitive_detail_available") is True:
+                # Detail a worker holds only in its memory cannot be shown here.
+                record["sensitive_detail_available"] = self.worker_logs.has_detail(
+                    file.worker, record.get("error_id")
+                )
+            records.append(record)
+        return records
+
+    def _matching_errors(
+        self,
+        matches: Callable[[Mapping[str, Any]], bool],
+        *,
+        after: str | None = None,
+        limit: int,
+    ) -> list[dict[str, Any]]:
         bounded_limit = min(max(limit, 1), 500)
         # Errors recorded on an event loop are acknowledged asynchronously, so
         # give the writer a bounded moment to land them before reading.
@@ -1724,7 +1812,7 @@ class DiagnosticManager:
                 break
         for path in paths:
             self._report_unreadable_lines(
-                path,
+                path.name,
                 event_code="diagnostics.viewer_record_invalid",
                 stage="viewer-read",
             )
@@ -1734,14 +1822,8 @@ class DiagnosticManager:
                 for item in self._memory_errors
                 if item.get("level") in {"ERROR", "CRITICAL"}
             )
-        if normalized_feature:
-            records = [
-                item for item in records if item.get("feature") == normalized_feature
-            ]
-        if after:
-            records = [
-                item for item in records if str(item.get("timestamp", "")) > after
-            ]
+        records = [item for item in records if matches(item)]
+        records.extend(self._worker_errors(matches, after=after, limit=bounded_limit))
         unique: list[dict[str, Any]] = []
         seen: set[str] = set()
         for item in records:
@@ -1781,6 +1863,20 @@ class DiagnosticManager:
         self.flush(timeout=2.0)
         temporary = output.with_name(f".{output.name}.{uuid4().hex}.tmp")
         manifest: dict[str, str] = {}
+
+        def source_failed(exc: BaseException) -> None:
+            self.record(
+                "error",
+                "diagnostics",
+                "diagnostics.export_source_failed",
+                "A diagnostics file could not be included in the export.",
+                outcome="degraded",
+                stage="export-read",
+                retryable=True,
+                exception=exc,
+                metadata={"count": 1},
+            )
+
         try:
             with zipfile.ZipFile(
                 temporary, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
@@ -1796,17 +1892,8 @@ class DiagnosticManager:
                                 path.read_text(encoding="utf-8", errors="replace")
                             )
                         except OSError as exc:
-                            self.record(
-                                "error",
-                                "diagnostics",
-                                "diagnostics.export_source_failed",
-                                "A diagnostics file could not be included in the export.",
-                                outcome="degraded",
-                                stage="export-read",
-                                retryable=True,
-                                exception=exc,
-                                metadata={"count": 1},
-                            )
+                            # diagnostic-expected: recorded by source_failed; the bundle continues.
+                            source_failed(exc)
                             continue
                         name = f"logs/{path.name}"
                         archive.writestr(name, data)
@@ -1822,20 +1909,11 @@ class DiagnosticManager:
                                 )
                             )
                     except (OSError, UnicodeError) as exc:
-                        self.record(
-                            "error",
-                            "diagnostics",
-                            "diagnostics.export_source_failed",
-                            "A diagnostics file could not be included in the export.",
-                            outcome="degraded",
-                            stage="export-read",
-                            retryable=True,
-                            exception=exc,
-                            metadata={"count": 1},
-                        )
+                        # diagnostic-expected: recorded by source_failed; the bundle continues.
+                        source_failed(exc)
                         continue
                     self._report_unreadable_lines(
-                        path,
+                        path.name,
                         event_code="diagnostics.export_record_invalid",
                         stage="export-validation",
                     )
@@ -1843,6 +1921,40 @@ class DiagnosticManager:
                         "\n".join(sanitized_lines) + ("\n" if sanitized_lines else "")
                     ).encode("utf-8")
                     name = f"logs/{path.name}"
+                    archive.writestr(name, data)
+                    manifest[name] = hashlib.sha256(data).hexdigest()
+
+                worker_files, omitted_workers = self.worker_logs.files()
+                worker_bytes = omitted_files = 0
+                for item in worker_files:
+                    if worker_bytes >= MAX_EXPORT_BYTES:
+                        omitted_files += 1
+                        continue
+                    try:
+                        records, skipped, used = self.worker_logs.read(
+                            item, maximum=MAX_FILE_BYTES
+                        )
+                    except OSError as exc:
+                        # diagnostic-expected: recorded by source_failed; the bundle continues.
+                        source_failed(exc)
+                        continue
+                    worker_bytes += used
+                    self._unreadable_lines[item.label] = skipped
+                    self._report_unreadable_lines(
+                        item.label,
+                        event_code="diagnostics.export_record_invalid",
+                        stage="export-validation",
+                    )
+                    data = "".join(
+                        json.dumps(
+                            self._sanitize_export_record(record),
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        )
+                        + "\n"
+                        for record in records
+                    ).encode("utf-8")
+                    name = f"logs/{item.label}"
                     archive.writestr(name, data)
                     manifest[name] = hashlib.sha256(data).hexdigest()
 
@@ -1870,6 +1982,11 @@ class DiagnosticManager:
                     },
                     "settings": self._settings.as_dict(),
                     "health": export_health,
+                    # Bounded to the most recently failing workers.
+                    "worker_logs": {
+                        "omitted_workers": omitted_workers,
+                        "omitted_files": omitted_files,
+                    },
                 }
                 metadata_bytes = json.dumps(
                     metadata, sort_keys=True, separators=(",", ":")
@@ -1969,14 +2086,18 @@ class DiagnosticManager:
         ]
 
     def incident(self, error_id: str) -> dict[str, Any] | None:
-        matching = [
-            record
-            for record in self.recent_errors(limit=500)
-            if record.get("error_id") == error_id
-            or record.get("request_id") == error_id
-            or record.get("operation_id") == error_id
-            or record.get("parent_operation_id") == error_id
-        ]
+        matching = self._matching_errors(
+            lambda record: (
+                error_id
+                in (
+                    record.get("error_id"),
+                    record.get("request_id"),
+                    record.get("operation_id"),
+                    record.get("parent_operation_id"),
+                )
+            ),
+            limit=500,
+        )
         if not matching:
             return None
         incidents = self.resolve_incidents(matching)
@@ -1991,7 +2112,17 @@ class DiagnosticManager:
     ) -> str:
         if self._sensitive_detail_store is None:
             raise SensitiveDetailUnavailable("sensitive detail capture is unavailable")
-        detail = self._sensitive_detail_store.reveal(error_id)
+        try:
+            detail = self._sensitive_detail_store.reveal(error_id)
+        except SensitiveDetailExpired:
+            raise
+        except SensitiveDetailUnavailable:
+            # diagnostic-expected: a worker's failure keeps its detail in that
+            # worker's own folder.
+            roots = self.worker_logs.detail_roots(error_id)
+            if not roots:
+                raise
+            detail = self._sensitive_detail_store.reveal(error_id, root=roots[0])
         self.record(
             "info",
             "diagnostics",

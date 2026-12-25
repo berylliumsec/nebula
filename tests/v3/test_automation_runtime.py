@@ -1671,7 +1671,7 @@ async def test_selected_vpn_is_frozen_and_streamed_only_to_the_namespace_launch(
             ),
         )
 
-        assert launches[0].vpn_config == "client\ndev tun0"
+        assert launches[0].vpn_config == "client\ndev tun0\n"
         assert launches[0].workspace.resolve() in launches[0].runner.workspace_roots
         assert tmp_path.resolve() not in launches[0].runner.workspace_roots
         session = await store.get(AutomationSession, result.session_id)
@@ -3088,19 +3088,84 @@ async def test_capture_directory_is_removed_once_output_is_delivered(tmp_path):
     (await scenario())
 
 
-async def test_startup_sweeps_stale_capture_directories(tmp_path):
+async def test_startup_sweeps_only_captures_whose_launcher_has_ended(
+    tmp_path, monkeypatch
+):
+    import os
+    import subprocess
+    import sys
     from uuid import uuid4
 
     async def scenario():
-        manager, _store, _artifacts, _engagement, _sessions = await runtime(tmp_path)
-        stale = manager.capture_root / f"{uuid4()}-ab3_x9zq"
-        stale.mkdir()
-        (stale / "stdout").write_bytes(b"orphaned capture\n")
-        unrelated = manager.capture_root / "resolver-or-other"
-        unrelated.mkdir()
-        await manager.startup()
-        assert not stale.exists()
+        manager, store, _artifacts, engagement, _sessions = await runtime(
+            tmp_path / "a"
+        )
+        # Another project's worker: its own rows, the same captures root.
+        other, *_rest = await runtime(tmp_path / "b")
+        other.capture_root = manager.capture_root
+        root = manager.capture_root
+        ended = Path(
+            subprocess.check_output(
+                [
+                    sys.executable,
+                    "-c",
+                    "import sys; from pathlib import Path;"
+                    "from nebula.v3.capture_ownership import create_capture_directory;"
+                    "print(create_capture_directory(Path(sys.argv[1]), sys.argv[2]))",
+                    str(root),
+                    str(uuid4()),
+                ],
+                text=True,
+                env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+            ).strip()
+        )
+        assert ended.is_dir()
+        # Made by an older release that recorded no owner; one was last seen
+        # before the host restarted.
+        unowned = root / f"{uuid4()}-ab3_x9zq"
+        previous_boot = root / f"{uuid4()}-cd4_y8wr"
+        unrelated = root / "resolver-or-other"
+        for directory in (unowned, previous_boot, unrelated):
+            directory.mkdir()
+        (previous_boot / ".seen-boot").write_text("an-earlier-boot")
+        monkeypatch.setenv("NEBULA_TEMP_UNMANAGED_COMMAND_PROJECT_IDS", engagement.id)
+        await manager.update_project_policy(
+            engagement.id,
+            execution_mode="host",
+            host_access_acknowledged=True,
+            approval_policy=AutomationApprovalPolicy.NEVER,
+            network_enabled=False,
+            runner_profile_id=None,
+            max_timeout_ms=60_000,
+        )
+        gate = tmp_path / "gate"
+        running = await manager.run_command(
+            engagement_id=engagement.id,
+            owner_kind="chat",
+            owner_id="shared-root",
+            request=RunCommandRequest(
+                command=f"echo first; until [ -e {gate} ]; do sleep 0.05; done; echo second",
+                cwd=".",
+                background=True,
+            ),
+        )
+
+        await other.startup()
+
+        gate.touch()
+        await asyncio.wait_for(
+            asyncio.shield(manager._processes[running.process_id].final_task), 10
+        )
+        execution = (
+            await store.list_entities(CommandExecution, engagement_id=engagement.id)
+        )[0]
+        assert execution.status == CommandExecutionStatus.COMPLETED
+        assert execution.stdout_artifact_id
+        assert not ended.exists()
+        assert not previous_boot.exists()
+        assert unowned.is_dir()
         assert unrelated.is_dir()
+        await manager.shutdown()
 
     (await scenario())
 

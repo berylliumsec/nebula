@@ -377,3 +377,26 @@ async def test_external_route_classifier_never_selects_sql_metadata_or_project_w
         ("POST", "/api/v1/providers/provider/health/extra"),
     ]:
         assert not is_global_settings_host_route(method, path)
+
+
+async def test_voice_settings_save_without_a_project(settings):
+    assert (await settings.client.get("/api/v1/voice/settings")).json() == {
+        "auto_pause_seconds": 20,
+        "revision": 0,
+    }
+    saved = await settings.mutate(
+        "PATCH", "voice/settings", {"expected_revision": 0, "auto_pause_seconds": 60}
+    )
+    assert saved.status == 200
+    assert saved.data == {"auto_pause_seconds": 60, "revision": 1}
+    stale = await settings.mutate(
+        "PATCH", "voice/settings", {"expected_revision": 0, "auto_pause_seconds": 10}
+    )
+    assert stale.status == 409
+    assert (await settings.client.get("/api/v1/voice/settings")).json() == saved.data
+
+
+async def test_the_mcp_import_schema_is_not_read_as_a_server(settings):
+    schema = await settings.client.get("/api/v1/mcp-servers/schema")
+    assert schema.status_code == 200, schema.text
+    assert "mcpServers" in schema.text

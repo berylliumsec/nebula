@@ -15,6 +15,7 @@ from sqlalchemy.orm import aliased
 from .stored_entities import decode_stored
 from .butler_board import butler_board_router
 from .butler_case_stage import with_case_status
+from .chat_attention import ChatAttentionItem, pending_chat_attention
 from .chat_work_stage import WorkStageNote, project_work_stage_notes, with_work_stage
 from .work import WorkService, WorkStageRollup
 from .file_attribution import file_attribution_router
@@ -84,6 +85,18 @@ def mount_global_project_reads(
         return (await with_work_stage(store, await with_case_status(store, [session])))[
             0
         ]
+
+    @app.get(
+        "/api/v1/chat/attention",
+        response_model=list[ChatAttentionItem],
+        dependencies=dependencies,
+    )
+    async def read_chat_attention(request: Request, response: Response) -> Any:
+        items = await pending_chat_attention(store)
+        unchanged = conditional(
+            request, response, content_etag("chat-attention", items)
+        )
+        return unchanged or items
 
     @app.get(
         "/api/v1/engagements/{engagement_id}/work-stage-notes",

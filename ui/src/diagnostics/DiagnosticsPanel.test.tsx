@@ -269,6 +269,15 @@ describe("DiagnosticsPanel", () => {
     expect(mocks.api.exportDiagnostics).not.toHaveBeenCalled();
   });
 
+  it("names the worker of a project failure and why its detail cannot be opened", async () => {
+    const user = userEvent.setup();
+    mocks.api.diagnosticErrors.mockResolvedValue([{ ...errorRecord, worker: "exec-1" }]);
+    render(<DiagnosticsPanel />);
+    await user.click(await screen.findByText("Technical details"));
+    expect(screen.getByText("Worker reference").nextSibling).toHaveTextContent("exec-1");
+    expect(screen.getByText(/only when it was saved to the encrypted vault/)).toBeVisible();
+  });
+
   it("groups Core and handled interface records and confirms allowlisted recovery actions", async () => {
     const user = userEvent.setup();
     mocks.api.diagnosticErrors.mockResolvedValue([

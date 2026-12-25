@@ -260,7 +260,135 @@ class HarImportRequest(NebulaModel):
     har: dict[str, Any]
 
 
-class BrowserResearchService:
+class BrowserUtilities:
+    """Pure text utilities; they read and store nothing."""
+
+    def decode(self, request: DecoderRequest) -> dict[str, Any]:
+        value = request.value
+        operation = request.operation
+        try:
+            result: Any
+            if operation == "url_encode":
+                result = quote(value, safe="")
+            elif operation == "url_decode":
+                result = unquote(value)
+            elif operation == "html_encode":
+                result = html.escape(value, quote=True)
+            elif operation == "html_decode":
+                result = html.unescape(value)
+            elif operation == "base64_encode":
+                result = base64.b64encode(value.encode()).decode()
+            elif operation == "base64_decode":
+                result = base64.b64decode(value.strip(), validate=True).decode(
+                    "utf-8", errors="replace"
+                )
+            elif operation == "hex_encode":
+                result = value.encode().hex()
+            elif operation == "hex_decode":
+                result = bytes.fromhex(value).decode("utf-8", errors="replace")
+            elif operation == "gzip_compress":
+                result = base64.b64encode(gzip.compress(value.encode())).decode()
+            elif operation == "gzip_decompress":
+                with gzip.GzipFile(
+                    fileobj=io.BytesIO(base64.b64decode(value.strip(), validate=True))
+                ) as archive:
+                    # One byte past the limit is enough to refuse the output.
+                    result = archive.read(MAX_UTILITY_INPUT + 1).decode(
+                        "utf-8", errors="replace"
+                    )
+            elif operation == "jwt_inspect":
+                parts = value.strip().split(".")
+                if len(parts) != 3:
+                    raise ValueError("JWTs require three dot-separated segments")
+                result = {
+                    "header": self._jwt_segment(parts[0]),
+                    "payload": self._jwt_segment(parts[1]),
+                    "signature_sha256": hashlib.sha256(parts[2].encode()).hexdigest(),
+                    "verified": False,
+                }
+            else:
+                result = hashlib.new(operation, value.encode()).hexdigest()
+        except (ValueError, OSError, EOFError, zlib.error) as exc:
+            raise BrowserWorkflowError(f"decoder operation failed: {exc}") from exc
+        encoded = (
+            json.dumps(result, ensure_ascii=False)
+            if not isinstance(result, str)
+            else result
+        )
+        if len(encoded.encode()) > MAX_UTILITY_INPUT:
+            raise BrowserWorkflowError("decoder output exceeds the 1 MiB limit")
+        return {
+            "operation": operation,
+            "result": result,
+            "bytes": len(encoded.encode()),
+        }
+
+    async def compare(self, request: CompareRequest) -> dict[str, Any]:
+        """Compare off the event loop: a megabyte a side takes a while."""
+        return await asyncio.to_thread(self._compare, request)
+
+    @staticmethod
+    def _compare(request: CompareRequest) -> dict[str, Any]:
+        left, right = request.left, request.right
+        if request.mode == "json":
+            try:
+                left = json.dumps(
+                    json.loads(left), indent=2, sort_keys=True, ensure_ascii=False
+                )
+                right = json.dumps(
+                    json.loads(right), indent=2, sort_keys=True, ensure_ascii=False
+                )
+            except json.JSONDecodeError as exc:
+                raise BrowserWorkflowError(
+                    "JSON comparison requires valid JSON on both sides"
+                ) from exc
+        if request.mode == "bytes":
+            try:
+                left_bytes, right_bytes = (
+                    base64.b64decode(left.strip(), validate=True),
+                    base64.b64decode(right.strip(), validate=True),
+                )
+            except binascii.Error as exc:
+                raise BrowserWorkflowError(
+                    "byte comparison expects base64 input"
+                ) from exc
+            first_difference = next(
+                (
+                    index
+                    for index, pair in enumerate(zip(left_bytes, right_bytes))
+                    if pair[0] != pair[1]
+                ),
+                min(len(left_bytes), len(right_bytes))
+                if len(left_bytes) != len(right_bytes)
+                else None,
+            )
+            return {
+                "mode": request.mode,
+                "equal": left_bytes == right_bytes,
+                "left_bytes": len(left_bytes),
+                "right_bytes": len(right_bytes),
+                "first_difference": first_difference,
+            }
+        diff, truncated = line_diff(left, right, 10_000)
+        score, exact = similarity(left, right)
+        return {
+            "mode": request.mode,
+            "equal": left == right,
+            "similarity": score,
+            # False: the texts differ too much to compare every character,
+            # and at least this share of them matches.
+            "similarity_exact": exact,
+            "diff": diff,
+            "truncated": truncated,
+        }
+
+    @staticmethod
+    def _jwt_segment(value: str) -> Any:
+        padded = value + "=" * (-len(value) % 4)
+        return json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+
+
+class BrowserResearchService(BrowserUtilities):
     def __init__(
         self,
         store: NebulaStore,
@@ -860,125 +988,6 @@ class BrowserResearchService:
             )
             await transaction.session.execute(delete(EntityRow).where(results))
 
-    def decode(self, request: DecoderRequest) -> dict[str, Any]:
-        value = request.value
-        operation = request.operation
-        try:
-            result: Any
-            if operation == "url_encode":
-                result = quote(value, safe="")
-            elif operation == "url_decode":
-                result = unquote(value)
-            elif operation == "html_encode":
-                result = html.escape(value, quote=True)
-            elif operation == "html_decode":
-                result = html.unescape(value)
-            elif operation == "base64_encode":
-                result = base64.b64encode(value.encode()).decode()
-            elif operation == "base64_decode":
-                result = base64.b64decode(value.strip(), validate=True).decode(
-                    "utf-8", errors="replace"
-                )
-            elif operation == "hex_encode":
-                result = value.encode().hex()
-            elif operation == "hex_decode":
-                result = bytes.fromhex(value).decode("utf-8", errors="replace")
-            elif operation == "gzip_compress":
-                result = base64.b64encode(gzip.compress(value.encode())).decode()
-            elif operation == "gzip_decompress":
-                with gzip.GzipFile(
-                    fileobj=io.BytesIO(base64.b64decode(value.strip(), validate=True))
-                ) as archive:
-                    # One byte past the limit is enough to refuse the output.
-                    result = archive.read(MAX_UTILITY_INPUT + 1).decode(
-                        "utf-8", errors="replace"
-                    )
-            elif operation == "jwt_inspect":
-                parts = value.strip().split(".")
-                if len(parts) != 3:
-                    raise ValueError("JWTs require three dot-separated segments")
-                result = {
-                    "header": self._jwt_segment(parts[0]),
-                    "payload": self._jwt_segment(parts[1]),
-                    "signature_sha256": hashlib.sha256(parts[2].encode()).hexdigest(),
-                    "verified": False,
-                }
-            else:
-                result = hashlib.new(operation, value.encode()).hexdigest()
-        except (ValueError, OSError, EOFError, zlib.error) as exc:
-            raise BrowserWorkflowError(f"decoder operation failed: {exc}") from exc
-        encoded = (
-            json.dumps(result, ensure_ascii=False)
-            if not isinstance(result, str)
-            else result
-        )
-        if len(encoded.encode()) > MAX_UTILITY_INPUT:
-            raise BrowserWorkflowError("decoder output exceeds the 1 MiB limit")
-        return {
-            "operation": operation,
-            "result": result,
-            "bytes": len(encoded.encode()),
-        }
-
-    async def compare(self, request: CompareRequest) -> dict[str, Any]:
-        """Compare off the event loop: a megabyte a side takes a while."""
-        return await asyncio.to_thread(self._compare, request)
-
-    @staticmethod
-    def _compare(request: CompareRequest) -> dict[str, Any]:
-        left, right = request.left, request.right
-        if request.mode == "json":
-            try:
-                left = json.dumps(
-                    json.loads(left), indent=2, sort_keys=True, ensure_ascii=False
-                )
-                right = json.dumps(
-                    json.loads(right), indent=2, sort_keys=True, ensure_ascii=False
-                )
-            except json.JSONDecodeError as exc:
-                raise BrowserWorkflowError(
-                    "JSON comparison requires valid JSON on both sides"
-                ) from exc
-        if request.mode == "bytes":
-            try:
-                left_bytes, right_bytes = (
-                    base64.b64decode(left.strip(), validate=True),
-                    base64.b64decode(right.strip(), validate=True),
-                )
-            except binascii.Error as exc:
-                raise BrowserWorkflowError(
-                    "byte comparison expects base64 input"
-                ) from exc
-            first_difference = next(
-                (
-                    index
-                    for index, pair in enumerate(zip(left_bytes, right_bytes))
-                    if pair[0] != pair[1]
-                ),
-                min(len(left_bytes), len(right_bytes))
-                if len(left_bytes) != len(right_bytes)
-                else None,
-            )
-            return {
-                "mode": request.mode,
-                "equal": left_bytes == right_bytes,
-                "left_bytes": len(left_bytes),
-                "right_bytes": len(right_bytes),
-                "first_difference": first_difference,
-            }
-        diff, truncated = line_diff(left, right, 10_000)
-        score, exact = similarity(left, right)
-        return {
-            "mode": request.mode,
-            "equal": left == right,
-            "similarity": score,
-            # False: the texts differ too much to compare every character,
-            # and at least this share of them matches.
-            "similarity_exact": exact,
-            "diff": diff,
-            "truncated": truncated,
-        }
-
     async def analyze_tokens(
         self, request: TokenAnalysisRequest, actor_id: str
     ) -> BrowserTokenAnalysis:
@@ -1231,11 +1240,6 @@ class BrowserResearchService:
             (name, redact_browser_headers({name: value})[name])
             for name, value in headers
         ]
-
-    @staticmethod
-    def _jwt_segment(value: str) -> Any:
-        padded = value + "=" * (-len(value) % 4)
-        return json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
 
     @staticmethod
     def _passive_risk():

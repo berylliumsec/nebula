@@ -60,7 +60,14 @@ from .runtime_host_library import (
     HostLibrary,
     is_host_library_route,
 )
-from .runtime_host_observations import HOST_OBSERVATION_ROUTES, HostObservations
+from .runtime_host_observations import (
+    DIAGNOSTICS_EXPORT_PATH,
+    HOST_OBSERVATION_ROUTES,
+    HostObservations,
+    host_body_limit,
+    is_direct_host_post,
+    is_host_incident_route,
+)
 from .runtime_host_operator import (
     HOST_OPERATOR_ROUTES,
     HostOperator,
@@ -124,6 +131,7 @@ def is_host_settings_route(method, path):
         (method == "GET" and _MEMORY_JOB.fullmatch(path))
         or (method == "POST" and _MEMORY_APPLY.fullmatch(path))
         or (method, path) in HOST_OBSERVATION_ROUTES
+        or is_host_incident_route(method, path)
         or is_host_integration_write(method, path)
         or is_global_settings_host_route(method, path)
         or is_host_operator_route(method, path)
@@ -475,18 +483,7 @@ class HostSettings:
 
         @app.post("/api/v1/harnesses/{profile_id}/health", dependencies=auth)
         async def harness_health(profile_id: str):
-            from .harnesses import HarnessRuntimeService
-
-            profile = await self.store.get(HarnessProfile, profile_id)
-            adapter = (
-                self.harness_factory(profile.kind)
-                if self.harness_factory
-                else HarnessRuntimeService._default_adapter(profile.kind)
-            )
-            result = await adapter.probe(profile, self.credentials)
-            return await HarnessRuntimeService.record_probe(
-                self.store, profile.id, result
-            )
+            return await self.harness_health(profile_id)
 
         @app.post("/api/v1/harnesses/public-commit-review", dependencies=auth)
         async def public_commit_review(body: PublicCommitReviewRequest):
@@ -524,6 +521,18 @@ class HostSettings:
                     503,
                     "The bounded harness diagnostic timed out; read its saved status before retrying",
                 ) from None
+
+    async def harness_health(self, profile_id: str):
+        from .harnesses import HarnessRuntimeService
+
+        profile = await self.store.get(HarnessProfile, profile_id)
+        adapter = (
+            self.harness_factory(profile.kind)
+            if self.harness_factory
+            else HarnessRuntimeService._default_adapter(profile.kind)
+        )
+        result = await adapter.probe(profile, self.credentials)
+        return await HarnessRuntimeService.record_probe(self.store, profile.id, result)
 
     async def provider_health(self, provider_id):
         profile = await self.store.get(ProviderProfile, provider_id)
@@ -630,13 +639,19 @@ class HostSettings:
                     return _Forward(proxy)
             if request.method == "GET":
                 return await observe(intent_for(request), actor)
-            # Telemetry and memory search post a body but change nothing.
-            telemetry = request.url.path in {
-                "/api/v1/diagnostics/events",
-                "/api/v1/butler/memory/search",
-            }
+            if request.url.path == DIAGNOSTICS_EXPORT_PATH:
+                # The bundle is a file that may exceed a saved reply's bound.
+                async def export(scope, receive, send):
+                    token = self.actor.set(actor)
+                    try:
+                        await self.app(dict(scope), receive, send)
+                    finally:
+                        self.actor.reset(token)
+
+                return _Forward(export)
+            direct = is_direct_host_post(request.url.path)
             key = request.headers.get("Idempotency-Key", "")
-            if not telemetry and re.fullmatch(r"[!-~]{1,200}", key) is None:
+            if not direct and re.fullmatch(r"[!-~]{1,200}", key) is None:
                 raise HTTPException(
                     428,
                     "A client-generated Idempotency-Key is required for this mutation",
@@ -653,7 +668,7 @@ class HostSettings:
                             413,
                             "Library request exceeds its bounded upload envelope"
                             if library_ingest
-                            else "Host Settings request exceeds 128 KiB",
+                            else f"Host Settings request exceeds {maximum // 1024} KiB",
                         )
                     body.extend(chunk)
                 return intent_for(request, bytes(body))
@@ -671,8 +686,8 @@ class HostSettings:
                         intent, actor_id=actor, idempotency_key=key
                     )
             else:
-                intent = await capture(128 * 1024)
-                if telemetry:
+                intent = await capture(host_body_limit(request.url.path))
+                if direct:
                     return await observe(intent, actor)
                 receipt = await self.effect.execute(
                     intent, actor_id=actor, idempotency_key=key
@@ -703,6 +718,12 @@ class HostSettings:
             ("/api/v1/library/items/{item_id}", ["DELETE"]),
             ("/api/v1/knowledge/index-status", ["GET"]),
             ("/api/v1/artifacts/{artifact_id}/content", ["GET"]),
+            ("/api/v1/diagnostics/incidents/{error_id}", ["GET"]),
+            (
+                "/api/v1/diagnostics/incidents/{error_id}/actions/{action_id}",
+                ["POST"],
+            ),
+            ("/api/v1/diagnostics/incidents/{error_id}/sensitive-detail", ["POST"]),
         ):
             app.add_api_route(path, request, methods=methods)
         for method, path in sorted(HOST_OBSERVATION_ROUTES | HOST_OPERATOR_ROUTES):

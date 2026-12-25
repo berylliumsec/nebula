@@ -1297,3 +1297,132 @@ def test_caught_exception_that_stops_work_is_kept_at_the_default_level(
     assert records[0]["error_id"] == error_id
     assert records[0]["exception_type"] == "SampleConfigurationError"
     assert records[0]["stage"] == "dispatch"
+
+
+def test_worker_failures_are_listed_exported_and_opened(tmp_path: Path) -> None:
+    from nebula.v3.diagnostic_sensitive import SensitiveDiagnosticStore
+    from tests.v3.test_diagnostic_sensitive import FakeVault
+
+    vault = FakeVault()
+
+    def manager_at(root: Path, **options) -> DiagnosticManager:
+        manager = DiagnosticManager(
+            root,
+            watch_settings=False,
+            sensitive_detail_store=SensitiveDiagnosticStore(
+                root / "diagnostic-details",
+                enabled=True,
+                keyring_backend=vault,
+                trust_injected_backend=True,
+            ),
+            **options,
+        )
+        return manager
+
+    host = manager_at(tmp_path)
+    workers = tmp_path / "runtime" / "workers"
+    # Exactly the folders runtime_worker.py gives each worker.
+    folder = workers / "exec-1"
+    worker = manager_at(folder, log_dir=folder / "logs")
+    try:
+        host.record("error", "api", "api.host_failed", "Host failure.")
+        error_id = worker.record(
+            "error",
+            "harnesses",
+            "harnesses.turn_failed",
+            "A harness turn failed.",
+            request_id="req-1",
+            sensitive_detail="worker-only detail",
+        )
+        assert host.flush() and worker.flush()
+        # A torn line, a record still being written, and links out of the folder.
+        with (folder / "logs" / "errors.log").open("ab") as handle:
+            handle.write(b'{"torn":\n{"half')
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "errors.log").write_text(
+            '{"event_code":"x.outside","timestamp":"2099-01-01T00:00:00.000Z"}\n'
+        )
+        (workers / "linked").symlink_to(outside)
+        (workers / "exec-2").mkdir()
+        (workers / "exec-2" / "logs").symlink_to(outside)
+        (workers / "exec-3" / "logs").mkdir(parents=True)
+        (workers / "exec-3" / "logs" / "errors.log").symlink_to(outside / "errors.log")
+
+        records = {item["event_code"]: item for item in host.recent_errors()}
+        assert records["harnesses.turn_failed"]["worker"] == "exec-1"
+        assert "worker" not in records["api.host_failed"]
+        assert "x.outside" not in records
+        assert host.status()["unreadable_record_count"] == 1
+        assert [
+            item["event_code"] for item in host.recent_errors(feature="harnesses")
+        ] == ["harnesses.turn_failed"]
+
+        incident = host.incident("req-1")
+        assert incident is not None
+        assert incident["primary"]["error_id"] == error_id
+        assert incident["sensitive_detail_available"] is True
+        assert (
+            host.reveal_sensitive_detail(
+                str(error_id), operator_id="operator", action="reveal"
+            )
+            == "worker-only detail"
+        )
+
+        listed = {item["name"]: item for item in host.list_files()}
+        assert listed["workers/exec-1/errors.log"]["worker"] == "exec-1"
+        with zipfile.ZipFile(host.export(tmp_path / "bundle.zip")) as bundle:
+            exported = bundle.read("logs/workers/exec-1/errors.log")
+            assert b"harnesses.turn_failed" in exported
+            assert not any(
+                b"x.outside" in bundle.read(name) for name in bundle.namelist()
+            )
+    finally:
+        worker.close()
+        host.close()
+
+
+def test_worker_failure_reads_stop_once_no_older_file_can_matter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nebula.v3.diagnostic_worker_logs import WorkerLogs
+
+    logs = WorkerLogs(tmp_path)
+    for index in range(40):
+        folder = tmp_path / f"exec-{index}" / "logs"
+        folder.mkdir(parents=True)
+        moment = datetime(2026, 1, 1, tzinfo=UTC) + timedelta(days=index)
+        (folder / "errors.log").write_text(
+            "".join(
+                json.dumps(
+                    {
+                        "timestamp": moment.isoformat(timespec="milliseconds").replace(
+                            "+00:00", "Z"
+                        ),
+                        "sequence": item,
+                    }
+                )
+                + "\n"
+                for item in range(10)
+            )
+        )
+        os.utime(folder / "errors.log", (moment.timestamp(), moment.timestamp()))
+    opened: list[str] = []
+    read = WorkerLogs.read
+
+    def counted(file, *, maximum):
+        opened.append(file.worker)
+        return read(file, maximum=maximum)
+
+    monkeypatch.setattr(WorkerLogs, "read", staticmethod(counted))
+
+    found = logs.errors(
+        limit=15,
+        after=None,
+        matches=lambda _item: True,
+        failed=lambda _file, error: pytest.fail(str(error)),
+        unreadable=lambda _file, _count: None,
+    )
+
+    assert [file.worker for file, _item in found] == ["exec-39"] * 10 + ["exec-38"] * 5
+    assert opened == ["exec-39", "exec-38"]
