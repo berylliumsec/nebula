@@ -2127,6 +2127,8 @@ class HarnessConnection(ABC):
     external_session_id: str | None
     adapter_version: str
     _nebula_instruction_channel: tuple[dict[str, str], str] | None = None
+    # Instructions an imported thread's first prompt still has to carry.
+    _nebula_imported_instructions: str | None = None
     # Models the vendor reported when this connection opened, until a completed
     # turn saves them on the profile (once: a long-lived connection must not
     # overwrite a newer answer).
@@ -10420,6 +10422,8 @@ class HarnessRuntimeService:
         self._interaction_futures: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._mission_tasks: dict[str, asyncio.Task[None]] = {}
         self._scheduled_mission_tasks: dict[str, asyncio.Task[None]] = {}
+        # Duration limit of each executing Mission, by run.
+        self._mission_limits: dict[str, asyncio.Timeout] = {}
         # Scheduled Missions whose timer is still sleeping. Nothing has run:
         # the queued run and its turns in SQL are the whole state, and a new
         # project owner re-arms them at startup, so a handoff need not wait.
@@ -10795,6 +10799,27 @@ class HarnessRuntimeService:
                 name=f"scheduled-harness-mission-{run.id}",
             )
             self._scheduled_mission_tasks[run.id] = task
+        async for run in self.store.iter_readable_entities(
+            AgentRun,
+            {
+                "backend": RunBackend.HARNESS.value,
+                "status": [
+                    status.value
+                    for status in RunStatus
+                    if status not in _ENDED_RUN_STATUSES
+                ],
+            },
+        ):
+            try:
+                await self._recover_mission_after_restart(run)
+            except Exception as exc:
+                record_caught_exception(
+                    "harnesses",
+                    "harnesses.restart_recovery.mission_failed",
+                    "A harness Mission the previous Core left open could not be recovered at startup.",
+                    exc,
+                    stage="startup-recovery",
+                )
         async for interaction in self.store.iter_readable_entities(
             HarnessInteraction, {"status": HarnessInteractionStatus.PENDING.value}
         ):
@@ -10813,6 +10838,68 @@ class HarnessRuntimeService:
                     expected_revision=interaction.revision,
                 )
             )
+
+    async def _recover_mission_after_restart(self, run: AgentRun) -> None:
+        """Continue or settle a Mission whose executing task died with its Core.
+
+        A stage is saved as running before its prompt is sent, so a queued
+        stage was never given to the vendor and may start now. That holds only
+        while every earlier stage completed: a stage with any other outcome
+        may have acted, and nothing after it is started.
+        """
+        from .harness_startup_scope import startup_may_settle
+
+        if run.id in self._mission_tasks or run.id in self._scheduled_mission_tasks:
+            return
+        turns = sorted(
+            await self.store.find_entities(
+                HarnessTurn, {"run_id": run.id}, engagement_id=run.engagement_id
+            ),
+            key=lambda item: int(item.metadata.get("mission_stage_index", 0)),
+        )
+        for turn in turns:
+            # A Mission this worker created itself is starting already.
+            if not await startup_may_settle(self, turn):
+                return
+        if any(
+            turn.status
+            in {HarnessTurnStatus.RUNNING, HarnessTurnStatus.WAITING_APPROVAL}
+            for turn in turns
+        ):
+            # Its settlement above failed; its outcome is still unknown.
+            return
+        queued = [turn for turn in turns if turn.status == HarnessTurnStatus.QUEUED]
+        ended = turns[: len(turns) - len(queued)]
+        if (
+            not queued
+            or any(turn.status != HarnessTurnStatus.COMPLETE for turn in ended)
+            or run.status not in {RunStatus.QUEUED, RunStatus.RUNNING}
+        ):
+            reason = "Nebula Core restarted before the mission's outcome was recorded"
+            await revise_latest(
+                self.store,
+                AgentRun,
+                run.id,
+                lambda latest: (
+                    None
+                    if latest.status in _ENDED_RUN_STATUSES
+                    else {
+                        "status": RunStatus.INTERRUPTED,
+                        "completed_at": utc_now(),
+                        "metadata": {**latest.metadata, "recovery_detail": reason},
+                    }
+                ),
+            )
+            await self._cancel_queued_mission_turns(run, reason)
+            await self._release_browser_control(run.id)
+            return
+        self._mission_tasks[run.id] = create_diagnostic_task(
+            self._execute_mission(run.id, [turn.id for turn in queued]),
+            feature="harnesses",
+            event_code="harnesses.mission",
+            failure_message="A harness mission task stopped unexpectedly.",
+            name=f"harness-mission-{run.id}",
+        )
 
     async def _expire_ended_turn_approvals(
         self, turn: HarnessTurn, reason: str
@@ -10905,12 +10992,22 @@ class HarnessRuntimeService:
 
         await self._reconcile_turn_tool_calls(turn.id)
         turn = await self.store.get(HarnessTurn, turn.id)
+        if turn.status in _ENDED_HARNESS_TURN_STATUSES:
+            # Settling an earlier stage of its mission already ended this one.
+            return
         stop = harness_stop_cause(turn)
         if turn.status == HarnessTurnStatus.QUEUED:
             # A queued chat or analysis turn's producer died with the
             # previous process, before or while it connected; nothing will
             # ever start it. Queued mission stages belong to their run's
-            # recovery below.
+            # recovery (_recover_mission_after_restart), unless the run has
+            # ended and only the stage was left behind.
+            if turn.origin == HarnessTurnOrigin.MISSION and turn.run_id:
+                run = await self.store.get(AgentRun, turn.run_id)
+                if run.status in _ENDED_RUN_STATUSES:
+                    await self._cancel_queued_mission_turns(
+                        run, "The mission ended before this stage started."
+                    )
             if turn.origin != HarnessTurnOrigin.MISSION:
                 (
                     await self._settle_orphaned_queued_turn(
@@ -11141,6 +11238,25 @@ class HarnessRuntimeService:
                     )
                 )
                 (await self._interrupt_owner(turn))
+                # The turn's own cleanup finds it ended and leaves the session,
+                # which would then report itself busy after the restart.
+                await revise_latest(
+                    self.store,
+                    HarnessSession,
+                    session_id,
+                    lambda latest: (
+                        {
+                            "status": HarnessSessionStatus.INTERRUPTED,
+                            "last_activity_at": utc_now(),
+                        }
+                        if latest.status
+                        in {
+                            HarnessSessionStatus.RUNNING,
+                            HarnessSessionStatus.WAITING_APPROVAL,
+                        }
+                        else None
+                    ),
+                )
         # Chat turns whose producer had not connected yet have no ``_active``
         # entry; they are settled below once their tasks stop.
         unstarted_chat_turn_ids = [
@@ -11626,7 +11742,7 @@ class HarnessRuntimeService:
                     engagement_id=engagement_id,
                 )
             )
-            if item.external_session_id
+            if item.external_session_id and item.status != HarnessSessionStatus.CLOSED
         }
         reconciled: list[ExternalHarnessSession] = []
         for item in discovered:
@@ -11665,9 +11781,10 @@ class HarnessRuntimeService:
                 "external_session_id": external_session_id,
             },
             engagement_id=engagement_id,
-            limit=1,
         ):
-            return existing
+            # A closed session never reopens; the vendor's own is still there.
+            if existing.status != HarnessSessionStatus.CLOSED:
+                return existing
         created = await self.create_session(
             engagement_id=engagement_id,
             profile_id=profile_id,
@@ -12704,6 +12821,50 @@ class HarnessRuntimeService:
                 "reason": "command_runtime_unavailable",
                 "detail": detail,
                 "execution_mode": session.metadata.get("execution_mode"),
+            },
+        )
+
+    async def _import_left_notice(
+        self, turn: HarnessTurn, session: HarnessSession
+    ) -> tuple[HarnessSession, HarnessEvent | None]:
+        """Say once that a replacement session lacks the imported history.
+
+        Work before the import exists only in the vendor's session. A session
+        that replaces an imported one carries this conversation, not that.
+        """
+
+        if (
+            session.metadata.get("external_import") is not True
+            or session.external_session_id
+            or session.metadata.get("import_left_notice_turn_id")
+        ):
+            return session, None
+        session = await revise_latest(
+            self.store,
+            HarnessSession,
+            session.id,
+            lambda latest: {
+                "metadata": {**latest.metadata, "import_left_notice_turn_id": turn.id}
+            },
+        )
+        detail = (
+            "This message continues in a new harness session. The work done before "
+            "the import is not included: it stays in the original harness session. "
+            "Repeat what this conversation still needs from it."
+        )
+        return session, HarnessEvent(
+            type="notice",
+            origin=turn.origin,
+            harness_profile_id=session.harness_profile_id,
+            harness_session_id=session.id,
+            harness_turn_id=turn.id,
+            model=session.model,
+            title="Imported history not carried over",
+            summary=detail,
+            payload={
+                "severity": "warning",
+                "reason": "imported_history_left",
+                "detail": detail,
             },
         )
 
@@ -14394,6 +14555,8 @@ class HarnessRuntimeService:
         pending = getattr(connection, "_nebula_instruction_channel", None)
         if pending is None or not connection.external_session_id:
             return
+        if getattr(connection, "_nebula_imported_instructions", None) is not None:
+            return
         standing, digest = pending
         external_session_id = connection.external_session_id
         # The stream records this while approvals and gateway tools save the
@@ -15866,6 +16029,9 @@ class HarnessRuntimeService:
             session, runtime_notice = await self._command_runtime_notice(turn, session)
             if runtime_notice is not None:
                 yield (await self._persist_activity(turn, session, runtime_notice))
+            session, import_notice = await self._import_left_notice(turn, session)
+            if import_notice is not None:
+                yield (await self._persist_activity(turn, session, import_notice))
             yield (
                 await self._persist_activity(
                     turn,
@@ -15901,6 +16067,13 @@ class HarnessRuntimeService:
                         self._locks.setdefault(session.id, asyncio.Lock())
                     )
                     yield notice
+                    session, import_notice = await self._import_left_notice(
+                        turn, session
+                    )
+                    if import_notice is not None:
+                        yield (
+                            await self._persist_activity(turn, session, import_notice)
+                        )
                     # Once: the fresh session has nothing to resume.
                     connection = await self._connection(session, turn)
             except asyncio.CancelledError:
@@ -16099,6 +16272,11 @@ class HarnessRuntimeService:
                     raise HarnessConfigurationError(
                         "Send harness commands without images or a selected skill."
                     )
+                imported_instructions = (
+                    None
+                    if command
+                    else getattr(connection, "_nebula_imported_instructions", None)
+                )
                 turn_events = (
                     self._claude_command(turn, command)
                     if command and isinstance(connection, ClaudeAgentSdkConnection)
@@ -16114,7 +16292,9 @@ class HarnessRuntimeService:
                         connection, (CodexAppServerConnection, GrokAcpConnection)
                     )
                     else connection.run_turn(
-                        _harness_turn_prompt(turn),
+                        f"{imported_instructions}\n\n{_harness_turn_prompt(turn)}"
+                        if imported_instructions
+                        else _harness_turn_prompt(turn),
                         model=session.model,
                         **turn_options,
                     )
@@ -16123,6 +16303,8 @@ class HarnessRuntimeService:
                     _cap_command_output(turn_events), undelivered
                 )
                 async for event in coalesced:
+                    if imported_instructions and event.type in {"started", "completed"}:
+                        connection._nebula_imported_instructions = None
                     await self._mark_instruction_channel(session.id, connection)
                     event = event.model_copy(
                         update={
@@ -17027,7 +17209,8 @@ class HarnessRuntimeService:
             await asyncio.sleep(HELD_MISSION_RECHECK_SECONDS)
             if (
                 self._closed
-                or (await self.store.get(AgentRun, run_id)).status != RunStatus.QUEUED
+                or (await self.store.get(AgentRun, run_id)).status
+                in _ENDED_RUN_STATUSES
             ):
                 return False
         return True
@@ -17053,13 +17236,19 @@ class HarnessRuntimeService:
             first_turn = await self.store.get(HarnessTurn, turn_ids[0])
             raw_context = first_turn.metadata.get("diagnostic_context")
             context = raw_context if isinstance(raw_context, dict) else {}
+            turn_id = first_turn.id
+            allowed = run.budget.max_duration_seconds
+            if allowed is not None:
+                allowed = max(0.0, allowed - await self._mission_seconds_spent(run))
+            limit = asyncio.timeout(allowed)
+            self._mission_limits[run_id] = limit
             try:
                 with diagnostic_context(
                     request_id=context.get("request_id"),
                     operation_id=context.get("operation_id"),
                     run_id=run.id,
                 ):
-                    async with asyncio.timeout(run.budget.max_duration_seconds):
+                    async with limit:
                         for turn_id in turn_ids:
                             latest_run = await self.store.get(AgentRun, run_id)
                             if latest_run.status in {
@@ -17078,40 +17267,53 @@ class HarnessRuntimeService:
                     caught_error,
                     stage="harnesses",
                 )
-                await self.cancel_turn(
-                    turn_id, reason="Harness mission exceeded its duration limit"
-                )
-                latest = await self.store.get(AgentRun, run_id)
-                if latest.status not in {
-                    RunStatus.COMPLETE,
-                    RunStatus.CANCELLED,
-                    RunStatus.FAILED,
-                    RunStatus.INTERRUPTED,
-                }:
-                    (
-                        await self.store.update(
-                            AgentRun,
-                            latest.id,
-                            {"status": RunStatus.FAILED, "completed_at": utc_now()},
-                            expected_revision=latest.revision,
+                reason = "Harness mission exceeded its duration limit"
+                # Saved before the stage is stopped, with its event: Stop would
+                # otherwise record the run as cancelled by someone.
+                await self.store.revise_run_with_event(
+                    run_id,
+                    lambda latest: (
+                        None
+                        if latest.status in _ENDED_RUN_STATUSES
+                        else (
+                            {
+                                "status": RunStatus.FAILED,
+                                "completed_at": utc_now(),
+                                "metadata": {**latest.metadata, "error": reason},
+                            },
+                            {"reason": "duration_limit", "harness_turn_id": turn_id},
                         )
-                    )
-                (
-                    await self.store.append_event(
-                        run_id,
-                        "run.failed",
-                        {"reason": "duration_limit", "harness_turn_id": turn_id},
-                    )
+                    ),
+                    event_type="run.failed",
+                    idempotency_key="run:duration_limit",
                 )
+                await self.cancel_turn(turn_id, reason=reason)
         finally:
             await close_resource(run_resource)
             self._mission_tasks.pop(run_id, None)
+            self._mission_limits.pop(run_id, None)
             latest = await self.store.get(AgentRun, run_id)
             if latest.status in _ENDED_RUN_STATUSES:
+                await self._cancel_queued_mission_turns(
+                    latest, "The mission ended before this stage started."
+                )
                 # Before the next occurrence asks for the same browser session.
                 await self._release_browser_control(latest.id)
             if latest.status == RunStatus.COMPLETE and not self._closed:
                 await self._schedule_harness_recurrence(latest)
+
+    async def _mission_seconds_spent(self, run: AgentRun) -> float:
+        """Time earlier stages already used, when a restart continues a run."""
+        ended = await self.store.find_entities(
+            HarnessTurn,
+            {"run_id": run.id, "status": HarnessTurnStatus.COMPLETE.value},
+            engagement_id=run.engagement_id,
+        )
+        return sum(
+            (turn.completed_at - turn.started_at).total_seconds()
+            for turn in ended
+            if turn.started_at is not None and turn.completed_at is not None
+        )
 
     async def _schedule_harness_recurrence(self, prior: AgentRun) -> None:
         from .browser_automation import BrowserAutonomyRequestModel
@@ -17219,15 +17421,19 @@ class HarnessRuntimeService:
             {"run_id": run.id, "status": HarnessTurnStatus.QUEUED.value},
             engagement_id=run.engagement_id,
         ):
-            await self.store.update(
+            await revise_latest(
+                self.store,
                 HarnessTurn,
                 turn.id,
-                {
-                    "status": HarnessTurnStatus.CANCELLED,
-                    "completed_at": utc_now(),
-                    "error": reason[:1_000],
-                },
-                expected_revision=turn.revision,
+                lambda latest: (
+                    None
+                    if latest.status != HarnessTurnStatus.QUEUED
+                    else {
+                        "status": HarnessTurnStatus.CANCELLED,
+                        "completed_at": utc_now(),
+                        "error": reason[:1_000],
+                    }
+                ),
             )
 
     async def stop(self, run_id: str, *, reason: str, actor_id: str) -> AgentRun:
@@ -18136,6 +18342,7 @@ class HarnessRuntimeService:
                             idempotency_key="run:cancelled",
                         )
                     )
+                await self._cancel_queued_mission_turns(run, reason)
                 await self._release_browser_control(run.id)
 
         async def save_session_idle() -> HarnessSession:
@@ -22268,9 +22475,21 @@ class HarnessRuntimeService:
                 }[profile.kind],
                 gateway_tools=gateway_tools,
             )
+            # An imported session has no channel record until Nebula first opens
+            # it. Nothing stale can be installed, and its history exists only
+            # at the vendor, so it is resumed. Claude receives its system prompt
+            # on every launch and Codex its developer instructions on resume;
+            # Grok's own readback refuses a session without them.
+            first_import = (
+                session.metadata.get("external_import") is True
+                and session.metadata.get("instruction_channel") is None
+                # A replacement of the imported session is not the import.
+                and not session.metadata.get("import_left_notice_turn_id")
+            )
             if (
                 standing is not None
                 and session.external_session_id
+                and not first_import
                 and not installed_channel_matches(
                     session.metadata.get("instruction_channel"),
                     session.external_session_id,
@@ -22302,6 +22521,15 @@ class HarnessRuntimeService:
                     standing,
                     instruction_snapshot(channel_text)["sha256"],
                 )
+                if (
+                    first_import
+                    and session.external_session_id
+                    and profile.kind == HarnessKind.CODEX_APP_SERVER
+                ):
+                    # Codex may keep the instruction head a thread started
+                    # with, so the first prompt carries this one as well. The
+                    # channel is recorded once that prompt is under way.
+                    connection._nebula_imported_instructions = channel_text
                 try:
                     await self._mark_instruction_channel(session.id, connection)
                 except (Exception, asyncio.CancelledError):
@@ -24687,20 +24915,26 @@ class HarnessRuntimeService:
                 )
             )
         elif turn.run_id:
-            (
-                await revise_latest(
-                    self.store,
-                    AgentRun,
-                    turn.run_id,
-                    lambda latest: (
-                        None
-                        if latest.status in _ENDED_RUN_STATUSES
-                        else {
-                            "status": RunStatus.INTERRUPTED,
-                            "completed_at": utc_now(),
-                        }
-                    ),
-                )
+            limit = self._mission_limits.get(turn.run_id)
+            if limit is not None and limit.expired():
+                # The duration limit stopped this stage; _execute_mission saves
+                # the run as failed together with that event.
+                return
+            run = await revise_latest(
+                self.store,
+                AgentRun,
+                turn.run_id,
+                lambda latest: (
+                    None
+                    if latest.status in _ENDED_RUN_STATUSES
+                    else {
+                        "status": RunStatus.INTERRUPTED,
+                        "completed_at": utc_now(),
+                    }
+                ),
+            )
+            await self._cancel_queued_mission_turns(
+                run, "The mission ended before this stage started."
             )
             await self._release_browser_control(turn.run_id)
 
