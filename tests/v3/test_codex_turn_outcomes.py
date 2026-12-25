@@ -37,6 +37,7 @@ from nebula.v3.domain import (
     RunBudget,
     utc_now,
 )
+from nebula.v3.goal_runtime_routing import is_rate_limit_failure
 from nebula.v3.harnesses import (
     ADAPTER_CONTRACT_VERSION,
     MAX_NORMALIZED_TEXT,
@@ -436,6 +437,57 @@ async def test_codex_failed_turn_after_final_answer_saves_the_answer(tmp_path):
     )
 
 
+_USAGE_LIMIT = _turn_error(
+    "usageLimitExceeded", "You've hit your usage limit. Try again in 2 hours."
+)
+_COMMAND = {"id": "cmd-1", "type": "commandExecution", "command": "nmap host"}
+
+
+def _worked_then_failed(phase: str | None) -> list[dict[str, Any]]:
+    return [
+        _agent_started("msg-1", phase),
+        _agent_completed("msg-1", "I'll scan the host first.", phase),
+        _n("item/started", turnId=TURN, item={**_COMMAND, "status": "inProgress"}),
+        _n("item/completed", turnId=TURN, item={**_COMMAND, "status": "completed"}),
+        _turn_completed("failed", error=_USAGE_LIMIT),
+    ]
+
+
+async def test_codex_failure_after_an_unphased_progress_message_fails_the_turn(
+    tmp_path,
+):
+    store, engagement, profile, _, runtime = await _runtime(
+        tmp_path, _worked_then_failed(None)
+    )
+
+    chat_turn, turn, events = await _stream_chat(runtime, engagement, profile)
+
+    assert events[-1].type == "error"
+    assert events[-1].reason_code == "quota_exhausted"
+    failed = await store.get(HarnessTurn, turn.id)
+    assert failed.status == HarnessTurnStatus.INTERRUPTED
+    # What moves a limited chat to another account reads the saved turn.
+    assert is_rate_limit_failure(failed)
+    assert (await store.get(ChatTurn, chat_turn.id)).status.value != "complete"
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        # A final answer stays one whatever Codex did after it.
+        _worked_then_failed("final_answer"),
+        # Models that set no phase: nothing followed the message.
+        [
+            _agent_completed("msg-1", "I'll scan the host first."),
+            _turn_completed("failed", error=_HOOK_FAILURE),
+        ],
+    ],
+    ids=["final-phase", "unphased-last"],
+)
+def test_codex_failure_after_the_answer_keeps_it(script):
+    assert _events(script)[-1].message == "I'll scan the host first."
+
+
 # --- CODEX-5: a failed turn is not a transport failure ---
 
 
@@ -712,6 +764,53 @@ def test_codex_usage_is_turn_total_not_last_request():
         ),
         abs=1e-6,
     )
+
+
+def _counted_input(events: list[HarnessEvent]) -> list[int]:
+    return [
+        event.usage.input_tokens
+        for event in events
+        if event.type == "usage" and event.usage is not None
+    ]
+
+
+async def test_codex_totals_resent_by_the_next_turn_are_not_counted_again():
+    resent = _usage((60_000, 0, 1_000), (60_000, 0, 1_000))
+    rpc = ScriptedRpc([resent, _agent_completed("m", "one"), _turn_completed()])
+    connection = _connection(rpc)
+
+    async def turn(prompt: str) -> list[int]:
+        return _counted_input(
+            [event async for event in connection.run_turn(prompt, model=MODEL)]
+        )
+
+    assert await turn("one") == [60_000]
+    rpc.script = [
+        resent,
+        _usage((75_000, 0, 1_500), (15_000, 0, 500)),
+        _agent_completed("m", "two"),
+        _turn_completed(),
+    ]
+    assert await turn("two") == [0, 15_000]
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["before-turn", "after-start"])
+async def test_codex_resume_replay_is_the_baseline_not_spend(late):
+    replay = _usage((60_000, 0, 1_000), (60_000, 0, 1_000))
+    replay["params"]["turnId"] = "turn-before-reconnect"
+    script = [
+        _usage((60_000, 0, 1_000), (60_000, 0, 1_000)),
+        _usage((75_000, 0, 1_500), (15_000, 0, 500)),
+        _agent_completed("m", "done"),
+        _turn_completed(),
+    ]
+    rpc = ScriptedRpc([replay, *script] if late else script)
+    if not late:
+        await rpc.events.put(replay)
+
+    events = [event async for event in _connection(rpc).run_turn("go", model=MODEL)]
+
+    assert _counted_input(events) == [0, 15_000]
 
 
 async def test_codex_mission_spend_counts_every_model_request(tmp_path):

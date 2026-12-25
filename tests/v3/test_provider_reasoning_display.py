@@ -35,6 +35,7 @@ from nebula.v3.providers import (
     _anthropic_usage,
     _openai_usage,
     _responses_usage,
+    usage_cost_usd,
 )
 
 pytestmark = pytest.mark.anyio
@@ -487,7 +488,12 @@ async def test_gemini_thought_parts_are_summary_and_thought_tokens_are_read():
     )
     assert response.reasoning_visibility == "summary"
     assert response.usage.reasoning_tokens == 7
+    # Thinking is billed as output, on top of the candidates' tokens.
+    assert response.usage.output_tokens == 10
     assert response.usage.total_tokens == 12
+    config = _config(ProviderKind.GEMINI, ProviderFlavor.GEMINI, "gemini-2.5-pro")
+    config.options = {"input_cost_per_million": 1.0, "output_cost_per_million": 10.0}
+    assert usage_cost_usd(config, None, response.usage) == pytest.approx(102e-6)
 
 
 async def test_gemini_signature_without_thought_text_is_hidden():
