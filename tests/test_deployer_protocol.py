@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 import pytest
 
@@ -232,6 +232,22 @@ def test_lost_operation_reply_past_the_bound_names_the_resume(monkeypatch):
     assert ledger.dispatched == ["op-3"]
     assert len(set(ledger.bodies)) == 1
     assert sum(sleeps) <= deployer.TRANSIENT_BUDGET_SECONDS
+
+
+@pytest.mark.parametrize("reached", [False, True])
+def test_only_an_operation_refused_every_time_counts_as_not_sent(monkeypatch, reached):
+    _fake_clock(monkeypatch)
+    refused = URLError(ConnectionRefusedError(111, "Connection refused"))
+    failures = [TimeoutError("timed out")] * reached + [refused] * 50
+
+    def urlopen(*_args, **_kwargs):
+        raise failures.pop(0)
+
+    monkeypatch.setattr(deployer, "urlopen", urlopen)
+    payload = {"operation_id": "op-6", "action": "handoff", "parameters": {}}
+    with pytest.raises(RuntimeError, match="re-run `nebula_deployer promote`") as error:
+        deployer.deployment_post("deployment/operations", payload)
+    assert isinstance(error.value, deployer.OperationNotSent) is not reached
 
 
 def test_an_operation_refused_with_4xx_is_not_sent_again(monkeypatch):

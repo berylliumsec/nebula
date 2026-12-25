@@ -100,7 +100,8 @@ reports and Butler's own checks keep starting work.
 
 Place the holds with the deployer: `python3 -m nebula_deployer hold --reason
 "<why>"` holds every project that has an execution worker, or pass
-`--project <id>` once per affected project. `--grace-seconds` (default 180)
+`--project <id>` once per affected project to hold only those.
+`--grace-seconds` (default 180)
 is how long running turns may finish before Core stops them. The command
 returns once no held project has chat work, and saves each hold in
 `project-holds.json` beside the deployer state. If the command fails or times

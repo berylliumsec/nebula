@@ -3,6 +3,7 @@
 import copy
 import importlib.util
 from pathlib import Path
+from urllib.error import HTTPError
 
 import pytest
 from pydantic import TypeAdapter
@@ -659,6 +660,72 @@ def test_recovery_onto_the_old_version_hands_off_again_under_a_new_generation():
     assert len(handoffs) == 2 and any(step.endswith(":g1") for step in handoffs)
 
 
+def _with_operation_reads(host, deployer):
+    """Answer operation reads as Core does: 409 for an ID it never saved."""
+    status = deployer.get
+
+    def read(path):
+        if not path.startswith("deployment/operations/"):
+            return status(path)
+        operation_id = path.rsplit("/", 1)[1]
+        if operation_id not in host.receipts:
+            raise HTTPError(path, 409, "operation is unavailable", {}, None)
+        return host.receipts[operation_id]
+
+    deployer.get = read
+    return deployer
+
+
+def _promote_until(host, record, action, failure):
+    """Run a promotion whose ``action`` request fails before Core saves it."""
+    deployer = host.deployer(record)
+    post = deployer.post
+
+    def fail(path, request):
+        if request["action"] == action:
+            raise failure
+        return post(path, request)
+
+    deployer.post = fail
+    with pytest.raises(type(failure)):
+        deployer.promote("v2")
+
+
+def test_an_operation_that_was_never_sent_does_not_block_rollback():
+    host, record = Host(), {"active": "v1", "pending": "v2"}
+    _promote_until(host, record, "target_execution", module.OperationNotSent("refused"))
+
+    result = _with_operation_reads(host, host.deployer(record)).rollback("v1")
+
+    assert result["status"] == "promoted"
+    assert record["runtime_deployment"]["action"] == "rollback"
+    assert record["active"] == host.state["api_version"] == "v1"
+
+
+def test_an_operation_with_an_unknown_outcome_still_blocks_rollback():
+    host, record = Host(), {"active": "v1", "pending": "v2"}
+    _promote_until(host, record, "target_execution", TimeoutError("timed out"))
+    # A later refused attempt does not prove that the first one never arrived.
+    _promote_until(host, record, "target_execution", module.OperationNotSent("refused"))
+
+    with pytest.raises(RuntimeError, match="may have been sent"):
+        _with_operation_reads(host, host.deployer(record)).rollback("v1")
+    assert record["runtime_deployment"]["action"] == "promote"
+
+    # Running the promotion again settles it under the same operation ID.
+    assert host.deployer(record).promote("v2")["status"] == "promoted"
+
+
+def test_an_entry_from_before_the_sent_mark_still_blocks_rollback():
+    host, record = Host(), {"active": "v1", "pending": "v2"}
+    _promote_until(host, record, "target_execution", module.OperationNotSent("refused"))
+    for entry in record["runtime_deployment"]["steps"].values():
+        del entry["dispatched"]
+
+    with pytest.raises(RuntimeError, match="may have been sent"):
+        _with_operation_reads(host, host.deployer(record)).rollback("v1")
+
+
 class Clock:
     def __init__(self):
         self.now = 1_000.0
@@ -731,6 +798,41 @@ def test_stalled_handoff_stops_its_source_after_grace_and_completes():
     assert journal["evicted_sources"]["project"]["runtime_id"] == "old"
     assert journal["reconciled_recoveries"]["project"]["runtime_id"] == "recovered"
     assert host.state["projects"][0]["runtime_version"] == "v2"
+
+
+def test_a_project_recovered_onto_the_old_version_gets_its_own_grace():
+    host, record, clock = Host(), {"active": "v1", "pending": "v2"}, Clock()
+    host.hold_unverified = True
+    deployer = _grace_deployer(host, record, clock)
+    stall, _ = _stall_then_recover(host)
+    recovered_at, evicted_after = [], []
+
+    class SecondEviction(Exception):
+        pass
+
+    def post(path, request):
+        if request["action"] == "evict_execution" and recovered_at:
+            evicted_after.append(clock.now - recovered_at[0])
+            raise SecondEviction
+        receipt = stall(path, request)
+        if request["action"] == "evict_execution":
+            _recover(host, runtime_version="v1")
+            recovered_at.append(clock.now)
+        elif request["action"] == "handoff" and recovered_at:
+            # The new owner does not reach a safe boundary either.
+            host.state["projects"][0].update(
+                runtime_id="recovered",
+                runtime_version="v1",
+                fencing_token=2,
+                phase="finishing",
+                admission_held=True,
+            )
+        return receipt
+
+    deployer.post = post
+    with pytest.raises(SecondEviction):
+        deployer.promote("v2")
+    assert evicted_after[0] >= 60
 
 
 def test_pinned_project_is_stopped_after_grace_instead_of_blocking():

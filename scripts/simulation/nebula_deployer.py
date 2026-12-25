@@ -32,7 +32,7 @@ from uuid import uuid4
 from typing import Any
 from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from http.client import HTTPException
 
 from nebula_deploy_gate import (
@@ -40,12 +40,13 @@ from nebula_deploy_gate import (
     TRANSIENT_FIRST_DELAY_SECONDS,
     TRANSIENT_MAX_DELAY_SECONDS,
     CoreClient,
+    CoreUnavailable,
     blockers,
     service_token,
     tolerate_transient,
     transient_reason,
 )
-from nebula_staged_deployer import StagedDeployer
+from nebula_staged_deployer import OperationNotSent, StagedDeployer
 from nebula_deploy_cleanup import (
     CleanupRoots,
     execute_cleanup,
@@ -3347,13 +3348,14 @@ def hold_projects_until_quiet(
     deployment_id: str,
     reason: str,
     project_ids: list[str] | None = None,
+    only_named: bool = False,
     grace_seconds: int = PROJECT_HOLD_GRACE_SECONDS,
 ) -> dict[str, Any] | None:
     """Hold projects until none has chat work; None if Core has no holds.
 
-    ``project_ids`` holds exactly those projects; without it every project
-    with chat work is held, and any project that becomes busy while this
-    waits is held too. Core stops what is still running after the grace.
+    ``project_ids`` are held even when idle. With ``only_named`` nothing else
+    is held or waited for; without it every project with chat work is held,
+    and any project that becomes busy while this waits is held too. Core stops what is still running after the grace.
     ``held_by_others`` names projects somebody else already holds: they are
     waited for too, but their holds are not this deployer's to release.
     """
@@ -3364,6 +3366,8 @@ def hold_projects_until_quiet(
     targets = list(project_ids or [])
     while True:
         busy = _restart_boundary_activity(api())
+        if only_named:
+            busy = {key: value for key, value in busy.items() if key in targets}
         for project_id in [*targets, *busy]:
             if project_id in held or project_id in others:
                 continue
@@ -3409,6 +3413,8 @@ def hold_command(
 ) -> dict[str, Any]:
     """Hold the named projects, or every live project, until no chat work runs.
 
+    Named projects are the only ones held and waited for.
+
     Without ``project_ids`` it holds each project that has an execution
     worker; a project without one runs nothing, and a hold request would only
     start a worker for it. Any project that becomes busy meanwhile is held too.
@@ -3432,6 +3438,7 @@ def hold_command(
         deployment_id=f"operator-stop-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}",
         reason=reason,
         project_ids=projects,
+        only_named=bool(project_ids),
         grace_seconds=grace_seconds,
     )
     if held is None:
@@ -5077,23 +5084,35 @@ def deployment_post(path: str, payload: dict) -> dict:
     again. If that receipt still says ``running``, it is read until it
     settles, within the same bound. Other POSTs, such as reconciliation, are
     not re-sent.
+
+    ``OperationNotSent`` means that Core refused the connection of every
+    attempt. Any other failure leaves the outcome unknown.
     """
     operation_id = payload.get("operation_id")
     if path != "deployment/operations" or not isinstance(operation_id, str):
         return _deployment_post_once(path, payload)
     description = f"Deployment operation {operation_id} ({payload.get('action')})"
     lost = False
+    only_refused = True
 
     def send() -> dict:
-        nonlocal lost
+        nonlocal lost, only_refused
         try:
             return _deployment_post_once(path, payload)
         except (OSError, HTTPException) as error:
             if transient_reason(error) is not None:
                 lost = True
+            reason = error.reason if isinstance(error, URLError) else error
+            if not isinstance(reason, ConnectionRefusedError):
+                only_refused = False
             raise
 
-    receipt = tolerate_transient(send, description)
+    try:
+        receipt = tolerate_transient(send, description)
+    except CoreUnavailable as error:
+        if only_refused:
+            raise OperationNotSent(str(error)) from error
+        raise
     if lost and isinstance(receipt, dict) and receipt.get("state") == "running":
         # The original request is still executing in Core; read its receipt
         # until it settles. A receipt still running past the bound is

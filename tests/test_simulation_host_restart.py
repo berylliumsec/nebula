@@ -940,7 +940,9 @@ class ProjectHoldCore:
         monkeypatch.setattr(deployer, "PROJECT_HOLD_WAIT_SECONDS", 0)
         monkeypatch.setattr(deployer, "PROJECT_HOLD_POLL_SECONDS", 0)
         monkeypatch.setattr(
-            deployer, "_restart_boundary_activity", lambda _core: sorted(self.busy)
+            deployer,
+            "_restart_boundary_activity",
+            lambda _core: dict.fromkeys(self.busy, {}),
         )
 
     @staticmethod
@@ -1039,6 +1041,17 @@ def test_hold_can_be_run_again_after_its_wait_expired(
     released = deployer.release_project_holds(reason="done")
     assert set(released["released"]) == {"project-1", "project-2"}
     assert not hold_core.active and deployer._saved_holds() == {}
+
+
+def test_naming_projects_holds_and_waits_for_only_those(
+    hold_core: ProjectHoldCore,
+) -> None:
+    hold_core.busy = {"project-2"}
+
+    result = deployer.hold_command(["project-1"], "wind down", 0)
+
+    assert result["holds"] == {"project-1": "hold-1"}
+    assert set(hold_core.active) == {"project-1"}
 
 
 def test_a_hold_somebody_else_placed_is_reported_and_never_released(
