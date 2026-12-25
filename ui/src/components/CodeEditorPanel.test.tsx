@@ -9,7 +9,7 @@ import type { ProviderHealth, WorkspaceEntry } from "../api/types";
 import { WorkbenchEditorProvider } from "../state/WorkbenchEditorContext";
 import { CodeEditorPanel } from "./CodeEditorPanel";
 import { DialogProvider } from "./DialogSystem";
-import { clearEditorSessions, loadEditorSessions } from "../state/editorSessionPersistence";
+import { clearEditorSessions, loadEditorSessions, saveEditorSessions } from "../state/editorSessionPersistence";
 import { ChromeProvider, type ChromeContextValue, type ContextualCommand } from "../state/ChromeContext";
 import { DEFAULT_EDITOR_PREFERENCES, type AutoSaveMode } from "../state/editorPreferences";
 
@@ -928,5 +928,40 @@ describe("CodeEditorPanel", () => {
     await user.click(screen.getByRole("button", { name: /Ln 1, Col 1/ }));
     await user.click(screen.getByRole("button", { name: /UTF-8/ }));
     expect(await screen.findByRole("dialog", { name: "Editor settings and keybindings" })).toBeVisible();
+  });
+});
+
+describe("a reopened tab whose file has not loaded", () => {
+  const seedTab = () => saveEditorSessions({ "project-1": { activeId: "t", primaryId: "t", buffers: [
+    { id: "t", filePath: "tool.py", existing: true, content: "print('real')\n", savedContent: "print('real')\n", expectedSha256: "a".repeat(64) },
+  ] } });
+
+  it("cannot be edited or saved over the file, and loads on retry", async () => {
+    await seedTab();
+    const uploadWorkspaceFile = vi.fn();
+    const downloadWorkspaceFile = vi.fn().mockRejectedValueOnce(new ApiError("Workspace unreadable", 500)).mockResolvedValue(new Blob(["print('real')\n"]));
+    renderPanel({ listWorkspace: vi.fn().mockResolvedValue(listing()), downloadWorkspaceFile, uploadWorkspaceFile });
+    expect(await screen.findByText(/Could not restore tool\.py: Workspace unreadable/)).toBeVisible();
+    expect(screen.getByText("The workspace file is unchanged. Editing starts once it loads.")).toBeVisible();
+    expect(screen.queryByRole("textbox", { name: "Code editor" })).not.toBeInTheDocument();
+    fireEvent.keyDown(document.body, { key: "s", ctrlKey: true });
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(uploadWorkspaceFile).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("textbox", { name: "Code editor" })).toHaveValue("print('real')\n");
+  });
+
+  it("waits for an idle project instead of failing, and takes no typing meanwhile", async () => {
+    await seedTab();
+    let ready!: () => void;
+    const projectRuntime = { waitForRuntime: vi.fn(() => new Promise<void>((resolve) => { ready = resolve; })) } as unknown as ProjectRuntimeRecovery;
+    const downloadWorkspaceFile = vi.fn()
+      .mockRejectedValueOnce(new ApiError("Project runtime unavailable", 503, undefined, { code: PROJECT_RUNTIME_UNAVAILABLE }))
+      .mockResolvedValue(new Blob(["print('real')\n"]));
+    renderPanel({ listWorkspace: vi.fn().mockResolvedValue(listing()), downloadWorkspaceFile, projectRuntime });
+    expect(await screen.findByText(/Waiting for the project to start\. tool\.py loads when it does/)).toBeVisible();
+    expect(screen.queryByRole("textbox", { name: "Code editor" })).not.toBeInTheDocument();
+    await act(async () => ready());
+    expect(await screen.findByRole("textbox", { name: "Code editor" })).toHaveValue("print('real')\n");
   });
 });

@@ -26,6 +26,7 @@ import { isPendingRequest, pendingApprovalId, useSessionState } from "./useSessi
 import { RefreshCw } from "lucide-react";
 import { ChatEvidence } from "../components/ChatEvidence";
 import { useChatImageDrafts } from "./useChatImageDrafts";
+import { forgetUnsettledSends, historyHasSend, newestSequence, rememberUnsettledSend, sendWasRefused, unconfirmedSendMessage, unsettledSends, withoutUnsentText, withUnsentText, type UnsentMessage } from "./unsettledSends";
 import { useChatQueue, type QueueItem } from "./useChatQueue";
 import { newEditorBufferId, useAdoptWorkbenchEditorSession } from "../state/WorkbenchEditorContext";
 import { readStorage, writeStorage } from "../state/browserStorage";
@@ -1304,6 +1305,8 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     assistantDrafts,
     clearAssistantDraftNotice,
     clearAssistantDrafts,
+    consumeAssistantDrafts,
+    restoreAssistantDrafts,
     clearExecutionDraft,
     clearNoteDraft,
     executionDraft,
@@ -1542,6 +1545,8 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
   }, []);
   const openChatId = () => workbenchShownRef.current ? activeSessionIdRef.current : "";
   const attachedChatRequestRef = useRef(0);
+  // The selection whose saved history was read, so an unread chat never counts as one without a message.
+  const historyReadGenerationRef = useRef<number | undefined>(undefined);
   // A deep link can render the composer before its Core session is selected.
   // Keep it unavailable until the URL and active draft owner agree.
   const requestedSessionPending = Boolean(requestedSessionId && requestedSessionId !== sessionId);
@@ -4486,6 +4491,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
         showHistory();
       } else startTransition(showHistory);
       authoritativeHistoryLoaded = true;
+      historyReadGenerationRef.current = selectionGeneration;
       const pendingResult = await pendingTurnResult;
       if ("error" in pendingResult) {
         if (!loadController.signal.aborted) {
@@ -5005,11 +5011,74 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
   };
 
   // The operator opened another chat before this one's message was sent. The
-  // composer's own text is already saved with its chat; an edited message's
-  // text joins it there when that composer is empty.
-  const keepUnsentText = (edited?: string) => {
-    if (edited && activeDraftStorageKey && !draftStore.read(activeDraftStorageKey).trim()) draftStore.write(activeDraftStorageKey, edited);
+  // composer's own text is already saved with its chat; an edited message
+  // joins it there.
+  const keepUnsentText = (edited?: UnsentMessage) => {
+    if (edited && activeDraftStorageKey) {
+      draftStore.write(activeDraftStorageKey, withUnsentText(edited.text, draftStore.read(activeDraftStorageKey)));
+      imageDrafts.update(activeDraftStorageKey, (current) => [...edited.images, ...current]);
+    }
     setMessageActionStatus("Not sent: another chat was opened first. The message is kept in its own chat.");
+  };
+
+  /** Give an unsent message back to the open chat's composer, above anything typed since. */
+  const returnToComposer = (unsent: UnsentMessage) => {
+    setDraft((current) => {
+      const next = withUnsentText(unsent.text, current);
+      if (activeDraftStorageKey) draftStore.write(activeDraftStorageKey, next);
+      return next;
+    });
+    if (unsent.images.length) imageDrafts.update(activeDraftStorageKey, (current) => [...unsent.images, ...current]);
+    restoreAssistantDrafts(unsent.contexts);
+    // A skill that belongs to these words stays selected with them.
+    if (unsent.skillPath) setHarnessSkillPath(unsent.skillPath);
+  };
+
+  // A send that ended without Core's answer is settled by the chat's saved
+  // history, here or when the operator comes back to the chat: Core has the
+  // message, or the composer gets it back. Nothing is resent.
+  useEffect(() => {
+    if (!sessionId || !sessionReadReady || loadingHistory || historyRequestPending || sending) return;
+    for (const send of unsettledSends(activeDraftStorageKey)) {
+      if (historyHasSend(send, messages)) {
+        forgetUnsettledSends(activeDraftStorageKey, (item) => item === send);
+        if (send.returned) {
+          setDraft((current) => {
+            const next = withoutUnsentText(send.text, current);
+            if (next !== current) draftStore.write(activeDraftStorageKey, next);
+            return next;
+          });
+          imageDrafts.update(activeDraftStorageKey, (current) => current.filter((image) => !send.images.includes(image)));
+          consumeAssistantDrafts(send.contexts);
+          setChatError((current: unknown) => current === send.notice ? undefined : current);
+          setMessageActionStatus("Core did save your earlier message, so it was taken out of the composer.");
+        }
+        send.images.forEach((image) => URL.revokeObjectURL(image.previewUrl));
+        continue;
+      }
+      // Its bubble still shows the words, or Core may be about to save them.
+      if (send.returned || authoritativeState?.busy || messages.some((message) => message.id === send.userId)
+        || historyReadGenerationRef.current !== sessionSelectionGenerationRef.current) continue;
+      send.returned = true;
+      returnToComposer(send);
+      setChatError(send.notice);
+    }
+  // The composer helpers belong to this render's chat, which these inputs name.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeDraftStorageKey, messages, sessionId, sessionReadReady, loadingHistory, historyRequestPending, sending, authoritativeState?.busy]);
+
+  // Why a message cannot be sent from this chat now. An edit asks before it
+  // retracts the saved message, which nothing could then replace.
+  const sendBlockedReason = (): string | undefined => {
+    if (!api || !engagement || coreState !== "online") return "Nebula Core is not connected. Resend once it reconnects.";
+    if (runtimeProfilesLoading || requestedSessionPending || (sessionId && !sessionReadReady)) return "This conversation is still loading. Resend once it has loaded.";
+    if (projectHold.held) return "This project is on hold. Resend once the hold is released.";
+    if (activeChatHold) return "This chat is on hold. Release it, then resend.";
+    if (assistantSettingsBusy) return "Assistant settings are still saving. Resend once they are saved.";
+    if (composerBusy) return "A response is still active. Resend once it finishes.";
+    if (!(runtimeKind === "provider" ? selectedProvider : selectedHarness)) return "This chat's assistant is not available. Choose another in Assistant settings, then resend.";
+    if (!runtimeModel.trim()) return "No model is selected. Choose one in Assistant settings, then resend.";
+    return undefined;
   };
 
   // Editing rewinds this conversation instead of branching: Core retracts the
@@ -5020,7 +5089,14 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     if (runtimeProfilesLoading || !api || !sessionId || !editing || editing.busy || sending) return;
     const text = editing.text.trim();
     if (!text) return;
+    const blocked = sendBlockedReason();
+    if (blocked) {
+      setMessageEdit({...editing, error: `Not sent, and the conversation is unchanged. ${blocked}`});
+      return;
+    }
     const original = messages.find((item) => item.id === editing.messageId);
+    const imageBlocks = (original?.contentBlocks ?? []).filter((block) => block.type === "image");
+    const edited: UnsentMessage = {text, images: imageBlocks.map((block) => ({filename: block.alt ?? "Attached image", previewUrl: "", block})), contexts: [], skillPath: ""};
     setMessageEdit({...editing, busy: true, error: undefined});
     let rewound;
     try {
@@ -5035,7 +5111,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       // waits in its own chat's composer.
       setSessions((current) => current.map((item) => item.id === rewound.session.id ? rewound.session : item));
       setMessageEdit((current) => current?.messageId === editing.messageId ? undefined : current);
-      keepUnsentText(text);
+      keepUnsentText(edited);
       return;
     }
     setMessages(rewound.messages.map(persistedMessage));
@@ -5047,11 +5123,8 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     if (rewound.session.harnessSessionId) setHarnessSessionId(rewound.session.harnessSessionId);
     setMessageEdit(undefined);
     await submit(undefined, undefined, undefined, {
-      text,
-      contentBlocks: [
-        {type: "text" as const, text},
-        ...(original?.contentBlocks ?? []).filter((block) => block.type === "image"),
-      ],
+      ...edited,
+      contentBlocks: [{type: "text" as const, text}, ...imageBlocks],
     });
   };
 
@@ -5817,7 +5890,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     }
   };
 
-  const submit = async (event?: FormEvent, queuedFollowUp?: ChatFollowUp, queueOptions?: { paused?: boolean; first?: boolean; interrupt?: boolean; key?: string; uncertain?: boolean }, resent?: { text: string; contentBlocks?: ConversationMessage["contentBlocks"] }) => {
+  const submit = async (event?: FormEvent, queuedFollowUp?: ChatFollowUp, queueOptions?: { paused?: boolean; first?: boolean; interrupt?: boolean; key?: string; uncertain?: boolean }, resent?: UnsentMessage & { contentBlocks: ConversationMessage["contentBlocks"] }) => {
     event?.preventDefault();
     if (runtimeProfilesLoading || requestedSessionPending || (sessionId && !sessionReadReady)) return;
     const activeTurn = composerBusy;
@@ -5855,14 +5928,14 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     // its own chat, so it goes on; anything else would land in the open one.
     const leftBeforeSend = () => {
       if (queueOptions || chatIsOpen()) return false;
-      keepUnsentText(resent?.text);
+      keepUnsentText(resent);
       return true;
     };
 
     // Nothing reached Core. Say so in place and keep the operator's words
     // where they can send them again: the composer, or the queued entry. An
-    // edited message's conversation is already rewound, so its text returns
-    // to an empty composer.
+    // edited message's conversation is already rewound, so it returns to the
+    // composer, above any draft there.
     const refuseBeforeSend = (detail: string) => {
       if (leftBeforeSend()) return;
       if (queuedFollowUp) {
@@ -5870,12 +5943,8 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
         failQueuedFollowUp(detail);
         return;
       }
-      const keptEdit = Boolean(resent && !draft.trim());
-      if (resent && keptEdit) {
-        setDraft(resent.text);
-        if (activeDraftStorageKey) draftStore.write(activeDraftStorageKey, resent.text);
-      }
-      setChatError(notSentMessage(detail, !resent || keptEdit));
+      if (resent) returnToComposer(resent);
+      setChatError(notSentMessage(detail, true));
     };
 
     try {
@@ -6084,9 +6153,20 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     // back to the composer whole.
     const composerSend = !queuedFollowUp && !resent;
     const submittedDraft = composerSend ? draft : resent?.text ?? "";
-    const submittedImages = composerSend ? pendingImages : [];
+    const submittedImages = composerSend ? pendingImages : resent?.images ?? [];
+    const unsent: UnsentMessage = {
+      text: submittedDraft,
+      images: submittedImages,
+      contexts: contextAttachments?.length ? assistantDrafts : [],
+      skillPath: chatRequest.skill || chatRequest.harnessSkill ? harnessSkillPath : "",
+    };
+    const knownMessages = [...messages, ...replacedMessages];
     let returnedToComposer = false;
+    // Core named the turn, so it holds the message whatever happens next.
+    let turnStarted = false;
     if (composerSend) {
+      // Sending again is the operator's decision about what came back.
+      forgetUnsettledSends(activeDraftStorageKey, (send) => Boolean(send.returned) || messages.some((message) => message.id === send.userId));
       if (activeDraftStorageKey) draftStore.clear(activeDraftStorageKey);
       setDraft("");
       imageDrafts.update(activeDraftStorageKey, () => []);
@@ -6121,6 +6201,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     try {
       const streamRequest = () => api.streamChat(chatRequest, (streamEvent) => {
         if (controller.signal.aborted) return;
+        if (streamEvent.type === "started" || streamEvent.type === "queued" || streamEvent.type === "admitted") turnStarted = true;
         if (streamEvent.type === "started") {
           returnedSessionId = streamEvent.sessionId ?? returnedSessionId;
         }
@@ -6166,6 +6247,18 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       }
     } catch (error) {
       const detached = detachedStreamsRef.current.has(controller);
+      const refused = sendWasRefused(error);
+      // Until history shows otherwise, an existing chat's message may be
+      // unsaved. It is remembered first: the operator can leave at any time.
+      const unsettled = !requestCompleted && !turnStarted && !queuedFollowUp && initialSessionId
+        ? rememberUnsettledSend(activeDraftStorageKey, {
+          ...unsent, userId, content,
+          knownIds: new Set(knownMessages.map((message) => message.id)),
+          afterSequence: newestSequence(knownMessages),
+          notice: refused && error instanceof Error ? notSentMessage(error.message, true) : unconfirmedSendMessage(error),
+        }) : undefined;
+      // This page was left: the chat settles the message when it opens again.
+      if (unsettled && !workbenchShownRef.current) return;
       if (detached) {
         failQueuedFollowUp("The response was detached before this follow-up completed. Review it before retrying.");
         return;
@@ -6181,18 +6274,9 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
         setMessages((current) => current.filter((message) => message.id !== userId && message.id !== assistantId));
         failQueuedFollowUp(error.message);
         returnedToComposer = !queuedFollowUp;
-        if (returnedToComposer) {
-          setDraft((current) => {
-            if (current.trim()) return current;
-            if (activeDraftStorageKey) draftStore.write(activeDraftStorageKey, submittedDraft);
-            return submittedDraft;
-          });
-          if (submittedImages.length) imageDrafts.update(activeDraftStorageKey, (current) => current.length ? current : submittedImages);
-          // A skill whose files needed the consent stays selected with its words.
-          if (chatRequest.skill || chatRequest.harnessSkill) setHarnessSkillPath(harnessSkillPath);
-        }
-        // A selected context pack is not restored with the words.
-        setChatError(notSentMessage(error.message, returnedToComposer && !contextAttachments?.length));
+        if (unsettled) forgetUnsettledSends(activeDraftStorageKey, (send) => send === unsettled);
+        if (returnedToComposer) returnToComposer(unsent);
+        setChatError(notSentMessage(error.message, returnedToComposer));
         if (!initialSessionId) {
           // The returned words follow the composer back to a new chat.
           draftAbandonedSessionRef.current = previewOwnerRef.current || undefined;
@@ -6234,9 +6318,21 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
           // Another chat opened during this read owns the transcript now.
           if (detachedStreamsRef.current.has(controller)) return;
           const authoritative = recent.active;
-          if (authoritative.length) {
+          if (authoritative.length || unsettled) {
             const recovered = await recoverHarnessHistory(authoritative.map(persistedMessage), turnId => api.getHarnessTurn(turnId));
-            if (detachedStreamsRef.current.has(controller)) return;
+            if (detachedStreamsRef.current.has(controller) || controller.signal.aborted || (unsettled && !workbenchShownRef.current)) return;
+            if (unsettled && historyHasSend(unsettled, recovered)) {
+              forgetUnsettledSends(activeDraftStorageKey, (send) => send === unsettled);
+              if (!(error instanceof ApiError)) setChatError("Core saved this message, but the connection was lost before its response. You do not need to send it again.");
+            } else if (unsettled) {
+              returnedToComposer = true;
+              // Core said no, so nothing is left to check; otherwise history
+              // read later may still show that it has the message.
+              if (refused) forgetUnsettledSends(activeDraftStorageKey, (send) => send === unsettled);
+              else unsettled.returned = true;
+              returnToComposer(unsent);
+              setChatError(unsettled.notice);
+            }
             setHistoryBeforeId(recent.beforeId);
             setHasOlderHistory(recent.hasOlder);
             setReplacedMessages(recent.replaced);
@@ -6258,7 +6354,8 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
         setSessionId("");
       }
     } finally {
-      if (!returnedToComposer) submittedImages.forEach((image) => URL.revokeObjectURL(image.previewUrl));
+      const kept = returnedToComposer || unsettledSends(activeDraftStorageKey).some((send) => send.userId === userId);
+      if (!kept) submittedImages.forEach((image) => URL.revokeObjectURL(image.previewUrl));
       if (queuedFollowUp && followUpDrainIdRef.current === queuedFollowUp.id) {
         followUpDrainIdRef.current = undefined;
       }
@@ -7473,7 +7570,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
                   })}</div>
                   {assistantDraftNotice && <div className="chat-context-pack-notice" role="status"><span>{assistantDraftNotice}</span><button className="icon-button subtle" type="button" aria-label="Dismiss context notice" onClick={clearAssistantDraftNotice}><X size={13} /></button></div>}
                 </section>}
-                {pendingImages.length > 0 && <div className="chat-image-attachments" role="list" aria-label="Image attachments">{pendingImages.map((image, index) => <div role="listitem" key={`${image.block.artifactId}-${index}`}><img src={image.previewUrl} alt={image.filename} /><button className="icon-button subtle" type="button" aria-label={`Remove ${image.filename}`} onClick={() => removePendingImage(index)}><X size={14} /></button></div>)}</div>}
+                {pendingImages.length > 0 && <div className="chat-image-attachments" role="list" aria-label="Image attachments">{pendingImages.map((image, index) => <div role="listitem" key={`${image.block.artifactId}-${index}`}>{image.previewUrl || !api ? <img src={image.previewUrl} alt={image.filename} /> : <AuthenticatedChatImage api={api} block={image.block} />}<button className="icon-button subtle" type="button" aria-label={`Remove ${image.filename}`} onClick={() => removePendingImage(index)}><X size={14} /></button></div>)}</div>}
               </div>
                 {sessionId && <ChatQueuePanel key={sessionId} queue={coreQueue} onRefreshConversation={() => void reloadActiveConversation()} onSendNow={(item) => void sendQueuedNow(item)} interrupts={canStopAndSend} />}
                 <label className="sr-only" htmlFor={`analyst-message${panelIdSuffix}`}>Message the analyst assistant</label>

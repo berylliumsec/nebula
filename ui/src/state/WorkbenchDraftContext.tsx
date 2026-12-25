@@ -63,6 +63,10 @@ interface WorkbenchDraftContextValue {
   requestFindingDraft(request: FindingDraftRequest): void;
   removeAssistantDraft(index: number): void;
   clearAssistantDrafts(): void;
+  /** Puts excerpts of a message that was not sent back in their project's pack. */
+  restoreAssistantDrafts(unsent: SelectionActionDraft[]): void;
+  /** Takes excerpts out of the pack that Core did save with a message. */
+  consumeAssistantDrafts(sent: SelectionActionDraft[]): void;
   clearAssistantDraftNotice(): void;
   removeButlerDraft(index: number): void;
   /** Sets or clears the operator's note on an excerpt in Butler's pack. */
@@ -105,6 +109,16 @@ const handoffResourceKinds: Partial<Record<string, ResourceKind>> = {
 interface AssistantDraftMerge {
   drafts: SelectionActionDraft[];
   notice?: string;
+}
+
+type ByProject<T> = Record<string, T | undefined>;
+const NO_PROJECT = "";
+const EMPTY_PACK: AssistantDraftMerge = { drafts: [] };
+
+function adoptUnassigned<T>(current: ByProject<T>, projectId: string): ByProject<T> {
+  const { [NO_PROJECT]: unassigned, ...rest } = current;
+  if (!unassigned) return current;
+  return { ...rest, [projectId]: rest[projectId] ?? unassigned };
 }
 
 export interface SelectionHandoffMetadata {
@@ -238,21 +252,40 @@ export function WorkbenchDraftProvider({ children }: PropsWithChildren) {
   const locationRef = useRef(location);
   locationRef.current = location;
   const navigate = useNavigate();
-  const [assistantContext, setAssistantContext] = useState<AssistantDraftMerge>({ drafts: [] });
+  // Drafts belong to the project they were made in: another project's chat,
+  // provider, notes or terminal never receives them, and they wait there for
+  // the operator's return.
+  const projectKey = engagement?.id ?? NO_PROJECT;
+  const [assistantContexts, setAssistantContexts] = useState<ByProject<AssistantDraftMerge>>({});
+  const assistantContext = assistantContexts[projectKey] ?? EMPTY_PACK;
   const { drafts: assistantDrafts, notice: assistantDraftNotice } = assistantContext;
+  const setAssistantContext = useCallback((change: (current: AssistantDraftMerge) => AssistantDraftMerge) => {
+    setAssistantContexts((current) => ({ ...current, [projectKey]: change(current[projectKey] ?? EMPTY_PACK) }));
+  }, [projectKey]);
   const [butlerContext, setButlerContext] = useState<AssistantDraftMerge & { projectId?: string }>({ drafts: [] });
   const butlerDrafts = butlerContext.projectId === engagement?.id ? butlerContext.drafts : [];
   const butlerDraftNotice = butlerContext.projectId === engagement?.id ? butlerContext.notice : undefined;
   useEffect(() => {
     setButlerContext((current) => current.projectId && current.projectId !== engagement?.id ? { drafts: [] } : current);
   }, [engagement?.id]);
-  const [noteDraft, setNoteDraft] = useState<SelectionActionDraft>();
-  const [executionDraft, setExecutionDraft] = useState<SelectionActionDraft>();
+  const [noteDrafts, setNoteDrafts] = useState<ByProject<SelectionActionDraft>>({});
+  const noteDraft = noteDrafts[projectKey];
+  const setNoteDraft = useCallback((draft: SelectionActionDraft | undefined) => setNoteDrafts((current) => ({ ...current, [projectKey]: draft })), [projectKey]);
+  const [executionDrafts, setExecutionDrafts] = useState<ByProject<SelectionActionDraft>>({});
+  const executionDraft = executionDrafts[projectKey];
+  const setExecutionDraft = useCallback((draft: SelectionActionDraft | undefined) => setExecutionDrafts((current) => ({ ...current, [projectKey]: draft })), [projectKey]);
+  useEffect(() => {
+    if (projectKey === NO_PROJECT) return;
+    // Text selected before any project was open goes to the first one opened.
+    setAssistantContexts((current) => adoptUnassigned(current, projectKey));
+    setNoteDrafts((current) => adoptUnassigned(current, projectKey));
+    setExecutionDrafts((current) => adoptUnassigned(current, projectKey));
+  }, [projectKey]);
   const [findingDraft, setFindingDraft] = useState<FindingDraftRequest>();
   const [activeHandoffIds, setActiveHandoffIds] = useState<string[]>([]);
-  const assistantHandoffs = useRef(new Map<string, number>());
+  const assistantHandoffs = useRef(new Map<string, { revision: number; projectId: string }>());
   const discardedAssistantHandoffs = useRef(new Set<string>());
-  const assistantGeneration = useRef(0);
+  const assistantGenerations = useRef(new Map<string, number>());
   useLayoutEffect(() => {
     const parameters = new URLSearchParams(location.search);
     if (!discardedAssistantHandoffs.current.has(parameters.get("handoff") ?? "")) return;
@@ -279,7 +312,7 @@ export function WorkbenchDraftProvider({ children }: PropsWithChildren) {
     if (!api || !engagement) return;
     const metadata = selectionHandoffMetadata(engagement.id, draft);
     const origin = locationRef.current;
-    const generation = assistantGeneration.current;
+    const generation = assistantGenerations.current.get(engagement.id);
     try {
       const envelope = await api.createHandoff({
         projectId: engagement.id,
@@ -291,11 +324,11 @@ export function WorkbenchDraftProvider({ children }: PropsWithChildren) {
         transient: true,
       });
       if (actionId === "ask_nebula") {
-        if (generation !== assistantGeneration.current) {
+        if (generation !== assistantGenerations.current.get(engagement.id)) {
           await cancelSelectionHandoff(envelope.id, envelope.revision);
           return;
         }
-        assistantHandoffs.current.set(envelope.id, envelope.revision);
+        assistantHandoffs.current.set(envelope.id, { revision: envelope.revision, projectId: engagement.id });
       }
       setActiveHandoffIds((current) => [...new Set([...current, envelope.id])]);
       if (view === "browser") {
@@ -336,7 +369,7 @@ export function WorkbenchDraftProvider({ children }: PropsWithChildren) {
     setAssistantContext((current) => mergeAssistantDraft(current.drafts, next));
     if (view !== "browser") navigate(engagement ? assistantHandoffPath(engagement.id, currentSessionId, undefined, view) : `/?view=${view}`);
     void persistSelectionHandoff(next, "ask_nebula", view, currentSessionId);
-  }, [engagement, location.pathname, location.search, navigate, persistSelectionHandoff]);
+  }, [engagement, location.pathname, location.search, navigate, persistSelectionHandoff, setAssistantContext]);
 
   const openPopup = useCallback((draft: SelectionActionDraft) => {
     const current = assistantSnapshot.current;
@@ -364,7 +397,7 @@ export function WorkbenchDraftProvider({ children }: PropsWithChildren) {
     setNoteDraft(next);
     navigate(engagement ? `${projectSurface(engagement.id, "workbench")}?view=notes` : "/?view=notes");
     void persistSelectionHandoff(next, "take_note", "notes");
-  }, [engagement, navigate, persistSelectionHandoff]);
+  }, [engagement, navigate, persistSelectionHandoff, setNoteDraft]);
 
   const requestFindingDraft = useCallback((request: FindingDraftRequest) => {
     setFindingDraft(request);
@@ -409,7 +442,7 @@ export function WorkbenchDraftProvider({ children }: PropsWithChildren) {
         : assistantHandoffPath(engagement.id, currentSessionId)
       : `/?view=${targetView}`);
     void persistSelectionHandoff(draft, "ask_nebula", targetView, currentSessionId);
-  }, [engagement, location.pathname, location.search, navigate, persistSelectionHandoff]);
+  }, [engagement, location.pathname, location.search, navigate, persistSelectionHandoff, setAssistantContext]);
   const removeButlerDraft = useCallback((index: number) => {
     setButlerContext((current) => ({ ...current, drafts: current.drafts.filter((_, position) => position !== index), notice: undefined }));
   }, []);
@@ -431,37 +464,50 @@ export function WorkbenchDraftProvider({ children }: PropsWithChildren) {
     setNoteDraft(draft);
     navigate(engagement ? `${projectSurface(engagement.id, "workbench")}?view=notes` : "/?view=notes");
     void persistSelectionHandoff(draft, "take_note", "notes");
-  }, [engagement, navigate, persistSelectionHandoff]);
+  }, [engagement, navigate, persistSelectionHandoff, setNoteDraft]);
   const openRunSelection = useCallback((draft: SelectionActionDraft) => {
     setExecutionDraft(draft);
     navigate(engagement ? `${projectSurface(engagement.id, "workbench")}?view=terminal` : "/?view=terminal");
     void persistSelectionHandoff(draft, "run", "terminal");
-  }, [engagement, navigate, persistSelectionHandoff]);
+  }, [engagement, navigate, persistSelectionHandoff, setExecutionDraft]);
   const removeAssistantDraft = useCallback((index: number) => {
     setAssistantContext((current) => ({
       drafts: current.drafts.filter((_, currentIndex) => currentIndex !== index),
     }));
-  }, []);
+  }, [setAssistantContext]);
   const clearAssistantDrafts = useCallback(() => {
-    setAssistantContext({ drafts: [] });
-    assistantGeneration.current += 1;
-    const handoffs = new Map(assistantHandoffs.current);
-    for (const id of handoffs.keys()) discardedAssistantHandoffs.current.add(id);
-    assistantHandoffs.current.clear();
+    setAssistantContext(() => EMPTY_PACK);
+    assistantGenerations.current.set(projectKey, (assistantGenerations.current.get(projectKey) ?? 0) + 1);
+    const handoffs = new Map([...assistantHandoffs.current].filter(([, handoff]) => handoff.projectId === projectKey));
+    for (const id of handoffs.keys()) {
+      discardedAssistantHandoffs.current.add(id);
+      assistantHandoffs.current.delete(id);
+    }
     setActiveHandoffIds(current => current.filter(id => !handoffs.has(id)));
-    for (const [id, revision] of handoffs) void cancelSelectionHandoff(id, revision);
+    for (const [id, { revision }] of handoffs) void cancelSelectionHandoff(id, revision);
     const current = locationRef.current;
     const parameters = new URLSearchParams(current.search);
     if (handoffs.has(parameters.get("handoff") ?? "")) {
       parameters.delete("handoff");
       navigate(`${current.pathname}${parameters.size ? `?${parameters}` : ""}`, { replace: true });
     }
-  }, [cancelSelectionHandoff, navigate]);
+  }, [cancelSelectionHandoff, navigate, projectKey, setAssistantContext]);
+  const restoreAssistantDrafts = useCallback((unsent: SelectionActionDraft[]) => {
+    if (!unsent.length) return;
+    setAssistantContext((current) => current.drafts.reduce<AssistantDraftMerge>((pack, draft) => {
+      if (pack.drafts.some((item) => sameAssistantDraft(item, draft))) return pack;
+      const merged = mergeAssistantDraft(pack.drafts, draft);
+      return { drafts: merged.drafts, notice: pack.notice ?? merged.notice };
+    }, { drafts: unsent }));
+  }, [setAssistantContext]);
+  const consumeAssistantDrafts = useCallback((sent: SelectionActionDraft[]) => {
+    if (sent.length) setAssistantContext((current) => ({ drafts: current.drafts.filter((draft) => !sent.some((item) => sameAssistantDraft(item, draft))) }));
+  }, [setAssistantContext]);
   const clearAssistantDraftNotice = useCallback(() => {
     setAssistantContext((current) => ({ drafts: current.drafts }));
-  }, []);
-  const clearNoteDraft = useCallback(() => setNoteDraft(undefined), []);
-  const clearExecutionDraft = useCallback(() => setExecutionDraft(undefined), []);
+  }, [setAssistantContext]);
+  const clearNoteDraft = useCallback(() => setNoteDraft(undefined), [setNoteDraft]);
+  const clearExecutionDraft = useCallback(() => setExecutionDraft(undefined), [setExecutionDraft]);
   const clearFindingDraft = useCallback(() => setFindingDraft(undefined), []);
   const resolveSource = useCallback(
     (element: Element | null) => sourceForRoute(location.pathname, element),
@@ -484,6 +530,8 @@ export function WorkbenchDraftProvider({ children }: PropsWithChildren) {
     requestFindingDraft,
     removeAssistantDraft,
     clearAssistantDrafts,
+    restoreAssistantDrafts,
+    consumeAssistantDrafts,
     clearAssistantDraftNotice,
     removeButlerDraft,
     noteButlerDraft,
@@ -506,6 +554,8 @@ export function WorkbenchDraftProvider({ children }: PropsWithChildren) {
     clearButlerDraftNotice,
     clearAssistantDraftNotice,
     clearAssistantDrafts,
+    restoreAssistantDrafts,
+    consumeAssistantDrafts,
     clearNoteDraft,
     clearExecutionDraft,
     clearFindingDraft,
