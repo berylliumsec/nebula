@@ -150,3 +150,96 @@ async def test_only_a_turn_core_resumes_keeps_the_mission_open(tmp_path):
     assert not core_still_resumes(changed(cause="runtime_loss"))
     assert not core_still_resumes(changed({OPERATOR_RECOVERY_STOP: now.isoformat()}))
     await chat.shutdown()
+
+
+@pytest.mark.parametrize(
+    "limit, counter",
+    [
+        ("max_tool_calls", "execution_tool_calls"),
+        ("max_artifact_queries", "artifact_queries"),
+    ],
+)
+async def test_a_mission_fails_only_past_its_call_limit(tmp_path, limit, counter):
+    store, chat, missions, run, turn = await _held_after_a_crash(tmp_path, **{limit: 3})
+
+    async def use(calls):
+        latest = await store.get(ChatTurn, turn.id)
+        await store.update(
+            ChatTurn,
+            turn.id,
+            {"status": ChatTurnStatus.ROUTING, counter: calls},
+            expected_revision=latest.revision,
+        )
+        await asyncio.sleep(0.6)
+        return await store.get(AgentRun, run.id)
+
+    await missions.startup()
+    # The last allowed call has finished and the supervisor is about to answer.
+    assert (await use(3)).status == RunStatus.RUNNING
+    ended = await use(4)
+    assert ended.status == RunStatus.FAILED
+    assert "limit reached" in ended.metadata["final_summary"]
+    await missions.shutdown()
+    await chat.shutdown()
+
+
+async def test_a_supervisor_that_used_every_call_answers(tmp_path):
+    from nebula.v3.domain import RunBackend
+    from tests.v3.test_chat_subagents import (
+        RoutedProvider,
+        _call,
+        _response,
+        _setup,
+    )
+
+    provider = RoutedProvider(
+        parent=[
+            _call(
+                "start",
+                "start_subagent",
+                task="Inspect routes.",
+                name="Routes",
+                context=None,
+                capabilities={"tool_names": []},
+            ),
+            _call("wait", "wait_subagents", subagent_ids=None, mode=None),
+            _response(text="First supervisor answer."),
+            _response(text="Final Mission result."),
+        ],
+        child=[_response(text="Routes inspected.")],
+    )
+    store, project, profile, chat = await _setup(tmp_path, provider)
+    missions = DelegatedMissionService(store, chat, None)
+    run = await missions.start(
+        engagement_id=project.id,
+        name="Route review",
+        objective="Review the routes",
+        backend=RunBackend.NATIVE,
+        provider_id=profile.id,
+        harness_profile_id=None,
+        harness_session_id=None,
+        model="model-a",
+        subagent_provider_id=None,
+        subagent_model=None,
+        mcp_server_ids=[],
+        stages=[],
+        # Subagent tools count as artifact queries.
+        budget=RunBudget(max_concurrency=2, max_tool_calls=5, max_artifact_queries=2),
+        tools_enabled=False,
+        allow_cloud_tool_results=False,
+    )
+    for _ in range(200):
+        ended = await store.get(AgentRun, run.id)
+        if ended.status in {RunStatus.COMPLETE, RunStatus.FAILED}:
+            break
+        await asyncio.sleep(0.05)
+    assert ended.metadata.get("final_summary") == "Final Mission result."
+    assert ended.status == RunStatus.COMPLETE
+    turns = await store.list_session_entities(
+        ChatTurn, run.metadata["supervisor_chat_session_id"]
+    )
+    # The answer that gathers the reports gets what is left, not a new limit.
+    limits = [(turn.max_tool_calls, turn.max_artifact_queries) for turn in turns]
+    assert limits == [(5, 2), (5, 0)]
+    await missions.shutdown()
+    await chat.shutdown()

@@ -183,6 +183,7 @@ class DelegatedMissionService:
                     allow_subagents=True,
                     max_active_subagents=budget.max_concurrency,
                     max_artifact_queries=budget.max_artifact_queries,
+                    max_tool_calls=budget.max_tool_calls,
                     allow_cloud_knowledge=allow_cloud_tool_results,
                     allow_cloud_tool_results=allow_cloud_tool_results,
                     stream=True,
@@ -210,6 +211,7 @@ class DelegatedMissionService:
                 allow_remote_mcp=allow_cloud_tool_results,
                 allow_cloud_knowledge=allow_cloud_tool_results,
                 max_artifact_queries=budget.max_artifact_queries,
+                max_tool_calls=budget.max_tool_calls,
                 harness_reasoning_effort=harness_reasoning_effort,
                 harness_service_tier=harness_service_tier,
                 provider_subagent={
@@ -613,12 +615,14 @@ class DelegatedMissionService:
                     limit_reason = "Mission cost limit reached"
                 elif (
                     run.budget.max_tool_calls is not None
-                    and calls >= run.budget.max_tool_calls
+                    # Using every allowed call is within the limit: the turn
+                    # is offered no further call and answers instead.
+                    and calls > run.budget.max_tool_calls
                 ):
                     limit_reason = "Mission execution call limit reached"
                 elif (
                     run.budget.max_artifact_queries is not None
-                    and artifact_queries >= run.budget.max_artifact_queries
+                    and artifact_queries > run.budget.max_artifact_queries
                 ):
                     limit_reason = "Mission artifact query limit reached"
                 if limit_reason:
@@ -656,7 +660,9 @@ class DelegatedMissionService:
                                 # release instead of failing the Mission.
                                 await asyncio.sleep(HELD_RECHECK_SECONDS)
                                 continue
-                            await self._synthesize(run)
+                            await self._synthesize(
+                                run, calls=calls, artifact_queries=artifact_queries
+                            )
                             continue
                         final_turn = await self.store.get(
                             ChatTurn, str(run.metadata["supervisor_chat_turn_id"])
@@ -699,7 +705,20 @@ class DelegatedMissionService:
                     )
                     (await self._finish(run, RunStatus.INTERRUPTED, reason))
 
-    async def _synthesize(self, run: AgentRun) -> None:
+    async def _synthesize(
+        self, run: AgentRun, *, calls: int, artifact_queries: int
+    ) -> None:
+        # The last turn may use what the Mission has left, never a new allowance.
+        calls_left = (
+            None
+            if run.budget.max_tool_calls is None
+            else max(0, run.budget.max_tool_calls - calls)
+        )
+        queries_left = (
+            None
+            if run.budget.max_artifact_queries is None
+            else max(0, run.budget.max_artifact_queries - artifact_queries)
+        )
         session_id = str(run.metadata["supervisor_chat_session_id"])
         prompt = "All delegated work has settled. Review the child reports in this conversation and give the final Mission result with evidence and unresolved issues."
         if run.backend == RunBackend.NATIVE:
@@ -712,6 +731,8 @@ class DelegatedMissionService:
                     messages=[ChatRequestMessage(role=ChatRole.USER, content=prompt)],
                     mcp_server_ids=run.runtime_snapshot.get("mcp_server_ids", []),
                     tools_enabled=run.runtime_snapshot.get("tools_enabled", False),
+                    max_tool_calls=calls_left,
+                    max_artifact_queries=queries_left,
                     allow_cloud_tool_results=run.runtime_snapshot.get(
                         "remote_mcp_confirmed", False
                     ),
@@ -734,6 +755,8 @@ class DelegatedMissionService:
                 allow_remote_mcp=run.runtime_snapshot.get(
                     "remote_mcp_confirmed", False
                 ),
+                max_tool_calls=calls_left,
+                max_artifact_queries=queries_left,
             )
             (await self.harness.start_chat_turn(harness_turn.id))
         current = await self.store.get(AgentRun, run.id)

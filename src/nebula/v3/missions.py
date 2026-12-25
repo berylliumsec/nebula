@@ -71,6 +71,7 @@ from .storage import (
     CorruptRecordError,
     NebulaStore,
     NotFoundError,
+    revise_latest,
 )
 
 MAX_API_MISSION_TOKENS = 200_000
@@ -79,6 +80,9 @@ MAX_API_MISSION_RETRIES = 2
 # A scheduled occurrence that fires at capacity re-checks this often. The run
 # stays QUEUED (and cancellable) rather than running past the concurrency cap.
 SCHEDULED_CAPACITY_RETRY_SECONDS = 5.0
+
+# Who the runtime records as having cancelled an approval, not an operator.
+MISSION_RUNTIME_ACTOR = "mission-runtime"
 
 _TERMINAL_RUN_STATUSES = {
     RunStatus.COMPLETE,
@@ -118,6 +122,10 @@ class MissionCapacityError(MissionServiceError):
 
 class MissionStateError(MissionServiceError):
     """The requested lifecycle transition is not valid for the durable run."""
+
+
+class MissionPausing(MissionStateError):
+    """The Mission's worker is still pausing; it applies a saved decision itself."""
 
 
 class MissionServiceUnavailable(MissionServiceError):
@@ -923,10 +931,99 @@ class MissionService:
             return await self.store.get(AgentRun, run.id)
         return await self.store.get(AgentRun, run.id)
 
+    async def deliver_decision(self, approval: Approval, *, actor_id: str) -> None:
+        """Resume the run a saved decision was made for, unless its worker does.
+
+        The worker that pauses a run reads the approval again once the pause
+        is saved, so either side may see the decision first. Only one resumes.
+        """
+
+        try:
+            await self.resume_after_approval(approval, actor_id=actor_id)
+        except (
+            MissionPausing
+        ):  # diagnostic-expected: the pausing worker reads the saved decision next
+            return
+        except ProjectHoldConflict:
+            raise
+        except (MissionStateError, ConflictError):
+            if await self.approval_resume_pending(approval):
+                raise
+            # diagnostic-expected: the worker already resumed it.
+
+    async def _resume_if_decided(self, run_id: str, approval_id: str | None) -> None:
+        """Apply a decision saved while the run was still pausing on it.
+
+        The decision route resumes only a run it finds waiting. One decided
+        while the run was recovering, or between its interrupt and the saved
+        pause, has no other caller. Called after the worker released the run.
+        """
+
+        if approval_id is None or self._closed:
+            return
+        try:
+            approval = await self.store.get(Approval, approval_id)
+            run = await self.store.get(AgentRun, run_id)
+            if run.status != RunStatus.WAITING_APPROVAL:
+                return
+            actor = approval.decided_by or "system"
+            if approval.status == ApprovalStatus.CANCELLED:
+                if actor != MISSION_RUNTIME_ACTOR:
+                    await self.stop_mission(
+                        run_id,
+                        reason=approval.decision_note
+                        or "Stopped from an approval decision",
+                        actor_id=actor,
+                    )
+            elif approval.status in {
+                ApprovalStatus.APPROVED,
+                ApprovalStatus.EDITED,
+                ApprovalStatus.REJECTED,
+            }:
+                await self.resume_after_approval(
+                    approval, actor_id=actor, interrupted_again=True
+                )
+        except (
+            MissionStateError,
+            MissionServiceUnavailable,
+            ConflictError,
+            NotFoundError,
+        ):  # diagnostic-expected: the decision route resumed it first, or a hold or shutdown keeps it waiting
+            return
+        except Exception as exc:
+            # The run keeps waiting; posting the same decision again resumes it.
+            record_caught_exception(
+                "missions",
+                "missions.approval.resume_after_pause_failed",
+                "A Mission could not resume from a decision saved while it paused.",
+                exc,
+                stage="approval-resume",
+            )
+
+    @staticmethod
+    def _interrupted_approval_id(state: Any) -> str | None:
+        """The approval a paused graph is waiting on."""
+
+        for item in state.get("__interrupt__") or ():
+            value = getattr(item, "value", None)
+            card = value.get("approval") if isinstance(value, dict) else None
+            if isinstance(card, dict) and isinstance(card.get("id"), str):
+                return card["id"]
+        return None
+
     async def resume_after_approval(
-        self, approval: Approval, *, actor_id: str = "system"
+        self,
+        approval: Approval,
+        *,
+        actor_id: str = "system",
+        interrupted_again: bool = False,
     ) -> AgentRun:
-        """Resume the durable graph using only the persisted operator decision."""
+        """Resume the durable graph using only the persisted operator decision.
+
+        ``interrupted_again`` is set by the worker whose graph has just paused
+        on this approval. That proves an earlier resume was never consumed
+        (Core stopped first), so its event does not refuse this one.
+        """
 
         if approval.status not in {
             ApprovalStatus.APPROVED,
@@ -951,10 +1048,13 @@ class MissionService:
             # The decision stays recorded; posting it again after the hold
             # is released resumes the Mission.
             raise ProjectHoldConflict(held_detail(hold))
+        resume_key = f"run:{run.id}:approval:{approval.id}:resume"
         if await self._approval_resume_recorded(run.id, approval.id):
-            raise MissionStateError(
-                f"approval {approval.id} already resumed run {run.id}"
-            )
+            if not interrupted_again:
+                raise MissionStateError(
+                    f"approval {approval.id} already resumed run {run.id}"
+                )
+            resume_key = f"{resume_key}:{run.revision}"
         profile = await self.store.get(ProviderProfile, run.supervisor_provider_id)
         provider = self.provider_factory(profile)
         response: dict[str, object] = {
@@ -970,7 +1070,7 @@ class MissionService:
                 raise MissionServiceUnavailable("mission service is shutting down")
             self._discard_finished_tasks()
             if run.id in self._tasks:
-                raise MissionStateError("mission already has active work")
+                raise MissionPausing("mission already has active work")
             # A waiting run already holds its logical slot: it was admitted
             # under the cap when it started. Refusing the resume here would
             # strand a run whose operator decision is already durable.
@@ -986,7 +1086,7 @@ class MissionService:
                 event_type="run.approval_resume_queued",
                 event_payload={"approval_id": approval.id},
                 actor_id=actor_id,
-                idempotency_key=f"run:{run.id}:approval:{approval.id}:resume",
+                idempotency_key=resume_key,
             )
             task = create_diagnostic_task(
                 self._resume_execute(resumed, provider, response),
@@ -1083,6 +1183,7 @@ class MissionService:
             await asyncio.sleep(0.1)
 
     async def _execute(self, queued: AgentRun, provider: ModelProvider) -> None:
+        paused_on: str | None = None
         try:
             await self._wait_for_start(queued.id)
             if await self._claim_start(queued.id) is None:
@@ -1143,6 +1244,7 @@ class MissionService:
                             idempotency_key="run:waiting_approval",
                         )
                     )
+                    paused_on = self._interrupted_approval_id(state)
                 else:
                     (
                         await self._finalize_failed(
@@ -1187,6 +1289,7 @@ class MissionService:
                 self._scheduled_tasks.pop(queued.id, None)
                 self._cancel_reasons.pop(queued.id, None)
             await self._settle_finished_run(queued.id)
+        await self._resume_if_decided(queued.id, paused_on)
 
     async def _claim_start(self, run_id: str) -> AgentRun | None:
         """Take a queued run for this worker; None when it is not ours to start.
@@ -1378,6 +1481,7 @@ class MissionService:
         provider: ModelProvider,
         response: dict[str, object],
     ) -> None:
+        paused_on: str | None = None
         try:
             components = await self._components(run, provider)
             assert self.checkpoint_path is not None
@@ -1426,6 +1530,7 @@ class MissionService:
                             ),
                         )
                     )
+                    paused_on = self._interrupted_approval_id(state)
                 else:
                     (
                         await self._finalize_failed(
@@ -1469,6 +1574,7 @@ class MissionService:
                     self._tasks.pop(run.id, None)
                 self._cancel_reasons.pop(run.id, None)
             await self._settle_finished_run(run.id)
+        await self._resume_if_decided(run.id, paused_on)
 
     async def _components(
         self, run: AgentRun, provider: ModelProvider
@@ -1808,6 +1914,7 @@ class MissionService:
         """Wait for a bounded worker slot, then continue a restart checkpoint."""
 
         moved_to_active = False
+        paused_on: str | None = None
         try:
             while True:
                 async with self._lock:
@@ -1824,7 +1931,7 @@ class MissionService:
                     return
                 await asyncio.sleep(0.1)
             await self._wait_for_start(run_id)
-            await self._recover_execute(run_id, provider)
+            paused_on = await self._recover_execute(run_id, provider)
         finally:
             await self._discard_finished_checkpoints([run_id])
             async with self._lock:
@@ -1835,6 +1942,7 @@ class MissionService:
                 ):
                     self._tasks.pop(run_id, None)
             await self._settle_finished_run(run_id)
+        await self._resume_if_decided(run_id, paused_on)
 
     async def _claim_recovery(self, run_id: str, attempt: int) -> AgentRun | None:
         """Take a run queued for recovery; None when another worker has it."""
@@ -1880,13 +1988,18 @@ class MissionService:
                 continue
         raise MissionStateError(f"run {run_id} kept changing while it recovered")
 
-    async def _recover_execute(self, run_id: str, provider: ModelProvider) -> None:
-        """Resume one Mission checkpoint; never ask the operator to classify effects."""
+    async def _recover_execute(
+        self, run_id: str, provider: ModelProvider
+    ) -> str | None:
+        """Resume one Mission checkpoint; never ask the operator to classify effects.
+
+        Returns the approval the recovered run now waits for, if any.
+        """
 
         for attempt in range(1, 4):
             current = await self._claim_recovery(run_id, attempt)
             if current is None:
-                return
+                return None
             recovery = dict(current.metadata["restart_recovery"])
             generation = int(recovery.get("generation") or 0)
             try:
@@ -1951,7 +2064,7 @@ class MissionService:
                             ),
                         )
                     )
-                    return
+                    return None
                 if latest.status not in _TERMINAL_RUN_STATUSES:
                     if state.get("__interrupt__"):
                         (
@@ -1984,17 +2097,17 @@ class MissionService:
                                 ),
                             )
                         )
-                    else:
-                        (
-                            await self._finalize_failed(
-                                latest.id,
-                                "automatic restart recovery ended without a terminal result",
-                            )
+                        return self._interrupted_approval_id(state)
+                    (
+                        await self._finalize_failed(
+                            latest.id,
+                            "automatic restart recovery ended without a terminal result",
                         )
-                return
+                    )
+                return None
             except asyncio.CancelledError:
                 if self._closed:
-                    return
+                    return None
                 raise
             except Exception as exc:
                 record_caught_exception(
@@ -2006,7 +2119,7 @@ class MissionService:
                 )
                 latest = await self.store.get(AgentRun, run_id)
                 if latest.status in _TERMINAL_RUN_STATUSES:
-                    return
+                    return None
                 if attempt < 3:
                     recovery = latest.metadata.get("restart_recovery")
                     recovery = dict(recovery) if isinstance(recovery, dict) else {}
@@ -2037,7 +2150,8 @@ class MissionService:
                         f"automatic restart recovery failed after 3 attempts: {self._safe_error(exc)}",
                     )
                 )
-                return
+                return None
+        return None
 
     async def reconcile_restart_effect(
         self,
@@ -2158,7 +2272,32 @@ class MissionService:
             return call.started_at is not None and call.result is None
         return False
 
+    async def _cancel_open_approvals(self, run: AgentRun, reason: str) -> None:
+        """Retire the cards of a run that ended; no decision can reach it."""
+
+        for pending in await self.store.find_entities(
+            Approval,
+            {"run_id": run.id, "status": ApprovalStatus.PENDING.value},
+            engagement_id=run.engagement_id,
+        ):
+            await revise_latest(
+                self.store,
+                Approval,
+                pending.id,
+                lambda latest: (
+                    {
+                        "status": ApprovalStatus.CANCELLED,
+                        "decided_by": MISSION_RUNTIME_ACTOR,
+                        "decided_at": utc_now(),
+                        "decision_note": reason,
+                    }
+                    if latest.status == ApprovalStatus.PENDING
+                    else None
+                ),
+            )
+
     async def _cancel_open_work(self, run: AgentRun, reason: str) -> None:
+        await self._cancel_open_approvals(run, reason)
         async for task in self._run_tasks(run):
             if task.run_id != run.id or task.status in _TERMINAL_TASK_STATUSES:
                 continue
@@ -2217,6 +2356,7 @@ class MissionService:
             )
 
     async def _fail_open_work(self, run: AgentRun, error: str) -> None:
+        await self._cancel_open_approvals(run, error)
         async for task in self._run_tasks(run):
             if task.run_id != run.id or task.status in _TERMINAL_TASK_STATUSES:
                 continue

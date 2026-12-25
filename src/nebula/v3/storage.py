@@ -1908,8 +1908,14 @@ class NebulaStore:
         finally:
             (await connection.close())
 
-    async def reserve_tool_call(self, call: ToolCall) -> ToolCall:
-        """Atomically reserve one durable run tool-call slot and create the call."""
+    async def reserve_tool_call(
+        self, call: ToolCall, *, create: bool = True
+    ) -> ToolCall:
+        """Atomically reserve one durable run tool-call slot and create the call.
+
+        ``create=False`` takes the slot only, for a call whose row was already
+        recorded without one.
+        """
 
         connection = await self.database.connect()
         try:
@@ -2038,20 +2044,21 @@ class NebulaStore:
                         )
                     )
                 )
-            (
-                await connection.execute(
-                    insert(EntityRow).values(
-                        id=call.id,
-                        kind=call.entity_kind,
-                        engagement_id=call.engagement_id,
-                        revision=call.revision,
-                        payload=_dump_entity(call),
-                        **_entity_lookup_fields(call),
-                        created_at=call.created_at,
-                        updated_at=call.updated_at,
+            if create:
+                (
+                    await connection.execute(
+                        insert(EntityRow).values(
+                            id=call.id,
+                            kind=call.entity_kind,
+                            engagement_id=call.engagement_id,
+                            revision=call.revision,
+                            payload=_dump_entity(call),
+                            **_entity_lookup_fields(call),
+                            created_at=call.created_at,
+                            updated_at=call.updated_at,
+                        )
                     )
                 )
-            )
             (await connection.commit())
             return call
         except Exception as caught_error:

@@ -272,6 +272,7 @@ from .storage import (
     NebulaStore,
     NotFoundError,
     RevisionConflict,
+    RunBudgetExceededError,
     StoreTransaction,
     revise_latest,
 )
@@ -280,6 +281,7 @@ from .mcp import (
     MAX_MCP_MESSAGE_BYTES,
     McpGatewaySession,
     McpProbeService,
+    gateway_call_digest,
     mcp_tool_display_name,
     mcp_tool_runtime_name,
     resolve_mcp_profiles,
@@ -1791,6 +1793,14 @@ class ExternalHarnessSession(NebulaModel):
     internal_session_id: str | None = Field(default=None, max_length=200)
 
 
+_OPEN_TOOL_CALL_STATUSES = frozenset(
+    {
+        ToolCallStatus.PROPOSED,
+        ToolCallStatus.WAITING_APPROVAL,
+        ToolCallStatus.APPROVED,
+        ToolCallStatus.RUNNING,
+    }
+)
 _SETTLED_TOOL_CALL_STATUSES = frozenset(
     {
         ToolCallStatus.COMPLETE,
@@ -2275,6 +2285,39 @@ def _bounded(value: Any, *, limit: int) -> Any:
     if value is None or isinstance(value, (bool, int, float)):
         return value
     return _bounded(str(value), limit=limit)
+
+
+def _vendor_event_item_id(event: HarnessEvent) -> str:
+    return str(
+        event.item_id
+        or event.payload.get("id")
+        or event.payload.get("tool_use_id")
+        or ""
+    )
+
+
+def _vendor_event_arguments(event: HarnessEvent) -> dict[str, Any]:
+    """The bounded, redacted arguments a vendor's tool event carries, if any."""
+
+    raw = event.payload.get("arguments")
+    if raw is None:
+        raw = event.payload.get("input")
+    if raw is None:
+        return {}
+    return _bounded(
+        raw if isinstance(raw, dict) else {"value": raw},
+        limit=MAX_TOOL_ARGUMENT_TEXT,
+    )
+
+
+def _settle_vendor_call(latest: ToolCall, settled: dict[str, Any]) -> dict[str, Any]:
+    """Record a vendor's result; a denied call stays denied."""
+
+    if latest.status != ToolCallStatus.DENIED:
+        return settled
+    return {
+        key: value for key, value in settled.items() if key not in {"status", "error"}
+    }
 
 
 def _codex_app_server_version(user_agent: Any) -> Version | None:
@@ -10331,6 +10374,38 @@ class _TurnActivityState:
             self.goal = event.goal
 
 
+def harness_mission_request(prior: AgentRun) -> dict[str, Any]:
+    """What a harness Mission was asked to do, as ``start_mission`` arguments.
+
+    A retry from the Missions page, a retry of a turn and the next occurrence
+    of a series all repeat this same request.
+    """
+
+    from .browser_automation import BrowserAutonomyRequestModel
+
+    options = prior.runtime_snapshot.get("runtime_options")
+    options = options if isinstance(options, dict) else {}
+    stages = prior.metadata.get("stages")
+    autonomy = prior.metadata.get("browser_autonomy")
+    return {
+        "engagement_id": prior.engagement_id,
+        "name": str(prior.metadata.get("name") or prior.objective),
+        "objective": prior.objective,
+        "profile_id": prior.harness_profile_id or "",
+        "model": prior.supervisor_model,
+        "budget": prior.budget,
+        "reasoning_effort": options.get("reasoning_effort"),
+        "service_tier": options.get("service_tier"),
+        "stages": stages if isinstance(stages, list) else [],
+        "mcp_server_ids": list(prior.runtime_snapshot.get("mcp_server_ids") or []),
+        "browser_autonomy": (
+            BrowserAutonomyRequestModel.model_validate(autonomy)
+            if isinstance(autonomy, dict)
+            else None
+        ),
+    }
+
+
 class HarnessRuntimeService:
     """Own live harness connections and independent parallel sessions."""
 
@@ -10412,6 +10487,11 @@ class HarnessRuntimeService:
         self._gateway_core_components: dict[str, RuntimeToolComponents | None] = {}
         self._connection_core_bindings: dict[str, str] = {}
         self._gateway_execution_gates: dict[str, asyncio.Semaphore] = {}
+        # Per turn: the vendor's event and its permission request for one tool
+        # call arrive together, and must find or create one ledger row.
+        self._vendor_call_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
+            weakref.WeakValueDictionary()
+        )
         self._gateway_target_gates: dict[tuple[str, str, str], asyncio.Semaphore] = {}
         self._broker_approval_ids: set[str] = set()
         self._locks: dict[str, asyncio.Lock] = {}
@@ -13172,6 +13252,7 @@ class HarnessRuntimeService:
         include_knowledge: bool = True,
         allow_cloud_knowledge: bool = False,
         max_artifact_queries: int | None = None,
+        max_tool_calls: int | None = None,
         harness_mode: str | None = None,
         planning_enabled: bool | None = None,
         harness_skill: HarnessSkillInvocation | None = None,
@@ -14170,6 +14251,7 @@ class HarnessRuntimeService:
                 or control_assistant
             ),
             max_artifact_queries=max_artifact_queries,
+            max_tool_calls=max_tool_calls,
             request_snapshot={
                 "standing_instructions_sha256": standing_instructions["sha256"],
                 "project_instructions": (
@@ -17329,39 +17411,17 @@ class HarnessRuntimeService:
         )
 
     async def _schedule_harness_recurrence(self, prior: AgentRun) -> None:
-        from .browser_automation import BrowserAutonomyRequestModel
-
         interval = prior.metadata.get("repeat_interval_seconds")
         if not isinstance(interval, int) or interval < 3_600:
             return
-        options = prior.runtime_snapshot.get("runtime_options")
-        options = options if isinstance(options, dict) else {}
         await self.start_mission(
-            engagement_id=prior.engagement_id,
-            name=str(prior.metadata.get("name") or prior.objective),
-            objective=prior.objective,
-            profile_id=prior.harness_profile_id or "",
-            model=prior.supervisor_model,
-            budget=prior.budget,
-            reasoning_effort=options.get("reasoning_effort"),
-            service_tier=options.get("service_tier"),
-            stages=prior.metadata.get("stages")
-            if isinstance(prior.metadata.get("stages"), list)
-            else [],
+            **harness_mission_request(prior),
             scheduled_for=utc_now() + timedelta(seconds=interval),
             repeat_interval_seconds=interval,
             recurrence_of_run_id=prior.id,
             series_id=str(prior.metadata.get("series_id") or prior.id),
-            mcp_server_ids=list(prior.runtime_snapshot.get("mcp_server_ids") or []),
             actor_id="system",
             allow_remote_mcp=prior.runtime_snapshot.get("remote_mcp_confirmed") is True,
-            browser_autonomy=(
-                BrowserAutonomyRequestModel.model_validate(
-                    prior.metadata["browser_autonomy"]
-                )
-                if isinstance(prior.metadata.get("browser_autonomy"), dict)
-                else None
-            ),
         )
 
     async def _begin_browser_control(self, run: AgentRun) -> bool:
@@ -17737,20 +17797,18 @@ class HarnessRuntimeService:
             return replacement
 
         original_run = await self.store.get(AgentRun, original.run_id or "")
+        request = harness_mission_request(original_run)
+        if session.status != HarnessSessionStatus.CLOSED:
+            # The open session keeps the options and servers it was frozen with.
+            request.update(
+                harness_session_id=session.id,
+                mcp_server_ids=None,
+                reasoning_effort=None,
+                service_tier=None,
+            )
         replacement_run = await self.start_mission(
-            engagement_id=original.engagement_id,
-            objective=original_run.objective,
-            profile_id=profile.id,
-            model=session.model,
-            budget=original_run.budget,
-            harness_session_id=(
-                session.id if session.status != HarnessSessionStatus.CLOSED else None
-            ),
-            mcp_server_ids=(
-                None
-                if session.status != HarnessSessionStatus.CLOSED
-                else session.mcp_server_ids
-            ),
+            **{**request, "profile_id": profile.id, "model": session.model},
+            retry_of_run_id=original_run.id,
             actor_id=actor_id,
             allow_remote_mcp=bool(
                 original_run.runtime_snapshot.get("remote_mcp_confirmed", False)
@@ -20079,9 +20137,7 @@ class HarnessRuntimeService:
                 arguments=arguments,
                 workspace=components.workspace,
                 idempotency_key=f"browser:{turn.id}:"
-                + hashlib.sha256(
-                    json.dumps(arguments, sort_keys=True).encode()
-                ).hexdigest(),
+                + gateway_call_digest(name, arguments),
                 requested_by="harness-gateway",
                 runtime_session_kind="harness",
                 runtime_session_id=session.id,
@@ -21138,14 +21194,9 @@ class HarnessRuntimeService:
             raise HarnessConfigurationError(
                 "gateway OCI tool is absent from the frozen session snapshot"
             )
-        idempotency_digest = hashlib.sha256(
-            json.dumps(
-                [gateway_name, arguments],
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-            ).encode("utf-8")
-        ).hexdigest()
+        # One key per gateway request: its approval continuation below reuses
+        # this invocation, and a redelivery finds the original call.
+        idempotency_digest = gateway_call_digest(gateway_name, arguments)
         invocation = ToolInvocation(
             id=str(uuid4()),
             engagement_id=turn.engagement_id,
@@ -22794,7 +22845,27 @@ class HarnessRuntimeService:
                 "policy_rule": denial_rule if policy == McpApprovalMode.DENY else None,
             },
         )
-        call = await self.store.reserve_tool_call(call)
+        try:
+            async with self._vendor_call_lock(turn.id):
+                recorded = await self._recorded_vendor_call(turn, call)
+                if recorded is None:
+                    call = await self.store.reserve_tool_call(call)
+                else:
+                    call = await self._adopt_vendor_call(recorded, call)
+        except RunBudgetExceededError as exc:
+            # diagnostic-expected: refuse this call only. The turn goes on and
+            # answers from what it has instead of failing on its last request.
+            refused: asyncio.Future[HarnessPermissionDecision] = (
+                asyncio.get_running_loop().create_future()
+            )
+            refused.set_result(
+                HarnessPermissionDecision(
+                    allowed=False,
+                    reason=f"{exc}. Answer from the results you have.",
+                    rule="tool_call_limit",
+                )
+            )
+            return PermissionTicket(None, None, refused)
         call = await self._attach_gateway_tool_call(turn, call.id)
         future: asyncio.Future[HarnessPermissionDecision] = (
             asyncio.get_running_loop().create_future()
@@ -22855,7 +22926,15 @@ class HarnessRuntimeService:
             policy_rationale=rationale,
             requested_by="harness",
         )
-        async with self.store.transaction() as transaction:
+        from .butler_oversight import _entity_in_transaction
+
+        async with self.store.transaction(immediate=True) as transaction:
+            # The vendor's own events update this row meanwhile.
+            latest = await _entity_in_transaction(transaction, ToolCall, call.id)
+            if latest is None or latest.status in _SETTLED_TOOL_CALL_STATUSES:
+                raise HarnessStateError(
+                    "the tool call ended before its approval was requested"
+                )
             (await transaction.add(approval))
             (
                 await transaction.update(
@@ -22865,7 +22944,7 @@ class HarnessRuntimeService:
                         "status": ToolCallStatus.WAITING_APPROVAL,
                         "approval_id": approval.id,
                     },
-                    expected_revision=call.revision,
+                    expected_revision=latest.revision,
                 )
             )
         self._approval_futures[approval.id] = future
@@ -23362,6 +23441,145 @@ class HarnessRuntimeService:
             statuses=wanted,
         )
 
+    def _vendor_call_lock(self, turn_id: str) -> asyncio.Lock:
+        lock = self._vendor_call_locks.get(turn_id)
+        if lock is None:
+            lock = self._vendor_call_locks[turn_id] = asyncio.Lock()
+        return lock
+
+    async def _recorded_vendor_call(
+        self, turn: HarnessTurn, proposed: ToolCall
+    ) -> ToolCall | None:
+        """The open row the vendor's events made for a call it now asks about.
+
+        A row that already carries a permission request keeps it: a vendor may
+        ask more than once for one item, and each request has its own decision.
+        """
+
+        item_id = proposed.metadata.get("vendor_item_id")
+        if not item_id:
+            return None
+        return next(
+            (
+                call
+                for call in reversed(
+                    await self._turn_tool_calls(
+                        turn, statuses=(ToolCallStatus.RUNNING,)
+                    )
+                )
+                if call.metadata.get("vendor_item_id") == item_id
+                and call.mcp_server_id == proposed.mcp_server_id
+                and not call.metadata.get("vendor_request_id")
+            ),
+            None,
+        )
+
+    async def _adopt_vendor_call(
+        self, recorded: ToolCall, proposed: ToolCall
+    ) -> ToolCall:
+        """Make the recorded row the one its permission request decides.
+
+        The row keeps the tool name and arguments the vendor announced; the
+        approval holds the exact request.
+        """
+
+        # The request takes a budget slot, as it does with a row of its own.
+        await self.store.reserve_tool_call(proposed, create=False)
+        return await revise_latest(
+            self.store,
+            ToolCall,
+            recorded.id,
+            lambda latest: {
+                "risk_class": proposed.risk_class,
+                "arguments": latest.arguments or proposed.arguments,
+                "idempotency_key": proposed.idempotency_key,
+                "metadata": {**latest.metadata, **proposed.metadata},
+            },
+        )
+
+    async def _vendor_event_call(
+        self,
+        turn: HarnessTurn,
+        item_id: str,
+        *,
+        same_owner: Callable[[ToolCall], bool],
+        same_name: Callable[[ToolCall], bool],
+        name_statuses: frozenset[ToolCallStatus],
+    ) -> ToolCall | None:
+        """Find the ledger row a vendor's tool event belongs to.
+
+        Calls of one tool can run in parallel, so the vendor's item id decides.
+        Only a row recorded without an id is matched by its tool name. A denied
+        or cancelled row is found by id alone, so a late event for it does not
+        open a second row.
+        """
+
+        calls = [
+            call
+            for call in await self._turn_tool_calls(
+                turn,
+                statuses=(
+                    *_OPEN_TOOL_CALL_STATUSES,
+                    ToolCallStatus.DENIED,
+                    ToolCallStatus.CANCELLED,
+                ),
+            )
+            if same_owner(call)
+        ]
+        calls.reverse()
+        if item_id:
+            matches = [
+                call for call in calls if call.metadata.get("vendor_item_id") == item_id
+            ]
+            if matches:
+                return next(
+                    (
+                        call
+                        for call in matches
+                        if call.status in _OPEN_TOOL_CALL_STATUSES
+                    ),
+                    matches[0],
+                )
+        return next(
+            (
+                call
+                for call in calls
+                if not call.metadata.get("vendor_item_id")
+                and call.status in name_statuses
+                and same_name(call)
+            ),
+            None,
+        )
+
+    async def _continue_vendor_call(
+        self, call: ToolCall, event: HarnessEvent, item_id: str
+    ) -> ToolCall:
+        """Save what a later event adds to a call's row.
+
+        The permission handler writes the same row concurrently, so this is
+        planned on the newest revision, and starts the row only while it may
+        still start.
+        """
+
+        arguments = _vendor_event_arguments(event)
+
+        def plan(latest: ToolCall) -> dict[str, Any] | None:
+            changes: dict[str, Any] = {}
+            if event.type == "tool_started" and latest.status in {
+                ToolCallStatus.PROPOSED,
+                ToolCallStatus.APPROVED,
+            }:
+                changes["status"] = ToolCallStatus.RUNNING
+                changes["started_at"] = latest.started_at or utc_now()
+            if item_id and not latest.metadata.get("vendor_item_id"):
+                changes["metadata"] = {**latest.metadata, "vendor_item_id": item_id}
+            if arguments and not latest.arguments:
+                # Claude announces a call before its arguments have streamed.
+                changes["arguments"] = arguments
+            return changes or None
+
+        return await revise_latest(self.store, ToolCall, call.id, plan)
+
     async def _record_tool_event(
         self, turn: HarnessTurn, session: HarnessSession, event: HarnessEvent
     ) -> HarnessEvent:
@@ -23419,62 +23637,44 @@ class HarnessRuntimeService:
         )
         if server is None:
             return event
-        existing = [
-            call
-            for call in (
-                await self._turn_tool_calls(
-                    turn,
-                    statuses=(
-                        ToolCallStatus.PROPOSED,
-                        ToolCallStatus.WAITING_APPROVAL,
-                        ToolCallStatus.APPROVED,
-                        ToolCallStatus.RUNNING,
-                        ToolCallStatus.CANCELLED,
-                    ),
+        item_id = _vendor_event_item_id(event)
+        async with self._vendor_call_lock(turn.id):
+            call = await self._vendor_event_call(
+                turn,
+                item_id,
+                same_owner=lambda item: item.mcp_server_id == server.id,
+                same_name=lambda item: item.mcp_tool_name == event.tool_name,
+                name_statuses=_OPEN_TOOL_CALL_STATUSES | {ToolCallStatus.CANCELLED},
+            )
+            if call is None:
+                call = await self.store.create(
+                    ToolCall(
+                        id=str(uuid4()),
+                        engagement_id=turn.engagement_id,
+                        run_id=turn.chat_turn_id or turn.run_id or turn.id,
+                        origin=(
+                            ToolCallOrigin.CHAT
+                            if turn.origin == HarnessTurnOrigin.CHAT
+                            else ToolCallOrigin.MISSION
+                        ),
+                        chat_session_id=turn.chat_session_id,
+                        chat_turn_id=turn.chat_turn_id,
+                        tool_name=f"mcp:{server.id}:{event.tool_name}",
+                        mcp_server_id=server.id,
+                        mcp_tool_name=event.tool_name,
+                        vendor_tool_name=f"{event.server_id}:{event.tool_name}",
+                        status=ToolCallStatus.RUNNING,
+                        risk_class=RiskClass.NETWORK_ACTION,
+                        arguments=_vendor_event_arguments(event),
+                        started_at=utc_now(),
+                        metadata={
+                            "harness_turn_id": turn.id,
+                            "vendor_item_id": item_id or None,
+                        },
+                    )
                 )
-            )
-            if call.mcp_server_id == server.id and call.mcp_tool_name == event.tool_name
-        ]
-        call: ToolCall | None = existing[-1] if existing else None
-        if call is None:
-            call = await self.store.create(
-                ToolCall(
-                    id=str(uuid4()),
-                    engagement_id=turn.engagement_id,
-                    run_id=turn.chat_turn_id or turn.run_id or turn.id,
-                    origin=(
-                        ToolCallOrigin.CHAT
-                        if turn.origin == HarnessTurnOrigin.CHAT
-                        else ToolCallOrigin.MISSION
-                    ),
-                    chat_session_id=turn.chat_session_id,
-                    chat_turn_id=turn.chat_turn_id,
-                    tool_name=f"mcp:{server.id}:{event.tool_name}",
-                    mcp_server_id=server.id,
-                    mcp_tool_name=event.tool_name,
-                    vendor_tool_name=f"{event.server_id}:{event.tool_name}",
-                    status=ToolCallStatus.RUNNING,
-                    risk_class=RiskClass.NETWORK_ACTION,
-                    arguments=_bounded(
-                        event.payload.get("arguments", {}), limit=MAX_TOOL_ARGUMENT_TEXT
-                    ),
-                    started_at=utc_now(),
-                    metadata={"harness_turn_id": turn.id},
-                )
-            )
-        elif event.type == "tool_started" and call.status == ToolCallStatus.APPROVED:
-            # The permission handler writes the same row concurrently: plan
-            # the start on the newest revision, never on the listed one.
-            call = await revise_latest(
-                self.store,
-                ToolCall,
-                call.id,
-                lambda latest: (
-                    {"status": ToolCallStatus.RUNNING, "started_at": utc_now()}
-                    if latest.status == ToolCallStatus.APPROVED
-                    else None
-                ),
-            )
+            else:
+                call = await self._continue_vendor_call(call, event, item_id)
         if event.type == "tool_completed":
             failed = bool(event.payload.get("error"))
             settled = {
@@ -23488,7 +23688,10 @@ class HarnessRuntimeService:
                 "completed_at": utc_now(),
             }
             call = await revise_latest(
-                self.store, ToolCall, call.id, lambda _latest: settled
+                self.store,
+                ToolCall,
+                call.id,
+                lambda latest: _settle_vendor_call(latest, settled),
             )
         return event.model_copy(
             update={"tool_call_id": call.id, "server_id": server.id}
@@ -23498,108 +23701,49 @@ class HarnessRuntimeService:
         self, turn: HarnessTurn, event: HarnessEvent
     ) -> HarnessEvent:
         vendor = event.server_id or "vendor"
-        item_id = str(
-            event.item_id
-            or event.payload.get("id")
-            or event.payload.get("tool_use_id")
-            or ""
-        )
-        pending = [
-            call
-            for call in (
-                await self._turn_tool_calls(
-                    turn,
-                    statuses=(
-                        ToolCallStatus.PROPOSED,
-                        ToolCallStatus.WAITING_APPROVAL,
-                        ToolCallStatus.APPROVED,
-                        ToolCallStatus.RUNNING,
-                    ),
-                )
-            )
-            if call.mcp_server_id is None
-        ]
-        call = next(
-            (
-                item
-                for item in reversed(pending)
-                if item_id and item.metadata.get("vendor_item_id") == item_id
-            ),
-            None,
-        )
-        if call is None:
-            call = next(
-                (
-                    item
-                    for item in reversed(pending)
-                    if item.vendor_tool_name
+        item_id = _vendor_event_item_id(event)
+        async with self._vendor_call_lock(turn.id):
+            call = await self._vendor_event_call(
+                turn,
+                item_id,
+                same_owner=lambda item: item.mcp_server_id is None,
+                same_name=lambda item: (
+                    item.vendor_tool_name
                     in {event.tool_name, f"{vendor}:{event.tool_name}"}
                 ),
-                None,
+                name_statuses=_OPEN_TOOL_CALL_STATUSES,
             )
-        if call is None:
-            raw_arguments = event.payload.get("arguments")
-            if raw_arguments is None:
-                raw_arguments = event.payload.get("input")
-            arguments = (
-                raw_arguments
-                if isinstance(raw_arguments, dict)
-                else {"value": raw_arguments}
-                if raw_arguments is not None
-                else {}
-            )
-            call = await self.store.create(
-                ToolCall(
-                    id=str(uuid4()),
-                    engagement_id=turn.engagement_id,
-                    run_id=turn.chat_turn_id or turn.run_id or turn.id,
-                    origin=(
-                        ToolCallOrigin.CHAT
-                        if turn.origin == HarnessTurnOrigin.CHAT
-                        else ToolCallOrigin.MISSION
-                    ),
-                    chat_session_id=turn.chat_session_id,
-                    chat_turn_id=turn.chat_turn_id,
-                    tool_name=f"vendor:{vendor}:{event.tool_name or 'unknown'}",
-                    vendor_tool_name=f"{vendor}:{event.tool_name or 'unknown'}",
-                    status=ToolCallStatus.RUNNING,
-                    risk_class=_native_tool_risk(event.tool_name or ""),
-                    arguments=_bounded(arguments, limit=MAX_TOOL_ARGUMENT_TEXT),
-                    started_at=utc_now(),
-                    metadata={
-                        "harness_turn_id": turn.id,
-                        "vendor_item_id": item_id or None,
-                        "budget_class": "execution",
-                    },
+            created = call is None
+            if call is None:
+                call = await self.store.create(
+                    ToolCall(
+                        id=str(uuid4()),
+                        engagement_id=turn.engagement_id,
+                        run_id=turn.chat_turn_id or turn.run_id or turn.id,
+                        origin=(
+                            ToolCallOrigin.CHAT
+                            if turn.origin == HarnessTurnOrigin.CHAT
+                            else ToolCallOrigin.MISSION
+                        ),
+                        chat_session_id=turn.chat_session_id,
+                        chat_turn_id=turn.chat_turn_id,
+                        tool_name=f"vendor:{vendor}:{event.tool_name or 'unknown'}",
+                        vendor_tool_name=f"{vendor}:{event.tool_name or 'unknown'}",
+                        status=ToolCallStatus.RUNNING,
+                        risk_class=_native_tool_risk(event.tool_name or ""),
+                        arguments=_vendor_event_arguments(event),
+                        started_at=utc_now(),
+                        metadata={
+                            "harness_turn_id": turn.id,
+                            "vendor_item_id": item_id or None,
+                            "budget_class": "execution",
+                        },
+                    )
                 )
-            )
+            else:
+                call = await self._continue_vendor_call(call, event, item_id)
+        if created:
             call = await self._attach_gateway_tool_call(turn, call.id)
-        elif event.type == "tool_started" and call.status in {
-            ToolCallStatus.PROPOSED,
-            ToolCallStatus.APPROVED,
-        }:
-            # The permission handler reserves this row and then settles it
-            # (approved or denied) while the vendor's tool_use events are
-            # recorded here. Plan the start on the newest revision, and only
-            # while the row may still start, instead of writing over the
-            # revision listed above.
-            def start(latest: ToolCall) -> dict[str, Any] | None:
-                if latest.status not in {
-                    ToolCallStatus.PROPOSED,
-                    ToolCallStatus.APPROVED,
-                }:
-                    return None
-                return {
-                    "status": ToolCallStatus.RUNNING,
-                    "started_at": latest.started_at or utc_now(),
-                    "metadata": {
-                        **latest.metadata,
-                        "vendor_item_id": item_id
-                        or latest.metadata.get("vendor_item_id"),
-                    },
-                }
-
-            call = await revise_latest(self.store, ToolCall, call.id, start)
         if event.type == "tool_completed":
             raw_error = event.payload.get("error")
             status = str(event.payload.get("status") or "").lower()
@@ -23659,7 +23803,10 @@ class HarnessRuntimeService:
             # Saving the artifact awaits; plan on the revision current now.
             (
                 await revise_latest(
-                    self.store, ToolCall, call.id, lambda _latest: settled
+                    self.store,
+                    ToolCall,
+                    call.id,
+                    lambda latest: _settle_vendor_call(latest, settled),
                 )
             )
             if artifact_id:

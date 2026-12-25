@@ -537,6 +537,7 @@ from .harnesses import (
     HarnessSessionActivity,
     HarnessSkillInvocation,
     HarnessSkillSummary,
+    harness_mission_request,
     HarnessStateError,
     HarnessUnavailableError,
     harness_catalog,
@@ -8299,7 +8300,10 @@ def create_execution_kernel(
             return updated
         if (
             approval_run is not None
-            and approval_run.status == RunStatus.WAITING_APPROVAL
+            # Read again: the Mission may have paused on this approval while
+            # the decision was being saved.
+            and (await store.get(AgentRun, approval_run.id)).status
+            == RunStatus.WAITING_APPROVAL
         ):
             if request.decision == "stop":
                 await missions.stop_mission(
@@ -8308,7 +8312,7 @@ def create_execution_kernel(
                     actor_id=operator_id,
                 )
             else:
-                await missions.resume_after_approval(updated, actor_id=operator_id)
+                await missions.deliver_decision(updated, actor_id=operator_id)
         return updated
 
     @app.post(
@@ -10421,29 +10425,11 @@ def create_execution_kernel(
                 retry_of_run_id=prior.id,
             )
         if prior.backend == RunBackend.HARNESS:
-            options = prior.runtime_snapshot.get("runtime_options")
-            options = options if isinstance(options, dict) else {}
             created = await harness_runtime.start_mission(
-                engagement_id=prior.engagement_id,
-                name=name,
-                objective=prior.objective,
-                profile_id=prior.harness_profile_id or "",
-                model=prior.supervisor_model,
-                budget=prior.budget,
-                reasoning_effort=options.get("reasoning_effort"),
-                service_tier=options.get("service_tier"),
-                stages=stages,
+                **harness_mission_request(prior),
                 retry_of_run_id=prior.id,
-                mcp_server_ids=list(prior.runtime_snapshot.get("mcp_server_ids") or []),
                 actor_id=operator_id,
                 allow_remote_mcp=request.allow_cloud_tool_results,
-                browser_autonomy=(
-                    BrowserAutonomyRequestModel.model_validate(
-                        prior.metadata["browser_autonomy"]
-                    )
-                    if isinstance(prior.metadata.get("browser_autonomy"), dict)
-                    else None
-                ),
             )
         else:
             created = await missions.start_mission(
@@ -11489,6 +11475,7 @@ def create_execution_kernel(
                 include_knowledge=request.include_knowledge,
                 allow_cloud_knowledge=request.allow_cloud_knowledge,
                 max_artifact_queries=request.max_artifact_queries,
+                max_tool_calls=request.max_tool_calls,
                 harness_mode=request.harness_mode,
                 planning_enabled=request.planning_enabled,
                 harness_reasoning_effort=request.harness_reasoning_effort,
