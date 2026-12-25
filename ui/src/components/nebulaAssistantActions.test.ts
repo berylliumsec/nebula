@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ChatStreamEvent, HarnessProfile } from "../api/types";
-import { assistantTurnOptions, assistantWorkReceipt, headlessSessionChange, isSettingNavigationRequest, isThemeChangeCommand, projectModeChange, projectScopeChange, settingClientAction, settingToOpen, themeChange } from "./nebulaAssistantActions";
+import { assistantTurnOptions, assistantWorkReceipt, headlessSessionChange, isSettingNavigationRequest, isThemeChangeCommand, projectModeChange, projectScopeChange, settingClientAction, settingNavigationCandidates, settingToOpen, themeChange } from "./nebulaAssistantActions";
 
 describe("settings assistant actions", () => {
   it("refreshes the host CPU setting only after trusted selected-project readback", () => {
@@ -47,6 +47,12 @@ describe("settings assistant actions", () => {
   it("keeps model API-key questions distinct from private TypeSafe entry", () => {
     expect(settingToOpen("which setting holds API keys for models?")?.id).toBe("settings.providers");
     expect(settingToOpen("where can I enter the TypeSafe API key?")?.id).toBe("settings.typesafe");
+  });
+  it("matches a hyphenated setting keyword only when the prompt says the whole word", () => {
+    expect(settingNavigationCandidates("locate the place with everything I've built")).toEqual([]);
+    expect(settingToOpen("where is the app I built")).toBeUndefined();
+    expect(settingNavigationCandidates("where are the built-in tools")[0]?.id).toBe("settings.harnesses");
+    expect(settingNavigationCandidates("open the 5-hour limit")[0]?.id).toBe("settings.usage");
   });
   it("finds saved passwords for password and Mac dialog questions", () => {
     expect(settingToOpen("where do I enter a password for Mac dialogs?")?.id).toBe("settings.saved-credentials");
