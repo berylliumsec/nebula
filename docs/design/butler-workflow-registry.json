@@ -1438,6 +1438,8 @@
         "ui/src/state/WorkspaceContext.tsx::deleteProvider",
         "ui/src/state/WorkspaceContext.tsx::setProviderEnabled",
         "ui/src/state/WorkspaceContext.tsx::setProviderHold",
+        "ui/src/state/WorkspaceContext.tsx::getProvider",
+        "ui/src/pages/SettingsPage.tsx::getProvider",
         "ui/src/state/WorkspaceContext.tsx::listProviders",
         "ui/src/components/WorkbenchBrowser.tsx::listProviders"
       ],
@@ -6374,6 +6376,10 @@
       "count": 1
     },
     {
+      "key": "ui/src/pages/SettingsPage.tsx::getProvider",
+      "count": 1
+    },
+    {
       "key": "ui/src/pages/SettingsPage.tsx::getSkillCatalog",
       "count": 1
     },
@@ -6611,6 +6617,10 @@
     },
     {
       "key": "ui/src/state/WorkspaceContext.tsx::getProjectLifecycle",
+      "count": 1
+    },
+    {
+      "key": "ui/src/state/WorkspaceContext.tsx::getProvider",
       "count": 1
     },
     {

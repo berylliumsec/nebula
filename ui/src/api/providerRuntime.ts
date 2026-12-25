@@ -60,6 +60,21 @@ export function providerWithDiscoveredModels(
   };
 }
 
+/**
+ * Whether two reads of a provider carry the same operator settings, ignoring what
+ * Core itself records on the profile (model catalog, route limits, verifications).
+ * An edit may move to a newer revision only when this holds.
+ */
+export function sameProviderSettings(left: ProviderHealth, right: ProviderHealth): boolean {
+  const settings = (provider: ProviderHealth) => JSON.stringify([
+    provider.name, provider.endpoint, provider.credentialRef, provider.credentialEnv,
+    provider.openrouterManagementSecretRef, provider.modelAllowlist, provider.defaultModel,
+    provider.local, provider.permitsSensitiveData, provider.autoShareToolResults,
+    provider.retention, provider.residency, provider.options,
+  ]);
+  return settings(left) === settings(right);
+}
+
 /** Fold a provider list read into the cached providers, keeping discovered models. */
 export function providersWithDiscoveredModels(
   previous: readonly ProviderHealth[],

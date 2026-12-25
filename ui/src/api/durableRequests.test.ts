@@ -1,7 +1,7 @@
 import "fake-indexeddb/auto";
 import { beforeEach, describe, expect, it } from "vitest";
 import { createStore, del, get, set } from "idb-keyval";
-import { identityScope, MAX_PENDING_RECORD_BYTES, PendingRequestStore, requestIntent } from "./durableRequests";
+import { clearStoredPrivateText, identityScope, MAX_PENDING_RECORD_BYTES, PendingRequestStore, requestIntent } from "./durableRequests";
 
 const database = createStore("nebula-pending-requests", "requests");
 const key = "immutable-attempts/v1";
@@ -75,5 +75,16 @@ describe("bounded immutable pending requests", () => {
     expect(entry.replayable).toBe(false);
     await new PendingRequestStore(scope).prepare(entry);
     expect(JSON.stringify(await get(key, database))).not.toContain("private-value");
+  });
+
+  it("clears request text an older build stored for any Core, and keeps chat text and the recovery key", async () => {
+    const chat = await new PendingRequestStore(scope).prepare(await intent());
+    const old = {...chat, key: "old", path: "mcp-servers/import", fingerprint: "old", scope: "another-core:operator",
+      body: '{"config":{"env":{"GH":"synthetic-old-secret"}}}', summary: "synthetic-old-secret"};
+    await set(key, [chat, old], database);
+    await clearStoredPrivateText();
+    const stored = await get(key, database) as Array<Record<string, unknown>>;
+    expect(JSON.stringify(stored)).not.toContain("synthetic-old-secret");
+    expect(stored).toEqual([chat, expect.objectContaining({key: "old", fingerprint: "old", replayable: false})]);
   });
 });

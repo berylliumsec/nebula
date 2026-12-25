@@ -155,7 +155,8 @@ export function FindingsPage() {
   const [reportActionSaving, setFindingActionSaving] = useState(false);
   const findingActionSaving = reportActionSaving || edit.saving;
   const [findingActionError, setFindingActionError] = useState<string>();
-  const [reportId, setReportId] = useState("");
+  // Undefined until a report is preselected; empty when the selected one is no longer a draft.
+  const [reportId, setReportId] = useState<string>();
   const visibleFindings = useMemo(() => {
     const needle = query.trim().toLowerCase();
     return findings.filter((finding) => {
@@ -181,8 +182,16 @@ export function FindingsPage() {
   const findingEditError = validatedEdit.error ?? edit.error ?? findingActionError;
 
   useEffect(() => {
-    setReportId(reports.find((report) => report.status !== "final")?.id ?? "");
+    setReportId(undefined);
     setFindingActionError(undefined);
+  }, [selected?.id]);
+
+  // A refreshed list never moves the selection to another report: Add would then
+  // put the finding in a report the operator did not choose.
+  useEffect(() => {
+    const drafts = reports.filter((report) => report.status !== "final");
+    setReportId((current) => current === undefined ? drafts[0]?.id
+      : drafts.some((report) => report.id === current) ? current : "");
   }, [reports, selected?.id]);
 
   const openCandidate = () => {
@@ -401,7 +410,7 @@ export function FindingsPage() {
           {findingEditError && <DiagnosticErrorNotice error={findingEditError} fallback="The finding could not be updated." compact />}
           <footer className="finding-edit-footer"><span aria-live="polite">{findingActionSaving ? "Saving…" : findingDirty ? "Unsaved changes" : `Saved · revision ${selected.revision}`}</span><button className="button primary" type="submit" disabled={findingActionSaving || !findingDirty || !validatedEdit.value}>{findingActionSaving ? <LoaderCircle className="spin" size={14} /> : <Save size={14} />} {findingActionSaving ? "Saving…" : "Save finding"}</button></footer>
         </form>
-        <section><h3><FilePlus2 size={14} /> Add to report</h3>{reports.some((report) => report.status !== "final") ? <div className="finding-report-action"><select aria-label="Report for finding" value={reportId} onChange={(event) => setReportId(event.target.value)}>{reports.filter((report) => report.status !== "final").map((report) => <option value={report.id} key={report.id}>{report.title}</option>)}</select><button className="button secondary" type="button" disabled={!reportId || findingActionSaving || reports.find((report) => report.id === reportId)?.findingIds.includes(selected.id)} onClick={() => void addFindingToReport()}>Add</button></div> : <p>Create a draft report to include this finding.</p>}</section>
+        <section><h3><FilePlus2 size={14} /> Add to report</h3>{reports.some((report) => report.status !== "final") ? <div className="finding-report-action"><select aria-label="Report for finding" value={reportId ?? ""} onChange={(event) => setReportId(event.target.value)}>{!reportId && <option value="" disabled>Choose a report</option>}{reports.filter((report) => report.status !== "final").map((report) => <option value={report.id} key={report.id}>{report.title}</option>)}</select><button className="button secondary" type="button" disabled={!reportId || findingActionSaving || reports.find((report) => report.id === reportId)?.findingIds.includes(selected.id)} onClick={() => void addFindingToReport()}>Add</button></div> : <p>Create a draft report to include this finding.</p>}</section>
       </aside>}
     </div>
   );

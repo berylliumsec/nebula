@@ -51,3 +51,37 @@ describe("candidate finding dialog", () => {
     expect(workspace.createFinding).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("adding a finding to a report", () => {
+  const finding = {id: "f1", engagementId: "project-1", title: "XSS", description: "", severity: "high", severityRationale: "", status: "candidate", assetIds: [], evidenceIds: [], cveIds: [], cweIds: [], affectedAssetCount: 0, evidenceCount: 0, revision: 1, updatedAt: "2026-07-12T10:00:00Z", createdAt: "2026-07-12T10:00:00Z"};
+  const report = (id: string, status = "draft") => ({id, title: `Report ${id}`, status, findingIds: [], revision: 1});
+  const tree = () => <MemoryRouter initialEntries={["/projects/project-1/findings"]}><DialogProvider><FindingsPage /></DialogProvider></MemoryRouter>;
+  const select = () => screen.getByRole("combobox", {name: "Report for finding"});
+  const open = async (...ids: string[]) => {
+    workspace.findings = [finding] as never[];
+    workspace.reports = ids.map((id) => report(id)) as never[];
+    const user = userEvent.setup();
+    const view = render(tree());
+    await user.click(screen.getByRole("button", {name: "Edit XSS"}));
+    return {user, refresh: (...reports: ReturnType<typeof report>[]) => { workspace.reports = reports as never[]; view.rerender(tree()); }};
+  };
+
+  it("keeps the selected report when the list refreshes, chosen or preselected", async () => {
+    const {user, refresh} = await open("r1", "r2");
+    refresh(report("r0"), report("r1"), report("r2"));
+    expect(select()).toHaveValue("r1");
+    await user.selectOptions(select(), "r2");
+    refresh(report("r0"), report("r1"), report("r2"));
+    expect(select()).toHaveValue("r2");
+  });
+
+  it("asks for a report again when the chosen one is final, instead of switching to another", async () => {
+    const {user, refresh} = await open("r1", "r2");
+    await user.selectOptions(select(), "r2");
+    refresh(report("r1"), report("r2", "final"));
+    refresh(report("r1"), report("r2", "final"));
+    expect(select()).toHaveValue("");
+    expect(select()).toHaveTextContent("Choose a report");
+    expect(screen.getByRole("button", {name: "Add"})).toBeDisabled();
+  });
+});

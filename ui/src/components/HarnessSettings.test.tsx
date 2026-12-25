@@ -13,7 +13,7 @@ const profile: HarnessProfile = {
   enabled: true, localOnly: true, permitsSensitiveData: false, autoShareToolResults: false, revision: 1,
   nativeCapabilities: {workspaceAccess: "none", shell: false, webSearch: false, webFetch: false, browser: false, computerUse: false, imageGeneration: false, skills: false, subagents: false},
 };
-const api = {listHarnesses: vi.fn(), listMcpServers: vi.fn(), createHarness: vi.fn(), updateHarness: vi.fn(), checkHarness: vi.fn(), testHarnessTurn: vi.fn(), importMcpServers: vi.fn(), mcpServerSchema: vi.fn(), updateMcpServer: vi.fn(), probeMcpServer: vi.fn(), deleteHarness: vi.fn(), deleteMcpServer: vi.fn()};
+const api = {listHarnesses: vi.fn(), listMcpServers: vi.fn(), createHarness: vi.fn(), updateHarness: vi.fn(), checkHarness: vi.fn(), testHarnessTurn: vi.fn(), importMcpServers: vi.fn(), createCredential: vi.fn(), mcpServerSchema: vi.fn(), updateMcpServer: vi.fn(), probeMcpServer: vi.fn(), deleteHarness: vi.fn(), deleteMcpServer: vi.fn()};
 const refreshHarnesses = vi.fn(() => api.listHarnesses());
 let selectedProjectId: string | undefined;
 vi.mock("../state/WorkspaceContext", () => ({useWorkspace: () => ({api, coreState: "online", engagement: selectedProjectId ? {id: selectedProjectId} : undefined, previewMode: false, refreshHarnesses})}));
@@ -463,5 +463,55 @@ describe("harness settings destructive actions", () => {
     expect(within(card).getByRole("heading", {name: profile.name})).toBeVisible();
     await user.click(within(card).getByRole("button", {name: "Retry delete"}));
     expect(await screen.findByRole("dialog", {name: "Delete this harness?"})).toBeVisible();
+  });
+});
+
+describe("MCP header credentials", () => {
+  const saved = {"X-Custom-Key": "vault:custom", "X-Tenant": "vault:tenant"};
+  const openEdit = async (headerSecretRefs: Record<string, string>) => {
+    vi.resetAllMocks();
+    const server = {...importedServer, name: "intel", transport: "streamable_http", command: undefined, arguments: [], url: "https://intel.example.test/mcp", authMode: "headers", headerSecretRefs} as McpServerProfile;
+    api.listHarnesses.mockResolvedValue([]);
+    api.listMcpServers.mockResolvedValue([server]);
+    api.updateMcpServer.mockResolvedValue(server);
+    api.createCredential.mockResolvedValue({reference: "vault:new"});
+    const user = userEvent.setup();
+    render(<MemoryRouter><DialogProvider><HarnessSettings /></DialogProvider></MemoryRouter>);
+    await user.click(await screen.findByRole("button", {name: "Edit intel"}));
+    const dialog = screen.getByRole("dialog", {name: "Edit MCP server"});
+    return {user, dialog, save: async () => {
+      await user.click(within(dialog).getByRole("button", {name: "Save MCP server"}));
+      await waitFor(() => expect(api.updateMcpServer).toHaveBeenCalledTimes(1));
+      return api.updateMcpServer.mock.calls[0][1] as Record<string, unknown>;
+    }};
+  };
+
+  it("keeps the saved header name when its credential is replaced", async () => {
+    const {user, dialog, save} = await openEdit({"X-Custom-Key": "vault:custom"});
+    await user.type(within(dialog).getByLabelText("Replacement credential"), "synthetic");
+    expect((await save()).header_secret_refs).toEqual({"X-Custom-Key": "vault:new"});
+  });
+
+  it("replaces only the named header of a server with several", async () => {
+    const {user, dialog, save} = await openEdit(saved);
+    expect(dialog).toHaveTextContent("Saved headers: X-Custom-Key, X-Tenant.");
+    const name = within(dialog).getByLabelText("Header name");
+    await user.clear(name);
+    await user.type(name, "X-Tenant");
+    await user.type(within(dialog).getByLabelText("Replacement credential"), "synthetic");
+    expect((await save()).header_secret_refs).toEqual({"X-Custom-Key": "vault:custom", "X-Tenant": "vault:new"});
+  });
+
+  it("renames a header without a new credential", async () => {
+    const {user, dialog, save} = await openEdit(saved);
+    const name = within(dialog).getByLabelText("Header name");
+    await user.clear(name);
+    await user.type(name, "X-Renamed");
+    expect((await save()).header_secret_refs).toEqual({"X-Renamed": "vault:custom", "X-Tenant": "vault:tenant"});
+  });
+
+  it("leaves saved headers alone when only another field changes", async () => {
+    const {save} = await openEdit(saved);
+    expect(await save()).not.toHaveProperty("header_secret_refs");
   });
 });

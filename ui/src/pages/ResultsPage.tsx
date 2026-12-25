@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { LoaderCircle, RefreshCw, Trash2 } from "lucide-react";
 import type { StructuredResultSummary } from "../api/types";
@@ -36,7 +36,11 @@ export function ResultsPage() {
   const [removeError, setRemoveError] = useState<string>();
 
   const live = searchParams.get("follow") !== "off";
-  const { items, loading, error, refresh } = useStructuredResults(api, engagement?.id, { live });
+  const { items: published, loading, error, refresh } = useStructuredResults(api, engagement?.id, { live });
+  // A deleted result leaves the list at once; until the next read, the list still
+  // holds it, and following would open it again.
+  const [deletedIds, setDeletedIds] = useState<readonly string[]>([]);
+  const items = useMemo(() => published.filter((item) => !deletedIds.includes(item.id)), [deletedIds, published]);
   const detail = useStructuredResult(api, engagement?.id, resourceId);
   const view = isDashboardView(searchParams.get("view")) ? (searchParams.get("view") as DashboardView) : "overview";
 
@@ -48,10 +52,13 @@ export function ResultsPage() {
     navigate(`${projectSurface(engagement.id, "results", items[0].id)}`, { replace: true });
   }, [engagement, followLatest, items, live, navigate, resourceId]);
 
+  /** Whether to watch is the operator's choice; moving between results keeps it. */
+  const watching = live ? "" : "?follow=off";
+
   const open = (item: StructuredResultSummary) => {
     if (!engagement) return;
     setFollowLatest(false);
-    navigate(projectSurface(engagement.id, "results", item.id));
+    navigate(`${projectSurface(engagement.id, "results", item.id)}${watching}`);
   };
 
   const changeView = (next: DashboardView) => {
@@ -72,7 +79,8 @@ export function ResultsPage() {
     setRemoveError(undefined);
     try {
       await api.deleteStructuredResult(engagement.id, item.id);
-      if (resourceId === item.id) navigate(projectSurface(engagement.id, "results"), { replace: true });
+      setDeletedIds((current) => [...current, item.id]);
+      if (resourceId === item.id) navigate(`${projectSurface(engagement.id, "results")}${watching}`, { replace: true });
       refresh();
     } catch (caught) {
       void logCaughtDiagnostic("interface.results_page.delete_failed", "A published result could not be deleted.", caught, "results_page");

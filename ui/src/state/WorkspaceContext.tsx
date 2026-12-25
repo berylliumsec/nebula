@@ -233,6 +233,8 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
   const [observations, setObservations] = useState<ObservationSummary[]>([]);
   const [reports, setReports] = useState<ReportSummary[]>([]);
   const [providers, setProviders] = useState<ProviderHealth[]>([]);
+  const providersRef = useRef(providers);
+  providersRef.current = providers;
   const [harnesses, setHarnesses] = useState<HarnessProfile[]>([]);
   const harnessRefreshGeneration = useRef(0);
   const [providerCatalog, setProviderCatalog] = useState<ProviderCatalogEntry[]>([]);
@@ -903,8 +905,22 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
       if (coreState !== "online" || !api) return;
       try {
         const result = await api.refreshProviderHealth(id);
-        setProviders((current) => current.map((provider) => provider.id === id
+        // The check can save a new model catalog, and its revision also covers any
+        // change made elsewhere. Read that profile rather than put its revision on
+        // the settings cached here, which would hide the other change from a save.
+        const cached = providersRef.current.find((provider) => provider.id === id);
+        const stored = cached && result.providerRevision !== undefined && result.providerRevision > cached.revision
+          ? await api.getProvider(id).catch((error) => {
+              // The check itself succeeded; the cached settings keep their own revision.
+              void logCaughtDiagnostic("interface.workspace_context.provider_profile_read_failed", "A provider's saved settings could not be read after its health check.", error, "workspace_context");
+              return undefined;
+            })
+          : undefined;
+        setProviders((current) => current.map((cachedProvider) => cachedProvider.id === id
           ? (() => {
+              const provider = stored && stored.revision > cachedProvider.revision
+                ? providerWithDiscoveredModels(cachedProvider, stored)
+                : cachedProvider;
               if (result.providerRevision !== undefined && result.providerRevision < provider.revision) return provider;
               const selectableModels = result.healthy
                 ? provider.modelAllowlist.length
@@ -913,9 +929,6 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
                 : provider.models;
               return {
                 ...provider,
-                // A health check reads the profile it started with, so a late response
-                // must never move the cached revision behind a newer mutation.
-                revision: Math.max(result.providerRevision ?? 0, provider.revision),
                 state: result.healthy ? "healthy" : "offline",
                 models: selectableModels,
                 // Core returns allowlisted models and unlisted discoveries separately.
@@ -936,7 +949,7 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
                   : result.detail ?? "Provider health check failed.",
               };
             })()
-          : provider));
+          : cachedProvider));
       } catch (error) {
         void logCaughtDiagnostic("interface.workspace_context.caught_failure_06", "A handled interface operation failed.", error, "workspace_context");
         setProviders((current) => current.map((provider) => provider.id === id

@@ -120,6 +120,11 @@ export class BrowserHost {
       try { networkURL(destination); }
       catch { event.preventDefault(); tab.error = "Only HTTP and HTTPS pages can open in Browser."; this.emit(); }
     });
+    // A new page navigation replaces whatever the last one reported, however it was
+    // started: address, Reload, Back, Forward or a link. A failure is reported after this.
+    contents.on("did-start-navigation", (details) => {
+      if (details.isMainFrame && tab.error) { tab.error = null; this.emit(); }
+    });
     contents.on("did-start-loading", () => { tab.loading = true; this.emit(); });
     contents.on("did-stop-loading", () => { tab.loading = false; this.emit(); });
     contents.on("page-title-updated", () => this.emit());
