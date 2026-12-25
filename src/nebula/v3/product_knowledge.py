@@ -16,28 +16,20 @@ from typing import cast
 import numpy as np
 
 
-_WORD = re.compile(r"[a-z0-9]{3,}")
-_STOP = {
-    "about",
-    "after",
-    "assistant",
-    "can",
-    "does",
-    "have",
-    "help",
-    "how",
-    "nebula",
-    "not",
-    "the",
-    "this",
-    "what",
-    "when",
-    "where",
-    "which",
-    "why",
-    "with",
-    "would",
-}
+# Two-character names such as F4 or v3 are topics; other short words are not.
+_WORD = re.compile(r"[a-z0-9]{3,}|\b[a-z][0-9]\b")
+# Question and function words say nothing about the topic, yet a rare one such
+# as "see" would otherwise outweigh the words that do.
+_STOP = frozenset(
+    """
+    about after all also and any are assistant because been before being but can
+    could did does doing each for from get gets getting had has have help her
+    here him his how into its just let may might more most much must nebula not
+    now off our out over own see should some such than that the their them then
+    there these they this those through too under until upon use using very want
+    was were what when where which while who whose why will with would you your
+    """.split()
+)
 _DENSE_LOCK = threading.Lock()
 
 
@@ -64,7 +56,7 @@ def _rows() -> tuple[dict[str, object], ...]:
     with closing(_connection()) as connection:
         connection.row_factory = sqlite3.Row
         metadata = dict(connection.execute("SELECT key, value FROM metadata"))
-        if metadata.get("schema") != "nebula.product-knowledge/v1":
+        if metadata.get("schema") != "nebula.product-knowledge/v2":
             raise RuntimeError("bundled product knowledge index is incompatible")
         return tuple(
             dict(row)
@@ -82,6 +74,56 @@ def packaged_product_passages() -> tuple[str, tuple[dict[str, object], ...]]:
             "source_digest"
         ]
     return digest, _rows()
+
+
+@lru_cache(maxsize=1)
+def _lexical_bytes() -> bytes:
+    """Word indexes over the packaged passages, derived once per process.
+
+    They come entirely from the passage text, so the package does not carry
+    them. Exact words and word stems are indexed separately: stems connect
+    "archive" to "archiving", exact words keep the closer wording ahead.
+    """
+
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.executescript("""
+            CREATE VIRTUAL TABLE words USING fts5(text, content='');
+            CREATE VIRTUAL TABLE stems USING fts5(
+                text, content='', tokenize='porter unicode61'
+            );
+        """)
+        passages = [(row["rowid"], row["text"]) for row in _rows()]
+        for table in ("words", "stems"):
+            connection.executemany(
+                f"INSERT INTO {table}(rowid, text) VALUES (?, ?)", passages
+            )
+        connection.commit()
+        return connection.serialize()
+
+
+def _lexical_ranks(query: str) -> dict[int, int]:
+    """Rank the best passages by row ID on exact and stemmed word matches."""
+
+    terms = list(
+        dict.fromkeys(
+            word for word in _WORD.findall(query.casefold()) if word not in _STOP
+        )
+    )[:12]
+    if not terms:
+        return {}
+    expression = " OR ".join(f'"{word}"' for word in terms)
+    scores: dict[int, float] = {}
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.deserialize(_lexical_bytes())
+        for table in ("words", "stems"):
+            for rowid, score in connection.execute(
+                f"SELECT rowid, bm25({table}) FROM {table} WHERE {table} MATCH ?",
+                (expression,),
+            ):
+                # bm25() is negative: lower is a better match.
+                scores[rowid] = scores.get(rowid, 0.0) + score
+    best = sorted(scores, key=lambda rowid: (scores[rowid], rowid))[:24]
+    return {rowid: rank for rank, rowid in enumerate(best)}
 
 
 @lru_cache(maxsize=1)
@@ -127,28 +169,11 @@ def search_product_knowledge(query: str, *, limit: int = 4) -> list[dict[str, ob
         return []
     query = query[:1_000]
     rows = _rows()
-    terms = list(
-        dict.fromkeys(
-            word for word in _WORD.findall(query.casefold()) if word not in _STOP
-        )
-    )[:12]
-    lexical: dict[str, int] = {}
-    if terms:
-        with closing(_connection()) as connection:
-            expression = " OR ".join(f'"{word}"' for word in terms)
-            for lexical_rank, (identifier,) in enumerate(
-                connection.execute(
-                    "SELECT p.id FROM passages_fts f JOIN passages p ON p.rowid=f.rowid "
-                    "WHERE passages_fts MATCH ? ORDER BY bm25(passages_fts) LIMIT 24",
-                    (expression,),
-                )
-            ):
-                lexical[identifier] = lexical_rank
+    lexical = _lexical_ranks(query)
     dense = _dense_query(query)
     candidates: list[tuple[float, dict[str, object]]] = []
     for row in rows:
-        identifier = str(row["id"])
-        rank = lexical.get(identifier)
+        rank = lexical.get(cast(int, row["rowid"]))
         # A named setting or exact product term should outrank a vaguely
         # similar historical paragraph. Dense similarity breaks close ties and
         # still finds useful passages when the wording differs.

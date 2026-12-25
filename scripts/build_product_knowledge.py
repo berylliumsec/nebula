@@ -27,14 +27,32 @@ OVERLAP_CHARS = 400
 
 
 def passage_chunks(body: str) -> list[tuple[int, str]]:
-    """Keep short sentences and nearby context intact in overlapping passages."""
+    """Keep short sentences and nearby context intact in overlapping passages.
+
+    A passage starts and ends between words, never inside one.
+    """
 
     chunks: list[tuple[int, str]] = []
-    for start in range(0, len(body), MAX_CHARS - OVERLAP_CHARS):
-        chunk = body[start : start + MAX_CHARS].strip()
+    for offset in range(0, len(body), MAX_CHARS - OVERLAP_CHARS):
+        start = offset
+        while start > 0 and offset - start < 80 and not body[start - 1].isspace():
+            start -= 1
+        limit = end = min(len(body), start + MAX_CHARS)
+        while end < len(body) and limit - end < 80 and not body[end].isspace():
+            end -= 1
+        chunk = body[start:end].strip()
         if chunk:
-            chunks.append((start, chunk))
+            chunks.append((offset, chunk))
     return chunks
+
+
+def unwrap(paragraph: str) -> str:
+    """Undo editor line wrapping so a button label or phrase is never split.
+
+    Lines that start a list item, table row or quote keep their own line.
+    """
+
+    return re.sub(r"\n(?!\s*(?:[-*+]\s|[|>]|\d+[.)]\s))\s*", " ", paragraph)
 
 
 def source_paths() -> list[Path]:
@@ -58,7 +76,15 @@ def source_paths() -> list[Path]:
 
 
 def source_digest(paths: list[Path]) -> str:
+    """Identify the documents and the rules that split them.
+
+    A changed splitter must rebuild an existing index and its Chroma mirror
+    just as a changed document does.
+    """
+
     digest = hashlib.sha256()
+    digest.update(Path(__file__).read_bytes())
+    digest.update(b"\0")
     for path in paths:
         digest.update(path.relative_to(ROOT).as_posix().encode())
         digest.update(b"\0")
@@ -111,11 +137,14 @@ def passages(paths: list[Path]) -> list[tuple[str, str, str, str]]:
         heading = path.stem.replace("-", " ")
         paragraphs: list[str] = []
         current = ""
+        fenced = False
 
         def flush() -> None:
             nonlocal current
             if current.strip():
-                paragraphs.append(current.strip())
+                paragraphs.append(
+                    current.strip() if fenced else unwrap(current.strip())
+                )
             current = ""
 
         def emit() -> None:
@@ -134,7 +163,17 @@ def passages(paths: list[Path]) -> list[tuple[str, str, str, str]]:
                 rows.append((identifier, source, heading, text))
 
         for line in path.read_text(encoding="utf-8").splitlines():
-            match = re.match(r"^#{1,3}\s+(.+)$", line)
+            if line.lstrip().startswith("```"):
+                # Code keeps its lines, and a shell comment is not a heading.
+                if fenced:
+                    current = f"{current}\n{line}"
+                    flush()
+                else:
+                    flush()
+                    current = line
+                fenced = not fenced
+                continue
+            match = None if fenced else re.match(r"^#{1,3}\s+(.+)$", line)
             if match:
                 flush()
                 emit()
@@ -167,12 +206,11 @@ def build() -> None:
                 id TEXT PRIMARY KEY, source_path TEXT NOT NULL,
                 heading TEXT NOT NULL, text TEXT NOT NULL, vector BLOB NOT NULL
             );
-            CREATE VIRTUAL TABLE passages_fts USING fts5(text, content='passages', content_rowid='rowid');
         """)
         connection.executemany(
             "INSERT INTO metadata VALUES (?, ?)",
             [
-                ("schema", "nebula.product-knowledge/v1"),
+                ("schema", "nebula.product-knowledge/v2"),
                 ("source_digest", source_digest(paths)),
                 ("embedding_model", MODEL),
                 ("passage_count", str(len(rows))),
@@ -181,13 +219,9 @@ def build() -> None:
         for (identifier, source, heading, text), vector in zip(
             rows, vectors, strict=True
         ):
-            cursor = connection.execute(
+            connection.execute(
                 "INSERT INTO passages VALUES (?, ?, ?, ?, ?)",
                 (identifier, source, heading, text, vector.tobytes()),
-            )
-            connection.execute(
-                "INSERT INTO passages_fts(rowid, text) VALUES (?, ?)",
-                (cursor.lastrowid, text),
             )
         connection.commit()
         connection.execute("VACUUM")
@@ -226,7 +260,7 @@ def verify() -> None:
         assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     finally:
         connection.close()
-    assert values["schema"] == "nebula.product-knowledge/v1"
+    assert values["schema"] == "nebula.product-knowledge/v2"
     assert values["source_digest"] == source_digest(source_paths())
     assert count == int(values["passage_count"])
     print(f"verified {count} passages, source {values['source_digest'][:12]}")
