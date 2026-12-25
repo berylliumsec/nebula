@@ -44,8 +44,8 @@ interface ActivityCenterProps {
 }
 
 export function ActivityCenter({ open, onClose, view, onViewChange }: ActivityCenterProps) {
-  const [busyId, setBusyId] = useState<string>();
-  const [decisionError, setDecisionError] = useState<string>();
+  const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(new Set());
+  const [decisionError, setDecisionError] = useState<{ id: string; message: string }>();
   const [editingId, setEditingId] = useState<string>();
   const [editedArguments, setEditedArguments] = useState("");
   const [selectedApprovalId, setSelectedApprovalId] = useState<string>();
@@ -55,17 +55,18 @@ export function ActivityCenter({ open, onClose, view, onViewChange }: ActivityCe
   const selectedApproval = approvals.find((approval) => approval.id === selectedApprovalId);
 
   const decide = async (id: string, request: ApprovalDecisionRequest) => {
-    setBusyId(id);
+    setBusyIds((current) => new Set(current).add(id));
     setDecisionError(undefined);
     try {
       await resolveApproval(id, request);
-      setEditingId(undefined);
-      setSelectedApprovalId(undefined);
+      // Another review may be open by now, with its own edit.
+      setEditingId((current) => current === id ? undefined : current);
+      setSelectedApprovalId((current) => current === id ? undefined : current);
     } catch (error) {
       void logCaughtDiagnostic("interface.activity_center.caught_failure_01", "A handled interface operation failed.", error, "activity_center");
-      setDecisionError(error instanceof Error ? error.message : "Could not record the approval decision.");
+      setDecisionError({ id, message: error instanceof Error ? error.message : "Could not record the approval decision." });
     } finally {
-      setBusyId(undefined);
+      setBusyIds((current) => { const next = new Set(current); next.delete(id); return next; });
     }
   };
 
@@ -75,11 +76,11 @@ export function ActivityCenter({ open, onClose, view, onViewChange }: ActivityCe
       parsed = JSON.parse(editedArguments);
     } catch (caughtError) {
       void logCaughtDiagnostic("interface.activity_center.caught_failure_02", "A handled interface operation failed.", caughtError, "activity_center");
-      setDecisionError("Edited arguments must be valid JSON.");
+      setDecisionError({ id, message: "Edited arguments must be valid JSON." });
       return;
     }
     if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") {
-      setDecisionError("Edited arguments must be one JSON object.");
+      setDecisionError({ id, message: "Edited arguments must be one JSON object." });
       return;
     }
     await decide(id, {
@@ -150,7 +151,7 @@ export function ActivityCenter({ open, onClose, view, onViewChange }: ActivityCe
           </ol>
         ) : (
           <div className="approval-list">
-            {decisionError && <DiagnosticErrorNotice error={decisionError} fallback="The approval decision could not be saved." compact />}
+            {decisionError && <DiagnosticErrorNotice error={decisionError.message} fallback="The approval decision could not be saved." compact />}
             {approvals.map((approval) => (
               <article className="approval-card" key={approval.id}>
                 <div className="approval-card-heading">
@@ -213,7 +214,7 @@ export function ActivityCenter({ open, onClose, view, onViewChange }: ActivityCe
         </header>
         <div className="approval-review-body">
           {engagement && <ResourceActionMenu resource={{ projectId: engagement.id, kind: "approval", id: selectedApproval.id }} />}
-          {decisionError && <DiagnosticErrorNotice error={decisionError} fallback="The approval decision could not be saved." compact />}
+          {decisionError?.id === selectedApproval.id && <DiagnosticErrorNotice error={decisionError.message} fallback="The approval decision could not be saved." compact />}
           <dl className="approval-review-facts">
             <div><dt>Agent</dt><dd>{selectedApproval.agentName}</dd></div>
             <div><dt>Target</dt><dd>{selectedApproval.target}</dd></div>
@@ -229,7 +230,7 @@ export function ActivityCenter({ open, onClose, view, onViewChange }: ActivityCe
                 <textarea id={`approval-arguments-${selectedApproval.id}`} rows={9} spellCheck={false} value={editedArguments} onChange={(event) => setEditedArguments(event.target.value)} />
                 <div className="approval-editor-actions">
                   <button className="button quiet" type="button" onClick={() => setEditingId(undefined)}>Cancel edit</button>
-                  <button className="button primary" type="button" disabled={busyId === selectedApproval.id || previewMode} onClick={() => void approveEdited(selectedApproval.id)}>Approve edited</button>
+                  <button className="button primary" type="button" disabled={busyIds.has(selectedApproval.id) || previewMode} onClick={() => void approveEdited(selectedApproval.id)}>Approve edited</button>
                 </div>
               </div>
             ) : <pre>{JSON.stringify(selectedApproval.arguments, null, 2)}</pre>}
@@ -238,11 +239,11 @@ export function ActivityCenter({ open, onClose, view, onViewChange }: ActivityCe
           <section><h3>Expected effects</h3><p>{selectedApproval.expectedEffects}</p></section>
         </div>
         {editingId !== selectedApproval.id && <footer className="approval-review-actions">
-          <button className="button danger-quiet" type="button" disabled={previewMode || busyId === selectedApproval.id} onClick={() => void decide(selectedApproval.id, { decision: "reject" })}><X size={15} /> Reject</button>
-          <button className="button quiet" type="button" title={selectedApproval.argumentEditing === false ? "Harness approvals apply to the exact request" : undefined} disabled={previewMode || busyId === selectedApproval.id || selectedApproval.argumentEditing === false} onClick={() => { setDecisionError(undefined); setEditingId(selectedApproval.id); setEditedArguments(JSON.stringify(selectedApproval.arguments, null, 2)); }}>Edit request</button>
+          <button className="button danger-quiet" type="button" disabled={previewMode || busyIds.has(selectedApproval.id)} onClick={() => void decide(selectedApproval.id, { decision: "reject" })}><X size={15} /> Reject</button>
+          <button className="button quiet" type="button" title={selectedApproval.argumentEditing === false ? "Harness approvals apply to the exact request" : undefined} disabled={previewMode || busyIds.has(selectedApproval.id) || selectedApproval.argumentEditing === false} onClick={() => { setDecisionError(undefined); setEditingId(selectedApproval.id); setEditedArguments(JSON.stringify(selectedApproval.arguments, null, 2)); }}>Edit request</button>
           <span />
-          <button className="button danger-quiet" type="button" disabled={previewMode || busyId === selectedApproval.id} onClick={() => void decide(selectedApproval.id, { decision: "stop" })}>{selectedApproval.origin === "chat" ? "Stop response" : "Stop mission"}</button>
-          <button className="button primary" type="button" disabled={previewMode || busyId === selectedApproval.id} onClick={() => void decide(selectedApproval.id, { decision: "approve" })}><Check size={15} /> Approve once</button>
+          <button className="button danger-quiet" type="button" disabled={previewMode || busyIds.has(selectedApproval.id)} onClick={() => void decide(selectedApproval.id, { decision: "stop" })}>{selectedApproval.origin === "chat" ? "Stop response" : "Stop mission"}</button>
+          <button className="button primary" type="button" disabled={previewMode || busyIds.has(selectedApproval.id)} onClick={() => void decide(selectedApproval.id, { decision: "approve" })}><Check size={15} /> Approve once</button>
         </footer>}
       </ModalSurface>
     )}

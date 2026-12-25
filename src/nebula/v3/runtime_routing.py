@@ -51,12 +51,14 @@ _SOURCE_OWNED_STORAGE_KINDS = frozenset(
 MAX_REFERENCES = 2_000 + 256
 _QUERY_REFERENCES = 500
 
-# Fields holding a tool's arguments or an operator's free-form answer. Their
-# keys belong to that tool, so a "project_id" there is not a Nebula project.
-# The item named in the path decides the owner of these requests.
+# Fields holding a tool's arguments, its published data or an operator's
+# free-form answer. Their keys belong to that tool, so a "project_id" there is not a Nebula project.
+# The item or project named in the path decides the owner of these requests.
 _OPAQUE_FIELDS = (
     (re.compile(r"/api/v1/approvals/[^/]+/decision"), "edited_arguments"),
     (re.compile(r"/api/v1/harness-interactions/[^/]+/decision"), "response"),
+    (re.compile(r"/api/v1/projects/[^/]+/structured-results"), "result"),
+    (re.compile(r"/api/v1/projects/[^/]+/structured-results"), "hints"),
 )
 
 
@@ -85,9 +87,8 @@ def _refuse_parent_change(intent: HttpIntent, payload) -> None:
 
 def _without_opaque_fields(path: str, payload):
     if isinstance(payload, dict):
-        for route, field in _OPAQUE_FIELDS:
-            if field in payload and route.fullmatch(path):
-                return {key: value for key, value in payload.items() if key != field}
+        opaque = {field for route, field in _OPAQUE_FIELDS if route.fullmatch(path)}
+        return {key: value for key, value in payload.items() if key not in opaque}
     return payload
 
 

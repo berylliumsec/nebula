@@ -409,6 +409,20 @@ only on what that read shows. It does nothing until the host's
   unknown unassigned execution worker exists. It no longer counts the target
   of an unfinished handoff as unknown, so a cold project starts during a
   roll.
+  - It writes an `admission.worker_prepared` receipt for each worker it
+    prepares, before the process starts, so it recognises that worker after a
+    supervisor replacement too. When the worker itself reports `unassigned`,
+    admission gives it to the next project that wants its version, and retires
+    it when its version is no longer the target or no project wants it.
+  - Any other unassigned worker (manually prepared, or a lost spawn response)
+    is never attached or retired. A project it holds back shows the worker's
+    ID as its hold reason.
+- **A lost attach is sent again.** A project's grant commits before its worker
+  is told. After a supervisor start, admission reads each live owner's
+  execution status once; after that, only a grant whose own attach call failed.
+  A worker that still reports `unassigned` gets the same grant again until it
+  holds it. Projects in an unfinished handoff, and grants a handoff or
+  recovery made, are left to those protocols.
 - **Failed steps back off.** A refused `prepare_execution`, `retire` or
   withdrawal is retried after 5 s, doubling to 5 minutes, never on every
   pass. Pinned projects back off separately, as above.

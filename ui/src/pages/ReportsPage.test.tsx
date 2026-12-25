@@ -322,6 +322,33 @@ describe("template report workspace", () => {
     })];
   });
 
+  it.each(["untouched", "edited"])("keeps the open, %s report when an earlier report's save answers late", async (state) => {
+    const make = (id: string, title: string, body: string) => report(id, title, { templateId: "template-1", template, fieldValues: { surface: "app" }, sections: [{ key: "steps", heading: "Steps", body }] });
+    workspace.api = undefined;
+    workspace.updateReport.mockReset();
+    workspace.reports = [make("report-1", "Report A", "A text"), make("report-2", "Report B", "B text")];
+    const user = userEvent.setup();
+    renderReports("/projects/project-1/reports/report-1");
+    let answer!: (value: ReportSummary) => void;
+    workspace.updateReport.mockImplementationOnce(() => new Promise<ReportSummary>((done) => { answer = done; }));
+    await user.click(screen.getByRole("button", { name: "Edit Steps" }));
+    await user.type(screen.getByRole("textbox", { name: "Steps text" }), " edited");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await user.click(screen.getByRole("button", { name: /Report B/ }));
+    await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Discard changes" }));
+    const title = () => screen.getByRole("textbox", { name: "Report title" });
+    await waitFor(() => expect(title()).toHaveValue("Report B"));
+    // One answer is enough.
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    if (state === "edited") await user.type(title(), " draft");
+    await act(async () => { answer({ ...make("report-1", "Report A", "A text edited"), revision: 2 }); });
+    expect(title()).toHaveValue(state === "edited" ? "Report B draft" : "Report B");
+    if (state === "untouched") return;
+    // B's own unsaved edit is still guarded.
+    await user.click(screen.getByRole("button", { name: /Report A/ }));
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+  });
+
   it("shows the template's fields, follows a dependent choice and saves the values", async () => {
     const resolveReportEdit = vi.fn().mockResolvedValue(report("report-1", "Login bypass", { revision: 2 }));
     workspace.api = { resolveReportEdit, listChatSessions: vi.fn().mockResolvedValue({ items: [] }) };

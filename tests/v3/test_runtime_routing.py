@@ -448,6 +448,20 @@ async def test_edited_tool_arguments_are_not_nebula_references(cluster, tmp_path
         )
 
 
+async def test_published_results_are_not_nebula_references(cluster, tmp_path):
+    (first, _), _, _clock = cluster
+    routing = RuntimeRouting(first, tmp_path / "private")
+    publish = "/api/v1/projects/project/structured-results"
+    foreign = {"rows": [{"id": f"row-{n}", "project_id": "acme"} for n in range(5000)]}
+    payload = {"title": "Synthetic", "result": foreign, "hints": {"project_id": "x"}}
+    assert await routing.project_for(intent(publish, payload=payload)) == "project"
+    # Fields Nebula itself reads are still checked.
+    with pytest.raises(CoordinationConflict, match="multiple projects"):
+        await routing.project_for(
+            intent(publish, payload={"result": {}, "engagement_id": "other"})
+        )
+
+
 async def test_a_debug_session_release_reaches_its_project_with_its_ticket(
     cluster, tmp_path
 ):

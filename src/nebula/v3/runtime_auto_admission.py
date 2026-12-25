@@ -37,11 +37,13 @@ from .deployment_protocol import (
     ReleaseManifest,
     WorkerIdentity,
 )
+from .deployment_recovery import _CHECKPOINT
 from .diagnostics import record_caught_exception, record_diagnostic
 from .domain import Engagement
 from .memory_policy import MemoryBudgetError
 from .runtime_coordination import (
     CoordinationConflict,
+    ProjectLease,
     pending_storage_dispatches,
     project_worker_commands,
 )
@@ -58,6 +60,16 @@ _UNFINISHED_HANDOFF = ("requested", "finishing", "transferable", "transferred")
 _ADMISSION_BACKOFF_SECONDS = (1.0, 2.0, 5.0, 10.0, 30.0, 60.0)
 _ADMISSION_PERSISTENT = 5
 _ATTACHABLE = ("reserved", "starting", "ready")
+# Names a worker automatic admission prepared, and the project it was for. It
+# is written before the worker's process starts, under an ID derived from the
+# runtime, so a later supervisor recognises the worker with a key lookup.
+WORKER_PREPARED = "admission.worker_prepared"
+
+
+def _prepared_receipt_id(runtime_id: str) -> str:
+    return "admission-worker:" + runtime_id
+
+
 # Expired-owner recovery never stops for a project. Each recovery within
 # _RECOVERY_WINDOW_MS of the previous ones waits longer before the next:
 # _RECOVERY_BACKOFF_MS doubling per recent recovery, capped at
@@ -171,7 +183,19 @@ class RuntimeAutoAdmission:
         self.supervisor = supervisor
         self.default_version = default_version
         self.task = None
+        # The worker prepared for each project that has not taken it yet. The
+        # first pass restores it from the WORKER_PREPARED receipts.
         self._pending: dict[str, str] = {}
+        self._pending_restored = False
+        # Committed grants whose worker has not been seen to hold them: every
+        # live owner once after a supervisor start (None until read), then
+        # only a grant whose own attach call failed.
+        self._unconfirmed: dict[str, ProjectLease] | None = None
+        self._confirming: asyncio.Task | None = None
+        # The unknown workers last named as the reason a project waits.
+        self._unknown_holds: dict[str, tuple[str, ...]] = {}
+        # The last failure reported per worker or project step, said once.
+        self._step_noted: dict[str, str] = {}
         # Cold API recovery only; projects use _admission_retry.
         self._blocked: dict[str, tuple[int, int | None]] = {}
         self._admission_retry: dict[str, _AdmissionRetry] = {}
@@ -225,6 +249,9 @@ class RuntimeAutoAdmission:
             await asyncio.gather(self.task, return_exceptions=True)
             self.task = None
         recovering = list(self._recovering.values())
+        if self._confirming is not None:
+            recovering.append(self._confirming)
+            self._confirming = None
         for task in recovering:
             task.cancel()
         await asyncio.gather(*recovering, return_exceptions=True)
@@ -252,6 +279,8 @@ class RuntimeAutoAdmission:
         async with self._serial:
             supervisor = self.supervisor
             await self._recover_legacy_chat_starts()
+            if not self._pending_restored:
+                await self._restore_pending()
             # Operator-marked high-priority projects get a worker first and
             # are not the ones retired to make room.
             high = list(await high_project_ids(supervisor.store))
@@ -386,6 +415,19 @@ class RuntimeAutoAdmission:
                     viewed,
                     storage_alert,
                 )
+                # An archived project's chats keep no worker, but an explicit
+                # request for it (unarchive or delete) does. Skipping it here
+                # keeps archived projects from filling the bounded batch.
+                admissible = or_(
+                    queued_work,
+                    ~select(EntityRow.id)
+                    .where(
+                        EntityRow.id == ProjectOwnershipRow.project_id,
+                        EntityRow.kind == "engagements",
+                        EntityRow.payload["status"].as_string() == "archived",
+                    )
+                    .exists(),
+                )
                 demand_query = (
                     select(ProjectOwnershipRow, queued_work, active_demand)
                     # A verified quiescence clears the owner while retaining
@@ -396,6 +438,7 @@ class RuntimeAutoAdmission:
                         # A held project refuses the grant; preparing a
                         # worker for it would only leave one unassigned.
                         ProjectOwnershipRow.retirement_requested.is_(False),
+                        admissible,
                         or_(
                             open_chat,
                             pending_chat_start,
@@ -439,10 +482,24 @@ class RuntimeAutoAdmission:
                                 ProjectOwnershipRow.project_id.in_(memory_waiters),
                                 ProjectOwnershipRow.runtime_id.is_(None),
                                 ProjectOwnershipRow.retirement_requested.is_(False),
+                                admissible,
                                 active_demand,
                             )
                             .order_by(high_first, ProjectOwnershipRow.project_id)
                             .limit(8)
+                        )
+                    )
+                # Projects that still want the worker prepared for them,
+                # including those waiting out a retry delay.
+                pending_wanted: set[str] = set()
+                if self._pending:
+                    pending_wanted = set(
+                        await session.scalars(
+                            demand_query.with_only_columns(
+                                ProjectOwnershipRow.project_id
+                            ).where(
+                                ProjectOwnershipRow.project_id.in_(list(self._pending))
+                            )
                         )
                     )
                 if waiting:
@@ -660,6 +717,9 @@ class RuntimeAutoAdmission:
                         # bound fail, naming the projects holding the memory.
                         await self._fail_memory_waits(wanting)
             await self._forget_settled_pending()
+            await self._confirm_attachments(wait=wait_for_recovery)
+            # Own workers that did not prove unused in this pass.
+            unusable: set[str] = set()
             for demand, has_project_work, is_active in demands:
                 if capacity_waiters and not is_active:
                     continue
@@ -680,53 +740,17 @@ class RuntimeAutoAdmission:
                     if runtime_id is not None:
                         async with supervisor.coordinator.database.session() as session:
                             pending = await session.get(RuntimeProcessRow, runtime_id)
-                        if pending is None or pending.state not in (
-                            "reserved",
-                            "starting",
-                            "ready",
+                        if (
+                            pending is None
+                            or pending.state not in _ATTACHABLE
+                            or pending.version != version
                         ):
                             # A quiesced, aborted or retired process never
-                            # takes this project; prepare a fresh one.
+                            # takes this project, and one of another version
+                            # no longer should; prepare a fresh one.
                             self._pending.pop(project.id, None)
                             runtime_id = None
                     if runtime_id is None:
-                        # Unknown unassigned processes may be manually prepared
-                        # targets or a lost spawn response. Never steal/recreate
-                        # them; require explicit reconciliation instead. The
-                        # target of an unfinished handoff is known: it waits
-                        # for its project, and a rolling release keeps one
-                        # in flight for most of the roll.
-                        async with supervisor.coordinator.database.session() as session:
-                            reserved = list(
-                                await session.scalars(
-                                    select(RuntimeProcessRow.runtime_id).where(
-                                        RuntimeProcessRow.role == "execution",
-                                        RuntimeProcessRow.state.in_(
-                                            ("reserved", "starting", "ready")
-                                        ),
-                                        ~RuntimeProcessRow.runtime_id.in_(
-                                            select(
-                                                ProjectOwnershipRow.runtime_id
-                                            ).where(
-                                                ProjectOwnershipRow.runtime_id.is_not(
-                                                    None
-                                                )
-                                            )
-                                        ),
-                                        ~RuntimeProcessRow.runtime_id.in_(
-                                            select(
-                                                ProjectHandoffRow.target_runtime_id
-                                            ).where(
-                                                ProjectHandoffRow.phase.in_(
-                                                    _UNFINISHED_HANDOFF
-                                                )
-                                            )
-                                        ),
-                                    )
-                                )
-                            )
-                        if reserved:
-                            continue
                         if (
                             project.id == BUTLER_HOME_PROJECT
                             and not await self._hosts_butler_home(version)
@@ -735,7 +759,21 @@ class RuntimeAutoAdmission:
                             # project-local Butler code; it waits for a release
                             # that declares butler.home/v1.
                             continue
-                        worker = await supervisor.prepare_execution(version)
+                        runtime_id, unknown = await self._unassigned_worker(
+                            version, unusable
+                        )
+                        if runtime_id is not None:
+                            for other, held in list(self._pending.items()):
+                                if held == runtime_id:
+                                    self._pending.pop(other)
+                            self._pending[project.id] = runtime_id
+                        elif unknown:
+                            await self._hold_for_unknown(project.id, unknown)
+                            continue
+                    if project.id in self._unknown_holds:
+                        await self._clear_hold(project.id)
+                    if runtime_id is None:
+                        worker = await self._prepare_worker(project.id, version)
                         runtime_id = worker.runtime_id
                         self._pending[project.id] = runtime_id
                     await supervisor.attach_execution(project.id, runtime_id)
@@ -783,6 +821,355 @@ class RuntimeAutoAdmission:
                             "attempt": failures,
                         },
                     )
+            await self._retire_unwanted_pending(
+                pending_wanted | {demand.project_id for demand, _work, _on in demands},
+                unusable,
+            )
+
+    async def _prepare_worker(self, project_id: str, version: str):
+        """Prepare a worker under a receipt that names it as admission's own.
+
+        The receipt is written at the spawn checkpoint, after the worker's
+        reservation and before its process starts, so no process of admission's
+        can outlive a lost response or a replaced supervisor unrecognised.
+        """
+
+        async def checkpoint(values: dict) -> None:
+            if values.get("phase") != "worker_spawn_intent":
+                return
+            coordination = self.supervisor.coordinator.coordination
+            async with coordination._write() as session:
+                session.add(
+                    DeploymentReceiptRow(
+                        id=_prepared_receipt_id(values["runtime_id"]),
+                        action=WORKER_PREPARED,
+                        result={
+                            "runtime_id": values["runtime_id"],
+                            "project_id": project_id,
+                            "version": version,
+                        },
+                        occurred_at_ms=await coordination._clock_ms(session),
+                    )
+                )
+
+        token = _CHECKPOINT.set(checkpoint)
+        try:
+            return await self.supervisor.prepare_execution(version)
+        finally:
+            _CHECKPOINT.reset(token)
+
+    @staticmethod
+    async def _unassigned_processes(session) -> list[tuple[RuntimeProcessRow, dict]]:
+        """Execution workers no project owns, each with its own receipt, if any.
+
+        The target of an unfinished handoff is left out: it waits for its
+        project, and a rolling release keeps one in flight for most of the
+        roll.
+        """
+        rows = list(
+            await session.scalars(
+                select(RuntimeProcessRow)
+                .where(
+                    RuntimeProcessRow.role == "execution",
+                    RuntimeProcessRow.state.in_(_ATTACHABLE),
+                    ~RuntimeProcessRow.runtime_id.in_(
+                        select(ProjectOwnershipRow.runtime_id).where(
+                            ProjectOwnershipRow.runtime_id.is_not(None)
+                        )
+                    ),
+                    ~RuntimeProcessRow.runtime_id.in_(
+                        select(ProjectHandoffRow.target_runtime_id).where(
+                            ProjectHandoffRow.phase.in_(_UNFINISHED_HANDOFF)
+                        )
+                    ),
+                )
+                .order_by(RuntimeProcessRow.updated_at_ms, RuntimeProcessRow.runtime_id)
+            )
+        )
+        found = []
+        for row in rows:
+            receipt = await session.get(
+                DeploymentReceiptRow, _prepared_receipt_id(row.runtime_id)
+            )
+            found.append((row, dict(receipt.result) if receipt is not None else {}))
+        return found
+
+    async def _restore_pending(self) -> None:
+        """Recognise unused workers an earlier supervisor's admission prepared.
+
+        One that does not answer now is still found when a project next wants
+        a worker (see ``_unassigned_worker``).
+        """
+        async with self.supervisor.coordinator.database.session() as session:
+            host = await session.get(DeploymentHostRow, "host")
+            if host is None or host.shutdown_requested:
+                return
+            found = await self._unassigned_processes(session)
+        self._pending_restored = True
+        for process, receipt in found:
+            if receipt and await self._never_granted(process):
+                self._pending.setdefault(receipt["project_id"], process.runtime_id)
+
+    async def _execution_status(self, runtime_id: str) -> dict | None:
+        """The worker's own status, or None when it cannot be read now."""
+        rpc = getattr(getattr(self.supervisor, "host", None), "rpc", None)
+        if rpc is None:
+            return None
+        try:
+            client = await rpc(runtime_id)
+            try:
+                status = await client.call("execution.status/v1", {}, timeout=5)
+            finally:
+                await client.close()
+        except (httpx.HTTPError, OSError, RuntimeIpcError, CoordinationConflict):
+            # diagnostic-expected: an unread worker proves nothing; its caller leaves it alone and asks again on a later pass.
+            return None
+        return status if status.get("runtime_id") == runtime_id else None
+
+    async def _never_granted(self, process: RuntimeProcessRow) -> bool | None:
+        """Whether one of admission's own workers never took a project.
+
+        A worker attaches once, so only its own ``unassigned`` answer proves
+        that it can still take one; SQL also shows no owner for a worker whose
+        project was handed off. None when the worker cannot say.
+        """
+        if process.state == "starting":
+            # The supervisor that spawned it died before recording it ready.
+            try:
+                await self._confirm_started(process)
+            except (httpx.HTTPError, OSError, RuntimeIpcError, CoordinationConflict):
+                # diagnostic-expected: an unconfirmed start stays unassigned; the project it holds back names it.
+                return None
+        elif process.state != "ready":
+            return None
+        status = await self._execution_status(process.runtime_id)
+        if status is None:
+            return None
+        return status.get("state") == "unassigned" and status.get("lease") is None
+
+    async def _unassigned_worker(
+        self, version: str, unusable: set[str]
+    ) -> tuple[str | None, list[str]]:
+        """An own unused worker to attach, or the workers that hold admission.
+
+        Admission's own worker of ``version`` is reused, whichever project it
+        was prepared for, and one of another version is retired. Any other
+        unassigned worker may be a manually prepared target or a lost spawn
+        response: it is never stolen, retired or duplicated, and is returned
+        as the reason to wait.
+        """
+        async with self.supervisor.coordinator.database.session() as session:
+            found = await self._unassigned_processes(session)
+        reserved = set(self._pending.values())
+        reusable: list[str] = []
+        unknown: list[str] = []
+        for process, receipt in found:
+            runtime_id = process.runtime_id
+            if not receipt or runtime_id in unusable:
+                unknown.append(runtime_id)
+            elif not await self._never_granted(process):
+                unusable.add(runtime_id)
+                unknown.append(runtime_id)
+            elif process.version == version:
+                reusable.append(runtime_id)
+            elif not await self._retire_unused(runtime_id):
+                unusable.add(runtime_id)
+                unknown.append(runtime_id)
+        # A worker no project waits for goes first.
+        reusable.sort(key=lambda runtime_id: runtime_id in reserved)
+        return (reusable[0] if reusable else None), unknown
+
+    async def _retire_unused(self, runtime_id: str) -> bool:
+        """Retire an own worker that never took a project.
+
+        Retirement rechecks in SQL that nothing belongs to the worker and
+        never kills it.
+        """
+        retire = getattr(getattr(self.supervisor, "host", None), "retire", None)
+        if retire is None:
+            return False
+        try:
+            await retire(runtime_id)
+        except Exception as error:
+            # diagnostic-expected: _note_step records it once per distinct failure; the retirement is asked again.
+            self._note_step(
+                "retire:" + runtime_id,
+                "runtime.project_admission.unused_worker",
+                "An unused project worker could not be retired yet; Core asks again.",
+                error,
+            )
+            return False
+        self._step_noted.pop("retire:" + runtime_id, None)
+        return True
+
+    async def _retire_unwanted_pending(
+        self, wanted: set[str], unusable: set[str]
+    ) -> None:
+        """Retire workers whose project, and every other one, wants none."""
+        for project_id, runtime_id in list(self._pending.items()):
+            if project_id in wanted or runtime_id in unusable:
+                continue
+            async with self.supervisor.coordinator.database.session() as session:
+                process = next(
+                    (
+                        row
+                        for row, receipt in await self._unassigned_processes(session)
+                        if row.runtime_id == runtime_id and receipt
+                    ),
+                    None,
+                )
+            if process is None:
+                continue
+            unused = await self._never_granted(process)
+            if unused is False or (unused and await self._retire_unused(runtime_id)):
+                self._pending.pop(project_id, None)
+
+    def _note_step(
+        self, key: str, event_code: str, message: str, error: Exception
+    ) -> None:
+        signature = f"{type(error).__name__}:{error}"
+        if self._step_noted.get(key) == signature:
+            return
+        self._step_noted[key] = signature
+        record_caught_exception(
+            "runtime", event_code, message, error, stage="admission"
+        )
+
+    async def _hold_for_unknown(self, project_id: str, unknown: list[str]) -> None:
+        """Say once per change which unassigned workers a project waits for."""
+        workers = tuple(sorted(unknown))
+        if self._unknown_holds.get(project_id) == workers:
+            return
+        reason = (
+            "This project's worker waits because other running workers belong "
+            "to no project and Core cannot confirm that they are its own unused "
+            "ones: "
+            + ", ".join(workers[:5])
+            + (", and more" if len(workers) > 5 else "")
+            + ". A deployment or recovery that is preparing them clears this by "
+            "itself; otherwise hand a project to them or retire them."
+        )
+        await self._record_hold(project_id, None, 0, reason=reason)
+        self._unknown_holds[project_id] = workers
+        record_diagnostic(
+            "info",
+            "runtime",
+            "runtime.project_admission.unknown_worker",
+            reason,
+            outcome="waiting",
+            stage="admission",
+            retryable=True,
+            metadata={"entity_id": project_id, "kind": "project"},
+            # Diagnostics default to errors only; an operator may have to act.
+            force=True,
+        )
+
+    async def _confirm_attachments(self, *, wait: bool) -> None:
+        """Send a committed grant again when its worker never received it.
+
+        A grant commits before the worker is told. If that call is lost, the
+        worker's heartbeat still renews the lease, so neither admission nor
+        expired-owner recovery would ever act. Each live grant is read once
+        after a supervisor start, and again only while it is unconfirmed: a
+        settled host costs no SQL and no worker call here. The calls run in
+        the background, so an unresponsive worker never delays admission.
+        """
+        supervisor = self.supervisor
+        if getattr(getattr(supervisor, "host", None), "rpc", None) is None:
+            return
+        if self._unconfirmed is None:
+            async with supervisor.coordinator.database.session() as session:
+                now = await supervisor.coordinator.coordination._clock_ms(session)
+                self._unconfirmed = {
+                    owner.project_id: ProjectLease(
+                        owner.project_id, owner.runtime_id, owner.fencing_token
+                    )
+                    for owner in await session.scalars(
+                        select(ProjectOwnershipRow).where(
+                            ProjectOwnershipRow.runtime_id.is_not(None),
+                            ProjectOwnershipRow.lease_expires_at_ms > now,
+                        )
+                    )
+                }
+        if self._unconfirmed and (self._confirming is None or self._confirming.done()):
+            # diagnostic-expected: _confirm_grants records failures; the task is cancelled and joined on close.
+            self._confirming = asyncio.create_task(
+                self._confirm_grants(self._unconfirmed), name="nebula-confirm-grants"
+            )
+        if wait and self._confirming is not None:
+            await self._confirming
+
+    async def _confirm_grants(self, unconfirmed: dict[str, ProjectLease]) -> None:
+        coordinator = self.supervisor.coordinator
+        try:
+            due = []
+            async with coordinator.database.session() as session:
+                host = await session.get(DeploymentHostRow, "host")
+                if host is None or host.shutdown_requested:
+                    return
+                now = await coordinator.coordination._clock_ms(session)
+                for project_id, lease in list(unconfirmed.items()):
+                    owner = await session.get(ProjectOwnershipRow, project_id)
+                    if (
+                        owner is None
+                        or (owner.runtime_id, owner.fencing_token)
+                        != (lease.runtime_id, lease.fencing_token)
+                        or owner.lease_expires_at_ms <= now
+                    ):
+                        # Released, moved, or left to expired-owner recovery.
+                        unconfirmed.pop(project_id, None)
+                        continue
+                    handoff = await session.get(ProjectHandoffRow, project_id)
+                    if (
+                        handoff is not None
+                        and handoff.target_runtime_id == lease.runtime_id
+                    ):
+                        # The transfer or recovery that granted it attaches it.
+                        unconfirmed.pop(project_id, None)
+                    elif owner.retirement_requested or (
+                        handoff is not None and handoff.phase in _UNFINISHED_HANDOFF
+                    ):
+                        continue
+                    else:
+                        due.append(lease)
+            await asyncio.gather(
+                *(self._confirm_grant(unconfirmed, lease) for lease in due)
+            )
+        except Exception as error:
+            # diagnostic-expected: _note_step records it once per distinct failure; the next pass asks again.
+            self._note_step(
+                "confirm",
+                "runtime.project_admission.attach_unconfirmed",
+                "Core could not check that project workers hold their projects; it asks again.",
+                error,
+            )
+
+    async def _confirm_grant(
+        self, unconfirmed: dict[str, ProjectLease], lease: ProjectLease
+    ) -> None:
+        status = await self._execution_status(lease.runtime_id)
+        if status is None:
+            return
+        key = "attach:" + lease.project_id
+        if status.get("state") == "unassigned" and status.get("lease") is None:
+            try:
+                # Only this exact committed grant; it never claims a new one.
+                await self.supervisor.attach_execution(
+                    lease.project_id, lease.runtime_id, expected_lease=lease
+                )
+            except Exception as error:
+                # diagnostic-expected: _note_step records it once per distinct failure; the next pass asks the worker again.
+                self._note_step(
+                    key,
+                    "runtime.project_admission.attach_unconfirmed",
+                    "A project's worker did not confirm that it took the project; Core sends it again.",
+                    error,
+                )
+                return
+        if unconfirmed.get(lease.project_id) == lease:
+            unconfirmed.pop(lease.project_id)
+        self._step_noted.pop(key, None)
+        await self._clear_hold(lease.project_id)
 
     async def _record_hold(
         self,
@@ -798,6 +1185,7 @@ class RuntimeAutoAdmission:
         ``reason`` is quoted; any other refusal gets a generic reason. Best
         effort: admission and recovery keep retrying.
         """
+        self._unknown_holds.pop(project_id, None)
         if reason is None:
             refusal = memory_refusal(error)
             reason = (
@@ -1007,6 +1395,7 @@ class RuntimeAutoAdmission:
                 )
 
     async def _clear_hold(self, project_id: str) -> None:
+        self._unknown_holds.pop(project_id, None)
         try:
             async with self.supervisor.coordinator.database.session() as session:
                 await session.execute(
@@ -1130,10 +1519,12 @@ class RuntimeAutoAdmission:
     async def _forget_settled_pending(self) -> None:
         """Drop a prepared worker that can no longer start its project.
 
-        An attach can time out after the worker already took the project, and
-        that worker can later retire. Reusing its runtime ID would retry a dead
-        process forever. Only SQL state settles this, never an IPC error: a
-        live worker that is still unassigned stays reserved for its project.
+        An attach can fail after its grant committed, so the project is owned
+        but its worker may not know; that grant is confirmed separately (see
+        ``_confirm_attachments``). A prepared worker can also retire. Reusing
+        its runtime ID would retry a dead process forever. Only SQL state
+        settles this, never an IPC error: a live worker that is still
+        unassigned stays reserved for its project.
         """
         if not self._pending:
             return
@@ -1148,7 +1539,13 @@ class RuntimeAutoAdmission:
                     )
                 )
                 if project_id in owners:
-                    # The timed-out attach succeeded; the project is owned.
+                    # The failed attach committed its grant.
+                    if self._unconfirmed is not None:
+                        owner = await session.get(ProjectOwnershipRow, project_id)
+                        if owner is not None and owner.runtime_id == runtime_id:
+                            self._unconfirmed[project_id] = ProjectLease(
+                                project_id, runtime_id, owner.fencing_token
+                            )
                     self._pending.pop(project_id, None)
                     self._admission_retry.pop(project_id, None)
                 elif process is None or process.state not in _ATTACHABLE or owners:
@@ -1221,7 +1618,6 @@ class RuntimeAutoAdmission:
         worker (a resource to restore, an unfinished transfer); the caller
         then recovers the project as if it had demand.
         """
-        from .runtime_coordination import ProjectLease
         from .runtime_orphan_recovery import release_dead_owner
 
         try:
@@ -1409,12 +1805,18 @@ class RuntimeAutoAdmission:
                 if isinstance(runtime_id, str)
                 else None
             )
+        if process is None or process.endpoint != origin.get("endpoint"):
+            return
+        await self._confirm_started(process)
+
+    async def _confirm_started(self, process: RuntimeProcessRow) -> None:
+        """Record a ``starting`` worker ready when that incarnation answers."""
+        supervisor = self.supervisor
         if (
-            process is None
-            or process.state != "starting"
+            process.state != "starting"
             or not process.pid
             or not process.process_birth
-            or process.endpoint != origin.get("endpoint")
+            or getattr(getattr(supervisor, "host", None), "rpc", None) is None
         ):
             return
         identity = WorkerIdentity(
