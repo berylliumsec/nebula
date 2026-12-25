@@ -74,6 +74,10 @@ class MissionError(RuntimeError):
     pass
 
 
+class MissionNotCheckpointed(MissionError):
+    """The run has no checkpoint: its graph finished, or never began."""
+
+
 @dataclass
 class _ContextBatchSpend:
     usage: ChatTokenUsage = field(default_factory=ChatTokenUsage)
@@ -657,7 +661,7 @@ class MissionRuntime:
             await self.checkpointer.aget_tuple({"configurable": {"thread_id": run_id}})
             is None
         ):
-            raise MissionError(
+            raise MissionNotCheckpointed(
                 f"run {run_id} has no checkpoint to resume: it finished or never started"
             )
         return await self._invoke(None, run_id)
@@ -2515,6 +2519,7 @@ __all__ = [
     "EvidenceVerifier",
     "LatestCheckpointSqliteSaver",
     "MissionError",
+    "MissionNotCheckpointed",
     "MissionPlan",
     "MissionRuntime",
     "ModelSpecialist",

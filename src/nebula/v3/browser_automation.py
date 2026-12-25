@@ -14,7 +14,7 @@ import json
 import os
 import secrets
 from collections.abc import Sequence
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
@@ -33,14 +33,26 @@ from .domain import (
     BrowserSessionStatus,
     Engagement,
     RiskClass,
+    RunStatus,
     ScopePolicy,
     utc_now,
 )
 from .policy import PolicyEffect, PolicyEngine, PolicyRequest, url_path_within
-from .storage import ConflictError, NebulaStore, PayloadFilterValue
+from .storage import (
+    REVISE_ATTEMPTS,
+    ConflictError,
+    NebulaStore,
+    NotFoundError,
+    PayloadFilterValue,
+)
 
 
 LEASE_MAX_DURATION_SECONDS = 3_600
+# Metadata of a lease whose mission has not started. It grants nothing yet;
+# ``begin_lease`` starts its approved duration when the mission starts.
+LEASE_AWAITING_START = "awaiting_start"
+LEASE_STARTS_AT = "starts_at"
+LEASE_DURATION = "duration_seconds"
 COMMAND_CLAIM_SECONDS = 30
 COMMAND_MAX_ARGUMENT_BYTES = 32_000
 COMMAND_MAX_RESULT_BYTES = 64_000
@@ -317,24 +329,27 @@ class BrowserAutomationService:
         engagement_id: str,
         request: BrowserAutonomyRequestModel,
         actor_id: str,
+        *,
+        starts_at: datetime | None = None,
     ) -> BrowserAutomationLease:
+        """Record the authority an operator approved for one run.
+
+        Without ``starts_at`` its duration runs from now. With it the lease
+        waits, granting nothing, until ``begin_lease``: a mission queued or
+        scheduled for later keeps its whole approved duration.
+        """
+
         run = await self.store.get(AgentRun, run_id)
         if run.engagement_id != engagement_id:
             raise BrowserAutomationRequestError("mission belongs to another Project")
         session = await self.validate_autonomy(engagement_id, request)
         scope = await self._scope(engagement_id)
-        for existing in await self.store.find_entities(
-            BrowserAutomationLease,
-            {},
-            engagement_id=engagement_id,
-            automation_session_id=session.id,
-            automation_status=BrowserAutomationLeaseStatus.ACTIVE.value,
-        ):
-            if existing.run_id != run_id and existing.expires_at > utc_now():
-                raise BrowserAutomationRequestError(
-                    "the browser session already has an active autonomous lease"
-                )
         now = utc_now()
+        begins = now if starts_at is None else max(starts_at, now)
+        ends = begins + timedelta(seconds=request.duration_seconds)
+        await self._require_free_session(
+            engagement_id, session.id, run_id, planned=(begins, ends)
+        )
         lease = BrowserAutomationLease(
             engagement_id=engagement_id,
             run_id=run_id,
@@ -348,10 +363,151 @@ class BrowserAutomationService:
             max_commands=request.max_commands,
             max_requests=request.max_requests,
             max_body_bytes=request.max_body_bytes,
-            expires_at=now + timedelta(seconds=request.duration_seconds),
-            metadata={"created_by": actor_id, "autonomy_mode": "run_scoped"},
+            expires_at=ends,
+            metadata={
+                "created_by": actor_id,
+                "autonomy_mode": "run_scoped",
+                LEASE_DURATION: request.duration_seconds,
+                **(
+                    {}
+                    if starts_at is None
+                    else {
+                        LEASE_AWAITING_START: True,
+                        LEASE_STARTS_AT: begins.isoformat(),
+                    }
+                ),
+            },
         )
         return await self._create(lease, "browser_automation_lease.created", actor_id)
+
+    async def _require_free_session(
+        self,
+        engagement_id: str,
+        session_id: str,
+        run_id: str,
+        *,
+        planned: tuple[datetime, datetime] | None = None,
+    ) -> None:
+        """Refuse a session another run controls, or will during ``planned``."""
+
+        now = utc_now()
+        for found in await self.store.find_entities(
+            BrowserAutomationLease,
+            {},
+            engagement_id=engagement_id,
+            automation_session_id=session_id,
+            automation_status=BrowserAutomationLeaseStatus.ACTIVE.value,
+        ):
+            if found.run_id == run_id:
+                continue
+            existing = await self._reconcile_lease(found)
+            if existing.status != BrowserAutomationLeaseStatus.ACTIVE:
+                continue
+            if existing.metadata.get(LEASE_AWAITING_START):
+                # It controls nothing until its mission starts, so only a run
+                # planned for the same time conflicts with it.
+                if planned is None:
+                    continue
+                duration = timedelta(seconds=int(existing.metadata[LEASE_DURATION]))
+                begins = max(
+                    datetime.fromisoformat(existing.metadata[LEASE_STARTS_AT]), now
+                )
+                if begins >= planned[1] or planned[0] >= begins + duration:
+                    continue
+            raise BrowserAutomationRequestError(
+                "the browser session already has an active autonomous lease"
+            )
+
+    async def begin_lease(
+        self, run_id: str, actor_id: str = "system"
+    ) -> BrowserAutomationLease:
+        """Start a run's waiting lease now that the run itself starts.
+
+        The approval is checked again first, so a scope change, an expired
+        grant, a revocation or a session another run controls refuses it. A
+        lease that already began is returned unchanged: a recovered run, or a
+        second worker, never gets more time or a new budget.
+        """
+
+        run = await self.store.get(AgentRun, run_id)
+        for _ in range(REVISE_ATTEMPTS):
+            leases = await self.store.find_entities(
+                BrowserAutomationLease,
+                {},
+                engagement_id=run.engagement_id,
+                automation_run_id=run_id,
+                newest_first=True,
+                limit=1,
+            )
+            if not leases:
+                raise BrowserAutomationRequestError(
+                    "the mission has no browser automation lease"
+                )
+            lease = leases[0]
+            expired = lease.status == BrowserAutomationLeaseStatus.EXPIRED
+            if not lease.metadata.get(LEASE_AWAITING_START) and not (
+                # An older Core started the duration when it queued the run, so
+                # it ran out during the wait without being used.
+                expired
+                and LEASE_DURATION not in lease.metadata
+                and not lease.commands_used
+            ):
+                return lease
+            if not expired and lease.status != BrowserAutomationLeaseStatus.ACTIVE:
+                raise BrowserAutomationRequestError(
+                    f"browser automation lease is {lease.status.value}: "
+                    f"{lease.stop_reason or 'it can no longer start'}"
+                )
+            scope = await self._scope(run.engagement_id)
+            if scope.revision != lease.scope_policy_revision:
+                raise BrowserAutomationRequestError(
+                    "Project scope policy revision changed"
+                )
+            duration = int(
+                lease.metadata.get(LEASE_DURATION)
+                or round((lease.expires_at - lease.created_at).total_seconds())
+            )
+            await self.validate_autonomy(
+                run.engagement_id,
+                BrowserAutonomyRequestModel(
+                    session_id=lease.session_id,
+                    targets=lease.target_urls,
+                    allowed_risk_classes=lease.allowed_risk_classes,
+                    credential_refs=lease.credential_refs,
+                    duration_seconds=duration,
+                    max_commands=lease.max_commands,
+                    max_requests=lease.max_requests,
+                    max_body_bytes=lease.max_body_bytes,
+                ),
+            )
+            await self._require_free_session(
+                run.engagement_id, lease.session_id, run_id
+            )
+            now = utc_now()
+            try:
+                return await self._update_lease(
+                    lease,
+                    {
+                        "status": BrowserAutomationLeaseStatus.ACTIVE,
+                        "stop_reason": None,
+                        "expires_at": now + timedelta(seconds=duration),
+                        "metadata": {
+                            **lease.metadata,
+                            LEASE_DURATION: duration,
+                            LEASE_AWAITING_START: False,
+                            "began_at": now.isoformat(),
+                        },
+                    },
+                    "browser_automation_lease.began",
+                    actor_id,
+                )
+            except (
+                ConflictError
+            ):  # diagnostic-expected: decide again on the lease another writer saved
+                continue
+        raise BrowserAutomationRequestError(
+            "browser automation lease kept changing while the mission started"
+        )
 
     async def status(
         self, engagement_id: str, run_id: str | None = None
@@ -626,7 +782,10 @@ class BrowserAutomationService:
             automation_run_id=run_id,
         ):
             lease_ids.add(lease.id)
-            session_ids.add(lease.session_id)
+            if not lease.metadata.get(LEASE_AWAITING_START):
+                # A lease that never began did not touch its session, which
+                # another run may be using now.
+                session_ids.add(lease.session_id)
             if lease.status not in {
                 BrowserAutomationLeaseStatus.REVOKED,
                 BrowserAutomationLeaseStatus.EXPIRED,
@@ -1019,15 +1178,32 @@ class BrowserAutomationService:
             raise BrowserAutomationRequestError(
                 f"browser automation lease is {lease.status.value}"
             )
+        if lease.metadata.get(LEASE_AWAITING_START):
+            raise BrowserAutomationRequestError(
+                "browser automation lease has not begun: its mission is still waiting"
+            )
         if lease.expires_at <= utc_now():
             raise BrowserAutomationRequestError("browser automation lease has expired")
         return lease
+
+    async def _still_waiting(self, lease: BrowserAutomationLease) -> bool:
+        """Whether a lease's mission is still queued, however late it starts."""
+
+        if not lease.metadata.get(LEASE_AWAITING_START):
+            return False
+        try:
+            run = await self.store.get(AgentRun, lease.run_id)
+        except (
+            NotFoundError
+        ):  # diagnostic-expected: a lease without its run expires normally
+            return False
+        return run.status == RunStatus.QUEUED
 
     async def _reconcile_lease(
         self, lease: BrowserAutomationLease
     ) -> BrowserAutomationLease:
         if lease.status == BrowserAutomationLeaseStatus.ACTIVE:
-            if lease.expires_at <= utc_now():
+            if lease.expires_at <= utc_now() and not await self._still_waiting(lease):
                 try:
                     updated = await self._update_lease(
                         lease,

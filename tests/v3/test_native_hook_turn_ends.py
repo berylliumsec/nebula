@@ -14,13 +14,19 @@ import time
 import pytest
 
 from nebula.v3 import diagnostic_sensitive, diagnostics
-from nebula.v3.chat import ChatCompletionRequest, ChatError, ChatService
+from nebula.v3.chat import (
+    ChatCompletionRequest,
+    ChatError,
+    ChatService,
+    CompletionHookBlocked,
+)
 from nebula.v3.domain import (
     ChatGoal,
     ChatGoalStatus,
     ChatTurn,
     ChatTurnStatus,
     Engagement,
+    NativeHookExecution,
     utc_now,
 )
 from nebula.v3.native_hooks import discover_native_hooks, snapshot_native_hook
@@ -853,6 +859,59 @@ async def test_stream_holds_answer_until_required_completion_hook_accepts(
     assert [event for event, _ in visible] == (
         ["started"] if blocked else ["started", "delta", "done"]
     )
+
+
+@pytest.mark.parametrize("side_effects", ["none", "workspace"])
+async def test_an_interrupted_completion_hook_is_not_counted_as_a_check(
+    tmp_path, side_effects
+):
+    """Core stopped the first check: its rerun and the recheck both run."""
+
+    store, service, _, request, hook_dir = await _service(
+        tmp_path,
+        FakeProvider,
+        hook_id="answer-guard",
+        events=["chat.turn.completed"],
+        script="#!/bin/sh\ncat >/dev/null\necho x >> runs\ntest -e fixed\n",
+        failure_policy="block",
+        side_effects=side_effects,
+    )
+    prepared = await service.prepare(request)
+    turn = prepared.turn
+    snapshot = prepared.hook_snapshots[0]
+    await store.create(
+        NativeHookExecution(
+            engagement_id=turn.engagement_id,
+            chat_session_id=turn.session_id,
+            chat_turn_id=turn.id,
+            owner_kind="chat",
+            owner_id=turn.session_id,
+            hook_id=snapshot.id,
+            hook_snapshot=snapshot.model_dump(mode="json"),
+            event_name="chat.turn.completed",
+            side_effects=side_effects,
+            status="interrupted",
+            started_at=utc_now(),
+            completed_at=utc_now(),
+            error="Core stopped before the hook outcome was known.",
+        )
+    )
+
+    async def check(attempt: int) -> None:
+        await service._run_native_hooks(
+            prepared, "chat.turn.completed", {}, attempt=attempt
+        )
+
+    if side_effects != "none":
+        # The interrupted run may have had its effect, so it never runs again.
+        await check(0)
+        assert not (hook_dir / "runs").exists()
+        return
+    with pytest.raises(CompletionHookBlocked):
+        await check(0)
+    (hook_dir / "fixed").touch()
+    await check(1)
+    assert (hook_dir / "runs").read_text().split() == ["x", "x"]
 
 
 @pytest.mark.parametrize("ended_by", ["operator_stop", "core_shutdown"])

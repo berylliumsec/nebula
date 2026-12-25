@@ -93,6 +93,15 @@ proxy capabilities are fixed declarative tools (`browser.observe`, `navigate`,
 `proxy.*` operations); arbitrary JavaScript, cookie/storage/password/token
 reads, raw secret arguments, and scope expansion are not tools.
 
+The approved duration covers the run, not the wait before it. The lease of a
+queued or scheduled Mission grants nothing until the Mission starts; Core then
+checks the Project scope and the approved grants again and starts the duration
+once. If the lease was revoked, the Project scope changed, or another run
+controls the session, the Mission fails without running. A recovered Mission
+keeps its first expiry and budgets. Core revokes the lease when the run ends,
+and each occurrence of a recurring Mission gets its own lease with the same
+approved limits.
+
 Commands are durable and idempotent. A paired desktop-only worker claims them,
 executes them through the visible native webview and session proxy, and submits a
 bounded redacted receipt. The worker is mounted at the desktop application shell,

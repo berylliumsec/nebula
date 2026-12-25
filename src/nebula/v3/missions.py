@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from .browser_automation import BrowserAutonomyRequestModel
 from .context import default_output_tokens
@@ -50,6 +50,7 @@ from .domain import (
 )
 from .orchestration import (
     LatestCheckpointSqliteSaver,
+    MissionNotCheckpointed,
     MissionRuntime,
     MissionPlan,
     ModelSpecialist,
@@ -92,6 +93,9 @@ _FINISHED_RUN_STATUSES = {
     RunStatus.FAILED,
     RunStatus.CANCELLED,
 }
+# Metadata of a recurring run whose next occurrence is not saved yet. Startup
+# finishes that step for a run whose Core stopped between the two.
+RECURRENCE_PENDING = "recurrence_pending"
 _TERMINAL_TASK_STATUSES = {
     TaskStatus.COMPLETE,
     TaskStatus.BLOCKED,
@@ -281,28 +285,36 @@ class MissionService:
             if (
                 run.metadata.get("origin") == "api"
                 and run.status == RunStatus.COMPLETE
-                and run.metadata.get("recurrence_error")
+                and (
+                    run.metadata.get("recurrence_error")
+                    or run.metadata.get(RECURRENCE_PENDING)
+                )
             ):
                 stalled_series.append(run)
                 continue
-            scheduled_for = run.metadata.get("scheduled_for")
             if (
                 run.metadata.get("origin") == "api"
-                and run.status == RunStatus.QUEUED
-                and isinstance(scheduled_for, str)
+                and run.id not in owned_run_ids
+                and await self._never_started(run)
             ):
+                # A run without a schedule is due now, and waits for capacity
+                # like a schedule that came due.
+                scheduled_for = run.metadata.get("scheduled_for")
+                due = (
+                    datetime.fromisoformat(scheduled_for)
+                    if isinstance(scheduled_for, str)
+                    else run.created_at
+                )
                 try:
                     profile = await self.store.get(
                         ProviderProfile, run.supervisor_provider_id or ""
                     )
                     provider = self.provider_factory(profile)
                     task = create_diagnostic_task(
-                        self._scheduled_execute(
-                            run.id, provider, datetime.fromisoformat(scheduled_for)
-                        ),
+                        self._scheduled_execute(run.id, provider, due),
                         feature="missions",
                         event_code="missions.scheduled",
-                        failure_message="A scheduled Mission failed before start.",
+                        failure_message="A queued Mission failed before start.",
                         name=f"nebula-scheduled-mission-{run.id}",
                     )
                     self._scheduled_tasks[run.id] = task
@@ -312,7 +324,7 @@ class MissionService:
                     (
                         await self._finalize_failed(
                             run.id,
-                            f"scheduled mission could not be restored: {self._safe_error(exc)}",
+                            f"queued mission could not be restored: {self._safe_error(exc)}",
                         )
                     )
                     continue
@@ -376,8 +388,9 @@ class MissionService:
                     )
         for run in stalled_series:
             # The previous Core could not schedule the next occurrence (capacity,
-            # configuration, or a missing profile). Retry now that the series
-            # owner is known to be idle; a persistent failure is recorded again.
+            # configuration, or a missing profile), or stopped first. Retry now
+            # that the series owner is known to be idle; a persistent failure
+            # is recorded again.
             series_id = str(run.metadata.get("series_id") or run.id)
             if await self._active_series_runs(series_id, exclude_run_id=run.id):
                 continue
@@ -412,8 +425,13 @@ class MissionService:
         allow_cloud_tool_results: bool = False,
         browser_autonomy: Any | None = None,
         actor_id: str = "system",
+        run_id: str | None = None,
     ) -> AgentRun:
-        """Validate, queue, and schedule one explicit analysis-only mission."""
+        """Validate, queue, and schedule one explicit analysis-only mission.
+
+        ``run_id`` names a run only one caller may create, as the next
+        occurrence of a series is; the others get the run that was saved.
+        """
 
         clean_objective = objective.strip()
         clean_provider_id = provider_id.strip()
@@ -554,7 +572,7 @@ class MissionService:
                 )
 
         run = AgentRun(
-            id=str(uuid4()),
+            id=run_id or str(uuid4()),
             engagement_id=engagement_id,
             objective=clean_objective,
             status=RunStatus.QUEUED,
@@ -577,7 +595,10 @@ class MissionService:
                     else {}
                 ),
                 **(
-                    {"repeat_interval_seconds": repeat_interval_seconds}
+                    {
+                        "repeat_interval_seconds": repeat_interval_seconds,
+                        RECURRENCE_PENDING: True,
+                    }
                     if repeat_interval_seconds
                     else {}
                 ),
@@ -649,33 +670,46 @@ class MissionService:
                 raise MissionCapacityError(
                     "local mission concurrency limit has been reached"
                 )
-            run, _ = await self.store.create_with_event(
-                run,
-                run_id=run.id,
-                event_type="run.queued",
-                project_workspace_binding=(
-                    engagement.id,
-                    engagement.workspace_path,
-                ),
-                event_payload={
-                    "objective": clean_objective,
-                    "provider_id": profile.id,
-                    "model": clean_model,
-                    "budget": budget.model_dump(mode="json"),
-                    "analysis_only": not selected_action_tools,
-                    **(
-                        {
-                            "tool_names": selected_action_tools,
-                            "command_tool_names": selected_tools,
-                            "mcp_server_ids": [item.id for item in mcp_profiles],
-                        }
-                        if selected_action_tools
-                        else {}
+            try:
+                run, _ = await self.store.create_with_event(
+                    run,
+                    run_id=run.id,
+                    event_type="run.queued",
+                    project_workspace_binding=(
+                        engagement.id,
+                        engagement.workspace_path,
                     ),
-                },
-                actor_id=actor_id,
-                idempotency_key="run:queued",
-            )
+                    event_payload={
+                        "objective": clean_objective,
+                        "provider_id": profile.id,
+                        "model": clean_model,
+                        "budget": budget.model_dump(mode="json"),
+                        "analysis_only": not selected_action_tools,
+                        **(
+                            {
+                                "tool_names": selected_action_tools,
+                                "command_tool_names": selected_tools,
+                                "mcp_server_ids": [item.id for item in mcp_profiles],
+                            }
+                            if selected_action_tools
+                            else {}
+                        ),
+                    },
+                    actor_id=actor_id,
+                    idempotency_key="run:queued",
+                )
+            except ConflictError:
+                if run_id is None:
+                    raise
+                # diagnostic-expected: another worker saved this occurrence
+                # first and owns its lease and timer.
+                try:
+                    return await self.store.get(AgentRun, run_id)
+                except (
+                    NotFoundError
+                ):  # diagnostic-expected: the conflict was not about this run
+                    pass
+                raise
             if browser_autonomy is not None:
                 if self.browser_automation_service is None:
                     raise MissionServiceUnavailable(
@@ -687,6 +721,8 @@ class MissionService:
                         engagement_id,
                         browser_autonomy,
                         actor_id,
+                        # The approved duration covers the run, not its wait.
+                        starts_at=scheduled_for or utc_now(),
                     )
                 except Exception as exc:
                     (
@@ -1049,27 +1085,10 @@ class MissionService:
     async def _execute(self, queued: AgentRun, provider: ModelProvider) -> None:
         try:
             await self._wait_for_start(queued.id)
-            current = await self.store.get(AgentRun, queued.id)
-            if current.status == RunStatus.CANCELLING:
-                reason, actor = self._cancel_reasons.get(
-                    queued.id, ("Stopped before mission start", "operator")
-                )
-                (await self._finalize_cancelled(queued.id, reason, actor))
+            if await self._claim_start(queued.id) is None:
                 return
-            if current.status != RunStatus.QUEUED:
-                raise MissionStateError(
-                    f"run {current.id} cannot start from {current.status.value}"
-                )
-            started_at = utc_now()
-            (
-                await self.store.update(
-                    AgentRun,
-                    current.id,
-                    {"status": RunStatus.PLANNING, "started_at": started_at},
-                    expected_revision=current.revision,
-                )
-            )
             components = await self._components(queued, provider)
+            await self._begin_browser_control(queued)
             assert self.checkpoint_path is not None
             async with self.runtime_factory(
                 checkpoint_path=self.checkpoint_path,
@@ -1160,13 +1179,6 @@ class MissionService:
             elif latest.status not in _TERMINAL_RUN_STATUSES:
                 (await self._finalize_failed(queued.id, self._safe_error(exc)))
         finally:
-            recurrence_source = await self.store.get(AgentRun, queued.id)
-            if recurrence_source.status in _TERMINAL_RUN_STATUSES:
-                await self._revoke_browser_control(
-                    recurrence_source.id,
-                    f"Mission reached terminal state: {recurrence_source.status.value}",
-                    "system",
-                )
             await self._discard_finished_checkpoints([queued.id])
             async with self._lock:
                 current_task = asyncio.current_task()
@@ -1174,8 +1186,115 @@ class MissionService:
                     self._tasks.pop(queued.id, None)
                 self._scheduled_tasks.pop(queued.id, None)
                 self._cancel_reasons.pop(queued.id, None)
-            if recurrence_source.status == RunStatus.COMPLETE and not self._closed:
-                await self._schedule_recurrence(recurrence_source)
+            await self._settle_finished_run(queued.id)
+
+    async def _claim_start(self, run_id: str) -> AgentRun | None:
+        """Take a queued run for this worker; None when it is not ours to start.
+
+        A run another worker already started, or that ended meanwhile, is left
+        as it is: failing it here would end that worker's mission.
+        """
+
+        for _ in range(REVISE_ATTEMPTS):
+            current = await self.store.get(AgentRun, run_id)
+            if current.status == RunStatus.CANCELLING:
+                reason, actor = self._cancel_reasons.get(
+                    run_id, ("Stopped before mission start", "operator")
+                )
+                await self._finalize_cancelled(run_id, reason, actor)
+                return None
+            if current.status != RunStatus.QUEUED:
+                return None
+            try:
+                return await self.store.update(
+                    AgentRun,
+                    current.id,
+                    {"status": RunStatus.PLANNING, "started_at": utc_now()},
+                    expected_revision=current.revision,
+                )
+            except ConflictError:  # diagnostic-expected: decide again on the newest run
+                continue
+        raise MissionStateError(f"run {run_id} kept changing while it started")
+
+    async def _settle_finished_run(self, run_id: str) -> None:
+        """Release a finished run's browser and save its next occurrence.
+
+        Every way a run finishes ends here: its first start, the resume after
+        an approval, and the recovery after a restart. Repeating it is safe.
+        """
+
+        run = await self.store.get(AgentRun, run_id)
+        if run.status not in _FINISHED_RUN_STATUSES:
+            return
+        await self._revoke_browser_control(
+            run.id, f"Mission reached terminal state: {run.status.value}", "system"
+        )
+        if run.status == RunStatus.COMPLETE and not self._closed:
+            await self._schedule_recurrence(run)
+
+    async def _never_started(self, run: AgentRun) -> bool:
+        """Whether a queued run is proven never to have started.
+
+        ``started_at`` is saved with the claim that starts a run, before its
+        graph; a run queued again for recovery keeps it.
+        """
+
+        return (
+            run.status == RunStatus.QUEUED
+            and run.started_at is None
+            and await self._nothing_ran(run)
+        )
+
+    async def _nothing_ran(self, run: AgentRun) -> bool:
+        """Whether no plan, attempt, tool call or checkpoint of the run exists.
+
+        The plan saves its tasks before any of them is dispatched, so a run
+        without tasks has had no effect. Records that cannot be read prove
+        nothing, and the run is then recovered instead of started.
+        """
+
+        try:
+            for model in (Task, AgentAttempt, ToolCall):
+                if await self.store.find_entities(
+                    model, {"run_id": run.id}, engagement_id=run.engagement_id, limit=1
+                ):
+                    return False
+            path = self.checkpoint_path
+            if path is None or not path.exists():
+                return True
+            async with LatestCheckpointSqliteSaver.from_conn_string(
+                str(path)
+            ) as checkpointer:
+                return (
+                    await checkpointer.aget_tuple(
+                        {"configurable": {"thread_id": run.id}}
+                    )
+                    is None
+                )
+        except Exception as exc:
+            record_caught_exception(
+                "missions",
+                "missions.restart_recovery.records_unreadable",
+                "A Mission's saved work could not be read, so it is not started anew.",
+                exc,
+                stage="startup-recovery",
+            )
+            return False
+
+    async def _begin_browser_control(self, run: AgentRun) -> None:
+        """Start the browser lease the operator approved, now the run starts."""
+
+        if (
+            self.browser_automation_service is None
+            or run.metadata.get("browser_autonomy") is None
+        ):
+            return
+        try:
+            await self.browser_automation_service.begin_lease(run.id)
+        except Exception as exc:
+            raise MissionConfigurationError(
+                f"browser automation lease could not start: {self._safe_error(exc)}"
+            ) from exc
 
     async def _schedule_recurrence(self, prior: AgentRun) -> None:
         interval = prior.metadata.get("repeat_interval_seconds")
@@ -1183,7 +1302,7 @@ class MissionService:
             return
         try:
             successor = await self._start_recurrence(prior, interval)
-        except (MissionServiceError, NotFoundError) as exc:
+        except (MissionServiceError, NotFoundError, ConflictError) as exc:
             # The occurrence itself completed; a scheduling failure must end the
             # series visibly on that run instead of failing the finished task.
             record_caught_exception(
@@ -1197,8 +1316,35 @@ class MissionService:
             return
         (await self._clear_recurrence_failure(prior.id, successor.id))
 
+    async def _next_occurrence_id(self, prior: AgentRun) -> tuple[str, AgentRun | None]:
+        """The id of the run that follows ``prior``, and that run if it exists.
+
+        The id derives from ``prior``, so storage refuses a second successor
+        however many workers or restarts schedule it. An occurrence refused
+        before it ever started leaves its place to the next id.
+        """
+
+        attempt = 0
+        while True:
+            run_id = str(
+                uuid5(NAMESPACE_URL, f"nebula:mission-recurrence:{prior.id}:{attempt}")
+            )
+            try:
+                existing = await self.store.get(AgentRun, run_id)
+            except (
+                NotFoundError
+            ):  # diagnostic-expected: this occurrence is not saved yet
+                return run_id, None
+            if existing.status != RunStatus.FAILED or existing.started_at is not None:
+                return run_id, existing
+            attempt += 1
+
     async def _start_recurrence(self, prior: AgentRun, interval: int) -> AgentRun:
+        successor_id, existing = await self._next_occurrence_id(prior)
+        if existing is not None:
+            return existing
         return await self.start_mission(
+            run_id=successor_id,
             engagement_id=prior.engagement_id,
             name=str(prior.metadata.get("name") or prior.objective),
             objective=prior.objective,
@@ -1322,6 +1468,7 @@ class MissionService:
                 if self._tasks.get(run.id) is current_task:
                     self._tasks.pop(run.id, None)
                 self._cancel_reasons.pop(run.id, None)
+            await self._settle_finished_run(run.id)
 
     async def _components(
         self, run: AgentRun, provider: ModelProvider
@@ -1371,7 +1518,12 @@ class MissionService:
             if str(item.metadata.get("series_id") or "") == series_id
             and item.id != exclude_run_id
             and item.status
-            in {RunStatus.QUEUED, RunStatus.RUNNING, RunStatus.WAITING_APPROVAL}
+            in {
+                RunStatus.QUEUED,
+                RunStatus.PLANNING,
+                RunStatus.RUNNING,
+                RunStatus.WAITING_APPROVAL,
+            }
         ]
 
     async def _all_runs(self) -> AsyncIterator[AgentRun]:
@@ -1435,27 +1587,35 @@ class MissionService:
     async def _clear_recurrence_failure(
         self, run_id: str, successor_run_id: str
     ) -> None:
-        latest = await self.store.get(AgentRun, run_id)
-        if "recurrence_error" not in latest.metadata:
-            return
-        metadata = {
-            key: value
-            for key, value in latest.metadata.items()
-            if key != "recurrence_error"
-        }
-        (
-            await self.store.update_with_event(
-                AgentRun,
-                latest.id,
-                {"metadata": metadata},
-                expected_revision=latest.revision,
-                run_id=latest.id,
-                event_type="run.recurrence_scheduled",
-                event_payload={"successor_run_id": successor_run_id},
-                actor_id="system",
-                idempotency_key=f"run:recurrence_scheduled:{successor_run_id}",
-            )
-        )
+        for attempt in range(1, REVISE_ATTEMPTS + 1):
+            latest = await self.store.get(AgentRun, run_id)
+            settled = {"recurrence_error", RECURRENCE_PENDING}
+            if not settled & latest.metadata.keys():
+                return
+            try:
+                await self.store.update_with_event(
+                    AgentRun,
+                    latest.id,
+                    {
+                        "metadata": {
+                            key: value
+                            for key, value in latest.metadata.items()
+                            if key not in settled
+                        }
+                    },
+                    expected_revision=latest.revision,
+                    run_id=latest.id,
+                    event_type="run.recurrence_scheduled",
+                    event_payload={"successor_run_id": successor_run_id},
+                    actor_id="system",
+                    idempotency_key=f"run:recurrence_scheduled:{successor_run_id}",
+                )
+                return
+            except (
+                ConflictError
+            ):  # diagnostic-expected: clear the mark on the newest run
+                if attempt == REVISE_ATTEMPTS:
+                    raise
 
     async def _finalize_cancelled(
         self, run_id: str, reason: str, actor_id: str
@@ -1674,48 +1834,64 @@ class MissionService:
                     and self._tasks.get(run_id) is asyncio.current_task()
                 ):
                     self._tasks.pop(run_id, None)
+            await self._settle_finished_run(run_id)
+
+    async def _claim_recovery(self, run_id: str, attempt: int) -> AgentRun | None:
+        """Take a run queued for recovery; None when another worker has it."""
+
+        for _ in range(REVISE_ATTEMPTS):
+            current = await self.store.get(AgentRun, run_id)
+            if current.status != RunStatus.QUEUED:
+                return None
+            recovery = current.metadata.get("restart_recovery")
+            recovery = dict(recovery) if isinstance(recovery, dict) else {}
+            generation = int(recovery.get("generation") or 0)
+            try:
+                claimed, _ = await self.store.update_with_event(
+                    AgentRun,
+                    current.id,
+                    {
+                        "status": RunStatus.RUNNING,
+                        "started_at": current.started_at or utc_now(),
+                        "metadata": {
+                            **current.metadata,
+                            "restart_recovery": {
+                                **recovery,
+                                "state": "running",
+                                "attempt": attempt,
+                                "started_at": utc_now().isoformat(),
+                            },
+                        },
+                    },
+                    expected_revision=current.revision,
+                    run_id=current.id,
+                    event_type="run.recovery_started",
+                    event_payload={
+                        "summary": "automatic restart recovery resumed the durable checkpoint",
+                        "attempt": attempt,
+                    },
+                    actor_id="system",
+                    idempotency_key=(
+                        f"run:automatic_restart_recovery_started:{generation}:{attempt}"
+                    ),
+                )
+                return claimed
+            except ConflictError:  # diagnostic-expected: decide again on the newest run
+                continue
+        raise MissionStateError(f"run {run_id} kept changing while it recovered")
 
     async def _recover_execute(self, run_id: str, provider: ModelProvider) -> None:
         """Resume one Mission checkpoint; never ask the operator to classify effects."""
 
         for attempt in range(1, 4):
+            current = await self._claim_recovery(run_id, attempt)
+            if current is None:
+                return
+            recovery = dict(current.metadata["restart_recovery"])
+            generation = int(recovery.get("generation") or 0)
             try:
-                current = await self.store.get(AgentRun, run_id)
-                if current.status in _TERMINAL_RUN_STATUSES:
-                    return
-                recovery = current.metadata.get("restart_recovery")
-                recovery = dict(recovery) if isinstance(recovery, dict) else {}
-                generation = int(recovery.get("generation") or 0)
-                if current.status == RunStatus.QUEUED:
-                    current, _ = await self.store.update_with_event(
-                        AgentRun,
-                        current.id,
-                        {
-                            "status": RunStatus.RUNNING,
-                            "metadata": {
-                                **current.metadata,
-                                "restart_recovery": {
-                                    **recovery,
-                                    "state": "running",
-                                    "attempt": attempt,
-                                    "started_at": utc_now().isoformat(),
-                                },
-                            },
-                        },
-                        expected_revision=current.revision,
-                        run_id=current.id,
-                        event_type="run.recovery_started",
-                        event_payload={
-                            "summary": "automatic restart recovery resumed the durable checkpoint",
-                            "attempt": attempt,
-                        },
-                        actor_id="system",
-                        idempotency_key=(
-                            "run:automatic_restart_recovery_started:"
-                            f"{generation}:{attempt}"
-                        ),
-                    )
                 components = await self._components(current, provider)
+                await self._begin_browser_control(current)
                 assert self.checkpoint_path is not None
                 async with self.runtime_factory(
                     checkpoint_path=self.checkpoint_path,
@@ -1723,7 +1899,23 @@ class MissionService:
                     supervisor=components.supervisor,
                     specialists=components.specialists,
                 ) as runtime:
-                    state = await runtime.recover(current.id)
+                    try:
+                        state = await runtime.recover(current.id)
+                    except MissionNotCheckpointed:
+                        # diagnostic-expected: Core stopped after the claim and
+                        # before the graph began. Starting is safe only when
+                        # no work of the run exists.
+                        if not await self._nothing_ran(current):
+                            raise
+                        state = await runtime.start(
+                            engagement_id=current.engagement_id,
+                            objective=current.objective,
+                            budget=current.budget,
+                            run_id=current.id,
+                            provider_id=current.supervisor_provider_id,
+                            model=current.supervisor_model,
+                            context=components.context,
+                        )
                 latest = await self.store.get(AgentRun, current.id)
                 if latest.status in _TERMINAL_RUN_STATUSES:
                     latest_recovery = latest.metadata.get("restart_recovery")

@@ -285,6 +285,7 @@ async def test_terminal_background_process_without_callback_becomes_unknown_fail
         )
         chat = ChatService(
             store,
+            artifact_store=manager.artifact_store,
             provider_factory=lambda _: FakeProvider(profile.id, local=True),
             workspace_resolver=lambda _: tmp_path / "workspaces" / engagement.id,
         )

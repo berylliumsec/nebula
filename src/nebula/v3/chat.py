@@ -4272,24 +4272,21 @@ class ChatService:
                 # Materializing would leave the turn neither waiting nor
                 # resumable; it stays waiting until the hold is released.
                 continue
+            materialized: ChatTurn | None = None
             try:
-                (
-                    await self._materialize_callback_result(
-                        latest,
-                        pending_entry,
-                        execution,
-                        callback_received=bool(
-                            execution.metadata.get("results_received")
-                        ),
-                    )
+                # Prepared first: while the turn cannot resume (its provider is
+                # disabled, say) it stays waiting and the next pass retries it.
+                # A routing turn nobody drives is found by no later pass.
+                prepared = await self.prepare_resume(waiting_turn.id)
+                if self.has_active_provider_turn(waiting_turn.id):
+                    continue
+                materialized, _entry, _output = await self._materialize_callback_result(
+                    latest,
+                    pending_entry,
+                    execution,
+                    callback_received=bool(execution.metadata.get("results_received")),
                 )
-                resumed.append(
-                    (
-                        await self.start_provider_turn(
-                            (await self.prepare_resume(waiting_turn.id))
-                        )
-                    )
-                )
+                resumed.append((await self.start_provider_turn(prepared)))
             except Exception as exc:
                 record_caught_exception(
                     "chat",
@@ -4298,7 +4295,45 @@ class ChatService:
                     exc,
                     stage="callback-recovery",
                 )
+                if materialized is not None:
+                    await self._recover_unstarted_callback_turn(materialized)
         return resumed
+
+    async def _recover_unstarted_callback_turn(self, turn: ChatTurn) -> None:
+        """Hand a turn whose saved callback result could not start to recovery.
+
+        The result is already in its history, so nothing runs again: the turn
+        is interrupted as after a Core restart and the next recovery pass
+        resumes it. A turn another wake owns or moved is left alone.
+        """
+
+        try:
+            latest = await self.store.get(ChatTurn, turn.id)
+            if (
+                latest.status != ChatTurnStatus.ROUTING
+                or latest.revision != turn.revision
+                or latest.execution_claim_id is not None
+                or self.has_active_provider_turn(latest.id)
+            ):
+                return
+            await self._interrupt_orphaned_turn(
+                latest,
+                await self.store.find_entities(ToolCall, {"chat_turn_id": latest.id}),
+                await self.store.find_entities(
+                    NativeHookExecution, {"chat_turn_id": latest.id}
+                ),
+                cause="Core could not start the next step",
+                recovery_cause="core_restart",
+            )
+            await self.provider_scheduler.withdraw(latest.id)
+        except Exception as exc:
+            record_caught_exception(
+                "chat",
+                "chat.callback.unstarted_turn_not_recovered",
+                "A response whose callback result was saved could not be handed to recovery.",
+                exc,
+                stage="callback-recovery",
+            )
 
     async def _callback_wait_candidates(self) -> list[_CallbackWait]:
         """Process callback waits whose producer can no longer deliver a result.
@@ -17439,11 +17474,17 @@ class ChatService:
         for snapshot in prepared.hook_snapshots:
             if event_name not in snapshot.manifest.events:
                 continue
-            attempts = [item for item in executions if item.hook_id == snapshot.id]
+            # An attempt Core interrupted that has no side effects reruns; it
+            # is not one of the turn's checks, so the numbering skips it. One
+            # that may have had an effect still counts and never runs again.
+            attempts = [
+                item
+                for item in executions
+                if item.hook_id == snapshot.id
+                and not (item.status == "interrupted" and item.side_effects == "none")
+            ]
             prior = attempts[attempt] if len(attempts) > attempt else None
-            if prior is not None and not (
-                prior.status == "interrupted" and prior.side_effects == "none"
-            ):
+            if prior is not None:
                 if (
                     prior.status in {"failed", "timed_out"}
                     and snapshot.manifest.failure_policy == "block"
