@@ -7,6 +7,17 @@ function pairingFromFragment() {
   return secret ? {secret, code: fragment.get("code") ?? ""} : undefined;
 }
 
+async function refusal(response: Response): Promise<string> {
+  const detail: unknown = (await response.json().catch(() => {
+    // diagnostic-expected: a proxy or stopped Core can answer without JSON; the caller records the refusal.
+    return undefined;
+  }))?.detail;
+  if (typeof detail === "string" && detail) return detail;
+  // A validation failure lists its fields instead of one message.
+  if (response.status === 422) return "The pairing link is incomplete, or the code or device name is not valid. Check them, or create a new pairing link.";
+  return "Pairing was rejected.";
+}
+
 export function PairingGate({ children }: { children: ReactNode }) {
   const [pairing, setPairing] = useState(pairingFromFragment);
   const [code, setCode] = useState(() => pairingFromFragment()?.code ?? "");
@@ -40,7 +51,7 @@ export function PairingGate({ children }: { children: ReactNode }) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ secret: pairing.secret, confirmation_code: code, name }),
       });
-      if (!response.ok) throw new Error((await response.json()).detail ?? "Pairing was rejected.");
+      if (!response.ok) throw new Error(await refusal(response));
       window.location.replace("/");
     } catch (caught) {
       logCaughtDiagnostic("interface.device_pairing.redeem_failed", "This browser could not redeem the device pairing.", caught, "device-pairing");

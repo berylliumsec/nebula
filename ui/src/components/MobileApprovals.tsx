@@ -12,11 +12,11 @@ function exactRequest(approval: ApprovalSummary): string {
 /** Pending approvals, shown first on the phone Activity tab. Never collapsed. */
 export function MobileApprovals() {
   const { approvals, previewMode, resolveApproval } = useWorkspace();
-  const [busyId, setBusyId] = useState<string>();
+  const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(new Set());
   const [error, setError] = useState<string>();
   if (!approvals.length) return null;
   const decide = async (id: string, decision: ApprovalDecision) => {
-    setBusyId(id);
+    setBusyIds((current) => new Set(current).add(id));
     setError(undefined);
     try {
       await resolveApproval(id, { decision });
@@ -24,7 +24,7 @@ export function MobileApprovals() {
       void logCaughtDiagnostic("interface.mobile_approvals.decision_failed", "A handled interface operation failed.", caught, "mobile_approvals");
       setError(caught instanceof Error ? caught.message : "The approval decision could not be saved.");
     } finally {
-      setBusyId(undefined);
+      setBusyIds((current) => new Set([...current].filter((item) => item !== id)));
     }
   };
   return <section className="mobile-approvals" aria-labelledby="mobile-approvals-title">
@@ -39,8 +39,8 @@ export function MobileApprovals() {
       <pre aria-label="Exact request">{exactRequest(approval)}</pre>
       {approval.expectedEffects && <p>{approval.expectedEffects}</p>}
       <footer>
-        <button className="button secondary" type="button" disabled={previewMode || busyId === approval.id} onClick={() => void decide(approval.id, "reject")}><X size={16} aria-hidden="true" /> Reject</button>
-        <button className="button primary" type="button" disabled={previewMode || busyId === approval.id} onClick={() => void decide(approval.id, "approve")}><Check size={16} aria-hidden="true" /> Approve once</button>
+        <button className="button secondary" type="button" disabled={previewMode || busyIds.has(approval.id)} onClick={() => void decide(approval.id, "reject")}><X size={16} aria-hidden="true" /> Reject</button>
+        <button className="button primary" type="button" disabled={previewMode || busyIds.has(approval.id)} onClick={() => void decide(approval.id, "approve")}><Check size={16} aria-hidden="true" /> Approve once</button>
       </footer>
     </article>)}
   </section>;
