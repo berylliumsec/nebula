@@ -5869,12 +5869,22 @@ async def test_grok_project_gateway_alias_reads_linked_folder_and_rejects_unknow
             assert all(
                 len("nebula__" + tool["name"]) <= 64 for tool in catalog["tools"]
             )
-            schema_alias = _portable_gateway_tool_name(
-                "runtime_76c95459a5_model.discover_schema"
+            # The application-model tools are offered on demand: named in the
+            # directory and called through the catalog's own portable alias.
+            search_alias = _portable_gateway_tool_name("tool_catalog.search")
+            [search] = [
+                tool for tool in catalog["tools"] if tool["name"] == search_alias
+            ]
+            assert "model.discover_schema" in search["description"]
+            assert not any(
+                "discover_schem" in tool["name"] for tool in catalog["tools"]
             )
-            assert schema_alias in {tool["name"] for tool in catalog["tools"]}
             response = await client.request(
-                "tools/call", {"name": schema_alias, "arguments": {}}
+                "tools/call",
+                {
+                    "name": _portable_gateway_tool_name("tool_catalog.call"),
+                    "arguments": {"name": "model.discover_schema", "arguments": {}},
+                },
             )
             assert response.get("isError") is not True
             schema_calls = [
