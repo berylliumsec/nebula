@@ -6,6 +6,7 @@ from tests.v3.async_test_support import (
 
 import asyncio
 import base64
+import errno
 import hashlib
 import os
 import shutil
@@ -20,6 +21,7 @@ import pytest
 from tests.v3.async_test_support import AsyncTestClient as TestClient
 from pydantic import ValidationError
 
+from nebula.v3 import terminal_history
 from nebula.v3.api import create_app
 from nebula.v3.artifacts import ArtifactStore
 from nebula.v3.butler_capabilities import ButlerCapabilities
@@ -1991,6 +1993,57 @@ async def test_terminal_audit_persistence_failure_emits_gap_and_retains_spool(
         ".raw",
     ]
     await service.close_attachment(attachment)
+
+
+@pytest.mark.parametrize("fails_at", ["command_start", "output"])
+async def test_a_full_disk_ends_the_terminal_and_records_the_audit_gap(
+    tmp_path, monkeypatch, fails_at
+):
+    store, engagement, runner, _platform, service = await continuity_fixture(tmp_path)
+    history = TerminalCommandHistory(
+        store.database,
+        store=store,
+        artifact_store=ArtifactStore(tmp_path / "disk-full-artifacts"),
+    )
+    service.bind_command_history(history)
+    started, _attachment = await start_controllable_terminal(service, engagement)
+    session = service._sessions[started.session_id]
+    process = runner.processes[0]
+    start_marker, _end = _command_markers("nmap -sV host", session.audit_nonce)
+
+    def full(*_args, **_kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    if fails_at == "output":
+        await process.emit(start_marker + b"scanning")
+        while session.parser.active_command is None:
+            await asyncio.sleep(0.01)
+        monkeypatch.setattr(terminal_history, "SPOOL_SYNC_INTERVAL_BYTES", 1)
+    monkeypatch.setattr(terminal_history, "_write_spool_metadata", full)
+    await process.emit(start_marker if fails_at == "command_start" else b"more")
+    await asyncio.wait_for(session.finished.wait(), timeout=5)
+
+    # Before, the container kept running while Stop and shutdown waited forever.
+    await asyncio.wait_for(service.close(started.session_id), timeout=5)
+    await asyncio.wait_for(service.shutdown(), timeout=5)
+    assert process.closed == 1
+    assert (await service.list_sessions(engagement.id)).sessions == []
+    gaps = [
+        event.payload
+        for event in await store.replay_operation_events(started.session_id)
+        if event.event_type == "container_terminal.audit_gap"
+    ]
+    assert [(gap["status"], gap["error"]) for gap in gaps] == [
+        ("capture_failed", "OSError")
+    ]
+    assert gaps[0]["shell_sequence"] == ("2" if fails_at == "output" else None)
+    assert (await history.status(engagement.id)).audit_gap_count == 1
+    if fails_at == "output":
+        # The spool stays, so the next start recovers what reached the disk.
+        monkeypatch.undo()
+        assert await history.recover_spools() == 1
+        recovered = (await history.list(engagement.id)).records
+        assert [record.command for record in recovered] == ["nmap -sV host"]
 
 
 async def test_terminal_stream_strips_split_markers_and_persists_audited_result(

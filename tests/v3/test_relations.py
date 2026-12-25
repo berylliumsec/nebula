@@ -554,3 +554,134 @@ async def test_note_edits_keep_source_references_the_arrays_do_not_carry(tmp_pat
 
 
 pytestmark = pytest.mark.anyio
+
+
+@pytest.mark.parametrize("kind", ["asset", "finding", "note"])
+async def test_a_target_linked_only_by_a_relation_cannot_be_deleted(tmp_path, kind):
+    store = NebulaStore(tmp_path / "relation-guard.db")
+    project = await store.create(Engagement(name="Guarded relations"))
+    client, headers = _relation_client(store, tmp_path)
+
+    async def make(resource, **fields):
+        response = await client.post(
+            f"/api/v1/{resource}",
+            headers=headers,
+            json={"engagement_id": project.id, **fields},
+        )
+        assert response.status_code == 201
+        return response.json()
+
+    target_path, target, holder_path, holder, source, predicate, field = {
+        "asset": lambda: (
+            "assets",
+            {"name": "Gateway"},
+            "findings",
+            {"title": "Issue"},
+            "finding",
+            "affects",
+            "asset_ids",
+        ),
+        "finding": lambda: (
+            "findings",
+            {"title": "Issue"},
+            "reports",
+            {"title": "Report"},
+            "report",
+            "includes",
+            "finding_ids",
+        ),
+        "note": lambda: (
+            "observations",
+            {"title": "Note", "observation_type": "note"},
+            "reports",
+            {"title": "Report"},
+            "report",
+            "includes",
+            "observation_ids",
+        ),
+    }[kind]()
+    target = await make(target_path, **target)
+    holder = await make(holder_path, **holder)
+    linked = await client.post(
+        f"/api/v1/projects/{project.id}/relations",
+        headers=headers,
+        json={
+            "source": {"project_id": project.id, "kind": source, "id": holder["id"]},
+            "predicate": predicate,
+            "target": {"project_id": project.id, "kind": kind, "id": target["id"]},
+        },
+    )
+    assert linked.status_code == 201
+
+    blocked = await client.delete(
+        f"/api/v1/{target_path}/{target['id']}", headers=headers
+    )
+    assert blocked.status_code == 409
+    assert f"{holder_path}.{field}" in blocked.json()["detail"]
+
+    # Deleting the holder leaves nothing that references the target.
+    for path, entity in ((holder_path, holder), (target_path, target)):
+        deleted = await client.delete(f"/api/v1/{path}/{entity['id']}", headers=headers)
+        assert deleted.status_code == 204
+
+
+async def test_an_edge_that_already_dangles_does_not_block_edits(tmp_path):
+    store = NebulaStore(tmp_path / "relation-dangling.db")
+    project = await store.create(Engagement(name="Dangling relations"))
+    gone = await store.create(Asset(engagement_id=project.id, name="Gone"))
+    kept = await store.create(Asset(engagement_id=project.id, name="Kept"))
+    client, headers = _relation_client(store, tmp_path)
+    finding = (
+        await client.post(
+            "/api/v1/findings",
+            headers=headers,
+            json={
+                "engagement_id": project.id,
+                "title": "Issue",
+                "asset_ids": [gone.id, kept.id],
+            },
+        )
+    ).json()
+    # What an earlier release left behind: the asset went, its edge stayed.
+    await store.delete(Asset, gone.id)
+    url = f"/api/v1/findings/{finding['id']}"
+
+    assert (await client.get(url, headers=headers)).json()["asset_ids"] == [kept.id]
+    renamed = await client.patch(
+        url, headers=headers, json={"changes": {"title": "Renamed"}}
+    )
+
+    assert renamed.status_code == 200
+    assert renamed.json()["asset_ids"] == [kept.id]
+    edges = await _edge_ids(client, headers, project.id, "finding", finding["id"])
+    assert set(edges) == {("affects", finding["id"], kept.id)}
+
+
+async def test_a_signed_report_keeps_a_deleted_finding_it_included(tmp_path):
+    store = NebulaStore(tmp_path / "relation-signed.db")
+    project = await store.create(Engagement(name="Signed report"))
+    finding = await store.create(Finding(engagement_id=project.id, title="Issue"))
+    service = ResourceRelationService(store)
+    reports = [
+        await service.create_legacy_entity(
+            Report(
+                engagement_id=project.id,
+                title=status.value,
+                status=status,
+                finding_ids=[finding.id],
+                signed_off_by="operator-1",
+                signed_off_at=utc_now(),
+            )
+            if status == ReportStatus.FINAL
+            else Report(
+                engagement_id=project.id, title="Draft", finding_ids=[finding.id]
+            )
+        )
+        for status in (ReportStatus.FINAL, ReportStatus.DRAFT)
+    ]
+    await store.delete(Finding, finding.id)
+
+    signed, draft = await service.project_legacy_many(reports)
+
+    assert signed.finding_ids == [finding.id]
+    assert draft.finding_ids == []

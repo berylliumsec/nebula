@@ -202,6 +202,89 @@ async def _fixture(tmp_path):
     return store, artifacts, engagement, policy, runner, service, request
 
 
+async def _confirmed(service, request, key):
+    preview = await service.preflight(request)
+    return ExecutionStartRequest(
+        **request.model_dump(),
+        preview_token=preview.preview_token,
+        preview_fingerprint=preview.preview_fingerprint,
+        client_idempotency_key=key,
+    )
+
+
+async def test_a_second_run_is_saved_as_queued_and_a_reset_waits_for_the_run(tmp_path):
+    store, _, engagement, _, _, service, request = await _fixture(tmp_path)
+    running, release = asyncio.Event(), asyncio.Event()
+
+    class Held:
+        async def run_stream(self, request, **_kwargs):
+            running.set()
+            await release.wait()
+            now = utc_now()
+            return SandboxResult(
+                command=request.command,
+                image=request.image,
+                runtime="stub",
+                started_at=now,
+                completed_at=now,
+                duration_seconds=0,
+                exit_code=0,
+                stdout="",
+                stderr="",
+            )
+
+    service.tool_platform.runner = Held()
+    first = await service.start(await _confirmed(service, request, "first"))
+    await asyncio.wait_for(running.wait(), timeout=5)
+
+    second = await asyncio.wait_for(
+        service.start(await _confirmed(service, request, "second")), timeout=5
+    )
+    assert second.status == OperatorExecutionStatus.QUEUED
+
+    order = []
+
+    async def reset():
+        async with service.engagement_lock(engagement.id):
+            order.append("reset")
+            for item in (first, second):
+                order.append((await store.get(OperatorExecution, item.id)).status)
+
+    resetting = asyncio.create_task(reset())
+    # A reset that waits for a run does not block a new run from being queued.
+    third = await asyncio.wait_for(
+        service.start(await _confirmed(service, request, "third")), timeout=5
+    )
+    assert not order
+    tasks = [service._tasks[item.id] for item in (first, second, third)]
+    release.set()
+    await asyncio.wait_for(asyncio.gather(resetting, *tasks), timeout=10)
+    # The reset saw the first run finished and no run in progress.
+    assert order[:2] == ["reset", OperatorExecutionStatus.COMPLETED]
+    assert OperatorExecutionStatus.RUNNING not in order
+    for item in (second, third):
+        final = await store.get(OperatorExecution, item.id)
+        assert final.status == OperatorExecutionStatus.COMPLETED
+
+
+async def test_no_run_is_queued_or_started_while_a_workspace_changes(tmp_path):
+    store, _, engagement, _, runner, service, request = await _fixture(tmp_path)
+    start = await _confirmed(service, request, "during-reset")
+    lock = service.engagement_lock(engagement.id)
+
+    async with lock:
+        starting = asyncio.create_task(service.start(start))
+        await asyncio.sleep(0.05)
+        assert not starting.done()
+        assert await store.count(OperatorExecution) == 0
+        waiter = asyncio.create_task(lock.acquire())
+        await asyncio.sleep(0)
+        waiter.cancel()
+    execution = await asyncio.wait_for(starting, timeout=5)
+    await service._tasks[execution.id]
+    assert not lock.run.locked() and not lock.admission.locked()
+
+
 async def test_run_capability_requires_unrestricted_network_runtime(tmp_path):
     (
         _store,

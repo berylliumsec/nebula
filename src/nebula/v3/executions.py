@@ -191,6 +191,38 @@ class ExecutionPreflightResponse(NebulaModel):
     expires_at: datetime | None = None
 
 
+class WorkspaceOperationLock:
+    """Keep runs, admissions and workspace changes of one engagement apart.
+
+    ``run`` is held for a whole execution and ``admission`` only while one is
+    saved as queued. Changing or removing the workspace takes both, so it never
+    overlaps a run or races a new one, while a run never blocks admission.
+    """
+
+    def __init__(self) -> None:
+        self.run = asyncio.Lock()
+        self.admission = asyncio.Lock()
+
+    async def acquire(self) -> None:
+        # Waiting for a run must not hold admission, so ``run`` comes first.
+        await self.run.acquire()
+        try:
+            await self.admission.acquire()
+        except BaseException:  # diagnostic-expected: re-raised; a cancelled waiter must not keep the run lock.
+            self.run.release()
+            raise
+
+    def release(self) -> None:
+        self.admission.release()
+        self.run.release()
+
+    async def __aenter__(self) -> None:
+        await self.acquire()
+
+    async def __aexit__(self, *_exc_info: object) -> None:
+        self.release()
+
+
 class ExecutionService:
     def __init__(
         self,
@@ -212,15 +244,17 @@ class ExecutionService:
         self.operator_id = operator_id or (lambda: "system")
         self._preview_secret = os.urandom(32)
         self._global_slots = asyncio.Semaphore(max_concurrency)
-        self._engagement_locks: dict[str, asyncio.Lock] = {}
+        self._engagement_locks: dict[str, WorkspaceOperationLock] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._start_lock = asyncio.Lock()
         self._shutting_down = False
 
-    def engagement_lock(self, engagement_id: str) -> asyncio.Lock:
-        """Shared workspace-operation lock for one engagement."""
+    def engagement_lock(self, engagement_id: str) -> WorkspaceOperationLock:
+        """Exclusive lock for changing or removing one engagement's workspace."""
 
-        return self._engagement_locks.setdefault(engagement_id, asyncio.Lock())
+        return self._engagement_locks.setdefault(
+            engagement_id, WorkspaceOperationLock()
+        )
 
     async def startup(self) -> None:
         """Fail closed after a prior Core died mid-execution."""
@@ -456,8 +490,12 @@ class ExecutionService:
         request_fingerprint = self.request_fingerprint(base)
         # Serialize the durable queued transition with destructive workspace
         # operations. A reset either sees this execution or completes before
-        # the execution can be queued; there is no check/use race.
-        async with self.engagement_lock(request.engagement_id), self._start_lock:
+        # the execution can be queued; there is no check/use race. A run in
+        # progress does not hold admission, so a second run is saved as queued.
+        async with (
+            self.engagement_lock(request.engagement_id).admission,
+            self._start_lock,
+        ):
             existing = await self._execution_for_idempotency(
                 request.engagement_id, request.client_idempotency_key
             )
@@ -969,7 +1007,7 @@ class ExecutionService:
 
     async def _execute(self, execution_id: str) -> None:
         execution = await self.store.get(OperatorExecution, execution_id)
-        lock = self.engagement_lock(execution.engagement_id)
+        lock = self.engagement_lock(execution.engagement_id).run
         try:
             async with lock, self._global_slots:
                 current = await self.store.get(OperatorExecution, execution_id)

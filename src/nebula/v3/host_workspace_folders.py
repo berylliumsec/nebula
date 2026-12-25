@@ -53,6 +53,13 @@ def _folder(path: str | None, *, parent=False) -> Path:
             if parent
             else "selected path is not a folder",
         )
+    try:
+        str(current).encode("utf-8")
+    except UnicodeEncodeError as error:
+        # diagnostic-expected: a link can lead to a folder whose path has no JSON form.
+        raise HTTPException(
+            422, "folder path is not valid UTF-8; rename the folder on the host"
+        ) from error
     return current
 
 
@@ -64,6 +71,9 @@ def _list(path, offset, limit, filter, include_sqlite_files):
         with os.scandir(current) as entries:
             for entry in entries:
                 try:
+                    # Linux names are bytes. One that is not UTF-8 has no JSON
+                    # form to list or to select it by, so it is left out.
+                    entry.name.encode("utf-8")
                     if name_filter and name_filter not in entry.name.casefold():
                         continue
                     if entry.is_dir(follow_symlinks=False):
@@ -77,7 +87,7 @@ def _list(path, offset, limit, filter, include_sqlite_files):
                     else:
                         continue
                     candidates.append((entry.name.casefold(), entry.name, kind))
-                except OSError:
+                except (OSError, UnicodeEncodeError):
                     # diagnostic-expected: an unreadable entry is omitted from the host browser.
                     continue
     except OSError as error:

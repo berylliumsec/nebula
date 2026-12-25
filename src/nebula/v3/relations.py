@@ -5,6 +5,7 @@ from __future__ import annotations
 from uuid import uuid4
 
 from sqlalchemy import or_, select
+from sqlalchemy.orm import aliased
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -135,6 +136,55 @@ INVERSE_LABELS: dict[RelationPredicate, str] = {
     RelationPredicate.PRODUCED_BY: "produced",
     RelationPredicate.DERIVED_FROM: "source of",
 }
+
+# The entity field each controlled edge is projected into, and which end of the
+# edge holds that field. The entity at the other end is the one it references.
+PROJECTED_FIELDS: tuple[
+    tuple[ResourceKind, RelationPredicate, ResourceKind, bool, str], ...
+] = (
+    (
+        ResourceKind.FINDING,
+        RelationPredicate.AFFECTS,
+        ResourceKind.ASSET,
+        True,
+        "asset_ids",
+    ),
+    (
+        ResourceKind.EVIDENCE,
+        RelationPredicate.SUPPORTS,
+        ResourceKind.FINDING,
+        True,
+        "finding_id",
+    ),
+    (
+        ResourceKind.EVIDENCE,
+        RelationPredicate.SUPPORTS,
+        ResourceKind.FINDING,
+        False,
+        "evidence_ids",
+    ),
+    (
+        ResourceKind.NOTE,
+        RelationPredicate.REFERENCES,
+        ResourceKind.EVIDENCE,
+        True,
+        "evidence_ids",
+    ),
+    (
+        ResourceKind.REPORT,
+        RelationPredicate.INCLUDES,
+        ResourceKind.FINDING,
+        True,
+        "finding_ids",
+    ),
+    (
+        ResourceKind.REPORT,
+        RelationPredicate.INCLUDES,
+        ResourceKind.NOTE,
+        True,
+        "observation_ids",
+    ),
+)
 
 LEGACY_RELATION_MODELS = (Observation, Evidence, Finding, Report)
 LEGACY_EDGE_PAGE = 500
@@ -387,6 +437,69 @@ class ResourceRelationService:
                     )
                 )
             ]
+
+    async def referencing_field(self, target: Entity) -> str | None:
+        """Name one existing entity's field that an edge fills with ``target``.
+
+        Such an edge is a reference like any stored one, but it can exist only
+        in the relations table, where a scan of entity payloads misses it.
+        """
+
+        holder = aliased(EntityRow)
+        async with self.store.database.session() as session:
+            for source, predicate, end, source_holds, field in PROJECTED_FIELDS:
+                referenced = end if source_holds else source
+                if RESOURCE_ENTITY_KINDS[referenced] != target.entity_kind:
+                    continue
+                held_id, target_id = (
+                    (ResourceRelationRow.source_id, ResourceRelationRow.target_id)
+                    if source_holds
+                    else (ResourceRelationRow.target_id, ResourceRelationRow.source_id)
+                )
+                found = await session.scalar(
+                    select(ResourceRelationRow.id)
+                    .join(holder, holder.id == held_id)
+                    .where(
+                        ResourceRelationRow.project_id == entity_engagement_id(target),
+                        ResourceRelationRow.source_kind == source.value,
+                        ResourceRelationRow.predicate == predicate.value,
+                        ResourceRelationRow.target_kind == end.value,
+                        target_id == target.id,
+                    )
+                    .limit(1)
+                )
+                if found is not None:
+                    kind = RESOURCE_ENTITY_KINDS[source if source_holds else end]
+                    return f"{kind}.{field}"
+        return None
+
+    @staticmethod
+    def _live_edge_filter():
+        """Leave out edges whose other end was deleted.
+
+        Projecting one would give an entity a missing reference, which every
+        later edit of it is refused for. The next edit removes the edge. A
+        final report is never edited and keeps what it was signed with.
+        """
+
+        def exists(entity_id):
+            row = aliased(EntityRow)
+            return select(row.id).where(row.id == entity_id).exists()
+
+        report = aliased(EntityRow)
+        signed = (
+            select(report.id)
+            .where(
+                report.id == ResourceRelationRow.source_id,
+                report.payload["status"].as_string() == ReportStatus.FINAL.value,
+            )
+            .exists()
+        )
+        return or_(
+            exists(ResourceRelationRow.source_id)
+            & exists(ResourceRelationRow.target_id),
+            (ResourceRelationRow.source_kind == ResourceKind.REPORT.value) & signed,
+        )
 
     @staticmethod
     def _controlled_relation_filter(
@@ -767,7 +880,10 @@ class ResourceRelationService:
                     statement = (
                         select(ResourceRelationRow)
                         .where(
-                            self._controlled_relation_filter(batch[0], list(rows_by_id))
+                            self._controlled_relation_filter(
+                                batch[0], list(rows_by_id)
+                            ),
+                            self._live_edge_filter(),
                         )
                         .order_by(
                             ResourceRelationRow.created_at, ResourceRelationRow.id

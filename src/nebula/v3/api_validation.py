@@ -6,7 +6,7 @@ from .diagnostics import record_caught_exception
 
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NoReturn
 
 from .domain import (
     ReportTemplate,
@@ -59,6 +59,7 @@ from .domain import (
 )
 from . import report_workspace
 from .providers import provider_from_profile
+from .relations import ResourceRelationService
 from .storage import ConflictError, NebulaStore, NotFoundError
 
 
@@ -385,6 +386,10 @@ class ApiEntityValidator:
                     values = raw if rule.many else [raw]
                     if target.id in values:
                         self._delete_conflict(target, candidate, rule.field)
+        # A link made through the relations API is not in any stored array.
+        field = await ResourceRelationService(self.store).referencing_field(target)
+        if field is not None:
+            self._raise_delete_conflict(target, field)
 
     @staticmethod
     def _strict_limits(report: Report) -> None:
@@ -488,11 +493,15 @@ class ApiEntityValidator:
         return target
 
     @staticmethod
-    def _delete_conflict(target: Entity, candidate: Entity, field: str) -> None:
+    def _raise_delete_conflict(target: Entity, field: str) -> NoReturn:
         raise ConflictError(
             f"{target.entity_kind} entity {target.id!r} is still referenced by "
-            f"{candidate.entity_kind}.{field}; remove the reference first"
+            f"{field}; remove the reference first"
         )
+
+    @classmethod
+    def _delete_conflict(cls, target: Entity, candidate: Entity, field: str) -> None:
+        cls._raise_delete_conflict(target, f"{candidate.entity_kind}.{field}")
 
     @staticmethod
     def _validate_provider(profile: ProviderProfile) -> None:
