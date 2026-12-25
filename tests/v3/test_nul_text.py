@@ -102,17 +102,19 @@ async def test_records_with_nul_are_saved_and_stay_queryable(store):
 
 async def test_many_rows_saved_in_one_statement_are_cleaned(store):
     rows = [{"key": f"synthetic-{n}", "status": NUL} for n in range(3)]
-    async with store.database.session() as session, session.begin():
+    async with store.database.session() as session:
         # RETURNING makes SQLAlchemy fold the rows into one INSERT.
         saved = await session.scalars(
             insert(BootstrapStateRow).returning(BootstrapStateRow.status), rows
         )
         assert list(saved) == [SAFE] * 3
-    async with store.database.session() as session, session.begin():
+        await session.commit()
+    async with store.database.session() as session:
         await session.execute(
             update(BootstrapStateRow),
             [{"key": row["key"], "status": f"{NUL}2"} for row in rows],
         )
+        await session.commit()
         found = await session.scalars(
             select(BootstrapStateRow.status).where(
                 BootstrapStateRow.key.startswith("synthetic-")
