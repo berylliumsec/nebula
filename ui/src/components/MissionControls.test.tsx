@@ -245,4 +245,16 @@ describe("NewMissionButton", () => {
       subagentProviderId: "provider-1", subagentModel: "model-a",
     })));
   });
+
+  it("starts with the harness's saved default model and its effort", async () => {
+    api.listHarnesses.mockResolvedValueOnce([{ ...harness, models: ["first-listed", "gpt-5.6-sol"], defaultModel: "gpt-5.6-sol" }]);
+    const user = userEvent.setup();
+    const { dialog } = await openDialog(user);
+    await waitFor(() => expect(screen.getByLabelText("Model")).toHaveValue("gpt-5.6-sol"));
+    await user.type(screen.getByLabelText("Mission name"), "Review");
+    await user.type(screen.getByLabelText("Objective"), "Review the project");
+    await waitFor(() => expect(dialog.getByRole("button", { name: "Automate task" })).toBeEnabled());
+    await user.click(dialog.getByRole("button", { name: "Automate task" }));
+    await waitFor(() => expect(startMission).toHaveBeenLastCalledWith(expect.objectContaining({ model: "gpt-5.6-sol", harnessReasoningEffort: "high" })));
+  });
 });

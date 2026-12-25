@@ -1205,6 +1205,8 @@
         "ui/src/components/ProviderGoalChildren.tsx::startGoalChild",
         "ui/src/api/butlerBoard.ts::getChatGoal",
         "ui/src/api/butlerBoard.ts::writeChatGoal",
+        "ui/src/api/butlerBoard.ts::listChatMessages",
+        "ui/src/api/sessionRevision.ts::getChatSession",
         "ui/src/api/butlerBoard.ts::request::\"DELETE\" `chat-sessions/${encodeURIComponent(sessionId)}`",
         "ui/src/pages/ButlerChatBrief.tsx::getChatGoal",
         "ui/src/pages/ButlerChatBrief.tsx::writeChatGoal"
@@ -4012,7 +4014,11 @@
   "ui_api_calls": [
     {
       "key": "ui/src/api/butlerBoard.ts::getChatGoal",
-      "count": 2
+      "count": 3
+    },
+    {
+      "key": "ui/src/api/butlerBoard.ts::listChatMessages",
+      "count": 1
     },
     {
       "key": "ui/src/api/butlerBoard.ts::request::\"DELETE\" `${coordinationPath(group.project_id)}/${encodeURIComponent(group.id)}`",
@@ -4216,6 +4222,10 @@
     },
     {
       "key": "ui/src/api/pushNotifications.ts::request::GET \"notifications/push\"",
+      "count": 1
+    },
+    {
+      "key": "ui/src/api/sessionRevision.ts::getChatSession",
       "count": 1
     },
     {
@@ -6184,7 +6194,7 @@
     },
     {
       "key": "ui/src/pages/SessionsPage.tsx::getChatSession",
-      "count": 11
+      "count": 10
     },
     {
       "key": "ui/src/pages/SessionsPage.tsx::getChatTaskPlans",

@@ -171,7 +171,9 @@ export function EnvironmentSettings() {
     if (!api) return;
     setBusy(host.alias);
     try {
-      replaceEnvironment(await api.probeSshEnvironment(host.alias));
+      const tested = await api.probeSshEnvironment(host.alias);
+      replaceEnvironment(tested);
+      return tested;
     } catch (probeError) {
       void logCaughtDiagnostic("interface.environment_settings.caught_failure_02", "A handled interface operation failed.", probeError, "environment_settings");
       report(failureMessage(probeError, "Connection test failed to run."));
@@ -262,7 +264,7 @@ interface HostRowProps {
   host: SshEnvironmentHost;
   busy: boolean;
   disabled: boolean;
-  onTest: (host: SshEnvironmentHost) => Promise<void>;
+  onTest: (host: SshEnvironmentHost) => Promise<unknown>;
   onToggle: (host: SshEnvironmentHost, enabled: boolean) => Promise<void>;
   onOpen: (alias: string) => void;
 }
@@ -306,16 +308,28 @@ interface HostDetailsDialogProps {
   api: ApiClient;
   host: SshEnvironmentHost;
   busy: boolean;
-  onTest: (host: SshEnvironmentHost, onError: (message: string) => void) => Promise<void>;
+  onTest: (host: SshEnvironmentHost, onError: (message: string) => void) => Promise<SshEnvironment | undefined>;
   onClose: () => void;
   onSaved: (environment: SshEnvironment) => void;
   onInstalled: (environment: SshEnvironment) => void;
   onForgotten: () => void;
 }
 
+/** The settings an operator can save; a connection test changes none of them. */
+function savedSettings(environment?: SshEnvironment): string {
+  return JSON.stringify([environment?.displayName ?? "", environment?.notes ?? "", environment?.workingDirectory ?? "",
+    Boolean(environment?.enabled), environment?.commandApproval ?? "ask"]);
+}
+
 function HostDetailsDialog({ api, host, busy, onTest, onClose, onSaved, onInstalled, onForgotten }: HostDetailsDialogProps) {
   const environment = host.environment;
-  const [observedRevision] = useState(environment?.revision);
+  const [observedRevision, setObservedRevision] = useState(environment?.revision);
+  const [openedSettings] = useState(() => savedSettings(environment));
+  // A test or install started here saves its result as a new revision. Follow
+  // it unless it also carries settings somebody else changed.
+  const followOwnResult = (saved?: SshEnvironment) => {
+    if (saved && savedSettings(saved) === openedSettings) setObservedRevision(saved.revision);
+  };
   const changed = observedRevision !== environment?.revision;
   const [displayName, setDisplayName] = useState(environment?.displayName ?? "");
   const [notes, setNotes] = useState(environment?.notes || host.comment);
@@ -364,6 +378,7 @@ function HostDetailsDialog({ api, host, busy, onTest, onClose, onSaved, onInstal
     try {
       const saved = await api.installSshMemoryRunner(host.alias);
       onInstalled(saved);
+      followOwnResult(saved);
       if (saved.lastProbe?.memoryRunner === "ready") announceSettingsSaved(saved.lastProbe.memoryEnforcement === "watchdog" ? `Memory watchdog running on ${saved.label}` : `Memory runner running on ${saved.label}`);
     } catch (installError) {
       void logCaughtDiagnostic("interface.environment_settings.caught_failure_06", "A handled interface operation failed.", installError, "environment_settings");
@@ -431,7 +446,7 @@ function HostDetailsDialog({ api, host, busy, onTest, onClose, onSaved, onInstal
           {probe ? <p className={styles.muted}>{new Date(probe.checkedAt).toLocaleString()}</p> : <p className={styles.muted}>Not tested yet.</p>}
           {checks.length > 0 && <ul className={styles.checks}>{checks.map((check) => <li key={check.label}><span className={check.ok ? styles.healthy : styles.warning} aria-label={check.ok ? "passed" : "attention"}>{check.ok ? "✓" : "!"}</span><strong>{check.label}</strong><span>{check.value}</span></li>)}</ul>}
           <div className={styles.testActions}>
-            <button className="button secondary" type="button" disabled={busy || installing || !host.inConfig} onClick={() => { setError(undefined); void onTest(host, setError); }}><RefreshCw className={busy ? "spin" : undefined} size={14} /> {busy ? "Testing" : probe ? "Test again" : "Test connection"}</button>
+            <button className="button secondary" type="button" disabled={busy || installing || !host.inConfig} onClick={() => { setError(undefined); void onTest(host, setError).then(followOwnResult); }}><RefreshCw className={busy ? "spin" : undefined} size={14} /> {busy ? "Testing" : probe ? "Test again" : "Test connection"}</button>
             {runner?.installable && <button className="button primary" type="button" disabled={busy || installing || !host.inConfig} onClick={() => void install()}><Download size={14} /> {installing ? "Installing…" : "Install memory runner"}</button>}
           </div>
         </section>

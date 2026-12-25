@@ -138,8 +138,9 @@ export function NewMissionButton({ className = "button primary", children, showS
     const attached = harnessSessions.find((item) => item.id === harnessSessionId);
     const harness = harnesses.find((item) => item.id === (attached?.harnessProfileId ?? harnessId));
     if (attached) setHarnessId(attached.harnessProfileId);
-    setModel(attached?.model ?? harness?.models[0] ?? "");
-    const options = harness?.modelOptions?.find((item) => item.model === (attached?.model ?? harness?.models[0] ?? ""));
+    const nextModel = attached?.model ?? (harness?.defaultModel?.trim() || harness?.models[0] || "");
+    setModel(nextModel);
+    const options = harness?.modelOptions?.find((item) => item.model === nextModel);
     setHarnessReasoningEffort(attached?.reasoningEffort ?? options?.defaultReasoningEffort ?? "");
     setHarnessServiceTier(attached?.serviceTier ?? options?.defaultServiceTier ?? "");
   }, [harnessId, harnessSessionId, harnessSessions, harnesses, runtimeKind]);

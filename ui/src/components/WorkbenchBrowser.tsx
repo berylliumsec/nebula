@@ -180,7 +180,30 @@ function visibleSurfaceRect(element: HTMLElement): DOMRect {
   return new DOMRect(left, top, Math.max(0, right - left), Math.max(0, bottom - top));
 }
 
-export function WorkbenchBrowser({ active, initialOpenUrl, initialOpenRequest, api, operatorId = "operator", projectId, scope, scopeLoading = false, onAddKnowledgeUrl, onAskNebula, onAttachContext, assistantRuntimeLabel, onAskSelection, onContinueConversation, onOpenFiles, onScopeUpdated, onUploadEvidence }: WorkbenchBrowserProps) {
+/** Kept while the panel moves between projects, which each get their own browser below. */
+interface CarriedBrowserState {
+  repeaterDraftStore: { readonly current: RepeaterDraftStore };
+  openedLinkedUrlRef: { current: string | undefined };
+}
+
+/**
+ * One browser per project: a read or navigation that finishes after the
+ * operator opened another project ends with the browser it began in.
+ */
+export function WorkbenchBrowser(props: WorkbenchBrowserProps) {
+  const { projectId, onScopeUpdated } = props;
+  const repeaterDraftStore = useRef<RepeaterDraftStore>(new Map());
+  const openedLinkedUrlRef = useRef<string | undefined>(undefined);
+  const latest = useRef({ projectId, onScopeUpdated });
+  latest.current = { projectId, onScopeUpdated };
+  // The page holds one scope, so only the open project's may replace it.
+  const updateScope = useCallback((scope: EngagementScopePolicy) => {
+    if (scope.engagementId === latest.current.projectId) latest.current.onScopeUpdated(scope);
+  }, []);
+  return <ProjectBrowser key={projectId} {...props} onScopeUpdated={updateScope} repeaterDraftStore={repeaterDraftStore} openedLinkedUrlRef={openedLinkedUrlRef} />;
+}
+
+function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, operatorId = "operator", projectId, scope, scopeLoading = false, onAddKnowledgeUrl, onAskNebula, onAttachContext, assistantRuntimeLabel, onAskSelection, onContinueConversation, onOpenFiles, onScopeUpdated, onUploadEvidence, repeaterDraftStore, openedLinkedUrlRef }: WorkbenchBrowserProps & CarriedBrowserState) {
   const [searchParams, setSearchParams] = useSearchParams();
   const confirm = useConfirmation();
   const dialogOpen = useDialogOpen();
@@ -230,7 +253,6 @@ export function WorkbenchBrowser({ active, initialOpenUrl, initialOpenRequest, a
     measure();
     return () => observer.disconnect();
   }, [desktop]);
-  const repeaterDraftStore = useRef<RepeaterDraftStore>(new Map());
   useEffect(() => {
     const warn = (event: BeforeUnloadEvent) => {
       if ([...repeaterDraftStore.current.values()].some((entry) => Object.values(entry.drafts).some((draft) => JSON.stringify([draft.name, draft.method, draft.url, draft.headers, draft.body]) !== draft.baseline))) {
@@ -299,6 +321,8 @@ export function WorkbenchBrowser({ active, initialOpenUrl, initialOpenRequest, a
   scopeRef.current = scope;
 
   useEffect(() => () => selectionAbortRef.current?.abort(), []);
+  const closedRef = useRef(false);
+  useEffect(() => { closedRef.current = false; return () => { closedRef.current = true; }; }, []);
 
   const activeSession = workspace?.sessions.find((session) => session.id === sessionId)
     ?? workspace?.sessions.find((session) => session.status === "active")
@@ -494,6 +518,8 @@ export function WorkbenchBrowser({ active, initialOpenUrl, initialOpenRequest, a
       if (persistedSession.proxyEnabled && persistedSession.interceptionEnabled) {
         await waitForBrowserInterceptListener();
       }
+      // A page opened now would cover the project that replaced this browser.
+      if (closedRef.current) return false;
       if (tab.created) {
         if (persistedSession.proxyEnabled) {
           await workbenchBrowser.applyProxyScope(projectId, persistedSession.id, currentScope);
@@ -510,6 +536,7 @@ export function WorkbenchBrowser({ active, initialOpenUrl, initialOpenRequest, a
         await workbenchBrowser.close(id, projectId).catch((caught) => {
           if (!/no longer open/i.test(errorMessage(caught))) throw caught;
         });
+        if (closedRef.current) return false;
         await workbenchBrowser.create(
           id,
           projectId,
@@ -527,6 +554,10 @@ export function WorkbenchBrowser({ active, initialOpenUrl, initialOpenRequest, a
           persistedSession.proxyEnabled && persistedSession.interceptionEnabled,
           currentScope,
         );
+        if (closedRef.current) {
+          await workbenchBrowser.close(id, projectId);
+          return false;
+        }
         if (persistedSession.proxyEnabled) setNativeScopeSignals(current => ({...current, [persistedSession.id]: null}));
         updateTab(id, { created: true });
       }
@@ -538,7 +569,6 @@ export function WorkbenchBrowser({ active, initialOpenUrl, initialOpenRequest, a
     }
   }, [activeIdentity, activeSession, api, bounds, deviceId, onScopeUpdated, projectId, scope, updateTab]);
 
-  const openedLinkedUrlRef = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (!desktop || !active || !initialOpenUrl || !sessionHydrated || scopeLoading || !deviceId || !activeSession || !activeIdentity || !activeTab) return;
     const request = `${initialOpenUrl}:${initialOpenRequest ?? ""}`;

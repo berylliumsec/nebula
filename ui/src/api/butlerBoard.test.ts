@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { ALL_PROJECTS, NO_STAGE_FILTER, parseStageFilter, stageFilterActive, stageFilterOptions, stageFilterSummary, toggleStageFilter, boardElapsed, holdBoardChats, isHoldable, isResumableIdle, listActiveGoals, listResumableIdle, resumeIdleGoals, boardSectionOpen, boardStatusLabel, getButlerBoardIfChanged, groupButlerBoard, listButlerThreadsIfChanged, operatorActionCheckLabel, resolveOperatorAction, OPERATOR_ACTION_CANCEL_SUMMARY, OPERATOR_ACTION_DONE_SUMMARY, parseBoardSectionState, toggleBoardSection, type ButlerBoardItem } from "./butlerBoard";
-import type { ApiClient } from "./client";
+import { ALL_PROJECTS, NO_STAGE_FILTER, parseStageFilter, stageFilterActive, stageFilterOptions, stageFilterSummary, toggleStageFilter, boardElapsed, removeBoardChats, holdBoardChats, isHoldable, isResumableIdle, listActiveGoals, listResumableIdle, resumeIdleGoals, boardSectionOpen, boardStatusLabel, getButlerBoardIfChanged, groupButlerBoard, listButlerThreadsIfChanged, operatorActionCheckLabel, resolveOperatorAction, OPERATOR_ACTION_CANCEL_SUMMARY, OPERATOR_ACTION_DONE_SUMMARY, parseBoardSectionState, toggleBoardSection, type ButlerBoardItem } from "./butlerBoard";
+import { ApiError, type ApiClient } from "./client";
 
 function item(overrides: Partial<ButlerBoardItem>): ButlerBoardItem {
   return {
@@ -364,5 +364,55 @@ describe("operator action requests", () => {
     expect(JSON.parse(request.mock.calls[1][1].body)).toMatchObject({ summary: OPERATOR_ACTION_CANCEL_SUMMARY, status: "done" });
     // Core reads a check-in starting with this text as a cancel.
     expect(OPERATOR_ACTION_CANCEL_SUMMARY.startsWith("Operator cancelled this request")).toBe(true);
+  });
+});
+
+describe("removing chats whose revision moved", () => {
+  const chosen = item({ sessionId: "s1", title: "Fuzz", sessionRevision: 3, goal: { objective: "x", status: "paused", currentStep: 2, planLength: 1, revision: 7 } });
+  const setup = (now: { title?: string; goalRevision?: number; newestMessage?: string } = {}, revision = 4) => {
+    const check = (sent: unknown) => { if (Number(sent) !== revision) throw new ApiError("Reload before retrying.", 409); };
+    const deleted = vi.fn(async (_path: string, init: { headers: Record<string, string> }) => check(init.headers["If-Match"]));
+    const archived = vi.fn(async (_id: string, _archived: boolean, sent?: number) => check(sent));
+    const api = {
+      request: deleted, setChatSessionArchived: archived,
+      getChatSession: vi.fn(async () => ({ id: "s1", title: now.title ?? "Fuzz", revision, updatedAt: "2026-11-20T11:00:00Z" })),
+      getChatGoal: vi.fn(async () => ({ objective: "x", status: "paused", currentStep: 2, plan: ["a"], revision: now.goalRevision ?? 7 })),
+      listChatMessages: vi.fn(async () => [{ createdAt: now.newestMessage ?? "2026-11-20T09:00:00Z" }]),
+    };
+    return { api: api as unknown as ApiClient, deleted, archived };
+  };
+
+  it("archives with the current revision", async () => {
+    const { api, archived } = setup({ goalRevision: 8 });
+    expect([...(await removeBoardChats(api, [chosen], "archive")).removed]).toEqual(["s1"]);
+    expect(archived.mock.calls.map((call) => call[2])).toEqual([3, 4]);
+  });
+
+  it("deletes when only bookkeeping changed", async () => {
+    const { api, deleted } = setup();
+    expect([...(await removeBoardChats(api, [chosen], "delete")).removed]).toEqual(["s1"]);
+    expect(deleted).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["a new name", { title: "Kernel findings" }],
+    ["goal progress", { goalRevision: 8 }],
+    ["a new message", { newestMessage: "2026-11-20T10:30:00Z" }],
+  ])("reports %s instead of deleting, and hands back what to review", async (_label, now) => {
+    const { api, deleted } = setup(now);
+    const { removed, failed } = await removeBoardChats(api, [chosen], "delete");
+    expect(removed.size).toBe(0);
+    expect(deleted).toHaveBeenCalledTimes(1);
+    expect(failed[0].error).toBe("The chat changed since you chose it. Review it, then delete it again.");
+    // Confirming again deletes the chat as it is now.
+    expect((await removeBoardChats(api, [{ ...chosen, ...failed[0].current }], "delete")).removed.size).toBe(1);
+  });
+
+  it("keeps Core's reason when the revision did not move", async () => {
+    const { api, deleted } = setup();
+    deleted.mockRejectedValue(new ApiError("A response is active.", 409));
+    const { failed } = await removeBoardChats(api, [{ ...chosen, sessionRevision: 4 }], "delete");
+    expect(failed[0].error).toBe("A response is active.");
+    expect(deleted).toHaveBeenCalledTimes(1);
   });
 });

@@ -1,4 +1,5 @@
 import { sameJson, startVisiblePoll, type PollOutcome, type VisiblePoll } from "../api/visiblePoll";
+import { withFreshSessionRevision } from "../api/sessionRevision";
 import { HookOutcomes } from "../components/HookOutcomes";
 import { isProjectRuntimeUnavailable } from "../api/projectRuntime";
 import { useProjectRuntimeRecovery } from "../hooks/useProjectRuntime";
@@ -3715,22 +3716,6 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     await submit();
   };
 
-  // A running turn advances the conversation's revision (naming, usage), so
-  // the listed copy goes stale while it works. The operator's change still
-  // stands: read the conversation again and apply it once to that revision.
-  const withFreshSessionRevision = async (
-    session: ChatSessionSummary,
-    write: (revision: number | undefined) => Promise<ChatSessionSummary>,
-  ): Promise<ChatSessionSummary> => {
-    try {
-      return await write(session.revision);
-    } catch (error) {
-      if (!api || !(error instanceof ApiError) || error.status !== 409) throw error;
-      const current = await api.getChatSession(session.id);
-      return await write(current.revision);
-    }
-  };
-
   const [runtimePinBusy, setRuntimePinBusy] = useState(false);
   const [runtimePinShown, setRuntimePinShown] = useState<boolean>();
   const setRuntimePin = async (session: ChatSessionSummary, pinned: boolean) => {
@@ -3760,7 +3745,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     setPrioritySessionId(session.id);
     setChatError(undefined);
     try {
-      const updated = await withFreshSessionRevision(session, revision => api.setChatSessionPriority(session.id, changes, revision));
+      const updated = await withFreshSessionRevision(api, session.id, session.revision, revision => api.setChatSessionPriority(session.id, changes, revision));
       setSessions(current => current.map(item => item.id === updated.id ? updated : item));
     } catch (error) {
       void logCaughtDiagnostic("interface.sessions_page.priority_failed", "A conversation pin or flag could not be saved.", error, "sessions_page");
@@ -3906,7 +3891,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     setRenameError(undefined);
     setRenamingBusy(true);
     try {
-      const updated = await withFreshSessionRevision(session, revision => api.renameChatSession(session.id, {
+      const updated = await withFreshSessionRevision(api, session.id, session.revision, revision => api.renameChatSession(session.id, {
         title,
         expectedRevision: revision,
       }));

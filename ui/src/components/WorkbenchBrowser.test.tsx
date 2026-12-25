@@ -962,3 +962,58 @@ describe("WorkbenchBrowser", () => {
     expect(screen.queryByRole("link", { name: "View source" })).not.toBeInTheDocument();
   });
 });
+
+describe("when the operator opens another project", () => {
+  const forProject = (project: string) => ({ ...scope, engagementId: project, allowedDomains: ["docs.example.com", `${project}.example.com`] });
+  const setup = (api: ApiClient) => {
+    const onScopeUpdated = vi.fn();
+    const tree = (project: string) => <MemoryRouter initialEntries={["/?view=browser"]}><DialogProvider><ChromeProvider value={chrome}>
+      <WorkbenchBrowser active api={api} projectId={project} scope={forProject(project)} onAddKnowledgeUrl={vi.fn()} onAskNebula={vi.fn()} onOpenFiles={vi.fn()} onScopeUpdated={onScopeUpdated} />
+    </ChromeProvider></DialogProvider></MemoryRouter>;
+    const view = render(tree("project-1"));
+    return { onScopeUpdated, open: (project: string) => view.rerender(tree(project)) };
+  };
+
+  it("does not show a slow read of the previous project's browser", async () => {
+    runtimeMocks.isTauriRuntime.mockReturnValue(false);
+    const api = browserApi();
+    const read = vi.mocked(api.getSecurityBrowserWorkspace).getMockImplementation()!;
+    const workspaceOf = async (project: string) => {
+      const workspace = await read(project);
+      const [session] = workspace.sessions;
+      return { ...workspace, sessions: [{ ...session, id: `session-${project}`, activeTabId: `tab-${project}`,
+        tabs: [{ ...session.tabs[0], id: `tab-${project}`, url: `https://${project}.example.com/`, title: project }] }] };
+    };
+    let late!: () => void;
+    vi.mocked(api.getSecurityBrowserWorkspace).mockImplementation((project) => project === "project-1"
+      ? new Promise((resolve) => { late = () => resolve(workspaceOf(project)); }) : workspaceOf(project));
+    const { open } = setup(api);
+    open("project-2");
+    expect(await screen.findByDisplayValue("https://project-2.example.com/")).toBeVisible();
+    await act(async () => { late(); await new Promise((resolve) => setTimeout(resolve, 50)); });
+    expect(screen.getByDisplayValue("https://project-2.example.com/")).toBeVisible();
+  });
+
+  it("ends a navigation still being checked, without its page or its scope", async () => {
+    runtimeMocks.isTauriRuntime.mockReturnValue(true);
+    runtimeMocks.desktopDeviceId.mockResolvedValue("desktop-test");
+    for (const mock of Object.values(browserMocks)) mock.mockReset().mockResolvedValue(undefined);
+    browserMocks.capabilities.mockResolvedValue({ engine: "test-webview", projectStorage: "persistent" });
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      return new DOMRect(0, 0, 900, this.classList.contains("browser-toolbar") ? 48 : 600);
+    });
+    const api = browserApi();
+    const { onScopeUpdated, open } = setup(api);
+    let checked!: () => void;
+    vi.mocked(api.getEngagementScope).mockImplementation((project) => new Promise((resolve) => { checked = () => resolve(forProject(project)); }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Go" })).toBeEnabled());
+    fireEvent.input(screen.getByLabelText("Start browsing"), { target: { value: "https://docs.example.com/start" } });
+    fireEvent.click(screen.getByRole("button", { name: "Go" }));
+    await waitFor(() => expect(api.getEngagementScope).toHaveBeenCalledWith("project-1"));
+    open("project-2");
+    await act(async () => { checked(); await new Promise((resolve) => setTimeout(resolve, 50)); });
+    expect(onScopeUpdated).not.toHaveBeenCalled();
+    expect(browserMocks.create).not.toHaveBeenCalled();
+    rect.mockRestore();
+  });
+});
