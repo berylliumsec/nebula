@@ -28,6 +28,7 @@ import httpx
 from jsonschema import Draft202012Validator, SchemaError
 from pydantic import Field
 
+from ..sse import SseDecoder
 from .credentials import CredentialError, CredentialStore, vault_call
 from .domain import (
     McpAuthMode,
@@ -94,6 +95,8 @@ def _frozen_relaunch_environment() -> dict[str, str]:
 
 
 JSONRPC_METHOD_NOT_FOUND = -32601
+# The stored capability snapshot holds at most this many tools.
+MAX_MCP_TOOLS = 2_000
 
 
 class McpProbeError(RuntimeError):
@@ -422,14 +425,11 @@ class _HttpMcpClient(_McpClient):
                     )
                 payload.extend(chunk)
         if media_type == "text/event-stream":
+            decoder = SseDecoder()
             rendered = payload.decode("utf-8", errors="replace")
-            for event in rendered.split("\n\n"):
-                data = "\n".join(
-                    line.removeprefix("data:").lstrip()
-                    for line in event.splitlines()
-                    if line.startswith("data:")
-                )
-                if data:
+            for event in [*decoder.feed(rendered), *decoder.finish()]:
+                data = "\n".join(event.data)
+                if data.strip():
                     try:
                         value = json.loads(data)
                     except json.JSONDecodeError as exc:
@@ -580,7 +580,9 @@ class McpProbeService:
             # tools/list is always attempted so servers that omit the tools
             # capability still work; resources and prompts are only requested
             # when advertised, as the MCP lifecycle requires.
-            tools_result = await self._bounded_list(client, profile, "tools/list")
+            tools_result = await self._bounded(
+                self._all_tools(client), profile, "tools/list"
+            )
             resources_result: dict[str, Any] = {}
             templates_result: dict[str, Any] = {}
             if "resources" in server_capabilities:
@@ -907,6 +909,34 @@ class McpProbeService:
                 return {}
             raise
         return result if isinstance(result, dict) else {}
+
+    @classmethod
+    async def _all_tools(cls, client: _McpClient) -> dict[str, Any]:
+        """Read every ``tools/list`` page; the caller bounds the whole read."""
+
+        result = await cls._optional_list(client, "tools/list")
+        tools = result.get("tools")
+        if not isinstance(tools, list):
+            return result
+        tools = list(tools)
+        seen: set[str] = set()
+        # Some servers mark the last page with an empty cursor instead of none.
+        while cursor := result.get("nextCursor"):
+            if not isinstance(cursor, str) or cursor in seen:
+                raise McpProbeError(
+                    "MCP tools/list returned an invalid or repeated nextCursor"
+                )
+            seen.add(cursor)
+            result = await client.request("tools/list", {"cursor": cursor})
+            page = result.get("tools") if isinstance(result, dict) else None
+            if not isinstance(page, list):
+                raise McpProbeError("MCP tools/list returned an invalid page")
+            tools.extend(page)
+            if len(tools) > MAX_MCP_TOOLS:
+                raise McpProbeError(
+                    f"MCP server offers more than {MAX_MCP_TOOLS} tools"
+                )
+        return {"tools": tools}
 
     @staticmethod
     def _tools(result: dict[str, Any]) -> list[McpToolSnapshot]:

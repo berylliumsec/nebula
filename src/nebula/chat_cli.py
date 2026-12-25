@@ -16,6 +16,7 @@ from urllib.parse import quote
 import httpx
 import typer
 
+from .sse import SseDecoder
 from .terminal.transport import (
     CLIENT_SURFACE,
     ClientSurfaceUnsupported,
@@ -348,22 +349,15 @@ def history(client: httpx.Client, session_id: str) -> None:
 
 
 def server_events(response: httpx.Response) -> Iterator[tuple[str, dict[str, Any]]]:
-    event = "message"
-    data: list[str] = []
-    for line in response.iter_lines():
-        if not line:
-            if data:
-                payload = json.loads("\n".join(data))
-                if not isinstance(payload, dict):
-                    raise ClientError(
-                        "Core sent an invalid stream. Reconnect and review /history before retrying."
-                    )
-                yield event, payload
-            event, data = "message", []
-        elif line.startswith("event:"):
-            event = line[6:].strip()
-        elif line.startswith("data:"):
-            data.append(line[5:].removeprefix(" "))
+    decoder = SseDecoder()
+    for chunk in response.iter_text():
+        for event in decoder.feed(chunk):
+            payload = json.loads("\n".join(event.data))
+            if not isinstance(payload, dict):
+                raise ClientError(
+                    "Core sent an invalid stream. Reconnect and review /history before retrying."
+                )
+            yield event.name or "message", payload
 
 
 def pending(client: httpx.Client, session_id: str) -> dict[str, Any] | None:

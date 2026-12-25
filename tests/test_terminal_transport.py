@@ -1,6 +1,7 @@
 """Mutation identity across independently installed terminal transports."""
 
 import asyncio
+import json
 from uuid import UUID
 
 import httpx
@@ -469,4 +470,15 @@ def test_an_accepted_stream_keeps_waiting_through_a_busy_read(tmp_path, no_wait)
     assert asyncio.run(run()) == [
         ("accepted", {"type": "accepted", "command_id": "command-a"}),
         ("done", {"type": "done", "turn_id": "turn-a"}),
+    ]
+
+
+def test_plain_client_keeps_a_frame_with_unicode_line_separators_whole():
+    from nebula.chat_cli import server_events
+
+    payload = {"delta": "one\u2028two\u0085three"}
+    raw = f"event: delta\r\ndata: {json.dumps(payload, ensure_ascii=False)}\r\n\r\n"
+
+    assert list(server_events(httpx.Response(200, content=raw.encode()))) == [
+        ("delta", payload)
     ]

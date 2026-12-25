@@ -13,13 +13,15 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, AsyncIterator, Generator, Iterator
+from typing import Any, AsyncIterator, Callable, Generator, Iterator
 from urllib.parse import quote
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
 import typer
+
+from ..sse import SseDecoder
 
 
 class ClientError(Exception):
@@ -148,6 +150,13 @@ def rejects_client_surface(response: httpx.Response, body: Any) -> bool:
 
 def without_client_surface(body: dict[str, Any]) -> dict[str, Any]:
     return {name: value for name, value in body.items() if name != "client_surface"}
+
+
+# The request never left this client: no connection to Core was made for it.
+UNSENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+# How a supervisor Core answers a lookup for a request it never saved. A Core
+# without saved requests answers its generic 404 instead, which proves nothing.
+_REQUEST_NOT_SAVED = "Accepted request is unavailable"
 
 
 class ClientSurfaceUnsupported(Exception):
@@ -461,6 +470,46 @@ class AsyncApi:
         check_response(response)
         return response.json() if response.content else None
 
+    async def saved_request(self, idempotency_key: str) -> dict[str, Any] | None:
+        """Ask Core what became of one submission.
+
+        Returns its saved status, ``{}`` when Core has no such request, or None
+        when this Core cannot tell. ``refusal`` names why a saved request left
+        no message, such as a refusal or a worker that stopped before saving.
+        """
+        try:
+            saved = await self.request(
+                "GET",
+                "runtime/requests/lookup",
+                params={"idempotency_key": idempotency_key},
+            )
+        except ApiError as exc:
+            if exc.status != 404:
+                raise
+            # diagnostic-expected: Core answered; its detail says which 404 it is.
+            return {} if _REQUEST_NOT_SAVED in str(exc) else None
+        if not isinstance(saved, dict) or not isinstance(saved.get("command_id"), str):
+            return None
+        # A finished command can hold a refusal, so its state alone does not
+        # say that the message exists. Only the answer's status is needed.
+        async with self.client.stream(
+            "GET", f"runtime/requests/{key(saved['command_id'])}/response"
+        ) as response:
+            if response.is_success:
+                return saved
+            await response.aread()
+            try:
+                check_response(response)
+            except ApiError as exc:
+                marker = response.headers.get(REQUEST_STATE_HEADER, "").strip().lower()
+                if marker in {"", "pending"} and (
+                    exc.status in {401, 429} or exc.status >= 500
+                ):
+                    # Core did not answer now; this is not the saved result.
+                    raise
+                return {**saved, "refusal": str(exc)}
+        return saved
+
     async def _saved_response(
         self, command: str, response: httpx.Response
     ) -> httpx.Response:
@@ -490,11 +539,28 @@ class AsyncApi:
         *,
         body: dict[str, Any] | None = None,
         params: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
+        on_key: Callable[[str], None] | None = None,
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+        """Stream one request's events.
+
+        ``on_key`` receives the identity of each submission before it is sent,
+        so a caller that loses the answer can ask Core about that exact request.
+        """
+
+        def headers(key: str | None = None) -> dict[str, str]:
+            if on_key is None:
+                return {}
+            key = key or str(uuid4())
+            on_key(key)
+            return {"Idempotency-Key": key}
+
         if body is not None and not self.client_surface_supported:
             body = without_client_surface(body)
         try:
-            async for item in self._events(method, path, body=body, params=params):
+            async for item in self._events(
+                method, path, body=body, params=params, headers=headers(idempotency_key)
+            ):
                 yield item
             return
         except ClientSurfaceUnsupported:
@@ -503,7 +569,12 @@ class AsyncApi:
             assert body is not None
             self.client_surface_supported = False
         async for item in self._events(
-            method, path, body=without_client_surface(body), params=params
+            method,
+            path,
+            body=without_client_surface(body),
+            params=params,
+            # A Core that saved the refused request keeps its key.
+            headers=headers(),
         ):
             yield item
 
@@ -514,6 +585,7 @@ class AsyncApi:
         *,
         body: dict[str, Any] | None = None,
         params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
         # Core can spend minutes preparing a turn before acceptance; once
         # accepted its stream includes heartbeats. This is never a retry budget.
@@ -523,7 +595,7 @@ class AsyncApi:
             path,
             params=params,
             timeout=httpx.Timeout(30, read=300),
-            headers={"Accept": "text/event-stream"},
+            headers={"Accept": "text/event-stream", **(headers or {})},
             json=body,
         ) as response:
             if response.status_code == 202:
@@ -574,30 +646,21 @@ class AsyncApi:
         if not response.is_success:
             await response.aread()
             check_response(response)
-        event = "message"
-        data: list[str] = []
-        size = 0
-        async for line in response.aiter_lines():
-            if not line:
-                if data:
-                    try:
-                        payload = json.loads("\n".join(data))
-                    except ValueError as exc:
-                        raise ClientError(
-                            "Core sent an invalid stream. Review /status and /history before retrying."
-                        ) from exc
-                    if not isinstance(payload, dict):
-                        raise ClientError(
-                            "Core sent an invalid stream object. Review /status."
-                        )
-                    yield event, payload
-                event, data, size = "message", [], 0
-            elif line.startswith("event:"):
-                event = line[6:].strip()
-            elif line.startswith("data:"):
-                size += len(line)
-                if size > 8 * 1024 * 1024:
+        decoder = SseDecoder()
+        async for chunk in response.aiter_text():
+            for event in decoder.feed(chunk):
+                try:
+                    payload = json.loads("\n".join(event.data))
+                except ValueError as exc:
                     raise ClientError(
-                        "Core sent an oversized stream frame. Reconnect and review /history."
+                        "Core sent an invalid stream. Review /status and /history before retrying."
+                    ) from exc
+                if not isinstance(payload, dict):
+                    raise ClientError(
+                        "Core sent an invalid stream object. Review /status."
                     )
-                data.append(line[5:].removeprefix(" "))
+                yield event.name or "message", payload
+            if decoder.pending > 8 * 1024 * 1024:
+                raise ClientError(
+                    "Core sent an oversized stream frame. Reconnect and review /history."
+                )

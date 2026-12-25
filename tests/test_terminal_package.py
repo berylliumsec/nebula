@@ -54,7 +54,7 @@ def test_wheel_has_only_allowlisted_client_modules_and_small_dependencies(built_
         assert not any(name.startswith("nebula/v3/") for name in names)
         assert all(
             name.startswith(("nebula/terminal/", "nebula_client-"))
-            or name in {"nebula/__init__.py", "nebula/chat_cli.py"}
+            or name in {"nebula/__init__.py", "nebula/chat_cli.py", "nebula/sse.py"}
             for name in names
         )
         metadata = archive.read(
