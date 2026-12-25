@@ -29,8 +29,12 @@ class DeviceSessionGuard:
     watches keeps running. Bearer connections and other devices are untouched.
     """
 
-    def __init__(self, app, *, authentication: CoreAuthentication) -> None:
-        self.app, self.authentication = app, authentication
+    def __init__(
+        self, app, *, authentication: CoreAuthentication, recheck: bool = True
+    ) -> None:
+        # The supervisor relays every viewer and handles revocation itself, so
+        # it needs only the signal; the process behind it rechecks saved state.
+        self.app, self.authentication, self.recheck = app, authentication, recheck
 
     def _device_cookie(self, scope) -> str | None:
         if scope["type"] not in {"http", "websocket"}:
@@ -60,7 +64,9 @@ class DeviceSessionGuard:
         if cookie is None:
             await self.app(scope, receive, send)
             return
-        viewer = _Viewer(self.authentication, cookie, scope["type"], receive, send)
+        viewer = _Viewer(
+            self.authentication, cookie, scope["type"], receive, send, self.recheck
+        )
         with self.authentication.watch_device(cookie, viewer.ended):
             try:
                 if viewer.websocket:
@@ -72,8 +78,9 @@ class DeviceSessionGuard:
 
 
 class _Viewer:
-    def __init__(self, authentication, cookie, kind, receive, send) -> None:
+    def __init__(self, authentication, cookie, kind, receive, send, recheck) -> None:
         self.authentication, self.cookie = authentication, cookie
+        self.recheck = recheck
         self.websocket = kind == "websocket"
         self._receive, self._send = receive, send
         self.ended = asyncio.Event()
@@ -94,7 +101,9 @@ class _Viewer:
     async def _watch(self) -> None:
         while not self.ended.is_set():
             try:
-                await asyncio.wait_for(self.ended.wait(), CHECK_SECONDS)
+                await asyncio.wait_for(
+                    self.ended.wait(), CHECK_SECONDS if self.recheck else None
+                )
                 break
             except TimeoutError:
                 # diagnostic-expected: the wait is the interval between checks.

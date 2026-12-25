@@ -4,6 +4,7 @@ import asyncio
 from datetime import timedelta
 import hashlib
 
+import httpx
 import pytest
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
@@ -16,12 +17,14 @@ from nebula.v3.domain import (
 )
 from nebula.v3.runtime_http import RuntimeHttpProxy
 from nebula.v3.storage import NebulaStore
+from nebula.v3.supervisor import RuntimeSupervisor
 from tests.v3.async_test_support import (
     AsyncTestClient,
     close_database_handles as close_database_handles,
 )
 from tests.v3.test_api_worker import _AUTH, _TOKEN, boundary as boundary
 from tests.v3.test_runtime_coordination import location as location
+from tests.v3.test_runtime_processes import _TOKEN as _HOST_TOKEN, managed as managed
 
 pytestmark = pytest.mark.anyio
 
@@ -156,3 +159,53 @@ async def test_api_worker_ends_a_revoked_devices_terminal_and_stream(
             assert (await stream).text == "data: 1\n\n"
     # The terminal saw its viewer leave, not a command to stop.
     assert (delivered, terminals) == (["before"], [4401])
+
+
+async def test_supervisor_ends_the_viewers_it_relays(
+    managed,  # noqa: F811
+    monkeypatch,
+):
+    # The listener answers the revocation, so the worker behind the relay
+    # learns of it only from its next check.
+    monkeypatch.setattr("nebula.v3.device_session_guard.CHECK_SECONDS", 60)
+    opened = asyncio.Event()
+
+    async def viewer(_self, scope, receive, send):
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"text/event-stream")],
+            }
+        )
+        await send(
+            {"type": "http.response.body", "body": b"data: 1\n\n", "more_body": True}
+        )
+        opened.set()
+        while (await receive())["type"] != "http.disconnect":
+            pass
+
+    monkeypatch.setattr(RuntimeHttpProxy, "__call__", viewer)
+    root = RuntimeSupervisor(managed.host, operator_token=_HOST_TOKEN)
+    await root.start()
+    try:
+        await root.store.create(_device("phone"))
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=root.app), base_url="https://fixture"
+        ) as client:
+            stream = asyncio.create_task(
+                client.get(
+                    "/api/v1/stream", headers=_cookie("phone", "https://fixture")
+                )
+            )
+            async with asyncio.timeout(5):
+                await opened.wait()
+            revoked = await client.delete(
+                "/api/v1/auth/devices/phone",
+                headers={"Authorization": f"Bearer {_HOST_TOKEN}"},
+            )
+            assert revoked.status_code == 204, revoked.text
+            async with asyncio.timeout(5):
+                assert (await stream).text == "data: 1\n\n"
+    finally:
+        await root.close()
