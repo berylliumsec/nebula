@@ -81,7 +81,8 @@ export function TopBar({
   const canRetry = workspaceState === "failed" || workspaceState === "degraded";
   const guides = useOptionalGuides();
 
-  useEffect(() => { setAddressOpen(false); setCopyError(""); setPublicIpCopied(false); }, [engagement?.id]);
+  // The address belongs to one project: never show it while the next one loads.
+  useEffect(() => { setPublicIp(undefined); setAddressOpen(false); setCopyError(""); setPublicIpCopied(false); }, [engagement?.id]);
 
   useEffect(() => {
     if (!api || typeof api.engagementContainerTerminalPublicIp !== "function" || !engagement || !["ready", "degraded"].includes(workspaceState)) {

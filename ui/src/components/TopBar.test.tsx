@@ -148,4 +148,20 @@ describe("TopBar public IP", () => {
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(trigger).toHaveFocus();
   });
+
+  it("never shows one project's address under another", async () => {
+    const bar = () => <MemoryRouter><TopBar activityOpen={false} approvalsCount={0} onToggleActivity={vi.fn()} onToggleSidebar={vi.fn()} onOpenPalette={vi.fn()} setToolbarHost={vi.fn()} sidebarCollapsed={false} /></MemoryRouter>;
+    const view = render(bar());
+    await screen.findByRole("button", {name: /203\.0\.113\.42/});
+    const read = workspace.api.engagementContainerTerminalPublicIp;
+    read.mockReturnValue(new Promise(() => {}));
+    try {
+      workspace.engagement = {id: "project-2"};
+      view.rerender(bar());
+      await vi.waitFor(() => expect(read.mock.calls.at(-1)?.[0]).toBe("project-2"));
+      expect(screen.queryByText("203.0.113.42")).not.toBeInTheDocument();
+    } finally {
+      workspace.engagement = {id: "project-1"};
+    }
+  });
 });
