@@ -521,7 +521,7 @@ export function BrowserAutomationWorker() {
     /** Core decides addresses the interface cannot, such as IPv6 ranges. */
     const coreAllowsUrl = async (currentApi: ApiClient, projectId: string, url: string): Promise<boolean> => {
       try {
-        await currentApi.request(`engagements/${encodeURIComponent(projectId)}/browser-navigation-check`, { method: "POST", body: JSON.stringify({ url }) });
+        await currentApi.checkSecurityBrowserNavigation(projectId, url);
         return true;
       } catch (caught) {
         // diagnostic-expected: a 403 is Core's scope decision; the crawl records the skipped URL.

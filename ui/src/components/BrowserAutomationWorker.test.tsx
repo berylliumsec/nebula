@@ -49,7 +49,7 @@ beforeEach(() => {
     }),
     recordSecurityBrowserSiteNode: vi.fn(async () => ({})),
     recordSecurityBrowserRepeaterResult: vi.fn(async (tab: Job) => { core.tab = { ...tab, state: "ready", requestCount: tab.requestCount + 1 }; return {}; }),
-    request: vi.fn(async () => ({ allowed: true })),
+    checkSecurityBrowserNavigation: vi.fn(async () => ({ allowed: true })),
   };
   Object.assign(h.workspace, { api, engagements: [{ id: "one" }], workspaceState: "ready" });
 });
@@ -118,7 +118,7 @@ describe("bounded crawls", () => {
   it("asks Core about an address the interface cannot match, and skips it when refused", async () => {
     core.crawl = crawlJob({ frontier: [["http://[2001:db8::1]/", 0]] });
     api.getEngagementScope.mockResolvedValue({ ...scope, allowedCidrs: ["2001:db8:1::/48"] });
-    api.request.mockRejectedValue(new ApiError("outside scope", 403));
+    api.checkSecurityBrowserNavigation.mockRejectedValue(new ApiError("outside scope", 403));
     render(<BrowserAutomationWorker />);
     await polls(3);
     expect(requested()).toEqual([]);

@@ -2264,6 +2264,7 @@
       "id": "ui.browser_worker_protocol",
       "entry_point": "An existing browser worker claims Core-leased commands and reports captured results",
       "ui_calls": [
+        "ui/src/components/BrowserAutomationWorker.tsx::checkSecurityBrowserNavigation",
         "ui/src/components/BrowserAutomationWorker.tsx::claimSecurityBrowserCommand",
         "ui/src/components/BrowserAutomationWorker.tsx::createSecurityBrowserIntercept",
         "ui/src/components/BrowserAutomationWorker.tsx::finishSecurityBrowserCommand",
@@ -2273,7 +2274,6 @@
         "ui/src/components/BrowserAutomationWorker.tsx::getSecurityBrowserWorkspace",
         "ui/src/components/BrowserAutomationWorker.tsx::recordSecurityBrowserRepeaterResult",
         "ui/src/components/BrowserAutomationWorker.tsx::recordSecurityBrowserSiteNode",
-        "ui/src/components/BrowserAutomationWorker.tsx::request::\"POST\" `engagements/${encodeURIComponent(projectId)}/browser-navigation-check`",
         "ui/src/components/BrowserAutomationWorker.tsx::transitionSecurityBrowserCrawl",
         "ui/src/components/BrowserAutomationWorker.tsx::transitionSecurityBrowserRepeaterTab",
         "ui/src/components/BrowserAutomationWorker.tsx::uploadEvidence",
@@ -4273,6 +4273,10 @@
       "count": 1
     },
     {
+      "key": "ui/src/components/BrowserAutomationWorker.tsx::checkSecurityBrowserNavigation",
+      "count": 1
+    },
+    {
       "key": "ui/src/components/BrowserAutomationWorker.tsx::claimSecurityBrowserCommand",
       "count": 1
     },
@@ -4306,10 +4310,6 @@
     },
     {
       "key": "ui/src/components/BrowserAutomationWorker.tsx::recordSecurityBrowserSiteNode",
-      "count": 1
-    },
-    {
-      "key": "ui/src/components/BrowserAutomationWorker.tsx::request::\"POST\" `engagements/${encodeURIComponent(projectId)}/browser-navigation-check`",
       "count": 1
     },
     {
