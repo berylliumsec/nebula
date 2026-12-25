@@ -49,6 +49,11 @@ from .runtime_coordination import (
     ProjectLease,
     RuntimeCoordination,
 )
+from .process_results import (
+    authenticate_process_results,
+    parse_process_results_actor,
+    process_results_actor_allows,
+)
 from .runtime_ipc import RuntimeIpcError
 from .runtime_routes import recovery_control, rerunnable_request
 from .runtime_vault import RuntimeVault
@@ -355,6 +360,7 @@ class RuntimeDelivery:
             actor != "operator"
             and not (actor.startswith("device:") and len(actor) <= 200)
             and parse_storage_source_actor(actor) is None
+            and parse_process_results_actor(actor) is None
         ):
             raise ValueError("durable commands require an authenticated Core principal")
         return "intent:" + actor
@@ -485,6 +491,11 @@ class RuntimeDelivery:
             or chat_start
         ):
             raise ValueError("A storage source can only submit storage reports")
+        if parse_process_results_actor(actor_id) is not None and (
+            not process_results_actor_allows(actor_id, intent.method, intent.path)
+            or intent.query
+        ):
+            raise ValueError("A command's results key can only submit its results")
         # Project and revision also participate in the immutable identity.
         raw = _json(intent.model_dump(mode="json"))
         reference = await asyncio.to_thread(self.vault.put, raw, purpose=purpose)
@@ -594,6 +605,10 @@ class RuntimeDelivery:
             intent.method != "POST" or intent.path not in STORAGE_REPORT_PATHS
         ):
             raise CoordinationConflict("a storage report must be a storage report")
+        if parse_process_results_actor(actor) is not None and (
+            not process_results_actor_allows(actor, intent.method, intent.path)
+        ):
+            raise CoordinationConflict("a results principal runs only its own results")
         return intent, actor
 
     async def append(
@@ -869,6 +884,9 @@ class RuntimeDelivery:
         store = NebulaStore(self.coordination.database)
         if parse_storage_source_actor(actor) is not None:
             return await revalidate_storage_source(store, actor) is not None
+        results = parse_process_results_actor(actor)
+        if results is not None:
+            return await authenticate_process_results(store, *results) is not None
         try:
             device = await store.get(PairedDeviceSession, actor.removeprefix("device:"))
         except NotFoundError:
@@ -1173,6 +1191,8 @@ class DurableHttpRunner:
                         {
                             "detail": "The storage source was disabled, revoked or rotated before this report ran"
                             if storage_source is not None
+                            else "The command these results belong to is gone"
+                            if parse_process_results_actor(actor) is not None
                             else "The accepting device session expired or was revoked",
                         }
                     ),

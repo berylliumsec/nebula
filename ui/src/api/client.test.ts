@@ -1120,6 +1120,7 @@ describe("ApiClient", () => {
       updated_at: "2026-07-12T11:00:00Z",
       revision: 4,
       metadata: {
+        recurrence_error: "Harness profile is disabled.",
         restart_recovery: {
           required: false,
           automatic: true,
@@ -1143,6 +1144,7 @@ describe("ApiClient", () => {
     const listed = await client.listRuns("engagement-1");
     expect(listed.items[0]).toMatchObject({
       revision: 4,
+      recurrenceError: "Harness profile is disabled.",
       restartRecovery: {
         required: false,
         automatic: true,

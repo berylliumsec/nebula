@@ -170,6 +170,18 @@ describe("mission activity", () => {
     workspace.events = previousEvents;
   });
 
+  it("says why a repeating mission has no next run", () => {
+    const previous = workspace.run;
+    workspace.run = { ...previous, status: "complete", recurrenceError: "Harness profile is disabled." } as unknown as typeof previous;
+    try {
+      render(<DialogProvider><AgentsPage embedded /></DialogProvider>);
+      const notice = screen.getByText("The next run is not scheduled").closest("[role=alert]");
+      expect(notice).toHaveTextContent("Harness profile is disabled.");
+    } finally {
+      workspace.run = previous;
+    }
+  });
+
   it("copies a mission result and continues it in durable assistant chat", async () => {
     const user = userEvent.setup();
     const previousStatus = workspace.run.status;

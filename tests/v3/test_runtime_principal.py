@@ -246,6 +246,8 @@ async def test_concurrent_accepted_devices_do_not_share_identity_context(
         "storage-source:source\nid:" + "a" * 64,
         "storage-source:source",
         "storage:source:" + "a" * 64,
+        "process-results:process:" + "a" * 64,
+        "process-results:00000000-0000-4000-8000-000000000001:" + "a" * 63,
         "anything",
     ],
 )
@@ -257,7 +259,14 @@ def test_runtime_principal_refuses_malformed_storage_source_actors(actor):
             pass
 
 
-async def test_storage_source_principal_reaches_no_operator_route(cluster):
+@pytest.mark.parametrize(
+    "actor",
+    [
+        "storage-source:source-id:" + "a" * 64,
+        "process-results:00000000-0000-4000-8000-000000000001:" + "a" * 64,
+    ],
+)
+async def test_storage_source_principal_reaches_no_operator_route(cluster, actor):
     from nebula.v3.authentication import runtime_principal
 
     _, stores, _clock = cluster
@@ -274,7 +283,6 @@ async def test_storage_source_principal_reaches_no_operator_route(cluster):
         calls.append("operator")
         return {}
 
-    actor = "storage-source:source-id:" + "a" * 64
     operator_bearer = {"Authorization": "Bearer " + _TOKEN}
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://runtime"

@@ -2418,6 +2418,7 @@ function mapRun(value: WireAgentRun): AgentRunSummary {
     remoteMcpConfirmed: value.runtime_snapshot?.remote_mcp_confirmed === true,
     scheduledFor: typeof value.metadata?.scheduled_for === "string" ? value.metadata.scheduled_for : undefined,
     repeatIntervalSeconds: typeof value.metadata?.repeat_interval_seconds === "number" ? value.metadata.repeat_interval_seconds : undefined,
+    recurrenceError: typeof value.metadata?.recurrence_error === "string" ? value.metadata.recurrence_error : undefined,
     stages,
     restartRecovery: recovery
       ? {

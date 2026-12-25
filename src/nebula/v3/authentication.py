@@ -16,6 +16,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.requests import HTTPConnection
 
 from .domain import PairedDeviceSession, utc_now
+from .process_results import parse_process_results_actor
 from .storage import NebulaStore, NotFoundError, RevisionConflict
 from .storage_sender import parse_storage_source_actor
 
@@ -40,6 +41,7 @@ def runtime_principal(actor: str) -> Iterator[None]:
             and not any(character in actor for character in "\x00\r\n")
         )
         and parse_storage_source_actor(actor) is None
+        and parse_process_results_actor(actor) is None
     ):
         raise ValueError("runtime principal must identify an authenticated Core actor")
     token = _runtime_principal.set(actor)
@@ -176,7 +178,7 @@ class CoreAuthentication:
             credentials is None
             or credentials.scheme.lower() != "bearer"
             or not self.secrets_equal(credentials.credentials, self.token)
-            # Only the operator, never a device or storage source principal.
+            # Only the operator, never a device, storage source or command principal.
             or _runtime_principal.get() not in (None, "operator")
         ):
             raise HTTPException(
@@ -196,6 +198,12 @@ class CoreAuthentication:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="a storage source can only submit storage reports",
+            )
+        if parse_process_results_actor(_runtime_principal.get()) is not None:
+            # A command's results key authenticates only its own results.
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="a command's results key can only submit its results",
             )
         if self.allow_unauthenticated:
             return "unauthenticated-local-mode"

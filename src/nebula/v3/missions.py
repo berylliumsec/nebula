@@ -25,10 +25,18 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
-from uuid import NAMESPACE_URL, uuid4, uuid5
+from uuid import uuid4
 
 from .browser_automation import BrowserAutonomyRequestModel
 from .context import default_output_tokens
+from .mission_recurrence import (
+    RECURRENCE_PENDING,
+    active_series_runs,
+    clear_recurrence_failure,
+    next_occurrence_id,
+    record_recurrence_failure,
+    recurrence_stalled,
+)
 from .domain import (
     AgentAttempt,
     AgentRun,
@@ -36,6 +44,7 @@ from .domain import (
     ApprovalStatus,
     Engagement,
     McpApprovalMode,
+    ProjectHold,
     ProviderProfile,
     RiskClass,
     RunBudget,
@@ -80,6 +89,8 @@ MAX_API_MISSION_RETRIES = 2
 # A scheduled occurrence that fires at capacity re-checks this often. The run
 # stays QUEUED (and cancellable) rather than running past the concurrency cap.
 SCHEDULED_CAPACITY_RETRY_SECONDS = 5.0
+# A due run waiting for a project hold's release checks for it this often.
+HELD_MISSION_RECHECK_SECONDS = 5.0
 
 # Who the runtime records as having cancelled an approval, not an operator.
 MISSION_RUNTIME_ACTOR = "mission-runtime"
@@ -97,9 +108,6 @@ _FINISHED_RUN_STATUSES = {
     RunStatus.FAILED,
     RunStatus.CANCELLED,
 }
-# Metadata of a recurring run whose next occurrence is not saved yet. Startup
-# finishes that step for a run whose Core stopped between the two.
-RECURRENCE_PENDING = "recurrence_pending"
 _TERMINAL_TASK_STATUSES = {
     TaskStatus.COMPLETE,
     TaskStatus.BLOCKED,
@@ -240,7 +248,7 @@ class MissionService:
         self.cancellation_timeout_seconds = cancellation_timeout_seconds
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._scheduled_tasks: dict[str, asyncio.Task[None]] = {}
-        # Scheduled occurrences whose timer is still sleeping. _scheduled_tasks
+        # Runs still sleeping until their time or a hold's release. _scheduled_tasks
         # also holds starting, recovering and capacity-waiting runs; only
         # these have run nothing and live wholly in SQL.
         self._sleeping_schedules: set[str] = set()
@@ -290,14 +298,7 @@ class MissionService:
                 # Its chat turn and children have a separate durable recovery
                 # owner; the fixed-plan MissionRuntime must not replay it.
                 continue
-            if (
-                run.metadata.get("origin") == "api"
-                and run.status == RunStatus.COMPLETE
-                and (
-                    run.metadata.get("recurrence_error")
-                    or run.metadata.get(RECURRENCE_PENDING)
-                )
-            ):
+            if run.metadata.get("origin") == "api" and recurrence_stalled(run):
                 stalled_series.append(run)
                 continue
             if (
@@ -400,7 +401,7 @@ class MissionService:
             # that the series owner is known to be idle; a persistent failure
             # is recorded again.
             series_id = str(run.metadata.get("series_id") or run.id)
-            if await self._active_series_runs(series_id, exclude_run_id=run.id):
+            if await active_series_runs(self.store, series_id, exclude_run_id=run.id):
                 continue
             try:
                 await self._schedule_recurrence(run)
@@ -441,6 +442,12 @@ class MissionService:
         occurrence of a series is; the others get the run that was saved.
         """
 
+        if scheduled_for is None or scheduled_for <= utc_now():
+            # A Mission that would start now is refused; a future occurrence
+            # is saved and waits for the release when it comes due.
+            hold = await active_hold(self.store, engagement_id)
+            if hold is not None:
+                raise ProjectHoldConflict(held_detail(hold))
         clean_objective = objective.strip()
         clean_provider_id = provider_id.strip()
         clean_model = model.strip()
@@ -785,8 +792,8 @@ class MissionService:
                 return
             series_id = str(run.metadata.get("series_id") or "")
             if series_id:
-                active = await self._active_series_runs(
-                    series_id, exclude_run_id=run.id
+                active = await active_series_runs(
+                    self.store, series_id, exclude_run_id=run.id
                 )
                 if active:
                     (
@@ -1163,29 +1170,75 @@ class MissionService:
     async def _wait_for_start(self, run_id: str) -> None:
         # Waiting tasks remain owned for cancellation/shutdown, but consume no
         # mission execution capacity until pressure and the local cap permit it.
-        async with self._lock:
-            task = asyncio.current_task()
-            if self._tasks.get(run_id) is task:
-                self._tasks.pop(run_id, None)
-            self._scheduled_tasks[run_id] = task  # type: ignore[assignment]
+        async def wait_unowned() -> None:
+            async with self._lock:
+                task = asyncio.current_task()
+                if self._tasks.get(run_id) is task:
+                    self._tasks.pop(run_id, None)
+                self._scheduled_tasks[run_id] = task  # type: ignore[assignment]
 
         async def deferred(reason: str | None) -> None:
             await save_host_wait(self.store, AgentRun, run_id, reason)
 
+        await wait_unowned()
+        held = False
         while True:
             if self.host_load is not None:
                 await self.host_load.wait(deferred)
+            if held:
+                run, hold = await self._start_hold(run_id)
+                if hold is not None:
+                    await deferred(held_detail(hold))
+                    await self._sleep_while_held(run)
+                    continue
             async with self._lock:
                 if self._closed:
                     raise asyncio.CancelledError
                 self._discard_finished_tasks()
-                if len(self._tasks) < self.max_active_missions:
+                starting = len(self._tasks) < self.max_active_missions
+                if starting:
                     self._scheduled_tasks.pop(run_id, None)
-                    self._tasks[run_id] = task  # type: ignore[assignment]
+                    self._tasks[run_id] = asyncio.current_task()  # type: ignore[assignment]
+            if starting:
+                # Checked with the slot taken, so a starting run always counts
+                # toward the limit. A held one gives the slot back and waits.
+                _run, hold = await self._start_hold(run_id)
+                if hold is None:
                     await deferred(None)
                     return
+                held = True
+                await wait_unowned()
+                continue
             await deferred("Waiting for mission capacity")
             await asyncio.sleep(0.1)
+
+    async def _start_hold(self, run_id: str) -> tuple[AgentRun, ProjectHold | None]:
+        """The run, and the hold that keeps it from starting if there is one."""
+
+        run = await self.store.get(AgentRun, run_id)
+        if run.status != RunStatus.QUEUED:
+            return run, None
+        return run, await active_hold(
+            self.store,
+            run.engagement_id,
+            run.metadata.get("supervisor_chat_session_id"),
+        )
+
+    async def _sleep_while_held(self, run: AgentRun) -> None:
+        """Wait before checking the hold again, without pinning the project.
+
+        A run that never started lives wholly in SQL while it waits, like an
+        occurrence whose time has not come, so a later owner re-arms it.
+        """
+
+        if run.started_at is not None:
+            await asyncio.sleep(HELD_MISSION_RECHECK_SECONDS)
+            return
+        self._sleeping_schedules.add(run.id)
+        try:
+            await asyncio.sleep(HELD_MISSION_RECHECK_SECONDS)
+        finally:
+            self._sleeping_schedules.discard(run.id)
 
     async def _execute(self, queued: AgentRun, provider: ModelProvider) -> None:
         paused_on: str | None = None
@@ -1420,35 +1473,16 @@ class MissionService:
                 exc,
                 stage="recurrence",
             )
-            (await self._record_recurrence_failure(prior.id, self._safe_error(exc)))
-            return
-        (await self._clear_recurrence_failure(prior.id, successor.id))
-
-    async def _next_occurrence_id(self, prior: AgentRun) -> tuple[str, AgentRun | None]:
-        """The id of the run that follows ``prior``, and that run if it exists.
-
-        The id derives from ``prior``, so storage refuses a second successor
-        however many workers or restarts schedule it. An occurrence refused
-        before it ever started leaves its place to the next id.
-        """
-
-        attempt = 0
-        while True:
-            run_id = str(
-                uuid5(NAMESPACE_URL, f"nebula:mission-recurrence:{prior.id}:{attempt}")
+            (
+                await record_recurrence_failure(
+                    self.store, prior.id, self._safe_error(exc)
+                )
             )
-            try:
-                existing = await self.store.get(AgentRun, run_id)
-            except (
-                NotFoundError
-            ):  # diagnostic-expected: this occurrence is not saved yet
-                return run_id, None
-            if existing.status != RunStatus.FAILED or existing.started_at is not None:
-                return run_id, existing
-            attempt += 1
+            return
+        (await clear_recurrence_failure(self.store, prior.id, successor.id))
 
     async def _start_recurrence(self, prior: AgentRun, interval: int) -> AgentRun:
-        successor_id, existing = await self._next_occurrence_id(prior)
+        successor_id, existing = await next_occurrence_id(self.store, prior)
         if existing is not None:
             return existing
         return await self.start_mission(
@@ -1620,23 +1654,6 @@ class MissionService:
             specialists={SpecialistRole.SCOPE_PLANNING: specialist},
         )
 
-    async def _active_series_runs(
-        self, series_id: str, *, exclude_run_id: str
-    ) -> list[AgentRun]:
-        return [
-            item
-            async for item in self._all_runs()
-            if str(item.metadata.get("series_id") or "") == series_id
-            and item.id != exclude_run_id
-            and item.status
-            in {
-                RunStatus.QUEUED,
-                RunStatus.PLANNING,
-                RunStatus.RUNNING,
-                RunStatus.WAITING_APPROVAL,
-            }
-        ]
-
     async def _all_runs(self) -> AsyncIterator[AgentRun]:
         """Every readable run, one bounded page at a time (no 1,000-row horizon).
 
@@ -1676,57 +1693,6 @@ class MissionService:
                 exc,
                 stage="scheduled",
             )
-
-    async def _record_recurrence_failure(self, run_id: str, error: str) -> None:
-        latest = await self.store.get(AgentRun, run_id)
-        if latest.metadata.get("recurrence_error") == error:
-            return
-        (
-            await self.store.update_with_event(
-                AgentRun,
-                latest.id,
-                {"metadata": {**latest.metadata, "recurrence_error": error}},
-                expected_revision=latest.revision,
-                run_id=latest.id,
-                event_type="run.recurrence_failed",
-                event_payload={"error": error},
-                actor_id="system",
-                idempotency_key=f"run:recurrence_failed:{latest.revision}",
-            )
-        )
-
-    async def _clear_recurrence_failure(
-        self, run_id: str, successor_run_id: str
-    ) -> None:
-        for attempt in range(1, REVISE_ATTEMPTS + 1):
-            latest = await self.store.get(AgentRun, run_id)
-            settled = {"recurrence_error", RECURRENCE_PENDING}
-            if not settled & latest.metadata.keys():
-                return
-            try:
-                await self.store.update_with_event(
-                    AgentRun,
-                    latest.id,
-                    {
-                        "metadata": {
-                            key: value
-                            for key, value in latest.metadata.items()
-                            if key not in settled
-                        }
-                    },
-                    expected_revision=latest.revision,
-                    run_id=latest.id,
-                    event_type="run.recurrence_scheduled",
-                    event_payload={"successor_run_id": successor_run_id},
-                    actor_id="system",
-                    idempotency_key=f"run:recurrence_scheduled:{successor_run_id}",
-                )
-                return
-            except (
-                ConflictError
-            ):  # diagnostic-expected: clear the mark on the newest run
-                if attempt == REVISE_ATTEMPTS:
-                    raise
 
     async def _finalize_cancelled(
         self, run_id: str, reason: str, actor_id: str

@@ -7,7 +7,7 @@ the supervisor launchers and stateless public worker are wired.
 
 from __future__ import annotations
 
-from .authentication import secret_matches as _secret_matches
+from .authentication import current_runtime_principal, secret_matches as _secret_matches
 
 from .async_utils import OFF_LOOP_ITEMS, resolve_workspace
 
@@ -565,6 +565,11 @@ from .model_catalog import (
     OPENROUTER_PROVIDER_DIRECTORY_URL,
     UpstreamProvider,
     openrouter_upstream_providers,
+)
+from .process_results import (
+    INVALID_RESULTS_KEY,
+    PROCESS_RESULTS_TOO_LARGE,
+    parse_process_results_actor,
 )
 from .providers import (
     PROVIDER_CATALOG,
@@ -9898,12 +9903,17 @@ def create_execution_kernel(
             raise HTTPException(
                 status_code=501, detail="automation runtime is not configured"
             )
+        # An API worker already checked the key and saved only its digest, in
+        # the principal that carries these results here.
+        accepted = parse_process_results_actor(current_runtime_principal())
+        if accepted is not None and accepted[0] != process_id:
+            raise HTTPException(status_code=401, detail=INVALID_RESULTS_KEY)
         api_key = api_key_header or (
             credentials.credentials
             if credentials is not None and credentials.scheme.lower() == "bearer"
             else None
         )
-        if not api_key:
+        if not api_key and accepted is None:
             raise HTTPException(
                 status_code=401,
                 detail="results API key required",
@@ -9912,16 +9922,15 @@ def create_execution_kernel(
         body = await _bounded_request_body(
             raw_request,
             MAX_PROCESS_RESULTS_BODY_BYTES,
-            detail=(
-                "results body exceeds 1 MiB; keep summary within 1,000 "
-                "characters, stdout within 65,536 characters and output within "
-                "64 KiB of JSON"
-            ),
+            detail=PROCESS_RESULTS_TOO_LARGE,
         )
         request = ProcessResultsRequest.model_validate_json(body)
         try:
             execution = await automation_runtime.accept_results(
-                process_id, api_key, request
+                process_id,
+                api_key or "",
+                request,
+                key_sha256=accepted[1] if accepted is not None else None,
             )
         except AutomationPolicyDenied as exc:
             raise HTTPException(status_code=401, detail=str(exc)) from exc

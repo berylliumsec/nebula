@@ -42,8 +42,9 @@ and then pausing them one by one. It did not hold:
 | Core restart auto-resume, handoff restore | The turn stays interrupted or parked until a pass after release. |
 | Butler oversight for the project | No deadlines, reviews, authority actions or recovery cases. |
 | Global Butler actions on the project | Refused as a tool error. |
-| Harness analysis turns, harness Missions starting now | Refused (`ProjectHeld`, 409). |
-| A scheduled harness Mission that comes due | Waits, still queued, and starts after release. |
+| Harness analysis turns, native and harness Missions starting now (also a retry) | Refused (`project_held`, 409). |
+| A scheduled or recurring native or harness Mission that comes due | Waits, still queued, and starts after release. |
+| A native Mission a Core restart interrupted | Waits, still queued, and continues from its checkpoint after release. |
 | Delegated Mission synthesis | Waits for release instead of ending the Mission. |
 | Delegated Mission whose supervisor turn a Core restart interrupted | Stays running, watched and within its budgets. The turn resumes after release. |
 | Provider chat resume after an approval decision | The decision stays recorded and the turn stays parked. The recovery pass resumes it after release. |
@@ -78,6 +79,9 @@ Mission starting without a supervisor chat) see only project-wide holds.
   period ends.
 - Stopped turns and subagents are not restarted on release. Their goals
   resume, and each goal decides its next step from its durable progress.
+- A native or harness Mission already running when the hold is placed runs to
+  its end or its next approval; the grace period stops only chat turns. Stop it
+  from its run page if the project must have no running work.
 - A Mission's duration budget keeps counting while its project is held, also
   when the Mission is waiting for an approval, which otherwise does not count
   (see "Mission run" in
