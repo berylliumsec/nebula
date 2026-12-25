@@ -1037,7 +1037,7 @@
       "ui_calls": [
         "ui/src/components/butlerCredentialAction.ts::credentialStatus",
         "ui/src/components/butlerCredentialAction.ts::deleteCredential",
-        "ui/src/pages/SettingsPage.tsx::deleteCredential"
+        "ui/src/api/unusedCredentials.ts::deleteCredential"
       ],
       "core_owner": "Core credential store and reference status",
       "butler": {
@@ -1440,6 +1440,7 @@
         "ui/src/state/WorkspaceContext.tsx::setProviderHold",
         "ui/src/state/WorkspaceContext.tsx::getProvider",
         "ui/src/pages/SettingsPage.tsx::getProvider",
+        "ui/src/pages/SettingsPage.tsx::listProviders",
         "ui/src/state/WorkspaceContext.tsx::listProviders",
         "ui/src/components/WorkbenchBrowser.tsx::listProviders"
       ],
@@ -4226,6 +4227,10 @@
       "count": 1
     },
     {
+      "key": "ui/src/api/unusedCredentials.ts::deleteCredential",
+      "count": 1
+    },
+    {
       "key": "ui/src/api/workbenchEntry.ts::getWorkbenchChat",
       "count": 1
     },
@@ -6378,16 +6383,12 @@
       "count": 2
     },
     {
-      "key": "ui/src/pages/SettingsPage.tsx::deleteCredential",
-      "count": 2
-    },
-    {
       "key": "ui/src/pages/SettingsPage.tsx::discoverLocalProviders",
       "count": 1
     },
     {
       "key": "ui/src/pages/SettingsPage.tsx::getProvider",
-      "count": 1
+      "count": 2
     },
     {
       "key": "ui/src/pages/SettingsPage.tsx::getSkillCatalog",
@@ -6395,6 +6396,10 @@
     },
     {
       "key": "ui/src/pages/SettingsPage.tsx::listOpenRouterUpstreamProviders",
+      "count": 1
+    },
+    {
+      "key": "ui/src/pages/SettingsPage.tsx::listProviders",
       "count": 1
     },
     {

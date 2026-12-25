@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { Pause, Play, Send, Smartphone, Trash2 } from "lucide-react";
 import type { ApiClient } from "../api/client";
 import { getPushStatus, isApnsKey, removePushDevice, runPushTest, savePushSettings, setPushDeviceEnabled, type PushStatus } from "../api/pushNotifications";
+import { coreRefusedSave, deleteUnusedCredentials } from "../api/unusedCredentials";
 import { DiagnosticErrorNotice, logCaughtDiagnostic } from "../diagnostics";
 import { useConfirmation } from "./DialogSystem";
 import styles from "./PushNotificationSettings.module.css";
@@ -96,7 +97,13 @@ export function PushNotificationSettings({ api, disabled, active = true }: { api
           where = "Nebula's encrypted credential store";
         }
       }
-      await savePushSettings(api, { keyRef, keyId: keyId.trim().toUpperCase(), teamId: teamId.trim().toUpperCase() }, status.revision);
+      try {
+        await savePushSettings(api, { keyRef, keyId: keyId.trim().toUpperCase(), teamId: teamId.trim().toUpperCase() }, status.revision);
+      } catch (caught) {
+        // diagnostic-expected: act() records and shows this failure; here it only decides whether the new key is unused.
+        if (coreRefusedSave(caught)) await deleteUnusedCredentials(api, [keyRef]);
+        throw caught;
+      }
       setKeyText("");
       setKeyName("");
       if (fileRef.current) fileRef.current.value = "";

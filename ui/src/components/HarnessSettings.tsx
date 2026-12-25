@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { Bot, FileUp, Network, Pause, Pencil, Play, Plus, RefreshCw, ShieldAlert, Trash2, X } from "lucide-react";
 import type { HarnessNativeCapabilities, HarnessProfile, McpImportReport, McpServerProfile } from "../api/types";
 import { useCredentialVault, vaultUnavailableNote } from "../hooks/useCredentialVault";
+import { coreRefusedSave, deleteUnusedCredentials } from "../api/unusedCredentials";
 import { useWorkspace } from "../state/WorkspaceContext";
 import { DiagnosticErrorNotice, logCaughtDiagnostic } from "../diagnostics";
 import { announceSettingsSaved } from "./SettingsSaveFeedback";
@@ -255,10 +256,11 @@ export function HarnessSettings() {
     if (!api) return;
     setBusy(editingHarness?.id ?? "new-harness");
     setError(undefined);
+    let unsavedRef: string | undefined;
     try {
       let secretRef = editingHarness?.secretRef;
       if (harnessAuthMode !== "existing_session" && harnessSecret) {
-        secretRef = (await api.createCredential(harnessSecret, harnessSessionCredential || !vault.available ? "session" : "vault")).reference;
+        secretRef = unsavedRef = (await api.createCredential(harnessSecret, harnessSessionCredential || !vault.available ? "session" : "vault")).reference;
       }
       if (harnessAuthMode !== "existing_session" && !secretRef) {
         throw new Error("This authentication mode requires a write-only credential.");
@@ -297,6 +299,7 @@ export function HarnessSettings() {
       const saved = editingHarness
         ? await api.updateHarness(editingHarness.id, payload, editingHarness.revision)
         : await api.createHarness(payload);
+      unsavedRef = undefined;
       // Saving and checking are different operations. Publish the saved identity
       // immediately so a failed check can never send the operator through Create.
       setEditingHarness(saved);
@@ -306,6 +309,7 @@ export function HarnessSettings() {
       if (await checkSavedHarness(saved)) announceSettingsSaved("Harness profile saved and checked.");
     } catch (saveError) {
       void logCaughtDiagnostic("interface.harness_settings.caught_failure_02", "A handled interface operation failed.", saveError, "harness_settings");
+      if (coreRefusedSave(saveError)) await deleteUnusedCredentials(api, [unsavedRef]);
       setError(saveError instanceof Error ? saveError.message : "Could not save the harness profile.");
     } finally {
       setBusy(undefined);
@@ -336,10 +340,11 @@ export function HarnessSettings() {
     setBusy(editingServer?.id ?? "new-mcp");
     setError(undefined);
     const isStdio = mcpTransport === "stdio";
+    let unsavedRef: string | undefined;
     try {
       let credentialRef: string | undefined;
       if (!isStdio && mcpAuthMode !== "none" && mcpSecret) {
-        credentialRef = (await api.createCredential(mcpSecret, sessionCredential || !vault.available ? "session" : "vault")).reference;
+        credentialRef = unsavedRef = (await api.createCredential(mcpSecret, sessionCredential || !vault.available ? "session" : "vault")).reference;
       }
       if (!isStdio && mcpAuthMode !== "none" && !editingServer && !credentialRef) {
         throw new Error("Bearer and header authentication require a write-only credential.");
@@ -369,11 +374,13 @@ export function HarnessSettings() {
       };
       if (editingServer) await api.updateMcpServer(editingServer.id, payload, editingServer.revision);
       else await api.createMcpServer(payload);
+      unsavedRef = undefined;
       await reload();
       setMcpDialog(false);
       announceSettingsSaved("MCP server settings updated.");
     } catch (saveError) {
       void logCaughtDiagnostic("interface.harness_settings.caught_failure_03", "A handled interface operation failed.", saveError, "harness_settings");
+      if (coreRefusedSave(saveError)) await deleteUnusedCredentials(api, [unsavedRef]);
       setError(saveError instanceof Error ? saveError.message : "Could not save the MCP server.");
     } finally {
       setBusy(undefined);
