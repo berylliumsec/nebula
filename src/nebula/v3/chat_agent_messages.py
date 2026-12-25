@@ -59,7 +59,7 @@ from .tools import (
 )
 
 if TYPE_CHECKING:
-    from .storage import NebulaStore
+    from .storage import NebulaStore, StoreTransaction
 
 
 AGENT_MESSAGE_TOOL_NAMES = frozenset(
@@ -367,18 +367,37 @@ class AgentMessageService:
             (await self._mark_delivered(item.source for item in delivered))
         return render(results[0].views if results else [], bool(left))
 
-    async def mark_history_delivered(
+    async def unread_in_history(
         self, session_id: str, loaded_message_ids: Collection[str]
-    ) -> None:
-        """Mark only messages present in the provider turn's loaded transcript."""
+    ) -> list[ChatAgentMessage]:
+        """Unread messages a provider turn carries in its loaded transcript."""
 
-        pending = [
+        return [
             message
             for message in (await self.pending(session_id))
             if message.transcript_message_id in loaded_message_ids
         ]
-        if pending:
-            (await self._mark_delivered(pending))
+
+    @staticmethod
+    async def stage_delivered(
+        transaction: StoreTransaction, messages: Iterable[ChatAgentMessage]
+    ) -> None:
+        """Mark messages received in the commit that saves what carries them.
+
+        A message another writer changed since it was read raises
+        ``ConflictError``, so the caller reads the unread messages again.
+        """
+
+        for message in messages:
+            await transaction.update(
+                ChatAgentMessage,
+                message.id,
+                {
+                    "status": ChatAgentMessageStatus.DELIVERED,
+                    "delivered_at": utc_now(),
+                },
+                expected_revision=message.revision,
+            )
 
     async def mark_message_ids_delivered(self, message_ids: Collection[str]) -> None:
         """Mark the exact inbox snapshot inserted into a harness turn."""

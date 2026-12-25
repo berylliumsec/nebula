@@ -48,7 +48,11 @@ to send it a message.
 ## State authorities
 
 - `ChatSession.metadata.allow_agent_messaging` is the durable operator choice.
-- `ChatAgentMessage` is delivery authority (`pending` to `delivered`).
+- `ChatAgentMessage` is delivery authority (`pending` to `delivered`). A message
+  in a provider conversation's history becomes `delivered` in the same commit
+  that saves the turn (or, for a request without one, the answer) carrying it.
+  A send Core refuses, or one that loses to a concurrent send, leaves it
+  `pending` and keeps Butler's queued follow-up.
 - The recipient `ChatMessage` with `metadata.kind = "agent_message"` is the
   operator-visible transcript authority and the next-turn model context.
 - `ChatTurn` and `HarnessTurn` determine whether delivery can join an active
