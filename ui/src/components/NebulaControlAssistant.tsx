@@ -287,6 +287,8 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
   const activeBusy = busy || Boolean(activePendingTurn) || awaitingTurnResolution;
   activeBusyRef.current = activeBusy;
   // Core's follow-up queue for Butler's chat; read only while the panel is open.
+  const openSessionId = useRef(sessionId);
+  openSessionId.current = sessionId;
   const butlerQueue = useChatQueue(api, open && sessionId && typeof api?.requestIfChanged === "function" ? sessionId : "");
   // Butler's delegated children: polled while any runs or a reply may start one.
   const butlerSubagents = useChatSubagents(api, sessionId, { enabled: open && Boolean(sessionId), live: activeBusy });
@@ -2427,7 +2429,8 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
         if (prepared.contextAttachments.length) context?.consumeButlerDrafts(drafts);
         drafts.forEach((item) => claimedDrafts.current.delete(item));
         // Send now: Core sends this first once the stopped response ends.
-        if (interrupt) await stop();
+        // Another chat opened meanwhile must not be stopped for it.
+        if (interrupt && openSessionId.current === queueSession) await stop();
       } else {
         const preview = prompt.length > 60 ? `${prompt.slice(0, 57)}…` : prompt;
         restore(`“${preview}” was not queued. It is back in the composer unless you have started a new message.`);
@@ -3010,7 +3013,7 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
       {pendingStatusError && <button className="button quiet" type="button" onClick={() => pendingPoll.current()}>Retry status</button>}
       {activeBusy && canStopActive && <button className="icon-button subtle" type="button" aria-label="Stop assistant response" title="Stop Butler’s response" onClick={() => void stop()}><Square size={16} /></button>}
     </section>}
-    {sessionId && <ButlerQueue queue={butlerQueue} error={queueError} interrupts={activeBusy && canStopActive} onSendNow={(item) => void (async () => { if (await butlerQueue.mutate({ action: "interrupt", item_id: item.id }) && activeBusy && canStopActive) await stop(); })()} />}
+    {sessionId && <ButlerQueue queue={butlerQueue} error={queueError} interrupts={activeBusy && canStopActive} onSendNow={(item) => void (async () => { if (await butlerQueue.mutate({ action: "interrupt", item_id: item.id }) && activeBusy && canStopActive && openSessionId.current === sessionId) await stop(); })()} />}
     {pendingImages.length > 0 && <div className={styles.imageTray} role="list" aria-label="Butler image attachments">{pendingImages.map((block, index) => <div className={styles.imageItem} role="listitem" key={`${block.artifactId}-${index}`}>{api && <AuthenticatedChatImage api={api} block={block} className={styles.attachedImage} />}<span title={block.alt}>{block.alt}</span><button className="icon-button subtle" type="button" aria-label={`Remove ${block.alt ?? "image"}`} disabled={activeBusy} onClick={() => setPendingImages((current) => current.filter((_, imageIndex) => imageIndex !== index))}><X size={16} /></button></div>)}</div>}
     {uploadingImage && <p className={styles.imageStatus} role="status">Attaching image…</p>}
     {issuedStorageToken && issuedStorageToken.projectId === engagement?.id && <section className={`${styles.libraryHandoff} ${styles.storageToken}`} aria-label="New storage source token">

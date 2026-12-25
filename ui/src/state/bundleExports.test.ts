@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, renderHook } from "@testing-library/react";
 import type { EngagementExport } from "../api/types";
 import {
+  cancelBundleExport,
   POLL_MS,
   resetBundleExportsForTest,
   startBundleExport,
@@ -85,5 +86,25 @@ describe("bundle exports are Core jobs the app follows", () => {
     await act(async () => { await Promise.resolve(); });
     expect(result.current).toMatchObject({ status: "exporting", job: { id: "export-1" } });
     expect(api.startEngagementExport).not.toHaveBeenCalled();
+  });
+
+  it("follows a new export started just after cancelling the previous one", async () => {
+    const jobs = new Map<string, EngagementExport>();
+    const api = {
+      ...exportApi([]),
+      startEngagementExport: vi.fn(async () => { const id = `export-${jobs.size + 1}`; const next = job({ id, status: "exporting" }); jobs.set(id, next); return next; }),
+      getEngagementExport: vi.fn(async (_p: string, id: string) => jobs.get(id)!),
+      cancelEngagementExport: vi.fn(async (_p: string, id: string) => { const next = job({ id, status: "cancelled" }); jobs.set(id, next); return next; }),
+    };
+    const { result } = renderHook(() => useBundleExport("project"));
+    await act(async () => { await startBundleExport(api, "project", "P"); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    await act(async () => { await cancelBundleExport(api, "project"); });
+    expect(result.current).toBeUndefined();
+    await act(async () => { await startBundleExport(api, "project", "P", { includeArtifactFiles: false }); });
+    expect(result.current).toMatchObject({ status: "exporting", job: { id: "export-2" } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(POLL_MS * 5); });
+    expect(jobs.get("export-2")!.status).toBe("exporting"); // Core is still building it
+    expect(result.current).toMatchObject({ status: "exporting", job: { id: "export-2" } });
   });
 });

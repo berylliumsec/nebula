@@ -305,4 +305,105 @@ describe("template report workspace", () => {
     await user.click(screen.getByRole("button", { name: "Save" }));
     expect(workspace.updateReport).toHaveBeenCalledWith("report-1", expect.objectContaining({ expectedRevision: 1, fieldValues: { surface: "web" } }));
   });
+
+  const base = () => report("report-1", "Login bypass", { templateId: "template-1", template, fieldValues: { surface: "app" }, sections: [{ key: "steps", heading: "Steps", body: "1. Open" }] });
+  it("keeps text typed while a template save is in flight", async () => {
+    workspace.reports = [base()];
+    let resolve!: (value: ReportSummary) => void;
+    const user = userEvent.setup();
+    const view = renderReports("/projects/project-1/reports/report-1");
+    // As WorkspaceContext.updateReport: the list is updated before the save resolves.
+    workspace.updateReport.mockImplementation(async () => {
+      const saved = await new Promise<ReportSummary>((done) => { resolve = done; });
+      view.showReports([saved]);
+      return saved;
+    });
+    await user.click(screen.getByRole("button", { name: "Edit Steps" }));
+    const area = screen.getByRole("textbox", { name: "Steps text" });
+    await user.type(area, " the app");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await user.type(area, " and submit twice");
+    expect(area).toHaveValue("1. Open the app and submit twice");
+    resolve({ ...base(), revision: 2, sections: [{ key: "steps", heading: "Steps", body: "1. Open the app" }] });
+    await waitFor(() => expect(screen.queryByText("Saving…")).not.toBeInTheDocument());
+    expect(screen.getByRole("textbox", { name: "Steps text" })).toHaveValue("1. Open the app and submit twice");
+  });
+
+  it("stays stopped when Stop is pressed while Butler's thread is being prepared", async () => {
+    let session!: (value: unknown) => void;
+    const linked = { ...base(), goalSessionIds: ["goal-1"], metadata: { butler_thread_session_id: "thread-1" } };
+    workspace.reports = [linked];
+    workspace.providers = [{ id: "prov", name: "Local", local: true, permitsSensitiveData: false, capabilities: [] }] as never[];
+    // As ApiClient.streamChat: fetch rejects at once on an aborted signal.
+    const streamChat = vi.fn(async (_body: unknown, _on: unknown, signal: AbortSignal) => { if (signal.aborted) throw new DOMException("Aborted", "AbortError"); await new Promise(() => undefined); });
+    workspace.api = {
+      getReport: vi.fn().mockResolvedValue(linked), listChatSessions: vi.fn().mockResolvedValue({ items: [] }),
+      getControlAssistantSession: vi.fn(() => new Promise((done) => { session = done; })),
+      getChatAssistantConfig: vi.fn().mockResolvedValue({ settings: { backend: "provider", profileId: "prov", model: "m", toolsEnabled: true } }),
+      getChatSession: vi.fn().mockResolvedValue({ id: "thread-1", engagementId: "project-1" }), streamChat,
+    };
+    const user = userEvent.setup();
+    renderReports("/projects/project-1/reports/report-1");
+    await user.click(screen.getByRole("button", { name: "Ask Butler to change Steps" }));
+    await user.type(screen.getByRole("textbox", { name: "What should Butler change?" }), "be exact");
+    await user.click(screen.getByRole("button", { name: "Ask Butler" }));
+    await user.click(await screen.findByRole("button", { name: "Stop" }));
+    expect(screen.queryByText(/Butler is reading the goal/)).not.toBeInTheDocument();
+    session({ id: "butler" });
+    await new Promise((done) => setTimeout(done, 50));
+    expect(streamChat).not.toHaveBeenCalled();
+    expect(screen.queryByText(/Butler is reading the goal/)).not.toBeInTheDocument();
+  });
+
+  it("stops Butler's turn in Core when Stop is pressed after it started", async () => {
+    const linked = { ...base(), metadata: { butler_thread_session_id: "thread-1" } };
+    workspace.reports = [linked];
+    workspace.providers = [{ id: "prov", name: "Local", local: true, permitsSensitiveData: false, capabilities: [] }] as never[];
+    const cancelChatTurn = vi.fn().mockResolvedValue({ id: "turn-1", status: "cancelled" });
+    const streamChat = vi.fn((_body: unknown, on: (event: unknown) => void, signal: AbortSignal) => new Promise((_ok, fail) => {
+      on({ type: "started", turnId: "turn-1", model: "m" });
+      signal.addEventListener("abort", () => fail(new DOMException("Aborted", "AbortError")));
+    }));
+    workspace.api = {
+      getReport: vi.fn().mockResolvedValue(linked), listChatSessions: vi.fn().mockResolvedValue({ items: [] }),
+      getControlAssistantSession: vi.fn().mockResolvedValue({ id: "butler" }),
+      getChatAssistantConfig: vi.fn().mockResolvedValue({ settings: { backend: "provider", profileId: "prov", model: "m", toolsEnabled: true } }),
+      getChatSession: vi.fn().mockResolvedValue({ id: "thread-1", engagementId: "project-1" }), streamChat, cancelChatTurn,
+    };
+    const user = userEvent.setup();
+    renderReports("/projects/project-1/reports/report-1");
+    await user.click(screen.getByRole("button", { name: "Ask Butler to change Steps" }));
+    await user.type(screen.getByRole("textbox", { name: "What should Butler change?" }), "be exact");
+    await user.click(screen.getByRole("button", { name: "Ask Butler" }));
+    await waitFor(() => expect(streamChat).toHaveBeenCalled());
+    await user.click(await screen.findByRole("button", { name: "Stop" }));
+    await waitFor(() => expect(screen.queryByText(/Butler is reading the goal/)).not.toBeInTheDocument());
+    expect(cancelChatTurn).toHaveBeenCalledWith("turn-1");
+  });
+
+  it("stops a Butler turn whose id arrives after Stop was pressed", async () => {
+    const linked = { ...base(), metadata: { butler_thread_session_id: "thread-1" } };
+    workspace.reports = [linked];
+    workspace.providers = [{ id: "prov", name: "Local", local: true, permitsSensitiveData: false, capabilities: [] }] as never[];
+    const cancelChatTurn = vi.fn().mockResolvedValue({ id: "turn-1", status: "cancelled" });
+    let send!: (event: unknown) => void;
+    const streamChat = vi.fn((_body: unknown, on: (event: unknown) => void) => { send = on; return new Promise(() => undefined); });
+    workspace.api = {
+      getReport: vi.fn().mockResolvedValue(linked), listChatSessions: vi.fn().mockResolvedValue({ items: [] }),
+      getControlAssistantSession: vi.fn().mockResolvedValue({ id: "butler" }),
+      getChatAssistantConfig: vi.fn().mockResolvedValue({ settings: { backend: "provider", profileId: "prov", model: "m", toolsEnabled: true } }),
+      getChatSession: vi.fn().mockResolvedValue({ id: "thread-1", engagementId: "project-1" }), streamChat, cancelChatTurn,
+    };
+    const user = userEvent.setup();
+    renderReports("/projects/project-1/reports/report-1");
+    await user.click(screen.getByRole("button", { name: "Ask Butler to change Steps" }));
+    await user.type(screen.getByRole("textbox", { name: "What should Butler change?" }), "be exact");
+    await user.click(screen.getByRole("button", { name: "Ask Butler" }));
+    await waitFor(() => expect(streamChat).toHaveBeenCalled());
+    await user.click(await screen.findByRole("button", { name: "Stop" }));
+    expect(cancelChatTurn).not.toHaveBeenCalled();
+    send({ type: "queued", turnId: "turn-1" });
+    await waitFor(() => expect(cancelChatTurn).toHaveBeenCalledWith("turn-1"));
+    expect(screen.queryByText(/Butler is reading the goal/)).not.toBeInTheDocument();
+  });
 });

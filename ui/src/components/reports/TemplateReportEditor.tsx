@@ -174,6 +174,8 @@ export function TemplateReportEditor({ report, readOnly, onDirtyChange, onOpenTh
   // The record the draft was built on. Save sends its revision, so a change
   // to the content by someone else is a conflict, never silently overwritten.
   const loaded = useRef({ id: report.id, revision: report.revision, content: contentKey(report) });
+  // Counts edits so a save can tell whether anything was typed while it was in flight.
+  const editSequence = useRef(0);
   const butler = useReportButler(report);
 
   const setDirty = (value: boolean) => {
@@ -229,6 +231,7 @@ export function TemplateReportEditor({ report, readOnly, onDirtyChange, onOpenTh
 
   const change = (next: Partial<Draft>) => {
     if (readOnly) return;
+    editSequence.current += 1;
     setDraft((current) => ({ ...current, ...next }));
     setDirty(true);
   };
@@ -248,6 +251,7 @@ export function TemplateReportEditor({ report, readOnly, onDirtyChange, onOpenTh
 
   const save = async () => {
     if (readOnly || !draft.title.trim() || strictBlocks.length) return;
+    const editsAtSave = editSequence.current;
     setSaving(true);
     setError(undefined);
     try {
@@ -261,8 +265,11 @@ export function TemplateReportEditor({ report, readOnly, onDirtyChange, onOpenTh
         limitEnforcement: draft.limitEnforcement,
       });
       loaded.current = { id: saved.id, revision: saved.revision, content: contentKey(saved) };
-      setDraft(draftOf(saved));
-      setDirty(false);
+      // Anything typed while the request was in flight stays and is still unsaved.
+      if (editSequence.current === editsAtSave) {
+        setDraft(draftOf(saved));
+        setDirty(false);
+      }
     } catch (caught) {
       void logCaughtDiagnostic("interface.reports.template_save_failed", "A template report could not be saved.", caught, "reports");
       setError(caught instanceof Error ? caught.message : "Could not save the report.");

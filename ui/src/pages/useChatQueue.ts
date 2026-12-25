@@ -108,7 +108,13 @@ export function useChatQueue(api: ApiClient | undefined, sessionId: string, read
       const before = current.current ?? await reload();
       if (!before) return false;
       const saved = validateQueue(await api.request<ChatQueue>(path, {method: "POST", body: JSON.stringify({...body, expected_revision: before.revision})}));
-      if (activePath.current === path) {current.current = saved; setQueue(saved);} await reload(); return activePath.current === path;
+      if (activePath.current === path) {current.current = saved; setQueue(saved);}
+      // Core accepted the change: neither a failed read nor another chat being
+      // opened meanwhile may report it as refused, or the message is sent twice.
+      try { await reload(); } catch {
+        // diagnostic-expected: the client recorded this read; the queue poll reads it again.
+      }
+      return true;
     } catch (e) { void logCaughtDiagnostic("interface.assistant_chat.operation_failed", "An assistant chat operation failed.", e, "assistant_chat");
       setError(`${e instanceof Error ? e.message : "Queue change failed"}. Reload the queue and reapply your edit; your draft is retained.`);
       return false;

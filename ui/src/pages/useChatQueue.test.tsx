@@ -136,3 +136,32 @@ describe("follow-up queue polling", () => {
     expect(result.current.error).toBeUndefined();
   });
 });
+
+describe("follow-up queue writes", () => {
+  it.each([
+    ["the follow-up read fails", false],
+    ["another chat is opened meanwhile", true],
+  ])("reports a change Core accepted as accepted when %s", async (_case, switches) => {
+    const saved = { ...queueWith("queued"), revision: 3 };
+    let answer!: () => void;
+    let writes = 0;
+    const api = {
+      request: vi.fn((_path: string, init?: { method?: string }) => {
+        if (init?.method === "POST") { writes += 1; return new Promise((resolve) => { answer = () => resolve(saved); }); }
+        return writes && !switches ? Promise.reject(new Error("Core is reconnecting")) : Promise.resolve(queueWith());
+      }),
+      requestIfChanged: vi.fn(async () => ({ value: queueWith(), etag: '"q"' })),
+    } as unknown as ApiClient;
+    const { result, rerender } = renderHook(({ id }) => useChatQueue(api, id), { initialProps: { id: "one" } });
+    await act(async () => {});
+    let accepted: boolean | undefined;
+    await act(async () => { void result.current.mutate({ action: "enqueue" }).then((value) => { accepted = value; }); });
+    await vi.waitFor(() => expect(writes).toBe(1));
+    if (switches) rerender({ id: "two" });
+    await act(async () => { answer(); });
+    await vi.waitFor(() => expect(accepted).toBe(true));
+    expect(result.current.error).toBeUndefined();
+    // The accepted queue belongs to the first chat only.
+    if (switches) expect(result.current.queue?.revision).not.toBe(3);
+  });
+});

@@ -56,28 +56,36 @@ function notFound(error: unknown): boolean {
   return typeof error === "object" && error !== null && "status" in error && (error as { status?: unknown }).status === 404;
 }
 
-/** Follow one export until it ends; the app keeps one follower per project. */
+/** The export the project shows now; a cancelled or replaced one is not. */
+function isCurrent(projectId: string, jobId: string): boolean {
+  return activeJob(projectId)?.id === jobId;
+}
+
+/** Follow one export until it ends or another replaces it; the app keeps one follower per export. */
 function follow(api: ExportApi, projectId: string, projectName: string, job: EngagementExport, autoDownload: boolean): void {
-  if (following.has(projectId)) return;
+  if (following.has(job.id)) return;
   const task = (async () => {
     let current = job;
     while (active(current)) {
       await sleep(POLL_MS);
+      if (!isCurrent(projectId, job.id)) return;
       try {
         current = await api.getEngagementExport(projectId, current.id);
       } catch (error) {
         // diagnostic-expected: a reconnecting Core or worker handoff is retried; a 404 ends the follow with a shown error.
+        if (!isCurrent(projectId, job.id)) return;
         if (notFound(error)) {
           publish(projectId, { status: "failed", error: "Core no longer has this export. Export the bundle again." });
           return;
         }
         continue;
       }
+      if (!isCurrent(projectId, job.id)) return;
       if (active(current)) publish(projectId, { status: "exporting", job: current });
     }
     settle(api, projectId, projectName, current, autoDownload);
-  })().finally(() => following.delete(projectId));
-  following.set(projectId, task);
+  })().finally(() => following.delete(job.id));
+  following.set(job.id, task);
 }
 
 function settle(api: ExportApi, projectId: string, projectName: string, job: EngagementExport, autoDownload: boolean): void {
