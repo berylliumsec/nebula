@@ -211,8 +211,8 @@ export function TemplateReportEditor({ report, readOnly, onDirtyChange, onOpenTh
       const field = section ? undefined : spec.fields.find((item) => item.key === parsed.sectionKey);
       if (!section && !field) return;
       setAskTarget(section
-        ? { sectionKey: section.key, heading: section.heading, selection: detail.text }
-        : { fieldKey: field?.key, heading: field?.label, selection: detail.text });
+        ? { sectionKey: section.key, heading: section.heading, selection: detail.text, selectionContext: detail.context }
+        : { fieldKey: field?.key, heading: field?.label, selection: detail.text, selectionContext: detail.context });
     };
     globalThis.addEventListener(REPORT_SELECTION_EVENT, listener);
     return () => globalThis.removeEventListener(REPORT_SELECTION_EVENT, listener);

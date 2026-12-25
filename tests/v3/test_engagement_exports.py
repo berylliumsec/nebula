@@ -191,3 +191,26 @@ async def test_cancel_stops_the_helper_and_removes_its_file(tmp_path):
     assert cancelled.status == EngagementExportStatus.CANCELLED
     assert not service._tasks
     assert [path for path in exports_root.rglob("*") if path.is_file()] == []
+
+
+async def test_an_export_whose_folder_cannot_be_created_fails(tmp_path):
+    store, artifacts, engagement, _artifact = await _project(tmp_path)
+    exports_root = tmp_path / "exports"
+    exports_root.write_text("a file where the folder belongs")
+    service = EngagementExportService(
+        store=store, artifact_store=artifacts, exports_root=exports_root
+    )
+    started = await service.request(engagement.id, include_artifact_files=False)
+    failed = await _settled(store, started.id)
+    assert failed.status == EngagementExportStatus.FAILED
+    assert str(exports_root) in failed.error_detail
+
+    # Exporting again starts a new export instead of joining the failed one.
+    exports_root.unlink()
+    again = await service.request(engagement.id, include_artifact_files=False)
+    try:
+        assert again.id != started.id
+        ready = await _settled(store, again.id)
+        assert ready.status == EngagementExportStatus.READY, ready.error_detail
+    finally:
+        await service.shutdown()

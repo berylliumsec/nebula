@@ -57,11 +57,14 @@ describe("report templates", () => {
 
   it("asks Butler for a proposed edit of the selected text", () => {
     const content = butlerReportRequest({ id: "r1", title: "Bypass", revision: 4, goalSessionIds: ["c1"] },
-      { sectionKey: "steps", heading: "Steps", selection: "2. Submit" }, "  add the exact build  ");
+      { sectionKey: "steps", heading: "Steps", selection: "2. Submit", selectionContext: { before: "1. Open\n", after: "\n3. Wait" } }, "  add the exact build  ");
     expect(content).toContain("report r1, revision 4");
     expect(content).toContain("nebula.reports.goal_context");
     expect(content).toContain("section_key steps");
     expect(content).toContain('"""\n2. Submit\n"""');
+    expect(content).toContain('before the selection:\n"""\n1. Open\n\n"""');
+    expect(content).toContain('after the selection:\n"""\n\n3. Wait\n"""');
+    expect(content).toContain("original must match only one place");
     expect(content).toContain("add the exact build");
     expect(content).toContain("nebula.reports.propose_edit");
   });

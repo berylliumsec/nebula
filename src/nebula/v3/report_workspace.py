@@ -12,6 +12,7 @@ operator accepts or rejects.
 
 from __future__ import annotations
 
+import hashlib
 from typing import Any, Literal
 
 from pydantic import Field
@@ -399,6 +400,16 @@ def _target_text(report: Report, edit: ReportProposedEdit) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _repeats(text: str, original: str) -> bool:
+    """Whether ``original`` marks more than one place in ``text``."""
+
+    return text.find(original) != text.rfind(original)
+
+
+def _fingerprint(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
 async def propose_edit(
     store: NebulaStore,
     report_id: str,
@@ -432,6 +443,14 @@ async def propose_edit(
         raise ValueError(
             "the selected text is no longer in that part of the report; read it again"
         )
+    if original and _repeats(text, original):
+        raise ValueError(
+            "the text to replace appears more than once in that part of the report; "
+            "include more of the surrounding text in original, and repeat it in "
+            "proposed, so original matches only the place to change"
+        )
+    if not original:
+        edit = edit.model_copy(update={"target_sha256": _fingerprint(text)})
     changed = text.replace(original, proposed, 1) if original else proposed
     if changed == text:
         raise ValueError("the proposed text is identical to the current text")
@@ -491,8 +510,18 @@ async def resolve_edit(
                 raise ConflictError(
                     "the text this edit replaces has changed; reject it and ask again"
                 )
+            if _repeats(current, edit.original):
+                raise ConflictError(
+                    "the text this edit replaces appears more than once in that "
+                    "part of the report; reject it and ask again"
+                )
             updated_text = current.replace(edit.original, replacement, 1)
         else:
+            if edit.target_sha256 not in {None, _fingerprint(current)}:
+                raise ConflictError(
+                    "this part of the report changed after the edit that replaces "
+                    "all of it was proposed; reject it and ask again"
+                )
             updated_text = replacement
         if edit.section_key is not None:
             spec = report.template_snapshot

@@ -290,7 +290,7 @@ export function SelectionActionsProvider({
       {draft.source.kind === REPORT_SELECTION_KIND && draft.source.id && <button className={styles.action} type="button" onClick={() => {
         dismissSelectionElegantly();
         globalThis.dispatchEvent(new CustomEvent<ReportSelectionRequest>(REPORT_SELECTION_EVENT, {
-          detail: { sourceId: draft.source.id ?? "", text: draft.text, truncated: draft.truncated },
+          detail: { sourceId: draft.source.id ?? "", text: draft.text, truncated: draft.truncated, context: draft.context },
         }));
       }}><Sparkles size={14} /> Ask Butler to change</button>}
       <button className={styles.action} type="button" onClick={() => {
