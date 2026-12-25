@@ -233,7 +233,11 @@ from .chat_assistant_config import (
     update_chat_assistant_config,
 )
 from .butler_sessions import ButlerSessionReservation, reserve_butler_session
-from .chat_subagents import core_resumes_interrupted_turn, is_subagent_session
+from .chat_subagents import (
+    REQUESTED_STOP_NOTE,
+    core_resumes_interrupted_turn,
+    is_subagent_session,
+)
 from .chat_media import MAX_CHAT_IMAGE_BYTES, ChatImageError, validate_chat_image
 from .live_voice import create_live_session
 from .chat_schedules import ChatScheduleService, ScheduleCreate, ScheduleWrite
@@ -12454,7 +12458,9 @@ def create_execution_kernel(
         record = await subagents.get(subagent_id)
         if record.parent_session_id != session_id:
             raise NotFoundError(f"chat_subagents entity not found: {subagent_id}")
-        return await subagents.view(await subagents.stop(record.id))
+        return await subagents.view(
+            await subagents.stop(record.id, reason=REQUESTED_STOP_NOTE)
+        )
 
     @app.post(
         f"{API_PREFIX}/chat/sessions/{{session_id}}/subagents/stop",
@@ -12464,8 +12470,12 @@ def create_execution_kernel(
     async def stop_all_chat_subagents(session_id: str) -> dict[str, Any]:
         (await store.get(ChatSession, session_id))
         subagents = chat_service().subagents
-        for record in subagents.active((await subagents.for_session(session_id))):
-            await subagents.stop(record.id)
+        failures = await subagents.stop_many(
+            subagents.active((await subagents.for_session(session_id))),
+            reason=REQUESTED_STOP_NOTE,
+        )
+        if failures:
+            raise failures[0]
         return {
             "session_id": session_id,
             "subagents": await subagents.views(await subagents.for_session(session_id)),

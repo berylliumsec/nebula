@@ -428,6 +428,13 @@ RETRACTED_NOTE = (
     "The operator edited the message this subagent was working for, so this "
     "was not delivered."
 )
+# Stop requests that reach Core's API come from the operator or Butler, never from
+# the delegating assistant, so the report must not name that assistant.
+REQUESTED_STOP_NOTE = (
+    "The operator or Butler stopped this subagent; the delegating assistant did "
+    "not. Do not start it again unless they ask."
+)
+
 PARENT_STOPPED_NOTE = (
     "The delegating response was stopped, so this subagent was stopped with it."
 )
@@ -1179,6 +1186,9 @@ class SubagentService:
         # Subagents being stopped, with the reason their report gives. A round
         # never starts for one, and its stopped round records the reason.
         self._stopping: dict[str, str | None] = {}
+        # Parent conversations whose subagents are being stopped together, with
+        # how many such stops run: each parent is delivered to once, at the end.
+        self._held_deliveries: dict[str, int] = {}
         # Terminal children a restart pass of this process repaired, with the
         # revision it left: a later pass skips them while they are unchanged.
         self._restart_repaired: dict[str, int] = {}
@@ -3751,16 +3761,19 @@ class SubagentService:
         """
 
         record = await self.get(subagent_id)
-        for descendant in self.active(
-            (await self.for_session(record.child_session_id))
-        ):
-            await self.stop(
-                descendant.id,
-                reason=reason or "Its supervising subagent was stopped.",
-            )
+        failures = await self.stop_many(
+            self.active((await self.for_session(record.child_session_id))),
+            reason=reason or "Its supervising subagent was stopped.",
+        )
+        if failures:
+            raise failures[0]
         if record.status in CHAT_SUBAGENT_TERMINAL_STATUSES:
             return record
-        self._stopping[record.id] = _bounded(reason, 1_000) if reason else None
+        # Two stops of one subagent can overlap: the first keeps its reason and
+        # the guard against another round until it is done.
+        owned = record.id not in self._stopping
+        if owned:
+            self._stopping[record.id] = _bounded(reason, 1_000) if reason else None
         try:
             (
                 await self._mark_messages(
@@ -3792,7 +3805,8 @@ class SubagentService:
                         raise RuntimeError("harness subagent runtime is unavailable")
                     await self.harness_runtime.cancel_turn(
                         child_turn.harness_turn_id,
-                        reason="The delegating assistant stopped this subagent.",
+                        reason=reason
+                        or "The delegating assistant stopped this subagent.",
                     )
                 else:
                     await self.chat.stop_provider_turn(turn_id)
@@ -3817,8 +3831,64 @@ class SubagentService:
                 self._notify()
                 await self._deliver(record)
         finally:
-            self._stopping.pop(subagent_id, None)
+            if owned:
+                self._stopping.pop(subagent_id, None)
         return record
+
+    async def stop_many(
+        self, records: Iterable[ChatSubagent], *, reason: str | None = None
+    ) -> list[Exception]:
+        """Stop subagents together; returns the failures, each one recorded.
+
+        One failure never leaves the others running. Delivering to a parent
+        rereads its conversation, so each parent receives every report in one
+        delivery after its subagents stopped, not one delivery per subagent.
+        """
+
+        records = list(records)
+        if not records:
+            return []
+        parents = {record.parent_session_id: record.id for record in records}
+        for parent_session_id in parents:
+            self._held_deliveries[parent_session_id] = (
+                self._held_deliveries.get(parent_session_id, 0) + 1
+            )
+        try:
+            outcomes = await asyncio.gather(
+                *(self.stop(record.id, reason=reason) for record in records),
+                return_exceptions=True,
+            )
+        finally:
+            for parent_session_id in parents:
+                self._held_deliveries[parent_session_id] -= 1
+                if not self._held_deliveries[parent_session_id]:
+                    del self._held_deliveries[parent_session_id]
+        failures: list[Exception] = []
+        for outcome in outcomes:
+            if isinstance(outcome, Exception):
+                failures.append(outcome)
+                record_caught_exception(
+                    "chat",
+                    "chat.subagent.stop_failed",
+                    "A subagent could not be stopped with the others.",
+                    outcome,
+                    stage="subagent-stop",
+                )
+            elif isinstance(outcome, BaseException):
+                raise outcome
+        for subagent_id in parents.values():
+            try:
+                await self._deliver((await self.get(subagent_id)))
+            except Exception as exc:
+                failures.append(exc)
+                record_caught_exception(
+                    "chat",
+                    "chat.subagent.stop_delivery_failed",
+                    "Stopped subagents could not report to their conversation.",
+                    exc,
+                    stage="subagent-deliver",
+                )
+        return failures
 
     async def retract(
         self, transaction: StoreTransaction, record: ChatSubagent, *, retraction_id: str
@@ -3870,46 +3940,31 @@ class SubagentService:
     async def stop_retracted(self, parent_session_id: str) -> None:
         """Stop the running subagents of an exchange the operator edited away."""
 
-        for record in self.active((await self.for_session(parent_session_id))):
-            if not _retracted(record):
-                continue
-            try:
-                await self.stop(
-                    record.id,
-                    reason=(
-                        "The operator edited the message this subagent was "
-                        "working for, so it was stopped."
-                    ),
-                )
-            except Exception as exc:
-                record_caught_exception(
-                    "chat",
-                    "chat.subagent.retracted_stop_failed",
-                    "A subagent of an edited message could not be stopped.",
-                    exc,
-                    stage="subagent-stop",
-                )
+        await self.stop_many(
+            [
+                record
+                for record in self.active((await self.for_session(parent_session_id)))
+                if _retracted(record)
+            ],
+            reason=(
+                "The operator edited the message this subagent was "
+                "working for, so it was stopped."
+            ),
+        )
 
     async def stop_for_parent_turn(
         self, parent_turn_id: str, *, reason: str | None = None
     ) -> None:
-        for record in await self.store.find_entities(
-            ChatSubagent,
-            {
-                "parent_turn_id": parent_turn_id,
-                "status": ChatSubagentStatus.RUNNING.value,
-            },
-        ):
-            try:
-                await self.stop(record.id, reason=reason)
-            except Exception as exc:
-                record_caught_exception(
-                    "chat",
-                    "chat.subagent.cascade_stop_failed",
-                    "A subagent could not be stopped with its parent response.",
-                    exc,
-                    stage="subagent-stop",
-                )
+        await self.stop_many(
+            await self.store.find_entities(
+                ChatSubagent,
+                {
+                    "parent_turn_id": parent_turn_id,
+                    "status": ChatSubagentStatus.RUNNING.value,
+                },
+            ),
+            reason=reason,
+        )
 
     # -- waiting -----------------------------------------------------------
 
@@ -5200,20 +5255,13 @@ class SubagentService:
     async def _stop_goal_subagents(
         self, goal_id: str, session_id: str, reason: str
     ) -> None:
+        records = []
         for record in self.active((await self.descendants_for_session(session_id))):
             parent_turn = await self._parent_turn(record)
             if parent_turn is None or (await self._ancestor_goal_id(record)) != goal_id:
                 continue
-            try:
-                await self.stop(record.id, reason=reason)
-            except Exception as exc:
-                record_caught_exception(
-                    "chat",
-                    "chat.subagent.goal_stop_failed",
-                    "A subagent could not be stopped after its goal's budget ran out.",
-                    exc,
-                    stage="subagent-stop",
-                )
+            records.append(record)
+        await self.stop_many(records, reason=reason)
 
     async def _child_paused(self, record: ChatSubagent, turn: ChatTurn) -> None:
         """A subagent paused on its question: resume it if the answer is
@@ -5272,6 +5320,9 @@ class SubagentService:
         """
 
         self._notify()
+        if record.parent_session_id in self._held_deliveries:
+            # stop_many delivers everything this parent has once, when done.
+            return
         if record.status in CHAT_SUBAGENT_TERMINAL_STATUSES:
             (await self._settle_goal_time(record.parent_session_id))
         try:
@@ -6656,6 +6707,7 @@ __all__ = [
     "HARNESS_WAIT_DEFAULT_SECONDS",
     "HARNESS_WAIT_MAX_SECONDS",
     "PARENT_STOPPED_NOTE",
+    "REQUESTED_STOP_NOTE",
     "PROVIDER_RESULT_BYTES",
     "SUBAGENT_TOOLS_CONTRACT",
     "SUBAGENT_CHILD_INSTRUCTIONS",
