@@ -1,4 +1,4 @@
-import {fireEvent, render, screen, waitFor} from "@testing-library/react";
+import {act, fireEvent, render, screen, waitFor} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {beforeEach, expect, it, vi} from "vitest";
 import type {ApiClient} from "../api/client";
@@ -62,7 +62,7 @@ it("saves a changed cell before queueing execution", async () => {
 
 it("keeps an unsaved operator draft when an agent changes the same cell", async () => {
   const user = userEvent.setup();
-  render(<NotebookPanel api={api as unknown as ApiClient} projectId="p" active path="quick.ipynb" onPathChange={vi.fn()} onProjectSettings={vi.fn()} />);
+  render(<NotebookPanel api={api as unknown as ApiClient} projectId="p-conflict" active path="quick.ipynb" onPathChange={vi.fn()} onProjectSettings={vi.fn()} />);
   const editor = await screen.findByRole("textbox", {name: "code cell editor"});
   fireEvent.change(editor, {target: {value: "print(2)"}});
   api.readNotebook.mockResolvedValue(initial("print(3)", "hash-agent"));
@@ -129,4 +129,42 @@ it("clears the prior project's file index controls while the next project loads"
   expect(screen.queryByRole("button", {name: "Remove index"})).not.toBeInTheDocument();
   expect(screen.getByRole("button", {name: "Browse index files"})).toBeDisabled();
   expect(api.removeNotebookFileIndex).not.toHaveBeenCalled();
+});
+
+it("keeps text typed while a cell save is in flight and saves it next at the new revision", async () => {
+  const user = userEvent.setup();
+  let finish: (file: NotebookFile) => void = () => undefined;
+  api.saveNotebookCell.mockImplementationOnce(() => new Promise(resolve => {finish = resolve;}));
+  render(<NotebookPanel api={api as unknown as ApiClient} projectId="p-inflight" active path="quick.ipynb" onPathChange={vi.fn()} onProjectSettings={vi.fn()} />);
+  const editor = await screen.findByRole("textbox", {name: "code cell editor"});
+  fireEvent.change(editor, {target: {value: "print(2)"}});
+  await user.click(screen.getByRole("button", {name: "Save cell"}));
+  fireEvent.change(editor, {target: {value: "print(2)\nmore()"}});
+  api.readNotebook.mockResolvedValue(initial("print(2)", "hash-b"));
+  await act(async () => finish(initial("print(2)", "hash-b")));
+  expect(editor).toHaveValue("print(2)\nmore()");
+  await user.click(screen.getByRole("button", {name: "Save cell"}));
+  expect(api.saveNotebookCell).toHaveBeenLastCalledWith("p-inflight", expect.objectContaining({source: "print(2)\nmore()", expectedSourceHash: "hash-b"}));
+});
+
+it("keeps an unsaved cell across a switch to another notebook until it is saved", async () => {
+  const user = userEvent.setup();
+  api.readNotebook.mockImplementation(async (_projectId: string, path: string) => ({...initial(), path}));
+  const panel = (path: string) => <NotebookPanel api={api as unknown as ApiClient} projectId="p-switch" active path={path} onPathChange={vi.fn()} onProjectSettings={vi.fn()} />;
+  const view = render(panel("quick.ipynb"));
+  fireEvent.change(await screen.findByRole("textbox", {name: "code cell editor"}), {target: {value: "unsaved()"}});
+  view.rerender(panel("other.ipynb"));
+  expect(await screen.findByRole("textbox", {name: "code cell editor"})).toHaveValue("print(1)");
+  view.rerender(panel("quick.ipynb"));
+  expect(await screen.findByRole("textbox", {name: "code cell editor"})).toHaveValue("unsaved()");
+  api.saveNotebookCell.mockResolvedValue(initial("unsaved()", "hash-b"));
+  api.readNotebook.mockImplementation(async (_projectId: string, path: string) => path === "quick.ipynb" ? initial("unsaved()", "hash-b") : {...initial(), path});
+  await user.click(screen.getByRole("button", {name: "Save cell"}));
+  await waitFor(() => expect(screen.queryByRole("button", {name: "Save cell"})).toBeNull());
+  // Nothing stale returns once Core holds a later version.
+  view.rerender(panel("other.ipynb"));
+  await waitFor(() => expect(screen.getByRole("textbox", {name: "code cell editor"})).toHaveValue("print(1)"));
+  api.readNotebook.mockResolvedValue(initial("agent()", "hash-c"));
+  view.rerender(panel("quick.ipynb"));
+  await waitFor(() => expect(screen.getByRole("textbox", {name: "code cell editor"})).toHaveValue("agent()"));
 });

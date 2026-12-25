@@ -54,12 +54,15 @@ export function ButlerCheckIns({ api, projects, onOpenChat, onAsk }: ButlerCheck
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [open, setOpen] = useState<string>();
   const etag = useRef<string | undefined>(undefined);
+  // Reads for the current filter; a new filter drops the earlier ones.
+  const reads = useRef<AbortController | undefined>(undefined);
   const statusKey = statuses.join(",");
   const query = useMemo(() => ({ projectId: projectId || undefined, statuses: statusKey ? statusKey.split(",") as ButlerCheckInStatus[] : [], days, limit }), [projectId, statusKey, days, limit]);
 
   const read = useCallback(async (signal?: AbortSignal) => {
     try {
       const answer = await listButlerCheckInsIfChanged(api, query, etag.current, signal);
+      if (signal?.aborted) return;
       if (answer) { etag.current = answer.etag; setPage(answer.page); }
       setError("");
     } catch (caught) {
@@ -73,7 +76,9 @@ export function ButlerCheckIns({ api, projects, onOpenChat, onAsk }: ButlerCheck
   useEffect(() => {
     etag.current = undefined;
     setOlder([]);
+    setLoadingOlder(false);
     const controller = new AbortController();
+    reads.current = controller;
     void read(controller.signal);
     const timer = window.setInterval(() => { if (document.visibilityState !== "hidden") void read(controller.signal); }, POLL_MS);
     return () => { controller.abort(); window.clearInterval(timer); };
@@ -86,14 +91,17 @@ export function ButlerCheckIns({ api, projects, onOpenChat, onAsk }: ButlerCheck
   const remaining = (page?.total ?? 0) - items.length;
   const showOlder = async () => {
     if (limit < MAX_LIMIT) { setLimit(Math.min(MAX_LIMIT, limit + PAGE)); return; }
+    const signal = reads.current?.signal;
     setLoadingOlder(true);
     try {
-      const answer = await listButlerCheckInsIfChanged(api, { ...query, offset: items.length, limit: PAGE }, undefined);
+      const answer = await listButlerCheckInsIfChanged(api, { ...query, offset: items.length, limit: PAGE }, undefined, signal);
+      if (signal?.aborted) return;
       if (answer) setOlder((current) => [...current, ...answer.page.items]);
     } catch (caught) {
+      if (signal?.aborted) return;
       void logCaughtDiagnostic("interface.butler_checkins.older_failed", "Older Butler check-ins could not be read.", caught, "butler_checkins");
       setError("Older check-ins could not be read. Try again.");
-    } finally { setLoadingOlder(false); }
+    } finally { if (!signal?.aborted) setLoadingOlder(false); }
   };
 
   const now = new Date();
@@ -128,7 +136,7 @@ export function ButlerCheckIns({ api, projects, onOpenChat, onAsk }: ButlerCheck
         {FILTER_LABEL[status]}{counts ? <span>{counts[status]}</span> : null}
       </button>)}
     </div>
-    {error && <p className={styles.error} role="alert">{error}<button type="button" className="button quiet" onClick={() => void read()}>Retry</button></p>}
+    {error && <p className={styles.error} role="alert">{error}<button type="button" className="button quiet" onClick={() => void read(reads.current?.signal)}>Retry</button></p>}
     {!page && !error && <p className={styles.muted} role="status">Loading check-ins…</p>}
     {page && items.length === 0 && <p className={styles.muted}>{statuses.length || projectId ? "No check-ins match these filters." : `No Butler check finished in the ${WINDOW_LABEL[days].toLowerCase()}.`}</p>}
     {groups.map((group) => <section key={group.label} className={styles.group} aria-label={group.label}>
