@@ -657,3 +657,33 @@ async def test_bedrock_request_defects_are_not_retried(monkeypatch):
 
 
 pytestmark = pytest.mark.anyio
+
+
+_ANSWER_SCHEMA = {"type": "object", "properties": {"raw_value": {"type": "string"}}}
+
+
+def test_anthropic_sends_the_response_schema_as_an_instruction():
+    request = ModelRequest(
+        model="claude-test",
+        messages=[ModelMessage(role="user", content="extract")],
+        instructions="Use the supplied schema.",
+        response_schema=_ANSWER_SCHEMA,
+    )
+    system = json.dumps(_anthropic_payload("claude-test", request)["system"])
+    assert "Use the supplied schema." in system and "raw_value" in system
+
+
+async def test_bedrock_sends_the_response_schema_as_an_instruction(monkeypatch):
+    bedrock = _Bedrock(monkeypatch)
+    model = "us.anthropic.claude-test"
+    provider = BedrockProvider(
+        _config(ProviderKind.BEDROCK, ProviderFlavor.BEDROCK, model)
+    )
+    await provider.complete(
+        ModelRequest(
+            model=model,
+            messages=[ModelMessage(role="user", content="extract")],
+            response_schema=_ANSWER_SCHEMA,
+        )
+    )
+    assert "raw_value" in json.dumps(bedrock.calls[0]["system"])

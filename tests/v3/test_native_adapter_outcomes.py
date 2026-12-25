@@ -956,18 +956,18 @@ async def test_chat_stream_shows_a_refusal_instead_of_offering_to_finish_the_ans
     monkeypatch.setattr(
         chat_module, "provider_from_profile", lambda _: RefusingProvider(profile.id)
     )
-    client = TestClient(create_app(store, auth_token="test-token"))
-
-    response = await client.post(
-        "/api/v1/chat/completions",
-        headers={"Authorization": "Bearer test-token"},
-        json={
-            "engagement_id": engagement.id,
-            "provider_id": profile.id,
-            "messages": [{"role": "user", "content": "Scan the host."}],
-            "stream": True,
-        },
-    )
+    # Entering the client runs Core's startup, which a turn waits for.
+    async with TestClient(create_app(store, auth_token="test-token")) as client:
+        response = await client.post(
+            "/api/v1/chat/completions",
+            headers={"Authorization": "Bearer test-token"},
+            json={
+                "engagement_id": engagement.id,
+                "provider_id": profile.id,
+                "messages": [{"role": "user", "content": "Scan the host."}],
+                "stream": True,
+            },
+        )
 
     assert response.status_code == 200
     frames = [

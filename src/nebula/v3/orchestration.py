@@ -843,7 +843,14 @@ class MissionRuntime:
                         idempotency_key=f"task:{task.id}:budget-blocked",
                     )
                 )
-            return {"task_status": statuses, "errors": errors}
+            # Nothing can run any more, so no card may keep the mission waiting.
+            for card in state.get("waiting_approvals", {}).values():
+                await self._cancel_dropped_approval(Approval.model_validate(card))
+            return {
+                "task_status": statuses,
+                "errors": errors,
+                "waiting_approvals": {},
+            }
         results = dict(state.get("results", {}))
         attempts = dict(state.get("attempts", {}))
         retry_counts = dict(state.get("retry_counts", {}))

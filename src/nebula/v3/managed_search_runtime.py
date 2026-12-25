@@ -49,6 +49,7 @@ from .web_search import (
     SearchRuntimeUnavailable,
     WebSearchError,
     _free_port,
+    _port_is_free,
     _normalized_repository,
     load_settings,
 )
@@ -479,7 +480,11 @@ class ManagedSearchRuntime(SearchRuntime):
                 raise SearchRuntimeUnavailable(detail)
             image = await self._cached_image(inspector)
             settings = await load_settings(self.store)
-            port = settings.port if settings and settings.port else _free_port()
+            # The saved port may belong to another program by now.
+            saved_port = settings.port if settings else None
+            port = (
+                saved_port if saved_port and _port_is_free(saved_port) else _free_port()
+            )
             source = self._write_configuration(
                 settings.engines if settings else list(WebSearchEngine)[:3], port
             )

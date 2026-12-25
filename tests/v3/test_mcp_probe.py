@@ -728,3 +728,36 @@ async def test_probe_reads_every_tools_page(
     assert [tool.name for tool in report.capabilities.tools] == names
     assert report.compatible is (detail is None)
     assert detail is None or detail in report.detail
+
+
+async def test_a_server_request_with_the_same_id_is_not_the_answer():
+    def handler(request: httpx.Request) -> httpx.Response:
+        ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+        answer = {"jsonrpc": "2.0", "id": 1, "result": {"text": "done"}}
+        return httpx.Response(
+            200,
+            content="".join(f"data: {json.dumps(m)}\n\n" for m in (ping, answer)),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    client = mcp._HttpMcpClient("https://mcp.invalid/api", {}, 10)
+    client.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        assert await client.request("tools/call", {}) == {"text": "done"}
+    finally:
+        await client.close()
+
+
+async def test_a_stdio_server_request_with_the_same_id_is_not_the_answer(tmp_path):
+    source = SERVER.replace(
+        "    print(json.dumps(message), flush=True)",
+        "    print(json.dumps({'jsonrpc': '2.0', 'id': request['id'],"
+        " 'method': 'ping'}), flush=True)\n"
+        "    print(json.dumps(message), flush=True)",
+    )
+    assert source != SERVER
+    _, profile, service, _ = await _stdio_service(
+        tmp_path, {"tools": {}}, source=source
+    )
+    report = await service.probe(profile.id, engagement_id="eng")
+    assert report.compatible is True, report.detail

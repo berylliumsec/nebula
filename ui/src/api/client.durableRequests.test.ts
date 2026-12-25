@@ -159,6 +159,41 @@ describe("durable client transport", () => {
     expect(keys[1]).toBe(keys[0]);
   });
 
+  describe("a failure Core saved as the answer", () => {
+    // Core's own rule: a key it has answered gets that saved answer again.
+    const core = (first: () => Response, later: () => Response) => {
+      const saved = new Map<string, () => Response>();
+      const fetch = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+        if (String(url).endsWith("runtime/identity")) return json(identity);
+        const key = new Headers(init?.headers).get("Idempotency-Key")!;
+        if (!saved.has(key)) saved.set(key, saved.size ? later : first);
+        return saved.get(key)!();
+      });
+      return { fetch: fetch as unknown as typeof globalThis.fetch, ran: () => saved.size };
+    };
+    const complete = { "X-Nebula-Command-Id": "command", "X-Nebula-Request-State": "complete" };
+    const stream = (...events: unknown[]) => new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""),
+      { headers: { "Content-Type": "text/event-stream", ...complete } });
+
+    it.each([500, 502, 503])("lets the operator try again after a %s", async (status) => {
+      const fake = core(() => json({ detail: "connection refused" }, status, complete), () => json({ ok: true }, 200, complete));
+      const client = new ApiClient({ fetch: fake.fetch }); await client.initializeContinuity();
+      await expect(client.request("mcp-servers/a/probe", { method: "POST" })).rejects.toThrow("connection refused");
+      await expect(client.request("mcp-servers/a/probe", { method: "POST" })).resolves.toEqual({ ok: true });
+      expect(fake.ran()).toBe(2);
+    });
+
+    it("lets the operator retry a final answer again after the retry failed", async () => {
+      const done = { type: "done", provider_id: "p", model: "m", session_id: "s", turn_id: "t", message: { id: "a", role: "assistant", content: "Finished" } };
+      const fake = core(() => stream({ type: "error", turn_id: "t", detail: "provider failed" }), () => stream(done));
+      const client = new ApiClient({ fetch: fake.fetch }); await client.initializeContinuity();
+      const resume = () => client.resumeChatTurn("t", { backend: "provider", messages: [] }, () => {});
+      await expect(resume()).rejects.toThrow("provider failed");
+      await expect(resume()).resolves.toMatchObject({ message: { content: "Finished" } });
+      expect(fake.ran()).toBe(2);
+    });
+  });
+
   it("clears text an older build stored on connecting, even to a Core without a storage identity", async () => {
     const database = createStore("nebula-pending-requests", "requests");
     await set("immutable-attempts/v1", [{key: "old", scope: "core:operator", method: "POST", path: "vpn-profiles", fingerprint: "f",
