@@ -716,8 +716,146 @@ def test_uncertain_submission_is_not_retried(tmp_path):
         assert view.uncertain and view.draft.text == "retain this message"
         with pytest.raises(ClientError, match="uncertain"):
             await shell.send("retain this message")
-        assert len(seen) == 1
+        assert [request.method for request in seen].count("POST") == 1
         await shell.api.close()
+
+    asyncio.run(run())
+
+
+def _submission_core(outcomes, lookup=None, answer=None):
+    """A Core whose completions follow ``outcomes`` and record what they got."""
+    posts = []
+
+    def handler(request):
+        path = request.url.path
+        if path.endswith("chat/completions"):
+            posts.append(
+                (
+                    request.headers["Idempotency-Key"],
+                    json.loads(request.content)["messages"][0]["content"],
+                )
+            )
+            outcome = outcomes[len(posts) - 1]
+            if isinstance(outcome, type):
+                raise outcome("lost", request=request)
+            return httpx.Response(
+                200,
+                content=frame("started", turn_id="t", session_id="chat-a", sequence=1)
+                + frame("done", turn_id="t", sequence=2, message={"content": "hi"}),
+                headers={"content-type": "text/event-stream"},
+            )
+        if path.endswith("requests/lookup"):
+            assert request.url.params["idempotency_key"] == posts[-1][0]
+            return lookup
+        if path.endswith("requests/command-a/response"):
+            return answer
+        if path.endswith("/assistant-config"):
+            return response({"settings": CONFIG, "revision": 2})
+        if path.endswith("/pending-turn"):
+            return response(None)
+        return response([])
+
+    return handler, posts
+
+
+def _lose_then_send(tmp_path, core, *, confirms=(), text="first try"):
+    handler, posts = core
+
+    async def run():
+        shell = make_shell(tmp_path, handler, ui=UI(confirms=confirms))
+        await shell.send("first try")
+        await shell.stream_task
+        lost = shell.current().uncertain
+        assert shell.current().draft.text == "first try"
+        refused = None
+        try:
+            await shell.send(text)
+            await shell.stream_task
+        except ClientError as exc:
+            refused = str(exc)
+        await shell.api.close()
+        return lost, refused, shell.current(), posts
+
+    return asyncio.run(run())
+
+
+def test_a_message_that_never_reached_core_can_be_sent_again(tmp_path):
+    core = _submission_core([httpx.ConnectError, None])
+
+    lost, refused, view, posts = _lose_then_send(tmp_path, core)
+
+    assert not lost and refused is None and not view.uncertain
+    assert [text for _, text in posts] == ["first try", "first try"]
+
+
+def test_an_unsaved_uncertain_message_is_resent_under_its_own_identity(tmp_path):
+    unsaved = response({"detail": "Accepted request is unavailable"}, 404)
+    core = _submission_core([httpx.ReadError, None], unsaved)
+
+    lost, refused, view, posts = _lose_then_send(tmp_path, core)
+
+    # One key for both, so Core keeps one message even if the first still lands.
+    assert lost and refused is None and not view.uncertain
+    assert len(posts) == 2 and posts[0] == posts[1]
+
+
+@pytest.mark.parametrize("text", ["first try", "something else"])
+def test_a_saved_uncertain_message_is_never_resent(tmp_path, text):
+    saved = response({"command_id": "command-a", "state": "running"})
+    core = _submission_core([httpx.ReadError], saved, response({}))
+
+    lost, refused, view, posts = _lose_then_send(tmp_path, core, text=text)
+
+    assert lost and "Core has your previous message" in refused
+    assert len(posts) == 1 and not view.uncertain
+    assert view.draft.text == ("" if text == "first try" else text)
+
+
+def test_a_refused_uncertain_message_reports_the_refusal(tmp_path):
+    saved = response({"command_id": "command-a", "state": "succeeded"})
+    refusal = response({"detail": "The project is held."}, 409)
+    core = _submission_core([httpx.ReadError], saved, refusal)
+
+    _, refused, view, posts = _lose_then_send(tmp_path, core)
+
+    assert "The project is held." in refused and len(posts) == 1
+    assert not view.uncertain and view.draft.text == "first try"
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_a_core_without_saved_requests_needs_the_operator(tmp_path, confirmed):
+    unknown = response({"detail": "Not Found"}, 404)
+    core = _submission_core([httpx.ReadError, None], unknown)
+
+    lost, refused, view, posts = _lose_then_send(tmp_path, core, confirms=[confirmed])
+
+    assert lost and view.uncertain is not confirmed
+    assert len(posts) == (2 if confirmed else 1)
+    assert (refused is None) is confirmed
+
+
+def test_answer_with_unicode_line_separators_is_one_frame(tmp_path):
+    text = "one\u2028two\u2029three\u0085four"
+    done = {"type": "done", "turn_id": "t", "message": {"content": text}}
+
+    def handler(request):
+        if request.url.path.endswith("/assistant-config"):
+            return response({"settings": CONFIG, "revision": 2})
+        if request.url.path.endswith("/pending-turn"):
+            return response(None)
+        if request.url.path.endswith("chat/completions"):
+            raw = json.dumps(done, ensure_ascii=False)
+            return httpx.Response(
+                200, content=f"event: done\r\ndata: {raw}\r\n\r\n".encode()
+            )
+        return response([])
+
+    async def run():
+        shell = make_shell(tmp_path, handler)
+        await shell.send("hello")
+        await shell.stream_task
+        await shell.api.close()
+        assert "Response complete." in shell.ui.output
 
     asyncio.run(run())
 

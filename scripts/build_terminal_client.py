@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CLIENT_FILES = (
     "__init__.py",
     "chat_cli.py",
+    "sse.py",
     "terminal/__init__.py",
     "terminal/transport.py",
     "terminal/state.py",

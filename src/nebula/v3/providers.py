@@ -57,6 +57,7 @@ from pydantic import (
     model_validator,
 )
 
+from ..sse import SseDecoder, SseEvent
 from .domain import ProviderProfile
 from .inline_reasoning import (
     Piece,
@@ -1596,9 +1597,6 @@ def _interrupted_transport(exc: httpx.HTTPError) -> ProviderOverloadedError:
     return ProviderOverloadedError(str(_transport_failure(exc)))
 
 
-_SSE_LINE_END = re.compile(r"\r\n|\r|\n")
-
-
 async def _sse_data_frames(
     response: httpx.Response, *, idle_seconds: float | None = None
 ) -> AsyncGenerator[str, None]:
@@ -1609,12 +1607,7 @@ async def _sse_data_frames(
     a gateway's ``: PROCESSING``) reset it; a stream that sends nothing else
     would otherwise keep its turn running forever. It ends as a read timeout.
 
-    SSE lines end only at LF, CRLF or CR. ``aiter_lines()`` follows
-    ``str.splitlines()`` and also breaks at U+2028, U+2029 and U+0085, which a
-    gateway serialising with ``ensure_ascii=False`` sends raw inside JSON
-    strings; one frame would then arrive as two unparsable halves. Several
-    ``data:`` lines in one event are joined with a newline, as the format
-    requires; comments and other fields are skipped.
+    Lines are split by the shared ``SseDecoder``, never by ``aiter_lines()``.
 
     Two gateway habits are read as what they mean. A gateway that separates
     events with a single LF makes one event of several JSON chunks; when the
@@ -1623,63 +1616,31 @@ async def _sse_data_frames(
     ``{"error": ...}`` frame, so its text reaches the operator.
     """
 
-    buffer = ""
-    data_lines: list[str] = []
-    event = ""
-
-    def dispatch() -> list[str]:
-        nonlocal event
-        name, event = event, ""
-        if not data_lines:
-            return []
-        lines = list(data_lines)
-        data_lines.clear()
-        payload = "\n".join(lines)
-        if name == "error":
+    def payloads(event: SseEvent) -> list[str]:
+        payload = "\n".join(event.data)
+        if event.name == "error":
             return [_error_event_payload(payload)]
-        if len(lines) > 1 and not _is_json(payload):
-            pieces = [line for line in lines if line.strip()]
+        if len(event.data) > 1 and not _is_json(payload):
+            pieces = [line for line in event.data if line.strip()]
             if all(_is_json(piece) or piece.strip() == "[DONE]" for piece in pieces):
                 return pieces
         return [payload]
 
-    def take(line: str) -> list[str]:
-        nonlocal event
-        if not line:
-            return dispatch()
-        if line.startswith("data:"):
-            data_lines.append(line[5:].removeprefix(" "))
-        elif line.startswith("event:"):
-            event = line[6:].strip()
-        return []
-
+    decoder = SseDecoder()
     progressed = time.monotonic()
     async for chunk in response.aiter_text():
-        buffer += chunk
-        start = 0
-        while True:
-            match = _SSE_LINE_END.search(buffer, start)
-            if match is None:
-                break
-            if match.group() == "\r" and match.end() == len(buffer):
-                # A trailing CR may be the first half of a CRLF; wait for more.
-                break
-            payloads = take(buffer[start : match.start()])
-            start = match.end()
-            for payload in payloads:
+        for event in decoder.feed(chunk):
+            for payload in payloads(event):
                 progressed = time.monotonic()
                 yield payload
-        buffer = buffer[start:]
         if idle_seconds is not None and time.monotonic() - progressed > idle_seconds:
             raise httpx.ReadTimeout(
                 f"the provider stream sent only keepalives for {idle_seconds:g} s",
                 request=response.request,
             )
-    tail = buffer.rstrip("\r")
-    if tail:
-        take(tail)
-    for payload in dispatch():
-        yield payload
+    for event in decoder.finish():
+        for payload in payloads(event):
+            yield payload
 
 
 def _is_json(text: str) -> bool:

@@ -21,6 +21,7 @@ from .transport import (
     AsyncApi,
     ClientError,
     Settings,
+    UNSENT_ERRORS,
     check_response,
     key,
     terminal_text,
@@ -1067,12 +1068,14 @@ class Shell:
                 "not started it yet. /follow attaches when it starts; /new starts "
                 "a separate conversation. Nothing was resent."
             )
-        if view.submitting or view.uncertain:
-            if view.submitting:
-                view.draft.text = text
+        if view.submitting:
+            view.draft.text = text
             raise ClientError(
-                "The previous submission is uncertain. Review /status and /history; use /chats to select its saved conversation. Nothing was resent."
+                "The previous message is still being submitted. Nothing was resent."
             )
+        if view.uncertain:
+            view.draft.text = text
+            await self.settle_uncertain(view, text)
         view.draft.text = text
         if view.editing is not None:
             await self.resend_edited(view, text)
@@ -1091,6 +1094,12 @@ class Shell:
             if view.session
             else None
         )
+        if active and view.uncertain:
+            # The queue has its own identity, so it cannot rule out a copy.
+            raise ClientError(
+                "A response is running and the previous message is not confirmed "
+                "yet. Send again when it finishes; nothing was resent."
+            )
         if active:
             self._known_busy = True
             if view.draft.images:
@@ -1128,6 +1137,7 @@ class Shell:
         await self.detach()
         view.cursor = Cursor()
         view.submitting = True
+        view.submission_text = text
         self._known_busy = True
         view.pending_draft, view.draft = view.draft, Draft()
         if hasattr(self.ui, "submission"):
@@ -1136,6 +1146,58 @@ class Shell:
             self.stream(view, "POST", "chat/completions", body)
         )
         self.update_toolbar("Submitting")
+
+    async def settle_uncertain(self, view: View, text: str) -> None:
+        """Establish whether the unanswered submission reached Core.
+
+        Returns only when ``text`` may be sent. Core's own record of the
+        submission decides; without one, the operator does.
+        """
+        try:
+            saved = (
+                await self.api.saved_request(view.submission_key)
+                if view.submission_key
+                else None
+            )
+        except (ClientError, httpx.HTTPError) as exc:
+            raise ClientError(
+                "The previous submission is uncertain and Core could not be asked "
+                "about it. Send again when Core is reachable; nothing was resent."
+            ) from exc
+        if saved == {}:
+            # Core has no such request. ``stream`` reuses its key, so a copy
+            # that is still arriving cannot become a second message.
+            return
+        if saved is None:
+            if not await self.ui.confirm(
+                "This Core cannot say whether your previous message was saved. "
+                "Check /history or /chats first: sending now adds a new message. "
+                "Send it?"
+            ):
+                raise ClientError(
+                    "The previous submission is uncertain. Review /status and "
+                    "/history; use /chats to select its saved conversation. "
+                    "Nothing was resent."
+                )
+            view.uncertain = False
+            view.submission_key = None
+            return
+        view.uncertain = False
+        view.submission_key = None
+        if refusal := saved.get("refusal"):
+            raise ClientError(
+                f"Your previous message was not completed. {refusal} Read /history "
+                "before sending it again; nothing was resent."
+            )
+        if view.session is None:
+            view.receipt = saved["command_id"]
+        if text == view.submission_text:
+            # Core has this message; leaving it as the draft would invite a copy.
+            view.draft = Draft()
+        raise ClientError(
+            "Core has your previous message; nothing was resent. /follow attaches "
+            "to its response and /history reads it."
+        )
 
     async def resend_edited(self, view: View, text: str) -> None:
         """Rewind to the edited saved message, then send the new text there."""
@@ -1181,6 +1243,10 @@ class Shell:
             view.pending_draft, view.draft = view.draft, Draft()
         finished = False
         retries = 0
+
+        def submitted(identity: str) -> None:
+            view.submission_key = identity
+
         while True:
             try:
                 params = (
@@ -1192,7 +1258,20 @@ class Shell:
                     else None
                 )
                 async for event, payload in self.api.events(
-                    method, path, body=body, params=params
+                    method,
+                    path,
+                    body=body,
+                    params=params,
+                    **(
+                        {
+                            "on_key": submitted,
+                            "idempotency_key": view.submission_key
+                            if view.uncertain
+                            else None,
+                        }
+                        if submission
+                        else {}
+                    ),
                 ):
                     event = payload.get("type") or event
                     if event == "accepted" and payload.get("command_id"):
@@ -1416,7 +1495,7 @@ class Shell:
                         self.ui.mark_submission("uncertain")
                 view.submitting = False
                 raise
-            except httpx.HTTPError:
+            except httpx.HTTPError as exc:
                 if (
                     accepted
                     and view.cursor.turn_id
@@ -1463,15 +1542,29 @@ class Shell:
                         None,
                     )
                     continue
-                view.uncertain = not accepted
+                # A resend that never left does not settle an earlier attempt.
+                unsent = (
+                    submission
+                    and not accepted
+                    and not view.uncertain
+                    and isinstance(exc, UNSENT_ERRORS)
+                )
+                view.uncertain = not accepted and not unsent
                 view.submitting = False
                 if isinstance(self.ui, TuiUI):
                     self.ui.stream_stopped()
                 if not accepted:
                     self.restore_draft(view)
                     if isinstance(self.ui, TuiUI):
-                        self.ui.mark_submission("uncertain")
-                if self.view is view:
+                        self.ui.mark_submission("failed" if unsent else "uncertain")
+                if self.view is view and unsent:
+                    self._known_busy = False
+                    self.update_toolbar("Cannot reach Core")
+                    self.ui.say(
+                        "\nCannot reach Core, so this message was not sent. It is "
+                        "kept as your draft; send it again when Core is back."
+                    )
+                elif self.view is view:
                     self.update_toolbar("Connection lost")
                     self.ui.say(
                         "\nConnection lost. Nothing was resent. Review /status and /history, then /follow; use /chats if no conversation identity was confirmed."
@@ -1497,6 +1590,13 @@ class Shell:
                     self.ui.stream_stopped()
                     self.ui.show_problem(str(exc))
                 if not accepted:
+                    if (
+                        isinstance(exc, ApiError)
+                        and 400 <= exc.status < 500
+                        and exc.status not in {408, 409, 429}
+                    ):
+                        # Core refused this exact submission, so no copy exists.
+                        view.uncertain = False
                     self._known_busy = False
                     self.restore_draft(view)
                     if isinstance(self.ui, TuiUI):

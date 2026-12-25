@@ -69,7 +69,11 @@ class View:
     cursor: Cursor = field(default_factory=Cursor)
     history_before: str | None = None
     submitting: bool = False
+    # The last submission ended without Core's answer, so it may be saved.
     uncertain: bool = False
+    # That submission's identity and text, to ask Core about it later.
+    submission_key: str | None = None
+    submission_text: str = ""
     environments: list[str] | None = None
     # Core's saved-request ID while a submission waits for its execution owner.
     receipt: str | None = None

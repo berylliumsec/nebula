@@ -653,3 +653,78 @@ async def test_a_hung_vault_fails_the_probe_not_the_event_loop(tmp_path, monkeyp
 
 
 pytestmark = pytest.mark.anyio
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+async def test_http_sse_answer_survives_crlf_and_unicode_line_separators(newline):
+    # The tool has already run when this answer arrives, so misreading it
+    # reports finished work as failed.
+    text = "one\u2028two\u2029three\u0085four"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        progress = {"jsonrpc": "2.0", "method": "notifications/message"}
+        answer = {"jsonrpc": "2.0", "id": 1, "result": {"text": text}}
+        stream = "".join(
+            f"event: message\ndata: {json.dumps(item, ensure_ascii=False)}\n\n"
+            for item in (progress, answer)
+        )
+        return httpx.Response(
+            200,
+            content=stream.replace("\n", newline).encode(),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    client = mcp._HttpMcpClient("https://mcp.invalid/api", {}, 10)
+    client.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        assert await client.request("tools/call", {}) == {"text": text}
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize(
+    ("cursors", "names", "detail"),
+    [
+        (["b", "c", ""], ["t0", "t1", "t2"], None),
+        (["b", "b"], [], "repeated nextCursor"),
+    ],
+)
+async def test_probe_reads_every_tools_page(
+    tmp_path, monkeypatch, cursors, names, detail
+):
+    asked = []
+
+    class Paged(mcp._McpClient):
+        async def exchange(self, message, *, notification=False, timeout=None):
+            if notification:
+                return None
+            result = {"capabilities": {}}
+            if message["method"] == "tools/list":
+                index = len(asked)
+                asked.append(message["params"].get("cursor"))
+                result = {"tools": [{"name": f"t{index}"}]}
+                result["nextCursor"] = cursors[index]
+            return {"id": message["id"], "result": result}
+
+    store = NebulaStore(tmp_path / "mcp.db")
+    profile = await store.create(
+        McpServerProfile(
+            name="paged",
+            transport=McpTransport.STREAMABLE_HTTP,
+            url="https://mcp.invalid/api",
+        )
+    )
+    service = McpProbeService(
+        store, credential_store=CredentialStore(), workspace_resolver=lambda _: tmp_path
+    )
+
+    async def connect(*_args, **_kwargs):
+        return Paged()
+
+    monkeypatch.setattr(service, "_connect", connect)
+    report = await service.probe(profile.id)
+
+    assert asked == [None, *cursors[:-1]]
+    assert [tool.name for tool in report.capabilities.tools] == names
+    assert report.compatible is (detail is None)
+    assert detail is None or detail in report.detail

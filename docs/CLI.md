@@ -335,6 +335,11 @@ Output follows Core sequence/epoch cursors. Network recovery attaches only to
 known existing turns; an uncertain submission is never automatically resent.
 If a goal action times out, it may already have completed in Core. Use
 `/goal show` to read its saved state before deciding whether to retry.
+If Core could not be reached at all, the message was not sent; it stays in the
+draft and can be sent again. If the connection was lost after sending, sending
+again first asks Core about that exact submission. A saved message is not sent
+twice, and one Core never received is sent with its original identity. A Core
+that cannot answer asks you to confirm instead.
 Use `/status`, `/history` and `/follow` to recover, or `/chats` to locate a newly
 saved conversation whose acceptance response was lost. Core retains its existing
 permissions, scope and data-sharing consent. Browser-owned actions, Voice,
