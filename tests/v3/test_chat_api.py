@@ -2361,6 +2361,38 @@ async def test_deleting_a_harness_chat_closes_its_vendor_session(tmp_path):
     assert (await store.engagement_has_dependents(engagement.id)) is False
 
 
+async def test_deleting_a_harness_mission_closes_its_vendor_session(tmp_path):
+    from nebula.v3.domain import AgentRun, HarnessSession
+
+    store = NebulaStore(tmp_path / "nebula.db")
+    engagement = await store.create(Engagement(name="Harness"))
+    vendor = await store.create(
+        HarnessSession(
+            engagement_id=engagement.id, harness_profile_id="harness-1", model="model-a"
+        )
+    )
+    run = await store.create(
+        AgentRun(
+            engagement_id=engagement.id,
+            objective="Finished",
+            backend="harness",
+            status="complete",
+            harness_profile_id="harness-1",
+            harness_session_id=vendor.id,
+        )
+    )
+    app = create_app(store, auth_token="test-token")
+    connection = _FakeVendorProcess()
+    app.state.harness_runtime_service._connections[vendor.id] = connection
+
+    response = await TestClient(app).delete(f"/api/v1/runs/{run.id}", headers=_auth())
+
+    assert response.status_code == 204, response.text
+    assert connection.closed is True
+    assert (await store.list_entities(HarnessSession)) == []
+    assert (await store.engagement_has_dependents(engagement.id)) is False
+
+
 async def test_expired_pairings_are_pruned_when_pairings_are_created_or_redeemed(
     tmp_path, monkeypatch
 ):

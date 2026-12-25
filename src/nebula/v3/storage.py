@@ -54,9 +54,11 @@ from sqlalchemy import (
     cast as sql_cast,
     delete,
     exists,
+    false,
     func,
     insert,
     literal,
+    not_,
     or_,
     select,
     text,
@@ -83,6 +85,11 @@ from .database import (
     SearchDocumentRow,
 )
 from .deployment_protocol import RESERVED_PROJECT_IDS
+from .linked_memory_deletion import (
+    delete_chat_linked_memory,
+    delete_project_linked_memory,
+)
+from .nul_text import stored_payload_equals
 from .stored_entities import (
     decode_stored,
     dump_with_unknown,
@@ -1043,6 +1050,8 @@ class StoreTransaction:
             )
         ):
             (await self.session.delete(child))
+        if model is Engagement:
+            await delete_project_linked_memory(self.session, entity_id)
         (await self.session.flush())
         if model.entity_kind in {"chat_sessions", "chat_turns"}:
             self.chat_activity_changed = True
@@ -1099,7 +1108,7 @@ class StoreTransaction:
                 event.operation_kind != operation_kind
                 or event.engagement_id != engagement_id
                 or event.event_type != event_type
-                or event.payload != (payload or {})
+                or not stored_payload_equals(event.payload, payload or {})
                 or event.actor_id != actor_id
             ):
                 raise ConflictError(
@@ -3619,24 +3628,28 @@ class NebulaStore:
                 raise NotFoundError(
                     f"{model.entity_kind} entity not found: {entity_id}"
                 )
+            if model is Engagement:
+                await delete_project_linked_memory(session, entity_id)
         if model.entity_kind in EVENT_OWNER_ENTITY_KINDS:
             self.event_history.submit([entity_id])
 
     async def validate_chat_session_delete(
         self, session_id: str, *, expected_revision: int | None = None
-    ) -> None:
+    ) -> list[str]:
         """Raise what ``delete_chat_session`` would raise, without deleting.
 
-        A caller with side effects of its own (closing the vendor session a
-        harness chat runs on) refuses here first, so a refused delete leaves
-        the surviving conversation untouched.
+        A caller with side effects of its own (closing the vendor sessions the
+        chat and its subagents run on) refuses here first, so a refused delete
+        leaves the surviving conversation untouched. Returns the harness
+        session ids that the delete removes.
         """
 
         async with self.database.session() as session:
-            (
-                await self._chat_session_delete_scope(
-                    session, session_id, expected_revision=expected_revision
-                )
+            _row, session_ids = await self._chat_session_delete_scope(
+                session, session_id, expected_revision=expected_revision
+            )
+            return await self._harness_sessions_deleted_with(
+                session, session_ids=session_ids
             )
 
     async def _chat_session_delete_scope(
@@ -3661,27 +3674,33 @@ class NebulaStore:
             raise revision_conflict(
                 "chat_sessions", session_id, expected_revision, row.revision
             )
-        # Subagent conversations belong to their parent and go with it.
-        subagent_rows = (
-            await session.scalars(
-                select(EntityRow).where(
-                    EntityRow.kind == "chat_subagents",
-                    EntityRow.payload["parent_session_id"].as_string() == session_id,
+        # Subagent conversations belong to their parent and go with it, and so
+        # do the ones those subagents started, level by level.
+        session_ids = [session_id]
+        level = [session_id]
+        while level:
+            subagents = (
+                await session.scalars(
+                    select(EntityRow.payload).where(
+                        EntityRow.kind == "chat_subagents",
+                        EntityRow.payload["parent_session_id"].as_string().in_(level),
+                    )
                 )
-            )
-        ).all()
-        if any(item.payload.get("status") == "running" for item in subagent_rows):
-            raise ConflictError(
-                "conversation cannot be deleted while a subagent is running"
-            )
-        session_ids = [
-            session_id,
-            *(
-                str(item.payload["child_session_id"])
-                for item in subagent_rows
-                if item.payload.get("child_session_id")
-            ),
-        ]
+            ).all()
+            if any(item.get("status") == "running" for item in subagents):
+                raise ConflictError(
+                    "conversation cannot be deleted while a subagent is running"
+                )
+            level = [
+                child
+                for child in dict.fromkeys(
+                    str(item["child_session_id"])
+                    for item in subagents
+                    if item.get("child_session_id")
+                )
+                if child not in session_ids
+            ]
+            session_ids.extend(level)
         # What the conversation reports as its pending turn, which also stops
         # a rename or archive: a queued turn is still admitted and run, and an
         # interrupted one awaiting recovery is resumed by Core.
@@ -3732,6 +3751,53 @@ class NebulaStore:
             )
         return row, session_ids
 
+    async def _harness_sessions_deleted_with(
+        self,
+        session: AsyncSession,
+        *,
+        session_ids: Sequence[str] = (),
+        run_id: str | None = None,
+    ) -> list[str]:
+        """Vendor (harness) sessions only the chats or mission being deleted use.
+
+        Nothing else releases the row once its owner is gone, and a leftover
+        row keeps the project and the harness profile from being deleted. A
+        chat and a mission can continue on the same vendor session, so one
+        that any other chat, mission or harness turn uses stays.
+        """
+
+        deleted = or_(
+            and_(EntityRow.kind == "chat_sessions", EntityRow.id.in_(session_ids)),
+            and_(EntityRow.kind == "runs", EntityRow.id == run_id),
+            and_(
+                EntityRow.kind == "harness_turns",
+                or_(
+                    EntityRow.chat_session_id.in_(session_ids),
+                    EntityRow.payload["run_id"].as_string() == run_id
+                    if run_id is not None
+                    else false(),
+                ),
+            ),
+        )
+        used = select(EntityRow.harness_session_id).where(
+            EntityRow.kind.in_(("chat_sessions", "runs", "harness_turns")),
+            EntityRow.harness_session_id.is_not(None),
+        )
+        candidates = set(await session.scalars(used.where(deleted).distinct()))
+        if not candidates:
+            return []
+        # COALESCE: a mission's harness turn has no chat, and NULL would drop
+        # it from the negation instead of keeping its session.
+        candidates.difference_update(
+            await session.scalars(
+                used.where(
+                    EntityRow.harness_session_id.in_(sorted(candidates)),
+                    not_(func.coalesce(deleted, false())),
+                ).distinct()
+            )
+        )
+        return sorted(str(item) for item in candidates)
+
     async def delete_chat_session(
         self, session_id: str, *, expected_revision: int | None = None
     ) -> None:
@@ -3744,35 +3810,17 @@ class NebulaStore:
             row, session_ids = await self._chat_session_delete_scope(
                 session, session_id, expected_revision=expected_revision
             )
-            # Vendor (harness) sessions belong to the conversations that opened
-            # them; nothing else releases the row once the chat is gone, and a
-            # leftover row keeps the project from being deleted. A mission that
-            # continued from the chat still runs on the same vendor session, so
-            # a session any run references is left in place.
-            harness_session_ids = {
-                str(item.payload["harness_session_id"])
-                for item in (
-                    await session.scalars(
-                        select(EntityRow).where(
-                            EntityRow.kind == "chat_sessions",
-                            EntityRow.id.in_(session_ids),
-                        )
+            harness_session_ids = await self._harness_sessions_deleted_with(
+                session, session_ids=session_ids
+            )
+            goal_ids = list(
+                await session.scalars(
+                    select(EntityRow.id).where(
+                        EntityRow.kind == "chat_goals",
+                        EntityRow.chat_session_id.in_(session_ids),
                     )
                 )
-                if item.payload.get("harness_session_id")
-            }
-            if harness_session_ids:
-                shared_with_runs = await session.scalars(
-                    select(EntityRow).where(
-                        EntityRow.kind == "runs",
-                        EntityRow.payload["harness_session_id"]
-                        .as_string()
-                        .in_(sorted(harness_session_ids)),
-                    )
-                )
-                harness_session_ids.difference_update(
-                    str(item.payload["harness_session_id"]) for item in shared_with_runs
-                )
+            )
             owned_predicates = [
                 and_(
                     EntityRow.kind.in_(
@@ -3786,9 +3834,11 @@ class NebulaStore:
                             "chat_bookmarks",
                             "chat_queues",
                             "chat_decisions",
+                            "chat_plan_directives",
                             "chat_read_cursors",
                             "chat_schedules",
                             "chat_snapshot_parts",
+                            "chat_task_plans",
                             "chat_working_notes",
                         )
                     ),
@@ -3819,7 +3869,13 @@ class NebulaStore:
                 ),
                 and_(
                     EntityRow.kind.in_(("chat_subagents", "chat_subagent_messages")),
-                    EntityRow.payload["parent_session_id"].as_string() == session_id,
+                    EntityRow.payload["parent_session_id"].as_string().in_(session_ids),
+                ),
+                # What children charged to a goal deleted here. A surviving
+                # goal keeps its charges, or a child would be debited twice.
+                and_(
+                    EntityRow.kind == "chat_goal_usage_charges",
+                    EntityRow.payload["goal_id"].as_string().in_(goal_ids),
                 ),
                 # Incoming peer-message records are private to the recipient
                 # transcript. Outgoing records survive sender deletion so the
@@ -3839,7 +3895,7 @@ class NebulaStore:
                 owned_predicates.append(
                     and_(
                         EntityRow.kind == "harness_sessions",
-                        EntityRow.id.in_(sorted(harness_session_ids)),
+                        EntityRow.id.in_(harness_session_ids),
                     )
                 )
             owned_records = or_(*owned_predicates)
@@ -3870,6 +3926,10 @@ class NebulaStore:
                     ProviderToolManifestRow.session_id.in_(session_ids)
                 )
             )
+            if row.engagement_id is not None:
+                await delete_chat_linked_memory(
+                    session, row.engagement_id, session_ids, goal_ids
+                )
             # The chat and harness turns' run and operation events go once
             # they are gone; the triggers refuse while the owners exist.
             event_owner_ids = list(
@@ -3893,6 +3953,41 @@ class NebulaStore:
                 raise ConflictError("conversation changed while it was being deleted")
         self.event_history.submit(event_owner_ids)
 
+    @staticmethod
+    async def _deletable_run(
+        session: AsyncSession, run_id: str, expected_revision: int | None
+    ) -> EntityRow:
+        row = await session.scalar(
+            select(EntityRow).where(
+                EntityRow.id == run_id,
+                EntityRow.kind == "runs",
+            )
+        )
+        if row is None:
+            raise NotFoundError(f"runs entity not found: {run_id}")
+        if expected_revision is not None and row.revision != expected_revision:
+            raise revision_conflict("runs", run_id, expected_revision, row.revision)
+
+        status = row.payload.get("status")
+        if status not in {"complete", "failed", "cancelled", "interrupted"}:
+            raise ConflictError(
+                "mission must be completed, failed, cancelled, or interrupted before deletion"
+            )
+        return row
+
+    async def validate_run_delete(
+        self, run_id: str, *, expected_revision: int | None = None
+    ) -> list[str]:
+        """Raise what ``delete_run`` would raise, without deleting.
+
+        Returns the harness session ids that the delete removes, so the caller
+        can close their vendor processes first.
+        """
+
+        async with self.database.session() as session:
+            await self._deletable_run(session, run_id, expected_revision)
+            return await self._harness_sessions_deleted_with(session, run_id=run_id)
+
     async def delete_run(
         self, run_id: str, *, expected_revision: int | None = None
     ) -> None:
@@ -3902,23 +3997,10 @@ class NebulaStore:
         """
 
         async with self.database.session() as session:
-            row = await session.scalar(
-                select(EntityRow).where(
-                    EntityRow.id == run_id,
-                    EntityRow.kind == "runs",
-                )
+            row = await self._deletable_run(session, run_id, expected_revision)
+            harness_session_ids = await self._harness_sessions_deleted_with(
+                session, run_id=run_id
             )
-            if row is None:
-                raise NotFoundError(f"runs entity not found: {run_id}")
-            if expected_revision is not None and row.revision != expected_revision:
-                raise revision_conflict("runs", run_id, expected_revision, row.revision)
-
-            status = row.payload.get("status")
-            if status not in {"complete", "failed", "cancelled", "interrupted"}:
-                raise ConflictError(
-                    "mission must be completed, failed, cancelled, or interrupted before deletion"
-                )
-
             (
                 await session.execute(
                     delete(RunBudgetCounterRow).where(
@@ -3950,6 +4032,10 @@ class NebulaStore:
                     EntityRow.kind.in_(("context_snapshots", "context_segments")),
                     EntityRow.payload["owner_type"].as_string() == "agent_run",
                     EntityRow.payload["owner_id"].as_string() == run_id,
+                ),
+                and_(
+                    EntityRow.kind == "harness_sessions",
+                    EntityRow.id.in_(harness_session_ids),
                 ),
             )
             # Their event history goes once they are gone.
@@ -4115,6 +4201,7 @@ class NebulaStore:
                 ),
             ):
                 (await session.execute(delete(table).where(column == engagement_id)))
+            await delete_project_linked_memory(session, engagement_id)
             # Storage rows name their source, not the project. Remove them with
             # the project's sources, or their alerts stay pending forever.
             source_ids = list(
@@ -4394,7 +4481,7 @@ class NebulaStore:
                         event.operation_kind != operation_kind
                         or event.engagement_id != engagement_id
                         or event.event_type != event_type
-                        or event.payload != (payload or {})
+                        or not stored_payload_equals(event.payload, payload or {})
                         or event.actor_id != actor_id
                     ):
                         raise ConflictError(
@@ -4706,7 +4793,7 @@ class NebulaStore:
     ) -> None:
         if (
             event.event_type != event_type
-            or event.payload != (payload or {})
+            or not stored_payload_equals(event.payload, payload or {})
             or event.actor_id != actor_id
         ):
             raise ConflictError("idempotency key was reused for a different run event")

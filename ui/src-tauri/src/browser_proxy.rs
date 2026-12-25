@@ -1091,6 +1091,83 @@ fn domain_matches(host: &str, pattern: &str) -> bool {
     }
 }
 
+/// Whether a request path stays under an authorized path prefix. Mirrors
+/// `url_path_within` in `src/nebula/v3/policy.py`: the path begins with the
+/// prefix as written, never steps above it, and has no form that a server
+/// could resolve to somewhere else.
+fn url_path_within(candidate: &str, prefix: &str) -> bool {
+    let base = prefix.trim_end_matches('/');
+    if base.is_empty() {
+        return true;
+    }
+    let path = if candidate.is_empty() { "/" } else { candidate };
+    let Some(remainder) = path.strip_prefix(base) else {
+        return false;
+    };
+    if remainder.is_empty() {
+        return true;
+    }
+    if !remainder.starts_with('/') || remainder.contains('\\') || remainder.contains("//") {
+        return false;
+    }
+    let mut depth = 0_i32;
+    for segment in remainder[1..].split('/') {
+        if segment == ".." {
+            depth -= 1;
+            if depth < 0 {
+                return false;
+            }
+        } else if !matches!(segment, "" | ".") {
+            let Some(decoded) = decode_unambiguous_segment(segment) else {
+                return false;
+            };
+            // Some servers drop path parameters and padding, which turns
+            // "..;x" or "..%00" into a parent segment.
+            let name = decoded.split(|byte| *byte == b';').next().unwrap_or(&[]);
+            let padding = |byte: &u8| *byte <= b' ' || *byte == 0x7f;
+            let start = name.iter().position(|byte| !padding(byte)).unwrap_or(0);
+            let end = name
+                .iter()
+                .rposition(|byte| !padding(byte))
+                .map_or(start, |index| index + 1);
+            if matches!(&name[start..end], b"." | b"..") {
+                return false;
+            }
+            depth += 1;
+        }
+    }
+    true
+}
+
+/// Decode one path segment, or `None` for a malformed escape, a doubly encoded
+/// byte, or an encoded dot, slash, backslash or overlong UTF-8 lead byte.
+fn decode_unambiguous_segment(segment: &str) -> Option<Vec<u8>> {
+    let bytes = segment.as_bytes();
+    let escaped = |index: usize| -> Option<u8> {
+        let high = char::from(*bytes.get(index)?).to_digit(16)?;
+        let low = char::from(*bytes.get(index + 1)?).to_digit(16)?;
+        u8::try_from(high * 16 + low).ok()
+    };
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'%' {
+            decoded.push(bytes[index]);
+            index += 1;
+            continue;
+        }
+        let value = escaped(index + 1)?;
+        if matches!(value, b'.' | b'/' | b'\\' | 0xc0 | 0xc1)
+            || (value == b'%' && escaped(index + 3).is_some())
+        {
+            return None;
+        }
+        decoded.push(value);
+        index += 3;
+    }
+    Some(decoded)
+}
+
 fn scope_allows_uri(scope: &NativeProxyScope, uri: &hudsucker::hyper::Uri) -> bool {
     scope_allows_uri_for_request(scope, uri, false)
 }
@@ -1140,15 +1217,10 @@ fn scope_allows_uri_for_request(
         return true;
     }
     scope.allowed_urls.iter().any(|allowed| {
-        let allowed_path = allowed.path.trim_end_matches('/');
-        let request_path = uri.path().trim_end_matches('/');
         allowed.scheme == scheme
             && allowed.host == host
             && allowed.port == port
-            && (is_connect
-                || allowed_path.is_empty()
-                || request_path == allowed_path
-                || request_path.starts_with(&format!("{allowed_path}/")))
+            && (is_connect || url_path_within(uri.path(), &allowed.path))
     })
 }
 
@@ -2748,6 +2820,42 @@ mod tests {
             &scope,
             &"https://api.example.test:8443/v1".parse().unwrap()
         ));
+    }
+
+    #[test]
+    fn native_url_scope_refuses_paths_that_leave_the_authorized_prefix() {
+        for path in [
+            "/app",
+            "/app/",
+            "/app/v1/./users",
+            "/app/v1/../v2",
+            "/app/v1.2/a%20b",
+            "/app/a;v=1",
+        ] {
+            assert!(url_path_within(path, "/app"), "{path}");
+        }
+        for path in [
+            "/admin",
+            "/application",
+            "/app/../admin",
+            "/app/x/../../admin",
+            "/app/%2e%2e/admin",
+            "/app/.%2E/admin",
+            "/app/..%2fadmin",
+            "/app/..%5cadmin",
+            "/app/..\\admin",
+            "/app/%252e%252e/admin",
+            "/app/..;/admin",
+            "/app/..%3b/admin",
+            "/app/..%00/admin",
+            "/app/%c0%ae%c0%ae/admin",
+            "/app/%u002e/admin",
+            "/app//../admin",
+        ] {
+            assert!(!url_path_within(path, "/app"), "{path}");
+        }
+        assert!(url_path_within("/a/../b%2f", "/"));
+        assert!(url_path_within("/p/a%2Fb/c", "/p/a%2Fb"));
     }
 
     #[test]

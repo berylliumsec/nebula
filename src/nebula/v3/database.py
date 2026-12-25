@@ -66,6 +66,7 @@ from .query_predicates import (
 )
 
 from .domain import utc_now
+from .nul_text import dump_json, install_nul_replacement
 from .performance import (
     TRANSACTION_SITE_OPTION,
     PerformanceTelemetry,
@@ -1483,7 +1484,11 @@ class Database:
         self.performance.database_snapshot = self.pool_snapshot
 
     def _engine(self, size: int):
-        options: dict[str, Any] = {"echo": self._echo, "pool_pre_ping": True}
+        options: dict[str, Any] = {
+            "echo": self._echo,
+            "pool_pre_ping": True,
+            "json_serializer": dump_json,
+        }
         memory = self.url.startswith("sqlite") and self.url.endswith(":memory:")
         options.update(
             poolclass=_CancelSafePool,
@@ -1494,6 +1499,7 @@ class Database:
         if self.url.startswith("sqlite"):
             options["connect_args"] = {"timeout": 30}
         engine = create_async_engine(self.url, **options)
+        install_nul_replacement(engine.sync_engine)
         if engine.dialect.name == "sqlite":
             event.listen(engine.sync_engine, "connect", self._configure_sqlite)
         install_sql_timing(

@@ -285,6 +285,47 @@ async def test_proxy_rules_are_declarative_and_revoke_with_run(tmp_path):
     assert (await store.get(type(session), session.id)).proxy_enabled is False
 
 
+async def test_a_run_cannot_remove_another_leases_proxy_rule(tmp_path):
+    store = NebulaStore(tmp_path / "nebula.db")
+    project, run, service, lease, scope = await _leased_service(store, tmp_path)
+    rule = await service.add_rule(
+        lease.id,
+        BrowserProxyRuleRequest(
+            match={"host": "app.example.test"},
+            action={"type": "set_header", "name": "X-Test", "value": "1"},
+        ),
+        "agent",
+    )
+    other_run = await _run(store, project)
+    other_session = await _session(store, project)
+    await service.create_lease(
+        other_run.id,
+        project.id,
+        BrowserAutonomyRequestModel(
+            session_id=other_session.id, targets=["https://app.example.test/"]
+        ),
+        "operator",
+    )
+    broker = BrowserAutomationBroker(store, service)
+
+    def removal(run_id):
+        return ToolInvocation(
+            engagement_id=project.id,
+            run_id=run_id,
+            tool_name="proxy.remove_rule",
+            arguments={"rule_id": rule.id},
+            workspace=Path(tmp_path),
+            idempotency_key=f"remove-{run_id}",
+        )
+
+    with pytest.raises(BrowserAutomationRequestError, match="another automation lease"):
+        await broker.execute(removal(other_run.id), scope)
+    assert (await store.get(type(rule), rule.id)).enabled is True
+
+    result = await broker.execute(removal(run.id), scope)
+    assert result.output["enabled"] is False
+
+
 async def test_scope_revision_invalidates_queued_commands_and_rules(tmp_path):
     store = NebulaStore(tmp_path / "nebula.db")
     project, scope_id = await _project(store)

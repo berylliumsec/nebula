@@ -17,7 +17,7 @@ from typing import Any, Iterable
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from pydantic import Field
+from pydantic import Field, ValidationError
 
 from .artifacts import ArtifactStore, StoredArtifact
 from .domain import (
@@ -208,22 +208,38 @@ def _targets(
         value = str(raw).strip()
         if not value:
             continue
-        urls.add(value)
-        parsed = urlsplit(value if "://" in value else f"https://{value}")
-        if not parsed.hostname:
-            continue
+        # The warnings are kept with the import; leave out a URL's password.
+        shown = re.sub(r"(^|//)[^/]*@", r"\1", value)
         try:
-            address = ipaddress.ip_address(parsed.hostname)
-            cidrs.add(str(ipaddress.ip_network(address.exploded, strict=False)))
-        except ValueError as caught_error:
-            record_caught_exception(
-                "storage",
-                "storage.importer.caught_failure_003",
-                "A handled storage operation raised an exception.",
-                caught_error,
-                stage="importer",
+            [url] = ScopePolicy(
+                engagement_id="validation", allowed_urls=[value]
+            ).allowed_urls
+        except ValidationError:
+            # diagnostic-expected: one unusable URL is reported, not fatal.
+            warnings.append(
+                f"skipped URL {shown!r}: a scoped URL needs http or https and a "
+                "hostname, without credentials or a fragment; add it to the scope "
+                "manually"
             )
-            domains.add(parsed.hostname.lower().rstrip("."))
+            continue
+        urls.add(url)
+        host = urlsplit(url).hostname or ""
+        try:
+            networks = _address_networks(host)
+        except ValueError:
+            # diagnostic-expected: a host that only looks like an address is a name.
+            networks = None
+        if networks is not None:
+            cidrs.update(networks)
+            continue
+        domain = _domain_target(host)
+        if domain is None:
+            warnings.append(
+                f"kept URL {shown!r} but not its host: {host!r} is not a hostname "
+                "the scope accepts"
+            )
+            continue
+        domains.add(domain)
     return sorted(cidrs), sorted(domains), sorted(urls), warnings
 
 

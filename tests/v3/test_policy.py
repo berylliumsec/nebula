@@ -2,6 +2,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from nebula.v3.browser_automation import BrowserAutomationService
 from nebula.v3.domain import RiskClass, ScopePolicy
 from nebula.v3.policy import (
     PolicyEffect,
@@ -350,3 +351,103 @@ def test_external_tool_routing_uses_declared_effects():
             filesystem_access="read",
         )
         assert role_for_tool(name, spec) == SpecialistRole.CODE_ANALYSIS
+
+
+ESCAPING_PATHS = [
+    "/admin",
+    "/application",
+    "/app/../admin",
+    "/app/x/../../admin",
+    "/app/%2e%2e/admin",
+    "/app/.%2E/admin",
+    "/app/..%2fadmin",
+    "/app/..%5cadmin",
+    "/app/..\\admin",
+    "/app/.\t./admin",
+    "/app/%252e%252e/admin",
+    "/app/..;/admin",
+    "/app/..%3b/admin",
+    "/app/..%00/admin",
+    "/app/%c0%ae%c0%ae/admin",
+    "/app/%u002e/admin",
+    "/app//../admin",
+]
+CONTAINED_PATHS = [
+    "/app",
+    "/app/",
+    "/app?next=/../x",
+    "/app/v1/./users",
+    "/app/v1/../v2",
+    "/app/v1.2/a%20b",
+    "/app/100%25",
+    "/app/a;v=1",
+]
+
+
+def _browser_target_allowed(policy, target):
+    return (
+        PolicyEngine()
+        .evaluate(
+            policy,
+            PolicyRequest(
+                tool_name="browser_automation",
+                risk_class=RiskClass.PASSIVE,
+                network_access=True,
+                target=target,
+            ),
+        )
+        .allowed
+    )
+
+
+@pytest.mark.parametrize("path", ESCAPING_PATHS)
+def test_url_scope_refuses_paths_that_leave_the_authorized_prefix(path):
+    policy = ScopePolicy(engagement_id="e", allowed_urls=["https://h.test/app"])
+    assert not _browser_target_allowed(policy, f"https://h.test{path}")
+    assert not BrowserAutomationService._target_in_lease(
+        f"https://h.test{path}", ["https://h.test/app"]
+    )
+
+
+@pytest.mark.parametrize("path", CONTAINED_PATHS)
+def test_url_scope_keeps_paths_inside_the_authorized_prefix(path):
+    policy = ScopePolicy(engagement_id="e", allowed_urls=["https://h.test/app"])
+    assert _browser_target_allowed(policy, f"https://h.test{path}")
+    assert BrowserAutomationService._target_in_lease(
+        f"https://h.test{path}", ["https://h.test/app"]
+    )
+
+
+def test_whole_origin_and_domain_scopes_still_allow_traversal_payloads():
+    payload = "https://h.test/files/..%2f..%2fetc/passwd"
+    for scope in (
+        {"allowed_urls": ["https://h.test/"]},
+        {"allowed_domains": ["h.test"]},
+    ):
+        assert _browser_target_allowed(ScopePolicy(engagement_id="e", **scope), payload)
+
+
+def test_url_scope_prefix_may_itself_contain_an_encoded_slash():
+    policy = ScopePolicy(engagement_id="e", allowed_urls=["https://h.test/p/a%2Fb"])
+    assert _browser_target_allowed(policy, "https://h.test/p/a%2Fb/issues")
+    assert not _browser_target_allowed(policy, "https://h.test/p/a%2Fb/..%2Fc")
+
+
+def test_backslash_cannot_disguise_the_requested_host():
+    # A browser requests evil.test here; urlsplit reports a host under h.test.
+    policy = ScopePolicy(engagement_id="e", allowed_domains=["*.h.test"])
+    assert _browser_target_allowed(policy, "https://a.h.test/")
+    assert not _browser_target_allowed(policy, "https://evil.test\\.h.test/")
+
+
+def test_ipv6_url_target_is_evaluated_beside_allowed_urls():
+    by_cidr = ScopePolicy(
+        engagement_id="e",
+        allowed_cidrs=["2001:db8::/32"],
+        allowed_urls=["https://x.test/"],
+    )
+    assert _browser_target_allowed(by_cidr, "https://[2001:db8::1]/")
+    assert not _browser_target_allowed(by_cidr, "https://[2001:db9::1]/")
+    by_url = ScopePolicy(engagement_id="e", allowed_urls=["https://[2001:db8::1]/app"])
+    assert _browser_target_allowed(by_url, "https://[2001:db8::1]/app/x")
+    assert not _browser_target_allowed(by_url, "https://[2001:db8::1]/admin")

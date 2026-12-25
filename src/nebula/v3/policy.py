@@ -11,11 +11,12 @@ from __future__ import annotations
 from .diagnostics import record_caught_exception
 
 import ipaddress
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -96,6 +97,10 @@ def _normalize_target(value: str, explicit_port: int | None) -> _Target:
         parsed = urlsplit(candidate)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
             raise ValueError("only absolute HTTP(S) targets are supported")
+        # Browsers end the host at a backslash; urlsplit reads past it and
+        # would report a different host than the one the request reaches.
+        if "\\" in parsed.netloc:
+            raise ValueError("target host cannot contain a backslash")
         host = parsed.hostname.rstrip(".").lower()
         try:
             parsed_port = parsed.port
@@ -110,7 +115,8 @@ def _normalize_target(value: str, explicit_port: int | None) -> _Target:
             raise ValueError("target contains an invalid port") from exc
         port = explicit_port or parsed_port or (443 if parsed.scheme == "https" else 80)
         normalized_path = parsed.path or "/"
-        url = f"{parsed.scheme.lower()}://{host}:{port}{normalized_path}"
+        url_host = f"[{host}]" if ":" in host else host
+        url = f"{parsed.scheme.lower()}://{url_host}:{port}{normalized_path}"
     else:
         # Accept bracketed IPv6 and host:port without interpreting arbitrary
         # colon-containing strings as shell syntax.
@@ -164,6 +170,52 @@ def _ip_allowed(
     return any(address in ipaddress.ip_network(cidr) for cidr in cidrs)
 
 
+# Path forms that servers, proxies and browsers resolve differently: a
+# backslash, an empty segment, an encoded dot, slash or backslash, a doubly
+# encoded byte, an overlong UTF-8 lead byte, and a malformed escape.
+_AMBIGUOUS_PATH = re.compile(
+    r"\\|//|%(?:2e|2f|5c|c0|c1|25[0-9a-f]{2})|%(?![0-9a-f]{2})", re.IGNORECASE
+)
+_PATH_PADDING = "".join(map(chr, range(0x21))) + "\x7f"
+
+
+def url_path_within(candidate: str, prefix: str) -> bool:
+    """Whether a URL path stays under an authorized path prefix.
+
+    Scope checks compare paths here, and the desktop proxy mirrors these rules
+    in ``ui/src-tauri/src/browser_proxy.rs``. The path must begin with the
+    prefix as written and never step above it once dot segments are resolved.
+    A form that a server could resolve to somewhere else is refused. A prefix
+    of ``/`` authorizes the whole origin, so nothing can leave it.
+    """
+
+    base = prefix.rstrip("/")
+    if not base:
+        return True
+    path = candidate or "/"
+    if path != base and not path.startswith(f"{base}/"):
+        return False
+    # Only what follows the prefix is judged: the operator may have authorized
+    # a prefix that itself contains an encoded slash.
+    remainder = path[len(base) :]
+    if _AMBIGUOUS_PATH.search(remainder):
+        return False
+    depth = 0
+    for segment in remainder.split("/")[1:]:
+        if segment == "..":
+            depth -= 1
+            if depth < 0:
+                return False
+        elif segment not in {"", "."}:
+            # Some servers drop path parameters and padding, which turns
+            # "..;x" or "..%00" into a parent segment.
+            name = unquote(segment).split(";", 1)[0].strip(_PATH_PADDING)
+            if name in {".", ".."}:
+                return False
+            depth += 1
+    return True
+
+
 def _url_allowed(candidate: str | None, allowed_urls: list[str]) -> bool:
     if candidate is None:
         return False
@@ -184,9 +236,7 @@ def _url_allowed(candidate: str | None, allowed_urls: list[str]) -> bool:
             or candidate_port != allowed_port
         ):
             continue
-        base_path = (parsed_allowed.path or "/").rstrip("/")
-        candidate_path = (parsed_candidate.path or "/").rstrip("/")
-        if candidate_path == base_path or candidate_path.startswith(base_path + "/"):
+        if url_path_within(parsed_candidate.path, parsed_allowed.path):
             return True
     return False
 
@@ -395,4 +445,5 @@ __all__ = [
     "PolicyEngine",
     "PolicyRequest",
     "path_is_within_workspace",
+    "url_path_within",
 ]

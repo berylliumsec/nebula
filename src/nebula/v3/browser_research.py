@@ -13,14 +13,17 @@ import difflib
 import gzip
 import hashlib
 import html
+import io
 import json
 import math
+import zlib
 from collections import Counter
 from datetime import timedelta
 from typing import Any, Literal
 from urllib.parse import parse_qsl, unquote, quote, urlsplit, urlunsplit
 
 from pydantic import Field
+from sqlalchemy import and_, delete, select
 
 from .artifacts import ArtifactStore
 from .browser_security import (
@@ -28,6 +31,7 @@ from .browser_security import (
     BrowserWorkflowError,
     redact_browser_headers,
 )
+from .database import EntityRow
 from .domain import (
     Artifact,
     BrowserCrawlJob,
@@ -798,15 +802,20 @@ class BrowserResearchService:
         tab = await self.store.get(BrowserRepeaterTab, tab_id)
         if tab.state in {"queued", "running"}:
             raise BrowserWorkflowError("cancel the Repeater request before deleting it")
-        for result in await self.store.find_entities(
-            BrowserRepeaterResult, {"tab_id": tab.id}, engagement_id=tab.engagement_id
-        ):
-            (await self.store.delete(BrowserRepeaterResult, result.id))
-        (
-            await self.store.delete(
+        async with self.store.transaction() as transaction:
+            # The tab first: a stale revision refuses before any result goes.
+            await transaction.delete(
                 BrowserRepeaterTab, tab.id, expected_revision=expected_revision
             )
-        )
+            results = and_(
+                EntityRow.kind == BrowserRepeaterResult.entity_kind,
+                EntityRow.engagement_id == tab.engagement_id,
+                EntityRow.payload["tab_id"].as_string() == tab.id,
+            )
+            transaction.deleted_event_owners.extend(
+                await transaction.session.scalars(select(EntityRow.id).where(results))
+            )
+            await transaction.session.execute(delete(EntityRow).where(results))
 
     def decode(self, request: DecoderRequest) -> dict[str, Any]:
         value = request.value
@@ -834,9 +843,13 @@ class BrowserResearchService:
             elif operation == "gzip_compress":
                 result = base64.b64encode(gzip.compress(value.encode())).decode()
             elif operation == "gzip_decompress":
-                result = gzip.decompress(base64.b64decode(value, validate=True)).decode(
-                    "utf-8", errors="replace"
-                )
+                with gzip.GzipFile(
+                    fileobj=io.BytesIO(base64.b64decode(value, validate=True))
+                ) as archive:
+                    # One byte past the limit is enough to refuse the output.
+                    result = archive.read(MAX_UTILITY_INPUT + 1).decode(
+                        "utf-8", errors="replace"
+                    )
             elif operation == "jwt_inspect":
                 parts = value.split(".")
                 if len(parts) != 3:
@@ -849,7 +862,7 @@ class BrowserResearchService:
                 }
             else:
                 result = hashlib.new(operation, value.encode()).hexdigest()
-        except (ValueError, binascii.Error, OSError) as exc:
+        except (ValueError, OSError, EOFError, zlib.error) as exc:
             raise BrowserWorkflowError(f"decoder operation failed: {exc}") from exc
         encoded = (
             json.dumps(result, ensure_ascii=False)
@@ -1115,8 +1128,13 @@ class BrowserResearchService:
                         ],
                         "content": {
                             "size": exchange.response_bytes or 0,
-                            "mimeType": exchange.response_headers.get(
-                                "content-type", "application/octet-stream"
+                            "mimeType": next(
+                                (
+                                    value
+                                    for name, value in exchange.response_headers.items()
+                                    if name.lower() == "content-type"
+                                ),
+                                "application/octet-stream",
                             ),
                             "comment": "Body omitted; see Nebula evidence artifacts when authorized.",
                         },
