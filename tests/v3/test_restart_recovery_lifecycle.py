@@ -867,6 +867,67 @@ async def test_interrupted_callback_producer_releases_the_wait_as_unknown(
     (await scenario())
 
 
+@pytest.mark.parametrize("failing", ["prepare", "start"])
+async def test_a_callback_wait_that_cannot_resume_is_retried_without_a_restart(
+    tmp_path, failing
+):
+    """A provider that is off when the command ends must not strand the chat."""
+
+    manager, store, _artifacts, engagement, sessions = await runtime(tmp_path)
+    chat, turn, call = await _callback_wait(tmp_path, manager, store, engagement)
+    started = await _start_background(manager, engagement, turn, call)
+    (await _park_on_callback(store, turn, call, started))
+    await manager.shutdown()
+    broken = True
+    resumed: list[str] = []
+    profile = await store.get(ProviderProfile, "p")
+    if failing == "prepare":
+        await store.update(
+            ProviderProfile,
+            profile.id,
+            {"enabled": False},
+            expected_revision=profile.revision,
+        )
+
+    async def start(prepared, **_kwargs):
+        if failing == "start" and broken:
+            raise RuntimeError("the admission row could not be saved")
+        resumed.append(prepared.turn.id)
+        return prepared.turn.id
+
+    chat.start_provider_turn = start  # type: ignore[method-assign]
+    await chat.recovery_tick()
+    assert resumed == []
+    assert (await store.get(ChatTurn, turn.id)).status == (
+        ChatTurnStatus.WAITING_CALLBACK
+        if failing == "prepare"
+        else ChatTurnStatus.INTERRUPTED
+    )
+
+    broken = False
+    if failing == "prepare":
+        profile = await store.get(ProviderProfile, profile.id)
+        await store.update(
+            ProviderProfile,
+            profile.id,
+            {"enabled": True},
+            expected_revision=profile.revision,
+        )
+    await chat.recovery_tick()
+
+    assert resumed == [turn.id]
+    latest = await store.get(ChatTurn, turn.id)
+    assert latest.status == ChatTurnStatus.ROUTING
+    # One command ran, and its unknown outcome is what the model reads.
+    assert sum(len(item.processes) for item in sessions) == 1
+    [entry] = await chat._turn_history(latest)
+    assert entry["status"] == "failed"
+    settled = await store.get(ToolCall, call.id)
+    assert settled.result is not None
+    assert settled.result["side_effects"] == "unknown"
+    await chat.shutdown()
+
+
 class _BlockingProvider(FakeProvider):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
