@@ -752,6 +752,24 @@ async def test_harness_read_waits_for_a_reply_instead_of_returning_empty(tmp_pat
     assert len(await service.pending(chat.id)) == 1
 
 
+async def test_input_for_an_ended_turn_does_not_end_a_later_turns_wait(tmp_path):
+    store = NebulaStore(tmp_path / "later.db")
+    project = await store.create(Engagement(name="Project"))
+    chat = await _session(store, project.id, "Goal")
+    service = AgentMessageService(store)
+
+    async def read(turn_id: str):
+        invocation = _invocation(chat, tmp_path).model_copy(
+            update={"chat_turn_id": turn_id}
+        )
+        return await service.wait_output(invocation, 0.05, still_waiting=lambda: True)
+
+    service.input_added(chat.id, "turn-1")
+    assert "longer wait_seconds" in (await read("turn-2"))["note"]
+    service.input_added(chat.id, "turn-2")
+    assert "new input was added" in (await read("turn-2"))["note"]
+
+
 async def test_harness_read_wait_is_bounded(tmp_path):
     store = NebulaStore(tmp_path / "bounded.db")
     project = await store.create(Engagement(name="Project"))

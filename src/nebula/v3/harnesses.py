@@ -17002,8 +17002,12 @@ class HarnessRuntimeService:
             # The turn ended while the input was on its way: report the same
             # state as a steer that arrives after the turn, not a failure.
             raise HarnessStateError("harness turn is not active") from exc
-        if self.agent_messages is not None and turn.chat_session_id:
-            self.agent_messages.input_added(turn.chat_session_id)
+        if (
+            self.agent_messages is not None
+            and turn.chat_session_id
+            and turn.chat_turn_id
+        ):
+            self.agent_messages.input_added(turn.chat_session_id, turn.chat_turn_id)
         event = HarnessEvent(
             type="notice",
             origin=turn.origin,

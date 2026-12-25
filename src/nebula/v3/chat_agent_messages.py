@@ -94,8 +94,9 @@ READ_WAIT_DEFAULT_SECONDS = 60
 
 @dataclass
 class _InboxWait:
-    """One harness ``agent.read`` waiting for its conversation's next input."""
+    """One harness ``agent.read`` waiting for its turn's next input."""
 
+    turn_id: str | None
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     interrupted: bool = False
 
@@ -136,13 +137,14 @@ class AgentMessageService:
     def __init__(self, store: NebulaStore) -> None:
         self.store = store
         self.harness_steer: Callable[[str, str], Awaitable[bool]] | None = None
-        # Starts a turn in an idle Butler conversation that carries a message.
+        # Queues a turn in a Butler conversation that carries a message.
         self.butler_wake: (
             Callable[[ChatSession, ChatAgentMessage], Awaitable[bool]] | None
         ) = None
         self._inbox_waits: dict[str, list[_InboxWait]] = {}
-        # Conversations whose turn got other input while no read was waiting.
-        self._unread_input: set[str] = set()
+        # The turn, by conversation, that got other input while no read of it
+        # was waiting. A later turn has nothing of it left to read.
+        self._unread_input: dict[str, str] = {}
 
     @staticmethod
     def _eligible(session: ChatSession | ChatSessionAgentRow) -> bool:
@@ -482,8 +484,11 @@ class AgentMessageService:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout_seconds
         # Input the vendor took just before this call is read only after it.
-        wait = _InboxWait(interrupted=session_id in self._unread_input)
-        self._unread_input.discard(session_id)
+        turn_id = invocation.chat_turn_id
+        unread_turn_id = self._unread_input.pop(session_id, None)
+        wait = _InboxWait(
+            turn_id, interrupted=turn_id is not None and unread_turn_id == turn_id
+        )
         self._inbox_waits.setdefault(session_id, []).append(wait)
         follow_up = False
         try:
@@ -530,23 +535,32 @@ class AgentMessageService:
             )
         return output
 
-    def input_added(self, session_id: str) -> None:
-        """End a conversation's inbox waits: its turn received other input."""
+    def input_added(self, session_id: str, turn_id: str) -> None:
+        """End a turn's inbox waits: it received other input."""
 
-        waits = self._inbox_waits.get(session_id, [])
+        waits = [
+            wait
+            for wait in self._inbox_waits.get(session_id, [])
+            if wait.turn_id == turn_id
+        ]
         if not waits:
-            self._unread_input.add(session_id)
+            self._unread_input[session_id] = turn_id
         for wait in waits:
             wait.interrupted = True
             wait.changed.set()
 
     async def _wake_butler(
         self, sender: ChatSession, recipient: ChatSession, message: ChatAgentMessage
-    ) -> bool:
-        """Start an idle Butler conversation on a goal or chat's message.
+    ) -> tuple[str, str] | None:
+        """Queue a Butler turn on a goal or chat's message.
 
-        Only Butler is started: other idle chats stay as the operator left
-        them. One Butler conversation never starts another.
+        Returns the delivery and note for the sender, or None when nothing was
+        queued. Only Butler is started: other idle chats stay as the operator
+        left them. One Butler conversation never starts another.
+
+        A working Butler gets the queued turn too: its turn may be past its
+        last inbox read, and only the turn itself could tell. The queue drops
+        the turn when the running one receives the message.
         """
 
         if (
@@ -554,17 +568,37 @@ class AgentMessageService:
             or recipient.metadata.get("control_assistant") is not True
             or sender.metadata.get("control_assistant") is True
         ):
-            return False
+            return None
         try:
-            if recipient.backend != ChatBackend.HARNESS and any(
+            busy = any(
                 turn.session_id == recipient.id
                 for turn in await self.store.chat_turn_status_rows(
                     list(_UNFINISHED), engagement_id=recipient.engagement_id
                 )
-            ):
-                # A working provider turn reads its inbox before its next step.
-                return False
-            return await self.butler_wake(sender, message)
+            )
+            if not await self.butler_wake(sender, message):
+                return None
+            from .chat_queue import follow_up_blocker
+
+            blocker = await follow_up_blocker(self.store, recipient)
+            if blocker is not None:
+                return (
+                    "queued",
+                    f"Saved for Butler, but no turn starts on it yet. {blocker}.",
+                )
+            if busy:
+                return (
+                    "queued",
+                    "Butler is working. Its running turn reads this before its next "
+                    "step, or Butler starts a turn on it when that turn ends; its "
+                    "reply reaches you during your turn or at the start of your "
+                    "next one.",
+                )
+            return (
+                "woken",
+                "Butler starts a turn on this message; its reply reaches you "
+                "during your turn or at the start of your next one.",
+            )
         except Exception as exc:
             # The message is saved either way, so the send itself succeeded.
             record_caught_exception(
@@ -575,7 +609,7 @@ class AgentMessageService:
                 exc,
                 stage="agent-message",
             )
-            return False
+            return None
 
     async def _existing(
         self, sender_session_id: str, idempotency_key: str | None
@@ -739,19 +773,20 @@ class AgentMessageService:
             )
             if steered:
                 (await self._mark_delivered([message]))
-        woken = not steered and await self._wake_butler(sender, recipient, message)
+        wake = None if steered else await self._wake_butler(sender, recipient, message)
+        delivery, note = wake or (
+            ("steered", "Delivered to its active turn.")
+            if steered
+            else (
+                "queued",
+                "Saved in its conversation. An active provider agent reads it "
+                "before its next step; an idle agent reads it on its next turn.",
+            )
+        )
         return {
             **self._send_view((await self.store.get(ChatAgentMessage, message.id))),
-            "delivery": "steered" if steered else "woken" if woken else "queued",
-            "note": (
-                "Delivered to its active turn."
-                if steered
-                else "Butler starts a turn on this message; its reply reaches you "
-                "during your turn or at the start of your next one."
-                if woken
-                else "Saved in its conversation. An active provider agent reads it "
-                "before its next step; an idle agent reads it on its next turn."
-            ),
+            "delivery": delivery,
+            "note": note,
         }
 
     def _send_view(self, message: ChatAgentMessage) -> dict[str, Any]:

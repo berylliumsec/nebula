@@ -237,5 +237,7 @@ A goal or chat that messages an idle Butler conversation (`agent.send`) may be
 waiting for the answer. `wake_for_message` queues one turn there per message,
 with the monitor wake's queue key prefix and card (`agent_message` in the
 packet). The packet carries the message itself, because the unread inbox is
-delivered oldest first and a backlog would keep the new message from Butler. See
+delivered oldest first and a backlog would keep the new message from Butler. The
+turn is queued for a working Butler too, because its turn may already be past its
+last inbox read; the queue drops it unrun once any turn has received the message. See
 [agent messaging](agent-messaging.md).

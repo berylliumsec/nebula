@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, literal, select
 from .runtime_holds import routable, unavailable_detail
 from .stored_entities import decode_stored
-from .project_hold_gate import is_held
+from .project_hold_gate import active_hold, held_detail, is_held
 from .async_utils import cancel_and_join
 from .chat import ChatCompletionRequest, ChatHistoryConflict, unarchive_chat_session
 from .harnesses import HarnessSkillInvocation
@@ -18,6 +18,8 @@ from .chat_turn_headers import latest_turn_header, turn_header
 from .conditional_reads import conditional, content_etag, revision_etag
 from .database import EntityRow
 from .domain import (
+    ChatAgentMessage,
+    ChatAgentMessageStatus,
     ChatQueue,
     ChatSession,
     ChatBackend,
@@ -148,7 +150,51 @@ async def follow_up_ready(store, session_id: str) -> bool:
         queue = await store.get(ChatQueue, "chat-queue-" + session_id)
     except NotFoundError:  # diagnostic-expected: a conversation without a queue has no follow-up
         return False
+    if _ready_item(queue) is None:
+        return False
+    received = await _received_message_wakes(store, queue)
+    if received:
+        # step drops these; they must not end a wait meanwhile.
+        items = [item for item in queue.items if item["id"] not in received]
+        queue = queue.model_copy(update={"items": items})
     return _ready_item(queue) is not None
+
+
+async def _received_message_wakes(store, queue: ChatQueue) -> set[str]:
+    """Queued Butler wakes whose peer message a turn has already received."""
+
+    received = set()
+    for item in queue.items:
+        key = str(item.get("key") or "")
+        if item["status"] != "queued" or not key.startswith(MESSAGE_WAKE_KEY_PREFIX):
+            continue
+        try:
+            message = await store.get(
+                ChatAgentMessage, key.removeprefix(MESSAGE_WAKE_KEY_PREFIX)
+            )
+        except NotFoundError:  # diagnostic-expected: the wake carries the message itself
+            continue
+        if message.status == ChatAgentMessageStatus.DELIVERED:
+            received.add(item["id"])
+    return received
+
+
+async def follow_up_blocker(store, session: ChatSession) -> str | None:
+    """Why Core starts no queued follow-up here until someone acts, else None."""
+
+    hold = await active_hold(store, session.engagement_id, session.id)
+    if hold is not None:
+        return held_detail(hold)
+    try:
+        queue = await store.get(ChatQueue, "chat-queue-" + session.id)
+    except NotFoundError:  # diagnostic-expected: a conversation without a queue has nothing paused
+        return None
+    if queue.paused:
+        return "Its follow-up queue is paused until the operator resumes it"
+    ready = next((item for item in queue.items if item["status"] in EDITABLE), None)
+    if ready is not None and ready["status"] == "needs_review":
+        return "An earlier follow-up in its queue waits for the operator's review"
+    return None
 
 
 # The runtime fields a queued follow-up was authorized under. A change to any
@@ -281,6 +327,9 @@ async def link_queue_turn(transaction, claim, turn_id, harness_turn_id=None):
 
 # Keys of Butler monitor checks (butler_monitors.WAKE_KEY_PREFIX).
 MONITOR_WAKE_KEY_PREFIX = "butler-monitor-wake:"
+# The wakes among them that carry one peer message, whose id ends the key
+# (butler_monitors.MESSAGE_KEY_PREFIX).
+MESSAGE_WAKE_KEY_PREFIX = MONITOR_WAKE_KEY_PREFIX + "message:"
 
 class QueueWrite(BaseModel):
     expected_revision: int = Field(ge=0)
@@ -711,6 +760,26 @@ class ChatQueueService:
     async def step(self, queue, recovering=False):
         if await is_held(self.store, queue.engagement_id, queue.session_id):
             # Items stay queued, unclaimed and unreviewed; release wakes them.
+            return
+        received = await _received_message_wakes(self.store, queue)
+        if received:
+            # A turn that was running read the message, so no turn is owed.
+            items = [
+                {
+                    **item,
+                    "status": "cancelled",
+                    "detail": "Butler already received this message.",
+                }
+                if item["id"] in received
+                else item
+                for item in queue.items
+            ]
+            await self.store.update(
+                ChatQueue,
+                queue.id,
+                {"items": retire_settled_items(items)},
+                expected_revision=queue.revision,
+            )
             return
         # Older releases classified deliberate stops as failures needing review,
         # and a review written while a turn was only parked (waiting_callback
