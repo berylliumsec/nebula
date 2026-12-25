@@ -287,3 +287,58 @@ async def test_storage_source_principal_reaches_no_operator_route(cluster):
     assert bearer_only.status_code == 401
     assert any_auth.status_code == 403
     assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("concurrent", "allowed"),
+    [
+        ({"last_used_at": utc_now}, True),
+        ({"name": "Renamed"}, True),
+        ({"revoked_at": utc_now}, False),
+        ({"idle_expires_at": lambda: utc_now() - timedelta(seconds=1)}, False),
+        ({"token_sha256": "0" * 64}, False),
+        ({"csrf_sha256": "0" * 64}, False),
+    ],
+)
+async def test_a_conflicting_last_use_write_is_settled_by_the_current_device(
+    cluster, monkeypatch, concurrent, allowed
+):
+    """Another API process changes the device between this request's read and write."""
+
+    _, (store, other), _ = cluster
+    await device(store)
+    await store.update(
+        PairedDeviceSession, "paired", {"last_used_at": utc_now() - timedelta(hours=1)}
+    )
+    auth = CoreAuthentication(store, _TOKEN)
+    app = FastAPI()
+
+    @app.post("/change")
+    async def change(actor: str = Depends(auth.require_auth)):
+        return actor
+
+    update = store.update
+
+    async def lose_the_race(model, entity_id, changes, **options):
+        await other.update(
+            model,
+            entity_id,
+            {
+                key: value() if callable(value) else value
+                for key, value in concurrent.items()
+            },
+        )
+        return await update(model, entity_id, changes, **options)
+
+    monkeypatch.setattr(store, "update", lose_the_race)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+        base_url="http://core.test",
+        cookies={"nebula_device": "paired-cookie", "nebula_csrf": "paired-csrf"},
+        headers={"Origin": "http://core.test", "X-Nebula-CSRF": "paired-csrf"},
+    ) as client:
+        response = await client.post("/change")
+
+    assert response.status_code == (200 if allowed else 401), response.text
+    if allowed:
+        assert response.json() == "device:paired"
