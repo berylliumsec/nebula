@@ -2296,7 +2296,10 @@ Workbench state. On phones, Full screen is also in More workbench views.
 
 In Butler mode, choose **Notes** and select the project. The Notes tab browses
 and edits the same saved project notes as the Workbench. On a phone, selecting
-a note opens its editor and Project notes returns to the list.
+a note opens its editor and Project notes returns to the list. When a note was
+saved elsewhere while the operator has unsaved text, the editor keeps that text,
+stops autosave and asks: **Keep my version** or **Use saved version**. A note
+without a title is not saved; leaving it asks for a title or offers to discard.
 
 Under **Settings → Automation → Tool follow-up**, save **Take notes** and
 **Suggest next steps** together with the analysis runtime. The Workbench checks

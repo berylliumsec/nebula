@@ -5154,7 +5154,7 @@
     },
     {
       "key": "ui/src/components/NotesPanel.tsx::getObservation",
-      "count": 1
+      "count": 2
     },
     {
       "key": "ui/src/components/NotesPanel.tsx::listObservations",

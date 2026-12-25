@@ -95,9 +95,27 @@ function matchingLinkOptions(options: LinkOption[], query: string, selectedIds: 
   return { total, items: [...selectedMatches, ...otherMatches].slice(0, LINK_RESULT_LIMIT) };
 }
 
-const NoteBodyEditor = memo(function NoteBodyEditor({ body, onChange }: { body: string; onChange: (body: string) => void }) {
+function noteDraft(note: ObservationSummary): typeof blank {
+  return { title: note.title, body: note.body, evidenceIds: note.evidenceIds, assetIds: note.assetIds, metadata: note.metadata };
+}
+
+function noteKey(note: ObservationSummary) {
+  return `${note.id}:${note.revision}`;
+}
+
+/** A list read before a save finished must not put the older revision back. */
+function newestNotes(shown: ObservationSummary[], incoming: ObservationSummary[]) {
+  const known = new Map(shown.map((note) => [note.id, note]));
+  return incoming.map((note) => {
+    const current = known.get(note.id);
+    return current && current.revision > note.revision ? current : note;
+  });
+}
+
+/** `replaced` counts the times the panel itself put new text in, which may equal the last text it put in. */
+const NoteBodyEditor = memo(function NoteBodyEditor({ body, replaced, onChange }: { body: string; replaced: number; onChange: (body: string) => void }) {
   const [value, setValue] = useState(body);
-  useEffect(() => setValue(body), [body]);
+  useEffect(() => setValue(body), [body, replaced]);
   return <textarea aria-label="Note body" rows={18} value={value} placeholder="Capture observations, test ideas, or conclusions…" onChange={(event) => {
     setValue(event.target.value);
     onChange(event.target.value);
@@ -154,16 +172,32 @@ export function NotesPanel({
   const restoredPanel = panelSessionKey ? notePanelStates.get(panelSessionKey) : undefined;
   const [selectedId, setSelectedId] = useState<string | undefined>(requestedNoteId ?? restoredPanel?.selectedId ?? notes[0]?.id);
   const [creating, setCreating] = useState(restoredPanel?.creating ?? false);
-  const [draft, setDraft] = useState(restoredPanel?.draft ?? (notes[0] ? {
-    title: notes[0].title, body: notes[0].body, evidenceIds: notes[0].evidenceIds,
-    assetIds: notes[0].assetIds, metadata: notes[0].metadata,
-  } : blank));
+  const [draft, setDraft] = useState(restoredPanel?.draft ?? (notes[0] ? noteDraft(notes[0]) : blank));
   const draftBodyRef = useRef(draft.body);
   const draftRef = useRef(draft);
   draftRef.current = draft;
   const savedSnapshotRef = useRef(restoredPanel?.savedSnapshot ?? JSON.stringify(draft));
   const autosaveTimerRef = useRef<number | undefined>(undefined);
   const saveRef = useRef<() => Promise<boolean>>(async () => false);
+  const isDirty = useCallback(() => JSON.stringify({ ...draftRef.current, body: draftBodyRef.current }) !== savedSnapshotRef.current, []);
+  const [bodyReplaced, setBodyReplaced] = useState(0);
+  const replaceDraft = useCallback((next: typeof blank) => {
+    draftBodyRef.current = next.body;
+    setDraft(next);
+    setHasBody(Boolean(next.body.trim()));
+    setBodyReplaced((count) => count + 1);
+  }, []);
+  // A note created by autosave keeps the editor it was typed in, with its focus.
+  const [newNoteCount, setNewNoteCount] = useState(0);
+  const [createdHere, setCreatedHere] = useState<{ id: string; editorKey: string }>();
+  // The selected note has a newer saved version while this text is unsaved.
+  const [conflict, setConflict] = useState(false);
+  // The text is unsaved because its note was deleted elsewhere.
+  const [deletedElsewhere, setDeletedElsewhere] = useState(false);
+  // The operator tried to leave a note that cannot be saved without a title.
+  const [titleNeeded, setTitleNeeded] = useState(false);
+  const titleRef = useRef<HTMLInputElement>(null);
+  const deletingRef = useRef(false);
   const [saveStatus, setSaveStatus] = useState<"saved" | "unsaved" | "saving" | "failed">(() => JSON.stringify(draft) === savedSnapshotRef.current ? "saved" : "unsaved");
   const queueAutosave = useCallback(() => {
     window.clearTimeout(autosaveTimerRef.current);
@@ -201,7 +235,35 @@ export function NotesPanel({
   const capturedNoteRef = useRef<ObservationSummary | undefined>(undefined);
   const creatingRef = useRef(false);
   creatingRef.current = creating;
+  const selectedIdRef = useRef(selectedId);
+  selectedIdRef.current = selectedId;
   const syncedNoteRef = useRef<string | undefined>(restoredPanel?.syncedNoteKey);
+  /** Show a list Core returned without moving the operator off the note they are writing. */
+  const adoptNotes = useCallback((incoming: ObservationSummary[], preferredId?: string) => {
+    const current = selectedIdRef.current;
+    const listed = creatingRef.current || Boolean(current && incoming.some((item) => item.id === current));
+    if (!listed && current && savingRef.current) {
+      // Its save is still running and decides what happens to it.
+      setNotes((shown) => [...shown.filter((item) => item.id === current), ...newestNotes(shown, incoming)]);
+      return;
+    }
+    setNotes((shown) => newestNotes(shown, incoming));
+    if (listed) return;
+    if (current && !deletingRef.current && syncedNoteRef.current?.startsWith(`${current}:`) && isDirty()) {
+      // Deleted elsewhere while being edited: the text stays, as a note only the operator can save.
+      window.clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = undefined;
+      creatingRef.current = true;
+      setCreating(true);
+      setSelectedId(undefined);
+      replaceDraft({ ...draftRef.current, body: draftBodyRef.current });
+      setConflict(false);
+      setDeletedElsewhere(true);
+      setSaveStatus("unsaved");
+      return;
+    }
+    setSelectedId(incoming.find((item) => item.id === preferredId)?.id ?? incoming[0]?.id);
+  }, [isDirty, replaceDraft]);
   useEffect(() => () => {
     if (autosaveTimerRef.current !== undefined) {
       window.clearTimeout(autosaveTimerRef.current);
@@ -264,11 +326,7 @@ export function NotesPanel({
       if (signal?.aborted) return;
       const captured = capturedNoteRef.current;
       const merged = captured && !next.some((item) => item.id === captured.id) ? [captured, ...next] : next;
-      setNotes(merged);
-      // A reload must not steal the selection from a note that is being created.
-      setSelectedId((current) => creatingRef.current || (current && merged.some((item) => item.id === current))
-        ? current
-        : merged.find((note) => note.id === requestedNoteId)?.id ?? merged[0]?.id);
+      adoptNotes(merged, requestedNoteId);
     } catch (loadError) {
       void logCaughtDiagnostic("interface.notes_panel.caught_failure_01", "A handled interface operation failed.", loadError, "notes_panel");
       if (!signal?.aborted) {
@@ -277,7 +335,7 @@ export function NotesPanel({
     } finally {
       if (!signal?.aborted) setLoading(false);
     }
-  }, [api, engagementId, requestedNoteId]);
+  }, [adoptNotes, api, engagementId, requestedNoteId]);
 
   useEffect(() => {
     if (!requestedNoteId && (initialNotesReady || initialNotesLoading)) return;
@@ -289,40 +347,90 @@ export function NotesPanel({
   useEffect(() => {
     if (!cachedNotesReady) return;
     const next = initialNotes.filter((note) => note.engagementId === engagementId && isProjectNoteType(note.observationType));
-    setNotes(next);
-    setSelectedId((current) => creatingRef.current || (current && next.some((note) => note.id === current)) ? current : next[0]?.id);
+    adoptNotes(next);
     setLoading(false);
-  }, [cachedNotesReady, initialNotes, engagementId]);
+  }, [adoptNotes, cachedNotesReady, initialNotes, engagementId]);
 
   useEffect(() => {
     if (creating) {
       syncedNoteRef.current = undefined;
       return;
     }
+    setDeletedElsewhere(false);
     if (!selected) {
+      // A reopened panel's unsaved text waits here for its note to load.
+      if (selectedIdRef.current && (loading || isDirty())) return;
       syncedNoteRef.current = undefined;
-      draftBodyRef.current = "";
-      setHasBody(false);
-      setDraft(blank);
+      savedSnapshotRef.current = JSON.stringify(blank);
+      setConflict(false);
+      setSaveStatus("saved");
+      replaceDraft(blank);
       return;
     }
     // A reload returns a new object for the same saved note; only a different
-    // note or a new revision may replace the operator's unsaved edits.
-    const key = `${selected.id}:${selected.revision}`;
+    // note or a new revision may replace what the editor shows.
+    const key = noteKey(selected);
     if (syncedNoteRef.current === key) return;
+    // A save in flight settles first; this runs again when it ends.
+    if (savingRef.current) return;
+    const latest = JSON.stringify(noteDraft(selected));
+    if (syncedNoteRef.current?.startsWith(`${selected.id}:`) && isDirty()) {
+      if (latest === savedSnapshotRef.current) {
+        // Only the revision moved: the unsaved text still builds on this content.
+        syncedNoteRef.current = key;
+        queueAutosave();
+        return;
+      }
+      if (latest !== JSON.stringify({ ...draftRef.current, body: draftBodyRef.current })) {
+        // Saved elsewhere since: neither version replaces the other until the operator chooses.
+        window.clearTimeout(autosaveTimerRef.current);
+        autosaveTimerRef.current = undefined;
+        setSaveStatus("unsaved");
+        setError(undefined);
+        setConflict(true);
+        return;
+      }
+    }
     syncedNoteRef.current = key;
-    draftBodyRef.current = selected.body;
-    savedSnapshotRef.current = JSON.stringify({ title: selected.title, body: selected.body, evidenceIds: selected.evidenceIds, assetIds: selected.assetIds, metadata: selected.metadata });
+    savedSnapshotRef.current = latest;
+    setConflict(false);
+    setTitleNeeded(false);
     setSaveStatus("saved");
-    setHasBody(Boolean(selected.body.trim()));
-    setDraft({
-      title: selected.title,
-      body: selected.body,
-      evidenceIds: selected.evidenceIds,
-      assetIds: selected.assetIds,
-      metadata: selected.metadata,
-    });
-  }, [creating, selected]);
+    replaceDraft(noteDraft(selected));
+  }, [creating, isDirty, loading, queueAutosave, replaceDraft, saving, selected]);
+
+  const useSavedVersion = () => {
+    if (!selected) return;
+    syncedNoteRef.current = noteKey(selected);
+    savedSnapshotRef.current = JSON.stringify(noteDraft(selected));
+    window.clearTimeout(autosaveTimerRef.current);
+    autosaveTimerRef.current = undefined;
+    setConflict(false);
+    setTitleNeeded(false);
+    setError(undefined);
+    setSaveStatus("saved");
+    replaceDraft(noteDraft(selected));
+  };
+
+  const keepMyVersion = () => {
+    if (!selected) return;
+    // Saving over the version shown is now the operator's choice, against exactly that revision.
+    syncedNoteRef.current = noteKey(selected);
+    savedSnapshotRef.current = JSON.stringify(noteDraft(selected));
+    setConflict(false);
+    void save();
+  };
+
+  const discardNewNote = () => {
+    window.clearTimeout(autosaveTimerRef.current);
+    autosaveTimerRef.current = undefined;
+    creatingRef.current = false;
+    setCreating(false);
+    setTitleNeeded(false);
+    setError(undefined);
+    setSelectedId(notes[0]?.id);
+    setEditingOnPhone(false);
+  };
 
   useEffect(() => {
     if (!initialDraft || consumedInitialDraftRef.current === initialDraft) return;
@@ -350,7 +458,7 @@ export function NotesPanel({
     setCaptureError(undefined);
     try {
       if (saveStatus === "unsaved" || saveStatus === "failed" || savingRef.current) {
-        if (savingRef.current || !(await saveRef.current())) throw new Error("Save the current note before adding selected text. Retry after its save completes.");
+        if (!(await leaveNote())) throw new Error("Save the current note before adding selected text. Retry after its save completes.");
       }
       let saved: ObservationSummary;
       const currentNotes = (await api.listObservations(engagementId)).items;
@@ -400,19 +508,46 @@ export function NotesPanel({
     }
   };
 
+  /** Save what is on screen before moving off it; when that is not possible, the editor says why. */
+  const leaveNote = async (): Promise<boolean> => {
+    if (savingRef.current || conflict) return false;
+    const draftNow = draftRef.current;
+    const empty = !draftNow.title.trim() && !draftBodyRef.current.trim() && !draftNow.evidenceIds.length && !draftNow.assetIds.length;
+    if ((creating && empty) || (saveStatus !== "failed" && !isDirty())) {
+      window.clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = undefined;
+      setSaveStatus("saved");
+      setTitleNeeded(false);
+      if (creating && empty) {
+        savedSnapshotRef.current = JSON.stringify(blank);
+        replaceDraft(blank);
+      }
+      return true;
+    }
+    if (!creating && !selected) {
+      setError("A note with unsaved text has not loaded yet. Refresh notes, then try again.");
+      return false;
+    }
+    if (!draftNow.title.trim()) {
+      setTitleNeeded(true);
+      titleRef.current?.focus();
+      return false;
+    }
+    return (await save()) && !isDirty();
+  };
+
   const startNote = async () => {
-    if (savingRef.current || ((saveStatus === "unsaved" || saveStatus === "failed") && !(await saveRef.current()))) return;
-    if (JSON.stringify({ ...draftRef.current, body: draftBodyRef.current }) !== savedSnapshotRef.current) return;
+    if (!(await leaveNote())) return;
     window.clearTimeout(autosaveTimerRef.current);
     autosaveTimerRef.current = undefined;
     creatingRef.current = true;
     setCreating(true);
+    setNewNoteCount((count) => count + 1);
     setSelectedId(undefined);
-    setDraft(blank);
-    draftBodyRef.current = "";
+    replaceDraft(blank);
     savedSnapshotRef.current = JSON.stringify(blank);
     setSaveStatus("saved");
-    setHasBody(false);
+    setDeletedElsewhere(false);
     setError(undefined);
     setEditingOnPhone(true);
   };
@@ -421,7 +556,9 @@ export function NotesPanel({
     window.clearTimeout(autosaveTimerRef.current);
     autosaveTimerRef.current = undefined;
     const current = draftRef.current;
-    if (!current.title.trim() || savingRef.current) return false;
+    if (!current.title.trim() || savingRef.current || deletingRef.current) return false;
+    // This text was not written on the version Core now holds; the operator chooses first.
+    if (!creating && selectedId && (!selected || syncedNoteRef.current !== noteKey(selected))) return false;
     const bodyAtSave = draftBodyRef.current;
     const snapshot = JSON.stringify({ ...current, body: bodyAtSave });
     if (snapshot === savedSnapshotRef.current && saveStatus !== "failed") return true;
@@ -447,10 +584,10 @@ export function NotesPanel({
           source: "operator-note",
           metadata: current.metadata,
         });
-        syncedNoteRef.current = `${created.id}:${created.revision}`;
+        syncedNoteRef.current = noteKey(created);
         keepSaved(created);
-        setDraft((latest) => ({ ...latest, body: draftBodyRef.current }));
-        setNotes((current) => [created, ...current]);
+        setCreatedHere({ id: created.id, editorKey });
+        setNotes((current) => [created, ...current.filter((item) => item.id !== created.id)]);
         setSelectedId(created.id);
         setCreating(false);
       } else {
@@ -462,9 +599,9 @@ export function NotesPanel({
           metadata: current.metadata,
           expectedRevision: selected.revision,
         });
-        syncedNoteRef.current = `${updated.id}:${updated.revision}`;
+        syncedNoteRef.current = noteKey(updated);
         keepSaved(updated);
-        setNotes((current) => current.map((item) => item.id === updated.id ? updated : item));
+        setNotes((current) => current.map((item) => item.id === updated.id && item.revision <= updated.revision ? updated : item));
       }
       savedSnapshotRef.current = snapshot;
       if (JSON.stringify({ ...draftRef.current, body: draftBodyRef.current }) === snapshot) setSaveStatus("saved");
@@ -472,6 +609,18 @@ export function NotesPanel({
       return true;
     } catch (saveError) {
       void logCaughtDiagnostic("interface.notes_panel.caught_failure_02", "A handled interface operation failed.", saveError, "notes_panel");
+      if (!creating && selected && (saveError as { status?: unknown })?.status === 409) {
+        // Someone else saved this note. Read their version so the operator can choose.
+        const latest = await api.getObservation(selected.id).catch((readError) => {
+          void logCaughtDiagnostic("interface.notes_panel.conflict_read_failed", "The newer saved version of a note could not be read.", readError, "notes_panel");
+          return undefined;
+        });
+        if (latest && latest.revision > selected.revision) {
+          setNotes((current) => current.map((item) => item.id === latest.id ? latest : item));
+          setSaveStatus("unsaved");
+          return false;
+        }
+      }
       setError(saveError instanceof Error ? saveError.message : "Could not save the note.");
       setSaveStatus("failed");
       return false;
@@ -483,9 +632,7 @@ export function NotesPanel({
   saveRef.current = save;
 
   const selectNote = async (id: string) => {
-    if (savingRef.current) return;
-    if ((saveStatus === "unsaved" || saveStatus === "failed") && !(await save())) return;
-    if (JSON.stringify({ ...draftRef.current, body: draftBodyRef.current }) !== savedSnapshotRef.current) return;
+    if (id !== selectedId && !(await leaveNote())) return;
     creatingRef.current = false;
     setCreating(false);
     setSelectedId(id);
@@ -493,19 +640,26 @@ export function NotesPanel({
   };
 
   const remove = async () => {
-    if (!selected) return;
+    if (!selected || savingRef.current || deletingRef.current) return;
+    // Autosave waits: a save during the confirmation would move the revision being deleted.
+    deletingRef.current = true;
+    const deleted = await removeSelected(selected).finally(() => { deletingRef.current = false; });
+    if (!deleted && !conflict && isDirty()) queueAutosave();
+  };
+
+  const removeSelected = async (selected: ObservationSummary): Promise<boolean> => {
     setError(undefined);
     setDeleteBlocker(undefined);
     try {
       const dependencies = await api.observationDependencies(selected.id);
       if (!dependencies.deletable) {
         setDeleteBlocker(dependencies);
-        return;
+        return false;
       }
     } catch (dependencyError) {
       void logCaughtDiagnostic("interface.notes_panel.dependencies_failed", "Note dependencies could not be checked.", dependencyError, "notes_panel");
       setError(dependencyError instanceof Error ? dependencyError.message : "Could not check whether this note is used by a report.");
-      return;
+      return false;
     }
     const approved = await confirm({
       title: "Delete this note?",
@@ -513,16 +667,22 @@ export function NotesPanel({
       confirmLabel: "Delete note",
       tone: "danger",
     });
-    if (!approved) return;
+    if (!approved) return false;
     try {
       await deleteNote(selected.id, selected.revision);
       if (capturedNoteRef.current?.id === selected.id) capturedNoteRef.current = undefined;
       const next = notes.filter((item) => item.id !== selected.id);
       setNotes(next);
+      window.clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = undefined;
+      setConflict(false);
+      setTitleNeeded(false);
       setSelectedId(next[0]?.id);
+      return true;
     } catch (deleteError) {
       void logCaughtDiagnostic("interface.notes_panel.caught_failure_03", "A handled interface operation failed.", deleteError, "notes_panel");
       setError(deleteError instanceof Error ? deleteError.message : "Could not delete the note.");
+      return false;
     }
   };
 
@@ -536,6 +696,7 @@ export function NotesPanel({
     queueAutosave();
   };
 
+  const editorKey = creating ? `new:${newNoteCount}` : createdHere && createdHere.id === selected?.id ? createdHere.editorKey : selected?.id ?? "";
   const captureMatches = captureDraft ? notes.filter((note) => note.title.toLowerCase().includes(captureQuery.trim().toLowerCase())) : [];
 
   return (
@@ -554,25 +715,27 @@ export function NotesPanel({
         {!notes.length && !loading && <p>No notes yet.</p>}
       </aside>
       <section hidden={compactEditor && !editingOnPhone && !error} className={`note-editor${creating || selected ? "" : " is-empty"}`} aria-label={creating ? "New note" : selected ? `Edit ${selected.title}` : "Note editor"}>
-        {compactEditor && editingOnPhone && <button className="button quiet notes-back" type="button" onClick={async () => {
-          if (savingRef.current || ((saveStatus === "unsaved" || saveStatus === "failed") && !(await save()))) return;
-          setEditingOnPhone(false);
+        {compactEditor && editingOnPhone && <button className="button quiet notes-back" type="button" disabled={saving} onClick={async () => {
+          if (await leaveNote()) setEditingOnPhone(false);
         }}><ArrowLeft size={16} aria-hidden="true" /> Project notes</button>}
         {error && <DiagnosticErrorNotice error={error} fallback="The operation could not be completed." compact />}
         {deleteBlocker && <div className="callout note-dependency-blocker" role="alert"><AlertTriangle size={18} /><div><strong>This note is retained by {deleteBlocker.reports.length === 1 ? "a report" : "reports"}</strong><p>{deleteBlocker.reports.some((report) => report.status === "final") ? `Final report ${deleteBlocker.reports.filter((report) => report.status === "final").map((report) => `“${report.title}”`).join(", ")} is immutable, so Nebula retains this source note to protect its lineage.` : `Remove this note from ${deleteBlocker.reports.map((report) => `“${report.title}”`).join(", ")} before deleting it.`}</p></div><a className="button secondary" href="/reports">Open Reports</a></div>}
+        {conflict && selected && <div className="callout note-dependency-blocker note-draft-notice" role="alert"><AlertTriangle size={18} /><div><strong>This note was changed elsewhere</strong><p>Your text is not saved. Choose which version to keep before you leave this note.</p><details><summary>Show the saved version</summary><pre className="note-capture-preview">{`${selected.title}\n\n${selected.body}`}</pre></details></div><div className="note-draft-actions"><button className="button secondary" type="button" onClick={useSavedVersion}>Use saved version</button><button className="button primary" type="button" disabled={!draft.title.trim()} onClick={keepMyVersion}>Keep my version</button></div></div>}
+        {deletedElsewhere && creating && <div className="callout note-dependency-blocker note-draft-notice" role="alert"><AlertTriangle size={18} /><div><strong>This note was deleted elsewhere</strong><p>Your text is still here. Save it to keep it as a new note.</p></div><div className="note-draft-actions"><button className="button secondary" type="button" onClick={discardNewNote}>Discard text</button></div></div>}
+        {titleNeeded && !conflict && (creating || selected) && <div className="callout note-dependency-blocker note-draft-notice" role="alert"><AlertTriangle size={18} /><div><strong>Add a title to save this note</strong><p>Or discard {creating ? "the new note" : "your changes"} to leave it.</p></div><div className="note-draft-actions"><button className="button secondary" type="button" onClick={creating ? discardNewNote : useSavedVersion}>{creating ? "Discard note" : "Discard changes"}</button></div></div>}
         {(creating || selected) ? <>
           <header>
-            <input aria-label="Note title" value={draft.title} placeholder="Note title" maxLength={500} onChange={(event) => { setDraft((current) => ({ ...current, title: event.target.value })); queueAutosave(); }} />
+            <input ref={titleRef} aria-label="Note title" value={draft.title} placeholder="Note title" maxLength={500} onChange={(event) => { setDraft((current) => ({ ...current, title: event.target.value })); if (event.target.value.trim()) setTitleNeeded(false); queueAutosave(); }} />
             <div>
-              {selected && <IconAction icon={Trash2} label="Delete" title="Delete note" onClick={() => void remove()} />}
+              {selected && <IconAction icon={Trash2} label="Delete" title="Delete note" disabled={saving} onClick={() => void remove()} />}
               <button className="button quiet" type="button" disabled={!hasBody || !writingRuntimes.length} onClick={() => setWritingOpen(true)}><Sparkles size={14} /> Transform with AI</button>
               <button className="button quiet" type="button" disabled={!hasBody || !onAskNebula} onClick={() => onAskNebula?.({ text: draftBodyRef.current, sourceKind: "note", sourceId: selected?.id, sourceLabel: draft.title || "Untitled note" })}><MessageSquareQuote size={14} /> Ask Nebula</button>
-              <button className="button primary" type="button" disabled={saving || !draft.title.trim() || saveStatus === "saved"} onClick={() => void save()}><Save size={14} /> {saveStatus === "failed" ? "Retry save" : "Save"}</button>
+              <button className="button primary" type="button" disabled={saving || conflict || !draft.title.trim() || saveStatus === "saved"} onClick={() => void save()}><Save size={14} /> {saveStatus === "failed" ? "Retry save" : "Save"}</button>
             </div>
           </header>
           <div className="note-editor-body">
-            <div className="note-editor-caption"><span>Markdown</span><span className="note-save-status" role="status" aria-live="polite">{saving ? "Saving…" : saveStatus === "failed" ? "Save failed" : saveStatus === "unsaved" ? "Unsaved changes" : creating ? "Not saved" : "Saved"}</span></div>
-            <NoteBodyEditor key={creating ? "new" : selected?.id} body={draft.body} onChange={onBodyChange} />
+            <div className="note-editor-caption"><span>Markdown</span><span className="note-save-status" role="status" aria-live="polite">{saving ? "Saving…" : saveStatus === "failed" ? "Save failed" : saveStatus === "unsaved" ? draft.title.trim() ? "Unsaved changes" : "Not saved: add a title" : creating ? "Not saved" : "Saved"}</span></div>
+            <NoteBodyEditor key={editorKey} body={draft.body} replaced={bodyReplaced} onChange={onBodyChange} />
           </div>
           {(linksLoading || evidenceOptions.length > 0 || assetOptions.length > 0 || draft.evidenceIds.length > 0 || draft.assetIds.length > 0) && <details onToggle={(event) => setLinksOpen(event.currentTarget.open)}><summary>Links · {draft.evidenceIds.length} evidence · {draft.assetIds.length} assets</summary>
             {linksOpen && <div className="note-link-picker">
@@ -620,14 +783,8 @@ export function NotesPanel({
         initialInstruction="Turn this into a concise analyst note. Preserve exact observations, separate hypotheses, and keep useful technical details."
         onClose={() => setWritingOpen(false)}
         onApply={(result) => {
-          draftBodyRef.current = result.content;
           queueAutosave();
-          setHasBody(Boolean(result.content.trim()));
-          setDraft((current) => ({
-            ...current,
-            body: result.content,
-            metadata: { ...current.metadata, ai_writing: result.provenance },
-          }));
+          replaceDraft({ ...draftRef.current, body: result.content, metadata: { ...draftRef.current.metadata, ai_writing: result.provenance } });
           setWritingOpen(false);
         }}
       />}
