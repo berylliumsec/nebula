@@ -493,8 +493,17 @@ async def bootstrap_scratch_project(store: NebulaStore) -> str | None:
             (await connection.commit())
             return existing_engagement_id if exists_now else None
 
+        # Host setup saves the detected container runner while Core starts, and
+        # may do so before this runs. It is a host setting, not user content.
         entity_count = int(
-            (await connection.scalar(select(func.count(EntityRow.id)))) or 0
+            (
+                await connection.scalar(
+                    select(func.count(EntityRow.id)).where(
+                        EntityRow.kind != StoredRunnerProfile.entity_kind
+                    )
+                )
+            )
+            or 0
         )
         engagement_id: str | None = None
         if entity_count == 0:

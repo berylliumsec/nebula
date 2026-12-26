@@ -12240,7 +12240,37 @@ def create_execution_kernel(
                 status=turn.status,
                 revision=turn.revision,
             )
-        return await _chat_turn_summary(service, turn)
+        summary = await _chat_turn_summary(service, turn)
+        if (
+            turn.backend == ChatBackend.HARNESS
+            and turn.status == ChatTurnStatus.ROUTING
+        ):
+            # A harness request is saved, and reported by the session state,
+            # a moment before the turn names it. A browser that reads the turn
+            # in between has no later signal to show the request, so name it.
+            now = utc_now()
+            requests = await store.find_entities(
+                Approval,
+                {"run_id": turn.id, "status": ApprovalStatus.PENDING.value},
+                engagement_id=turn.engagement_id,
+            )
+            waiting = min(
+                (
+                    item
+                    for item in requests
+                    if item.expires_at is None or item.expires_at > now
+                ),
+                key=lambda item: item.created_at,
+                default=None,
+            )
+            if waiting is not None:
+                return summary.model_copy(
+                    update={
+                        "status": ChatTurnStatus.WAITING_APPROVAL,
+                        "approval_id": waiting.id,
+                    }
+                )
+        return summary
 
     @app.post(
         f"{API_PREFIX}/chat/turns/{{turn_id}}/cancel",

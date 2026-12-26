@@ -4,7 +4,7 @@ import {mkdir, writeFile} from "node:fs/promises";
 import path from "node:path";
 import {expect, request, test as base, type APIRequestContext} from "@playwright/test";
 import {keyedCoreRequests} from "./fixtures/core-harness";
-import {clickTopBarAction, clickWorkbenchTab, pairRealCoreBrowser} from "./fixtures/operator-ui";
+import {clickWorkbenchTab, pairRealCoreBrowser} from "./fixtures/operator-ui";
 import {withOwnedCleanup} from "./fixtures/owned-cleanup";
 import {localNetworkIpv4, startRealCore, stopRealCore, type RealCore} from "./fixtures/real-core";
 
@@ -92,8 +92,8 @@ test("notebook real Core fills its workbench and scrolls to the last cell", asyn
     await expect.poll(() => panel.evaluate(element => element.scrollTop)).toBeGreaterThan(0);
     await assertScroll();
   }
-  await clickTopBarAction(page, "Enter focus mode");
-  await expect(page.getByRole("button", {name: "Exit focus mode"})).toBeFocused();
+  await page.getByRole("button", {name: "Full screen", exact: true}).click();
+  await expect(page.getByRole("button", {name: "Exit full screen"})).toBeFocused();
   await panel.evaluate(element => { element.scrollTop = 0; });
   await assertWidth();
   await assertScroll();

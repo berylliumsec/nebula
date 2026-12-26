@@ -168,6 +168,8 @@ export default selectedFixtures.find(Boolean) ?? defineConfig({
       // The release case is maintained in its dedicated spec.
       grepInvert: /real-core\.spec\.ts.*release core smoke pairs, creates a project, and retains one answer/,
       dependencies: isolatedMatrixEntry ? [] : ["desktop", "compact", "narrow"],
+      // Each case starts its own Core; work sent early waits for the project worker.
+      expect: { timeout: 20_000 },
       use: {
         ...devices["Desktop Chrome"],
         viewport: { width: 1440, height: 900 },

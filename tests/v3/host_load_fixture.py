@@ -106,6 +106,8 @@ async def main():
                 id="capacity-provider",
                 name="Synthetic provider",
                 provider_type="vllm",
+                # Never the default vLLM port: a real local server would answer.
+                endpoint="http://127.0.0.1:9/v1",
                 is_local=True,
                 model_allowlist=["model-a"],
                 capability_verifications={

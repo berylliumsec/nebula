@@ -19527,7 +19527,8 @@ class ChatService:
                 session = await self.store.get(ChatSession, turn.session_id)
                 stored = await self._session_messages(session, include_replaced=True)
                 if any(
-                    message.metadata.get("chat_turn_id") == turn.id
+                    message.role == ChatRole.ASSISTANT
+                    and message.metadata.get("chat_turn_id") == turn.id
                     for message in stored
                 ):
                     # The turn's answer, or its note, is already recorded.

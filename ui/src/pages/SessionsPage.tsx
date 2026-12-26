@@ -3,6 +3,7 @@ import { withFreshSessionRevision } from "../api/sessionRevision";
 import { HookOutcomes } from "../components/HookOutcomes";
 import { isProjectRuntimeUnavailable, readWhenProjectReady } from "../api/projectRuntime";
 import { useProjectRuntimeRecovery } from "../hooks/useProjectRuntime";
+import { waitingQueueItems } from "../components/QueuedMessages";
 import { useProjectHold } from "../hooks/useProjectHold";
 import { chatHoldFor, type ChatHold } from "../api/projectHold";
 import { modelCatalogSummary, modelOptionLabel } from "../api/modelCatalog";
@@ -1804,6 +1805,9 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
   const {state: authoritativeState, error: stateSyncError, refresh: refreshSessionState} = useSessionState(api ?? undefined, sessionId, coreState === "online" && !historyRequestPending);
   const pendingResponseActive = Boolean(pendingResponse && isPendingRequest(authoritativeState, pendingResponse.approval.id));
   const approvalRestorationRef = useRef<string | undefined>(undefined);
+  // Cyber access chosen for a chat that has no saved session yet. Project
+  // defaults never carry it, so saving a new harness must keep it here.
+  const newChatCyberAccessRef = useRef<{ projectId: string; harnessId: string; model: string; program: typeof harnessCyberAccessProgram }>(undefined);
   const [messages, setMessages] = useState<ConversationMessage[]>([]);
   const [showInheritedHistory, setShowInheritedHistory] = useState(false);
   const [sideChatBusy, setSideChatBusy] = useBusyInChat(sessionId);
@@ -2389,7 +2393,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     setSubagentLimit(next?.maxActiveSubagents ?? activeChatSession.subagentLimit);
     setSubagentReasoningEffort(next?.subagentReasoningEffort ?? activeChatSession.subagentReasoningEffort);
     setSelectedMcpIds(next?.mcpServerIds ?? activeChatSession.mcpServerIds);
-    setMcpContextMode(next?.mcpContextMode ?? "on_demand");
+    setMcpContextMode(next?.mcpContextMode ?? activeChatSession.mcpContextMode ?? "on_demand");
     setSelectedHookIds(next?.hookIds ?? activeChatSession.hookIds);
     if ((next?.backend ?? activeChatSession.backend) === "provider") {
       setReasoningEffort(next?.reasoningEffort ?? activeChatSession.reasoningEffort ?? "");
@@ -2493,6 +2497,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     setHarnessReasoningEffort(saved.harnessReasoningEffort ?? "");
     setHarnessServiceTier(saved.harnessServiceTier ?? "");
     setHarnessCyberAccessProgram("");
+    newChatCyberAccessRef.current = undefined;
     setHarnessMode(saved.harnessMode ?? "");
     setPlanningEnabled(false);
     setAllowSubagents(saved.allowSubagents);
@@ -2556,7 +2561,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
           ? 'button[aria-label="More workbench views"], .mobile-workbench-focus button[aria-label="Full screen"]'
           : 'button[aria-label="Full screen"]';
         [...document.querySelectorAll<HTMLButtonElement>(selector)]
-          .find((button) => button.getClientRects().length > 0)?.focus({ preventScroll: true });
+          .find((button) => button.getClientRects().length > 0 && getComputedStyle(button).visibility !== "hidden")?.focus({ preventScroll: true });
       });
     }
     workbenchFocusWasActive.current = workbenchFocused;
@@ -2875,10 +2880,15 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       ?? (profile?.defaultModel?.trim() || profile?.models[0]) ?? "");
   }, [activeChatSession?.backend, harnessId, harnessSessionId, harnessSessions, harnesses, runtimeKind, sessionId]);
   useEffect(() => {
+    // The choice belongs to one chat; an opened or created session owns its own.
+    if (sessionId) newChatCyberAccessRef.current = undefined;
+  }, [sessionId]);
+  useEffect(() => {
     if (selectedHarnessSession && !activeChatSession?.assistantConfig) setSelectedMcpIds(selectedHarnessSession.mcpServerIds);
   }, [selectedHarnessSession?.id]);
   useEffect(() => {
     if (runtimeKind !== "harness") return;
+    const newChatCyberAccess = newChatCyberAccessRef.current;
     const currentDefaults = assistantDefaultsRef.current;
     const saved = !sessionId && currentDefaults && engagement && currentDefaults.projectId === engagement.id
       && currentDefaults.value.backend === "harness"
@@ -2904,7 +2914,9 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
         ? activeChatSession.assistantConfig.harnessCyberAccessProgram === "automatic" ? "" : activeChatSession.assistantConfig.harnessCyberAccessProgram
         : undefined)
       ?? (selectedHarnessSession?.harnessProfileId === harnessId && selectedHarnessSession?.model === model
-        ? selectedHarnessSession.cyberAccessProgram : undefined) ?? "",
+        ? selectedHarnessSession.cyberAccessProgram : undefined)
+      ?? (!sessionId && newChatCyberAccess?.projectId === engagement?.id && newChatCyberAccess?.harnessId === harnessId
+        && newChatCyberAccess.model === model ? newChatCyberAccess.program : undefined) ?? "",
     );
   }, [
     model,
@@ -4047,7 +4059,9 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     if (!api || !engagement || !settingsChanges || !settingsProfileId || !settingsModel || assistantSettingsSaveRef.current) return;
     const targetSessionId = sessionId || requestedSessionId;
     const generation = sessionSelectionGenerationRef.current;
-    const isCurrent = () => activeEngagementIdRef.current === engagement.id && sessionSelectionGenerationRef.current === generation;
+    // Reloading the same conversation, as after another client's turn, keeps this save current.
+    const isCurrent = () => activeEngagementIdRef.current === engagement.id && (sessionSelectionGenerationRef.current === generation
+      || Boolean(targetSessionId) && activeSessionIdRef.current === targetSessionId);
     const {harnessSessionId: editedHarnessSession, ...patch} = settingsChanges;
     const draftBaseline = assistantSettingsDraft?.baseline;
     assistantSettingsSaveRef.current = true;
@@ -4067,7 +4081,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
         }, current.assistantConfig ?? {
           mcpServerIds: current.mcpServerIds,
           hookIds: current.hookIds,
-          mcpContextMode: "on_demand",
+          mcpContextMode: current.mcpContextMode ?? "on_demand",
         });
         delete patch.mcpServerIds;
         delete patch.excludedMcpServerIds;
@@ -4148,7 +4162,9 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
           setReasoningEffort(settingsReasoningEffort);
           setHarnessReasoningEffort(settingsHarnessEffort);
           setHarnessServiceTier(settingsHarnessSpeed);
-          setHarnessCyberAccessProgram(settingsCyberAccess === "automatic" ? "" : settingsCyberAccess);
+          const program = settingsCyberAccess === "automatic" ? "" : settingsCyberAccess;
+          newChatCyberAccessRef.current = { projectId: engagement.id, harnessId: settingsProfileId, model: settingsModel, program };
+          setHarnessCyberAccessProgram(program);
           setPlanningEnabled(settingsPlanning);
           setAllowAgentMessaging(settingsAgentMessaging);
           setAllowSubagents(settingsSubagents.enabled);
@@ -4441,7 +4457,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       setHarnessSessionId(summary.harnessSessionId ?? "");
       setModel(next?.backend === summary.backend ? next.model : summary.model ?? "");
       setSelectedMcpIds(next?.mcpServerIds ?? summary.mcpServerIds);
-      setMcpContextMode(next?.mcpContextMode ?? "on_demand");
+      setMcpContextMode(next?.mcpContextMode ?? summary.mcpContextMode ?? "on_demand");
       setSelectedHookIds(next?.hookIds ?? summary.hookIds);
       if (next) setHarnessMode(next.harnessMode ?? "");
       setPlanningEnabled(next?.planningEnabled ?? summary.planningEnabled === true);
@@ -4655,6 +4671,15 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
         const turnId = pendingTurn.harnessTurnId;
         const page = await api.getHarnessTurnEvents(turnId, 0, loadController.signal);
         if (!selectionIsCurrent()) return;
+        // The harness can ask for approval just before Core copies it to the chat turn.
+        // The follow stream starts after these events, so take the request from here.
+        const requestedApprovalId = approvalRecord ? undefined
+          : page.events.filter((event) => event.type === "approval_required" && event.approvalId).at(-1)?.approvalId;
+        const requestedApproval = requestedApprovalId
+          ? await api.getApproval(requestedApprovalId, loadController.signal) : undefined;
+        if (!selectionIsCurrent()) return;
+        const waitingApproval = approval ?? (requestedApproval?.status === "pending" ? requestedApproval : undefined);
+        const turnWaits = pendingTurn.status === "waiting_approval" || Boolean(waitingApproval);
         setActivityItems((current) => page.events.reduce(
           (restored, event) => isTimelineActivity(event)
             ? reduceHarnessActivity(restored, event, assistantId)
@@ -4670,13 +4695,13 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
           content: page.events.filter((event) => event.type === "message_delta").map((event) => event.delta ?? "").join(""),
           createdAt: new Date().toISOString(),
           citations: [],
-          state: pendingTurn.status === "waiting_approval" ? "waiting_approval" : "streaming",
+          state: turnWaits ? "waiting_approval" : "streaming",
           durable: false,
           harnessTurnId: turnId,
         }]);
         setHarnessProgress({
-          phase: decisionRecorded ? "decision_recorded" : pendingTurn.status === "waiting_approval" ? "waiting_approval" : "running",
-          detail: decisionRecorded ? "Decision recorded; waiting for the harness to continue." : pendingTurn.status === "waiting_approval" ? "Harness input or approval is required." : "Reconnected to the active harness turn.",
+          phase: decisionRecorded ? "decision_recorded" : turnWaits ? "waiting_approval" : "running",
+          detail: decisionRecorded ? "Decision recorded; waiting for the harness to continue." : turnWaits ? "Harness input or approval is required." : "Reconnected to the active harness turn.",
           sessionId: summary.harnessSessionId,
           turnId,
         });
@@ -4737,7 +4762,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
           },
           state => { if (selectionIsCurrent()) setChatReconnecting(state === "reconnecting"); },
         );
-        setPendingResponse(approval ? {
+        setPendingResponse(waitingApproval ? {
           turnId: pendingTurn.id,
           assistantId,
           userId: "",
@@ -4750,7 +4775,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
             model: summary.model,
             messages: [],
           },
-          approval: { ...approval },
+          approval: { ...waitingApproval },
         } : undefined);
         setToolCards([]);
       } else {
@@ -5264,7 +5289,12 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
 
   const pendingApprovalToRestore = pendingApprovalId(authoritativeState, authoritativeState?.turn_id ?? undefined);
   useEffect(() => {
-    if (!pendingApprovalToRestore) { approvalRestorationRef.current = undefined; return; }
+    if (!pendingApprovalToRestore) {
+      // Loading clears the snapshot for a moment. Only a snapshot without a
+      // request ends the restore; otherwise a failed read would load forever.
+      if (authoritativeState) approvalRestorationRef.current = undefined;
+      return;
+    }
     if (!sessionId || loadingHistory || approvalDecisionBusy
       || pendingResponse?.approval.id === pendingApprovalToRestore) return;
     // A provider stream this page follows delivers its own approval frame;
@@ -5438,7 +5468,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       setHarnessSessionId(summary.harnessSessionId ?? "");
       setModel(next?.backend === summary.backend ? next.model : summary.model ?? "");
       setSelectedMcpIds(next?.mcpServerIds ?? summary.mcpServerIds);
-      setMcpContextMode(next?.mcpContextMode ?? "on_demand");
+      setMcpContextMode(next?.mcpContextMode ?? summary.mcpContextMode ?? "on_demand");
       setSelectedHookIds(next?.hookIds ?? summary.hookIds);
       if (next) setHarnessMode(next.harnessMode ?? "");
       setPlanningEnabled(next?.planningEnabled ?? summary.planningEnabled === true);
@@ -7608,7 +7638,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
               {runtimeKind === "harness" && harnessActivityError && <div className="chat-recovery-notice" role="status"><span>Harness status could not be loaded. Saved messages remain available.</span><button className="button quiet" type="button" onClick={() => void reloadActiveConversation()}>Retry status</button></div>}
               {queuedFollowUps.length > 0 && <section className="chat-follow-up-queue"><strong>Old browser queue</strong><p>Import these messages into Core, paused for review. Uncertain sending entries need review.</p>{queuedFollowUps.map(item => <div key={item.id}><p>{item.text}</p><button type="button" onClick={() => void (async () => { if (await submit(undefined, item, {paused: true, key: `legacy-${item.id}`, uncertain: item.status !== "queued"})) { setQueuedFollowUps(current => current.filter(row => row.id !== item.id)); } })()}>Import paused</button><button type="button" onClick={() => setQueuedFollowUps(current => current.filter(row => row.id !== item.id))}>Discard</button></div>)}</section>}
               </div>
-              <form className="chat-composer" data-quiet-attention={composerBusy || pendingHarnessRequests > 0 || Boolean(chatError) || Boolean(harnessActivityError) || Boolean(stateSyncError) || Boolean(decisionNotice) || Boolean(pendingResponse) || queuedFollowUps.length > 0 || studioGoalOpen || assistantSettingsOpen || projectSnapshot === "floating" || !runtimeReady ? "true" : undefined} onSubmit={(event) => void submit(event)} onDragOver={(event) => { if ([...event.dataTransfer.items].some((item) => item.kind === "file" && item.type.startsWith("image/"))) event.preventDefault(); }} onDrop={dropComposerImages}>
+              <form className="chat-composer" data-quiet-attention={composerBusy || pendingHarnessRequests > 0 || Boolean(chatError) || Boolean(harnessActivityError) || Boolean(stateSyncError) || Boolean(decisionNotice) || Boolean(pendingResponse) || queuedFollowUps.length > 0 || waitingQueueItems(coreQueue.queue?.items).length > 0 || Boolean(coreQueue.error) || studioGoalOpen || assistantSettingsOpen || projectSnapshot === "floating" || !runtimeReady ? "true" : undefined} onSubmit={(event) => void submit(event)} onDragOver={(event) => { if ([...event.dataTransfer.items].some((item) => item.kind === "file" && item.type.startsWith("image/"))) event.preventDefault(); }} onDrop={dropComposerImages}>
               <QuietLensHorizontalContour className="chat-composer-lens" />
               <div className="chat-composer-context" role="region" aria-label="Composer context and activity" tabIndex={0}>
               {!shellOnly && goalEditor && <>{providerGoalLoading && <p className="provider-dialog-note" role="status">Loading goal…</p>}{providerGoalError && <div className="provider-dialog-note error" role="alert">{providerGoalError} <button className="button quiet" type="button" onClick={reloadGoal}>Retry goal</button></div>}{!goalLoading && !providerGoalError && <div id="chat-studio-goal-editor" className="chat-studio-goal-editor">{goalEditor}</div>}</>}
