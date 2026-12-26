@@ -694,16 +694,23 @@ async def test_a_schedule_follows_a_switch_applied_just_before_it_runs(
     assert (await ChatScheduleService(store).get("session")).model == "model-b"
 
 
-@pytest.mark.parametrize("paused", [False, True])
-async def test_a_waiting_follow_up_goes_before_a_scheduled_run(tmp_path, paused):
+@pytest.mark.parametrize("state", ["waiting", "paused", "behind review"])
+async def test_a_waiting_follow_up_goes_before_a_scheduled_run(tmp_path, state):
     store, chat = await _due_goal(tmp_path)
     await store.create(
         ChatQueue(
             id="chat-queue-session",
             engagement_id="project",
             session_id="session",
-            paused=paused,
-            items=[{"id": "follow-up", "status": "queued"}],
+            paused=state == "paused",
+            items=[
+                *(
+                    [{"id": "first", "status": "needs_review"}]
+                    if state == "behind review"
+                    else []
+                ),
+                {"id": "follow-up", "status": "queued"},
+            ],
         )
     )
 
@@ -711,8 +718,8 @@ async def test_a_waiting_follow_up_goes_before_a_scheduled_run(tmp_path, paused)
 
     latest = await ChatScheduleService(store).get("session")
     turns = await store.list_entities(ChatTurn, engagement_id="project")
-    if paused:
-        # Nothing sends a paused queue's messages; the schedule does not wait.
+    if state != "waiting":
+        # Nothing sends these messages by itself; the schedule does not wait.
         assert len(turns) == 1
     else:
         assert turns == [] and latest.last_status is None

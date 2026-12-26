@@ -312,6 +312,7 @@ async def _pause(
         goal.spent_limit_reason()
         or f"The goal's latest response ended {latest.status.value} and "
         "nothing is running for it. Review that response, then resume the goal.",
+        settling_turn_id=latest.id,
     )
     _count(runtime, "paused")
     return goal.id
@@ -324,6 +325,7 @@ async def idle_harness_goal_candidates(
 
     from .chat_goals import ChatGoalService
     from .chat import ChatHistoryConflict
+    from .chat_queue import follow_up_goes_first
 
     store = runtime.store
     goals = ChatGoalService(store)
@@ -356,10 +358,11 @@ async def idle_harness_goal_candidates(
                 NotFoundError
             ):  # diagnostic-expected: most chats have no follow-up queue
                 queue = None
-            if queue and any(
-                item["status"] in {"claiming", "sending"}
-                or (item["status"] == "queued" and not queue.paused)
-                for item in queue.items
+            if queue and (
+                follow_up_goes_first(queue)
+                or any(
+                    item["status"] in {"claiming", "sending"} for item in queue.items
+                )
             ):
                 _count(runtime, "skip.queued_follow_up")
                 continue

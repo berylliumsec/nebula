@@ -150,3 +150,32 @@ def test_a_line_beyond_the_limit_is_not_reported_as_searched(tmp_path, monkeypat
 
     assert result["matches"] == [] and result["incomplete"]
     assert "line 1 of huge.json" in result["reason"]
+
+
+def test_one_slow_line_does_not_end_a_regex_search(tmp_path):
+    (tmp_path / "app.js").write_text("a" * 200_000 + " = load_x\nkey = load_other()\n")
+    (tmp_path / "source.py").write_text("key = load_secret()\n")
+
+    result = WorkspaceOutputService(tmp_path, regex_seconds=0.05).search(
+        query=r"(\w+)\s*=\s*load_\w+\(", mode="regex"
+    )
+
+    assert [(item["path"], item["line"]) for item in result["matches"]] == [
+        ("app.js", 2),
+        ("source.py", 1),
+    ]
+    assert result["incomplete"]
+    assert (
+        "line 1 of app.js exceeded the regular-expression time limit"
+        in result["reason"]
+    )
+
+
+def test_a_secret_that_the_line_limit_divides_is_left_out(tmp_path, monkeypatch):
+    monkeypatch.setattr(tool_results, "MAX_SEARCH_LINE_BYTES", 1000)
+    (tmp_path / "huge.txt").write_text("a " * 494 + "sk-" + "Z" * 40 + "\n")
+
+    page = WorkspaceOutputService(tmp_path).read(path="huge.txt")
+
+    assert page["lines"][0]["line_truncated"]
+    assert "sk-" not in page["lines"][0]["text"]
