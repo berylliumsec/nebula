@@ -248,3 +248,45 @@ def parse_openvpn_profile(
         fingerprint=hashlib.sha256(admitted.encode()).hexdigest(),
         requires_credentials=auth_user_pass,
     )
+
+
+def helper_vpn_config(config: str) -> str:
+    """Name an admitted profile's transport where the egress helper looks for it.
+
+    The helper reads the transport from a ``proto`` line only, and rewrites
+    ``remote <host> <port> <proto>`` without its transport.
+    """
+
+    lines = config.splitlines()
+    options: list[tuple[int, list[str]]] = []
+    active_block: str | None = None
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if active_block is not None:
+            if stripped.lower() == active_block:
+                active_block = None
+        elif stripped.startswith("<") and stripped.endswith(">"):
+            active_block = f"</{stripped[1:].lower()}"
+        elif stripped and not stripped.startswith(("#", ";")):
+            options.append((index, stripped.split()))
+    remote = next(
+        (
+            (index, fields)
+            for index, fields in options
+            if fields[0].lstrip("-").lower() == "remote" and len(fields) == 4
+        ),
+        None,
+    )
+    if remote is None:
+        return config
+    position, fields = remote
+    replaced = {
+        index for index, option in options if option[0].lstrip("-").lower() == "proto"
+    }
+    output: list[str] = []
+    for index, line in enumerate(lines):
+        if index == position:
+            output.extend([f"proto {fields[3].lower()}", " ".join(fields[:3])])
+        elif index not in replaced:
+            output.append(line)
+    return "\n".join(output) + "\n"

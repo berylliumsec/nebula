@@ -1,6 +1,7 @@
 import pytest
 
-from nebula.v3.vpn import VpnProfileError, parse_openvpn_profile
+from nebula.v3 import egress_helper
+from nebula.v3.vpn import helper_vpn_config, VpnProfileError, parse_openvpn_profile
 
 
 BASE = """client
@@ -117,3 +118,43 @@ def test_remote_transport_argument_is_admitted_and_sets_the_protocol():
                 "remote vpn.example.com 1194", "remote vpn.example.com 443 tcp extra"
             )
         )
+
+
+@pytest.mark.parametrize(
+    "transport,proto,expected",
+    [
+        (" tcp", "", "tcp"),
+        (" tcp", "proto udp\n", "tcp"),
+        (" udp", "proto tcp\n", "udp"),
+        (" TCP4", "", "tcp"),
+        ("", "proto tcp\n", "tcp"),
+        ("", "", "udp"),
+    ],
+)
+def test_the_egress_helper_dials_the_transport_the_profile_shows(
+    monkeypatch, transport, proto, expected
+):
+    monkeypatch.setattr(
+        egress_helper.socket,
+        "getaddrinfo",
+        lambda *_args, **_kwargs: [(2, 1, 6, "", ("192.0.2.10", 443))],
+    )
+    parsed = parse_openvpn_profile(
+        BASE.replace("proto udp\n", proto).replace(
+            "remote vpn.example.com 1194", f"remote vpn.example.com 443{transport}"
+        )
+        + "auth-user-pass\n",
+        username="proto user",
+        password="remote a 1 tcp",
+    )
+    config = helper_vpn_config(parsed.config)
+    rewritten, _address, port, protocol = egress_helper._vpn_material(config)
+    assert (parsed.protocol, protocol, port) == (expected, expected, 443)
+    # OpenVPN itself reads the rewritten profile.
+    lines = rewritten.split("<auth-user-pass>")[0].splitlines()
+    assert "remote 192.0.2.10 443" in lines
+    named = [line for line in lines if line.startswith("proto ")]
+    assert [line.split()[1][:3] for line in named] == (
+        [expected] if transport or proto else []
+    )
+    assert "<auth-user-pass>\nproto user\nremote a 1 tcp\n" in rewritten

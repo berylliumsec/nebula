@@ -148,7 +148,9 @@ async def follow_up_ready(store, session_id: str) -> bool:
 
     try:
         queue = await store.get(ChatQueue, "chat-queue-" + session_id)
-    except NotFoundError:  # diagnostic-expected: a conversation without a queue has no follow-up
+    except (
+        NotFoundError
+    ):  # diagnostic-expected: a conversation without a queue has no follow-up
         return False
     if _ready_item(queue) is None:
         return False
@@ -172,7 +174,9 @@ async def _received_message_wakes(store, queue: ChatQueue) -> set[str]:
             message = await store.get(
                 ChatAgentMessage, key.removeprefix(MESSAGE_WAKE_KEY_PREFIX)
             )
-        except NotFoundError:  # diagnostic-expected: the wake carries the message itself
+        except (
+            NotFoundError
+        ):  # diagnostic-expected: the wake carries the message itself
             continue
         if message.status == ChatAgentMessageStatus.DELIVERED:
             received.add(item["id"])
@@ -187,7 +191,9 @@ async def follow_up_blocker(store, session: ChatSession) -> str | None:
         return held_detail(hold)
     try:
         queue = await store.get(ChatQueue, "chat-queue-" + session.id)
-    except NotFoundError:  # diagnostic-expected: a conversation without a queue has nothing paused
+    except (
+        NotFoundError
+    ):  # diagnostic-expected: a conversation without a queue has nothing paused
         return None
     if queue.paused:
         return "Its follow-up queue is paused until the operator resumes it"
@@ -330,6 +336,7 @@ MONITOR_WAKE_KEY_PREFIX = "butler-monitor-wake:"
 # The wakes among them that carry one peer message, whose id ends the key
 # (butler_monitors.MESSAGE_KEY_PREFIX).
 MESSAGE_WAKE_KEY_PREFIX = MONITOR_WAKE_KEY_PREFIX + "message:"
+
 
 class QueueWrite(BaseModel):
     expected_revision: int = Field(ge=0)
@@ -993,6 +1000,8 @@ class ChatQueueService:
                     else None,
                     harness_reasoning_effort=request.harness_reasoning_effort,
                     harness_service_tier=request.harness_service_tier,
+                    harness_cyber_access_program=request.harness_cyber_access_program,
+                    max_tool_calls=request.max_tool_calls,
                     provider_subagent=request.harness_provider_subagent(),
                     pending_provider_subagent=request.harness_pending_provider_subagent(),
                     allow_agent_messaging=request.allow_agent_messaging,

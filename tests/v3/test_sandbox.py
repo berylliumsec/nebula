@@ -4,6 +4,7 @@ from tests.v3.async_test_support import (
 )
 import sys
 import asyncio
+import os
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -1649,6 +1650,37 @@ async def test_egress_helper_is_removed_when_readiness_wait_is_cancelled(
     assert killed == [True]
     assert len(calls) == 2
     assert calls[1][0][-3:] == ["rm", "--force", "nebula-cancelled-egress-egress"]
+
+
+async def test_a_vpn_helper_gets_time_for_its_tunnel_and_the_right_transport(tmp_path):
+    received = tmp_path / "received.ovpn"
+    runtime = tmp_path / "runtime.sh"
+    runtime.write_text(
+        "#!/bin/sh\n"
+        '[ "$1" = run ] || exit 0\n'
+        f"cat > {received}\nsleep 1\necho READY\nexec sleep 30\n"
+    )
+    runtime.chmod(0o755)
+    controller = ContainerEgressController(
+        helper_image="example.invalid/helper@sha256:" + "b" * 64,
+        readiness_timeout_seconds=0.2,
+    )
+    lease = await controller.acquire(
+        runtime_argv=[str(runtime)],
+        runtime_environment={"PATH": os.environ["PATH"]},
+        request=_request(
+            tmp_path,
+            network=SandboxNetwork.SCOPED,
+            execution_kind=SandboxExecutionKind.NETWORK_TOOL,
+            egress_rules=[EgressRule(address="203.0.113.1", ports=[443])],
+        ),
+        container_name="nebula-synthetic-vpn",
+        seccomp_profile=None,
+        vpn_config="client\nproto udp\nremote vpn.example.test 443 tcp\n",
+    )
+    lease.process.kill()
+    await lease.close()
+    assert received.read_text() == ("client\nproto tcp\nremote vpn.example.test 443\n")
 
 
 async def test_run_stream_cancelled_while_feeding_stdin_removes_container_and_lease(

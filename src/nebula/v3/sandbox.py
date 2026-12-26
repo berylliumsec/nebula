@@ -36,6 +36,7 @@ from .domain import utc_now
 from .kali_tool_inventory import MANIFEST_SCHEMA, TOOL_NAME_PATTERN
 from .podman_memory import group_is_empty
 from .process_identity import _signal_if_same, process_birth
+from .vpn import helper_vpn_config
 
 if TYPE_CHECKING:
     from .memory_runtime import MemoryComputeController
@@ -719,9 +720,12 @@ class ContainerEgressController(EgressController):
         runtime_environment: dict[str, str],
         helper_name: str,
         label: str,
+        minimum_seconds: float = 0,
     ) -> None:
         assert process.stdout is not None
-        deadline = asyncio.get_running_loop().time() + self.readiness_timeout_seconds
+        deadline = asyncio.get_running_loop().time() + max(
+            self.readiness_timeout_seconds, minimum_seconds
+        )
         detail = bytearray()
         timed_out = False
         try:
@@ -968,7 +972,7 @@ class ContainerEgressController(EgressController):
         assert process.stdout is not None
         if vpn_config is not None:
             assert process.stdin is not None
-            process.stdin.write(vpn_config.encode("utf-8"))
+            process.stdin.write(helper_vpn_config(vpn_config).encode("utf-8"))
             await process.stdin.drain()
             process.stdin.close()
         await self._await_ready(
@@ -977,6 +981,8 @@ class ContainerEgressController(EgressController):
             runtime_environment=runtime_environment,
             helper_name=helper_name,
             label="egress helper",
+            # The helper reports ready only once its tunnel is up.
+            minimum_seconds=_EGRESS_ENABLE_SECONDS if vpn_config is not None else 0,
         )
         assert process.stdout is not None
         drain_task = create_diagnostic_task(
