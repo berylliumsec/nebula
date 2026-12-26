@@ -474,3 +474,8 @@
   overflow-wrap: anywhere;
 }
 .copyStatus { font-size: var(--type-secondary); }
+
+/* Phone: previous and next chat, in place of the ↑ and ↓ keys. */
+.stepper { display: inline-flex; align-items: center; margin-left: auto; }
+.stepper button { display: inline-grid; place-items: center; width: var(--touch-target); height: var(--touch-target); border: 0; border-radius: var(--radius-control); background: transparent; color: var(--text); cursor: pointer; }
+.stepper button:disabled { opacity: .4; cursor: default; }

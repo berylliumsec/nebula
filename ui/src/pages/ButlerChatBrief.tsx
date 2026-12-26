@@ -3,7 +3,7 @@ import type { ButlerStage } from "../butlerStage";
 import { ButlerStageLabel } from "../components/ButlerStageLabel";
 import { WorkStageLabel } from "../components/WorkStageLabel";
 import type { ChatWorkStage } from "../api/types";
-import { Archive, ArrowLeft, Check, ChevronDown, ChevronRight, Copy, ExternalLink, Eye, LayoutDashboard, MoreHorizontal, Trash2 } from "lucide-react";
+import { Archive, ArrowLeft, Check, ChevronDown, ChevronRight, ChevronUp, Copy, ExternalLink, Eye, LayoutDashboard, MoreHorizontal, Trash2 } from "lucide-react";
 import { GoalMonitoredBadge, GoalMonitorForm, type MonitorEvents } from "../components/ButlerMonitors";
 import { BlockReason } from "../components/BlockReason";
 import { ButlerMarkdown } from "../components/ButlerMarkdown";
@@ -83,7 +83,7 @@ function money(value: number | undefined): string | undefined {
  * steps, and one line per turn. Core owns all of it; the brief polls while
  * visible. The full transcript stays one click away.
  */
-export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, onMonitor, onOpenMonitorThread, asking = false, onOpenChat, onOpenSnapshot, onOpenTurn, onOpenFile, onDecide, deciding, note, onStop, onRemove, removing, proposalActions, position, butlerCase, workStage }: {
+export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, onMonitor, onOpenMonitorThread, asking = false, onOpenChat, onOpenSnapshot, onOpenTurn, onOpenFile, onDecide, deciding, note, onStop, onRemove, removing, proposalActions, position, onStep, canStep, butlerCase, workStage }: {
   api: ApiClient;
   sessionId: string;
   /** The running turn, from the board, for Stop. */
@@ -117,6 +117,9 @@ export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, onMonit
   proposalActions?: ReactNode;
   /** "2 of 5" among the board's cards, for ↑/↓. */
   position?: string;
+  /** Phones have no ↑↓ keys: move to the previous (-1) or next (1) chat on the board. */
+  onStep?: (step: -1 | 1) => void;
+  canStep?: { previous: boolean; next: boolean };
 }) {
   const [brief, setBrief] = useState<ButlerBrief>();
   const [error, setError] = useState("");
@@ -210,7 +213,11 @@ export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, onMonit
 
   const back = <div className={styles.crumbs}>
     <button type="button" className={styles.back} aria-label="Back to board" onClick={onBack}><ArrowLeft size={15} aria-hidden="true" /> Board</button>
-    {position && <span className={styles.muted} title="Use ↑ and ↓ to move between chats">{position} · ↑↓</span>}
+    {position && (onStep ? <span className={styles.stepper}>
+      <span className={styles.muted}>{position}</span>
+      <button type="button" aria-label="Previous chat" title="Previous chat" disabled={!canStep?.previous} onClick={() => onStep(-1)}><ChevronUp size={18} aria-hidden="true" /></button>
+      <button type="button" aria-label="Next chat" title="Next chat" disabled={!canStep?.next} onClick={() => onStep(1)}><ChevronDown size={18} aria-hidden="true" /></button>
+    </span> : <span className={styles.muted} title="Use ↑ and ↓ to move between chats">{position} · ↑↓</span>)}
   </div>;
 
   if (!brief) return <section className={styles.brief} aria-label="Chat brief">

@@ -1,6 +1,6 @@
 import { Fragment, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
-import { ArrowDown, ArrowLeft, ArrowUp, Cpu, Check, ChevronDown, ChevronUp, Columns3, Eye, Square, ChevronRight, ExternalLink, Archive, Trash2, ListTodo, LockKeyhole, MoreHorizontal, PanelLeft, PanelRight, Pause, Pencil, Play, Plus, GitBranch, Search, SlidersHorizontal, Workflow, Send, X } from "lucide-react";
+import { ArrowDown, ArrowLeft, ArrowUp, Cpu, Check, ChevronDown, ChevronUp, Columns3, Eye, Square, ChevronRight, ExternalLink, Archive, Trash2, ListChecks, ListTodo, LockKeyhole, MessageSquare, MoreHorizontal, NotebookPen, PanelLeft, PanelRight, Pause, Pencil, Play, Plus, GitBranch, Search, SlidersHorizontal, Workflow, Send, X } from "lucide-react";
 import { ButlerMonitorsBar, isMonitorWake, MonitorWakeCard, requestKey as monitorRequestKey, type MonitorEvents } from "../components/ButlerMonitors";
 import { ApiError, type ApiClient } from "../api/client";
 import { butlerCaseStage } from "../butlerStage";
@@ -23,7 +23,8 @@ import { listButlerCheckInsIfChanged, type ButlerCheckIn } from "../api/butlerCh
 import { ShellPushSettings } from "../components/ShellPushNotifications";
 import { isNebulaShell, useCompactLayout } from "../hooks/useCompactLayout";
 import { useProjectViewLease } from "../hooks/useProjectViewLease";
-import { readStorage, writeStorage } from "../state/browserStorage";
+import { usePhoneKeyboard } from "../hooks/usePhoneKeyboard";
+import { readStorage, removeStorage, writeStorage } from "../state/browserStorage";
 import { useWorkspace } from "../state/WorkspaceContext";
 import { askAboutTarget, askTrayProjects, askTraySummary, butlerQuestionAboutGoals, butlerThreadRequest, parseButlerExcerpts, parseButlerQuestion, readAskTray, withButlerExcerpts, butlerSideChatTabs, butlerRailOrder, writeAskTray, butlerThreadReservation, butlerThreadRuntime, butlerThreadTitle, butlerTitleSeed, filterBoardItems, projectPickerGroups } from "./butlerThreads";
 import { ButlerCombinedAnswer, ButlerQuestionGoals } from "./ButlerCombinedAnswer";
@@ -74,6 +75,16 @@ type LiveTurn = { prompt: string; text: string; batchQuestion?: string; browserA
 const GROUPING_KEY = "nebula.butler-mode.grouping";
 // Which board sections are open on this device ("<project or all>:<section>").
 const SECTIONS_KEY = "nebula.butler-mode.sections";
+// A phone's unsent question: iOS may close the app or reload its page at any time in the background.
+const PHONE_DRAFT_KEY = "nebula.butler-mode.phone-draft";
+// Threads a phone lists before it offers a search box.
+const THREAD_SEARCH_FROM = 8;
+type StateFilter = "waiting" | "working" | "failed";
+const STATE_FILTER_TEXT: Record<StateFilter, { some: string; none: string }> = {
+  waiting: { some: "that need you", none: "No goal chats need you right now." },
+  working: { some: "that are working", none: "No goal chats are working right now." },
+  failed: { some: "that failed", none: "No goal chats have failed." },
+};
 const STAGE_FILTER_KEY = "nebula.butler-mode.stage-filter";
 // Which desktop side columns the operator hid, leaving the Butler thread on its own.
 const HIDDEN_PANELS_KEY = "nebula.butler-mode.hidden-panels";
@@ -170,6 +181,14 @@ export function ButlerModePage() {
   // The iPhone app has no full Nebula behind Butler mode: nothing to exit to, and chats open as popups.
   const nativeShell = isNebulaShell();
   const compact = useCompactLayout();
+  const keyboard = usePhoneKeyboard(compact);
+  const [composerFocused, setComposerFocused] = useState(false);
+  // Phone only: the status counts filter the board, and secondary controls fold away.
+  const [phoneStateFilter, setPhoneStateFilter] = useState<StateFilter>();
+  const stateFilter = compact ? phoneStateFilter : undefined;
+  const [boardToolsOpen, setBoardToolsOpen] = useState(false);
+  const [selectionMore, setSelectionMore] = useState(false);
+  const [threadSearch, setThreadSearch] = useState("");
   const columns = useButlerColumns(!compact, styles.columnHandle);
   const [hidden, setHiddenState] = useState<HiddenPanels>(() => parseHiddenPanels(readStorage(HIDDEN_PANELS_KEY)));
   const setHidden = useCallback((update: (prior: HiddenPanels) => HiddenPanels) => setHiddenState((prior) => {
@@ -247,6 +266,7 @@ export function ButlerModePage() {
   // Board selections live in this view. Idle Select all remembers what it ticked per group.
   const [selected, setSelected] = useState<Map<string, ButlerBoardItem>>(new Map());
   const [selectedAll, setSelectedAll] = useState<Record<string, string[]>>({});
+  useEffect(() => { if (!selected.size) setSelectionMore(false); }, [selected.size]);
   const [selecting, setSelecting] = useState<string>();
   const [selectingActive, setSelectingActive] = useState(false);
   const [activeSelectionNote, setActiveSelectionNote] = useState<{ text: string; failed: boolean }>();
@@ -281,7 +301,11 @@ export function ButlerModePage() {
   const [live, setLive] = useState<Record<string, LiveTurn>>({});
   // Goal chats Butler proposed or started in a thread on this device; the board keeps them durably.
   const [threadProposals, setThreadProposals] = useState<Record<string, GoalChatProposal[]>>({});
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft] = useState(() => compact ? readStorage(PHONE_DRAFT_KEY) ?? "" : "");
+  useEffect(() => {
+    if (!compact) return;
+    if (draft) writeStorage(PHONE_DRAFT_KEY, draft); else removeStorage(PHONE_DRAFT_KEY);
+  }, [compact, draft]);
   const [messageEdit, setMessageEdit] = useState<ThreadMessageEdit>();
   const messageReads = useRef(new Map<string, object>());
   const editTrigger = useRef<HTMLButtonElement>(null);
@@ -566,10 +590,10 @@ export function ButlerModePage() {
   });
 
   // The search filters loaded cards as the operator types; Core's search (debounced) then fills in the rest.
-  const searchedItems = useMemo(() => filterBoardItems(board?.items ?? [], search), [board, search]);
-  const searchedCompleted = useMemo(() => Object.fromEntries(Object.entries(completed).map(([key, page]) => [key, filterBoardItems(page.items, search)])), [completed, search]);
+  const searchedItems = useMemo(() => filterBoardItems(board?.items ?? [], search).filter((item) => !stateFilter || item.state === stateFilter), [board, search, stateFilter]);
+  const searchedCompleted = useMemo(() => stateFilter ? {} : Object.fromEntries(Object.entries(completed).map(([key, page]) => [key, filterBoardItems(page.items, search)])), [completed, search, stateFilter]);
   // Core's counts hold once its search caught up with the box; until then the matched cards count.
-  const coreCounts = search.trim() === query.trim();
+  const coreCounts = !stateFilter && search.trim() === query.trim();
   const groups = useMemo(() => groupButlerBoard(searchedItems, grouping, { projects: coreCounts ? board?.projects : [], completed: searchedCompleted, coreCounts }), [searchedItems, grouping, board, searchedCompleted, coreCounts]);
   const searching = search.trim().length > 0;
   const matchedChats = groups.reduce((sum, group) => sum + group.total, 0);
@@ -1653,6 +1677,8 @@ export function ButlerModePage() {
     // Backspace in an empty box takes the last goal out of the question.
     if (event.key === "Backspace" && !draft && about.length && event.currentTarget.selectionStart === 0) { event.preventDefault(); removeFromTray(about[about.length - 1].sessionId); return; }
     if (isSendNowShortcut(event)) { event.preventDefault(); void send(undefined, replyQueues); return; }
+    // A touch keyboard has no Shift+Enter: Return adds a line there and the send button sends.
+    if (compact && window.matchMedia?.("(pointer: coarse)")?.matches) return;
     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send(); }
   };
 
@@ -1756,6 +1782,7 @@ export function ButlerModePage() {
 
   const coordinationView = (projectKey: string) => coordinationGroups
     .filter((group) => projectKey === ALL_PROJECTS || group.project_id === projectKey)
+    .filter((group) => !stateFilter || searchedItems.some((item) => group.session_ids.includes(item.sessionId)))
     .map((group) => {
       const hasAttention = searchedItems.some((item) => group.session_ids.includes(item.sessionId) && item.state === "waiting");
       const open = hasAttention || !collapsedCoordination.has(group.id);
@@ -1784,7 +1811,7 @@ export function ButlerModePage() {
     });
   // One section of a project (or of every project, grouped by status): Completed starts collapsed.
   const sectionView = (group: ButlerBoardGroup, entry: ButlerBoardSectionGroup) => {
-    const open = boardSectionOpen(sectionOpen, group.key, entry.section);
+    const open = Boolean(stateFilter) || boardSectionOpen(sectionOpen, group.key, entry.section);
     const ordinaryItems = entry.items.filter((item) => !coordinated.has(item.sessionId));
     const count = ordinarySectionCount(group.key, entry);
     const page = entry.section === "completed" ? completed[group.key] : undefined;
@@ -1792,7 +1819,7 @@ export function ButlerModePage() {
     const hold = entry.section === "held" ? entry.items.find((item) => item.hold)?.hold : undefined;
     return <div key={entry.section} className={styles.boardSection} data-section={entry.section}>
       <div className={styles.sectionBar}>
-        <button type="button" className={styles.sectionHead} aria-expanded={open} onClick={() => toggleSection(group.key, entry.section)}>
+        <button type="button" className={styles.sectionHead} aria-expanded={open} disabled={Boolean(stateFilter)} onClick={() => toggleSection(group.key, entry.section)}>
           {open ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
           <i className={styles.sectionDot} data-section={entry.section} aria-hidden="true" />
           <span className={styles.sectionLabel}>{VIEW_SECTION_LABEL[entry.section]}</span>
@@ -1803,7 +1830,8 @@ export function ButlerModePage() {
         {entry.section === "held" && open && <button type="button" className={styles.secondary} disabled={holdBusy} onClick={() => releaseItems(entry.items)}>
           <Play size={13} aria-hidden="true" /> Release all
         </button>}
-        {entry.section === "idle" && open && entry.count > 0 && <label className={styles.selectAll}>
+        {/* Select all reads every idle goal from Core, so it is not offered beside a filtered few. */}
+        {entry.section === "idle" && open && entry.count > 0 && !stateFilter && <label className={styles.selectAll}>
           <input type="checkbox" checked={allSelectedIn(group.key)} disabled={selecting !== undefined || selectingActive || Boolean(resumeRun)} onChange={() => void toggleSelectAll(group.key)} aria-label={group.label ? `Select all paused or blocked goals in ${group.label}` : "Select all paused or blocked goals"} />
           {selecting === group.key ? "Selecting…" : "Select all"}
         </label>}
@@ -1823,8 +1851,16 @@ export function ButlerModePage() {
       </>}
     </div>;
   };
+  const boardSearch = <label className={styles.boardSearch}>
+        <Search size={15} aria-hidden="true" />
+        <input type="search" value={search} onChange={(event) => setSearch(event.target.value)} onKeyDown={(event) => { if (event.key === "Escape" && search) { event.preventDefault(); setSearch(""); } }} placeholder="Search projects and chats" aria-label="Search projects and chats" />
+        {searching && <button type="button" className={styles.clearSearch} aria-label="Clear search" title="Clear search" onClick={() => setSearch("")}><X size={14} aria-hidden="true" /></button>}
+      </label>;
   const boardView = <section className={styles.board} aria-label="Status board">
     <div className={styles.boardToolbar}>
+      {compact && boardSearch}
+      {compact && <button type="button" className={`${styles.iconButton} ${styles.boardTools}`} data-active={filteringStages ? "true" : undefined} aria-label="Board tools" title="Group, filter by stage, hold or resume" aria-expanded={boardToolsOpen} onClick={() => setBoardToolsOpen((open) => !open)}><SlidersHorizontal size={16} aria-hidden="true" /></button>}
+      {(!compact || boardToolsOpen) && <>
       <div className={styles.organize}>
         <button type="button" className={styles.select} aria-haspopup="dialog" aria-expanded={organizeOpen} onClick={() => setOrganizeOpen((open) => !open)}>
           <SlidersHorizontal size={14} aria-hidden="true" /> Group: {grouping === "project" ? "Project" : "Status"} <ChevronDown size={13} aria-hidden="true" />
@@ -1852,11 +1888,9 @@ export function ButlerModePage() {
         </div>}
       </div>
       {filteringStages && <button type="button" className={styles.iconButton} aria-label="Clear stage filter" title="Clear stage filter" onClick={() => setStageFilter(NO_STAGE_FILTER)}><X size={14} aria-hidden="true" /></button>}
-      <label className={styles.boardSearch}>
-        <Search size={15} aria-hidden="true" />
-        <input type="search" value={search} onChange={(event) => setSearch(event.target.value)} onKeyDown={(event) => { if (event.key === "Escape" && search) { event.preventDefault(); setSearch(""); } }} placeholder="Search projects and chats" aria-label="Search projects and chats" />
-        {searching && <button type="button" className={styles.clearSearch} aria-label="Clear search" title="Clear search" onClick={() => setSearch("")}><X size={14} aria-hidden="true" /></button>}
-      </label>
+      {!compact && boardSearch}
+      {/* These act on the whole board, never on a filtered few. */}
+      {!stateFilter && <>
       {((board?.counts.active ?? 0) > 0 || selectingActive) && <button type="button" className={styles.secondary}
         disabled={selectionBusy || selecting !== undefined} aria-busy={selectingActive}
         onClick={() => void selectAllActive()}>
@@ -1868,6 +1902,8 @@ export function ButlerModePage() {
       {(board?.counts.idle ?? 0) > 0 && <button type="button" className={styles.secondary} disabled={selecting !== undefined || selectingActive || Boolean(resumeRun)} onClick={() => void resumeAllIdle()}>
         <Play size={13} aria-hidden="true" /> {selecting === ALL_PROJECTS ? "Reading idle goals…" : filteringStages ? `Resume idle in ${stageFilterSummary(stageFilter)}` : "Resume all idle"}
       </button>}
+      </>}
+      </>}
       {board?.truncated && <span className={styles.muted}>Showing the first {board.items.length} goal chats; search to narrow.</span>}
     </div>
     {activeSelectionNote && <p className={styles.resumeStatus} data-failed={activeSelectionNote.failed || undefined} role={activeSelectionNote.failed ? "alert" : "status"}>{activeSelectionNote.text}</p>}
@@ -1889,16 +1925,17 @@ export function ButlerModePage() {
     {coordinationError && <p className={styles.error} role="alert">{coordinationError} Select Coordinate or Manage again to retry.</p>}
     {boardError && <div className={styles.error} role="alert">{boardError} The board retries on its own.</div>}
     {!board && !boardError && <p className={styles.muted}>Reading every project's goal chats…</p>}
+    {board && stateFilter && groups.length > 0 && <p className={styles.searchCount} role="status">Showing {searchedItems.length.toLocaleString()} {searchedItems.length === 1 ? "goal chat" : "goal chats"} {STATE_FILTER_TEXT[stateFilter].some}{!searching && (states?.[stateFilter] ?? 0) > searchedItems.length ? ` of ${states![stateFilter].toLocaleString()}; search to find the rest` : ""}. <button type="button" className={styles.link} onClick={() => setPhoneStateFilter(undefined)}>Show all</button></p>}
     {board && filteringStages && <p className={styles.searchCount} role="status">Showing stage {stageFilterSummary(stageFilter)} · {stageTotal.toLocaleString()} {stageTotal === 1 ? "goal chat" : "goal chats"}. Hold and Resume act only on these. <button type="button" className={styles.link} onClick={() => setStageFilter(NO_STAGE_FILTER)}>Show all stages</button></p>}
-    {board && groups.length === 0 && <p className={styles.empty}>{searching ? `No goal chats match “${search.trim()}”${filteringStages ? ` in stage ${stageFilterSummary(stageFilter)}` : ""}.` : filteringStages ? `No goal chats in stage ${stageFilterSummary(stageFilter)}.` : "No goal chats yet."}</p>}
+    {board && groups.length === 0 && <p className={styles.empty}>{stateFilter && !searching ? <>{STATE_FILTER_TEXT[stateFilter].none} <button type="button" className={styles.link} onClick={() => setPhoneStateFilter(undefined)}>Show all</button></> : searching ? `No goal chats match “${search.trim()}”${filteringStages ? ` in stage ${stageFilterSummary(stageFilter)}` : ""}.` : filteringStages ? `No goal chats in stage ${stageFilterSummary(stageFilter)}.` : "No goal chats yet."}</p>}
     {groups.map((group) => {
       const sections = group.sections.filter((entry) => entry.count > 0 || entry.items.length > 0);
       const ordinarySections = sections.filter((entry) => ordinarySectionCount(group.key, entry) > 0
         || entry.items.some((item) => !coordinated.has(item.sessionId)));
       if (group.label === undefined) return <div key={group.key} className={styles.group}>{coordinationView(group.key)}{ordinarySections.map((entry) => sectionView(group, entry))}</div>;
-      const open = !collapsed.has(group.key);
+      const open = Boolean(stateFilter) || !collapsed.has(group.key);
       return <div key={group.key} className={styles.group} data-project={group.key}>
-        <button type="button" className={styles.groupHead} aria-expanded={open} onClick={() => toggleGroup(group.key)}>
+        <button type="button" className={styles.groupHead} aria-expanded={open} disabled={Boolean(stateFilter)} onClick={() => toggleGroup(group.key)}>
           {open ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
           <span className={styles.groupLabel}>{group.label}</span>
           <span className={styles.muted}>{group.total.toLocaleString()} {group.total === 1 ? "goal" : "goals"}</span>
@@ -1915,9 +1952,11 @@ export function ButlerModePage() {
       {canCoordinate && <button type="button" className={styles.primary} disabled={selectionBusy} onClick={() => void changeCoordination()}>
         {coordinationBusy ? "Saving…" : "Coordinate"}
       </button>}
-      <button type="button" className={styles.link} disabled={selectionBusy} onClick={clearSelected}>Clear</button>
-      <button type="button" className={styles.secondary} disabled={selectionBusy} onClick={askAboutSelected}>
-        Ask Butler
+      {compact
+        ? <button type="button" className={styles.iconButton} disabled={selectionBusy} aria-label="Clear" title="Clear" onClick={clearSelected}><X size={16} aria-hidden="true" /></button>
+        : <button type="button" className={styles.link} disabled={selectionBusy} onClick={clearSelected}>Clear</button>}
+      <button type="button" className={styles.secondary} disabled={selectionBusy} aria-label="Ask Butler" onClick={askAboutSelected}>
+        {compact ? "Ask" : "Ask Butler"}
       </button>
       {selectedResumable.length > 0 && <button type="button" className={selectedHoldable.length > selectedResumable.length ? styles.secondary : styles.primary} disabled={selectionBusy} onClick={() => void runResume(selectedResumable)}>
         <Play size={13} aria-hidden="true" /> {resumeRun ? `Resuming ${resumeRun.done} of ${resumeRun.total}…` : `Resume ${selectedResumable.length.toLocaleString()}`}
@@ -1928,6 +1967,8 @@ export function ButlerModePage() {
       {selectedHeld.length > 0 && <button type="button" className={selectedHeld.length === selectedItems.length ? styles.primary : styles.secondary} disabled={selectionBusy} onClick={() => releaseItems(selectedHeld)}>
         <Play size={13} aria-hidden="true" /> {`Release ${selectedHeld.length.toLocaleString()}`}
       </button>}
+      {compact && <button type="button" className={styles.iconButton} aria-label="More actions" title="Priority, runtime, archive, delete" aria-expanded={selectionMore} onClick={() => { setSelectionMore((open) => !open); setRuntimeOpen(false); }}><MoreHorizontal size={18} aria-hidden="true" /></button>}
+      {(!compact || selectionMore) && <>
       <button type="button" className={styles.secondary} disabled={selectionBusy} aria-pressed={selectedNormal.length === 0} title="High-priority goals are taken first, and Butler's check-ins cover only them" onClick={() => void setPriorityMany(selectedNormal.length ? selectedNormal : selectedItems, selectedNormal.length > 0)}>
         <ChevronUp size={13} aria-hidden="true" /> {priorityBusy ? "Saving…" : selectedNormal.length ? `High priority ${selectedNormal.length.toLocaleString()}` : `Clear priority ${selectedItems.length.toLocaleString()}`}
       </button>
@@ -1944,6 +1985,7 @@ export function ButlerModePage() {
       <button type="button" className={styles.secondary} disabled={selectionBusy} onClick={() => void removeChats(selectedItems, "delete")}>
         <Trash2 size={13} aria-hidden="true" /> {removeRun?.removal === "delete" ? `Deleting ${removeRun.done} of ${removeRun.total}…` : `Delete ${selectedItems.length.toLocaleString()}`}
       </button>
+      </>}
     </div>}
     {!selected.size && heldUndo && <div className={styles.selectionBar} role="status" aria-label="Held chats">
       <span className={styles.selectionCount}>Held {heldUndo.count.toLocaleString()} {heldUndo.count === 1 ? "chat" : "chats"}</span>
@@ -1956,6 +1998,8 @@ export function ButlerModePage() {
   // rest stay one keystroke away in the picker instead of a thousand rows.
   const projectGroups = useMemo(() => projectPickerGroups(visibleProjects, board?.items ?? []), [visibleProjects, board]);
 
+  const threadQuery = compact && threads.length > THREAD_SEARCH_FROM ? threadSearch.trim().toLowerCase() : "";
+  const railThreads = butlerRailOrder(threads).filter(({ thread }) => !threadQuery || `${thread.title} ${thread.project.name}`.toLowerCase().includes(threadQuery));
   const threadsRail = <nav className={styles.rail} aria-label="Butler threads">
     <div className={styles.railHead}><h2>Projects</h2><span className={styles.muted}>one ongoing thread each</span></div>
     <ButlerProjectPicker groups={projectGroups} value={projectThreadId} onSelect={openProjectThread} />
@@ -1966,7 +2010,13 @@ export function ButlerModePage() {
     </div>
     {threadsError && <div className={styles.error} role="alert">{threadsError}</div>}
     {threads.length === 0 && !threadsError && <p className={styles.empty}>Ask Butler something below. Each question runs as its own thread, so you can ask the next one right away.</p>}
-    {threads.length > 0 && <label className={styles.threadSelectAll}>
+    {compact && threads.length > THREAD_SEARCH_FROM && <label className={`${styles.boardSearch} ${styles.threadSearch}`}>
+      <Search size={15} aria-hidden="true" />
+      <input type="search" value={threadSearch} onChange={(event) => setThreadSearch(event.target.value)} placeholder="Search threads" aria-label="Search threads" />
+      {threadSearch && <button type="button" className={styles.clearSearch} aria-label="Clear thread search" title="Clear" onClick={() => setThreadSearch("")}><X size={14} aria-hidden="true" /></button>}
+    </label>}
+    {/* Select all reaches every thread, so it steps aside while a search hides some. */}
+    {threads.length > 0 && !threadQuery && <label className={styles.threadSelectAll}>
       <input type="checkbox" checked={allThreadsPicked} disabled={pickableThreads.length === 0 || Boolean(bulkBusy)}
         ref={(input) => { if (input) input.indeterminate = pickedThreads.length > 0 && !allThreadsPicked; }}
         onChange={() => { setThreadPicks(allThreadsPicked ? new Set() : new Set(pickableThreads.map((thread) => thread.sessionId))); setBulkConfirm(false); setBulkNote(undefined); }}
@@ -1989,7 +2039,8 @@ export function ButlerModePage() {
       </div>}
     </div>}
     {bulkNote && <p className={bulkNote.failed ? styles.error : styles.muted} role={bulkNote.failed ? "alert" : "status"}>{bulkNote.text}</p>}
-    <ul className={styles.threadList}>{butlerRailOrder(threads).map(({ thread, side }) => {
+    {threadQuery && !railThreads.length && <p className={styles.empty}>No threads match “{threadSearch.trim()}”.</p>}
+    <ul className={styles.threadList}>{railThreads.map(({ thread, side }) => {
       const state = live[thread.sessionId] && !live[thread.sessionId].error ? "working" : threadRailState(thread.state, thread.answered);
       const running = threadRunning(thread);
       return <li key={thread.sessionId} className={styles.threadRow} data-side={side ? "true" : undefined} data-picked={threadPicks.has(thread.sessionId) && !running ? "true" : undefined}>
@@ -2087,7 +2138,9 @@ export function ButlerModePage() {
   });
   const railToggle = compact ? null : <button type="button" className={styles.iconButton} aria-label={railHidden ? "Show threads list" : "Hide threads list"} title={railHidden ? "Show threads list" : "Hide threads list"} aria-pressed={railHidden} onClick={() => setHidden((prior) => ({ ...prior, rail: !prior.rail }))}><PanelLeft size={16} aria-hidden="true" /></button>;
   const boardToggle = compact ? null : <button type="button" className={`${styles.iconButton} ${styles.panelToggleEnd}`} aria-label={boardHidden ? "Show board" : "Hide board"} title={boardHidden ? "Show board" : "Hide board"} aria-pressed={boardHidden} onClick={() => setHidden((prior) => ({ ...prior, board: !prior.board }))}><PanelRight size={16} aria-hidden="true" /></button>;
-  const conversation = <section className={styles.conversation} aria-label={openThreadSummary ? `Thread: ${openThreadSummary.title}` : "New Butler thread"}>
+  // A phone lists the threads at full height above the composer, and steps the list aside while a question is typed.
+  const listingThreads = compact && !openThreadId && !about.length && !pendingSend && !(draft && composerFocused);
+  const conversation = <section className={styles.conversation} data-list={listingThreads ? "true" : undefined} aria-label={openThreadSummary ? `Thread: ${openThreadSummary.title}` : "New Butler thread"}>
     <div className={styles.threadBar}>
       {compact && <button type="button" className={styles.iconButton} aria-label="Back to threads" title="Back to threads" onClick={() => openThread(undefined)}><ArrowLeft size={16} aria-hidden="true" /></button>}
       {railToggle}
@@ -2111,7 +2164,7 @@ export function ButlerModePage() {
           <button type="button" className={styles.iconButton} disabled={!api || sideStarting || !canBranch} aria-busy={sideStarting} aria-label="Start a side chat" title={canBranch ? "Side chat: branch this thread from Butler's latest reply" : "A side chat branches from a Butler reply; wait for Butler's first answer"} onClick={() => void startSideChat(openThreadSummary)}><GitBranch size={16} aria-hidden="true" /></button>
           {rename?.sessionId !== openThreadSummary.sessionId && <button type="button" className={styles.iconButton} disabled={Boolean(busy)} aria-label="Rename thread" title="Rename thread" onClick={() => setRename({ sessionId: openThreadSummary.sessionId, draft: openThreadSummary.title })}><Pencil size={16} aria-hidden="true" /></button>}
           <button type="button" className={styles.iconButton} disabled={running || sideRunning || Boolean(busy)} aria-label="Archive" aria-busy={busy === "archive"} title={why ?? "Archive thread"} onClick={() => void removeThread(openThreadSummary.sessionId, "archive")}><Archive size={16} aria-hidden="true" /></button>
-          <button type="button" className={`${styles.iconButton} ${styles.threadDelete}`} disabled={running || sideRunning || Boolean(busy)} aria-label="Delete" title={why ?? "Delete this thread and its messages"} aria-expanded={confirmDelete === openThreadSummary.sessionId} onClick={() => setConfirmDelete(openThreadSummary.sessionId)}><Trash2 size={16} aria-hidden="true" /></button>
+          <button type="button" className={`${compact ? styles.iconButton : styles.threadAction} ${styles.threadDelete}`} disabled={running || sideRunning || Boolean(busy)} title={why ?? "Delete this thread and its messages"} aria-expanded={confirmDelete === openThreadSummary.sessionId} aria-label="Delete" onClick={() => setConfirmDelete(openThreadSummary.sessionId)}>{compact ? <Trash2 size={16} aria-hidden="true" /> : "Delete"}</button>
         </span>;
       })()}
       {boardToggle}
@@ -2239,7 +2292,7 @@ export function ButlerModePage() {
       {openThreadId && <ButlerMonitorsBar api={api ?? undefined} sessionId={openThreadId} creating={creatingMonitor} onCreatingChange={setCreatingMonitor} />}
       {composerError && <div className={styles.error} role="alert">{composerError}</div>}
       <div className={styles.inputRow}>
-        <textarea ref={composerRef} rows={2} value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={onComposerKey} aria-label="Message Butler" placeholder={replyQueues ? queuedDraftPlaceholder("reply") : about.length > 1 ? "Ask Butler about these goals" : target === "reply" && openThreadSummary ? "Reply in this thread" : "Ask Butler anything — each question runs as its own thread"} />
+        <textarea ref={composerRef} rows={2} value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={onComposerKey} onFocus={() => setComposerFocused(true)} onBlur={() => setComposerFocused(false)} aria-label="Message Butler" placeholder={replyQueues ? queuedDraftPlaceholder("reply") : about.length > 1 ? "Ask Butler about these goals" : target === "reply" && openThreadSummary ? "Reply in this thread" : compact ? "Ask Butler anything" : "Ask Butler anything — each question runs as its own thread"} />
         {replyQueues && hasMessage && <button type="button" className={styles.sendNow} aria-label="Send now" aria-keyshortcuts={sendNowShortcutLabel() === "⌘↵" ? "Meta+Enter" : "Control+Enter"} title={`Stop Butler's answer and send this now (${sendNowShortcutLabel()})`} disabled={starting || stopping || !api || replyEditBusy} onClick={() => void send(undefined, true)}><Send size={14} aria-hidden="true" /><span>Send now</span></button>}
         {showStop
           ? <button type="button" className={`${styles.send} ${styles.stop}`} aria-label="Stop response" title="Stop Butler's response in this thread" disabled={stopping || !api} onClick={() => void stopOpenThread()}><Square size={14} aria-hidden="true" /></button>
@@ -2261,9 +2314,9 @@ export function ButlerModePage() {
   </section>;
 
   // ↑ and ↓ step through the board's chats while a brief is open.
-  const boardOrder = useMemo(() => groups.flatMap((group) => group.label !== undefined && collapsed.has(group.key) ? [] : group.sections
-    .filter((entry) => boardSectionOpen(sectionOpen, group.key, entry.section))
-    .flatMap((entry) => entry.items.map((item) => item.sessionId))), [groups, collapsed, sectionOpen]);
+  const boardOrder = useMemo(() => groups.flatMap((group) => !stateFilter && group.label !== undefined && collapsed.has(group.key) ? [] : group.sections
+    .filter((entry) => stateFilter || boardSectionOpen(sectionOpen, group.key, entry.section))
+    .flatMap((entry) => entry.items.map((item) => item.sessionId))), [groups, collapsed, sectionOpen, stateFilter]);
   useEffect(() => {
     if (!briefId) return;
     const onKey = (event: globalThis.KeyboardEvent) => {
@@ -2290,6 +2343,8 @@ export function ButlerModePage() {
   const brief = briefId && api ? <Suspense fallback={<section className={styles.board}>{loading}</section>}><ButlerChatBrief api={api} sessionId={briefId} turnId={briefItem?.turnId}
     position={briefIndex >= 0 ? `${briefIndex + 1} of ${boardOrder.length}` : undefined}
     onBack={closeBrief}
+    onStep={compact && briefIndex >= 0 ? (step) => { const next = boardOrder[briefIndex + step]; if (next) updateParams((params) => params.set("chat", next)); } : undefined}
+    canStep={{ previous: briefIndex > 0, next: briefIndex >= 0 && briefIndex < boardOrder.length - 1 }}
     onAsk={(value) => askAbout(briefItem ?? itemFromBrief(value))}
     onMonitor={startGoalMonitor}
     onOpenMonitorThread={(threadId) => { closeBrief(); openThread(threadId); }}
@@ -2387,18 +2442,19 @@ export function ButlerModePage() {
 
   const leftColumn = projectThread ?? conversation;
   // The conversation keeps its place beside the rail, so hiding the rail on the first typed character never remounts the focused composer.
-  const phoneThreads = projectThread ?? <>{openThreadId || about.length || draft ? null : threadsRail}{conversation}</>;
+  const phoneThreads = projectThread ?? <>{listingThreads ? threadsRail : null}{conversation}</>;
 
-  return <div className={styles.mode} data-compact={compact ? "true" : "false"} data-selection-recipient="butler">
+  return <div className={styles.mode} data-compact={compact ? "true" : "false"} data-keyboard={keyboard ? "open" : undefined} style={keyboard ? { top: keyboard.top, bottom: "auto", height: keyboard.height } : undefined} data-selection-recipient="butler">
     <header className={styles.topBar}>
       {compact && states ? <div className={styles.titleStack}>
         <h1>Butler</h1>
         {/* The desktop top bar's goal-chat pulse, under the title at phone width. */}
-        <p className={styles.pulseLine} aria-label="Goal chat status across projects">
-          <span><i className={styles.dot} data-state="waiting" aria-hidden="true" />{states.waiting} need you</span>
-          <span><i className={styles.dot} data-state="working" aria-hidden="true" />{states.working} working</span>
-          {states.failed > 0 && <span><i className={styles.dot} data-state="failed" aria-hidden="true" />{states.failed} failed</span>}
-        </p>
+        <div className={styles.pulseLine} role="group" aria-label="Goal chat status across projects">
+          {(["waiting", "working", "failed"] as const).filter((state) => state !== "failed" || states.failed > 0 || stateFilter === "failed").map((state) => <button key={state} type="button" aria-pressed={stateFilter === state} title={stateFilter === state ? "Show every goal chat" : `Show only goal chats ${STATE_FILTER_TEXT[state].some}`}
+            onClick={() => { setPhoneStateFilter(stateFilter === state ? undefined : state); setSection("board"); }}>
+            <i className={styles.dot} data-state={state} aria-hidden="true" />{states[state]} {state === "waiting" ? "need you" : state}
+          </button>)}
+        </div>
       </div> : <h1>Butler</h1>}
       {!compact && sectionTabs}
       <span className={styles.spacer} />
@@ -2416,13 +2472,6 @@ export function ButlerModePage() {
     {/* Butler mode covers the app's own connection banner, so it offers the retry itself. */}
     {coreState === "offline" && <div className={styles.error} role="alert"><span>Core is unavailable. Butler mode reconnects and reads the board again when Core answers.</span><button type="button" className={styles.secondary} onClick={reconnect}>Retry connection</button></div>}
     {compact ? <>
-      <div className={styles.tabs} role="tablist" aria-label="Butler mode">
-        <button type="button" role="tab" aria-selected={phoneTab === "board" && section === "board"} onClick={() => setSection("board")}>Board{states?.waiting ? <span className={styles.tabCount} data-state="waiting">{states.waiting}</span> : null}</button>
-        <button type="button" role="tab" aria-selected={phoneTab === "board" && section === "checkins"} onClick={() => setSection("checkins")}>Check-ins{checkInsNeedingYou ? <span className={styles.tabCount} data-state="waiting">{checkInsNeedingYou}</span> : null}</button>
-        <button type="button" role="tab" aria-selected={phoneTab === "threads"} onClick={() => setPhoneTab("threads")}>Threads{runningThreads ? <span className={styles.tabCount} data-state="working">{runningThreads}</span> : null}</button>
-        <button type="button" role="tab" aria-selected={phoneTab === "board" && section === "notes"} onClick={() => setSection("notes")}>Notes</button>
-        <button type="button" role="tab" aria-selected={phoneTab === "board" && (section === "code" || section === "oversight" || section === "memory" || section === "settings" || section === "projects" || section === "reports")} aria-haspopup="dialog" aria-expanded={moreOpen} onClick={() => setMoreOpen(true)} aria-label="More" title="More"><MoreHorizontal size={18} aria-hidden="true" />{bridge?.attentionCount ? <span className={styles.tabCount} data-state="failed">{bridge.attentionCount}</span> : null}</button>
-      </div>
       <div className={styles.phoneBody}>{phoneTab === "threads" ? phoneThreads : section === "code" ? codeSection : workspace}</div>
       {phoneTab === "board" && about.length > 0 && <div className={styles.askBar} role="region" aria-label="Your question to Butler">
         <span className={styles.askBarText}><strong>{about.length} {about.length === 1 ? "goal" : "goals"} in your question</strong><span className={styles.muted}>{askTraySummary(about)}</span></span>
@@ -2430,6 +2479,13 @@ export function ButlerModePage() {
         <button type="button" className={styles.primary} onClick={() => { setPhoneTab("threads"); window.setTimeout(() => composerRef.current?.focus(), 0); }}>Ask Butler</button>
       </div>}
       {phoneTab === "board" && !about.length && trayUndo && <p className={`${styles.note} ${styles.askBar}`} role="status">{trayUndo.message} <button type="button" className={styles.link} onClick={undoTray}>Undo</button></p>}
+      <div className={styles.tabs} role="tablist" aria-label="Butler mode">
+        <button type="button" role="tab" aria-selected={phoneTab === "board" && section === "board"} onClick={() => setSection("board")}><Columns3 size={19} aria-hidden="true" /><span>Board</span>{states?.waiting ? <span className={styles.tabCount} data-state="waiting">{states.waiting}</span> : null}</button>
+        <button type="button" role="tab" aria-selected={phoneTab === "board" && section === "checkins"} onClick={() => setSection("checkins")}><ListChecks size={19} aria-hidden="true" /><span>Check-ins</span>{checkInsNeedingYou ? <span className={styles.tabCount} data-state="waiting">{checkInsNeedingYou}</span> : null}</button>
+        <button type="button" role="tab" aria-selected={phoneTab === "threads"} onClick={() => setPhoneTab("threads")}><MessageSquare size={19} aria-hidden="true" /><span>Threads</span>{runningThreads ? <span className={styles.tabCount} data-state="working">{runningThreads}</span> : null}</button>
+        <button type="button" role="tab" aria-selected={phoneTab === "board" && section === "notes"} onClick={() => setSection("notes")}><NotebookPen size={19} aria-hidden="true" /><span>Notes</span></button>
+        <button type="button" role="tab" aria-selected={phoneTab === "board" && (section === "code" || section === "oversight" || section === "memory" || section === "settings" || section === "projects" || section === "reports")} aria-haspopup="dialog" aria-expanded={moreOpen} onClick={() => setMoreOpen(true)} aria-label="More" title="More"><MoreHorizontal size={19} aria-hidden="true" /><span>More</span>{bridge?.attentionCount ? <span className={styles.tabCount} data-state="failed">{bridge.attentionCount}</span> : null}</button>
+      </div>
       {moreOpen && <div className={styles.sheetLayer}>
         <button type="button" className={styles.sheetScrim} aria-label="Close" tabIndex={-1} onClick={() => setMoreOpen(false)} />
         <div className={styles.sheet} role="dialog" aria-label="More in Butler">

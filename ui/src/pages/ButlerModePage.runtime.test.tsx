@@ -190,6 +190,9 @@ describe("bulk runtime change", () => {
     mount();
     const card = await screen.findByRole("checkbox", { name: "Select Fuzz parser" });
     await userEvent.click(card);
+    // The phone's selection bar keeps one row; the rest open from More actions.
+    expect(screen.queryByRole("button", { name: "Runtime" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "More actions" }));
     await userEvent.click(screen.getByRole("button", { name: "Runtime" }));
     const panel = screen.getByRole("dialog", { name: "Change runtime" });
     expect(panel).toHaveAttribute("data-compact", "true");

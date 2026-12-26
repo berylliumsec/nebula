@@ -268,6 +268,28 @@ async function showBoard(page: Page): Promise<void> {
   if (await tab.isVisible()) await tab.click();
 }
 
+/** A phone folds the board's Group, Stage, Hold and Resume controls behind one button. */
+async function openBoardTools(page: Page): Promise<void> {
+  const tools = page.getByRole("button", {name: "Board tools"});
+  if (await tools.isVisible() && await tools.getAttribute("aria-expanded") === "false") await tools.click();
+}
+
+/** A phone keeps the selection bar to one row; the rest is under More actions. */
+async function openSelectionActions(page: Page): Promise<void> {
+  const more = page.getByRole("button", {name: "More actions"});
+  if (await more.isVisible() && await more.getAttribute("aria-expanded") === "false") await more.click();
+}
+
+/** The model stub decides when chats wait here; other work on this computer must not queue them. */
+async function ignoreHostLoad(api: APIRequestContext): Promise<void> {
+  const pressureResponse = await api.get("host-pressure");
+  expect(pressureResponse.ok(), await pressureResponse.text()).toBe(true);
+  const pressure = await pressureResponse.json() as {host_id: string; revision: number; saved_thresholds: Record<string, number>};
+  const ungated = await coreMutation(api, "put", "host-pressure", {host_id: pressure.host_id, expected_revision: pressure.revision,
+    thresholds: Object.fromEntries(Object.keys(pressure.saved_thresholds).map(name => [name, 1]))});
+  expect(ungated.ok(), await ungated.text()).toBe(true);
+}
+
 async function startThread(page: Page, prompt: string): Promise<void> {
   await showThreads(page);
   const rail = page.getByRole("navigation", {name: "Butler threads"});
@@ -321,13 +343,7 @@ test("assistant upgrade Butler mode runs parallel threads beside every project's
         const butler = await coreMutation(api, "post", "chat/control-assistant/session", {engagement_id: projectId, backend: "provider", provider_id: model.id, model: "security-model"});
         expect(butler.ok(), await butler.text()).toBe(true);
       }
-      // The model stub decides when chats wait here; other work on this computer must not queue them.
-      const pressureResponse = await api.get("host-pressure");
-      expect(pressureResponse.ok(), await pressureResponse.text()).toBe(true);
-      const pressure = await pressureResponse.json() as {host_id: string; revision: number; saved_thresholds: Record<string, number>};
-      const ungated = await coreMutation(api, "put", "host-pressure", {host_id: pressure.host_id, expected_revision: pressure.revision,
-        thresholds: Object.fromEntries(Object.keys(pressure.saved_thresholds).map(name => [name, 1]))});
-      expect(ungated.ok(), await ungated.text()).toBe(true);
+      await ignoreHostLoad(api);
       // The board lists goal chats only. In the other project: a goal chat
       // that keeps working until released, a goal Butler proposed (Idle), a
       // cancelled goal (Completed), and a plain chat without a goal.
@@ -464,6 +480,7 @@ test("assistant upgrade Butler mode runs parallel threads beside every project's
       const reconItemId = (await reconItem.json() as {id: string}).id;
       const stagedCard = board.getByRole("article", {name: new RegExp(`^${titlePattern}: Working, Active, Work stage Recon`)});
       await expect(stagedCard).toBeVisible({timeout: 60_000});
+      await openBoardTools(page);
       const stageControl = board.getByRole("button", {name: "Filter by stage: All"});
       const stageBox = await stageControl.boundingBox();
       expect(stageBox && stageBox.x >= 0 && stageBox.x + stageBox.width <= width + 1, `stage filter fits ${width}px`).toBe(true);
@@ -487,6 +504,7 @@ test("assistant upgrade Butler mode runs parallel threads beside every project's
       expect(filteredRead.stages.map(stage => stage.label)).toEqual(["Recon"]);
       await page.reload();
       await showBoard(page);
+      await openBoardTools(page);
       await expect(board.getByRole("button", {name: "Filter by stage: Recon"})).toBeVisible({timeout: 60_000});
       await expect(stagedCard).toBeVisible({timeout: 60_000});
       await expect(proposal).toHaveCount(0);
@@ -747,6 +765,7 @@ test("assistant upgrade Butler mode runs parallel threads beside every project's
         .find(item => item.session_id === workId)?.state, {timeout: 90_000}).toBe("idle");
       await pauseIfRunning();
       await expect(pausedCard).toBeVisible({timeout: 30_000});
+      await openBoardTools(page);
       await board.getByRole("button", {name: "Resume all idle"}).click();
       const resumeDialog = page.getByRole("dialog");
       await expect(resumeDialog).toContainText("Resume 1 idle goal?");
@@ -1222,6 +1241,7 @@ test("Butler asks about all active goals across projects from the Board on produ
       await composer.fill(question, {timeout: 30_000});
       await showBoard(page);
       const board = page.getByRole("region", {name: "Status board"});
+      await openBoardTools(page);
       const selectAll = board.getByRole("button", {name: "Select all active", exact: true});
       const search = board.getByRole("searchbox", {name: "Search projects and chats"});
       await search.fill(titles[0]);
@@ -1395,6 +1415,7 @@ test("Butler bulk runtime switches ticked goal chats and Undo restores them on p
       await expect(working.locator('[title^="Last turn ran on Provider · First model · security-model"]')).toBeVisible();
       await working.getByRole("checkbox", {name: "Select Fuzz parser"}).check();
       await idle.getByRole("checkbox", {name: "Select Idle triage"}).check();
+      await openSelectionActions(page);
       const runtimeButton = board.getByRole("button", {name: "Runtime", exact: true});
       await runtimeButton.click();
       const panel = page.getByRole("dialog", {name: "Change runtime"});
@@ -2046,5 +2067,125 @@ test("Butler goal card hover shows the goal's plan, criteria and budget on produ
       stub.server.close(error => error ? reject(error) : resolve());
       stub.server.closeAllConnections();
     })},
+  ]);
+});
+
+test("Butler phone layout keeps the board, threads and an unsent question in reach on production LAN Core", async ({page, isMobile}, testInfo) => {
+  test.skip(!isMobile, "Phone layout");
+  test.setTimeout(240_000);
+  const stub = await startModelStub(Promise.resolve(), Promise.resolve());
+  let core: TestCore | undefined;
+  await withOwnedCleanup(async () => {
+    core = await startCore();
+    const api = await playwrightRequest.newContext({baseURL: `${core.origin}/api/v1/`, extraHTTPHeaders: {Authorization: `Bearer ${core.token}`}});
+    try {
+      await waitForCoreApi(api, 90_000);
+      await ignoreHostLoad(api);
+      const create = async <T,>(route: string, data: object): Promise<T> => {
+        const response = await coreMutation(api, "post", route, data);
+        expect(response.ok(), await response.text()).toBe(true);
+        return await response.json() as T;
+      };
+      const project = await create<{id: string}>("engagements", {name: "Phone layout fixture", status: "active", metadata: {}});
+      const other = await create<{id: string}>("engagements", {name: "Second phone fixture", status: "active", metadata: {}});
+      const provider = await create<{id: string; revision: number}>("providers", {name: "Phone layout model", provider_type: "vllm",
+        endpoint: `${stub.origin}/v1`, enabled: true, is_local: true, model_allowlist: ["security-model"],
+        privacy: {local_only: true, residency: [], permits_sensitive_data: false},
+        metadata: {default_model: "security-model", options: {context_window: 32768}}});
+      await create(`providers/${provider.id}/capabilities/verify`, {model: "security-model", expected_revision: provider.revision});
+      const runtime = {backend: "provider", provider_id: provider.id, model: "security-model"};
+      for (const engagement_id of [project.id, other.id]) await create("chat/control-assistant/session", {...runtime, engagement_id});
+      const titles = ["Review release notes", "Check the documentation examples for consistency with the draft", "Sort the feedback"];
+      for (const [index, title] of titles.entries()) await create("chat/goal-conversations", {...runtime, engagement_id: index === 2 ? other.id : project.id,
+        title, objective: title, completion_criteria: ["Record review feedback"], proposed_by_butler: true});
+
+      await page.addInitScript(id => localStorage.setItem("nebula.engagement", id), project.id);
+      await pairBrowser(page, core, "Phone layout LAN browser");
+      await page.goto(`${core.origin}/butler?project=${project.id}`);
+      const board = page.getByRole("region", {name: "Status board"});
+      const shot = async (name: string) => { await testInfo.attach(name, {body: await page.screenshot({path: testInfo.outputPath(`${name}.png`)}), contentType: "image/png"}); };
+      await expect(board.getByText(titles[0], {exact: true}).first()).toBeVisible({timeout: 30_000});
+      await shot("board");
+      await board.getByRole("checkbox", {name: `Select ${titles[0]}`, exact: true}).click();
+      await shot("selection");
+      await board.getByRole("button", {name: "Clear", exact: true}).click();
+      await startThread(page, PROMPTS.quick);
+      await expect(page.getByRole("log", {name: "Butler thread messages"})).toContainText(ANSWERS.quick, {timeout: 60_000});
+      await shot("thread");
+      await page.getByRole("button", {name: "Back to threads"}).click();
+      await shot("threads");
+
+      // An unsent question survives iOS reloading the page, without hiding the threads.
+      const rail = page.getByRole("navigation", {name: "Butler threads"});
+      const composer = page.getByRole("textbox", {name: "Message Butler"});
+      expect((await rail.boundingBox())!.height).toBeGreaterThan(300);
+      await composer.fill("Which review");
+      await composer.press("Enter");
+      await composer.pressSequentially("comes first?");
+      await expect(composer).toHaveValue("Which review\ncomes first?");
+      await page.reload();
+      await expect(composer).toHaveValue("Which review\ncomes first?", {timeout: 30_000});
+      await expect(rail).toBeVisible();
+
+      // The keyboard takes the lower half: the page fits above it and the tabs step aside.
+      const tabs = page.getByRole("tablist", {name: "Butler mode"});
+      await composer.focus();
+      const keyboard = async (height: number | null) => page.evaluate(value => {
+        const viewport = window.visualViewport!;
+        if (value === null) delete (viewport as unknown as Record<string, unknown>).height;
+        else Object.defineProperty(viewport, "height", {configurable: true, get: () => value});
+        viewport.dispatchEvent(new Event("resize"));
+      }, height);
+      await keyboard(480);
+      await expect(tabs).toBeHidden();
+      const send = (await page.getByRole("button", {name: "Start thread"}).boundingBox())!;
+      expect(send.y + send.height).toBeLessThanOrEqual(480);
+      await shot("keyboard");
+      await keyboard(null);
+      await expect(tabs).toBeVisible();
+      await composer.fill("");
+
+      // Tabs sit at the bottom edge. A tapped count filters the board; tapping it again shows everything.
+      const viewport = page.viewportSize()!;
+      const bar = (await tabs.boundingBox())!;
+      expect(Math.abs(bar.y + bar.height - viewport.height)).toBeLessThanOrEqual(1);
+      const pulse = page.getByRole("group", {name: "Goal chat status across projects"});
+      await pulse.getByRole("button", {name: "0 working"}).click();
+      await expect(board.getByText("No goal chats are working right now.")).toBeVisible();
+      await pulse.getByRole("button", {name: "3 need you"}).click();
+      await expect(board.getByRole("status").filter({hasText: "Showing 3 goal chats that need you"})).toBeVisible();
+      await openBoardTools(page);
+      await expect(board.getByRole("button", {name: "Resume all idle"})).toHaveCount(0);
+      await board.getByRole("button", {name: "Show all"}).click();
+      await expect(board.getByRole("button", {name: "Resume all idle"})).toBeVisible();
+      await page.getByRole("button", {name: "Board tools"}).click();
+
+      // One row of selection actions until More actions opens the rest.
+      await board.getByRole("checkbox", {name: `Select ${titles[0]}`, exact: true}).check();
+      const selection = board.getByRole("region", {name: "Selected goal chats"});
+      expect((await selection.boundingBox())!.height).toBeLessThanOrEqual(64);
+      await openSelectionActions(page);
+      await expect(selection.getByRole("button", {name: "Archive 1"})).toBeVisible();
+      await selection.getByRole("button", {name: "Clear", exact: true}).click();
+
+      // Previous and Next walk the board's goal chats without going back.
+      await board.getByRole("article").first().getByRole("button").first().click();
+      const brief = page.getByRole("region", {name: "Chat brief"});
+      await expect(brief.getByText("1 of 3")).toBeVisible();
+      await expect(brief.getByRole("button", {name: "Previous chat"})).toBeDisabled();
+      await brief.getByRole("button", {name: "Next chat"}).click();
+      await expect(brief.getByText("2 of 3")).toBeVisible();
+      await shot("brief");
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      for (const button of [...await tabs.getByRole("tab").all(), brief.getByRole("button", {name: "Next chat"})]) {
+        expect((await button.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      }
+      expect((await new AxeBuilder({page}).include('[data-selection-recipient="butler"]').analyze()).violations).toEqual([]);
+    } finally {
+      await api.dispose();
+    }
+  }, [
+    {name: "phone layout fixture Core", dispose: () => core ? stopCore(core) : Promise.resolve()},
+    {name: "phone layout fixture model", dispose: () => stopModelStub(stub)},
   ]);
 });

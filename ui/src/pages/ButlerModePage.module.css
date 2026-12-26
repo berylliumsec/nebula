@@ -1183,7 +1183,7 @@
 .mode[data-compact="true"] .cards { grid-template-columns: minmax(0, 1fr); }
 /* A phone gives the project name its own line, with the counts under it. */
 .mode[data-compact="true"] .groupHead { flex-wrap: wrap; row-gap: 4px; }
-.mode[data-compact="true"] .groupCounts { flex: 1 0 100%; margin-left: 22px; }
+.mode[data-compact="true"] .groupCounts { flex: 1 0 calc(100% - 22px); margin-left: 22px; }
 .mode[data-compact="true"] .threadBar,
 .mode[data-compact="true"] .messages { padding-left: 16px; padding-right: 16px; }
 .mode[data-compact="true"] .threadActions button { min-height: var(--touch-target); }
@@ -1829,3 +1829,80 @@ a.sheetRow { text-decoration: none; }
   height: 1px;
   background: var(--border);
 }
+
+/* Phone: sections sit at the bottom within thumb reach, as in the main phone shell. */
+.mode[data-compact="true"] .tabs {
+  flex: none;
+  gap: 0;
+  margin: 0;
+  padding: 4px 8px max(4px, env(safe-area-inset-bottom));
+  border-top: 1px solid var(--border-soft);
+  border-radius: 0;
+}
+.mode[data-compact="true"] .tabs button {
+  position: relative;
+  flex: 1 1 0;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  min-height: 50px;
+  padding: 0;
+}
+.mode[data-compact="true"] .tabs button[aria-selected="true"] { background: transparent; }
+.mode[data-compact="true"] .tabs button[aria-selected="true"] svg { color: var(--blue); }
+.mode[data-compact="true"] .tabCount { position: absolute; top: 2px; left: calc(50% + 13px); }
+.mode[data-compact="true"] .composer { padding-bottom: 12px; }
+.mode[data-compact="true"] .askBar { padding-bottom: 10px; }
+/* While typing, the keyboard needs the room more than the tabs do. */
+.mode[data-keyboard="open"] .tabs { display: none; }
+
+.pulseLine button {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+/* The line stays compact; each count still takes a 44px touch. */
+.pulseLine button::after { content: ""; position: absolute; inset: -17px -5px -10px; }
+.pulseLine button[aria-pressed="true"] { color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
+
+.mode[data-compact="true"] .board { gap: 12px; }
+.mode[data-compact="true"] .boardToolbar { gap: 8px; }
+.mode[data-compact="true"] .boardSearch { flex: 1 1 0; max-width: none; min-height: var(--touch-target); }
+.mode[data-compact="true"] .boardSearch input { font-size: var(--type-body); }
+.mode[data-compact="true"] .threadSearch { flex: none; margin: 4px 0; }
+.boardTools { flex: none; }
+.boardTools[aria-expanded="true"] { background: var(--surface-raised); color: var(--text); }
+.boardTools[data-active="true"] { color: var(--blue); }
+
+.mode[data-compact="true"] .selectionBar { align-self: stretch; padding: 6px 6px 6px 14px; }
+.mode[data-compact="true"] .selectionCount { margin-right: auto; }
+
+/* The thread list fills the page; the composer below it starts a new thread. */
+.mode[data-compact="true"] .rail { flex: 1; max-height: none; border-bottom: 0; background: transparent; }
+.mode[data-compact="true"] .conversation[data-list="true"] { flex: none; }
+.conversation[data-list="true"] > .threadBar,
+.conversation[data-list="true"] > .messagesWrap { display: none; }
+.mode[data-compact="true"] .threadBar { gap: 4px; padding: 4px 8px; }
+.mode[data-compact="true"] .threadIdentity .muted { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mode[data-compact="true"] .threadBar .threadDelete { display: inline-grid; place-items: center; width: var(--touch-target); padding: 0; border-color: transparent; }
+/* The box grows with a long question instead of scrolling inside two lines. */
+.mode[data-compact="true"] .inputRow textarea { field-sizing: content; resize: none; }
+/* Narrow phones: the counts take their own row, so their touch areas never overlap. */
+@media (max-width: 380px) {
+  .mode[data-compact="true"] .topBar { flex-wrap: wrap; row-gap: 0; padding-bottom: 6px; }
+  .titleStack { display: contents; }
+  .pulseLine { flex: 1 0 100%; order: 1; flex-wrap: nowrap; gap: 14px; }
+  .pulseLine button::after { inset: -12px -6px -15px; }
+  .mode[data-compact="true"] .threadIdentity h2 { -webkit-line-clamp: 3; }
+}
+/* A filtered board keeps every matching section open, so its headings are plain labels. */
+.groupHead:disabled,
+.sectionHead:disabled { cursor: default; }
