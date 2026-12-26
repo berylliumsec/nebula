@@ -2739,7 +2739,7 @@ class SubagentService:
                 )
                 (await self.harness_runtime.start_chat_turn(harness_turn.id))
                 return record
-            prepared = await self.chat.prepare_async(
+            prepared = await self.chat.prepare_owned(
                 ChatCompletionRequest(
                     provider_id=provider_id,
                     engagement_id=parent_session.engagement_id,
@@ -2784,12 +2784,14 @@ class SubagentService:
             if prepared.turn is None:
                 raise RuntimeError("subagent turn was not created")
             child_turn_id = prepared.turn.id
-            record = await self.store.update(
-                ChatSubagent,
-                record.id,
-                {"child_turn_id": child_turn_id},
-                expected_revision=record.revision,
-            )
+            async with self.store.transaction() as transaction:
+                record = await transaction.update(
+                    ChatSubagent,
+                    record.id,
+                    {"child_turn_id": child_turn_id},
+                    expected_revision=record.revision,
+                )
+                await self.chat.provider_scheduler.enqueue(prepared.turn)
             (await self.chat.start_provider_turn(prepared))
         except Exception as exc:
             record_caught_exception(
@@ -3176,7 +3178,7 @@ class SubagentService:
             prepared = None
         else:
             child = await self.store.get(ChatSession, record.child_session_id)
-            prepared = await self.chat.prepare_async(
+            prepared = await self.chat.prepare_owned(
                 ChatCompletionRequest(
                     provider_id=provider_id or "",
                     engagement_id=record.engagement_id,
@@ -3277,6 +3279,8 @@ class SubagentService:
                         )
                         if carried is not None:
                             await transaction.add(carried)
+                        if prepared is not None:
+                            await self.chat.provider_scheduler.enqueue(next_turn)
                     break
                 except RevisionConflict:  # diagnostic-expected: the round's charge or its report's delivery saved first; decide again on that
                     if attempt == REVISE_ATTEMPTS:
@@ -6242,12 +6246,15 @@ class SubagentService:
         """Settle one child the previous Core left running, or leave it to its recovery."""
 
         turn = await self._child_turn(record)
-        if getattr(self.chat, "restoring_handoff", False) and turn is not None:
+        restoring = getattr(self.chat, "restoring_handoff", False)
+        if restoring and turn is not None:
             if turn.status in {
                 ChatTurnStatus.WAITING_APPROVAL,
                 ChatTurnStatus.WAITING_CALLBACK,
             }:
                 return
+        if turn is not None and (restoring or turn.status == ChatTurnStatus.QUEUED):
+            # An admitted turn that never began is restored as it is.
             from .database import ProviderTurnQueueRow
 
             async with self.store.database.session() as session:

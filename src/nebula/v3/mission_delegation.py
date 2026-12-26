@@ -190,7 +190,7 @@ class DelegatedMissionService:
                 raise MissionConfigurationError(
                     "supervisor delegation requires verified tool calling for the selected model"
                 )
-            prepared = await self.chat.prepare_async(
+            prepared = await self.chat.prepare_owned(
                 ChatCompletionRequest(
                     engagement_id=engagement_id,
                     provider_id=profile.id,
@@ -238,64 +238,65 @@ class DelegatedMissionService:
                     "max_active": budget.max_concurrency,
                 },
             )
-        run = await self.store.create(
-            AgentRun(
-                id=str(uuid4()),
-                engagement_id=engagement_id,
-                objective=objective.strip(),
-                status=RunStatus.RUNNING,
-                backend=backend,
-                supervisor_provider_id=provider_id
-                if backend == RunBackend.NATIVE
-                else None,
-                supervisor_model=model,
-                harness_profile_id=harness_profile_id
-                if backend == RunBackend.HARNESS
-                else None,
-                harness_session_id=session.harness_session_id
-                if backend == RunBackend.HARNESS
-                else None,
-                budget=budget,
-                started_at=utc_now(),
-                runtime_snapshot={
-                    "mcp_server_ids": mcp_server_ids,
-                    "remote_mcp_confirmed": allow_cloud_tool_results,
-                    "subagent_provider_id": subagent_provider_id,
-                    "subagent_model": subagent_model,
-                    "tools_enabled": tools_enabled,
-                    "runtime_options": {
-                        "reasoning_effort": harness_reasoning_effort,
-                        "service_tier": harness_service_tier,
-                    },
+        run = AgentRun(
+            id=str(uuid4()),
+            engagement_id=engagement_id,
+            objective=objective.strip(),
+            status=RunStatus.RUNNING,
+            backend=backend,
+            supervisor_provider_id=provider_id
+            if backend == RunBackend.NATIVE
+            else None,
+            supervisor_model=model,
+            harness_profile_id=harness_profile_id
+            if backend == RunBackend.HARNESS
+            else None,
+            harness_session_id=session.harness_session_id
+            if backend == RunBackend.HARNESS
+            else None,
+            budget=budget,
+            started_at=utc_now(),
+            runtime_snapshot={
+                "mcp_server_ids": mcp_server_ids,
+                "remote_mcp_confirmed": allow_cloud_tool_results,
+                "subagent_provider_id": subagent_provider_id,
+                "subagent_model": subagent_model,
+                "tools_enabled": tools_enabled,
+                "runtime_options": {
+                    "reasoning_effort": harness_reasoning_effort,
+                    "service_tier": harness_service_tier,
                 },
-                metadata={
-                    "name": name.strip() or objective.strip(),
-                    "origin": "api",
-                    "supervisor_mode": "conversation",
-                    "supervisor_chat_session_id": session.id,
-                    "supervisor_chat_turn_id": turn.id,
-                    "stages": stages,
-                    "total_tasks": 1,
-                    "completed_tasks": 0,
-                    **({"retry_of_run_id": retry_of_run_id} if retry_of_run_id else {}),
-                },
-            )
+            },
+            metadata={
+                "name": name.strip() or objective.strip(),
+                "origin": "api",
+                "supervisor_mode": "conversation",
+                "supervisor_chat_session_id": session.id,
+                "supervisor_chat_turn_id": turn.id,
+                "stages": stages,
+                "total_tasks": 1,
+                "completed_tasks": 0,
+                **({"retry_of_run_id": retry_of_run_id} if retry_of_run_id else {}),
+            },
         )
-        (
-            await self.store.create(
-                Task(
-                    id=f"supervisor-{run.id}",
-                    engagement_id=engagement_id,
-                    run_id=run.id,
-                    specialist_role="supervisor",
-                    title="Mission supervisor",
-                    instructions=objective,
-                    status=TaskStatus.RUNNING,
-                    started_at=run.started_at,
-                    metadata={"chat_session_id": session.id},
-                )
-            )
+        task = Task(
+            id=f"supervisor-{run.id}",
+            engagement_id=engagement_id,
+            run_id=run.id,
+            specialist_role="supervisor",
+            title="Mission supervisor",
+            instructions=objective,
+            status=TaskStatus.RUNNING,
+            started_at=run.started_at,
+            metadata={"chat_session_id": session.id},
         )
+        # The Mission and its supervisor's admission are saved together: Core
+        # stopping before the start leaves both, or a closed turn and neither.
+        async with self.store.transaction() as transaction:
+            await transaction.add(run)
+            await transaction.add(task)
+            if harness_turn is None:
+                await self.chat.provider_scheduler.enqueue(turn)
         (
             await self.store.append_event(
                 run.id,
@@ -830,7 +831,7 @@ class DelegatedMissionService:
         cloud_confirmed = run.runtime_snapshot.get("remote_mcp_confirmed", False)
         prompt = "All delegated work has settled. Review the child reports in this conversation and give the final Mission result with evidence and unresolved issues."
         if chat.backend == ChatBackend.PROVIDER:
-            prepared = await self.chat.prepare_async(
+            prepared = await self.chat.prepare_owned(
                 ChatCompletionRequest(
                     engagement_id=run.engagement_id,
                     session_id=session_id,
@@ -854,6 +855,7 @@ class DelegatedMissionService:
             turn = prepared.turn
             if turn is None:
                 raise ValueError("Mission synthesis turn was not persisted")
+            await self._link_synthesis(run.id, turn, admit=True)
             (await self.chat.start_provider_turn(prepared))
         else:
             session, turn, harness_turn = await self.harness.prepare_chat(
@@ -870,11 +872,18 @@ class DelegatedMissionService:
                 max_artifact_queries=queries_left,
             )
             (await self.harness.start_chat_turn(harness_turn.id))
-        current = await self.store.get(AgentRun, run.id)
-        (
-            await self.store.update(
+            await self._link_synthesis(run.id, turn)
+
+    async def _link_synthesis(
+        self, run_id: str, turn: ChatTurn, *, admit: bool = False
+    ) -> None:
+        """Name a Mission's last turn, admitting a provider's with it."""
+
+        async with self.store.transaction(immediate=True) as transaction:
+            current = await transaction.get_locked(AgentRun, run_id)
+            await transaction.update(
                 AgentRun,
-                run.id,
+                run_id,
                 {
                     "metadata": {
                         **current.metadata,
@@ -884,7 +893,8 @@ class DelegatedMissionService:
                 },
                 expected_revision=current.revision,
             )
-        )
+            if admit:
+                await self.chat.provider_scheduler.enqueue(turn)
 
     async def _finish(self, run: AgentRun, status: RunStatus, summary: str) -> AgentRun:
         latest = await self.store.get(AgentRun, run.id)

@@ -303,6 +303,8 @@ def test_checkpoint_generations_copy_verbatim_and_triggers_resume(
             connection.exec_driver_sql(
                 "UPDATE entities SET revision = revision + 1 WHERE id = 'project'"
             )
+        with engine.begin() as connection:
+            # The counter advances with the commit of the write.
             assert (
                 connection.exec_driver_sql(
                     "SELECT generation FROM project_checkpoint_generations "

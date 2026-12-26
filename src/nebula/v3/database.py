@@ -15,6 +15,7 @@ from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterator, TypeVar, cast
+from weakref import WeakKeyDictionary
 
 from alembic import command
 from alembic.config import Config
@@ -122,8 +123,89 @@ class _CancelSafeQueue(AsyncAdaptedQueue):
             raise Empty() from err
 
 
+# The cancellation a task met while its connection was on its way to the pool.
+_met_cancellations: WeakKeyDictionary[asyncio.Task[Any], asyncio.CancelledError] = (
+    WeakKeyDictionary()
+)
+
+
 class _CancelSafePool(AsyncAdaptedQueuePool):
     _queue_class = _CancelSafeQueue
+
+    def _do_return_conn(self, record: Any) -> None:
+        try:
+            super()._do_return_conn(record)
+        finally:
+            _deliver_met_cancellation()
+
+
+def _deliver_met_cancellation() -> None:
+    """Cancel the current task again, now that its slot is back in the pool."""
+
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:
+        # diagnostic-expected: garbage collection can return a connection
+        # outside the event loop, where no task was cancelled.
+        return
+    met = _met_cancellations.pop(task, None) if task is not None else None
+    if task is not None and met is not None:
+        # One request in total, or asyncio.timeout would not know its own.
+        task.uncancel()
+        task.cancel(*met.args)
+
+
+def _reset_returned(connection: Any, _record: Any, state: Any) -> None:
+    """Roll back a connection on its way to the pool, keeping its slot.
+
+    SQLAlchemy closes a connection whose reset is cancelled but never checks
+    its slot in, so each such cancellation shrank the pool for good. Only an
+    ordinary failure returns the slot. The cancellation waits until then, as it
+    would also stop the await that closes the connection, and is delivered at
+    the task's next await after it.
+    """
+
+    if state.transaction_was_reset or state.terminate_only or not state.asyncio_safe:
+        return
+    try:
+        connection.rollback()
+    except asyncio.CancelledError as cancelled:
+        task = asyncio.current_task()
+        if task is not None:
+            _met_cancellations[task] = cancelled
+        raise DisconnectionError(
+            "a cancelled task was returning this connection"
+        ) from cancelled
+
+
+class _PooledConnection(AsyncConnection):
+    """A connection whose close raises the cancellation that met it."""
+
+    __slots__ = ()
+
+    async def close(self) -> None:
+        await super().close()
+        task = asyncio.current_task()
+        if task is not None and task.cancelling():
+            await asyncio.sleep(0)
+
+
+class _SqliteConnection(sqlite3.Connection):
+    """A connection that gives up its locks when it is closed.
+
+    SQLite keeps a closed connection, with its open transaction, until its last
+    cursor is freed. A task cancelled while a statement ran leaves one, so the
+    database stayed locked for as long as anything held that failure.
+    """
+
+    def close(self) -> None:
+        try:
+            if self.in_transaction:
+                self.rollback()
+        except sqlite3.Error:
+            # diagnostic-expected: already closed or unusable; closing goes on.
+            pass
+        super().close()
 
 
 CURRENT_SCHEMA_VERSION = 5
@@ -1420,7 +1502,7 @@ def database_unavailable(error: BaseException) -> bool:
     return raised_in == __name__ or raised_in.partition(".")[0] in _DATABASE_MODULES
 
 
-class _WriterSlotConnection(AsyncConnection):
+class _WriterSlotConnection(_PooledConnection):
     """A writer connection that returns its writer slot when it is closed."""
 
     __slots__ = ("_release_slot",)
@@ -1527,11 +1609,13 @@ class Database:
             poolclass=_CancelSafePool,
             pool_size=1 if memory else size,
             max_overflow=0,
+            pool_reset_on_return=None,
             pool_timeout=self._pool_settings.timeout if self._pool_settings else 30,
         )
         if self.url.startswith("sqlite"):
-            options["connect_args"] = {"timeout": 30}
+            options["connect_args"] = {"timeout": 30, "factory": _SqliteConnection}
         engine = create_async_engine(self.url, **options)
+        event.listen(engine.sync_engine.pool, "reset", _reset_returned)
         install_nul_replacement(engine.sync_engine)
         if engine.dialect.name == "sqlite":
             event.listen(engine.sync_engine, "connect", self._configure_sqlite)
@@ -1885,7 +1969,7 @@ class Database:
                     gated._return_slot()
                     raise
             else:
-                connection = await self.engine.connect()
+                connection = await _PooledConnection(self.engine)
             try:
                 if options is None and self.execution_runtime_id is not None:
                     # The first transaction may begin after connect returns.

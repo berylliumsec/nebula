@@ -17,7 +17,7 @@ import os
 from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Literal
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal
 
 from .butler_oversight import (
     ButlerEventPayload,
@@ -1466,7 +1466,12 @@ class ButlerRecoveryAgent:
         return session
 
     async def _record_investigation_turn(
-        self, case_id: str, turn: ChatTurn, *, roster_packet: str | None = None
+        self,
+        case_id: str,
+        turn: ChatTurn,
+        *,
+        roster_packet: str | None = None,
+        admit: Callable[[ChatTurn], Awaitable[None]] | None = None,
     ) -> None:
         current = await self.store.get(ButlerRecoveryCase, case_id)
         ids = list(current.investigation_turn_ids)
@@ -1496,9 +1501,12 @@ class ButlerRecoveryAgent:
                         },
                     },
                 ]
-        await self.store.update(
-            ButlerRecoveryCase, case_id, changes, expected_revision=current.revision
-        )
+        async with self.store.transaction() as transaction:
+            await transaction.update(
+                ButlerRecoveryCase, case_id, changes, expected_revision=current.revision
+            )
+            if admit is not None:
+                await admit(turn)
 
     async def _scheduled_goal(self, case: ButlerRecoveryCase, session: ChatSession) -> ChatGoal:
         """Give one scheduled check a durable goal in its own check conversation."""
@@ -1850,7 +1858,7 @@ class ButlerRecoveryAgent:
                 request.messages = [ChatRequestMessage(role=ChatRole.USER, content=prompt)]
                 if scheduled:
                     request._butler_recovery_instructions = await self._global_instructions(case)
-                prepared = await chat.prepare_async(request)
+                prepared = await chat.prepare_owned(request)
                 prepared_turn = prepared.turn
                 if prepared_turn is None:
                     raise ValueError("Background investigation requires a durable turn")
@@ -1858,6 +1866,7 @@ class ButlerRecoveryAgent:
                     case.id,
                     prepared_turn,
                     roster_packet=packet if scheduled and prompt == packet else None,
+                    admit=chat.provider_scheduler.enqueue,
                 )
                 await chat.start_provider_turn(prepared)
                 return prepared_turn, ""

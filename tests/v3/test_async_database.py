@@ -6,14 +6,18 @@ from tests.v3.async_test_support import (
 )
 
 import asyncio
+import sqlite3
 
+import aiosqlite
 import pytest
 from sqlalchemy import event, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nebula.v3.database import Database
 from nebula.v3.database_pool import PoolSettings, connection_budget
+from tests.v3.test_runtime_coordination import location as location
 
 
 def test_connection_budget_charges_reserves_consumers_and_rollout_overlap():
@@ -138,6 +142,120 @@ async def test_cancellation_rolls_back_and_releases_connection(tmp_path):
             await db.dispose()
 
     (await exercise())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("ending", ["commit", "rollback", "connection"])
+async def test_cancellation_while_a_connection_returns_keeps_its_pool_slot(
+    tmp_path, ending
+):
+    """Every stopped task used to be able to take one slot from the pool."""
+
+    database = Database(tmp_path / "core.db")
+    await database.initialize()
+    running: list[asyncio.Task] = []
+
+    async def work() -> None:
+        if ending == "connection":
+            async with database.connection() as connection:
+                await connection.execute(text("SELECT 1"))
+                await connection.commit()
+                running.append(asyncio.current_task())
+            return
+        async with database.session() as session:
+            await session.execute(text("SELECT 1"))
+            running.append(asyncio.current_task())
+            if ending == "rollback":
+                raise ValueError("refused")
+
+    def returning(*_args) -> None:
+        if running:
+            running.pop().cancel()
+
+    engine = database.engine.sync_engine
+    event.listen(engine.pool, "reset", returning)
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.create_task(work())
+        assert not running
+        assert database.engine.sync_engine.pool.checkedout() == 0
+    finally:
+        await database.dispose()
+
+
+@pytest.mark.anyio
+async def test_cancellation_at_any_step_keeps_every_pool_slot(tmp_path):
+    """The close that follows a cancelled reset must not meet the cancel too."""
+
+    database = Database(tmp_path / "core.db")
+    await database.initialize()
+
+    async def work() -> None:
+        async with database.session() as session:
+            await session.execute(
+                text("UPDATE bootstrap_state SET status = 'complete'")
+            )
+
+    try:
+        for step in range(400):
+            task = asyncio.create_task(work())
+            if step % 2:
+                await asyncio.sleep(step % 40 / 10_000)
+            else:
+                for _ in range(step % 40):
+                    await asyncio.sleep(0)
+            task.cancel()
+            (ended,) = await asyncio.gather(task, return_exceptions=True)
+            assert ended is None or isinstance(ended, asyncio.CancelledError)
+        assert database.engine.sync_engine.pool.checkedout() == 0
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.05):
+                while True:
+                    await work()
+        assert database.engine.sync_engine.pool.checkedout() == 0
+    finally:
+        await database.dispose()
+
+
+@pytest.mark.anyio
+async def test_a_cancelled_statement_releases_the_sqlite_write_lock(
+    tmp_path, monkeypatch
+):
+    """SQLite keeps a closed connection's lock while a cursor is unfinished."""
+
+    database = Database(tmp_path / "core.db")
+    await database.initialize()
+    running: list[asyncio.Task] = []
+
+    async def work() -> None:
+        async with database.session() as session:
+            await session.execute(
+                text("UPDATE bootstrap_state SET status = 'complete'")
+            )
+            running.append(asyncio.current_task())
+            await session.execute(text("SELECT key FROM bootstrap_state"))
+
+    execute = aiosqlite.Cursor.execute
+
+    async def reading(cursor, sql, parameters=()):
+        if running:
+            # SQLite's thread runs the statement; its caller stops waiting.
+            running.pop().cancel()
+        return await execute(cursor, sql, parameters)
+
+    monkeypatch.setattr(aiosqlite.Cursor, "execute", reading)
+    try:
+        # Held like a logged or not yet collected failure: it names the cursor.
+        with pytest.raises(asyncio.CancelledError) as cancelled:
+            await asyncio.create_task(work())
+        other = sqlite3.connect(tmp_path / "core.db", timeout=0.2, isolation_level=None)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+        finally:
+            other.close()
+        assert cancelled.value is not None
+    finally:
+        await database.dispose()
 
 
 async def test_psycopg_socket_wait_raises_a_cancel_that_meets_readiness():
@@ -303,3 +421,68 @@ async def test_one_connection_bulk_read_admission_is_shared_and_nestable():
 
 
 pytestmark = pytest.mark.anyio
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("location", ["postgresql"], indirect=True)
+async def test_a_cancelled_commit_ends_when_postgresql_is_silent(location):
+    """Stopping a task never waits for a server that no longer answers."""
+
+    url = make_url(location)
+    silent = asyncio.Event()
+    pipes: list[asyncio.Task] = []
+
+    async def forward(reader, writer) -> None:
+        try:
+            while data := await reader.read(65536):
+                if silent.is_set():
+                    await asyncio.Event().wait()
+                writer.write(data)
+                await writer.drain()
+        finally:
+            writer.close()
+
+    async def accept(reader, writer) -> None:
+        upstream = await asyncio.open_connection(url.host, url.port or 5432)
+        pipes.append(asyncio.create_task(forward(reader, upstream[1])))
+        pipes.append(asyncio.create_task(forward(upstream[0], writer)))
+
+    direct = Database(location, pool_settings=PoolSettings(5, 12, 2, 5))
+    async with direct.connection() as connection:
+        driver = (await connection.get_raw_connection()).driver_connection
+        # A password file names the server's own port, not the proxy's.
+        password = driver.pgconn.password.decode() or None
+    await direct.dispose()
+    proxy = await asyncio.start_server(accept, "127.0.0.1", 0)
+    port = proxy.sockets[0].getsockname()[1]
+    database = Database(
+        url.set(host="127.0.0.1", port=port, password=password).render_as_string(
+            hide_password=False
+        ),
+        pool_settings=PoolSettings(5, 12, 2, 5),
+    )
+    await database.initialize()
+
+    async def work() -> None:
+        async with database.session() as session:
+            await session.execute(
+                text("UPDATE bootstrap_state SET status = 'complete'")
+            )
+            silent.set()
+
+    try:
+        working = asyncio.create_task(work())
+        await asyncio.wait_for(silent.wait(), 5)
+        for _ in range(100):
+            await asyncio.sleep(0.1)
+            if working.done():
+                break
+            working.cancel()
+        assert working.cancelled()
+        assert database.engine.sync_engine.pool.checkedout() == 0
+    finally:
+        await asyncio.wait_for(database.dispose(), 10)
+        for pipe in pipes:
+            pipe.cancel()
+        await asyncio.gather(*pipes, return_exceptions=True)
+        proxy.close()

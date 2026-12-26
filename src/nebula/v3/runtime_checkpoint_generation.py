@@ -5,7 +5,7 @@ every checkpoint input change, including changes made by retained releases.
 A missing counter means zero; counters are never deleted on project removal.
 """
 
-from sqlalchemy import BigInteger, String, column, select, table
+from sqlalchemy import BigInteger, String, column, func, select, table
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
@@ -35,7 +35,19 @@ async def lock_checkpoint_generation(session, project_id: str) -> int:
     that acquire ownership before their input-change triggers run. SQLite's
     caller must already hold BEGIN IMMEDIATE, as normal fenced writes do.
     """
-    insert = pg_insert if session.bind.dialect.name == "postgresql" else sqlite_insert
+    postgres = session.bind.dialect.name == "postgresql"
+    if postgres:
+        # Writers share this lock from their first write and advance the
+        # counter at commit; wait for those already under way.
+        await session.execute(
+            select(
+                func.pg_advisory_xact_lock(
+                    func.hashtext("nebula:checkpoint-generation"),
+                    func.hashtext(project_id),
+                )
+            )
+        )
+    insert = pg_insert if postgres else sqlite_insert
     await session.execute(
         insert(_generations)
         .values(project_id=project_id, generation=0)
