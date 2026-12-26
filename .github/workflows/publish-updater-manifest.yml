@@ -16,9 +16,11 @@ permissions:
   pages: write
   id-token: write
 
+# Shared with static.yml; see there why every waiting run is kept.
 concurrency:
   group: nebula-pages
   cancel-in-progress: false
+  queue: max
 
 jobs:
   validate-admin:

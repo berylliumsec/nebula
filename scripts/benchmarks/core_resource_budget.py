@@ -471,6 +471,9 @@ async def serve(args):
             "budget": budget.snapshot(),
         }
 
+    # Uvicorn raises the stop signal again after a graceful shutdown. Ignore that
+    # repeat, so the store is disposed below and this process exits with 0.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     (
         await uvicorn.Server(
             uvicorn.Config(

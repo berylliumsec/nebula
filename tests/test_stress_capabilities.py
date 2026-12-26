@@ -11,6 +11,7 @@ import pytest
 
 from scripts import stress_capabilities as stress
 from nebula.v3.api import create_app
+from nebula.v3.async_utils import close_store_resources
 from nebula.v3.domain import Engagement, Observation
 from nebula.v3.storage import NebulaStore
 
@@ -52,27 +53,28 @@ def test_phase_counts_all_failures_even_when_samples_are_bounded(monkeypatch):
 
 
 def test_record_workload_uses_server_ids_and_checks_durable_revisions(tmp_path):
-    store = NebulaStore(tmp_path / "core.db")
-    store.create(Engagement(id="project-0", name="Synthetic project"))
-    app = create_app(store, auth_token="synthetic-token", execution_data_root=tmp_path)
-
     async def exercise():
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app),
-            base_url="http://core.test",
-            headers={"Authorization": "Bearer synthetic-token"},
-        ) as client:
-            await stress.execute(
-                client,
-                stress.Scenario("record-lifecycle", "/api/v1/observations"),
-                "synthetic-operation",
+        store = NebulaStore(tmp_path / "core.db")
+        try:
+            await store.create(Engagement(id="project-0", name="Synthetic project"))
+            app = create_app(
+                store, auth_token="synthetic-token", execution_data_root=tmp_path
             )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://core.test",
+                headers={"Authorization": "Bearer synthetic-token"},
+            ) as client:
+                await stress.execute(
+                    client,
+                    stress.Scenario("record-lifecycle", "/api/v1/observations"),
+                    "synthetic-operation",
+                )
+            assert await store.count(Observation, engagement_id="project-0") == 0
+        finally:
+            await close_store_resources([store])
 
-    try:
-        asyncio.run(exercise())
-        assert store.count(Observation, engagement_id="project-0") == 0
-    finally:
-        store.database.engine.dispose()
+    asyncio.run(exercise())
 
 
 def test_successful_http_with_wrong_data_fails_the_workload():

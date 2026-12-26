@@ -1645,6 +1645,17 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines = [
         f"# Context retention eval — {report.get('label') or core.get('commit') or 'core'}",
         "",
+        *(
+            [
+                "**Incomplete: the run stopped early"
+                + (f" ({report['error']})" if report.get("error") else "")
+                + ".** Only finished scenario runs are scored; the turns of the "
+                "unfinished one are in the JSON report.",
+                "",
+            ]
+            if report.get("complete") is False
+            else []
+        ),
         f"- Core: {core.get('url', '?')} version {core.get('version', '?')}, "
         f"commit {core.get('commit', '?')}"
         + (f", checkout {core['checkout']}" if core.get("checkout") else ""),
@@ -1840,6 +1851,18 @@ class CoreClient:
                 "Idempotency-Key": secrets.token_hex(16),
                 **(kwargs.get("headers") or {}),
             }
+        try:
+            response = self._request(method, path, **kwargs)
+        except self._httpx.HTTPError as exc:
+            # The connection failed, not the request: callers handle both alike.
+            raise EvalError(f"{method} {path}: {type(exc).__name__}: {exc}") from exc
+        if response.status_code >= 400:
+            raise EvalError(
+                f"{method} {path}: HTTP {response.status_code} {response.text[:600]}"
+            )
+        return response.json() if response.content else None
+
+    def _request(self, method: str, path: str, **kwargs: Any) -> Any:
         response = self.http.request(method, path, **kwargs)
         for _ in range(30):
             # A project runtime that is still starting answers a retryable
@@ -1854,11 +1877,7 @@ class CoreClient:
                 break
             time.sleep(1)
             response = self.http.request(method, path, **kwargs)
-        if response.status_code >= 400:
-            raise EvalError(
-                f"{method} {path}: HTTP {response.status_code} {response.text[:600]}"
-            )
-        return response.json() if response.content else None
+        return response
 
     def stream_turn(self, body: dict[str, Any]) -> dict[str, Any]:
         """Send one streamed turn; return its frames' outcome, never raise for a turn failure."""
@@ -2211,6 +2230,10 @@ class Evaluation:
         self.profiles: dict[str, dict[str, Any]] = {}
         self.pricing: Pricing | None = None
         self.spent = 0.0
+        self.runs: list[dict[str, Any]] = []
+        # The scenario run now in progress; its turns are paid for already.
+        self.unfinished: dict[str, Any] | None = None
+        self.header: dict[str, Any] = {}
 
     # -- setup ------------------------------------------------------------
 
@@ -2305,6 +2328,13 @@ class Evaluation:
         )
         session_id: str | None = None
         turns: list[dict[str, Any]] = []
+        self.unfinished = {
+            "scenario": scenario.name,
+            "repeat": repeat,
+            "engagement_id": engagement_id,
+            "workspace": str(folder) if folder else None,
+            "turns": turns,
+        }
         already_read: list[str] = []
         earlier_ids: set[str] = set()
         consecutive_failures = 0
@@ -2358,6 +2388,7 @@ class Evaluation:
                 if len(refusals) > self.args.turn_retries:
                     break
             session_id = session_id or outcome.get("session_id")
+            self.unfinished["session_id"] = session_id
             record: dict[str, Any] = {
                 "index": index,
                 "role": spec.role,
@@ -2408,6 +2439,8 @@ class Evaluation:
             self.spent += self.pricing.cost(record["usage"]) + self.pricing.cost(
                 record["context_usage"]
             )
+            # The model was paid for this turn: keep it whatever happens next.
+            self.save()
             self._progress(scenario, repeat, record)
             consecutive_failures = 0 if outcome["ok"] else consecutive_failures + 1
             if consecutive_failures == MAX_CONSECUTIVE_FAILED_TURNS:
@@ -2589,35 +2622,10 @@ class Evaluation:
             raise EvalError(
                 f"estimated ${estimate:.4f} exceeds --max-cost-usd {args.max_cost_usd}"
             )
-        runs = []
-        for repeat in range(1, args.repeat + 1):
-            for scenario in scenarios_for(repeat):
-                print(f"{scenario.name} repeat {repeat}: {scenario.title}", flush=True)
-                runs.append(self.run_scenario(scenario, repeat))
-        profile_of = {scenario.name: scenario.profile for scenario in scenarios}
-        profiles = {}
-        for name in sorted(needed):
-            # The limits Core actually resolved, as its context endpoint reports.
-            resolved: dict[str, Any] = next(
-                (
-                    turn["context"]["limits"]
-                    for run in runs
-                    if profile_of[run["scenario"]] == name
-                    for turn in run["turns"]
-                    if (turn.get("context") or {}).get("limits")
-                ),
-                {},
-            )
-            profiles[name] = {
-                **asdict(specs[name]),
-                "provider_profile_id": self.profiles[name]["id"],
-                "resolved": resolved,
-            }
-        report = {
+        self.header = {
             "schema": REPORT_SCHEMA,
             # Compare reports only when the harness itself is identical.
             "eval_script_sha256": args.eval_script_sha256,
-            "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "label": args.label,
             "core": {
                 "url": self.client.base_url,
@@ -2632,13 +2640,82 @@ class Evaluation:
             "temperature": args.temperature,
             "reasoning_effort": args.reasoning_effort,
             "scenarios": [scenario.name for scenario in scenarios],
-            "profiles": profiles,
+            "profiles": {
+                name: {
+                    **asdict(specs[name]),
+                    "provider_profile_id": self.profiles[name]["id"],
+                }
+                for name in sorted(needed)
+            },
             "pricing": asdict(self.pricing),
             "estimated_cost_usd": round(estimate, 6),
-            "total_cost_usd": round(sum(run["metrics"]["cost_usd"] for run in runs), 6),
-            "summary": summarize(runs),
-            "runs": runs,
         }
+        self.profile_of = {scenario.name: scenario.profile for scenario in scenarios}
+        try:
+            for repeat in range(1, args.repeat + 1):
+                for scenario in scenarios_for(repeat):
+                    print(
+                        f"{scenario.name} repeat {repeat}: {scenario.title}", flush=True
+                    )
+                    self.runs.append(self.run_scenario(scenario, repeat))
+                    self.unfinished = None
+        except BaseException as exc:
+            if self.runs or (self.unfinished or {}).get("turns"):
+                error = str(exc) if isinstance(exc, EvalError) else repr(exc)
+                report = self.save(error=error)
+                Path(f"{args.out}.md").write_text(render_markdown(report))
+                print(
+                    f"Saved the finished part to {args.out}.json and {args.out}.md",
+                    file=sys.stderr,
+                )
+            raise
+        return self.save(complete=True)
+
+    def save(
+        self, *, complete: bool = False, error: str | None = None
+    ) -> dict[str, Any]:
+        """Write what has been measured so far to ``<out>.json`` and return it."""
+
+        assert self.pricing is not None
+        unfinished = self.unfinished if (self.unfinished or {}).get("turns") else None
+        measured = self.runs + ([unfinished] if unfinished else [])
+        profiles = {}
+        for name, profile in self.header["profiles"].items():
+            # The limits Core actually resolved, as its context endpoint reports.
+            resolved: dict[str, Any] = next(
+                (
+                    turn["context"]["limits"]
+                    for run in measured
+                    if self.profile_of[run["scenario"]] == name
+                    for turn in run["turns"]
+                    if (turn.get("context") or {}).get("limits")
+                ),
+                {},
+            )
+            profiles[name] = {**profile, "resolved": resolved}
+        cost = sum(run["metrics"]["cost_usd"] for run in self.runs) + sum(
+            self.pricing.cost(turn.get(key) or {})
+            for turn in (unfinished or {}).get("turns", [])
+            for key in ("usage", "context_usage")
+        )
+        report = {
+            **self.header,
+            "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "complete": complete,
+            "error": error,
+            "profiles": profiles,
+            "total_cost_usd": round(cost, 6),
+            "summary": summarize(self.runs),
+            "runs": self.runs,
+        }
+        if unfinished:
+            # Not scored: its unasked probes would count as forgotten facts.
+            report["unfinished_run"] = unfinished
+        path = Path(f"{self.args.out}.json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        partial = path.with_name(path.name + ".partial")
+        partial.write_text(json.dumps(report, indent=2) + "\n")
+        partial.replace(path)
         return report
 
 
@@ -2720,7 +2797,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     run.add_argument(
         "--out",
         required=True,
-        help="Report path prefix; writes <out>.json and <out>.md",
+        help="Report path prefix; writes <out>.json (after every turn) and <out>.md",
     )
     args = parser.parse_args(argv)
     args.scenarios = [
@@ -2779,8 +2856,6 @@ def main(argv: list[str] | None = None) -> int:
         if core is not None:
             core.stop()
     json_path, markdown_path = Path(f"{args.out}.json"), Path(f"{args.out}.md")
-    json_path.parent.mkdir(parents=True, exist_ok=True)
-    json_path.write_text(json.dumps(report, indent=2) + "\n")
     markdown = render_markdown(report)
     markdown_path.write_text(markdown)
     print()
