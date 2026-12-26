@@ -18,6 +18,7 @@ from .butler_oversight import (
     _entity_in_transaction,
     incident_id,
     project_stream_id,
+    resolve_unused_incident,
 )
 from .diagnostics import create_diagnostic_task
 from .domain import (
@@ -43,6 +44,10 @@ if TYPE_CHECKING:
 
 LOW_QUOTA_PERCENT = 20.0
 AUTO_CHECK_INTERVAL = timedelta(minutes=1)
+# Vendors round one window's reset time differently: Claude's turn notices give
+# whole seconds, its usage answer microseconds, and either may land a second
+# off. Real windows last hours, so resets this close are the same window.
+SAME_RESET_TOLERANCE = timedelta(minutes=1)
 # Harnesses whose account windows Core can read on demand.
 ACCOUNT_READ_KINDS = frozenset(
     {HarnessKind.CODEX_APP_SERVER, HarnessKind.CLAUDE_AGENT_SDK, HarnessKind.GROK_ACP}
@@ -66,6 +71,22 @@ def _window_instance(snapshot: HarnessQuotaSnapshot) -> str:
     return _hash(
         snapshot.resets_at.isoformat() if snapshot.resets_at else "unknown-reset"
     )
+
+
+def _same_window(
+    previous: ButlerHarnessQuota | None, snapshot: HarnessQuotaSnapshot
+) -> bool:
+    """Whether a reading describes the window already saved, not a new one."""
+
+    if previous is None:
+        return False
+    if previous.resets_at is None:
+        return True
+    if snapshot.resets_at is None:
+        # A notice without a reset time cannot announce a new window while the
+        # saved one still runs.
+        return snapshot.observed_at < previous.resets_at
+    return abs(snapshot.resets_at - previous.resets_at) <= SAME_RESET_TOLERANCE
 
 
 def _incident_key(profile_id: str, window_id: str, window_instance: str) -> str:
@@ -173,6 +194,8 @@ async def _transition_incident(
     low: bool,
     window_reset: bool = False,
 ) -> None:
+    """Open, update or resolve one window's incident; unchanged facts add nothing."""
+
     record_id = incident_id(engagement_id, key)
     previous = await _entity_in_transaction(transaction, ButlerIncident, record_id)
     if low:
@@ -203,6 +226,17 @@ async def _transition_incident(
             event_type = "incident.opened"
         else:
             reopened = previous.status == "resolved"
+            all_goal_ids = list(dict.fromkeys([*previous.goal_ids, *goal_ids]))[-100:]
+            all_session_ids = list(
+                dict.fromkeys([*previous.session_ids, *session_ids])
+            )[-100:]
+            if (
+                not reopened
+                and previous.impact == impact
+                and previous.goal_ids == all_goal_ids
+                and previous.session_ids == all_session_ids
+            ):
+                return
             incident = await transaction.update(
                 ButlerIncident,
                 record_id,
@@ -210,12 +244,8 @@ async def _transition_incident(
                     "status": "open" if reopened else previous.status,
                     "impact": impact,
                     "evidence_refs": [state_ref.model_dump()],
-                    "goal_ids": list(dict.fromkeys([*previous.goal_ids, *goal_ids]))[
-                        -100:
-                    ],
-                    "session_ids": list(
-                        dict.fromkeys([*previous.session_ids, *session_ids])
-                    )[-100:],
+                    "goal_ids": all_goal_ids,
+                    "session_ids": all_session_ids,
                     "observed_at": snapshot.observed_at
                     if reopened
                     else previous.observed_at,
@@ -286,7 +316,7 @@ async def record_harness_quota(
         f"{profile_id}:{snapshot.window_id}:{snapshot.observed_at.isoformat()}:"
         f"{snapshot.used_percent}:{snapshot.remaining_percent}:{snapshot.resets_at}"
     )
-    instance = _window_instance(snapshot)
+    reading = snapshot
     low = snapshot.remaining_percent <= LOW_QUOTA_PERCENT
     watches = await _candidate_watches(store, profile_id)
     state_ids = {
@@ -317,6 +347,25 @@ async def record_harness_quota(
             )
             if not session_ids:
                 continue
+            snapshot = reading
+            if previous is not None and _same_window(previous, reading):
+                # Keep the saved identity, whichever way an earlier reading (or
+                # an older Core) wrote the reset time, so the window's incident
+                # and its acknowledgment carry on.
+                instance = previous.window_instance
+                if previous.resets_at is not None:
+                    snapshot = reading.model_copy(
+                        update={"resets_at": previous.resets_at}
+                    )
+            else:
+                instance = _window_instance(reading)
+            # An idle rolling window moves its reset with every reading, so a
+            # new reset alone is news only once the window has been used.
+            changed = (
+                previous is None
+                or abs(previous.used_percent - snapshot.used_percent) > 1e-6
+                or (previous.window_instance != instance and snapshot.used_percent > 0)
+            )
             values = {
                 "window_label": snapshot.window_label,
                 "window_instance": instance,
@@ -360,31 +409,32 @@ async def record_harness_quota(
             state_ref = ButlerEvidenceRef(
                 kind="resource", id=state_id, project_id=engagement_id
             )
-            (
-                await _append_project_event(
-                    transaction,
-                    engagement_id=engagement_id,
-                    event_type="resource.harness_quota_observed",
-                    payload=ButlerEventPayload(
-                        project_id=engagement_id,
-                        source="harness",
-                        actor_role="core",
-                        summary="Harness quota window observed.",
-                        metrics={
-                            "harness_profile_id": profile_id,
-                            "quota_source": snapshot.source,
-                            "window_id": snapshot.window_id,
-                            "used_percent": snapshot.used_percent,
-                            "remaining_percent": snapshot.remaining_percent,
-                            "observed_at": snapshot.observed_at.isoformat(),
-                        },
-                        verification_state="vendor_reported",
-                        evidence_refs=[state_ref],
-                    ),
-                    idempotency_key=f"harness-quota:{observation_key}",
-                    now=utc_now(),
+            if changed:
+                (
+                    await _append_project_event(
+                        transaction,
+                        engagement_id=engagement_id,
+                        event_type="resource.harness_quota_observed",
+                        payload=ButlerEventPayload(
+                            project_id=engagement_id,
+                            source="harness",
+                            actor_role="core",
+                            summary="Harness quota window observed.",
+                            metrics={
+                                "harness_profile_id": profile_id,
+                                "quota_source": snapshot.source,
+                                "window_id": snapshot.window_id,
+                                "used_percent": snapshot.used_percent,
+                                "remaining_percent": snapshot.remaining_percent,
+                                "observed_at": snapshot.observed_at.isoformat(),
+                            },
+                            verification_state="vendor_reported",
+                            evidence_refs=[state_ref],
+                        ),
+                        idempotency_key=f"harness-quota:{observation_key}",
+                        now=utc_now(),
+                    )
                 )
-            )
             if previous is not None and previous.window_instance != instance:
                 (
                     await _transition_incident(
@@ -415,6 +465,104 @@ async def record_harness_quota(
             )
         saved += 1
     return saved
+
+
+async def _profiles_in_use(store: NebulaStore, engagement_id: str) -> set[str]:
+    """Enabled harness profiles that an active watched goal's chat runs on."""
+
+    watches = [
+        watch
+        for watch in await store.find_entities(
+            ButlerGoalWatch, {"closed_at": None}, engagement_id=engagement_id
+        )
+        if watch.status in _ACTIVE_GOALS
+    ]
+    goals = await store.get_many(ChatGoal, (watch.goal_id for watch in watches))
+    sessions = await store.get_many(
+        ChatSession, (watch.session_id for watch in watches)
+    )
+    used = {
+        session.harness_profile_id
+        for watch in watches
+        if (goal := goals.get(watch.goal_id)) is not None
+        and goal.engagement_id == engagement_id
+        and goal.status in _ACTIVE_GOALS
+        and (session := sessions.get(watch.session_id)) is not None
+        and session.engagement_id == engagement_id
+        and session.harness_profile_id
+    }
+    profiles = await store.get_many(HarnessProfile, used)
+    return {profile.id for profile in profiles.values() if profile.enabled}
+
+
+async def _unused_harness_incidents(
+    store: NebulaStore, engagement_id: str
+) -> list[ButlerIncident]:
+    incidents = await store.find_entities(
+        ButlerIncident,
+        {
+            "status": ["open", "acknowledged"],
+            "source": ["harness_quota", "harness_rate_limit"],
+        },
+        engagement_id=engagement_id,
+    )
+    if not incidents:
+        return []
+    in_use = await _profiles_in_use(store, engagement_id)
+    limited_keys = {_rate_limit_incident_key(profile_id) for profile_id in in_use}
+    states = await store.get_many(
+        ButlerHarnessQuota,
+        (
+            ref["id"]
+            for incident in incidents
+            for ref in incident.evidence_refs
+            if ref.get("kind") == "resource"
+        ),
+    )
+    unused = []
+    for incident in incidents:
+        if incident.source == "harness_rate_limit":
+            if incident.incident_key not in limited_keys:
+                unused.append(incident)
+            continue
+        state = next(
+            (
+                states[ref["id"]]
+                for ref in incident.evidence_refs
+                if ref.get("id") in states
+            ),
+            None,
+        )
+        # Without its saved window the incident's harness is unknown.
+        if state is not None and state.harness_profile_id not in in_use:
+            unused.append(incident)
+    return unused
+
+
+async def settle_unused_harness_incidents(
+    store: NebulaStore, engagement_id: str
+) -> int:
+    """Resolve harness incidents once no active goal runs on that harness.
+
+    Readings are recorded only for projects using the harness, so after the
+    goal ends or its chat moves elsewhere, as the incident advises, no later
+    reading could resolve it.
+    """
+
+    with store.database.read_only():
+        if not await _unused_harness_incidents(store, engagement_id):
+            return 0
+    async with store.transaction(immediate=True) as transaction:
+        await transaction.lock_operation_stream(project_stream_id(engagement_id))
+        unused = await _unused_harness_incidents(store, engagement_id)
+        for incident in unused:
+            await resolve_unused_incident(
+                transaction,
+                incident,
+                source="harness",
+                summary="No active goal uses this harness now.",
+            )
+    return len(unused)
 
 
 def _rate_limit_transition_needed(

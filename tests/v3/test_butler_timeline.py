@@ -16,6 +16,7 @@ from nebula.v3.butler_timeline import ButlerTimeline
 from nebula.v3.chat_turn_ledger import ChatTurnLedger
 from nebula.v3.domain import (
     ButlerAgentReport,
+    ChatGoal,
     ChatMessage,
     ChatRole,
     ChatSession,
@@ -321,6 +322,76 @@ async def test_timeline_pages_fit_core_model_delivery_bound(tmp_path):
         )
     assert len(seen) == 40
     assert len(set(seen)) == 40
+
+
+@pytest.mark.parametrize(
+    ("children", "criteria", "active", "filler"),
+    [(8, 3, 8, "a"), (16, 0, 16, "a"), (40, 12, 40, "a"), (40, 12, 40, "漢")],
+)
+async def test_timeline_shortens_large_state_and_still_pages_every_event(
+    tmp_path, children, criteria, active, filler
+):
+    store = _store(tmp_path)
+    project = await store.create(Engagement(name="Selected"))
+    root = await _chat(store, project, filler * 200)
+    for index in range(children):
+        child = await _chat(store, project, f"{index} {filler * 90}", parent=root)
+        if index < active:
+            await store.create(
+                ChatTurn(
+                    engagement_id=project.id,
+                    session_id=child.id,
+                    provider_profile_id="provider",
+                    model="model-a",
+                    created_at=utc_now() - timedelta(hours=3),
+                )
+            )
+    if criteria:
+        await store.create(
+            ChatGoal(
+                engagement_id=project.id,
+                session_id=root.id,
+                objective=filler * 490,
+                completion_criteria=[
+                    f"{index} {filler * 170}" for index in range(criteria)
+                ],
+            )
+        )
+    for sequence in range(1, 8):
+        await store.create(
+            ChatMessage(
+                engagement_id=project.id,
+                session_id=root.id,
+                sequence=sequence,
+                role=ChatRole.ASSISTANT,
+                content=filler * 470,
+            )
+        )
+    timeline = ButlerTimeline(store)
+    seen = []
+    arguments = {"session_id": root.id, "hours": 1}
+    while True:
+        result = await timeline.read(project.id, arguments)
+        assert len(json.dumps(result, ensure_ascii=False).encode()) <= 7_000
+        assert result["events"] and result["events"][0]["detail"]
+        # Whatever is missing from the state is named.
+        shown = len(result["active_turns"])
+        if shown < active:
+            assert result["shortened"]["active_turns"] == f"{shown} of {active} shown"
+        if criteria:
+            assert result["goal"]["objective"]
+            kept = result["goal"]["completion_criteria"]
+            assert len(kept) == criteria or (
+                result["shortened"]["completion_criteria"]
+                == f"{len(kept)} of {criteria} shown"
+            )
+        assert result["agent_count"] == children + 1
+        assert result["agents_truncated"] is True
+        seen.extend(item["source_id"] for item in result["events"])
+        if not result["has_more"]:
+            break
+        arguments = {"cursor": result["next_cursor"]}
+    assert len(seen) == len(set(seen)) == 7
 
 
 async def test_timeline_resolves_ambiguous_titles_and_rejects_cross_project_target(

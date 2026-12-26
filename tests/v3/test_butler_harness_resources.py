@@ -23,7 +23,11 @@ from nebula.v3.butler_harness_resources import (
     record_harness_quota,
     record_harness_rate_limit,
 )
-from nebula.v3.butler_oversight import acknowledge_incident, project_stream_id
+from nebula.v3.butler_oversight import (
+    ButlerOversightService,
+    acknowledge_incident,
+    project_stream_id,
+)
 from nebula.v3.chat_goals import ChatGoalService, GoalCreate, GoalWrite
 from nebula.v3.control_assistant_work import dispatch_work_tool
 from nebula.v3.credentials import CredentialStore
@@ -39,7 +43,11 @@ from nebula.v3.domain import (
     HarnessTurn,
     HarnessTurnOrigin,
 )
-from nebula.v3.harness_quota import HarnessQuotaSnapshot
+from nebula.v3.harness_quota import (
+    HarnessQuotaSnapshot,
+    claude_quota_snapshots,
+    claude_usage_snapshots,
+)
 from nebula.v3.harnesses import (
     CodexAppServerAdapter,
     GrokAcpAdapter,
@@ -650,6 +658,245 @@ async def test_grok_quota_refresh_is_visible_to_butler_and_queryable_by_agent(
         assert queried["snapshots"][0]["remaining_percent"] == 0
         assert queried["snapshots"][0]["source"] == "grok._x.ai/billing"
         assert queried["balances"][0]["remaining"] == 3.75
+
+
+async def _quota_incidents(store: NebulaStore) -> list[ButlerIncident]:
+    return await store.find_entities(
+        ButlerIncident, {"source": "harness_quota"}, engagement_id="project"
+    )
+
+
+@pytest.mark.parametrize("usage_offset", [0.417731, -0.6, -1.0])
+async def test_one_claude_window_stays_one_incident_across_both_reset_formats(
+    tmp_path, usage_offset
+):
+    """Turn notices round the reset to a second; the usage answer does not."""
+
+    store = NebulaStore(tmp_path / "quota.db")
+    await _profile(store, "claude", HarnessKind.CLAUDE_AGENT_SDK)
+    await _watched_project(store, "project", "claude")
+    reset = OBSERVED + timedelta(days=2)
+
+    async def read(minute: int, window_reset: datetime, *, notice: bool) -> None:
+        observed_at = OBSERVED + timedelta(minutes=minute)
+        snapshots = (
+            claude_quota_snapshots(
+                {
+                    "unifiedWindows": {
+                        "seven_day": {
+                            "utilization": 0.9,
+                            "resetsAt": int(window_reset.timestamp()),
+                        }
+                    }
+                },
+                observed_at=observed_at,
+            )
+            if notice
+            else claude_usage_snapshots(
+                {
+                    "rate_limits": {
+                        "seven_day": {
+                            "utilization": 90,
+                            "resets_at": (
+                                window_reset + timedelta(seconds=usage_offset)
+                            ).isoformat(),
+                        }
+                    }
+                },
+                observed_at=observed_at,
+            )
+        )
+        assert len(snapshots) == 1
+        await record_harness_quota(store, profile_id="claude", snapshot=snapshots[0])
+
+    await read(0, reset, notice=True)
+    [incident] = await _quota_incidents(store)
+    await acknowledge_incident(
+        store,
+        engagement_id="project",
+        record_id=incident.id,
+        expected_revision=incident.revision,
+    )
+    for minute in range(1, 5):
+        await read(minute, reset, notice=minute % 2 == 0)
+    [incident] = await _quota_incidents(store)
+    assert incident.status == "acknowledged"
+
+    # The next window is a new incident, whichever way it is reported first.
+    await read(60 * 49, reset + timedelta(days=7), notice=False)
+    await read(60 * 49 + 1, reset + timedelta(days=7), notice=True)
+    assert sorted(item.status for item in await _quota_incidents(store)) == [
+        "open",
+        "resolved",
+    ]
+
+
+async def test_a_notice_without_a_reset_time_keeps_the_running_window(tmp_path):
+    store = NebulaStore(tmp_path / "quota.db")
+    await _profile(store, "codex", HarnessKind.CODEX_APP_SERVER)
+    await _watched_project(store, "project", "codex")
+    reset = OBSERVED + timedelta(hours=5)
+    for minute, resets_at in enumerate((reset, None, reset)):
+        await record_harness_quota(
+            store,
+            profile_id="codex",
+            snapshot=_snapshot(
+                10,
+                observed_at=OBSERVED + timedelta(minutes=minute),
+                resets_at=resets_at,
+            ),
+        )
+    [incident] = await _quota_incidents(store)
+    assert incident.status == "open"
+    assert (await _events(store, "project")).count("incident.resolved") == 0
+
+
+async def test_unchanged_quota_readings_add_no_project_events(tmp_path):
+    store = NebulaStore(tmp_path / "quota.db")
+    await _profile(store, "codex", HarnessKind.CODEX_APP_SERVER)
+    await _watched_project(store, "project", "codex")
+    reset = OBSERVED + timedelta(hours=5)
+
+    async def read(minute: int, remaining: float, resets_at: datetime) -> None:
+        await record_harness_quota(
+            store,
+            profile_id="codex",
+            snapshot=_snapshot(
+                remaining,
+                observed_at=OBSERVED + timedelta(minutes=minute),
+                resets_at=resets_at,
+            ),
+        )
+
+    for minute in range(5):
+        await read(minute, 10, reset)
+    first = [
+        "goal.started",
+        "resource.harness_quota_observed",
+        "incident.opened",
+    ]
+    assert await _events(store, "project") == first
+    # The saved reading still says when the quota was last checked.
+    state = await store.get(
+        ButlerHarnessQuota, quota_state_id("project", "codex", "weekly:primary")
+    )
+    assert state.observed_at == OBSERVED + timedelta(minutes=4)
+
+    # Every change is recorded, including a return to an earlier value.
+    for minute, remaining in ((5, 9), (6, 10)):
+        await read(minute, remaining, reset)
+    assert await _events(store, "project") == [
+        *first,
+        *["resource.harness_quota_observed", "incident.updated"] * 2,
+    ]
+
+    # An unused rolling window moves its reset with each reading.
+    before = len(await _events(store, "project"))
+    for minute in range(400, 405):
+        await read(minute, 100, OBSERVED + timedelta(minutes=minute, hours=5))
+    assert (await _events(store, "project"))[before:] == [
+        "resource.harness_quota_observed",
+        "incident.resolved",
+    ]
+
+
+async def _one_project_pass(oversight: ButlerOversightService, project_id: str) -> None:
+    """Run the project loop until it waits for its next check."""
+
+    signal = oversight._signals.setdefault(project_id, asyncio.Event())
+    waiting = asyncio.Event()
+
+    async def wait() -> bool:
+        waiting.set()
+        return await asyncio.Event().wait()
+
+    signal.wait = wait
+    task = asyncio.create_task(oversight._run_project(project_id))
+    try:
+        await asyncio.wait_for(waiting.wait(), timeout=20)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await oversight.shutdown()
+
+
+async def _open_harness_incidents(store: NebulaStore) -> None:
+    await record_harness_quota(store, profile_id="codex", snapshot=_snapshot(10))
+    await store.create(
+        HarnessTurn(
+            id="turn",
+            engagement_id="project",
+            harness_session_id="harness-project",
+            origin=HarnessTurnOrigin.ANALYSIS,
+            prompt="Check work",
+        )
+    )
+    assert await record_harness_rate_limit(
+        store,
+        profile_id="codex",
+        turn_id="turn",
+        activity_event_id="rejected",
+        observed_at=OBSERVED,
+    )
+
+
+@pytest.mark.parametrize("ending", ["moved", "cancelled"])
+async def test_harness_incidents_settle_once_no_active_goal_uses_the_harness(
+    tmp_path, ending
+):
+    store = NebulaStore(tmp_path / "quota.db")
+    await _profile(store, "codex", HarnessKind.CODEX_APP_SERVER)
+    await _profile(store, "claude", HarnessKind.CLAUDE_AGENT_SDK)
+    await _watched_project(store, "project", "codex")
+    await _open_harness_incidents(store)
+    oversight = ButlerOversightService(store)
+
+    async def settle() -> dict[str, str]:
+        await _one_project_pass(oversight, "project")
+        return {
+            item.source: item.status
+            for item in await store.list_entities(ButlerIncident)
+        }
+
+    # In use, both stay.
+    assert await settle() == {"harness_quota": "open", "harness_rate_limit": "open"}
+
+    chat = await store.get(ChatSession, "chat-project")
+    if ending == "moved":
+        await store.update(
+            ChatSession,
+            chat.id,
+            {"harness_profile_id": "claude"},
+            expected_revision=chat.revision,
+        )
+    else:
+        goals = ChatGoalService(store)
+        goal = await goals.get(chat.id)
+        await goals.write(
+            chat.id, GoalWrite(expected_revision=goal.revision, action="cancel")
+        )
+    settled = {"harness_quota": "resolved", "harness_rate_limit": "resolved"}
+    assert await settle() == settled
+    events = await _events(store, "project")
+    assert events.count("incident.resolved") == 2
+    assert await settle() == settled
+    assert await _events(store, "project") == events
+
+    if ending == "moved":
+        # Coming back to the still-low harness raises it again.
+        chat = await store.get(ChatSession, chat.id)
+        await store.update(
+            ChatSession,
+            chat.id,
+            {"harness_profile_id": "codex"},
+            expected_revision=chat.revision,
+        )
+        await record_harness_quota(
+            store,
+            profile_id="codex",
+            snapshot=_snapshot(10, observed_at=OBSERVED + timedelta(minutes=1)),
+        )
+        assert (await _quota_incidents(store))[0].status == "open"
 
 
 pytestmark = pytest.mark.anyio

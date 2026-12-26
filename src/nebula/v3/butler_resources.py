@@ -23,6 +23,8 @@ from .butler_oversight import (
     _append_project_event,
     _entity_in_transaction,
     incident_id,
+    project_stream_id,
+    resolve_unused_incident,
 )
 from .credentials import CredentialStore
 from .diagnostics import create_diagnostic_task
@@ -188,8 +190,6 @@ async def record_openrouter_credit(
         await _candidate_watches(store, management_ref)
     ).items():
         async with store.transaction(immediate=True) as transaction:
-            from .butler_oversight import project_stream_id
-
             (await transaction.lock_operation_stream(project_stream_id(engagement_id)))
             goal_ids, session_ids, provider_ids = await _current_binding(
                 transaction,
@@ -209,6 +209,15 @@ async def record_openrouter_credit(
             if previous is not None and previous.observation_key == observation_key:
                 continue
             provider_id = provider_ids[0]
+            changed = previous is None or (
+                previous.total_credits_usd,
+                previous.total_usage_usd,
+                previous.remaining_usd,
+            ) != (
+                snapshot.total_credits_usd,
+                snapshot.total_usage_usd,
+                snapshot.remaining_usd,
+            )
             state_values = {
                 "provider_id": provider_id,
                 "provider_ids": provider_ids,
@@ -249,30 +258,31 @@ async def record_openrouter_credit(
             state_ref = ButlerEvidenceRef(
                 kind="resource", id=state_id, project_id=engagement_id
             )
-            (
-                await _append_project_event(
-                    transaction,
-                    engagement_id=engagement_id,
-                    event_type="resource.openrouter_balance_observed",
-                    payload=ButlerEventPayload(
-                        project_id=engagement_id,
-                        source="openrouter_credits_api",
-                        actor_role="core",
-                        summary="OpenRouter account credits observed.",
-                        metrics={
-                            "provider_id": provider_id,
-                            "total_credits_usd": snapshot.total_credits_usd,
-                            "total_usage_usd": snapshot.total_usage_usd,
-                            "remaining_usd": snapshot.remaining_usd,
-                            "observed_at": snapshot.observed_at.isoformat(),
-                        },
-                        verification_state="provider_observed",
-                        evidence_refs=[state_ref],
-                    ),
-                    idempotency_key=f"openrouter-credit:{key}:{observation_key}",
-                    now=utc_now(),
+            if changed:
+                (
+                    await _append_project_event(
+                        transaction,
+                        engagement_id=engagement_id,
+                        event_type="resource.openrouter_balance_observed",
+                        payload=ButlerEventPayload(
+                            project_id=engagement_id,
+                            source="openrouter_credits_api",
+                            actor_role="core",
+                            summary="OpenRouter account credits observed.",
+                            metrics={
+                                "provider_id": provider_id,
+                                "total_credits_usd": snapshot.total_credits_usd,
+                                "total_usage_usd": snapshot.total_usage_usd,
+                                "remaining_usd": snapshot.remaining_usd,
+                                "observed_at": snapshot.observed_at.isoformat(),
+                            },
+                            verification_state="provider_observed",
+                            evidence_refs=[state_ref],
+                        ),
+                        idempotency_key=f"openrouter-credit:{key}:{observation_key}",
+                        now=utc_now(),
+                    )
                 )
-            )
             record_id = incident_id(engagement_id, f"openrouter-low-credit:{key}")
             incident = await _entity_in_transaction(
                 transaction, ButlerIncident, record_id
@@ -298,6 +308,20 @@ async def record_openrouter_credit(
                     event_type = "incident.opened"
                 else:
                     reopened = incident.status == "resolved"
+                    all_goal_ids = list(dict.fromkeys([*incident.goal_ids, *goal_ids]))[
+                        -100:
+                    ]
+                    all_session_ids = list(
+                        dict.fromkeys([*incident.session_ids, *session_ids])
+                    )[-100:]
+                    if (
+                        not reopened
+                        and incident.impact == impact
+                        and incident.goal_ids == all_goal_ids
+                        and incident.session_ids == all_session_ids
+                    ):
+                        saved += 1
+                        continue
                     incident = await transaction.update(
                         ButlerIncident,
                         record_id,
@@ -305,12 +329,8 @@ async def record_openrouter_credit(
                             "status": "open" if reopened else incident.status,
                             "impact": impact,
                             "evidence_refs": [state_ref.model_dump()],
-                            "goal_ids": list(
-                                dict.fromkeys([*incident.goal_ids, *goal_ids])
-                            )[-100:],
-                            "session_ids": list(
-                                dict.fromkeys([*incident.session_ids, *session_ids])
-                            )[-100:],
+                            "goal_ids": all_goal_ids,
+                            "session_ids": all_session_ids,
                             "observed_at": snapshot.observed_at
                             if reopened
                             else incident.observed_at,
@@ -367,6 +387,73 @@ async def record_openrouter_credit(
                 )
         saved += 1
     return saved
+
+
+async def _unused_credit_incidents(
+    store: NebulaStore, engagement_id: str
+) -> list[ButlerIncident]:
+    incidents = await store.find_entities(
+        ButlerIncident,
+        {"status": ["open", "acknowledged"], "source": "openrouter_credits_api"},
+        engagement_id=engagement_id,
+    )
+    if not incidents:
+        return []
+    watches = [
+        watch
+        for watch in await store.find_entities(
+            ButlerGoalWatch, {"closed_at": None}, engagement_id=engagement_id
+        )
+        if watch.status in _ACTIVE_GOALS
+    ]
+    goals = await store.get_many(ChatGoal, (watch.goal_id for watch in watches))
+    sessions = await store.get_many(
+        ChatSession, (watch.session_id for watch in watches)
+    )
+    profiles = await store.get_many(
+        ProviderProfile,
+        {
+            session.provider_profile_id
+            for watch in watches
+            if (goal := goals.get(watch.goal_id)) is not None
+            and goal.engagement_id == engagement_id
+            and goal.status in _ACTIVE_GOALS
+            and (session := sessions.get(watch.session_id)) is not None
+            and session.engagement_id == engagement_id
+            and session.provider_profile_id
+        },
+    )
+    in_use = {
+        f"openrouter-low-credit:{account_key(profile.openrouter_management_secret_ref)}"
+        for profile in profiles.values()
+        if profile.enabled
+        and profile.provider_type == "openrouter"
+        and profile.openrouter_management_secret_ref
+    }
+    return [item for item in incidents if item.incident_key not in in_use]
+
+
+async def settle_unused_credit_incidents(store: NebulaStore, engagement_id: str) -> int:
+    """Resolve low-credit incidents once no active goal uses that account.
+
+    Balances are recorded only for projects using the account, so after the
+    goal ends or its chat changes provider no later reading could resolve it.
+    """
+
+    with store.database.read_only():
+        if not await _unused_credit_incidents(store, engagement_id):
+            return 0
+    async with store.transaction(immediate=True) as transaction:
+        await transaction.lock_operation_stream(project_stream_id(engagement_id))
+        unused = await _unused_credit_incidents(store, engagement_id)
+        for incident in unused:
+            await resolve_unused_incident(
+                transaction,
+                incident,
+                source="openrouter_credits_api",
+                summary="No active goal uses this OpenRouter account now.",
+            )
+    return len(unused)
 
 
 class OpenRouterCreditObserver:
