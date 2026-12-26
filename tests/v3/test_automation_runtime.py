@@ -837,7 +837,11 @@ async def test_startup_closes_observations_of_a_dead_core_but_not_of_a_live_comm
     started = manager.startup_complete = asyncio.Event()
     await manager.startup()
     assert "call-ended" in await still_open()
+    # A handoff ends it, so its writes cannot disturb the checkpoint.
+    await manager.release_idle_sessions_for_handoff(engagement.id)
+    assert manager._observation_task.cancelled()
     started.set()
+    await manager.startup()
     await manager._observation_task
 
     assert await still_open() == {"call-survivor", "call-container", "call-polling"}

@@ -146,7 +146,7 @@ HOST_PIPE_EOF_POLL_SECONDS = 0.005
 HOST_COMMAND_MARKER = "host-command"
 # Open observations of an ended Core whose commands are read together, and those
 # closed in one transaction.
-OBSERVATION_READ_CHUNK = 1000
+OBSERVATION_READ_CHUNK = 5000
 OBSERVATION_CLOSE_BATCH = 25
 ORPHAN_TORN_DOWN = "Core restarted; detached runtime teardown requested"
 # Leftover Host processes (docs/design/host-command-queue.md, "Leftover
@@ -1499,59 +1499,53 @@ class AutomationRuntimeManager:
         await self._reap_orphaned_host_processes()
         # This process has started no tool yet, so every tool observation open
         # now belongs to a Core process that ended. There can be hundreds of
-        # thousands of them: closing them must not hold up the project.
-        provenance = WorkspaceProvenanceService(self.store)
+        # thousands of them: even listing them must not hold up the project.
         started_before = utc_now()
-        abandoned = await provenance.open_tool_observations()
-        if abandoned:
-            self._observation_task = create_diagnostic_task(
-                self._close_abandoned_observations(
-                    provenance,
-                    abandoned,
-                    started_before,
-                    {
-                        session.id: detail
-                        for session, detail in zip(active_sessions, cleanup_details)
-                    },
-                ),
-                feature="runtime",
-                event_code="runtime.workspace_observations_unsettled",
-                failure_message="Workspace observations left by a previous Core process could not all be closed; the next start continues.",
-                name="nebula-abandoned-observations",
-            )
         await asyncio.to_thread(self._sweep_stale_captures)
+        self._observation_task = create_diagnostic_task(
+            self._close_abandoned_observations(
+                started_before,
+                {
+                    session.id: detail
+                    for session, detail in zip(active_sessions, cleanup_details)
+                },
+            ),
+            feature="runtime",
+            event_code="runtime.workspace_observations_unsettled",
+            failure_message="Workspace observations left by a previous Core process could not all be closed; the next start continues.",
+            name="nebula-abandoned-observations",
+        )
 
     async def _close_abandoned_observations(
-        self,
-        provenance: WorkspaceProvenanceService,
-        abandoned: list[tuple[str, str]],
-        started_before: datetime,
-        teardowns: dict[str, str],
+        self, started_before: datetime, teardowns: dict[str, str]
     ) -> None:
         """Close tool observations left open by the Core process that died.
 
-        Runs after startup, newest first, in small transactions; a stop keeps
-        what is done. One stays open only while its command may have outlived
-        its caller.
+        Runs after startup, newest first, in small transactions; a stop or a
+        handoff keeps what is done and the next owner continues. One stays open
+        only while its command may have outlived its caller.
         """
 
         if self.startup_complete is not None:
             await self.startup_complete.wait()
+        provenance = WorkspaceProvenanceService(self.store)
+        with self.store.database.read_only():
+            abandoned = await provenance.open_tool_observations()
+        if not abandoned:
+            return
         surviving = await asyncio.to_thread(marked_identities, HOST_COMMAND_MARKER)
         for start in range(0, len(abandoned), OBSERVATION_READ_CHUNK):
             chunk = abandoned[start : start + OBSERVATION_READ_CHUNK]
-            commands = await self._commands_of_calls([call for _id, call in chunk])
-            due = []
-            for observation_id, call_id in chunk:
-                try:
-                    if not await self._command_may_survive(
-                        call_id, commands.get(call_id, []), surviving, teardowns
-                    ):
-                        due.append(observation_id)
-                except LeaseLost:
-                    raise
-                except Exception as caught_error:
-                    self._record_unsettled_observation(caught_error)
+            try:
+                live = await self._calls_with_live_commands(
+                    [call_id for _id, call_id in chunk], surviving, teardowns
+                )
+            except LeaseLost:
+                raise
+            except Exception as caught_error:
+                self._record_unsettled_observation(caught_error)
+                continue
+            due = [item for item, call_id in chunk if call_id not in live]
             for first in range(0, len(due), OBSERVATION_CLOSE_BATCH):
                 batch = due[first : first + OBSERVATION_CLOSE_BATCH]
                 try:
@@ -1592,74 +1586,111 @@ class AutomationRuntimeManager:
             stage="workspace-provenance",
         )
 
-    async def _commands_of_calls(
-        self, call_ids: list[str]
-    ) -> dict[str, list[tuple[str, str]]]:
-        """(session id, process id) of each call's commands.
+    async def _calls_with_live_commands(
+        self, call_ids: list[str], surviving: set[str], teardowns: dict[str, str]
+    ) -> set[str]:
+        """The calls whose command may have outlived its caller.
 
-        Read for many calls at once: each such read scans every command of
-        the project.
+        Read for many calls at once, because each read by call scans every
+        command of the project, and read-only, so the project's writers never
+        wait for it.
         """
 
         payload = EntityRow.payload
         call_id = payload["metadata"]["tool_call_id"].as_string()
-        found: dict[str, list[tuple[str, str]]] = {}
-        async with self.store.database.session() as session:
-            for owner, session_id, process_id in await session.execute(
-                select(
-                    call_id,
-                    payload["session_id"].as_string(),
-                    payload["process_id"].as_string(),
-                ).where(
-                    EntityRow.kind == CommandExecution.entity_kind,
-                    call_id.in_(call_ids),
-                )
-            ):
-                found.setdefault(owner, []).append((session_id, process_id))
-        return found
+        command = (payload["session_id"].as_string(), payload["process_id"].as_string())
+        commands: list[tuple[str, str, str]] = []
+        sessions: dict[str, tuple[str, str, str | None]] = {}
 
-    async def _command_may_survive(
-        self,
-        tool_call_id: str,
-        commands: list[tuple[str, str]],
-        surviving: set[str],
-        teardowns: dict[str, str],
-    ) -> bool:
-        if not commands:
-            # process_io works on a command that an earlier call started.
-            try:
-                call = await self.store.get(ToolCall, tool_call_id)
-                process_id = call.arguments.get("process_id")
-                if isinstance(process_id, str):
-                    execution = await self.store.get(
-                        CommandExecution, self._execution_id(process_id)
+        def chunks(values: set[str]) -> list[list[str]]:
+            items = sorted(values)
+            return [items[at : at + 500] for at in range(0, len(items), 500)]
+
+        with self.store.database.read_only():
+            async with self.store.database.session() as session:
+                commands += (
+                    await session.execute(
+                        select(call_id, *command).where(
+                            EntityRow.kind == CommandExecution.entity_kind,
+                            call_id.in_(call_ids),
+                        )
                     )
-                    commands = [(execution.session_id, execution.process_id)]
-            except NotFoundError:
-                # diagnostic-expected: a call without a command left nothing running.
-                pass
-        for session_id, process_id in commands:
-            try:
-                session = await self.store.get(AutomationSession, session_id)
-            except NotFoundError:
-                # diagnostic-expected: without its session, only a live marked process counts.
-                session = None
-            if session is None or session.execution_mode == "host":
+                ).tuples()
+                # process_io works on a command that an earlier call started.
+                polled: dict[str, list[str]] = {}
+                for ids in chunks(set(call_ids) - {owner for owner, *_ in commands}):
+                    for owner, process_id in await session.execute(
+                        select(
+                            EntityRow.id, payload["arguments"]["process_id"].as_string()
+                        ).where(
+                            EntityRow.kind == ToolCall.entity_kind,
+                            EntityRow.id.in_(ids),
+                        )
+                    ):
+                        if process_id:
+                            polled.setdefault(
+                                self._execution_id(process_id), []
+                            ).append(owner)
+                for ids in chunks(set(polled)):
+                    for execution_id, session_id, process_id in await session.execute(
+                        select(EntityRow.id, *command).where(
+                            EntityRow.kind == CommandExecution.entity_kind,
+                            EntityRow.id.in_(ids),
+                        )
+                    ):
+                        commands += [
+                            (owner, session_id, process_id)
+                            for owner in polled[execution_id]
+                        ]
+                for ids in chunks({session_id for _, session_id, _ in commands}):
+                    for session_id, mode, status, detail in await session.execute(
+                        select(
+                            EntityRow.id,
+                            payload["execution_mode"].as_string(),
+                            payload["status"].as_string(),
+                            payload["failure_detail"].as_string(),
+                        ).where(
+                            EntityRow.kind == AutomationSession.entity_kind,
+                            EntityRow.id.in_(ids),
+                        )
+                    ):
+                        sessions[session_id] = (mode, status, detail)
+
+        live: set[str] = set()
+        for owner, session_id, process_id in commands:
+            mode, status, detail = sessions.get(session_id, ("host", "", None))
+            # Without its session, only a live marked process counts.
+            if mode == "host":
                 if process_id in surviving or not marker_supported():
-                    return True
+                    live.add(owner)
                 continue
-            if session.status != AutomationSessionStatus.INTERRUPTED:
+            if status != AutomationSessionStatus.INTERRUPTED.value:
                 continue
-            if session.id not in teardowns:
+            if session_id not in teardowns:
                 # An earlier start could not verify this teardown; try again.
-                teardowns[session.id] = (
-                    ORPHAN_TORN_DOWN
-                    if session.failure_detail == ORPHAN_TORN_DOWN
-                    else await self._cleanup_orphan_session(session)
-                )
-            if teardowns[session.id] != ORPHAN_TORN_DOWN:
-                return True
-        return False
+                try:
+                    teardowns[session_id] = (
+                        ORPHAN_TORN_DOWN
+                        if detail == ORPHAN_TORN_DOWN
+                        else await self._cleanup_orphan_session(
+                            await self.store.get(AutomationSession, session_id)
+                        )
+                    )
+                except LeaseLost:
+                    raise
+                except Exception as caught_error:
+                    # Only this session's commands stay unproven.
+                    self._record_unsettled_observation(caught_error)
+                    teardowns[session_id] = "unreadable"
+            if teardowns[session_id] != ORPHAN_TORN_DOWN:
+                live.add(owner)
+        return live
+
+    async def _stop_closing_observations(self) -> None:
+        task = self._observation_task
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def _reap_orphaned_host_processes(self) -> int:
         """Kill Host command processes whose launching Core process has ended.
@@ -1807,6 +1838,8 @@ class AutomationRuntimeManager:
         """
 
         self._stopping = True
+        if self._observation_task is not None:
+            self._observation_task.cancel()
 
     def _stop_status(self) -> CommandExecutionStatus:
         """How a command Core terminates ends: interrupted while Core stops.
@@ -1824,9 +1857,7 @@ class AutomationRuntimeManager:
 
     async def shutdown(self) -> None:
         self.begin_stopping()
-        if self._observation_task is not None:
-            self._observation_task.cancel()
-            await asyncio.gather(self._observation_task, return_exceptions=True)
+        await self._stop_closing_observations()
         await asyncio.gather(
             *(self.close_session(session_id) for session_id in list(self._sessions)),
             return_exceptions=True,
@@ -2923,6 +2954,9 @@ class AutomationRuntimeManager:
         or Docker sessions stay open and keep pinning the project.
         """
 
+        # Its steady writes would change the project under every checkpoint
+        # scan. The next start of a worker for this project continues it.
+        await self._stop_closing_observations()
         released: list[str] = []
         for session_id, managed in list(self._sessions.items()):
             if managed.entity.engagement_id != engagement_id:
