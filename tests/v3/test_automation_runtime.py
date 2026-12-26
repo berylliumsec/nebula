@@ -12,6 +12,7 @@ from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
 import pytest
+from fastapi import HTTPException
 import httpx
 import uvicorn
 from tests.v3.async_test_support import AsyncTestClient as TestClient
@@ -77,6 +78,7 @@ from nebula.v3.mcp import mcp_tool_runtime_name
 from nebula.v3.memory_policy import MemoryEnforcementUnavailable
 from nebula.v3.runtime_platform import RuntimePlatform
 from nebula.v3.setup import create_engagement_with_default_scope
+from nebula.v3.runtime_integration_effects import HostIntegrationEffects
 from nebula.v3.storage import ConflictError, NebulaStore, NotFoundError
 from nebula.v3.tool_results import (
     ToolOutputAccessError,
@@ -1822,6 +1824,41 @@ certificate
                 expected_revision=policy.revision,
             )
         )
+        session = await store.create(
+            AutomationSession(
+                engagement_id=engagement.id,
+                owner_kind="chat",
+                owner_id="synthetic",
+                runtime_image="synthetic",
+                runtime_digest="sha256:" + "a" * 64,
+                runner_profile_id="runner",
+                runner_profile_revision=1,
+                policy_id=policy.id,
+                policy_revision=policy.revision,
+                vpn_profile_id=profile["id"],
+                vpn_profile_revision=profile["revision"],
+                status=AutomationSessionStatus.READY,
+            )
+        )
+        worker = object.__new__(HostIntegrationEffects)
+        worker.store = store
+        in_use = await client.request(
+            "DELETE",
+            f"/api/v1/vpn-profiles/{profile['id']}",
+            headers=headers,
+            json={"expected_revision": profile["revision"]},
+        )
+        assert in_use.status_code == 409
+        with pytest.raises(HTTPException, match="active command sessions"):
+            await worker.refuse_vpn_use(profile["id"])
+        # A session Core stopped under is over; it must not hold the profile.
+        await store.update(
+            AutomationSession,
+            session.id,
+            {"status": AutomationSessionStatus.INTERRUPTED},
+            expected_revision=session.revision,
+        )
+        await worker.refuse_vpn_use(profile["id"])
         removed = await client.request(
             "DELETE",
             f"/api/v1/vpn-profiles/{profile['id']}",

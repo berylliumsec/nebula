@@ -701,8 +701,21 @@ class ManagedHostRuntimeSession(HostRuntimeSession):
             labels=labels,
             on_queued=on_queued,
         )
+        if self._closed:
+            # The session was replaced while this command waited in the queue.
+            await finish_cleanup(job.close("cancelled"))
+            raise AutomationRuntimeUnavailable(
+                "The command session closed while this command waited; run it again."
+            )
         self.jobs[process_id] = job
         return job
+
+    async def release(self, process_id: str) -> None:
+        """Give back the slot and memory of a command that never started."""
+
+        job = self.jobs.pop(process_id, None)
+        if job is not None:
+            await finish_cleanup(job.close("failed"))
 
     async def run(
         self,
@@ -1007,6 +1020,11 @@ class ContainerRuntimeSession(RuntimeBackendSession):
     def network_enabled(self) -> bool:
         return self.lease is not None and self.lease.enabled
 
+    @property
+    def ended(self) -> bool:
+        """The container stopped by itself, for example at its memory limit."""
+        return self.memory_job is not None and self.memory_job.task.done()
+
     async def enable_network(self) -> None:
         if self.lease is None:
             raise AutomationPolicyDenied(
@@ -1023,7 +1041,7 @@ class ContainerRuntimeSession(RuntimeBackendSession):
     ) -> RuntimeBackendProcess:
         if self._closed:
             raise AutomationRuntimeUnavailable("automation session is closed")
-        if self.memory_job is not None and self.memory_job.task.done():
+        if self.ended:
             raise AutomationRuntimeUnavailable(
                 "This worker ended. Inspect its memory outcome and retry explicitly after changing the budget or workload."
             )
@@ -1107,7 +1125,10 @@ class ContainerRuntimeSession(RuntimeBackendSession):
             return
         self._closed = True
         if self.memory_job is not None:
-            await self.memory_job.close()
+            # A worker that already ended recorded its own outcome; repeating
+            # its failure here would keep the next command from a new one.
+            if not self.ended:
+                await self.memory_job.close()
             self.lease = None
             return
         try:
@@ -1116,6 +1137,30 @@ class ContainerRuntimeSession(RuntimeBackendSession):
             if self.lease is not None:
                 await self.lease.close()
                 self.lease = None
+
+
+# Scope settings that decide which tools a model is offered. They do not change
+# what a running session may reach, so saving one must not replace the session
+# and end its background commands. Anything not listed counts as the boundary.
+_NOT_BOUNDARY = frozenset(
+    {
+        "revision",
+        "updated_at",
+        "tool_suggestions",
+        "on_demand_tools",
+        "web_search",
+        "web_search_discloses_scope",
+        "always_loaded_tools",
+    }
+)
+
+
+def _same_boundary(before: ScopePolicy | None, after: ScopePolicy | None) -> bool:
+    if before is None or after is None:
+        return before is after
+    return before.model_dump(exclude=set(_NOT_BOUNDARY)) == after.model_dump(
+        exclude=set(_NOT_BOUNDARY)
+    )
 
 
 @dataclass
@@ -2115,19 +2160,29 @@ class AutomationRuntimeManager:
             backend = await managed.backend.run(
                 process_id, command, request.cwd, extra_env=extra_env
             )
-        except Exception as exc:
-            (
-                await self.store.update(
-                    CommandExecution,
-                    execution.id,
-                    {
-                        "status": CommandExecutionStatus.FAILED,
-                        "completed_at": utc_now(),
-                        "error": str(exc)[:4_000],
-                    },
-                    expected_revision=execution.revision,
-                )
-            )
+        except BaseException as exc:
+            stopped = isinstance(exc, asyncio.CancelledError)
+            detail = "Stopped while the command was starting." if stopped else str(exc)
+
+            async def record_unstarted() -> None:
+                try:
+                    await self.store.update(
+                        CommandExecution,
+                        execution.id,
+                        {
+                            "status": self._stop_status()
+                            if stopped
+                            else CommandExecutionStatus.FAILED,
+                            "completed_at": utc_now(),
+                            "error": detail[:4_000],
+                        },
+                        expected_revision=execution.revision,
+                    )
+                finally:
+                    if isinstance(managed.backend, ManagedHostRuntimeSession):
+                        await managed.backend.release(process_id)
+
+            await finish_cleanup(record_unstarted())
             raise
         directory = create_capture_directory(self.capture_root, process_id)
         process = _ManagedProcess(
@@ -2235,12 +2290,18 @@ class AutomationRuntimeManager:
             if isinstance(error, (HostCommandCancelled, MemoryAdmissionTimeout)):
                 raise AutomationRuntimeUnavailable(detail) from error
             raise
-        return await self.store.update(
-            CommandExecution,
-            execution.id,
-            {"status": CommandExecutionStatus.RUNNING, "started_at": utc_now()},
-            expected_revision=execution.revision,
-        )
+        try:
+            return await self.store.update(
+                CommandExecution,
+                execution.id,
+                {"status": CommandExecutionStatus.RUNNING, "started_at": utc_now()},
+                expected_revision=execution.revision,
+            )
+        except BaseException:
+            # diagnostic-expected: the caller receives the failure; the slot
+            # of a command that never started is given back.
+            await backend.release(process_id)
+            raise
 
     async def accept_results(
         self,
@@ -2793,9 +2854,10 @@ class AutomationRuntimeManager:
                 current_scope = await effective_scope(self.store, engagement_id)
                 if (
                     existing.policy.revision == current_policy.revision
-                    and existing.scope == current_scope
+                    and _same_boundary(existing.scope, current_scope)
                     and not getattr(existing.backend, "ended", False)
                 ):
+                    existing.scope = current_scope
                     if existing.policy.execution_mode == "host" and not isinstance(
                         existing.backend, ManagedHostRuntimeSession
                     ):
@@ -3011,15 +3073,20 @@ class AutomationRuntimeManager:
                             ),
                         )
                     )
-                except Exception as exc:
-                    (
-                        await self.store.update(
+                except BaseException as exc:
+                    # diagnostic-expected: a stopped start is recorded too, or
+                    # the session would read as starting forever.
+                    await finish_cleanup(
+                        self.store.update(
                             AutomationSession,
                             session.id,
                             {
                                 "status": AutomationSessionStatus.FAILED,
                                 "completed_at": utc_now(),
-                                "failure_detail": str(exc)[:4_000],
+                                "failure_detail": (
+                                    str(exc)
+                                    or "Stopped while the session was starting."
+                                )[:4_000],
                             },
                             expected_revision=session.revision,
                         )

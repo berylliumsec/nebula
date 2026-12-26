@@ -1,3 +1,7 @@
+import asyncio
+import base64
+
+import httpx
 import pytest
 from tests.v3.async_test_support import (
     anyio_backend as anyio_backend,
@@ -20,6 +24,7 @@ from nebula.v3.browser_security import (
 )
 from nebula.v3.domain import (
     Artifact,
+    BrowserCrawlJob,
     BrowserIdentity,
     BrowserRepeaterResult,
     BrowserSession,
@@ -269,3 +274,49 @@ async def test_interception_control_and_project_stop_are_separate_from_visible_b
 
 
 pytestmark = pytest.mark.anyio
+
+
+@pytest.mark.parametrize("start_answers", [True, False])
+async def test_crawl_passes_anchors_and_links_that_do_not_answer(
+    tmp_path, start_answers
+):
+    store, project, session = await _project(tmp_path)
+    start = "https://example.test/#top"
+    dead = "https://example.test/dead"
+    page = b'<a href="#main">Skip</a><a href="/dead#x">x</a><a href="/two">2</a>'
+
+    class Sessions(StubSessions):
+        asked: list[str] = []
+
+        async def request(self, _project_id, request):
+            self.asked.append(request.url)
+            if request.url == dead or not start_answers:
+                response = httpx.Response(
+                    500, request=httpx.Request("POST", "http://browserd.test/")
+                )
+                response.raise_for_status()
+            return BrowserdSecurityResponse(
+                url=request.url,
+                status_code=200,
+                headers={"content-type": "text/html"},
+                body_base64=base64.b64encode(page).decode(),
+                body_bytes=len(page),
+                truncated=False,
+            )
+
+    sessions = Sessions(session)
+    sessions.asked = []
+    runtime = SecurityToolsRuntime(store, sessions)
+    result = await runtime.call_tool(
+        project.id, "crawl", {"start_url": start, "max_requests": 20}
+    )
+    await asyncio.gather(*runtime._tasks)
+    job = await store.get(BrowserCrawlJob, result["structuredContent"]["crawl_id"])
+    if start_answers:
+        assert job.state == "complete"
+        assert "https://example.test/two" in sessions.asked
+        assert not [url for url in sessions.asked if "#" in url]
+        assert job.error == f"1 link(s) did not answer; first: {dead}"
+    else:
+        assert job.state == "failed"
+        assert "start page did not answer" in job.error

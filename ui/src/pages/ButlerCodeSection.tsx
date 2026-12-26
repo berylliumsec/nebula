@@ -44,7 +44,7 @@ export function ButlerCodeSection({ api, projectId, openPath }: {
   const [managedFile, setManagedFile] = useState<{ path: string; request: string }>();
   useEffect(() => { setManagedFile(undefined); setFilesOpen(false); }, [openPath, projectId]);
   const openManager = useCallback(() => setFilesOpen(true), []);
-  const [history, setHistory] = useState<{ path: string; events?: FileChangeEvent[] }>();
+  const [history, setHistory] = useState<{ projectId: string; path: string; events?: FileChangeEvent[] }>();
   const etag = useRef<string | undefined>(undefined);
 
   useEffect(() => {
@@ -76,9 +76,9 @@ export function ButlerCodeSection({ api, projectId, openPath }: {
   useEffect(() => {
     if (!activePath) { setHistory(undefined); return; }
     const controller = new AbortController();
-    setHistory((current) => current?.path === activePath ? current : { path: activePath });
+    setHistory((current) => current?.path === activePath && current.projectId === projectId ? current : { projectId, path: activePath });
     void getFileHistory(api, projectId, activePath, controller.signal).then((events) => {
-      setHistory({ path: activePath, events });
+      setHistory({ projectId, path: activePath, events });
     }).catch((caught: unknown) => {
       if (controller.signal.aborted) return;
       void logCaughtDiagnostic("interface.butler_mode.file_history_failed", "Butler mode could not read a file's change history.", caught, "butler_mode");
@@ -88,7 +88,7 @@ export function ButlerCodeSection({ api, projectId, openPath }: {
   }, [api, projectId, activePath, latestForActive?.changedAt]);
 
   const marks = useMemo(() => fileMarks(files), [files]);
-  const changeMarks = useMemo(() => history?.events ? { [history.path]: changeMarksFor(history.events) } : undefined, [history]);
+  const changeMarks = useMemo(() => history?.events && history.projectId === projectId ? { [history.path]: changeMarksFor(history.events) } : undefined, [history, projectId]);
   const onActiveFileChange = useCallback((path: string | undefined) => setActivePath(path), []);
 
   return <div className={`${styles.section}${filesOpen ? ` ${styles.managingFiles}` : ""}`}>

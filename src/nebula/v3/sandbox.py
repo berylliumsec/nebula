@@ -550,6 +550,9 @@ class NoEgressController(EgressController):
         )
 
 
+_EGRESS_ENABLE_SECONDS = 35
+
+
 @dataclass
 class _ContainerEgressLease(EgressLease):
     network_mode: str
@@ -567,20 +570,30 @@ class _ContainerEgressLease(EgressLease):
     async def enable(self) -> None:
         if self._enabled:
             return
-        process = await asyncio.create_subprocess_exec(
-            *self.runtime_argv,
-            "exec",
-            self.helper_name,
-            "/usr/local/bin/nebula-egress",
-            "enable",
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=self.runtime_environment,
-        )
-        stdout, stderr = await _communicate_limited(
-            process, timeout_seconds=10, output_bytes=16_384
-        )
+        deadline = monotonic() + _EGRESS_ENABLE_SECONDS
+        while True:
+            process = await asyncio.create_subprocess_exec(
+                *self.runtime_argv,
+                "exec",
+                self.helper_name,
+                "/usr/local/bin/nebula-egress",
+                "enable",
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=self.runtime_environment,
+            )
+            stdout, stderr = await _communicate_limited(
+                process, timeout_seconds=10, output_bytes=16_384
+            )
+            # The helper waits 5 s for the boundary, and a VPN tunnel may take
+            # up to 30 s to connect. It is still working: keep waiting for it.
+            if (
+                process.returncode == 0
+                or b"acknowledgement timed out" not in stderr
+                or monotonic() >= deadline
+            ):
+                break
         if process.returncode != 0 or stdout.rstrip(b"\r\n") != b"ENABLED":
             detail = (stderr or stdout).decode("utf-8", errors="replace").strip()
             raise SandboxUnavailable(
