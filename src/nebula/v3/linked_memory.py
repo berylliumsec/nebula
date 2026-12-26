@@ -534,15 +534,15 @@ class LinkedMemoryStore:
                 changed += 1
         return changed
 
-    async def _may_restate(self, session: Any, card_id: str, authority: str) -> bool:
-        """Whether new evidence may bring back a superseded card.
+    async def _active_replacements(self, session: Any, card_id: str) -> dict[str, str]:
+        """Active cards that replaced a card, directly or through later cards.
 
-        It needs what superseding needs: authority equal to or stronger than
-        every active card that replaced it, directly or through later cards.
+        Maps each card's ID to its authority.
         """
 
         seen = {card_id}
         pending = [card_id]
+        active: dict[str, str] = {}
         while pending:
             rows = (
                 await session.execute(
@@ -562,16 +562,14 @@ class LinkedMemoryStore:
                     )
                 )
             ).all()
-            for newer_id, state, newer_authority in rows:
+            for newer_id, state, authority in rows:
                 if newer_id in seen:
                     continue
                 seen.add(newer_id)
                 pending.append(newer_id)
-                if state == "active" and authority_rank(authority) > authority_rank(
-                    newer_authority
-                ):
-                    return False
-        return True
+                if state == "active":
+                    active[newer_id] = authority
+        return active
 
     async def commit_chunk(
         self,
@@ -607,6 +605,7 @@ class LinkedMemoryStore:
             if current is None or current.revision != run.revision:
                 raise ConflictError("Linked memory goal run changed")
             keys: dict[str, str] = {}
+            restated: list[tuple[LinkedMemoryCardRow, dict[str, Any]]] = []
             for card in cards:
                 content_hash = card_content_hash(
                     card["kind"], card["title"], card["summary"]
@@ -620,30 +619,8 @@ class LinkedMemoryStore:
                 if existing is not None:
                     card_id = existing.id
                     counts["attached"] += 1
-                    if (
-                        existing.state == "superseded"
-                        and not card.get("quarantined")
-                        and await self._may_restate(session, card_id, card["authority"])
-                    ):
-                        # Stated again after it was replaced: current on the
-                        # new evidence. Any other inactive state stays.
-                        await session.execute(
-                            update(LinkedMemoryCardRow)
-                            .where(
-                                LinkedMemoryCardRow.id == card_id,
-                                LinkedMemoryCardRow.engagement_id == project_id,
-                            )
-                            .values(
-                                state="active",
-                                authority=card["authority"],
-                                applies_when=(card.get("applies_when") or None)
-                                and card["applies_when"][:300],
-                                verified_at=now,
-                                updated_at=now,
-                                revision=existing.revision + 1,
-                            )
-                        )
-                        counts["reactivated"] += 1
+                    if existing.state == "superseded" and not card.get("quarantined"):
+                        restated.append((existing, card))
                 else:
                     card_id = _id("lmc")
                     session.add(
@@ -709,7 +686,56 @@ class LinkedMemoryStore:
                     kept["state"] != "accepted" and link["state"] == "accepted"
                 ):
                     distinct[identity] = link
+            for existing, card in restated:
+                if existing.state != "superseded":
+                    continue
+                # The same words also appear in a recap ("we moved from staging
+                # to production"), so they alone bring nothing back. The card is
+                # current again when this chunk also retires every active card
+                # that replaced it, on authority at least as strong as theirs.
+                replacements = await self._active_replacements(session, existing.id)
+                if any(
+                    authority_rank(card["authority"]) > authority_rank(authority)
+                    or distinct.get((existing.id, newer_id, "supersedes"), {}).get(
+                        "state"
+                    )
+                    != "accepted"
+                    for newer_id, authority in replacements.items()
+                ):
+                    continue
+                await session.execute(
+                    update(LinkedMemoryCardRow)
+                    .where(
+                        LinkedMemoryCardRow.id == existing.id,
+                        LinkedMemoryCardRow.engagement_id == project_id,
+                    )
+                    .values(
+                        state="active",
+                        authority=card["authority"],
+                        applies_when=(card.get("applies_when") or None)
+                        and card["applies_when"][:300],
+                        verified_at=now,
+                        updated_at=now,
+                        revision=existing.revision + 1,
+                    )
+                )
+                counts["reactivated"] += 1
+            current_ids = set(
+                await session.scalars(
+                    select(LinkedMemoryCardRow.id).where(
+                        LinkedMemoryCardRow.id.in_({key[0] for key in distinct}),
+                        LinkedMemoryCardRow.state == "active",
+                    )
+                )
+            )
             for (from_card, to_card, _type), link in distinct.items():
+                if (
+                    link["type"] == "supersedes"
+                    and link["state"] == "accepted"
+                    and from_card not in current_ids
+                ):
+                    # A card that is not current itself replaces nothing.
+                    continue
                 target = await session.get(LinkedMemoryCardRow, to_card)
                 if target is None or target.engagement_id != project_id:
                     continue

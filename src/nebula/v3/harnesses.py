@@ -17003,7 +17003,8 @@ class HarnessRuntimeService:
                     stage="turn",
                     metadata={"entity_type": "harness_turn", "entity_id": turn.id},
                 )
-                if isinstance(exc, (HarnessTransportError, OSError)):
+                transport_failed = isinstance(exc, (HarnessTransportError, OSError))
+                if transport_failed:
                     # The vendor process or pipe is gone. Keeping this connection
                     # cached would make every later turn fail on the dead transport.
                     await self._discard_connection(
@@ -17030,9 +17031,7 @@ class HarnessRuntimeService:
                         await self._discard_connection(
                             session.id, connection, reason="interrupt_failed"
                         )
-                if isinstance(exc, HarnessTransportError) and not isinstance(
-                    exc, HarnessProviderError
-                ):
+                if transport_failed and not isinstance(exc, HarnessProviderError):
                     # No answer came, so the vendor may keep the mode; one it
                     # rejected is not kept, and later turns must not leave it.
                     await self._track_vendor_mode(session, vendor_mode)

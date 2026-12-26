@@ -925,6 +925,20 @@ def test_entry_words_match_plurals_without_joining_unrelated_words():
         "access accesses accessed",
         "alias aliases",
         "virus viruses",
+        "cache cached caching",
+        "move moves moved moving",
+        "store stored storing",
+        "route routed routing",
+        "type typed",
+        "quote quoted",
+        "merge merged",
+        "value valued",
+        "fuzz fuzzed fuzzing",
+        "sync synced",
+        "fix fixed",
+        "load loaded",
+        "open opened",
+        "ping pinged",
     ):
         assert len(entry_words(group)) == 1, (group, entry_words(group))
     for group in (
@@ -941,6 +955,9 @@ def test_entry_words_match_plurals_without_joining_unrelated_words():
         "local locale",
         "sever severe",
         "cache cachet",
+        "plan planed",
+        "cod coding",
+        "guid guided",
     ):
         assert len(entry_words(group)) == 2, (group, entry_words(group))
 

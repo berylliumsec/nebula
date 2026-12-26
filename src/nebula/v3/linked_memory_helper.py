@@ -282,7 +282,10 @@ def build_prompt(
         "If a card relates to an existing card [kN], add a link: to (the kN "
         "key), type (supersedes, updates, contradicts, depends_on, continues "
         "or similar_to) and a one-sentence reason. Use supersedes only when "
-        "the new card replaces the old one.\n"
+        "the new card replaces the old one. When the project returned to an "
+        "earlier choice, propose that choice as a card that supersedes the "
+        "card that had replaced it. A recap of a choice that no longer holds "
+        "is not a card.\n"
         'Answer with JSON only: {"cards": [{"kind": "...", "title": "...", '
         '"summary": "...", "applies_when": null, "evidence": {"ref": "e1", '
         '"quote": "..."}, "links": [{"to": "k1", "type": "updates", '

@@ -4,6 +4,8 @@ Each test drives the real curator and helper code; only the model is scripted.
 """
 
 import asyncio
+import json
+import re
 
 import pytest
 from sqlalchemy import update
@@ -202,10 +204,94 @@ async def test_weaker_or_quarantined_evidence_restores_no_card(tmp_path):
     await cards.commit(_card("n5", "staging", quarantined=True))
     assert await cards.states() == replaced
 
-    # The operator's own word restores it, with the operator's authority.
+    # The operator's own word alone may be a recap of what was replaced.
     await cards.commit(_card("n6", "staging"))
-    assert (await cards.find("staging"))["state"] == "active"
+    assert await cards.states() == replaced
+    # Linked to what replaced it, it is restored with the operator's authority.
+    await cards.commit(_card("n7", "staging"), "local")
+    assert await cards.states() == {
+        "staging": "active",
+        "production": "superseded",
+        "local": "superseded",
+    }
     assert (await cards.find("staging"))["authority"] == "operator_statement"
+
+
+async def test_a_recap_leaves_one_current_decision(tmp_path):
+    cards = Cards(await _project(tmp_path))
+    await cards.commit(_card("n1", "staging"))
+    await cards.commit(_card("n2", "production"), "staging")
+    decided = {"staging": "superseded", "production": "active"}
+
+    # "We moved from staging to production", in either order.
+    await cards.commit(_card("n3", "staging"))
+    await cards.commit(_card("n4", "production"))
+    assert await cards.states() == decided
+    # The recap is kept as evidence.
+    assert len((await cards.find("staging"))["sources"]) == 2
+
+
+async def test_a_return_must_retire_every_card_that_replaced_it(tmp_path):
+    cards = Cards(await _project(tmp_path))
+    await cards.commit(_card("n1", "staging"))
+    await cards.commit(_card("n2", "production"), "staging")
+    # A second card also replaced staging.
+    await cards.commit(_card("n3", "local"), None)
+    old, local = await cards.find("staging"), await cards.find("local")
+    await cards.commit(_card("n4", "local"), "staging")
+    before = {"staging": "superseded", "production": "active", "local": "active"}
+    assert await cards.states() == before
+
+    # One of the two is not enough, and a card that stays replaced retires none.
+    await cards.commit(_card("n5", "staging"), "production")
+    assert await cards.states() == before
+    production = await cards.find("production")
+    cards.run, _ = await cards.memory.commit_chunk(
+        cards.run,
+        cards=[_card("n6", "staging")],
+        links=[_supersedes("n6", card["id"]) for card in (production, local)],
+        position={"session": 0, "after": 9},
+        usage={},
+        model="model",
+    )
+    assert await cards.states() == {
+        "staging": "active",
+        "production": "superseded",
+        "local": "superseded",
+    }
+    assert (await cards.find("staging"))["id"] == old["id"]
+
+
+async def test_a_curated_return_can_link_what_replaced_the_old_decision(tmp_path):
+    store = await _project(tmp_path)
+    await _enable(store)
+    cards = Cards(store)
+    await cards.commit(_card("n1", "staging"))
+    await cards.commit(_card("n2", "production"), "staging")
+
+    class Returning(ScriptedProvider):
+        async def complete(self, request):
+            # The model can only name a card its prompt shows.
+            shown = re.search(
+                r"\[(k\d)\][^\n]*Test API: production", request.messages[0].content
+            )
+            proposal = {
+                "kind": "decision",
+                "title": "Test API",
+                "summary": "staging",
+                "evidence": {"ref": "e1", "quote": "production is out of scope"},
+                "links": [{"to": shown[1], "type": "supersedes", "reason": "back"}],
+            }
+            self.answer = json.dumps({"cards": [proposal]})
+            return await super().complete(request)
+
+    provider = Returning()
+    await _finish(store, await _goal_chat(store))
+    await _run(_curator(store, provider, tmp_path))
+
+    assert len(provider.requests) == 1
+    assert "returned to an earlier choice" in provider.requests[0].instructions
+    assert await cards.states() == {"staging": "active", "production": "superseded"}
 
 
 @pytest.mark.parametrize("state", ["quarantined", "retracted", "contradicted"])

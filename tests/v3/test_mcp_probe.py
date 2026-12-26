@@ -2,6 +2,7 @@ from tests.v3.async_test_support import (
     anyio_backend as anyio_backend,
     close_database_handles as close_database_handles,
 )
+from datetime import timedelta
 import asyncio
 import json
 import sys
@@ -850,6 +851,55 @@ async def test_a_failed_probe_keeps_the_tools_of_an_unchanged_server(
         server_id,
         {"url": "https://other.invalid/api"},
         expected_revision=failed.revision,
+    )
+    await service.probe(server_id)
+    moved = await store.get(McpServerProfile, server_id)
+    assert moved.capabilities.tools == []
+
+
+@pytest.mark.parametrize("edited", [False, True])
+async def test_a_failed_probe_keeps_tools_an_earlier_release_saved_unless_edited(
+    tmp_path, monkeypatch, edited
+):
+    service, _requests, _recorded = _paged_probe(
+        tmp_path, monkeypatch, [(_named("a"), None)]
+    )
+    store, server_id = service.store, (await _probe_paged(service)).profile_id
+    saved = await store.get(McpServerProfile, server_id)
+    # Earlier releases saved the check's time and tools, and no connection.
+    checked_at = utc_now() - timedelta(minutes=1 if edited else 0)
+    await store.update(
+        McpServerProfile,
+        server_id,
+        {
+            "capabilities": saved.capabilities.model_copy(
+                update={"connection_sha256": None, "checked_at": checked_at}
+            ),
+            # The address changed after that check.
+            **({"url": "https://other.invalid/api"} if edited else {}),
+        },
+        expected_revision=saved.revision,
+    )
+
+    async def down(*_args, **_kwargs):
+        raise mcp.McpProbeError("connection refused")
+
+    monkeypatch.setattr(service, "_connect", down)
+    # The second failure finds the profile written by the first.
+    for _ in range(2):
+        assert not (await service.probe(server_id)).compatible
+        known = (await store.get(McpServerProfile, server_id)).capabilities
+        assert [tool.name for tool in known.tools] == ([] if edited else ["a"])
+        assert known.failed_at is not None
+    if edited:
+        return
+    # A later move to another server still drops them.
+    current = await store.get(McpServerProfile, server_id)
+    await store.update(
+        McpServerProfile,
+        server_id,
+        {"url": "https://other.invalid/api"},
+        expected_revision=current.revision,
     )
     await service.probe(server_id)
     moved = await store.get(McpServerProfile, server_id)
