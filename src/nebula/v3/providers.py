@@ -2178,7 +2178,7 @@ def _stream_error_frame(data: Any) -> ProviderError | None:
         # request invites the same call, so it is not an overload to retry.
         return ProviderToolCallError(message)
     status = int(error_code) if error_code and error_code.isdigit() else None
-    if status == 429 and _quota_exhausted(data, detail, error_code):
+    if status == 402 or _quota_exhausted(data, detail, error_code):
         return ProviderQuotaError(message)
     if status in _RETRYABLE_STATUS_CODES or (
         status is None and _transient_error(data, detail, error_code)
@@ -5136,7 +5136,17 @@ class OpenAICompatibleProvider(ModelProvider):
                 ],
             )
             replayed = [
-                (message, state if position in run.kept else None)
+                (
+                    message,
+                    # An empty list is no thinking to leave out, and routes
+                    # want it back as they sent it.
+                    state
+                    if position in run.kept
+                    or not _openrouter_replay_details(
+                        (state or {}).get("reasoning_details") or []
+                    )
+                    else None,
+                )
                 for position, (message, state) in enumerate(replayed)
             ]
         _replay_reasoning(payload, replayed, self.config.flavor, model)
@@ -6220,12 +6230,22 @@ _CLAUDE_MODEL = re.compile(
 )
 
 
-def _claude_model(model: str) -> tuple[str, tuple[int, int] | None] | None:
-    """Family and version of a Claude model id; ``None`` for a preview."""
+_CLAUDE_LATEST = re.compile(r"(?:^|\.)claude-(opus|sonnet|haiku|fable|mythos)-latest$")
+# Above every version a rule below names.
+_NEWEST_CLAUDE = (99, 0)
 
-    match = _CLAUDE_MODEL.search(model.casefold().rsplit("/", 1)[-1])
+
+def _claude_model(model: str) -> tuple[str, tuple[int, int] | None] | None:
+    """Family and version of a Claude model id; ``None`` for a preview.
+
+    A gateway's ``-latest`` alias follows the newest release of its family.
+    """
+
+    name = model.casefold().rsplit("/", 1)[-1]
+    match = _CLAUDE_MODEL.search(name)
     if match is None:
-        return None
+        latest = _CLAUDE_LATEST.search(name)
+        return (latest[1], _NEWEST_CLAUDE) if latest else None
     family, preview, major, minor = match.groups()
     if preview:
         return family, None

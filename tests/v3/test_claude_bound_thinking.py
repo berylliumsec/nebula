@@ -552,3 +552,52 @@ async def test_openrouter_recovers_from_a_relayed_refusal(monkeypatch, streamed)
     assert details(sent[5]) == 1
     assert sent[5]["messages"][-1]["role"] == "user"
     assert "Answer now." in json.dumps(sent[5]["messages"][-1])
+
+
+@pytest.mark.parametrize("model", ["google/gemini-3-pro", "anthropic/claude-opus-5.6"])
+@pytest.mark.parametrize(
+    "details", [[], [{"type": "reasoning.text", "text": "unsigned"}]]
+)
+def test_openrouter_gets_an_empty_details_list_back(monkeypatch, model, details):
+    monkeypatch.setenv("FAKE_KEY", "x")
+    provider = OpenAICompatibleProvider(
+        ProviderConfig(
+            id="router",
+            kind=ProviderKind.OPENAI_COMPATIBLE,
+            flavor=ProviderFlavor.OPENROUTER,
+            base_url="https://router.invalid",
+            default_model=model,
+            api_key_env="FAKE_KEY",
+            capabilities=ModelCapabilities(streaming=True, tools=True),
+        )
+    )
+    state = {"provider_id": "router", "model": model, "reasoning_details": details}
+    result = ModelToolResult(
+        call_id="1",
+        name="run",
+        arguments={},
+        output="ok",
+        response_group="r1",
+        reasoning_state=state,
+    )
+    payload, _ = provider._bound_payload(_request([result]), model)
+    (replayed,) = [m for m in payload["messages"] if m.get("tool_calls")]
+    assert replayed["reasoning_details"] == []
+
+
+def test_a_latest_alias_follows_the_rules_of_the_newest_release():
+    assert providers.thinks_with_bound_prefix("~anthropic/claude-opus-latest")
+    assert providers._claude_rejects_sampling("anthropic/claude-haiku-latest")
+    assert not providers.thinks_with_bound_prefix("claude-3-7-sonnet-latest")
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"code": 402, "message": "Insufficient credits"},
+        {"type": "billing_error", "message": "Check your payment details."},
+    ],
+)
+def test_spent_credit_inside_a_200_is_quota(error):
+    failure = providers._stream_error_frame({"error": error})
+    assert isinstance(failure, providers.ProviderQuotaError)
