@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 func check(_ condition: @autoclosure () -> Bool, _ label: String) {
     guard condition() else { fatalError(label) }
@@ -25,6 +26,11 @@ check(ServerAddress.pairingURL(link.url!, server: server) == pairing, "Accept na
 let pairingPage = ServerAddress.pairingPage(pairing, on: URL(string: "http://127.0.0.1:48173/")!, attempt: "one")!
 check(pairingPage.absoluteString == "http://127.0.0.1:48173/?pairing_attempt=one#" + pairing.fragment!, "Redeem the link on the page's own origin")
 print("6 pairing-link checks passed")
+let page = URL(string: "http://127.0.0.1:48173/")!
+check(ServerAddress.isPageBlob(URL(string: "blob:http://127.0.0.1:48173/5e8c")!, origin: page), "A file the page built is its own")
+check(!ServerAddress.isPageBlob(URL(string: "blob:http://evil.test/5e8c")!, origin: page) && !ServerAddress.isPageBlob(page, origin: page), "Another origin's file is not")
+check(ServerAddress.downloadName("notes.md") == "notes.md" && ServerAddress.downloadName("../../a/b.txt") == "b.txt" && ServerAddress.downloadName("..") == "download" && ServerAddress.downloadName("") == "download" && ServerAddress.downloadName(String(repeating: "語", count: 100) + ".md").utf8.count <= 200, "A download has one plain file name")
+print("3 download checks passed")
 let vpn = ServerAddress.parse("http://10.10.0.2:8000")!
 let lan = ServerAddress.parse("192.168.1.155:8000")!
 var history = ServerHistory.remember(vpn, in: [])
@@ -108,5 +114,26 @@ var restarted: Bool?
 localServer.start(restart: true) { restarted = $0 }
 check(wait { restarted != nil } && restarted == true, "Returning to the app rebinds a listener that still looks ready")
 check(fetchStatus(LocalUIServer.origin) == 200, "Bundled UI is served after the rebind")
+var answers: [Bool] = []
+localServer.start(restart: true) { answers.append($0) }
+localServer.start(restart: true) { answers.append($0) }
+check(wait { answers.count == 2 } && answers == [true, true], "A listener replaced before it was ready still answers its caller")
+var reached: [URL] = []
+localServer.onReached = { reached.append($0) }
+localServer.upstream = URL(string: "http://127.0.0.1:9/")!
+check(fetchStatus(URL(string: "http://127.0.0.1:48173/api/v1/health")!) == 502 && reached.isEmpty, "A server that does not answer is not reached")
+let standInCore = try! NWListener(using: .tcp, on: .any)
+standInCore.newConnectionHandler = { connection in
+    connection.start(queue: .main)
+    connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { _, _, _, _ in
+        connection.send(content: Data("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8), completion: .contentProcessed { _ in connection.cancel() })
+    }
+}
+standInCore.start(queue: .main)
+check(wait { (standInCore.port?.rawValue ?? 0) != 0 }, "Stand-in Core listens")
+let coreURL = URL(string: "http://127.0.0.1:\(standInCore.port!.rawValue)/")!
+localServer.upstream = coreURL
+check(fetchStatus(URL(string: "http://127.0.0.1:48173/api/v1/health")!) == 200 && wait { !reached.isEmpty } && reached.first == coreURL, "A server that answers is reached")
+standInCore.cancel()
 try? FileManager.default.removeItem(at: webRoot)
-print("5 loopback listener recovery checks passed")
+print("9 loopback listener recovery checks passed")

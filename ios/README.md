@@ -104,8 +104,9 @@ xcodebuild -project Nebula.xcodeproj -scheme Nebula -configuration Release \
 
 App source and unsigned build are not physical-device acceptance. See QUALITY.md
 for required pairing, chat, reconnect, keyboard, rotation, and browser evidence.
-Web downloads, external authentication redirects, and permission-dependent media
-workflows have not yet been validated in this shell.
+Files the page builds or offers for download open the iOS share sheet; that has
+not been checked on a device yet. External authentication redirects and
+permission-dependent media workflows have not yet been validated in this shell.
 
 ## Pairing
 
