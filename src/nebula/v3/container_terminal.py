@@ -169,6 +169,10 @@ TERMINAL_PS0 = terminal_ps0(TERMINAL_AUDIT_PREVIEW_NONCE)
 TERMINAL_PROMPT_COMMAND = terminal_prompt_command(TERMINAL_AUDIT_PREVIEW_NONCE)
 
 
+# Not a failure of the terminal: only this view lost it to another one.
+TERMINAL_OPENED_ELSEWHERE = "terminal_opened_elsewhere"
+
+
 class ContainerTerminalError(RuntimeError):
     def __init__(self, code: str, detail: str, *, status_code: int = 409) -> None:
         super().__init__(detail)
@@ -406,6 +410,12 @@ class _TerminalReservation:
     next_sequence: int = 1
     attachment: "ContainerTerminalAttachment | None" = None
     idempotency_key: tuple[str, str] | None = None
+    # Issued to a view that wants to take this terminal over. It is a second
+    # one-use ticket beside ``websocket_ticket``, so a view that only waits
+    # cannot end the reconnect of the view in use.
+    recovery_ticket: str | None = None
+    # Tickets another view made useless, so their holders can be told why.
+    superseded_tickets: deque[str] = field(default_factory=lambda: deque(maxlen=16))
 
 
 @dataclass(frozen=True, slots=True)
@@ -1080,12 +1090,13 @@ class ContainerTerminalService:
         """Issue a fresh one-use ticket for this Project's active terminal.
 
         Recovery never creates a process or extends a running session's
-        disconnect grace. Repeated authenticated calls rotate the outstanding
+        disconnect grace. Repeated authenticated calls rotate the one recovery
         ticket, so a response lost during a webview restart can be retried
-        without retaining multiple valid credentials. If the old route has
-        not detached yet, the fresh ticket remains outstanding while attach()
-        rejects a second live socket; the bounded client retry can claim it
-        after the old transport closes.
+        without collecting valid credentials. The view in use keeps its own
+        reconnect ticket: if its transport drops briefly, either view may
+        attach first. While it is attached, attach() rejects a second live
+        socket and the bounded client retry can claim the terminal after the
+        old transport closes; that ends the older view's ticket.
         """
 
         (await self.store.get(Engagement, engagement_id))
@@ -1195,11 +1206,16 @@ class ContainerTerminalService:
             ticket_expires_at = now + timedelta(seconds=self.reconnect_grace_seconds)
 
         ticket = secrets.token_urlsafe(32)
-        session.websocket_ticket = ticket
-        session.ticket_expires_at = ticket_expires_at
-        if session.attachment is not None:
-            session.attachment.reconnect_ticket = ticket
-        elif session.state == "running" and session.grace_task is None:
+        if session.recovery_ticket is not None:
+            session.superseded_tickets.append(session.recovery_ticket)
+        session.recovery_ticket = ticket
+        if session.attachment is None:
+            session.ticket_expires_at = ticket_expires_at
+        if (
+            session.attachment is None
+            and session.state == "running"
+            and session.grace_task is None
+        ):
             session.grace_task = create_diagnostic_task(
                 self._expire_reconnect_grace(session.id),
                 feature="terminal",
@@ -1241,6 +1257,7 @@ class ContainerTerminalService:
                     "ticket_used", "terminal WebSocket ticket has already been used"
                 )
             self._validate_ticket_locked(session, ticket)
+            self._spend_ticket_locked(session, ticket)
             session.state = "claimed"
             self._rotate_ticket_locked(session)
             self._cancel_session_task_locked(session, "expiry_task")
@@ -1266,6 +1283,15 @@ class ContainerTerminalService:
         launch_required = False
         async with self._lock:
             session = self._require_session_locked(session_id)
+            if any(
+                hmac.compare_digest(superseded, ticket)
+                for superseded in session.superseded_tickets
+            ):
+                raise ContainerTerminalError(
+                    TERMINAL_OPENED_ELSEWHERE,
+                    "This terminal was opened in another tab or window. "
+                    "It is still running there.",
+                )
             if session.attachment is not None:
                 raise ContainerTerminalError(
                     "terminal_attached",
@@ -1300,6 +1326,7 @@ class ContainerTerminalService:
                 replay_truncated=(after_sequence < oldest_sequence - 1),
                 next_sequence=next_sequence,
             )
+            self._spend_ticket_locked(session, ticket)
             session.websocket_ticket = reconnect_ticket
             session.ticket_expires_at = None
             session.attachment = attachment
@@ -1411,9 +1438,16 @@ class ContainerTerminalService:
                     return output
                 session = self._sessions.get(attachment.session_id)
                 if session is not None and session.attachment is attachment:
-                    for output in session.replay:
-                        if output.sequence < attachment.next_sequence:
-                            continue
+                    # Replay sequences are contiguous, so the next one is found
+                    # by position; a scan here took seconds on many small chunks.
+                    replay = session.replay
+                    index = (
+                        max(0, attachment.next_sequence - replay[0].sequence)
+                        if replay
+                        else 0
+                    )
+                    if index < len(replay):
+                        output = replay[index]
                         attachment.next_sequence = output.sequence + 1
                         return output
                 if (
@@ -2255,12 +2289,25 @@ class ContainerTerminalService:
             raise ContainerTerminalError(
                 "ticket_expired", "terminal WebSocket ticket has expired"
             )
-        if not hmac.compare_digest(session.websocket_ticket, ticket):
+        if not hmac.compare_digest(session.websocket_ticket, ticket) and not (
+            session.recovery_ticket is not None
+            and hmac.compare_digest(session.recovery_ticket, ticket)
+        ):
             raise ContainerTerminalError(
                 "ticket_invalid",
                 "terminal WebSocket ticket is invalid",
                 status_code=401,
             )
+
+    @staticmethod
+    def _spend_ticket_locked(session: _TerminalReservation, ticket: str) -> None:
+        """Retire the view in use when a waiting view claims the terminal."""
+
+        if session.recovery_ticket is not None and hmac.compare_digest(
+            session.recovery_ticket, ticket
+        ):
+            session.superseded_tickets.append(session.websocket_ticket)
+            session.recovery_ticket = None
 
     @staticmethod
     def _rotate_ticket_locked(session: _TerminalReservation) -> None:

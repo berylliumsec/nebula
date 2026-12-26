@@ -69,19 +69,27 @@ class Worker:
                     "stream",
                     "execute_result",
                     "display_data",
+                    "update_display_data",
                     "error",
                     "clear_output",
                 }:
                     event = {"kind": kind, "content": content}
                     encoded = json.dumps(event, ensure_ascii=False).encode("utf-8")
                     if len(encoded) > 2_000_000:
-                        event = {
-                            "kind": "stream",
-                            "content": {
-                                "name": "stderr",
-                                "text": "[Notebook output exceeded 2 MB and was truncated]",
-                            },
-                        }
+                        note = "[Notebook output exceeded 2 MB and was truncated]"
+                        transient = content.get("transient") or {}
+                        if transient.get("display_id"):
+                            # Keep the ID, so a later update still finds it.
+                            event["content"] = {
+                                "data": {"text/plain": note},
+                                "metadata": {},
+                                "transient": {"display_id": transient["display_id"]},
+                            }
+                        else:
+                            event = {
+                                "kind": "stream",
+                                "content": {"name": "stderr", "text": note},
+                            }
                     await self.send({"type": "event", "run_id": run_id, "event": event})
                     if kind == "error":
                         status = "failed"
@@ -127,13 +135,19 @@ class Worker:
             await self.kernel.interrupt_kernel()
             await self.send({"type": "ack", "id": request_id})
         elif operation == "restart":
-            if self.active is not None:
+            if self.active is not None and frame.get("end_running") is not True:
                 await self.send(
                     {"type": "error", "id": request_id, "detail": "kernel is busy"}
                 )
                 return
+            try:
+                # Kills the kernel, so a cell that ignores interrupts ends too.
+                await self.kernel.restart_kernel(now=True)
+            finally:
+                if (active := self.active) is not None:
+                    active.cancel()
+                    await asyncio.gather(active, return_exceptions=True)
             self.client.stop_channels()
-            await self.kernel.restart_kernel(now=True)
             self.client = self.kernel.client()
             self.client.start_channels()
             await self.client.wait_for_ready(timeout=30)
@@ -155,12 +169,17 @@ async def main() -> None:
             line = await asyncio.to_thread(sys.stdin.readline)
             if not line:
                 break
+            request_id = None
             try:
-                await worker.handle(json.loads(line))
+                frame = json.loads(line)
+                request_id = frame.get("id")
+                await worker.handle(frame)
             except SystemExit:
                 break
             except Exception as exc:
-                await worker.send({"type": "error", "detail": str(exc)})
+                await worker.send(
+                    {"type": "error", "id": request_id, "detail": str(exc)}
+                )
     finally:
         if worker.active is not None:
             worker.active.cancel()

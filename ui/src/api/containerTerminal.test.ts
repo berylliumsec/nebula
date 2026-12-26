@@ -211,6 +211,60 @@ describe("ContainerTerminalSocket", () => {
     socket.dispose();
   });
 
+  it("stops over HTTP when a blocked shell never answers the close frame", async () => {
+    vi.useFakeTimers();
+    const states: string[] = [];
+    const errors: string[] = [];
+    const exits: string[] = [];
+    let answer: { resolve: () => void; reject: (reason: Error) => void } | undefined;
+    const stop = vi.fn(() => new Promise<void>((resolve, reject) => { answer = { resolve, reject }; }));
+    const socket = new ContainerTerminalSocket({
+      apiBaseUrl: "http://127.0.0.1:8765/api/v1",
+      session: {
+        sessionId: "terminal-blocked",
+        createdAt: "2026-07-15T12:00:00Z",
+        websocketTicket: "ticket-blocked",
+        ticketExpiresAt: "2026-07-13T18:00:00Z",
+        websocketPath: "/api/v1/container-terminals/terminal-blocked/ws",
+        reconnectGraceSeconds: 600,
+        replayMaxBytes: 1_048_576,
+        lastSequence: 0,
+      },
+      websocketFactory: (url, protocols) => new MockTerminalWebSocket(url, protocols) as unknown as WebSocket,
+      onState: (state) => states.push(state),
+      onOutput: vi.fn(),
+      onError: (code, detail) => errors.push(`${code}: ${detail}`),
+      onExit: ({ outcome }) => exits.push(outcome),
+      stop,
+    });
+    socket.connect();
+    const transport = MockTerminalWebSocket.instance!;
+    transport.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ type: "ready", reconnect_ticket: "next" }) }));
+
+    socket.requestClose();
+    expect(states.at(-1)).toBe("closing");
+    expect(stop).toHaveBeenCalledTimes(1);
+    answer!.reject(new Error("container runtime refused stop"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatch(/^stop_failed: container runtime refused stop/);
+    expect(states.at(-1)).toBe("ready");
+    expect(exits).toEqual([]);
+
+    socket.requestClose();
+    expect(stop).toHaveBeenCalledTimes(2);
+    answer!.resolve();
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(exits).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(exits).toEqual(["closed"]);
+    expect(states.at(-1)).toBe("closed");
+    expect(transport.readyState).toBe(3);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(MockTerminalWebSocket.instances).toHaveLength(1);
+    expect(exits).toEqual(["closed"]);
+  });
+
   it("reconnects with a rotated ticket, requests missed output, and ignores duplicates", async () => {
     vi.useFakeTimers();
     const errors: Array<{ code: string; detail: string }> = [];

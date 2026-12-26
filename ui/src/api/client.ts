@@ -7476,8 +7476,9 @@ export class ApiClient {
     return this.request(`engagements/${encodeURIComponent(projectId)}/notebooks/runs/${encodeURIComponent(runId)}/interrupt`, {method: "POST"});
   }
 
-  restartNotebookKernel(projectId: string, path: string): Promise<{restarted: boolean}> {
-    return this.request(`engagements/${encodeURIComponent(projectId)}/notebooks/kernel/restart`, {method: "POST", body: JSON.stringify({path})});
+  /** `endRunningCells` ends running and queued cells; pass it only after the operator confirmed that. */
+  restartNotebookKernel(projectId: string, path: string, endRunningCells = false): Promise<{restarted: boolean}> {
+    return this.request(`engagements/${encodeURIComponent(projectId)}/notebooks/kernel/restart`, {method: "POST", body: JSON.stringify({path, end_running_cells: endRunningCells})});
   }
 
   installNotebookPackage(projectId: string, path: string, requirement: string): Promise<{requirement: string; installed: boolean; detail: string; restart_recommended: boolean}> {

@@ -284,9 +284,11 @@ function LiveContainerTerminal({
       }),
       onExit: (result) => {
         setExit(result);
-        if (result.detail) setError(result.detail);
+        if (result.outcome === "opened_elsewhere") setError(undefined);
+        else if (result.detail) setError(result.detail);
         onExit(result);
       },
+      stop: () => api.closeContainerTerminal(engagementId, session.sessionId),
     });
     socketRef.current = socket;
     const input = terminal.onData((data) => {
@@ -343,7 +345,7 @@ function LiveContainerTerminal({
       fitRef.current = undefined;
       terminal.dispose();
     };
-  }, [apiBaseUrl, apiToken, selectionActions, session]);
+  }, [api, apiBaseUrl, apiToken, engagementId, selectionActions, session]);
 
   useEffect(() => {
     activeRef.current = active;
@@ -409,6 +411,7 @@ function LiveContainerTerminal({
   return <div className="container-terminal-live compact-terminal-live">
     {actionHost ? active && createPortal(controls, actionHost) : <header>{controls}</header>}
     <div className="terminal-live-notices">
+      {exit?.outcome === "opened_elsewhere" && <p role="status">{exit.detail}</p>}
       {Boolean(error) && <DiagnosticErrorNotice error={error} fallback="The terminal operation could not be completed." compact />}
       {managementError && <DiagnosticErrorNotice error={managementError} fallback="The terminal could not be stopped." compact />}
       {(auditWarningCount > 0 || auditHealthUnavailable) && <p className="terminal-audit-warning" role="alert"><AlertTriangle size={14} /> {auditHealthUnavailable ? "Terminal audit health is unavailable. Capture failures cannot be ruled out." : `${auditWarningCount} terminal audit warning${auditWarningCount === 1 ? "" : "s"} detected. Review Terminal Audit for classification, truncation, interruption, recovery, or persistence gaps.`}</p>}

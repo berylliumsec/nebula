@@ -265,6 +265,7 @@ from .container_terminal import (
     ContainerTerminalStartResponse,
     MAX_TERMINAL_INPUT_BYTES,
     TERMINAL_MAX_DURATION_SECONDS,
+    TERMINAL_OPENED_ELSEWHERE,
 )
 from .database import Database, DatabaseBusyError
 from .work_priority import forget as forget_work_priority
@@ -1101,6 +1102,11 @@ class CodeCompletionResponse(NebulaModel):
 
 class NotebookCreateRequest(NebulaModel):
     path: str = Field(min_length=1, max_length=4096)
+
+
+class NotebookRestartRequest(NotebookCreateRequest):
+    # Set only after the operator confirmed that running cells are ended.
+    end_running_cells: bool = False
 
 
 class NotebookCellRequest(NebulaModel):
@@ -6044,6 +6050,32 @@ def create_execution_kernel(
                 after_sequence=after_sequence,
             )
         except ContainerTerminalError as exc:
+            if exc.code == TERMINAL_OPENED_ELSEWHERE:
+                # A refused handshake reaches a browser as close code 1006
+                # without a reason, so the view would keep retrying. Accept
+                # and end this view; the terminal itself is untouched.
+                emit_diagnostic(
+                    "info",
+                    "terminal",
+                    "terminal.stream.opened_elsewhere",
+                    "A terminal view ended because another view took it over.",
+                    outcome="denied",
+                    stage="stream-negotiation",
+                    request_id=request_id,
+                    session_id=session_id,
+                )
+                await websocket.accept(subprotocol=terminal_protocol)
+                await websocket.send_json(
+                    {
+                        "type": "exit",
+                        "exit_code": None,
+                        "outcome": "opened_elsewhere",
+                        "error_code": exc.code,
+                        "detail": exc.detail,
+                    }
+                )
+                await websocket.close(code=4409, reason=exc.detail[:120])
+                return
             frame = stream_error_frame(
                 feature="terminal",
                 code=exc.code,
@@ -9627,9 +9659,11 @@ def create_execution_kernel(
         dependencies=[Depends(require_auth)],
     )
     async def restart_notebook_kernel(
-        engagement_id: str, body: NotebookCreateRequest
+        engagement_id: str, body: NotebookRestartRequest
     ) -> dict[str, Any]:
-        return await notebook_service.restart(engagement_id, body.path)
+        return await notebook_service.restart(
+            engagement_id, body.path, end_running_cells=body.end_running_cells
+        )
 
     @app.post(
         f"{API_PREFIX}/engagements/{{engagement_id}}/notebooks/packages",

@@ -106,8 +106,7 @@ async def test_a_notebook_runs_again_after_its_worker_reader_ended(tmp_path):
         await asyncio.gather(*notebooks._drains.values(), return_exceptions=True)
 
 
-@pytest.mark.parametrize("alive", [True, False])
-async def test_a_silent_cell_waits_while_its_kernel_lives(monkeypatch, alive):
+def _worker_module(monkeypatch):
     monkeypatch.setitem(
         sys.modules,
         "jupyter_client",
@@ -117,6 +116,12 @@ async def test_a_silent_cell_waits_while_its_kernel_lives(monkeypatch, alive):
     spec = importlib.util.spec_from_file_location("notebook_worker_under_test", script)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("alive", [True, False])
+async def test_a_silent_cell_waits_while_its_kernel_lives(monkeypatch, alive):
+    module = _worker_module(monkeypatch)
     silent = [queue.Empty()] * 3
 
     class Client:
@@ -158,3 +163,64 @@ async def test_a_silent_cell_waits_while_its_kernel_lives(monkeypatch, alive):
         assert not errors
     else:
         assert "outcome is unknown" in errors[0]["evalue"]
+
+
+async def test_worker_restart_ends_a_busy_kernel_only_when_asked(monkeypatch):
+    module = _worker_module(monkeypatch)
+    calls = []
+    messages: asyncio.Queue = asyncio.Queue()
+    updated = {"data": {"text/plain": "2"}, "transient": {"display_id": "d"}}
+    messages.put_nowait(
+        {
+            "parent_header": {"msg_id": "message"},
+            "msg_type": "update_display_data",
+            "content": updated,
+        }
+    )
+
+    class Client:
+        def execute(self, *_args, **_options):
+            return "message"
+
+        async def get_iopub_msg(self, timeout):
+            return await messages.get()
+
+        def stop_channels(self):
+            calls.append("stop")
+
+        def start_channels(self):
+            calls.append("start")
+
+        async def wait_for_ready(self, timeout):
+            calls.append("ready")
+
+    async def restart_kernel(now):
+        calls.append(f"restart now={now}")
+
+    frames = []
+
+    async def send(frame):
+        frames.append(frame)
+
+    worker = module.Worker()
+    worker.kernel = SimpleNamespace(restart_kernel=restart_kernel, client=Client)
+    worker.client = Client()
+    worker.send = send
+    await worker.handle({"op": "run", "run_id": "run", "code": "loop()"})
+    for _ in range(100):
+        await asyncio.sleep(0)
+    assert frames[1:] and frames[1]["event"] == {
+        "kind": "update_display_data",
+        "content": updated,
+    }
+
+    await worker.handle({"op": "restart", "id": "1"})
+    assert frames[-1] == {"type": "error", "id": "1", "detail": "kernel is busy"}
+    assert calls == []
+
+    await worker.handle({"op": "restart", "id": "2", "end_running": True})
+    assert frames[-2] == {"type": "result", "run_id": "run", "status": "interrupted"}
+    assert frames[-1] == {"type": "ack", "id": "2"}
+    assert calls[0] == "restart now=True"
+    assert calls[-1] == "ready"
+    assert worker.active is None

@@ -41,7 +41,12 @@ export interface ContainerTerminalSocketOptions {
   }) => void;
   onExit?: (result: ContainerTerminalExit) => void;
   onError?: (code: string, detail: string, metadata?: ContainerTerminalErrorMetadata) => void;
+  /** Stops the terminal without the WebSocket, whose input can be blocked by a program that does not read. */
+  stop?: () => Promise<void>;
 }
+
+// How long a confirmed stop waits for the last output and exit frame.
+const STOP_EXIT_WAIT_MILLISECONDS = 2_000;
 
 const TERMINAL_PROTOCOL = "nebula.container-terminal.v1";
 
@@ -68,6 +73,8 @@ export class ContainerTerminalSocket {
   private disposed = false;
   private closeRequested = false;
   private closeFrameSent = false;
+  private stopPending = false;
+  private stopTimer?: ReturnType<typeof globalThis.setTimeout>;
   private currentTicket: string;
   private lastSequence: number;
   private reconnectGraceMilliseconds: number;
@@ -128,6 +135,12 @@ export class ContainerTerminalSocket {
       if (this.socket === socket) this.socket = undefined;
       if (this.disposed) return;
       if (this.exitReceived) return;
+      if (this.stopTimer !== undefined) {
+        this.finishStopped();
+        return;
+      }
+      // Core's answer to the stop request decides what happened.
+      if (this.stopPending) return;
       if (this.closeFrameSent) {
         this.failConnection(this.closeDetail(event));
         return;
@@ -159,14 +172,58 @@ export class ContainerTerminalSocket {
       this.closeFrameSent = true;
       this.send({ type: "close" });
     }
+    if (!this.options.stop || this.stopPending) return;
+    this.stopPending = true;
+    void this.options.stop().then(() => this.stopConfirmed(), (reason: unknown) => {
+      void logCaughtDiagnostic("interface.container_terminal.stop_failed", "The terminal could not be stopped.", reason, "container_terminal");
+      this.stopFailed(reason);
+    });
+  }
+
+  private stopConfirmed(): void {
+    this.stopPending = false;
+    if (this.disposed || this.exitReceived) return;
+    if (this.socket?.readyState === 1) {
+      this.stopTimer = globalThis.setTimeout(() => this.finishStopped(), STOP_EXIT_WAIT_MILLISECONDS);
+      return;
+    }
+    this.finishStopped();
+  }
+
+  private stopFailed(reason: unknown): void {
+    this.stopPending = false;
+    // The close frame may have stopped it although this request failed.
+    if (this.disposed || this.exitReceived) return;
+    this.closeRequested = false;
+    this.closeFrameSent = false;
+    const detail = reason instanceof Error && reason.message ? reason.message : "Could not stop this terminal.";
+    this.options.onError?.("stop_failed", detail);
+    if (this.socket) this.setState(this.connectionReady ? "ready" : "reconnecting");
+    else if (this.reconnectTimer === undefined) this.scheduleReconnect(detail);
+    else this.setState("reconnecting");
+  }
+
+  private finishStopped(): void {
+    if (this.disposed || this.exitReceived) return;
+    this.exitReceived = true;
+    this.clearTimers();
+    const socket = this.socket;
+    this.socket = undefined;
+    socket?.close();
+    this.setState("closed");
+    this.options.onExit?.({ outcome: "closed" });
+  }
+
+  private clearTimers(): void {
+    if (this.reconnectTimer !== undefined) globalThis.clearTimeout(this.reconnectTimer);
+    if (this.stopTimer !== undefined) globalThis.clearTimeout(this.stopTimer);
+    this.reconnectTimer = undefined;
+    this.stopTimer = undefined;
   }
 
   dispose(): void {
     this.disposed = true;
-    if (this.reconnectTimer !== undefined) {
-      globalThis.clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = undefined;
-    }
+    this.clearTimers();
     const socket = this.socket;
     this.socket = undefined;
     if (!socket) return;
@@ -286,10 +343,7 @@ export class ContainerTerminalSocket {
     }
     if (value.type === "exit") {
       this.exitReceived = true;
-      if (this.reconnectTimer !== undefined) {
-        globalThis.clearTimeout(this.reconnectTimer);
-        this.reconnectTimer = undefined;
-      }
+      this.clearTimers();
       this.setState("closed");
       this.options.onExit?.({
         detail: typeof value.detail === "string" ? value.detail : undefined,

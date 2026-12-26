@@ -1,9 +1,14 @@
-import {act, fireEvent, render, screen, waitFor} from "@testing-library/react";
+import {act, fireEvent, render as renderPlain, screen, waitFor} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {beforeEach, expect, it, vi} from "vitest";
 import type {ApiClient} from "../api/client";
 import type {NotebookFile} from "../api/types";
+import type {ReactElement} from "react";
+import {DialogProvider} from "./DialogSystem";
+import {applyOutputEvents, noOutputs} from "./notebookOutputs";
 import {NotebookPanel} from "./NotebookPanel";
+
+const render = (panel: ReactElement) => renderPlain(panel, {wrapper: DialogProvider});
 
 vi.mock("./CodeMirrorSurface", () => ({CodeMirrorSurface: ({value, onChange, onSave, ariaLabel}: {value: string; onChange: (value: string) => void; onSave: () => void; ariaLabel: string}) => <textarea aria-label={ariaLabel} value={value} onChange={event => onChange(event.target.value)} onKeyDown={event => {if ((event.ctrlKey || event.metaKey) && event.key === "s") onSave();}} />}));
 
@@ -48,6 +53,66 @@ it("reports when restart found no active kernel instead of claiming variables we
   expect(screen.getByRole("status")).not.toHaveTextContent("variables were cleared");
   await user.click(screen.getByRole("button", {name: "Restart"}));
   expect(await screen.findByRole("status")).toHaveTextContent("Kernel restarted; variables were cleared.");
+});
+
+it("restarts a busy kernel only after confirming that its cell is ended", async () => {
+  const user = userEvent.setup();
+  const run = {id: "run1", engagement_id: "p", notebook_path: "quick.ipynb", cell_id: "cell1", status: "running", detail: "", revision: 1};
+  api.listNotebookRuns.mockResolvedValue([run]);
+  render(<NotebookPanel api={api as unknown as ApiClient} projectId="p" active path="quick.ipynb" onPathChange={vi.fn()} onProjectSettings={vi.fn()} />);
+  await screen.findByRole("button", {name: "Interrupt cell"});
+  await user.click(screen.getByRole("button", {name: "Restart"}));
+  expect(screen.getByRole("dialog", {name: "Restart the kernel?"})).toHaveTextContent(/ends the running cell.*may already have had effects/);
+  await user.click(screen.getByRole("button", {name: "Cancel"}));
+  expect(api.restartNotebookKernel).not.toHaveBeenCalled();
+
+  let answer: (value: {restarted: boolean}) => void = () => undefined;
+  api.restartNotebookKernel.mockImplementationOnce(() => new Promise(resolve => {answer = resolve;}));
+  await user.click(screen.getByRole("button", {name: "Restart"}));
+  await user.click(screen.getByRole("button", {name: "End cell and restart"}));
+  expect(api.restartNotebookKernel).toHaveBeenCalledWith("p", "quick.ipynb", true);
+  expect(screen.getByRole("button", {name: "Restarting…"})).toBeDisabled();
+  api.listNotebookRuns.mockResolvedValue([{...run, status: "interrupted", detail: "The kernel was restarted while this cell ran."}]);
+  await act(async () => answer({restarted: true}));
+  expect(await screen.findByText("Kernel restarted; variables were cleared.")).toBeVisible();
+  expect(await screen.findByText("The kernel was restarted while this cell ran.")).toHaveAttribute("role", "status");
+});
+
+it("applies display updates and clears to live output", async () => {
+  api.listNotebookRuns.mockResolvedValue([{id: "run1", engagement_id: "p", notebook_path: "quick.ipynb", cell_id: "cell1", status: "running", detail: "", revision: 1}]);
+  let sequence = 0;
+  let emit: (kind: string, content: unknown) => void = () => undefined;
+  api.watchNotebookRun.mockImplementation((_projectId: string, _runId: string, _cursor: number, onEvent: (event: unknown) => void) => {
+    emit = (kind, content) => act(() => onEvent({sequence: ++sequence, event_type: "notebook.output", payload: {kind, content}}));
+    return new Promise(() => undefined);
+  });
+  const display = (text: string, id = "d") => ({data: {"text/plain": text}, metadata: {}, transient: {display_id: id}});
+  const view = render(<NotebookPanel api={api as unknown as ApiClient} projectId="p" active path="quick.ipynb" onPathChange={vi.fn()} onProjectSettings={vi.fn()} />);
+  const shown = () => [...view.container.querySelectorAll(".notebook-outputs > *")].map(item => item.textContent);
+  await waitFor(() => expect(api.watchNotebookRun).toHaveBeenCalled());
+  emit("display_data", display("10%"));
+  emit("stream", {name: "stdout", text: "log"});
+  emit("update_display_data", display("90%"));
+  emit("update_display_data", display("elsewhere", "other-cell"));
+  expect(shown()).toEqual(["90%", "log"]);
+  emit("clear_output", {wait: true});
+  expect(shown()).toEqual(["90%", "log"]);
+  emit("stream", {name: "stdout", text: "redrawn"});
+  expect(shown()).toEqual(["redrawn"]);
+  emit("clear_output", {wait: false});
+  expect(shown()).toEqual([]);
+});
+
+it("keeps bounded live output and counts the rest", () => {
+  const event = (sequence: number, kind: string, content: unknown) => ({sequence, event_type: "notebook.output", payload: {kind, content}});
+  const image = {data: {"image/png": "A".repeat(1_900_000)}, metadata: {}};
+  let live = noOutputs;
+  for (let index = 0; index < 15; index += 1) live = applyOutputEvents(live, [event(index, "display_data", image)]);
+  expect(live.outputs).toHaveLength(10);
+  expect(live.omitted).toBe(5);
+  live = applyOutputEvents(live, [event(16, "clear_output", {wait: true}), event(17, "display_data", image)]);
+  expect(live.outputs).toHaveLength(1);
+  expect(live.omitted).toBe(0);
 });
 
 it("saves a changed cell before queueing execution", async () => {
