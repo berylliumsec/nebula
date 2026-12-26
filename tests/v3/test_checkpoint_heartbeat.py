@@ -253,7 +253,8 @@ async def test_rolled_back_input_preserves_generation(cluster):
             await session.execute(
                 update(EntityRow).where(EntityRow.id == "project").values(revision=99)
             )
-            assert await read_checkpoint_generation(session, "project") > before
+            # SQLite advances it at once, PostgreSQL with the commit.
+            assert await read_checkpoint_generation(session, "project") >= before
             raise RuntimeError("rollback fixture")
     assert await generation(database) == before
 
@@ -425,3 +426,43 @@ async def test_slow_recovery_claim_scan_does_not_block_lease_renewal(
         if not pending.done():
             pending.cancel()
         await asyncio.gather(pending, return_exceptions=True)
+
+
+async def test_publication_waits_for_a_write_in_progress(cluster):
+    """A write already under way when a checkpoint is published rejects it."""
+
+    owner = cluster[0][0]
+    if owner.database.engine.dialect.name != "postgresql":
+        pytest.skip("SQLite has one writer at a time")
+    lease = await owner.claim_project("project", "old")
+    scanned = await generation(owner.database)
+
+    async def publish():
+        async with owner.fenced(lease) as session:
+            await assert_checkpoint_generation(session, "project", scanned)
+
+    async with cluster[0][1].database.session() as session:
+        await session.execute(
+            update(EntityRow).where(EntityRow.id == "project").values(revision=99)
+        )
+        publishing = asyncio.create_task(publish())
+        done, _ = await asyncio.wait({publishing}, timeout=0.5)
+        assert not done
+    with pytest.raises(CoordinationConflict, match="changed"):
+        await publishing
+
+
+async def test_a_unit_advances_each_of_its_projects_once_with_savepoints(cluster):
+    database = cluster[0][0].database
+    if database.engine.dialect.name != "postgresql":
+        pytest.skip("SQLite advances the counter at each statement")
+    before = {key: await generation(database, key) for key in ("project", "other")}
+    async with database.session() as session:
+        change = update(EntityRow).where(EntityRow.id == "project")
+        savepoint = await session.begin_nested()
+        await session.execute(change.values(revision=98))
+        await savepoint.rollback()
+        for revision in (99, 100):
+            await session.execute(change.values(revision=revision))
+    assert await generation(database) == before["project"] + 1
+    assert await generation(database, "other") == before["other"]

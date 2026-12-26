@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 
-from builtins import BaseExceptionGroup
 import asyncio
 import fcntl
 import os
@@ -125,6 +124,60 @@ class _CancelSafeQueue(AsyncAdaptedQueue):
 
 class _CancelSafePool(AsyncAdaptedQueuePool):
     _queue_class = _CancelSafeQueue
+
+
+def _reset_returned(connection: Any, _record: Any, state: Any) -> None:
+    """Roll back a connection on its way to the pool, keeping its slot.
+
+    SQLAlchemy closes a connection whose reset is cancelled but never checks
+    its slot in, so each such cancellation shrank the pool for good. Only an
+    ordinary failure returns the slot; the cancellation is delivered again at
+    the task's next await.
+    """
+
+    if state.transaction_was_reset or state.terminate_only or not state.asyncio_safe:
+        return
+    try:
+        connection.rollback()
+    except asyncio.CancelledError as cancelled:
+        task = asyncio.current_task()
+        if task is not None:
+            # One request in total, or asyncio.timeout would not know its own.
+            task.uncancel()
+            task.cancel(*cancelled.args)
+        raise DisconnectionError(
+            "a cancelled task was returning this connection"
+        ) from cancelled
+
+
+class _PooledConnection(AsyncConnection):
+    """A connection whose close raises the cancellation that met it."""
+
+    __slots__ = ()
+
+    async def close(self) -> None:
+        await super().close()
+        task = asyncio.current_task()
+        if task is not None and task.cancelling():
+            await asyncio.sleep(0)
+
+
+class _SqliteConnection(sqlite3.Connection):
+    """A connection that gives up its locks when it is closed.
+
+    SQLite keeps a closed connection, with its open transaction, until its last
+    cursor is freed. A task cancelled while a statement ran leaves one, so the
+    database stayed locked for as long as anything held that failure.
+    """
+
+    def close(self) -> None:
+        try:
+            if self.in_transaction:
+                self.rollback()
+        except sqlite3.Error:
+            # diagnostic-expected: already closed or unusable; closing goes on.
+            pass
+        super().close()
 
 
 CURRENT_SCHEMA_VERSION = 5
@@ -1421,20 +1474,7 @@ def database_unavailable(error: BaseException) -> bool:
     return raised_in == __name__ or raised_in.partition(".")[0] in _DATABASE_MODULES
 
 
-class _JoinedConnection(AsyncConnection):
-    """A connection whose return to the pool finishes despite cancellation.
-
-    SQLAlchemy never checks in a connection whose return was cancelled, so
-    each such cancellation would take one slot from the pool for good.
-    """
-
-    __slots__ = ()
-
-    async def close(self) -> None:
-        await finish_cleanup(super().close())
-
-
-class _WriterSlotConnection(_JoinedConnection):
+class _WriterSlotConnection(_PooledConnection):
     """A writer connection that returns its writer slot when it is closed."""
 
     __slots__ = ("_release_slot",)
@@ -1453,16 +1493,6 @@ class _WriterSlotConnection(_JoinedConnection):
             await super().close()
         finally:
             self._return_slot()
-
-
-async def _finish_commit(session: AsyncSession) -> None:
-    try:
-        await finish_cleanup(session.commit())
-    except BaseExceptionGroup as failure:
-        # diagnostic-expected: the caller was cancelled while a commit failed;
-        # it ends as cancelled, with the failure as the cause.
-        cancellation, error = failure.exceptions
-        raise cancellation from error
 
 
 # An execution worker's writers all wait for one per-runtime advisory key, so
@@ -1551,11 +1581,13 @@ class Database:
             poolclass=_CancelSafePool,
             pool_size=1 if memory else size,
             max_overflow=0,
+            pool_reset_on_return=None,
             pool_timeout=self._pool_settings.timeout if self._pool_settings else 30,
         )
         if self.url.startswith("sqlite"):
-            options["connect_args"] = {"timeout": 30}
+            options["connect_args"] = {"timeout": 30, "factory": _SqliteConnection}
         engine = create_async_engine(self.url, **options)
+        event.listen(engine.sync_engine.pool, "reset", _reset_returned)
         install_nul_replacement(engine.sync_engine)
         if engine.dialect.name == "sqlite":
             event.listen(engine.sync_engine, "connect", self._configure_sqlite)
@@ -1909,7 +1941,7 @@ class Database:
                     gated._return_slot()
                     raise
             else:
-                connection = await _JoinedConnection(self.engine)
+                connection = await _PooledConnection(self.engine)
             try:
                 if options is None and self.execution_runtime_id is not None:
                     # The first transaction may begin after connect returns.
@@ -2010,16 +2042,13 @@ class Database:
             with self.performance.span("db.session"):
                 yield session
                 with self.performance.span("db.commit"):
-                    # The statements stay cancellable; the commit, which also
-                    # returns the connection to the pool, is joined.
-                    await session.flush()
-                    await _finish_commit(session)
+                    await session.commit()
         except PoolTimeoutError as exc:
             self.pool_state["timeouts"] += 1
-            await finish_cleanup(session.rollback())
+            await session.rollback()
             raise DatabaseBusyError("Database connection capacity is busy") from exc
         except BaseException:
-            await finish_cleanup(session.rollback())
+            await session.rollback()
             raise
         finally:
             transaction_site.reset(site)

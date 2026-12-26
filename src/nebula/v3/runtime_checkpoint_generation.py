@@ -5,11 +5,10 @@ every checkpoint input change, including changes made by retained releases.
 A missing counter means zero; counters are never deleted on project removal.
 """
 
-from sqlalchemy import BigInteger, String, column, exists, literal, select, table
+from sqlalchemy import BigInteger, String, column, func, select, table
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
-from .database import ProjectOwnershipRow
 from .runtime_coordination import CoordinationConflict
 
 
@@ -36,7 +35,19 @@ async def lock_checkpoint_generation(session, project_id: str) -> int:
     that acquire ownership before their input-change triggers run. SQLite's
     caller must already hold BEGIN IMMEDIATE, as normal fenced writes do.
     """
-    insert = pg_insert if session.bind.dialect.name == "postgresql" else sqlite_insert
+    postgres = session.bind.dialect.name == "postgresql"
+    if postgres:
+        # Writers share this lock from their first write and advance the
+        # counter at commit; wait for those already under way.
+        await session.execute(
+            select(
+                func.pg_advisory_xact_lock(
+                    func.hashtext("nebula:checkpoint-generation"),
+                    func.hashtext(project_id),
+                )
+            )
+        )
+    insert = pg_insert if postgres else sqlite_insert
     await session.execute(
         insert(_generations)
         .values(project_id=project_id, generation=0)
@@ -57,36 +68,3 @@ async def assert_checkpoint_generation(session, project_id: str, expected: int) 
         raise CoordinationConflict(
             "Project state changed during checkpoint; retry with a fresh snapshot"
         )
-
-
-async def order_host_writes(session, project_id: str) -> None:
-    """Take the project's counter before the first row a host unit locks.
-
-    The triggers lock the counter after the row they follow, and keep it until
-    commit. A unit writing two rows therefore holds it when it asks for the
-    second, while a unit that already locked that row waits for the counter:
-    PostgreSQL ends one of them as a deadlock. Taking it first makes such
-    units run in turn. The counter's value does not change.
-
-    An execution worker's transactions already run one at a time. A project a
-    worker owns keeps the triggers' order, which its worker uses too.
-    """
-    if session.bind is None or session.bind.dialect.name != "postgresql":
-        return
-    connection = (await session.connection()).sync_connection
-    if connection is None or connection.info.get("execution_owned") is not None:
-        return
-    unowned = select(literal(project_id), literal(0)).where(
-        ~exists().where(
-            ProjectOwnershipRow.project_id == project_id,
-            ProjectOwnershipRow.runtime_id.is_not(None),
-        )
-    )
-    await session.execute(
-        pg_insert(_generations)
-        .from_select(["project_id", "generation"], unowned)
-        .on_conflict_do_update(
-            index_elements=["project_id"],
-            set_={"generation": _generations.c.generation},
-        )
-    )

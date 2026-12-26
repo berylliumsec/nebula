@@ -331,11 +331,7 @@ async def record_harness_quota(
         if _already_observed(observed.get(state_id), snapshot, observation_key):
             continue
         async with store.transaction(immediate=True) as transaction:
-            (
-                await transaction.lock_operation_stream(
-                    project_stream_id(engagement_id), project_id=engagement_id
-                )
-            )
+            (await transaction.lock_operation_stream(project_stream_id(engagement_id)))
             previous = await _entity_in_transaction(
                 transaction, ButlerHarnessQuota, state_id
             )
@@ -557,9 +553,7 @@ async def settle_unused_harness_incidents(
         if not await _unused_harness_incidents(store, engagement_id):
             return 0
     async with store.transaction(immediate=True) as transaction:
-        await transaction.lock_operation_stream(
-            project_stream_id(engagement_id), project_id=engagement_id
-        )
+        await transaction.lock_operation_stream(project_stream_id(engagement_id))
         unused = await _unused_harness_incidents(store, engagement_id)
         for incident in unused:
             await resolve_unused_incident(
@@ -627,9 +621,7 @@ async def record_harness_rate_limit(
     if not watch_ids:
         return False
     async with store.transaction(immediate=True) as transaction:
-        await transaction.lock_operation_stream(
-            project_stream_id(engagement_id), project_id=engagement_id
-        )
+        await transaction.lock_operation_stream(project_stream_id(engagement_id))
         # An intervening report can settle or reopen the incident while the
         # candidate watches are read. Decide again under the project lock.
         prior = await _entity_in_transaction(transaction, ButlerIncident, record_id)

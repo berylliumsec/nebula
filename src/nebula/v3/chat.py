@@ -822,8 +822,10 @@ class ChatCompletionRequest(NebulaModel):
     _queue_claim: tuple[str, int, str] | None = PrivateAttr(default=None)
     _runtime_command_id: str | None = PrivateAttr(default=None)
     _goal_dispatch_requested_at: float | None = PrivateAttr(default=None)
-    # A goal's automatic continuation saves its turn with its admission.
-    _admit_with_turn: bool = PrivateAttr(default=False)
+    # The caller admits the saved turn itself, in the transaction that links it
+    # to the record that owns it. Core stopping first leaves a turn no one
+    # refers to, which startup closes.
+    _owner_admits: bool = PrivateAttr(default=False)
     # Set by the chat route when a durable runner holds the project's work
     # lane for this non-streamed request. A project chat then keeps a durable
     # turn, so the lane is released before the provider is called and later
@@ -4186,6 +4188,7 @@ class ChatService:
                     exc,
                     stage="startup-recovery",
                 )
+        await self._close_unowned_turns()
         await self.subagents.reconcile_after_restart(preserve_graceful=True)
         # Before the restore, so no turn that already ended is restored.
         await self._settle_ended_admissions()
@@ -4201,6 +4204,7 @@ class ChatService:
         links remain the authoritative records; nothing creates a new intent
         in place of an already accepted turn.
         """
+        await self._close_unowned_turns()
         await self._settle_ended_admissions()
         await self._restore_queued_turns()
         await self.reconcile_waiting_callbacks()
@@ -4269,6 +4273,42 @@ class ChatService:
                 expected_revision=goal.revision,
             )
         )
+
+    async def _close_unowned_turns(self) -> None:
+        """Close each saved turn the previous Core never admitted.
+
+        Its owner was not linked to it yet, or an older Core stopped between
+        saving and admitting it. Nothing would ever start it, and it blocked
+        every later message of its conversation.
+        """
+
+        async for turn in self.store.iter_readable_entities(
+            ChatTurn, {"status": ChatTurnStatus.QUEUED.value}
+        ):
+            if turn.backend != ChatBackend.PROVIDER:
+                continue
+            try:
+                async with self.store.database.session() as session:
+                    admitted = await session.get(ProviderTurnQueueRow, turn.id)
+                if admitted is not None:
+                    continue
+                await self.store.update(
+                    ChatTurn,
+                    turn.id,
+                    {
+                        "status": ChatTurnStatus.CANCELLED,
+                        "error": "Core stopped before this response started.",
+                    },
+                    expected_revision=turn.revision,
+                )
+            except Exception as exc:
+                record_caught_exception(
+                    "chat",
+                    "chat.restart_recovery.unowned_turn_failed",
+                    "A turn the previous Core never started could not be closed.",
+                    exc,
+                    stage="startup-recovery",
+                )
 
     async def _settle_ended_admissions(self) -> None:
         """Close the admission of every turn that ended while queued or parked.
@@ -7973,7 +8013,7 @@ class ChatService:
             settings = await ChatScheduleService(self.store).turn_settings(
                 turn.session_id
             )
-            continued = await self._prepare_admitted(
+            continued = await self.prepare_async(
                 ChatCompletionRequest(
                     provider_id=session.provider_profile_id or turn.provider_profile_id,
                     engagement_id=turn.engagement_id,
@@ -8239,9 +8279,9 @@ class ChatService:
             images_supported=images_supported,
         )
 
-    async def _prepare_admitted(self, request: ChatCompletionRequest) -> PreparedChat:
-        """Prepare a turn saved with its admission, so a restart restores it."""
-        request._admit_with_turn = True
+    async def prepare_owned(self, request: ChatCompletionRequest) -> PreparedChat:
+        """Prepare a turn whose caller links and admits it in one transaction."""
+        request._owner_admits = True
         return await self.prepare_async(request)
 
     async def prepare(self, request: ChatCompletionRequest) -> PreparedChat:
@@ -22230,6 +22270,10 @@ class ChatService:
             session_id=turn.session_id,
         )
         turn = turn.model_copy(update={"request_snapshot": compact_snapshot})
+        admit = (
+            prepared.source_request is None
+            or not prepared.source_request._owner_admits
+        )
         if prepared.pending_session is not None:
             session = prepared.pending_session.model_copy(update={"metadata": metadata})
             async with self.store.transaction(immediate=True) as transaction:
@@ -22252,6 +22296,8 @@ class ChatService:
                         )
                 (await stage_snapshot_parts(transaction, snapshot_parts))
                 (await transaction.add(turn))
+                if admit:
+                    await self.provider_scheduler.enqueue(turn)
                 await bind_chat_command(
                     transaction.session,
                     command_id=prepared.source_request._runtime_command_id
@@ -22322,9 +22368,7 @@ class ChatService:
                 (await stage_snapshot_parts(transaction, snapshot_parts))
                 (await transaction.add(turn))
                 await self.agent_messages.stage_delivered(transaction, carried)
-                if requested_at is not None or (
-                    source is not None and source._admit_with_turn
-                ):
+                if admit:
                     # A restart between preparation and launching the producer
                     # restores this exact turn from the saved admission.
                     await self.provider_scheduler.enqueue(turn)

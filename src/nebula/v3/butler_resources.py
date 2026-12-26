@@ -190,11 +190,7 @@ async def record_openrouter_credit(
         await _candidate_watches(store, management_ref)
     ).items():
         async with store.transaction(immediate=True) as transaction:
-            (
-                await transaction.lock_operation_stream(
-                    project_stream_id(engagement_id), project_id=engagement_id
-                )
-            )
+            (await transaction.lock_operation_stream(project_stream_id(engagement_id)))
             goal_ids, session_ids, provider_ids = await _current_binding(
                 transaction,
                 engagement_id=engagement_id,
@@ -448,9 +444,7 @@ async def settle_unused_credit_incidents(store: NebulaStore, engagement_id: str)
         if not await _unused_credit_incidents(store, engagement_id):
             return 0
     async with store.transaction(immediate=True) as transaction:
-        await transaction.lock_operation_stream(
-            project_stream_id(engagement_id), project_id=engagement_id
-        )
+        await transaction.lock_operation_stream(project_stream_id(engagement_id))
         unused = await _unused_credit_incidents(store, engagement_id)
         for incident in unused:
             await resolve_unused_incident(
