@@ -26,6 +26,7 @@ from nebula.v3.chat import (
     _operator_answer_text,
     _StreamedAnswer,
 )
+from nebula.v3 import tool_markup
 from nebula.v3.domain import ChatTurn, ChatTurnStatus
 from nebula.v3.providers import (
     ModelCapabilities,
@@ -704,13 +705,15 @@ def _indented(text: str, lead: str) -> str:
 @pytest.mark.parametrize(
     "layout",
     [
-        lambda body: "1. Example:\n\n"
-        + _indented(f"```xml\n{body}\n```", "    ")
-        + "\n\n2. Then it waits.",
+        lambda body: (
+            "1. Example:\n\n"
+            + _indented(f"```xml\n{body}\n```", "    ")
+            + "\n\n2. Then it waits."
+        ),
         lambda body: _indented(f"```xml\n{body}\n```", "> ") + "\n\nThen it waits.",
-        lambda body: "- ```xml\n"
-        + _indented(f"{body}\n```", "  ")
-        + "\n\nThen it waits.",
+        lambda body: (
+            "- ```xml\n" + _indented(f"{body}\n```", "  ") + "\n\nThen it waits."
+        ),
         lambda body: f"Example:\n```xml\n{body}```\n\nThen it waits.",
         lambda body: f"Example: ```xml\n{body}\n```\n\nThen it waits.",
         lambda body: f"````md\n```xml\n{body}\n```\n````\n\nThen it waits.",
@@ -915,3 +918,88 @@ async def test_xml_markup_that_does_not_fit_is_refused_and_reissued_in_the_turn(
 
 
 pytestmark = pytest.mark.anyio
+
+
+COMMAND_TOOLS = {COMMAND_WIRE: COMMAND_TOOL.input_schema}
+_EARLIER_CODE = {
+    "nested-same-length": "```markdown\n# Title\n```bash\nls\n```\nend\n```\nNow:\n",
+    "call-on-the-closing-line": "```bash\nls\n```",
+    "text-after-the-close": "```bash\nls\n``` Now I run it:\n",
+    "punctuation-after-the-close": "```bash\nls\n```.\nNow:\n",
+    "prose-names-a-fence": "I open it with ```json\nand go.\nNow:\n",
+    "prose-then-a-block": "I open it with ```json\nand go.\n```bash\nls\n```\nNow:\n",
+    "prose-then-a-code-span": "I open it with ```json\nand use ```x``` too.\nNow:\n",
+    "one-line-close": "```bash\nls ```\nNow:\n",
+}
+
+
+@pytest.mark.parametrize("call", ["parameters", "element", "template"])
+@pytest.mark.parametrize("before", _EARLIER_CODE.values(), ids=list(_EARLIER_CODE))
+def test_a_call_after_a_code_block_is_still_a_call(before: str, call: str) -> None:
+    markup = {
+        "parameters": (
+            f'<parameter name="tool_name">{COMMAND_WIRE}</parameter>\n'
+            '<parameter name="command">echo 42</parameter>'
+        ),
+        "element": f"<{COMMAND_WIRE}>\n<command>echo 42</command>\n</{COMMAND_WIRE}>",
+        "template": (
+            f"<tool_call>{COMMAND_WIRE}<arg_key>command</arg_key>"
+            "<arg_value>echo 42</arg_value></tool_call>"
+        ),
+    }[call]
+
+    found = tool_markup.recover(before + markup, COMMAND_TOOLS)
+
+    assert [item.arguments for item in found.calls] == [{"command": "echo 42"}]
+    assert found.text == before.strip()
+
+
+@pytest.mark.parametrize(
+    "before",
+    [text for name, text in _EARLIER_CODE.items() if not name.startswith("prose")],
+)
+@pytest.mark.parametrize("size", [1, 4, 1000])
+def test_a_call_after_a_code_block_is_not_streamed(before: str, size: int) -> None:
+    text = before + "<tool_call>other<arg_key>a</arg_key><arg_value>b</arg_value>"
+    answer = _StreamedAnswer()
+
+    for index in range(0, len(text), size):
+        answer.push(text[index : index + size])
+
+    assert answer.shown == before
+
+
+def test_an_example_in_a_nested_block_is_an_answer() -> None:
+    example = (
+        f'<parameter name="tool_name">{COMMAND_WIRE}</parameter>\n'
+        '<parameter name="command">echo 42</parameter>'
+    )
+    text = f"````md\n```\nx\n```\n{example}\n````\n```md\n```xml\n{example}\n```\n{example}\n```"
+
+    assert not tool_markup.recover(text, COMMAND_TOOLS).calls
+    assert tool_markup.frame_start(text) is None
+
+
+def test_code_blocks_are_read_once_however_many_tags_they_hold(monkeypatch) -> None:
+    read = 0
+    original = tool_markup.CodeFences.read
+
+    def counted(self, text, **options):
+        nonlocal read
+        read += len(text)
+        return original(self, text, **options)
+
+    monkeypatch.setattr(tool_markup.CodeFences, "read", counted)
+    text = "```xml\n<tool_call>foo\n</tool_call>\n```\n" * 200
+
+    tool_markup.recover(text, COMMAND_TOOLS)
+    tool_markup.frame_start(text)
+    assert read <= 5 * len(text)
+
+    read = 0
+    answer = _StreamedAnswer()
+    for index in range(0, len(text), 4):
+        answer.push(text[index : index + 4])
+    assert answer.shown == text
+    # Each piece reads its own line, not the answer so far.
+    assert read <= 20 * len(text)
