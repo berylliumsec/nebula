@@ -27,7 +27,7 @@ import json
 import logging
 import os
 import time
-from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -38,6 +38,7 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from fastapi import APIRouter, HTTPException, Request, Response, status
 from pydantic import Field
 
+from .async_utils import finish_cleanup
 from .credentials import CredentialStore
 from .diagnostics import record_caught_exception
 from .domain import (
@@ -48,6 +49,7 @@ from .domain import (
     PushDevice,
     PushIncidentDelivery,
     PushNotificationSettings,
+    PushPhoneDelivery,
     utc_now,
 )
 from .storage import ConflictError, NebulaStore, NotFoundError
@@ -90,7 +92,7 @@ CONFIG_REASONS = {
 # Failures that prove Apple never received the request. After any other one,
 # such as a lost answer, the phone may already show the alert.
 NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
-Outcome = Literal["sent", "refused", "unavailable"]
+Outcome = Literal["sent", "refused", "retired", "unavailable"]
 
 
 # ---------------------------------------------------------------------------
@@ -337,6 +339,12 @@ def _may_retry(device: PushDevice) -> bool:
     return (utc_now() - device.last_attempt_at).total_seconds() >= WELCOME_RETRY_SECONDS
 
 
+def _still_missing(episode: PushIncidentDelivery, device: PushDevice) -> bool:
+    """Whether this phone was to get the alert and has neither got nor used it up."""
+    phone = episode.phones.get(device.id)
+    return phone is not None and phone.sent_at is None and phone.attempts < MAX_ATTEMPTS
+
+
 @dataclass
 class PassResult:
     sent: int = 0
@@ -363,9 +371,6 @@ class ButlerPushDispatcher:
         self._sender: Any = None
         self._sender_key: tuple[str, str, str, int] | None = None
         self._stop = asyncio.Event()
-        # Attempts used per incident and phone, so that a phone Apple refuses
-        # is given up while another one still waits for an outage to end.
-        self._used: Counter[tuple[str, str]] = Counter()
 
     def stop(self) -> None:
         self._stop.set()
@@ -465,8 +470,15 @@ class ButlerPushDispatcher:
             return
 
     async def _send(
-        self, sender: Any, device: PushDevice, alert: Alert, result: PassResult
+        self,
+        sender: Any,
+        device: PushDevice,
+        alert: Alert,
+        result: PassResult,
+        episodes: Sequence[PushIncidentDelivery] = (),
     ) -> Outcome:
+        """Send one alert and save the answer, also for the incidents it is about."""
+
         now = utc_now()
         changes: dict[str, Any] = {"last_attempt_at": now}
         outcome: Outcome = "refused"
@@ -475,6 +487,11 @@ class ButlerPushDispatcher:
             changes.update(last_sent_at=now, last_error=None)
             result.sent += 1
             outcome = "sent"
+        except asyncio.CancelledError:
+            # Core is stopping and Apple may already have the alert, so the
+            # attempt counts for the next Core.
+            await finish_cleanup(self._record_phone(episodes, device, outcome))
+            raise
         except ApnsError as error:
             # diagnostic-expected: Apple's refusal is the phone's recorded
             # last_error, shown in Butler settings, and decides retry or retire.
@@ -485,6 +502,7 @@ class ButlerPushDispatcher:
                 outcome = "unavailable"
             if error.reason in DEAD_TOKEN_REASONS or error.status_code == 410:
                 changes["unregistered_at"] = now
+                outcome = "retired"
             if error.reason == "ExpiredProviderToken" and isinstance(
                 sender, ApnsSender
             ):
@@ -505,38 +523,53 @@ class ButlerPushDispatcher:
                 message = "Apple's push service did not confirm the alert."
             result.errors.append(message)
             changes["last_error"] = message
-        try:
-            await self.store.update(PushDevice, device.id, changes)
-        except NotFoundError:
-            # diagnostic-expected: the phone was removed while its alert was in
-            # flight; nothing is left to record against.
-            pass
+
+        async def save() -> None:
+            await self._record_phone(episodes, device, outcome)
+            try:
+                await self.store.update(PushDevice, device.id, changes)
+            except NotFoundError:
+                # diagnostic-expected: the phone was removed while its alert was
+                # in flight; nothing is left to record against.
+                pass
+
+        # A stop after Apple's answer must not lose it, or the next Core repeats
+        # the alert.
+        await finish_cleanup(save())
         return outcome
 
-    async def _send_to_phones(
+    async def _record_phone(
         self,
-        sender: Any,
-        devices: list[PushDevice],
-        incidents: list[ButlerIncident],
-        alert: Alert,
-        result: PassResult,
-    ) -> tuple[bool, bool]:
-        """Send one alert; whether a phone got it, and whether to count it.
+        episodes: Sequence[PushIncidentDelivery],
+        device: PushDevice,
+        outcome: Outcome,
+    ) -> None:
+        """Save one phone's answer. A failure that passes uses no attempt."""
 
-        A phone whose attempts for these incidents are used up is left out. The
-        alert's own attempts wait while any phone's failure is one that passes.
-        """
-
-        outcomes: set[Outcome] = set()
-        for device in devices:
-            keys = [(incident.id, device.id) for incident in incidents]
-            if all(self._used[key] >= MAX_ATTEMPTS for key in keys):
+        if outcome == "unavailable":
+            return
+        now = utc_now()
+        for episode in episodes:
+            phone = episode.phones[device.id]
+            phones = {
+                **episode.phones,
+                device.id: PushPhoneDelivery(
+                    sent_at=now if outcome == "sent" else None,
+                    attempts=phone.attempts + 1,
+                ),
+            }
+            changes: dict[str, Any] = {
+                "phones": phones,
+                "attempts": max(item.attempts for item in phones.values()),
+            }
+            if outcome == "sent" and episode.notified_at is None:
+                changes["notified_at"] = now
+            try:
+                await self.store.update(PushIncidentDelivery, episode.id, changes)
+            except NotFoundError:
+                # diagnostic-expected: the episode ended while its alert was in
+                # flight; nothing is left to record against.
                 continue
-            outcome = await self._send(sender, device, alert, result)
-            outcomes.add(outcome)
-            if outcome == "refused":
-                self._used.update(keys)
-        return "sent" in outcomes, "unavailable" not in outcomes
 
     async def run_pass(self) -> bool:
         """Send what is due. Returns whether push is configured."""
@@ -553,8 +586,6 @@ class ButlerPushDispatcher:
             ButlerIncident, {"status": "open"}, bulk=True
         )
         open_ids = {item.id for item in open_incidents}
-        for key in [key for key in self._used if key[0] not in open_ids]:
-            del self._used[key]
         deliveries = {
             item.incident_id: item
             for item in await self.store.find_entities(
@@ -577,7 +608,7 @@ class ButlerPushDispatcher:
         if settings.baseline_at is None:
             for incident in open_incidents:
                 if incident.id not in deliveries:
-                    await self._claim(incident, "baseline", notified=False)
+                    await self._claim(incident, "baseline")
             try:
                 await self.store.update(
                     PushNotificationSettings,
@@ -621,53 +652,73 @@ class ButlerPushDispatcher:
                         PushDevice, device.id, {"welcomed_at": utc_now()}
                     )
 
-        due = [
-            item
-            for item in open_incidents
-            if item.id not in deliveries
-            or (
-                deliveries[item.id].notified_at is None
-                and deliveries[item.id].delivery in ("alert", "summary")
-                and deliveries[item.id].attempts < MAX_ATTEMPTS
+        open_incidents.sort(key=lambda item: item.observed_at)
+        fresh = [item for item in open_incidents if item.id not in deliveries]
+        for incident in fresh:
+            deliveries[incident.id] = await self._claim(
+                incident,
+                "no_devices"
+                if not devices
+                else "summary"
+                if len(fresh) > GROUP_THRESHOLD
+                else "alert",
+                phones={device.id: PushPhoneDelivery() for device in devices},
             )
-        ]
-        if not due:
-            await self._record_setting_error(settings, self._config_error(result))
-            return True
-        due.sort(key=lambda item: item.observed_at)
-        if not devices:
-            for incident in due:
-                await self._claim(incident, "no_devices", notified=False)
-            return True
-        names = await self._project_names({item.engagement_id for item in due})
-        if len(due) > GROUP_THRESHOLD:
-            alert = grouped_alert(due, names)
-            delivered, counted = await self._send_to_phones(
-                sender, devices, due, alert, result
-            )
-            for incident in due:
-                await self._claim(
-                    incident,
-                    "summary",
-                    notified=delivered,
-                    existing=deliveries.get(incident.id),
-                    counted=counted,
+        for incident in open_incidents:
+            episode = deliveries[incident.id]
+            if (
+                devices
+                and not episode.phones
+                and episode.notified_at is None
+                and episode.delivery in ("alert", "summary")
+                and episode.attempts < MAX_ATTEMPTS
+            ):
+                # An earlier release left this alert unsent.
+                deliveries[incident.id] = await self.store.update(
+                    PushIncidentDelivery,
+                    episode.id,
+                    {
+                        "phones": {
+                            device.id: PushPhoneDelivery(attempts=episode.attempts)
+                            for device in devices
+                        }
+                    },
                 )
-        else:
-            for incident in due:
-                alert = incident_alert(
-                    incident, names.get(incident.engagement_id, "A project")
+
+        names: dict[str, str] | None = None
+        for device in devices:
+            # Each phone gets only what it is still missing.
+            missing = [
+                item
+                for item in open_incidents
+                if _still_missing(deliveries[item.id], device)
+            ]
+            if not missing:
+                continue
+            if names is None:
+                names = await self._project_names(
+                    {item.engagement_id for item in open_incidents}
                 )
-                delivered, counted = await self._send_to_phones(
-                    sender, devices, [incident], alert, result
-                )
-                await self._claim(
-                    incident,
-                    "alert",
-                    notified=delivered,
-                    existing=deliveries.get(incident.id),
-                    counted=counted,
-                )
+            if len(missing) > GROUP_THRESHOLD:
+                alerts = [(grouped_alert(missing, names), missing)]
+            else:
+                alerts = [
+                    (
+                        incident_alert(
+                            item, names.get(item.engagement_id, "A project")
+                        ),
+                        [item],
+                    )
+                    for item in missing
+                ]
+            for alert, about in alerts:
+                episodes = [
+                    await self.store.get(PushIncidentDelivery, delivery_id(item.id))
+                    for item in about
+                ]
+                outcome = await self._send(sender, device, alert, result, episodes)
+                if outcome == "retired":
+                    break
         await self._record_setting_error(settings, self._config_error(result))
         return True
 
@@ -693,40 +744,24 @@ class ButlerPushDispatcher:
         self,
         incident: ButlerIncident,
         delivery: Literal["baseline", "summary", "alert", "no_devices"],
-        *,
-        notified: bool,
-        existing: PushIncidentDelivery | None = None,
-        counted: bool = True,
-    ) -> None:
-        """Record this episode; ``counted`` uses one of the alert's attempts."""
+        phones: dict[str, PushPhoneDelivery] | None = None,
+    ) -> PushIncidentDelivery:
+        """Record this episode and the phones its alert is for."""
 
-        now = utc_now()
-        if existing is not None:
-            await self.store.update(
-                PushIncidentDelivery,
-                existing.id,
-                {
-                    "notified_at": now if notified else None,
-                    "attempts": existing.attempts + int(counted),
-                    "delivery": delivery,
-                },
-            )
-            return
         try:
-            await self.store.create(
+            return await self.store.create(
                 PushIncidentDelivery(
                     id=delivery_id(incident.id),
                     incident_id=incident.id,
                     engagement_id=incident.engagement_id,
-                    notified_at=now if notified else None,
                     delivery=delivery,
-                    attempts=int(counted and delivery in ("alert", "summary")),
+                    phones=phones or {},
                 )
             )
         except ConflictError:
             # diagnostic-expected: an earlier pass already recorded this
             # episode; it is not alerted twice.
-            return
+            return await self.store.get(PushIncidentDelivery, delivery_id(incident.id))
 
     async def _forget(self, delivery_id: str) -> None:
         try:
@@ -919,6 +954,10 @@ def push_notifications_router(store: NebulaStore, actor: Any = None) -> APIRoute
             ):
                 if getattr(existing, key) != value:
                     changes[key] = value
+            if existing.paired_device_id != device_id:
+                # Items may have opened while the old pairing was no longer
+                # valid; a new welcome tells the phone how many are open.
+                changes.update(welcomed_at=None, last_error=None)
             if existing.unregistered_at is not None:
                 changes.update(unregistered_at=None, last_error=None)
             device = (

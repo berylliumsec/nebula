@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { selectDelegatedVoiceTurns, type VoiceTranscriptPart } from "./voiceTranscript";
+import { selectDelegatedVoiceTurns, trimVoiceTranscript, type VoiceTranscriptPart } from "./voiceTranscript";
 
 const part = (sequence: number, speaker: VoiceTranscriptPart["speaker"], delta: string, startMs: number, endMs: number): VoiceTranscriptPart =>
   ({ sequence, speaker, delta, startMs, endMs });
@@ -26,5 +26,12 @@ describe("GPT-Live transcript handoff", () => {
     const parts = [part(1, "user", "Remember the second option.", 100, 500), part(2, "user", "Which option?", 2_000, 2_400)];
     expect(selectDelegatedVoiceTurns(parts, 0, 2_600).map((turn) => turn.map((item) => item.delta).join("")))
       .toEqual(["Remember the second option.", "Which option?"]);
+  });
+
+  it("forgets old parts only up to the first speech Butler still needs", () => {
+    const parts = Array.from({ length: 200 }, (_, index) => part(index + 1, index % 2 ? "assistant" : "user", "x", index * 10, index * 10 + 5));
+    expect(trimVoiceTranscript(parts, 5_000)).toHaveLength(160);
+    expect(trimVoiceTranscript(parts, 105)[0]).toBe(parts[12]);
+    expect(trimVoiceTranscript(parts, 0)).toEqual(parts);
   });
 });

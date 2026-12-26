@@ -581,6 +581,34 @@ async def test_uncertain_action_remains_visible_when_status_callback_is_down(tmp
     assert sum(path.endswith("/execute") for path in calls) == 1
 
 
+async def test_a_report_dated_in_the_future_does_not_silence_its_volume(tmp_path):
+    client, store = await setup(tmp_path)
+    created = await enroll(client)
+    source = created["source"]
+    enabled = await client.patch(
+        f"/api/v1/storage/sources/{source['id']}",
+        headers=AUTH,
+        json={"expected_revision": source["revision"], "enabled": True},
+    )
+    assert enabled.status_code == 200, enabled.text
+    sender = {"Authorization": "Bearer " + created["token"]}
+
+    async def report(event_id, **fields):
+        answer = await client.post(
+            "/api/v1/storage/events", headers=sender, json=event(event_id, **fields)
+        )
+        assert answer.status_code == 202, answer.text
+        return answer.json()["current"]
+
+    ahead = utc_now() + timedelta(days=3)
+    assert await report("ahead", state="healthy", observed_at=ahead, free=90)
+    before = utc_now() - timedelta(minutes=5)
+    assert not await report("late", state="warning", observed_at=before)
+    assert await report("full", state="critical", free=2)
+    assert (await store.list_entities(StorageVolume))[0].state == "critical"
+    assert await store.count(StorageIncident) == 1
+
+
 async def test_inventory_staleness_and_callback_failure_keep_alert_visible(tmp_path):
     import httpx
 

@@ -44,7 +44,6 @@ from .recovery_markers import OPERATOR_RECOVERY_STOP
 from .storage import (
     REVISE_ATTEMPTS,
     NebulaStore,
-    NotFoundError,
     RevisionConflict,
     revise_latest,
 )
@@ -94,6 +93,10 @@ def core_still_resumes(turn: ChatTurn) -> bool:
         not attempted
         or utc_now() - datetime.fromisoformat(str(attempted)) < RESUME_START_GRACE
     )
+
+
+class _MissionStopping(Exception):
+    """The Mission was stopped while its final turn was being prepared."""
 
 
 class DelegatedMissionService:
@@ -366,6 +369,16 @@ class DelegatedMissionService:
     async def _sync(
         self, run: AgentRun
     ) -> tuple[AgentRun, ChatTurn, list[tuple[ChatSubagent, str | None]]]:
+        # The tasks are read before the work they describe. A stop that ends
+        # them meanwhile then fails this pass's guarded write, instead of
+        # having its ended tasks set back to running.
+        tasks = {
+            task.id: task
+            for task in await self.store.find_entities(
+                Task, {"run_id": run.id}, engagement_id=run.engagement_id
+            )
+        }
+        run = await self.store.get(AgentRun, run.id)
         session_id = str(run.metadata["supervisor_chat_session_id"])
         root_turn_id = str(run.metadata["supervisor_chat_turn_id"])
         root_turn = await self.store.get(ChatTurn, root_turn_id)
@@ -390,10 +403,8 @@ class DelegatedMissionService:
                 "completed_at": child.finished_at,
                 "metadata": child_metadata,
             }
-            try:
-                task = await self.store.get(Task, task_id)
-            except NotFoundError:
-                # diagnostic-expected: the first projection creates this child task.
+            task = tasks.get(task_id)
+            if task is None:
                 (
                     await self.store.create(
                         Task(
@@ -474,7 +485,7 @@ class DelegatedMissionService:
                                 idempotency_key=f"delegated:{task_id}:{status.value}",
                             )
                         )
-        supervisor = await self.store.get(Task, f"supervisor-{run.id}")
+        supervisor = tasks[f"supervisor-{run.id}"]
         supervisor_status = {
             ChatTurnStatus.COMPLETE: TaskStatus.COMPLETE,
             ChatTurnStatus.FAILED: TaskStatus.FAILED,
@@ -685,7 +696,12 @@ class DelegatedMissionService:
                 run = await self.store.get(AgentRun, run_id)
                 if run.status in _TERMINAL_RUNS:
                     return
-                run, root_turn, children = await self._sync(run)
+                try:
+                    run, root_turn, children = await self._sync(run)
+                except RevisionConflict:
+                    # diagnostic-expected: a stop saved the run or a task
+                    # first; the next pass reads what it left.
+                    continue
                 tokens, cost, calls, artifact_queries = await self._usage(run, children)
                 limit_reason = None
                 seconds = 0.0
@@ -749,6 +765,11 @@ class DelegatedMissionService:
                         )
                         return
                     if all(child.status in _TERMINAL_CHILDREN for child, _ in children):
+                        if isinstance(run.metadata.get("stop_request"), dict):
+                            # Nothing is left to stop. The Mission ends as
+                            # asked, without a final turn.
+                            await self.stop(run_id, reason="Mission stopped")
+                            return
                         # A child may have finished after the parent response. A
                         # fresh supervisor turn incorporates those late reports.
                         if children and (
@@ -773,9 +794,15 @@ class DelegatedMissionService:
                                 # the last turn follows that answer.
                                 await asyncio.sleep(0.25)
                                 continue
-                            await self._synthesize(
-                                run, calls=calls, artifact_queries=artifact_queries
-                            )
+                            try:
+                                await self._synthesize(
+                                    run, calls=calls, artifact_queries=artifact_queries
+                                )
+                            except _MissionStopping:
+                                # diagnostic-expected: a stop came first and
+                                # the prepared turn is ended; the next pass
+                                # finishes the Mission as asked.
+                                pass
                             continue
                         final_turn = await self.store.get(
                             ChatTurn, str(run.metadata["supervisor_chat_turn_id"])
@@ -891,20 +918,33 @@ class DelegatedMissionService:
 
         async with self.store.transaction(immediate=True) as transaction:
             current = await transaction.get_locked(AgentRun, run_id)
-            await transaction.update(
-                AgentRun,
-                run_id,
-                {
-                    "metadata": {
-                        **current.metadata,
-                        "synthesis_started": True,
-                        "supervisor_chat_turn_id": turn.id,
-                    }
-                },
-                expected_revision=current.revision,
+            stopping = current.status in _TERMINAL_RUNS or isinstance(
+                current.metadata.get("stop_request"), dict
             )
-            if admit:
-                await self.chat.provider_scheduler.enqueue(turn)
+            if not stopping:
+                await transaction.update(
+                    AgentRun,
+                    run_id,
+                    {
+                        "metadata": {
+                            **current.metadata,
+                            "synthesis_started": True,
+                            "supervisor_chat_turn_id": turn.id,
+                        }
+                    },
+                    expected_revision=current.revision,
+                )
+                if admit:
+                    await self.chat.provider_scheduler.enqueue(turn)
+        if stopping:
+            # The stop could not know this turn, so it is ended here.
+            if turn.harness_turn_id:
+                await self.harness.cancel_turn(
+                    turn.harness_turn_id, reason="Mission stopped"
+                )
+            else:
+                await self.chat.stop_provider_turn(turn.id)
+            raise _MissionStopping(run_id)
 
     async def _finish(self, run: AgentRun, status: RunStatus, summary: str) -> AgentRun:
         latest = await self.store.get(AgentRun, run.id)

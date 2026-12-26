@@ -4455,6 +4455,13 @@ class PushDevice(Entity):
     unregistered_at: datetime | None = None
 
 
+class PushPhoneDelivery(NebulaModel):
+    """What one phone got of one incident's alert."""
+
+    sent_at: datetime | None = None
+    attempts: int = Field(default=0, ge=0)
+
+
 class PushIncidentDelivery(Entity):
     """The open episode of one Butler incident that was already alerted.
 
@@ -4466,11 +4473,16 @@ class PushIncidentDelivery(Entity):
     entity_kind: ClassVar[str] = "push_incident_deliveries"
     incident_id: str = Field(min_length=1, max_length=200)
     engagement_id: str = Field(min_length=1, max_length=200)
+    # When the first phone got the alert.
     notified_at: datetime | None = None
     # ``baseline``: already open when the dispatcher first ran. ``summary``:
     # sent inside a grouped alert. ``alert``: its own alert. ``no_devices``.
     delivery: Literal["baseline", "summary", "alert", "no_devices"] = "alert"
+    # The most attempts any phone used.
     attempts: int = Field(default=0, ge=0)
+    # The phones that were live when the alert was first due, by ``PushDevice``
+    # id. Empty in rows an earlier release wrote.
+    phones: dict[str, PushPhoneDelivery] = Field(default_factory=dict)
 
 
 class ButlerFocusRuntime(Entity):

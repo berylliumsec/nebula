@@ -59,7 +59,7 @@ describe("Butler Voice", () => {
       getVoiceWorkRoster: vi.fn().mockResolvedValue(roster),
       getVoiceWorkDetail: vi.fn().mockResolvedValue({ id: "chat", title: "Surface review", url: "/chat", recent_messages: [{ role: "assistant", content: "Reviewing" }] }),
     } as unknown as ApiClient;
-    render(<NebulaVoice api={api} project={{ id: "project", name: "Project" }} initialMicrophone={Promise.resolve(microphone)} onDelegate={onDelegate} onExit={onExit} />);
+    render(<NebulaVoice api={api} project={{ id: "project", name: "Project" }} initialMicrophone={Promise.resolve(microphone)} onDelegate={onDelegate as unknown as (request: string) => Promise<string | undefined>} onExit={onExit} />);
     await waitFor(() => expect(api.startVoiceSession).toHaveBeenCalledWith("project", "v=0\r\nclient-offer"));
     await act(async () => FakePeer.latest.channel.emit({ type: "session.started" }));
     expect(screen.getByRole("status", { name: "" })).toHaveTextContent("Listening");
@@ -280,6 +280,70 @@ describe("Butler Voice", () => {
       expect.objectContaining({ delegation_id: "late_second", content: "The second turn is saved." }),
     ])), { timeout: 3_000 });
     expect(onDelegate).toHaveBeenCalledTimes(2);
+  });
+
+  const listen = async (onDelegate: ReturnType<typeof vi.fn>, onExit = vi.fn()) => {
+    const api = {
+      startVoiceSession: vi.fn().mockResolvedValue({ session_id: "live_1", sdp: "answer" }),
+      getVoiceWorkRoster: vi.fn().mockResolvedValue(roster),
+    } as unknown as ApiClient;
+    const view = render(<NebulaVoice api={api} project={{ id: "project", name: "Project" }} initialMicrophone={Promise.resolve(microphone)} onDelegate={onDelegate as unknown as (request: string) => Promise<string | undefined>} onExit={onExit} />);
+    await waitFor(() => expect(api.startVoiceSession).toHaveBeenCalledOnce());
+    return { ...view, api };
+  };
+  const say = (delta: string, start_ms: number) => FakePeer.latest.channel.emit({ type: "session.input_transcript.delta", delta, start_ms, end_ms: start_ms + 90 });
+
+  it("gives Butler the whole of a long request", async () => {
+    const onDelegate = vi.fn().mockResolvedValue("Saved.");
+    await listen(onDelegate);
+    const words = Array.from({ length: 220 }, (_, index) => `word${index} `);
+    await act(async () => words.forEach((word, index) => say(word, index * 100)));
+    await waitFor(() => expect(onDelegate).toHaveBeenCalledOnce(), { timeout: 4_000 });
+    expect(onDelegate).toHaveBeenCalledWith(words.join("").trim());
+  });
+
+  it("saves speech when the voice view closes right after it", async () => {
+    const onDelegate = vi.fn().mockResolvedValue("Saved.");
+    const { unmount } = await listen(onDelegate);
+    await act(async () => say("Pause the scan.", 100));
+    unmount();
+    await waitFor(() => expect(onDelegate.mock.calls).toEqual([["Pause the scan."]]));
+    await new Promise((resolve) => setTimeout(resolve, 1_800));
+    expect(onDelegate).toHaveBeenCalledOnce();
+  });
+
+  it("saves only what is still unsent when the view closes during a request", async () => {
+    let finish: (value: string) => void = () => {};
+    const onDelegate = vi.fn().mockImplementationOnce(() => new Promise<string>((resolve) => { finish = resolve; })).mockResolvedValue("Saved.");
+    const { unmount } = await listen(onDelegate);
+    await act(async () => say("First.", 100));
+    await waitFor(() => expect(onDelegate).toHaveBeenCalledOnce(), { timeout: 4_000 });
+    await act(async () => say("Second.", 5_000));
+    unmount();
+    expect(onDelegate).toHaveBeenCalledOnce();
+    finish("Saved.");
+    await waitFor(() => expect(onDelegate.mock.calls).toEqual([["First."], ["Second."]]));
+  });
+
+  it("saves speech when Exit is confirmed before the pause after it", async () => {
+    const onDelegate = vi.fn().mockResolvedValue("Saved.");
+    let close = () => {};
+    const { unmount } = await listen(onDelegate, vi.fn(() => close()));
+    close = unmount;
+    await act(async () => say("Stop the goal.", 100));
+    fireEvent.click(screen.getByRole("button", { name: "Exit voice mode" }));
+    await act(async () => FakePeer.latest.channel.emit({ type: "session.closed" }));
+    await waitFor(() => expect(onDelegate.mock.calls).toEqual([["Stop the goal."]]));
+  });
+
+  it("saves speech when voice reconnects right after it", async () => {
+    const onDelegate = vi.fn().mockResolvedValue("Saved.");
+    const { api } = await listen(onDelegate);
+    await act(async () => say("Note this.", 100));
+    await act(async () => FakePeer.latest.channel.emit({ type: "session.closed" }));
+    fireEvent.click(screen.getByRole("button", { name: "Resume Voice" }));
+    await waitFor(() => expect(api.startVoiceSession).toHaveBeenCalledTimes(2));
+    expect(onDelegate.mock.calls).toEqual([["Note this."]]);
   });
 
   it("keeps the full-screen mode visible when microphone access needs HTTPS", async () => {
