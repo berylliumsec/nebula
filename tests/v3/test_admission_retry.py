@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import asdict
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,20 +12,40 @@ import pytest
 from nebula.v3 import runtime_auto_admission
 from nebula.v3.database import (
     DeploymentHostRow,
+    EntityRow,
     ProjectAdmissionHoldRow,
     ProjectHandoffRow,
     ProjectOwnershipRow,
     RuntimeProcessRow,
 )
+from nebula.v3.chat import ChatCompletionRequest, ChatService
+from nebula.v3.chat_queue import ChatQueueService, QueueWrite
+from nebula.v3.chat_turn_ledger import ChatTurnLedger
 from nebula.v3.deployment_recovery import checkpoint as operation_checkpoint
-from nebula.v3.domain import ChatSession, Engagement
+from nebula.v3.domain import (
+    AgentRun,
+    ChatGoal,
+    ChatQueue,
+    ChatSession,
+    ChatSubagent,
+    ChatTurn,
+    Engagement,
+    EngagementExport,
+    HarnessTurn,
+    KnowledgeSource,
+    ProjectHold,
+    utc_now,
+)
+from nebula.v3.project_holds import HoldRelease, ProjectHoldService
 from nebula.v3.runtime_auto_admission import RuntimeAutoAdmission
+from nebula.v3.runtime_own_work import ProjectOwnWork
 from nebula.v3.runtime_coordination import (
     CoordinationConflict,
     OperationRejected,
     ProjectLease,
 )
 from nebula.v3.supervisor import RuntimeSupervisor
+from tests.v3.test_chat import FakeProvider, _profile
 from tests.v3.test_deployment_lifecycle import host as host, manifest, worker
 from tests.v3.test_runtime_coordination import location as location
 
@@ -573,3 +594,518 @@ async def test_archived_projects_do_not_fill_the_admission_batch(admission):
         await value.automatic.reconcile()
     assert await _owner(value, "one") == ("retry-worker-0", 1)
     assert value.prepared == ["retry-worker-0"]
+
+
+async def _own_work(value, kind, *, chat_archived=False):
+    """Unfinished work of project ``one`` that only its worker can finish."""
+    chat = await _chat(value, "one")
+    if kind == "goal":
+        record = ChatGoal(
+            engagement_id="one",
+            session_id=chat.id,
+            objective="Synthetic objective",
+            completion_criteria=["Synthetic criterion"],
+            status="running",
+        )
+    elif kind == "stopped_turn":
+        record = ChatTurn(
+            engagement_id="one",
+            session_id=chat.id,
+            provider_profile_id="synthetic-provider",
+            model="synthetic-model",
+            status="interrupted",
+            error="Core stopped before this response completed",
+            request_snapshot={"recovery": {"required": True, "cause": "core_restart"}},
+        )
+    elif kind == "document":
+        record = KnowledgeSource(
+            engagement_id="one",
+            name="synthetic.txt",
+            source_type="document",
+            status="indexing",
+        )
+    elif kind == "export":
+        record = EngagementExport(engagement_id="one", status="exporting")
+    elif kind in {"mission", "foreign_run"}:
+        record = AgentRun(
+            engagement_id="one",
+            objective="Synthetic",
+            status="queued",
+            metadata={"origin": "api"} if kind == "mission" else {},
+        )
+    else:
+        items = {
+            "follow_up": [
+                {"id": "a", "status": "sent", "text": "\U0001f600 \\u0000 \x00"},
+                {"id": "b", "status": "queued"},
+            ],
+            "sending_follow_up": [{"id": "a", "status": "sending"}],
+            "paused_follow_up": [{"id": "a", "status": "queued"}],
+            "reviewed_follow_up": [
+                {"id": "a", "status": "needs_review", "turn_id": "turn"},
+                {"id": "b", "status": "queued"},
+            ],
+            "sent_follow_up": [
+                {"id": "a", "status": "sent", "text": "\U0001f600 \\u0000 \x00"}
+            ],
+        }[kind]
+        record = ChatQueue(
+            engagement_id="one",
+            session_id=chat.id,
+            paused=kind == "paused_follow_up",
+            items=items,
+        )
+    await value.store.create(record)
+    if chat_archived:
+        await value.store.update(
+            ChatSession,
+            chat.id,
+            {"metadata": {"archived_at": "2026-11-14T00:00:00+00:00"}},
+            expected_revision=chat.revision,
+        )
+    async with value.coordinator.database.session() as session:
+        await value.coordinator.coordination._ensure_project(session, "one")
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "goal",
+        "stopped_turn",
+        "document",
+        "export",
+        "mission",
+        "follow_up",
+        "sending_follow_up",
+    ],
+)
+async def test_an_archived_project_with_unfinished_work_gets_its_worker(
+    admission, kind
+):
+    # "Running work continues" when a project is archived, also after a restart.
+    value = admission
+    await _own_work(value, kind)
+    await value.store.update(Engagement, "one", {"status": "archived"})
+    for _pass in range(2):
+        await value.automatic.reconcile()
+    assert await _owner(value, "one") == ("retry-worker-0", 1)
+
+
+@pytest.mark.parametrize("kind", ["document", "export", "mission"])
+async def test_project_work_needs_no_open_chat_for_its_worker(admission, kind):
+    value = admission
+    await _own_work(value, kind, chat_archived=True)
+    for _pass in range(2):
+        await value.automatic.reconcile()
+    assert await _owner(value, "one") == ("retry-worker-0", 1)
+
+
+@pytest.mark.parametrize(
+    "kind", ["paused_follow_up", "reviewed_follow_up", "sent_follow_up", "foreign_run"]
+)
+async def test_work_no_worker_moves_on_keeps_an_archived_project_idle(admission, kind):
+    value = admission
+    await _own_work(value, kind)
+    await value.store.update(Engagement, "one", {"status": "archived"})
+    for _pass in range(2):
+        await value.automatic.reconcile()
+    assert value.prepared == []
+
+
+@pytest.mark.parametrize("kind", ["goal", "follow_up"])
+async def test_work_of_an_archived_chat_wakes_no_project(admission, kind):
+    # Core leaves such a goal alone; only a worker that is there anyway still
+    # sends the follow-up.
+    value = admission
+    await _own_work(value, kind, chat_archived=True)
+    for _pass in range(2):
+        await value.automatic.reconcile()
+    assert value.prepared == []
+
+
+async def test_a_worker_with_unfinished_project_work_is_not_retired(admission):
+    value = admission
+    asked = []
+
+    async def retire_idle(project_id):
+        asked.append(project_id)
+
+    value.automatic.supervisor.host.retire_idle_project = retire_idle
+    value.automatic._idle_retirement["retry"] = True
+    await _own_work(value, "document", chat_archived=True)
+    for _pass in range(3):
+        await value.automatic.reconcile()
+    assert (await _owner(value, "one"))[0] == "retry-worker-0"
+    assert asked == []
+    (source,) = await value.store.find_entities(KnowledgeSource, {}, limit=1)
+    await value.store.update(KnowledgeSource, source.id, {"status": "ready"})
+    await value.automatic.reconcile()
+    assert asked == ["one"]
+
+
+async def _reconciled_archived(value):
+    await value.store.update(Engagement, "one", {"status": "archived"})
+    for _pass in range(2):
+        await value.automatic.reconcile()
+    return value.prepared
+
+
+async def _add(value, *records):
+    for record in records:
+        await value.store.create(record)
+    async with value.coordinator.database.session() as session:
+        await value.coordinator.coordination._ensure_project(session, "one")
+
+
+def _turn(chat, **changes):
+    return ChatTurn(
+        **{
+            "engagement_id": "one",
+            "session_id": chat.id,
+            "provider_profile_id": "synthetic-provider",
+            "model": "synthetic-model",
+            **changes,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "waiting", ["mission", "conversation", "goal", "follow_up", "subagent"]
+)
+async def test_work_that_waits_for_an_approval_starts_no_worker(admission, waiting):
+    # The operator's decision starts the worker.
+    value = admission
+    if waiting in {"mission", "conversation"}:
+        mode = {"supervisor_mode": "conversation"} if waiting != "mission" else {}
+        await _add(
+            value,
+            AgentRun(
+                engagement_id="one",
+                objective="Synthetic",
+                status="waiting_approval",
+                metadata={"origin": "api", **mode},
+            ),
+        )
+    else:
+        await _own_work(value, "goal" if waiting == "subagent" else waiting)
+        (chat,) = await value.store.find_entities(ChatSession, {}, limit=1)
+        if waiting == "subagent":
+            child = await _chat(value, "one")
+            await _add(
+                value,
+                ChatSubagent(
+                    engagement_id="one",
+                    parent_session_id=chat.id,
+                    parent_turn_id="synthetic-turn",
+                    child_session_id=child.id,
+                    name="child",
+                    task="Synthetic",
+                ),
+            )
+            chat = child
+        await _add(value, _turn(chat, status="waiting_approval"))
+    assert await _reconciled_archived(value) == []
+
+
+async def test_a_harness_approval_that_ended_with_its_process_starts_the_worker(
+    admission,
+):
+    # No decision can reach it; recovery ends the turn and continues the goal.
+    value = admission
+    await _own_work(value, "goal")
+    (chat,) = await value.store.find_entities(ChatSession, {}, limit=1)
+    await _add(
+        value,
+        HarnessTurn(
+            engagement_id="one",
+            harness_session_id="synthetic-session",
+            origin="chat",
+            chat_session_id=chat.id,
+            chat_turn_id="synthetic-turn",
+            status="waiting_approval",
+            prompt="Synthetic",
+        ),
+    )
+    assert await _reconciled_archived(value) == ["retry-worker-0"]
+
+
+@pytest.mark.parametrize("backend", ["native", "harness"])
+async def test_a_later_mission_starts_its_worker_when_it_is_due(admission, backend):
+    value = admission
+    run = AgentRun(
+        engagement_id="one",
+        objective="Synthetic",
+        status="queued",
+        backend=backend,
+        harness_profile_id="synthetic-harness" if backend == "harness" else None,
+        metadata={
+            "origin": "api",
+            "scheduled_for": (utc_now() + timedelta(days=30)).isoformat(),
+        },
+    )
+    await _add(value, run)
+    if backend == "harness":
+        # Its stages are saved as queued turns together with the Mission.
+        await _add(
+            value,
+            HarnessTurn(
+                engagement_id="one",
+                harness_session_id="synthetic-session",
+                origin="mission",
+                run_id=run.id,
+                prompt="Synthetic",
+            ),
+        )
+    assert await _reconciled_archived(value) == []
+    async with value.coordinator.database.session() as session:
+        # A worker that is there is not asked to stop: it would refuse.
+        assert (await ProjectOwnWork().projects(session, 0)) == (set(), {"one"})
+    due = {**run.metadata, "scheduled_for": utc_now().isoformat()}
+    await value.store.update(AgentRun, run.id, {"metadata": due})
+    await value.automatic.reconcile()
+    assert value.prepared == ["retry-worker-0"]
+
+
+@pytest.mark.parametrize("kind", ["goal", "document", "export", "mission", "follow_up"])
+async def test_an_unreadable_record_starts_no_worker_and_is_read_once(
+    admission, kind, monkeypatch
+):
+    # Every service skips it, so no worker would ever finish it.
+    value = admission
+    await _own_work(value, kind)
+    model = {
+        "goal": ChatGoal,
+        "document": KnowledgeSource,
+        "export": EngagementExport,
+        "mission": AgentRun,
+        "follow_up": ChatQueue,
+    }[kind]
+    (record,) = await value.store.find_entities(model, {}, limit=1)
+    async with value.coordinator.database.session() as session:
+        row = await session.get(EntityRow, record.id)
+        row.payload = {**row.payload, "created_at": "not a time"}
+    from nebula.v3 import runtime_own_work
+
+    read = []
+    readable = runtime_own_work.readable_entities
+    monkeypatch.setattr(
+        runtime_own_work,
+        "readable_entities",
+        lambda rows, model: read.extend(rows) or readable(rows, model),
+    )
+    assert await _reconciled_archived(value) == []
+    assert [row.id for row in read] == [record.id]
+
+
+async def test_a_recreated_queue_is_read_again(admission):
+    value = admission
+    await _own_work(value, "sent_follow_up")
+    (queue,) = await value.store.find_entities(ChatQueue, {}, limit=1)
+    own_work = ProjectOwnWork()
+
+    async def starts():
+        async with value.coordinator.database.session() as session:
+            return (await own_work.projects(session, 0)).starts
+
+    assert await starts() == set()
+    await value.store.delete(ChatQueue, queue.id, expected_revision=queue.revision)
+    await value.store.create(
+        ChatQueue(
+            id=queue.id,
+            engagement_id="one",
+            session_id=queue.session_id,
+            items=[{"id": "b", "status": "queued"}],
+        )
+    )
+    assert await starts() == {"one"}
+    async with value.coordinator.database.session() as session:
+        await session.delete(await session.get(EntityRow, queue.id))
+    assert await starts() == set()
+    assert own_work._known == {}
+
+
+async def _follow_up_under_hold(value, scope):
+    """A real queued follow-up of project ``one``, and the hold that stops it."""
+    store = value.store
+    profile = await store.create(_profile(local=True))
+
+    async def chat(title, **changes):
+        return await store.create(
+            ChatSession(
+                engagement_id="one",
+                title=title,
+                provider_profile_id=profile.id,
+                model="model-a",
+                **changes,
+            )
+        )
+
+    top = await chat("Top")
+    queued = top
+    if scope in {"parent", "fork"}:
+        # A hold covers the goal-child chats of its chat, never a fork of it.
+        queued = await chat(
+            "Below",
+            parent_session_id=top.id,
+            metadata=(
+                {"delegated_from_session_id": top.id} if scope == "parent" else {}
+            ),
+        )
+    provider = FakeProvider(profile.id, local=True)
+    service = ChatService(store, provider_factory=lambda _: provider)
+    queue = ChatQueueService(store, service, None)
+    request = ChatCompletionRequest(
+        provider_id=profile.id,
+        engagement_id="one",
+        session_id=queued.id,
+        model="model-a",
+        messages=[{"role": "user", "content": "Synthetic follow-up"}],
+        include_knowledge=False,
+        tools_enabled=False,
+    )
+    await queue.write(
+        queued.id,
+        QueueWrite(
+            action="enqueue", expected_revision=0, idempotency_key="k", request=request
+        ),
+    )
+    hold = await store.create(
+        ProjectHold(
+            engagement_id="one",
+            session_id=None if scope == "project" else top.id,
+            status="held",
+            reason="Synthetic",
+        )
+    )
+    async with value.coordinator.database.session() as session:
+        await value.coordinator.coordination._ensure_project(session, "one")
+    return service, queue, queued.id, hold
+
+
+@pytest.mark.parametrize("scope", ["project", "chat", "parent"])
+async def test_a_held_follow_up_waits_for_its_release_and_is_then_sent(
+    admission, scope
+):
+    value = admission
+    service, queue, chat_id, hold = await _follow_up_under_hold(value, scope)
+    try:
+        assert await _reconciled_archived(value) == []
+        async with value.coordinator.database.session() as session:
+            # A worker that is there may go: the hold keeps it from sending.
+            assert await ProjectOwnWork().projects(session, 0) == (set(), set())
+        [saved] = await queue.queues()
+        await queue.step(saved)
+        assert (await queue.get(chat_id)).items[0]["status"] == "queued"
+
+        async def no_turn(*_args):
+            raise AssertionError("nothing runs")
+
+        await ProjectHoldService(
+            value.store, stop_provider_turn=no_turn, stop_harness_turn=no_turn
+        ).release("one", hold.id, HoldRelease(reason="Synthetic"))
+        # The release alone brings the worker, which sends the follow-up.
+        await value.automatic.reconcile()
+        assert await _owner(value, "one") == ("retry-worker-0", 1)
+        await queue.startup()
+        for _wait in range(200):
+            if (await queue.get(chat_id)).items[0]["status"] == "complete":
+                break
+            await asyncio.sleep(0.05)
+        assert (await queue.get(chat_id)).items[0]["status"] == "complete"
+        (turn,) = await value.store.find_entities(ChatTurn, {}, limit=2)
+        assert (turn.session_id, turn.status) == (chat_id, "complete")
+    finally:
+        await queue.shutdown()
+        await service.shutdown()
+
+
+async def test_a_hold_does_not_reach_a_fork_of_its_chat(admission):
+    value = admission
+    service, queue, _chat_id, _hold = await _follow_up_under_hold(value, "fork")
+    assert await _reconciled_archived(value) == ["retry-worker-0"]
+    await queue.shutdown()
+    await service.shutdown()
+
+
+async def test_a_held_follow_up_does_not_keep_an_idle_worker(admission):
+    value = admission
+    asked = []
+
+    async def retire_idle(project_id):
+        asked.append(project_id)
+
+    value.automatic.supervisor.host.retire_idle_project = retire_idle
+    value.automatic._idle_retirement["retry"] = True
+    await _own_work(value, "follow_up")
+    await _reconciled_archived(value)
+    assert (await _owner(value, "one"))[0] == "retry-worker-0"
+    (chat,) = await value.store.find_entities(ChatSession, {}, limit=1)
+    await value.store.update(
+        ChatSession,
+        chat.id,
+        {"metadata": {"archived_at": "2026-11-14T00:00:00+00:00"}},
+        expected_revision=chat.revision,
+    )
+    await value.automatic.reconcile()
+    # The worker would still send it, so it stays.
+    assert asked == []
+    await value.store.create(
+        ProjectHold(engagement_id="one", status="held", reason="Synthetic")
+    )
+    await value.automatic.reconcile()
+    assert asked == ["one"]
+
+
+@pytest.mark.parametrize(
+    ("parked_on", "starts"),
+    [
+        ("subagent", False),
+        ("nested", False),
+        ("any_ended", True),
+        ("command", True),
+        ("reply", True),
+    ],
+)
+async def test_a_turn_parked_on_its_subagent_waits_like_it(
+    admission, parked_on, starts
+):
+    # The subagent waits for an approval, so nothing moves until the operator
+    # decides. A command ends without a decision, and its worker notices that.
+    value = admission
+    await _own_work(value, "goal")
+    (top,) = await value.store.find_entities(ChatSession, {}, limit=1)
+    ledger = ChatTurnLedger(value.coordinator.database)
+
+    async def delegate(parent, wait):
+        child = await _chat(value, "one")
+        turn = _turn(parent, status="waiting_callback")
+        subagent = ChatSubagent(
+            engagement_id="one",
+            parent_session_id=parent.id,
+            parent_turn_id=turn.id,
+            child_session_id=child.id,
+            name="child",
+            task="Synthetic",
+        )
+        await _add(value, turn, subagent)
+        step = {"step": 0, "tool_call_id": "call", "name": "synthetic"}
+        await ledger.append(turn.id, {**step, "status": "running"})
+        await ledger.append(
+            turn.id, {**step, "status": "waiting_callback", **wait(subagent.id)}
+        )
+        return child
+
+    waits = {
+        "any_ended": lambda one: {"subagent_wait": {"ids": [one, "x"], "mode": "any"}},
+        "command": lambda _one: {"process_id": "synthetic-process"},
+        "reply": lambda _one: {"subagent_wait": {"reply_to": "synthetic-question"}},
+    }
+
+    def waits_for_all(one):
+        return {"subagent_wait": {"ids": [one], "mode": "all"}}
+
+    child = await delegate(top, waits.get(parked_on, waits_for_all))
+    if parked_on == "nested":
+        child = await delegate(child, waits_for_all)
+    await _add(value, _turn(child, status="waiting_approval"))
+    assert await _reconciled_archived(value) == (["retry-worker-0"] if starts else [])

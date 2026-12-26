@@ -43,13 +43,16 @@ STORAGE_OPEN_ROWS: dict[str, tuple[str, tuple[str, ...], bool]] = {
 # recovery and the state auditor read these by status, and settled history
 # grows without bound, so each kind has a partial index over only these rows
 # (0057_open_claim_rows). The database maintains it from the payload on every
-# write, so no writer needs to keep a projection in sync.
+# write, so no writer needs to keep a projection in sync. 0067_open_project_jobs
+# adds the documents still being indexed and the exports still being built.
 OPEN_CLAIM_ROWS: dict[str, tuple[str, ...]] = {
     "chat_goals": ("running",),
     "harness_turns": ("queued", "running", "waiting_approval"),
     "harness_sessions": ("starting", "running", "waiting_approval"),
     "chat_subagents": ("running",),
     "runs": ("queued", "planning", "running", "waiting_approval", "cancelling"),
+    "knowledge": ("indexing",),
+    "engagement_exports": ("queued", "exporting"),
 }
 
 

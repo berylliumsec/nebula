@@ -29,6 +29,7 @@ from .runtime_coordination import (
     project_worker_commands,
 )
 from .runtime_delivery import HttpIntent
+from .runtime_own_work import ProjectOwnWork
 from .runtime_http import HttpUpstream
 from .runtime_ipc import (
     ProjectRuntimeUnavailable,
@@ -150,6 +151,7 @@ class RuntimeRouting:
         self.coordination = coordination
         self.credentials = RuntimeCredentials(credential_directory)
         self.request_admission = request_admission
+        self.own_work = ProjectOwnWork()
 
     async def _demand(self, project_id: str):
         if self.request_admission and project_id != GLOBAL_EXECUTION_PROJECT:
@@ -341,10 +343,11 @@ class RuntimeRouting:
         """ "starting" when Core admits a worker by itself, otherwise "idle".
 
         Mirrors the admission demand: queued project commands, pending chat
-        starts and, for an active project, an unarchived chat or an open
-        project view (a live view lease). Reads never admit a worker, so an
-        idle project waits for the operator to resume work in it. Wanted work
-        whose start a host gate refuses is "held", with the gate's reason.
+        starts, the project's own unfinished work and, for an active project,
+        an unarchived chat or an open project view (a live view lease). Reads
+        never admit a worker, so an idle project waits for the operator to
+        resume work in it. Wanted work whose start a host gate refuses is
+        "held", with the gate's reason.
         """
         if project_id == GLOBAL_EXECUTION_PROJECT:
             return "starting", None
@@ -367,6 +370,9 @@ class RuntimeRouting:
             select(or_(project_worker_commands(project_id), pending_chat_start))
         ):
             return "starting"
+        now = await self.coordination._clock_ms(session)
+        if (await self.own_work.projects(session, now, project_id)).starts:
+            return "starting"
         status = await session.scalar(
             select(EntityRow.payload["status"].as_string()).where(
                 EntityRow.id == project_id, EntityRow.kind == "engagements"
@@ -385,7 +391,6 @@ class RuntimeRouting:
         )
         if await session.scalar(select(open_chat)):
             return "starting"
-        now = await self.coordination._clock_ms(session)
         viewed = live_view_lease(project_id, now)
         return "starting" if await session.scalar(select(viewed)) else "idle"
 

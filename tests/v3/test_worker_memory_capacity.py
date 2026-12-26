@@ -7,6 +7,7 @@ and a request no worker has started never blocks a host shutdown.
 """
 
 import asyncio
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -27,7 +28,7 @@ from nebula.v3.database import (
 )
 from nebula.v3.database_pool import PoolSettings
 from nebula.v3.deployment_protocol import IDLE_RETIREMENT_FEATURE
-from nebula.v3.domain import ChatSession, Engagement
+from nebula.v3.domain import AgentRun, ChatSession, Engagement, utc_now
 from nebula.v3.memory_budget import MemoryBudgetService, default_runtime_slots
 from nebula.v3.memory_policy import (
     GIB,
@@ -454,3 +455,29 @@ async def test_busy_residents_keep_memory_and_the_wait_ends_with_their_names(
     assert command.result["waiting_for_memory"] is True
     assert "Synthetic one" in command.result["detail"]
     assert "Synthetic two" in command.result["detail"]
+
+
+async def test_later_missions_leave_memory_to_the_project_the_operator_opens(
+    admission,
+):
+    value = admission
+    for project_id in ("one", "two", "three"):
+        if project_id != "three":
+            await value.store.create(
+                AgentRun(
+                    engagement_id=project_id,
+                    objective="Synthetic",
+                    status="queued",
+                    metadata={
+                        "origin": "api",
+                        "scheduled_for": (utc_now() + timedelta(days=30)).isoformat(),
+                    },
+                )
+            )
+        async with value.coordinator.database.session() as session:
+            await value.coordinator.coordination._ensure_project(session, project_id)
+        await value.store.update(Engagement, project_id, {"status": "archived"})
+    await _settle(value, 3)
+    await _queued(value.coordinator, "three", "three-work")
+    await _settle(value, 3)
+    assert await _owner(value, "three") is not None

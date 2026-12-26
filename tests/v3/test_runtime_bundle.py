@@ -175,10 +175,11 @@ def test_compatibility_reviews_the_storage_open_row_indexes():
     # 0062 and 0063 add expression lookups over the same stored payloads.
     # 0065 adds a table that database triggers fill, so older writers need not
     # know it. 0066 moves two counters of triggers to the commit; every release
-    # reads and compares them as before.
+    # reads and compares them as before. 0067 adds two partial indexes over the
+    # same stored payloads.
     compatibility = runtime_bundle.load_compatibility()
 
-    assert compatibility["migration_head"] == "0066_project_counters_at_commit"
+    assert compatibility["migration_head"] == "0067_open_project_jobs"
     assert compatibility["schema_family"] == 5
     assert compatibility["schema_min"] == 5
     assert compatibility["schema_max"] == 5

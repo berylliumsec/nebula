@@ -18,7 +18,13 @@ from nebula.v3.database import (
     RuntimeReleaseRow,
     RuntimeResourceRow,
 )
-from nebula.v3.domain import ChatSession, Engagement
+from nebula.v3.domain import (
+    AgentRun,
+    ChatGoal,
+    ChatSession,
+    Engagement,
+    KnowledgeSource,
+)
 from nebula.v3.process_identity import process_origin
 from nebula.v3.runtime_auto_admission import RuntimeAutoAdmission
 from nebula.v3.runtime_operations import DeploymentOperations, OperationRejected
@@ -696,6 +702,61 @@ async def test_shutdown_does_not_initiate_recovery(recovery):
 
 async def test_archived_project_dead_owner_is_released_not_recovered(recovery):
     await recovery.store.update(Engagement, "one", {"status": "archived"})
+    await recovery.automatic.reconcile()
+    await assert_released(recovery)
+
+
+async def test_archived_project_with_a_running_goal_is_recovered(recovery):
+    # The archive dialog promises that running work continues.
+    (chat,) = await recovery.store.find_entities(
+        ChatSession, {}, engagement_id="one", limit=1
+    )
+    await recovery.store.create(
+        ChatGoal(
+            engagement_id="one",
+            session_id=chat.id,
+            objective="Synthetic objective",
+            completion_criteria=["Synthetic criterion"],
+            status="running",
+        )
+    )
+    await recovery.store.update(Engagement, "one", {"status": "archived"})
+    await recovery.automatic.reconcile()
+    assert [call[0] for call in recovery.management.calls] == [
+        "reconcile_project",
+        "prepare_execution",
+        "recover_project",
+    ]
+
+
+async def test_expired_owner_with_only_unindexed_documents_is_recovered(recovery):
+    await archive_open_chat(recovery)
+    await recovery.store.create(
+        KnowledgeSource(
+            engagement_id="one",
+            name="synthetic.txt",
+            source_type="document",
+            status="indexing",
+        )
+    )
+    await recovery.automatic.reconcile()
+    assert [call[0] for call in recovery.management.calls] == [
+        "reconcile_project",
+        "prepare_execution",
+        "recover_project",
+    ]
+
+
+async def test_expired_owner_with_only_a_later_mission_is_released(recovery):
+    await archive_open_chat(recovery)
+    await recovery.store.create(
+        AgentRun(
+            engagement_id="one",
+            objective="Synthetic",
+            status="queued",
+            metadata={"origin": "api", "scheduled_for": "2999-01-01T00:00:00+00:00"},
+        )
+    )
     await recovery.automatic.reconcile()
     await assert_released(recovery)
 

@@ -48,6 +48,7 @@ from .runtime_coordination import (
     project_worker_commands,
 )
 from .runtime_ipc import RuntimeIpcError
+from .runtime_own_work import ProjectOwnWork
 from .runtime_operations import _DURABLE_OUTCOME_ACTIONS
 from .runtime_view_leases import live_view_lease
 from .setup import bootstrap_scratch_project
@@ -181,6 +182,9 @@ class _AdmissionRetry:
 class RuntimeAutoAdmission:
     def __init__(self, supervisor, *, default_version: str):
         self.supervisor = supervisor
+        # Shared with routing, so each record is validated once per process.
+        routing = getattr(supervisor, "routing", None)
+        self._own_work = getattr(routing, "own_work", None) or ProjectOwnWork()
         self.default_version = default_version
         self.task = None
         # The worker prepared for each project that has not taken it yet. The
@@ -393,6 +397,12 @@ class RuntimeAutoAdmission:
                 storage_alert = pending_storage_dispatches(
                     ProjectOwnershipRow.project_id, session.bind.dialect.name
                 )
+                # Work the project started and has not finished, whether or not
+                # it has an open chat or is archived. A worker is also kept for
+                # work that would not start one, such as a later Mission.
+                unfinished = await self._own_work.projects(session, now_ms)
+                own_work = ProjectOwnershipRow.project_id.in_(unfinished.starts)
+                kept_work = ProjectOwnershipRow.project_id.in_(unfinished.keeps)
                 now = asyncio.get_running_loop().time()
                 # Projects waiting out a retry delay must not fill the batch
                 # and starve projects that could be admitted now.
@@ -416,10 +426,12 @@ class RuntimeAutoAdmission:
                     storage_alert,
                 )
                 # An archived project's chats keep no worker, but an explicit
-                # request for it (unarchive or delete) does. Skipping it here
-                # keeps archived projects from filling the bounded batch.
+                # request for it (unarchive or delete) and work it has not
+                # finished do. Skipping it here keeps archived projects from
+                # filling the bounded batch.
                 admissible = or_(
                     queued_work,
+                    own_work,
                     ~select(EntityRow.id)
                     .where(
                         EntityRow.id == ProjectOwnershipRow.project_id,
@@ -429,7 +441,7 @@ class RuntimeAutoAdmission:
                     .exists(),
                 )
                 demand_query = (
-                    select(ProjectOwnershipRow, queued_work, active_demand)
+                    select(ProjectOwnershipRow, active_demand)
                     # A verified quiescence clears the owner while retaining
                     # its fencing history. Reopening may claim the next fence;
                     # expired or uncertain owners still have a runtime ID.
@@ -446,6 +458,7 @@ class RuntimeAutoAdmission:
                             queued_work,
                             viewed,
                             storage_alert,
+                            own_work,
                         ),
                     )
                 )
@@ -525,6 +538,8 @@ class RuntimeAutoAdmission:
                     # An open project view keeps its worker like an open chat.
                     ~viewed,
                     ~storage_alert,
+                    # Its worker would only refuse to stop until this ends.
+                    ~kept_work,
                 ]
                 if self.idle_grace_ms and not short_of_capacity:
                     idle.append(
@@ -633,6 +648,7 @@ class RuntimeAutoAdmission:
                         ~active_work,
                         ~viewed,
                         ~storage_alert,
+                        ~kept_work,
                     )
                     if refused:
                         capacity_query = capacity_query.where(
@@ -720,7 +736,7 @@ class RuntimeAutoAdmission:
             await self._confirm_attachments(wait=wait_for_recovery)
             # Own workers that did not prove unused in this pass.
             unusable: set[str] = set()
-            for demand, has_project_work, is_active in demands:
+            for demand, is_active in demands:
                 if capacity_waiters and not is_active:
                     continue
                 retry = self._admission_retry.get(demand.project_id)
@@ -732,10 +748,6 @@ class RuntimeAutoAdmission:
                     continue
                 try:
                     project = await supervisor.store.get(Engagement, demand.project_id)
-                    if project.status == "archived" and not has_project_work:
-                        # An archived project's chats keep no worker, but an
-                        # explicit request for it (unarchive or delete) does.
-                        continue
                     runtime_id = self._pending.get(project.id)
                     if runtime_id is not None:
                         async with supervisor.coordinator.database.session() as session:
@@ -822,7 +834,7 @@ class RuntimeAutoAdmission:
                         },
                     )
             await self._retire_unwanted_pending(
-                pending_wanted | {demand.project_id for demand, _work, _on in demands},
+                pending_wanted | {demand.project_id for demand, _on in demands},
                 unusable,
             )
 
@@ -2209,6 +2221,15 @@ class RuntimeAutoAdmission:
                     query.order_by(ProjectOwnershipRow.project_id).limit(16)
                 )
             )
+            if owners:
+                # Work the project had not finished needs its worker recovered
+                # too, and counts for an archived project.
+                own_work = (await self._own_work.projects(session, now)).starts
+                owners = [
+                    (owner, work or own, demand or own)
+                    for owner, work, demand in owners
+                    for own in (owner.project_id in own_work,)
+                ]
         # This cursor only schedules bounded scans; operation receipts remain
         # the authority across controller or host restarts.
         self._recovery_cursor = owners[-1][0].project_id if owners else None
@@ -2340,8 +2361,9 @@ class RuntimeAutoAdmission:
         for owner, has_project_work, has_demand, worker in group:
             try:
                 # As in admission: an archived project's chats keep no
-                # worker, but its delete or unarchive request does. A project
-                # without demand is not read: host work has no project entity.
+                # worker, but its delete or unarchive request and its
+                # unfinished work do. A project without demand is not read:
+                # host work has no project entity.
                 idle = not has_demand or (
                     not has_project_work
                     and (

@@ -36,7 +36,7 @@ _NOTE_CHARS = 6_000
 _OPERATOR_STOP = "response stopped"
 AUTO_RETRY_NOTE = (
     "Core is retrying the goal automatically because the provider failure "
-    "looked transient. If the next response fails too, the goal pauses."
+    "looked transient. A failure like it is retried again."
 )
 
 

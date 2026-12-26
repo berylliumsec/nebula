@@ -45,7 +45,6 @@ from contextlib import aclosing
 from contextvars import copy_context
 import base64
 import hashlib
-import httpx
 import json
 import logging
 import math
@@ -324,6 +323,7 @@ from .providers import (
     ProviderOverloadedError,
     ProviderResponseError,
     ProviderStreamInterruptedError,
+    ProviderUnreachableError,
     StreamEventType,
     ToolCall as ModelToolCall,
     ToolChoice,
@@ -566,12 +566,16 @@ def _goal_retryable_provider_failure(error: BaseException | None) -> bool:
         error, (ProviderContextLengthError, ProviderResponseError)
     ):
         return False
-    if isinstance(error, (ProviderOverloadedError, ProviderStreamInterruptedError)):
+    if isinstance(
+        error,
+        (
+            ProviderOverloadedError,
+            ProviderStreamInterruptedError,
+            ProviderUnreachableError,
+        ),
+    ):
         return True
-    if getattr(error, "status_code", None) in _RETRYABLE_STATUS_CODES:
-        return True
-    # A transport failure keeps httpx's error as its cause.
-    return isinstance(error.__cause__, httpx.TransportError)
+    return getattr(error, "status_code", None) in _RETRYABLE_STATUS_CODES
 
 
 def _completion_hook_goal_pause_reason(error: CompletionHookBlocked) -> str:
