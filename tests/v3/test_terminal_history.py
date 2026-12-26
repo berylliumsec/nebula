@@ -474,7 +474,40 @@ def test_debug_simple_command_classifier_is_exact_and_case_sensitive():
     assert command_executables("/usr/bin/Nmap --version") == ("Nmap",)
     assert command_executables("my-nmap-wrapper") == ("my-nmap-wrapper",)
     with pytest.raises(ValueError, match="could not be classified"):
-        command_executables("nmap 'unterminated")
+        command_executables("'nmap unterminated")
+
+
+@pytest.mark.parametrize(
+    ("command", "executables"),
+    [
+        ("nmap -iL - <<EOF\n# it's lab\nhost\nEOF", ("nmap",)),
+        ("nmap --script-args $'note=don\\'t' host", ("nmap",)),
+        ("'nmap' 'unterminated", ("nmap",)),
+        ("n'ma'p>out", ("nmap",)),
+        ('NOW=$(date \'+%H )\') NOTE="a $(echo "b c")" nmap host', ("nmap",)),
+        ("sudo -u $(id -un) nmap", ("sudo", "nmap")),
+        ("sudo \\\n  nmap host", ("sudo", "nmap")),
+        ("sudo --user root nmap", ("sudo", "nmap")),
+        ("sudo --user=root -nU bob nmap", ("sudo", "nmap")),
+        ("sudo -uroot --chdir /srv nmap", ("sudo", "nmap")),
+        ("nice --adjustment 5 nmap", ("nice", "nmap")),
+        ("nice --adj 5 nmap", ("nice", "nmap")),
+        ("nice -5 nmap", ("nice", "nmap")),
+        ("exec -a name nmap", ("exec", "nmap")),
+        ("exec -cla name nmap", ("exec", "nmap")),
+        ("time -f %e -o log nmap", ("time", "nmap")),
+        ("time -p nmap", ("time", "nmap")),
+        ("timeout -k 5 -sKILL 9 nmap", ("timeout", "nmap")),
+        ("stdbuf --output L nmap", ("stdbuf", "nmap")),
+        ("env - -u HOME A=1 nmap", ("env", "nmap")),
+        ("env -S 'A=1 nmap -sV' host", ("env", "nmap")),
+        ("sudo", ("sudo",)),
+        ("2>/dev/null", ()),
+        ("(nmap)", ()),
+    ],
+)
+def test_debug_simple_command_classifier_stops_at_the_executable(command, executables):
+    assert command_executables(command) == executables
 
 
 def test_recording_policy_is_snapshotted_until_the_next_top_level_command():

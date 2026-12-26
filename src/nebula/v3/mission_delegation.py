@@ -837,29 +837,29 @@ class DelegatedMissionService:
         # also gives it another harness session.
         chat = await self.store.get(ChatSession, session_id)
         cloud_confirmed = run.runtime_snapshot.get("remote_mcp_confirmed", False)
-        prompt = "All delegated work has settled. Review the child reports in this conversation and give the final Mission result with evidence and unresolved issues."
+        prompt = "All delegated work has settled. Review the child reports in this conversation and give the final Mission result with evidence and unresolved issues. This turn ends the Mission, so start no further subagents."
         if chat.backend == ChatBackend.PROVIDER:
-            prepared = await self.chat.prepare_owned(
-                ChatCompletionRequest(
-                    engagement_id=run.engagement_id,
-                    session_id=session_id,
-                    provider_id=chat.provider_profile_id,
-                    model=chat.model,
-                    messages=[ChatRequestMessage(role=ChatRole.USER, content=prompt)],
-                    mcp_server_ids=run.runtime_snapshot.get("mcp_server_ids", []),
-                    tools_enabled=run.runtime_snapshot.get("tools_enabled", False),
-                    # The first turn's choices: the chat keeps what its last
-                    # turn was sent with, and project knowledge needs the
-                    # operator's consent again.
-                    allow_subagents=True,
-                    max_active_subagents=run.budget.max_concurrency,
-                    max_tool_calls=calls_left,
-                    max_artifact_queries=queries_left,
-                    allow_cloud_knowledge=cloud_confirmed,
-                    allow_cloud_tool_results=cloud_confirmed,
-                    stream=True,
-                )
+            request = ChatCompletionRequest(
+                engagement_id=run.engagement_id,
+                session_id=session_id,
+                provider_id=chat.provider_profile_id,
+                model=chat.model,
+                messages=[ChatRequestMessage(role=ChatRole.USER, content=prompt)],
+                mcp_server_ids=run.runtime_snapshot.get("mcp_server_ids", []),
+                tools_enabled=run.runtime_snapshot.get("tools_enabled", False),
+                # The first turn's choices: the chat keeps what its last
+                # turn was sent with, and project knowledge needs the
+                # operator's consent again.
+                allow_subagents=True,
+                max_active_subagents=run.budget.max_concurrency,
+                max_tool_calls=calls_left,
+                max_artifact_queries=queries_left,
+                allow_cloud_knowledge=cloud_confirmed,
+                allow_cloud_tool_results=cloud_confirmed,
+                stream=True,
             )
+            request._subagents_closed = True
+            prepared = await self.chat.prepare_owned(request)
             turn = prepared.turn
             if turn is None:
                 raise ValueError("Mission synthesis turn was not persisted")
@@ -878,6 +878,7 @@ class DelegatedMissionService:
                 allow_cloud_knowledge=cloud_confirmed,
                 max_tool_calls=calls_left,
                 max_artifact_queries=queries_left,
+                subagents_closed=True,
             )
             # Linked first: a stop after the start would have it written twice.
             await self._link_synthesis(run.id, turn)

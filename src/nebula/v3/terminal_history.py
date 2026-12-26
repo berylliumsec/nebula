@@ -16,12 +16,12 @@ import json
 import logging
 import os
 import re
-import shlex
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from itertools import chain
 from pathlib import Path
 from typing import Any, Literal, cast
 from uuid import uuid4
@@ -1935,10 +1935,14 @@ _WRAPPERS = frozenset(
 
 
 def command_executables(command: str) -> tuple[str, ...]:
-    """Return executable basenames from one Bash DEBUG simple-command frame."""
+    """Return executable basenames from one Bash DEBUG simple-command frame.
+
+    Words are read one at a time and only up to the executable. What follows
+    it (arguments, a here-document's text) is not shell words to judge.
+    """
 
     try:
-        tokens = shlex.split(command, posix=True)
+        return _leading_executables(command)
     except ValueError as exc:
         record_caught_exception(
             "terminal-audit",
@@ -1948,54 +1952,189 @@ def command_executables(command: str) -> tuple[str, ...]:
             stage="terminal_history",
         )
         raise ValueError("shell command could not be classified") from exc
-    index = 0
-    while index < len(tokens) and _ASSIGNMENT.fullmatch(tokens[index]):
-        index += 1
-    observed: list[str] = []
-    while index < len(tokens):
-        token = tokens[index]
-        if token in {"<", ">", ">>", "2>", "2>>", "&>"}:
-            return tuple(observed)
-        executable = os.path.basename(token)
+
+
+def _leading_executables(command: str) -> tuple[str, ...]:
+    words = _shell_words(command)
+    observed: dict[str, None] = {}
+    word = next(words, None)
+    while word is not None:
+        if _ASSIGNMENT.fullmatch(word):
+            word = next(words, None)
+            continue
+        executable = os.path.basename(word)
         if TOOL_NAME_PATTERN.fullmatch(executable) is None:
-            return tuple(observed)
-        observed.append(executable)
-        index += 1
-        if executable not in _WRAPPERS:
-            return tuple(dict.fromkeys(observed))
-        index = _wrapper_target_index(executable, tokens, index)
-        while index < len(tokens) and _ASSIGNMENT.fullmatch(tokens[index]):
-            index += 1
-    return tuple(dict.fromkeys(observed))
-
-
-def _wrapper_target_index(wrapper: str, tokens: list[str], index: int) -> int:
-    value_options: dict[str, frozenset[str]] = {
-        "sudo": frozenset({"-C", "-D", "-g", "-h", "-p", "-r", "-R", "-T", "-t", "-u"}),
-        "nice": frozenset({"-n"}),
-        "stdbuf": frozenset({"-i", "-o", "-e"}),
-        "timeout": frozenset({"-k", "--kill-after", "-s", "--signal"}),
-        "env": frozenset({"-C", "--chdir", "-S", "--split-string", "-u", "--unset"}),
-    }
-    consumes = value_options.get(wrapper, frozenset())
-    while index < len(tokens):
-        token = tokens[index]
-        if token == "--":
-            index += 1
             break
-        option_name = token.split("=", 1)[0]
-        if token.startswith("-") and token != "-":
-            index += 1
-            if option_name in consumes and "=" not in token and index < len(tokens):
-                index += 1
+        observed[executable] = None
+        if executable not in _WRAPPERS:
+            break
+        word, words = _wrapper_target(executable, words)
+    return tuple(observed)
+
+
+_SHELL_WORD_END = frozenset(" \t\n;|&<>()")
+
+
+def _shell_words(command: str) -> Iterator[str]:
+    """The words of a simple command, read lazily up to its first operator.
+
+    Quotes are removed; an expansion is kept as written, as part of its word.
+    """
+
+    at = 0
+    while at < len(command):
+        if command[at] in " \t\n":
+            at += 1
             continue
-        if wrapper == "env" and _ASSIGNMENT.fullmatch(token):
-            index += 1
+        if command.startswith("\\\n", at):
+            at += 2
             continue
-        break
-    if wrapper == "timeout" and index < len(tokens):
-        index += 1  # duration
-    return index
+        if command[at] in _SHELL_WORD_END:
+            return
+        start = at
+        word: list[str] = []
+        while at < len(command) and command[at] not in _SHELL_WORD_END:
+            text, at = _shell_piece(command, at)
+            word.append(text)
+        if at < len(command) and command[at] in "<>" and command[start:at].isdigit():
+            return  # the descriptor of a redirection, not a word
+        yield "".join(word)
+
+
+def _shell_piece(command: str, at: int) -> tuple[str, int]:
+    """One unquoted character, quoted string or expansion, and where it ends."""
+
+    char = command[at]
+    if char == "\\":
+        text = command[at + 1 : at + 2]
+        return ("" if text == "\n" else text), at + 2
+    if char == "'":
+        end = command.index("'", at + 1)
+        return command[at + 1 : end], end + 1
+    if char == '"' or command.startswith('$"', at):
+        at += 1 if char == '"' else 2
+        parts: list[str] = []
+        while command[at : at + 1] != '"':
+            if at >= len(command):
+                raise ValueError("unterminated double quote")
+            if command[at] == "\\" and command[at + 1 : at + 2] in {
+                "$",
+                "`",
+                '"',
+                "\\",
+                "\n",
+            }:
+                text, at = _shell_piece(command, at)
+            elif command[at] in "$`" and not command.startswith(("$'", '$"'), at):
+                text, at = _shell_piece(command, at)
+            else:
+                text, at = command[at], at + 1
+            parts.append(text)
+        return "".join(parts), at + 1
+    if command.startswith("$'", at):
+        at += 2
+        parts = []
+        while command[at : at + 1] != "'":
+            if at >= len(command):
+                raise ValueError("unterminated quote")
+            if command[at] == "\\":
+                at += 1
+            parts.append(command[at : at + 1])
+            at += 1
+        return "".join(parts), at + 1
+    if char == "`":
+        end = at + 1
+        while command[end : end + 1] != "`":
+            if end >= len(command):
+                raise ValueError("unterminated command substitution")
+            end += 2 if command[end] == "\\" else 1
+        return command[at : end + 1], end + 1
+    if command.startswith(("$(", "${"), at):
+        opening = command[at + 1]
+        closing = ")" if opening == "(" else "}"
+        end, depth = at + 2, 1
+        while depth:
+            if end >= len(command):
+                raise ValueError("unterminated expansion")
+            if command[end] in {opening, closing}:
+                depth += 1 if command[end] == opening else -1
+                end += 1
+            else:
+                _, end = _shell_piece(command, end)
+        return command[at:end], end
+    return char, at + 1
+
+
+# The options of each wrapper that take the next word when no value is attached,
+# as its manual lists them. Every other option stands alone.
+_WRAPPER_VALUE_OPTIONS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "sudo": (
+        "CDghpRrTtUu",
+        (
+            "--chdir",
+            "--chroot",
+            "--close-from",
+            "--command-timeout",
+            "--group",
+            "--host",
+            "--other-user",
+            "--prompt",
+            "--role",
+            "--type",
+            "--user",
+        ),
+    ),
+    "nice": ("n", ("--adjustment",)),
+    "stdbuf": ("ioe", ("--input", "--output", "--error")),
+    "timeout": ("ks", ("--kill-after", "--signal")),
+    "env": ("aCSu", ("--argv0", "--chdir", "--split-string", "--unset")),
+    "time": ("fo", ("--format", "--output")),
+    "exec": ("a", ()),
+}
+
+
+def _wrapper_target(
+    wrapper: str, words: Iterator[str]
+) -> tuple[str | None, Iterator[str]]:
+    """The first word of the command ``wrapper`` runs, and the words after it."""
+
+    letters, names = _WRAPPER_VALUE_OPTIONS.get(wrapper, ("", ()))
+    word = next(words, None)
+    while word is not None:
+        if word == "--":
+            word = next(words, None)
+            break
+        if word == "-" and wrapper == "env":
+            word = next(words, None)
+            continue
+        if not word.startswith("-") or word == "-":
+            break
+        option, value = _wrapper_option(word, letters, names)
+        if option is not None and value is None:
+            value = next(words, None)
+        if wrapper == "env" and option in {"S", "--split-string"}:
+            # The value is itself the start of the command line.
+            words = chain(_shell_words(value or ""), words)
+        word = next(words, None)
+    if wrapper == "timeout" and word is not None:
+        word = next(words, None)  # it was the duration
+    return word, words
+
+
+def _wrapper_option(
+    word: str, letters: str, names: tuple[str, ...]
+) -> tuple[str | None, str | None]:
+    """The value-taking option in ``word``, if any, and the value attached to it."""
+
+    if word.startswith("--"):
+        name, attached, value = word.partition("=")
+        # GNU programs accept a long option by any unambiguous beginning.
+        option = next((item for item in names if item.startswith(name)), None)
+        return option, value if attached else None
+    for at, letter in enumerate(word[1:], start=1):
+        if letter in letters:
+            return letter, word[at + 1 :] or None
+    return None, None
 
 
 def _normalized_tool_names(value: Any) -> tuple[str, ...]:

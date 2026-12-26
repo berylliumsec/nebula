@@ -443,6 +443,7 @@ from .chat_subagents import (
     SUBAGENT_DEPTH_CEILING,
     SUBAGENT_LIMIT_CEILING,
     SUBAGENT_TOOL_NAMES,
+    SUBAGENTS_CLOSED_KEY,
     SubagentService,
     SubagentWaitPending,
     contract_digest_segment as subagent_digest_segment,
@@ -835,6 +836,9 @@ class ChatCompletionRequest(NebulaModel):
     # never for a turn Core starts for a goal: a spent goal limit then leaves
     # the goal out of the turn instead of refusing the message.
     _operator_message: bool = PrivateAttr(default=False)
+    # Set for a Mission's last turn. It ends the Mission, so nothing it starts
+    # could report; the chat's own subagent setting stays as it is.
+    _subagents_closed: bool = PrivateAttr(default=False)
     # Core-only recovery context; never accepted from the public request body.
     _butler_recovery_case_id: str | None = PrivateAttr(default=None)
     _butler_recovery_instructions: str | None = PrivateAttr(default=None)
@@ -9222,6 +9226,7 @@ class ChatService:
                     engagement_id=engagement_id,
                     project_scope=project_scope,
                     subagents=subagents_enabled,
+                    subagents_closed=request._subagents_closed,
                     subagent_child=child_messaging,
                     agent_messaging=agent_messaging_enabled,
                     work=work_enabled,
@@ -9852,6 +9857,11 @@ class ChatService:
                     "browser_session_id": browser_session_id,
                     "application_model_context": model_context,
                     "allow_subagents": subagents_enabled,
+                    **(
+                        {SUBAGENTS_CLOSED_KEY: True}
+                        if request._subagents_closed
+                        else {}
+                    ),
                     "provider_subagent": child_runtime,
                     "subagent_child": child_messaging,
                     "allow_agent_messaging": agent_messaging_enabled,
@@ -17777,6 +17787,8 @@ class ChatService:
                 engagement_id=turn.engagement_id,
                 project_scope=project_scope,
                 subagents=bool(turn.request_snapshot.get("allow_subagents")),
+                subagents_closed=turn.request_snapshot.get(SUBAGENTS_CLOSED_KEY)
+                is True,
                 subagent_child=bool(turn.request_snapshot.get("subagent_child")),
                 agent_messaging=bool(
                     turn.request_snapshot.get("allow_agent_messaging")
@@ -21283,6 +21295,7 @@ class ChatService:
         engagement_id: str,
         project_scope: ScopePolicy | None,
         subagents: bool,
+        subagents_closed: bool = False,
         subagent_child: bool,
         agent_messaging: bool,
         work: bool,
@@ -21311,7 +21324,10 @@ class ChatService:
             components = combine_tool_components(
                 components,
                 subagent_components(
-                    self.subagents, engagement_id=engagement_id, **place()
+                    self.subagents,
+                    engagement_id=engagement_id,
+                    closed=subagents_closed,
+                    **place(),
                 ),
             )
         if subagent_child:

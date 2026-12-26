@@ -385,7 +385,14 @@ async def build_review_packet(
         goal.engagement_id != project_id
         or session.engagement_id != project_id
         or goal.session_id != session.id
-        or payload.actor_role != ("subagent" if goal.parent_goal_id else "main_agent")
+        # A child whose parent was deleted since is a main goal now; the event
+        # still names the parent it had.
+        or payload.actor_role
+        != (
+            "subagent"
+            if goal.parent_goal_id or payload.parent_goal_id
+            else "main_agent"
+        )
     ):
         raise ConflictError("review goal, session, and actor do not agree")
     refs = [
@@ -467,7 +474,7 @@ async def build_review_packet(
         occurred_at=event.occurred_at.isoformat(),
         goal_id=goal.id,
         session_id=session.id,
-        actor_role="subagent" if goal.parent_goal_id else "main_agent",
+        actor_role=payload.actor_role,
         source_verification_state=payload.verification_state,
         event_summary=event_summary,
         event_metrics={
