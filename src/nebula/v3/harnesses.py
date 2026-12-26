@@ -391,6 +391,7 @@ CODEX_STEER_TIMEOUT_SECONDS = 15.0
 # How long a short-lived Codex app-server (fork, skill catalog) may take to
 # answer initialize while a project request waits for it.
 CODEX_REQUEST_INITIALIZE_TIMEOUT_SECONDS = 15.0
+CODEX_SKILLS_LIST_TIMEOUT_SECONDS = 15.0
 # One Codex app-server message can carry a whole command output, echoed image
 # data URLs or a thread history, far beyond the MCP message bound. Codex itself
 # reads its input with no line limit.
@@ -5255,13 +5256,19 @@ class CodexAppServerAdapter(HarnessAdapter):
         try:
             # Runs before a skill chat starts, inside the project request.
             await self._initialize_within(rpc)
-            result = await asyncio.wait_for(
-                rpc.request(
-                    "skills/list",
-                    {"cwds": [str(workspace)], "forceReload": True},
-                ),
-                timeout=15,
-            )
+            try:
+                result = await asyncio.wait_for(
+                    rpc.request(
+                        "skills/list",
+                        {"cwds": [str(workspace)], "forceReload": True},
+                    ),
+                    timeout=CODEX_SKILLS_LIST_TIMEOUT_SECONDS,
+                )
+            except TimeoutError as exc:
+                raise HarnessTransportError(
+                    "Codex app-server did not list its skills within "
+                    f"{CODEX_SKILLS_LIST_TIMEOUT_SECONDS:g} s"
+                ) from exc
             data = result.get("data") if isinstance(result, dict) else None
             if not isinstance(data, list):
                 raise HarnessTransportError("Codex skills/list returned invalid data")
@@ -13777,9 +13784,12 @@ class HarnessRuntimeService:
             available = {
                 (skill.name, skill.path)
                 for skill in (
-                    await self.available_skills(
+                    # Every finished turn revises the profile, which retires
+                    # the catalog Codex last reported; read it again if so.
+                    await self.refresh_available_skills(
                         engagement_id=engagement_id,
                         profile_id=profile_id,
+                        force_reload=False,
                     )
                 )
             }
@@ -18051,12 +18061,6 @@ class HarnessRuntimeService:
                 if saved["backend"] == ChatBackend.HARNESS.value:
                     retry_profile_id = saved["profile_id"]
                     retry_model = saved["model"]
-            if original.metadata.get("harness_skill"):
-                await self.refresh_available_skills(
-                    engagement_id=original.engagement_id,
-                    profile_id=retry_profile_id,
-                    force_reload=False,
-                )
             attachments: list[dict[str, Any]] = next(
                 (
                     message.metadata.get("context_attachments") or []

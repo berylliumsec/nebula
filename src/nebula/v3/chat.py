@@ -16172,7 +16172,10 @@ class ChatService:
             return
         try:
             outcome = await recoverable_refusal.capture(
-                self.store, turn, entry.get("provider_result")
+                self.store,
+                turn,
+                entry.get("provider_result"),
+                tool_call_id=entry.get("tool_call_id"),
             )
         except Exception as exc:  # diagnostic-expected: the step stays unchanged
             record_caught_exception(
@@ -16586,6 +16589,7 @@ class ChatService:
                 )
                 (await self._release_execution(prepared))
                 return
+        await self._capture_recoverable_refusals(turn, entry)
         turn = await self._update_tool_step(
             turn,
             entry,
@@ -16695,6 +16699,7 @@ class ChatService:
                 "artifacts": output.get("artifacts") or [],
             }
         )
+        await self._capture_recoverable_refusals(turn, entry)
         turn = await self._update_tool_step(
             turn,
             entry,

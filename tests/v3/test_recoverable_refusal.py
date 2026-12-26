@@ -26,10 +26,13 @@ from nebula.v3 import recoverable_refusal as rr
 from nebula.v3.butler_oversight import project_stream_id
 from nebula.v3.chat import ChatService, _repeated_hook_denial
 from nebula.v3.domain import (
+    Approval,
+    ApprovalStatus,
     ChatGoal,
     ChatGoalStatus,
     ChatSession,
     ChatTurn,
+    ChatTurnStatus,
     Engagement,
     RiskClass,
     utc_now,
@@ -981,3 +984,102 @@ async def test_the_source_receives_the_scope_prefix(tmp_path):
     )
     assert (await _stall(ChatService(store), turn))[:2] == (False, 0.0)
     assert (await _goal(store)).status == ChatGoalStatus.RUNNING
+
+
+# --- results that arrive after a wait --------------------------------------
+
+
+@pytest.mark.parametrize("path", ["approval", "background command"])
+async def test_a_result_that_followed_a_wait_is_captured_once(tmp_path, path):
+    store, _goal_, turn = await _fixture(tmp_path, _on())
+    service = ChatService(store)
+    output = {"stderr": "NEBULA_RECOVERABLE_REFUSAL " + json.dumps(SIGNAL)}
+    entry = {
+        "step": 0,
+        "tool_call_id": "call-1",
+        "name": "run_command",
+        "arguments": {},
+        "budget_class": "execution",
+        "provider_result": "",
+    }
+    if path == "approval":
+        approval = await store.create(
+            Approval(
+                engagement_id="project",
+                run_id=turn.id,
+                exact_request={},
+                risk_class=RiskClass.LOCAL_READ,
+                policy_rationale="Operator approval",
+                requested_by="chat-assistant",
+                status=ApprovalStatus.APPROVED,
+                decided_by="operator",
+                decided_at=utc_now(),
+            )
+        )
+        turn = await service._save_tool_step(
+            turn,
+            {**entry, "status": "waiting_approval"},
+            status=ChatTurnStatus.WAITING_APPROVAL,
+            approval_id=approval.id,
+        )
+        result = SimpleNamespace(
+            receipt=None,
+            exit_code=0,
+            execution={},
+            output={},
+            evidence_ids=[],
+            result_artifact_id=None,
+            model_result=lambda: dict(output),
+        )
+
+        async def invoke(*_args, **_kwargs):
+            return result
+
+        service._invoke_tool_broker = invoke
+        components = SimpleNamespace(
+            broker=None,
+            scope=None,
+            workspace=tmp_path,
+            specs={"run_command": SimpleNamespace(risk_class=RiskClass.LOCAL_READ)},
+        )
+        prepared = SimpleNamespace(
+            tool_manifest=None, tool_source_profiles=None, turn=turn
+        )
+
+        async def finish():
+            async for _ in service._resume_pending_call(prepared, turn, components):
+                pass
+    else:
+        waiting = {**entry, "status": "waiting_callback", "process_id": "process-1"}
+        turn = await service._save_tool_step(
+            turn, waiting, status=ChatTurnStatus.WAITING_CALLBACK
+        )
+
+        async def posted(*_args, **_kwargs):
+            return {**output, "summary": "refused"}, True
+
+        service._finalize_callback_tool_call = posted
+
+        async def finish():
+            await service._materialize_callback_result(
+                turn, waiting, None, callback_received=True
+            )
+
+    # Two wakes of the same wait read the same result.
+    await asyncio.gather(*(finish() for _ in range(2 if path != "approval" else 1)))
+
+    turn = await store.get(ChatTurn, turn.id)
+    (saved,) = await service._turn_history(turn)
+    notice = json.loads(saved["provider_result"])[rr.RESULT_NOTICE_KEY]
+    assert "tool issue open --unit unit-7" in notice["instruction"]
+    # Reading it again, as after a restart before the step was saved, too.
+    await rr.capture(store, turn, output, tool_call_id="call-1")
+    state = (await _goal(store)).metadata[rr.GOAL_STATE_KEY]
+    (counted,) = state["entries"].values()
+    assert counted["repeats"] == 1
+    assert state["no_block_decisions"] == 1
+    assert [m["stage"] for m in await _events(store)] == ["captured"]
+    # Another call with the same refusal is a repeat.
+    await rr.capture(store, turn, output, tool_call_id="call-2")
+    state = (await _goal(store)).metadata[rr.GOAL_STATE_KEY]
+    assert next(iter(state["entries"].values()))["repeats"] == 2

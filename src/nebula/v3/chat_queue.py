@@ -13,7 +13,13 @@ from .stored_entities import decode_stored
 from .project_hold_gate import active_hold, held_detail, is_held
 from .async_utils import cancel_and_join
 from .chat import ChatCompletionRequest, ChatHistoryConflict, unarchive_chat_session
-from .harnesses import HarnessSkillInvocation
+from .browser_companion import BrowserCompanion
+from .browser_engine import BrowserEngineRegistry
+from .harnesses import (
+    HarnessConfigurationError,
+    HarnessError,
+    HarnessSkillInvocation,
+)
 from .chat_turn_headers import latest_turn_header, turn_header
 from .conditional_reads import conditional, content_etag, revision_etag
 from .database import EntityRow
@@ -525,6 +531,9 @@ class ChatQueueService:
                 "profile_revision": profile.revision,
                 "profile_authorization": runtime_authorization(profile),
                 "device_id": device_id,
+                # The saved request lists every field, so an explicitly empty
+                # hook choice would otherwise read as none made.
+                "hooks_chosen": "hook_ids" in request.model_fields_set,
             }
             if body.action == "enqueue":
                 if not body.idempotency_key:
@@ -740,6 +749,32 @@ class ChatQueueService:
             return True
         return current.status not in TERMINAL
 
+    async def _bind_browser(self, request):
+        """Attach the follow-up's browser to its chat, as a direct Send does.
+
+        Done before the turn is saved: a browser that cannot be attached then
+        leaves the message in the queue, not a turn that nothing drives.
+        """
+
+        browsers = {
+            item.source_id
+            for item in request.context_attachments
+            if item.source_kind == "browser_companion" and item.source_id
+        }
+        if len(browsers) > 1:
+            raise HarnessConfigurationError(
+                "Attach one browser session per conversation."
+            )
+        for browser in browsers:
+            try:
+                await BrowserCompanion(self.store, BrowserEngineRegistry()).bind(
+                    browser, request.session_id
+                )
+            except (ValueError, NotFoundError) as exc:
+                raise HarnessConfigurationError(
+                    f"The attached browser is unavailable. {exc}"
+                ) from exc
+
     async def _review_failed_dispatch(self, queue_id, item_id, exc):
         record_caught_exception(
             "chat",
@@ -749,11 +784,14 @@ class ChatQueueService:
             stage="queue",
         )
         current = await self.store.get(ChatQueue, queue_id)
+        # Harness errors are written for the operator; others stay in diagnostics.
+        reason = str(exc).strip().rstrip(".")[:500]
+        cause = f": {reason}" if isinstance(exc, HarnessError) and reason else ""
         (
             await self.review(
                 current,
                 item_id,
-                "Follow-up could not be dispatched. Inspect the conversation before retrying",
+                f"Follow-up could not be dispatched{cause}. Inspect the conversation before retrying",
             )
         )
 
@@ -974,6 +1012,7 @@ class ChatQueueService:
                     if request.context_attachments
                     else ""
                 )
+                await self._bind_browser(request)
                 _, _, turn = await self.harness.prepare_chat(
                     engagement_id=request.engagement_id,
                     profile_id=request.harness_profile_id,
@@ -1002,6 +1041,16 @@ class ChatQueueService:
                     harness_service_tier=request.harness_service_tier,
                     harness_cyber_access_program=request.harness_cyber_access_program,
                     max_tool_calls=request.max_tool_calls,
+                    # What the message leaves unset stays as the chat saved it.
+                    hook_ids=request.hook_ids
+                    if request.hook_ids or item.get("hooks_chosen")
+                    else None,
+                    skill_selections=request.skill_selections
+                    + ([request.skill] if request.skill else [])
+                    or None,
+                    allowed_tool_names=request.allowed_tool_names,
+                    allow_mcp_catalog=request.allow_mcp_catalog,
+                    ssh_environment_ids=request.ssh_environment_ids,
                     provider_subagent=request.harness_provider_subagent(),
                     pending_provider_subagent=request.harness_pending_provider_subagent(),
                     allow_agent_messaging=request.allow_agent_messaging,

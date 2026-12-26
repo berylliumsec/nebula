@@ -11273,12 +11273,6 @@ def create_execution_kernel(
                     status_code=409,
                     detail="Attach one browser session per conversation.",
                 )
-            if request.harness_skill is not None:
-                await harness_runtime.refresh_available_skills(
-                    engagement_id=engagement_id,
-                    profile_id=request.harness_profile_id or "",
-                    force_reload=False,
-                )
             chat, chat_turn, harness_turn = await harness_runtime.prepare_chat(
                 engagement_id=engagement_id,
                 profile_id=request.harness_profile_id or "",
