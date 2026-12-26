@@ -732,9 +732,42 @@
   min-width: 0;
 }
 
+/* Quiet checkboxes: an outline until ticked, in the theme's accent. */
+.mode input[type="checkbox"] {
+  display: inline-grid;
+  flex: none;
+  place-content: center;
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  border: 1px solid var(--muted);
+  border-radius: 5px;
+  background: transparent;
+  appearance: none;
+  cursor: pointer;
+}
+.mode input[type="checkbox"]:hover:not(:disabled) { border-color: var(--text); }
+.mode input[type="checkbox"]:disabled { opacity: .4; cursor: default; }
+.mode input[type="checkbox"]:is(:checked, :indeterminate) { border-color: var(--blue); background: var(--blue); }
+.mode input[type="checkbox"]::before {
+  width: 10px;
+  height: 10px;
+  background: var(--canvas);
+  clip-path: polygon(14% 44%, 0 60%, 38% 96%, 100% 18%, 84% 4%, 37% 66%);
+  content: "";
+  opacity: 0;
+}
+.mode input[type="checkbox"]:indeterminate::before { clip-path: inset(40% 0); }
+.mode input[type="checkbox"]:is(:checked, :indeterminate)::before { opacity: 1; }
+@media (forced-colors: active) {
+  .mode input[type="checkbox"] { appearance: auto; }
+  .mode input[type="checkbox"]::before { content: none; }
+}
+
 .projectPick select {
   max-width: 220px;
   min-height: 32px;
+  padding: 0 8px 0 12px;
   border: 1px solid var(--border);
   border-radius: var(--radius-control);
   background: var(--surface);
@@ -893,7 +926,8 @@
   cursor: pointer;
 }
 
-.groupLabel { font-weight: var(--weight-semibold); }
+.groupHead > .muted { flex: none; white-space: nowrap; }
+.groupLabel { min-width: 0; font-weight: var(--weight-semibold); overflow-wrap: anywhere; }
 
 .boardSection {
   display: flex;
@@ -1144,6 +1178,9 @@
 .mode[data-compact="true"] .rail { flex: none; max-height: 45%; border-right: 0; border-bottom: 1px solid var(--border-soft); }
 .mode[data-compact="true"] .conversation { flex: 1; border-right: 0; }
 .mode[data-compact="true"] .cards { grid-template-columns: minmax(0, 1fr); }
+/* A phone gives the project name its own line, with the counts under it. */
+.mode[data-compact="true"] .groupHead { flex-wrap: wrap; row-gap: 4px; }
+.mode[data-compact="true"] .groupCounts { flex: 1 0 100%; margin-left: 22px; }
 .mode[data-compact="true"] .threadBar,
 .mode[data-compact="true"] .messages { padding-left: 16px; padding-right: 16px; }
 .mode[data-compact="true"] .threadActions button { min-height: var(--touch-target); }
@@ -1176,7 +1213,7 @@
   align-items: center;
   gap: 6px;
   min-height: 32px;
-  padding: 0 12px;
+  padding: 0 10px;
   border: 0;
   border-radius: 6px;
   background: transparent;
@@ -1445,6 +1482,17 @@ a.sheetRow { text-decoration: none; }
 
 .cardRow .cardSummary { flex: 1; min-width: 0; }
 
+/* With a mouse the card's icons shrink to its title line, and the lines below run the full width under them. */
+@media (pointer: fine) {
+  .mode:not([data-compact="true"]) .cardRow { --card-icons: 1; }
+  .mode:not([data-compact="true"]) .cardRow:has(> .iconButton ~ .iconButton) { --card-icons: 2; }
+  .mode:not([data-compact="true"]) .cardRow:has(> .iconButton ~ .iconButton ~ .iconButton) { --card-icons: 3; }
+  .mode:not([data-compact="true"]) .cardRow > .iconButton { flex: none; width: 28px; height: 28px; margin-top: 6px; }
+  .mode:not([data-compact="true"]) .cardRow > .iconButton:last-child { margin-right: 6px; }
+  .mode:not([data-compact="true"]) .cardSummary { padding-right: 4px; }
+  .mode:not([data-compact="true"]) .cardSummary > :not(.cardHead) { margin-right: calc(var(--card-icons) * -28px - 2px); }
+}
+
 .cardSelect {
   display: flex;
   flex: none;
@@ -1570,7 +1618,7 @@ a.sheetRow { text-decoration: none; }
 .operatorActionTitle > *,
 .operatorActionMeta > * { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 .operatorActionMeta [data-check="passes"] { color: var(--text); }
-.operatorActionButtons { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.operatorActionButtons { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
 
 /* Replies queued in the open thread, docked to the composer. */
 .threadQueue { margin: 0; }
@@ -1619,6 +1667,8 @@ a.sheetRow { text-decoration: none; }
   font-size: var(--type-meta);
   font-weight: var(--weight-medium);
 }
+/* On a card the chip has the card's own colour, so it lines up as plain text. */
+.card .kindChip { padding: 0; }
 .secondary[data-active="true"] { border-color: var(--blue); }
 /* The bar wraps in a narrow board column instead of squeezing its labels. */
 .selectionBar { flex-wrap: wrap; justify-content: center; row-gap: 6px; border-radius: 26px; }

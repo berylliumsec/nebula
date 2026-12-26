@@ -238,6 +238,11 @@ async function installTruthfulCore(page: Page) {
       body = {default: null, stages: [], revision: 0, saved_at: null, applied_at: null, pending_apply: false,
         environment_policy: false, next_check_at: null, stage_catalog: [], goals: [],
         counts: {goals: 0, pinned: 0, off_model: 0}, template: "", template_in_butler_md: null, preview: ""};
+    } else if (path.endsWith("/butler/night-mode")) {
+      // Butler mode's header reads the saved status; Core always answers an
+      // object, and the catch-all array crashes the whole page.
+      body = {schedule_enabled: false, start: "23:00", end: "07:00", timezone: "UTC", hold_alerts: false, instructions: "", revision: 0,
+        status: {asleep: false, source: null, until: null, next_start: null}};
     } else if (path.endsWith("/butler/reviewer-models")) {
       body = {default: null, stages: [], revision: 0, saved_at: null, source: "none", environment: null,
         stage_catalog: [], recent: {last: null, stages: []}};
@@ -2291,6 +2296,38 @@ test("phone shell Butler thread keeps its heading and actions legible", async ({
   await activateControl(confirm.getByRole("button", {name: "Cancel"}));
   await expect(confirm).toBeHidden();
   await expect(heading).toBeVisible();
+});
+
+test("Butler board cards and headers use their full width beside the action icons", async ({page}, info) => {
+  const project = {id: "scratch-project", name: "Quarterly payments review"};
+  await page.route("**/api/v1/butler/threads", route => route.fulfill({json: {items: []}}));
+  await page.route("**/api/v1/butler/board*", route => route.fulfill({json: {
+    counts: {active: 1, idle: 0, completed: 0}, states: {waiting: 1, working: 0, failed: 0}, next_offset: null, truncated: false,
+    projects: [{...project, counts: {active: 1, idle: 0, completed: 0}}],
+    items: [{session_id: "card-chat", title: "Retest the portal redirect fix", project, section: "active", state: "waiting", backend: "provider",
+      model: "model", is_subagent: false, updated_at: entity.updated_at, now: "Approve run_command: curl -sI https://portal.example.test/login",
+      goal: {objective: "Retest", status: "running", current_step: 0, plan_length: 2, revision: 1}}],
+  }}));
+  await page.goto("/butler?project=scratch-project&tab=board");
+  const card = page.getByRole("article", {name: /^Retest the portal redirect fix/});
+  await expect(card).toBeVisible();
+  const cardBox = (await card.boundingBox())!;
+  if (info.project.name === "desktop") {
+    const now = (await card.getByText(/^Approve run_command/).boundingBox())!;
+    expect(cardBox.x + cardBox.width - (now.x + now.width)).toBeLessThanOrEqual(20);
+    const nav = page.getByRole("navigation", {name: "Butler sections"});
+    await nav.getByRole("button", {name: "Project snapshots"}).click();
+    const [frame, tab] = await Promise.all([nav.boundingBox(), nav.getByRole("button", {name: "Project snapshots"}).boundingBox()]);
+    expect(tab!.x + tab!.width).toBeLessThanOrEqual(frame!.x + frame!.width);
+  } else {
+    // The project's name and total share one line, with the counts under them.
+    const head = page.getByRole("button", {name: /^Quarterly payments review/});
+    const [name, total, counts] = await Promise.all([head.getByText(project.name).boundingBox(), head.getByText("1 goal").boundingBox(), head.getByText("1 active").boundingBox()]);
+    expect(Math.abs(name!.y + name!.height / 2 - (total!.y + total!.height / 2))).toBeLessThanOrEqual(4);
+    expect(counts!.y).toBeGreaterThanOrEqual(name!.y + name!.height - 2);
+  }
+  const box = card.getByRole("checkbox");
+  if (await box.count()) { await box.check(); await expect(box).toBeChecked(); }
 });
 
 test("Butler Needs you request wraps long unbroken text inside its card", async ({page}) => {

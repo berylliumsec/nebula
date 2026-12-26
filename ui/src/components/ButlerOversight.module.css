@@ -12,6 +12,7 @@
 .header h2 { margin: 0; font-size: .94rem; }
 .header small { display: block; margin-top: 2px; color: var(--muted); }
 .refresh { flex: 0 0 44px; display: grid; place-items: center; width: 44px; height: 44px; border: 0; border-radius: 10px; background: transparent; color: var(--text); cursor: pointer; }
+.section > .refresh { display: inline-grid; vertical-align: middle; }
 .refresh:hover { background: var(--surface-hover); }
 .refresh:disabled { opacity: .5; cursor: default; }
 .root :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }

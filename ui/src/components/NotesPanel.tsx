@@ -728,8 +728,8 @@ export function NotesPanel({
             <input ref={titleRef} aria-label="Note title" value={draft.title} placeholder="Note title" maxLength={500} onChange={(event) => { setDraft((current) => ({ ...current, title: event.target.value })); if (event.target.value.trim()) setTitleNeeded(false); queueAutosave(); }} />
             <div>
               {selected && <IconAction icon={Trash2} label="Delete" title="Delete note" disabled={saving} onClick={() => void remove()} />}
-              <button className="button quiet" type="button" disabled={!hasBody || !writingRuntimes.length} onClick={() => setWritingOpen(true)}><Sparkles size={14} /> Transform with AI</button>
-              <button className="button quiet" type="button" disabled={!hasBody || !onAskNebula} onClick={() => onAskNebula?.({ text: draftBodyRef.current, sourceKind: "note", sourceId: selected?.id, sourceLabel: draft.title || "Untitled note" })}><MessageSquareQuote size={14} /> Ask Nebula</button>
+              <button className="button quiet note-action" type="button" title="Transform with AI" disabled={!hasBody || !writingRuntimes.length} onClick={() => setWritingOpen(true)}><Sparkles size={14} /> <span>Transform with AI</span></button>
+              <button className="button quiet note-action" type="button" title="Ask Nebula" disabled={!hasBody || !onAskNebula} onClick={() => onAskNebula?.({ text: draftBodyRef.current, sourceKind: "note", sourceId: selected?.id, sourceLabel: draft.title || "Untitled note" })}><MessageSquareQuote size={14} /> <span>Ask Nebula</span></button>
               <button className="button primary" type="button" disabled={saving || conflict || !draft.title.trim() || saveStatus === "saved"} onClick={() => void save()}><Save size={14} /> {saveStatus === "failed" ? "Retry save" : "Save"}</button>
             </div>
           </header>

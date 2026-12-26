@@ -175,6 +175,7 @@
 /* Record lists share the card contour. Their menus still overflow, so the ends are rounded instead of clipped. */
 :root[data-theme="quiet-lens"] .page .data-panel { border: 1px solid var(--border-soft); border-radius: var(--radius-panel); }
 :root[data-theme="quiet-lens"] .page .data-panel > .data-toolbar { padding: 10px 12px; }
+:root[data-theme="quiet-lens"] .knowledge-model-status:not(.error) { border-color: var(--border-soft); border-radius: var(--radius-panel); background: var(--surface); }
 :root[data-theme="quiet-lens"] .page .data-panel > :last-child { border-bottom: 0; border-radius: 0 0 calc(var(--radius-panel) - 1px) calc(var(--radius-panel) - 1px); }
 :root[data-theme="quiet-lens"] .page .data-panel > .table-footer { background: transparent; }
 /* Nested empty states sit on their panel instead of painting a darker patch over it. */
