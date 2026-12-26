@@ -21,6 +21,7 @@ import { startVisiblePoll } from "../api/visiblePoll";
 import { logDiagnostic } from "../diagnostics";
 import type { ToolSharingRuntime } from "../api/toolSharingConsent";
 import { startBundleExport } from "../state/bundleExports";
+import { followReportRender } from "./reports/reportRender";
 import { useWorkspace } from "../state/WorkspaceContext";
 import { useOptionalWorkbenchDrafts } from "../state/WorkbenchDraftContext";
 import { createHashedSelectionAttachment, EXCERPT_ONLY_PROMPT } from "./selection/selectionActions";
@@ -1323,7 +1324,7 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
       }
       const approved = await confirm({
         title: `Export ${before.name}'s sensitive bundle?`,
-        message: "The bundle contains unredacted evidence, raw execution output, retained selected-tool terminal results, metadata-only terminal records, already-rendered report PDFs, artifact files and audit records. Scratch workspace files, internal telemetry and model request snapshots are left out. Store and share it as sensitive data. Core builds it in the background; a large project can take a long time.",
+        message: "The bundle contains unredacted evidence, raw execution output, retained selected-tool terminal results, metadata-only terminal records, chat tool steps, project memory, already-rendered report PDFs, artifact files and audit records. Scratch workspace files, internal telemetry and model request snapshots are left out. Store and share it as sensitive data. Core builds it in the background; a large project can take a long time.",
         confirmLabel: "Export bundle", tone: "danger",
       });
       if (!approved) return `${before.name}'s bundle was not exported. No download started.`;
@@ -1400,11 +1401,7 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
     });
     if (!approved) return `${report.title} was not exported. No download started.`;
     await currentReport(action.reportId, action.expectedRevision);
-    let render = await api.renderReport(action.reportId, action.expectedRevision);
-    for (let attempt = 0; attempt < 150 && (render.status === "queued" || render.status === "rendering"); attempt += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 200));
-      render = await api.getReportRender(render.id);
-    }
+    const render = await followReportRender(api, await api.renderReport(action.reportId, action.expectedRevision));
     if (render.status !== "completed" || render.reportId !== report.id || render.reportRevision !== report.revision) {
       throw new Error(render.errorDetail ?? "Core did not complete the selected report PDF render. Inspect Reports before retrying.");
     }

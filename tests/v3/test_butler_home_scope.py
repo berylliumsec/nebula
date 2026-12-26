@@ -21,7 +21,14 @@ from nebula.v3.deployment_protocol import (
     BUTLER_HOME_PROJECT,
     GLOBAL_EXECUTION_PROJECT,
 )
-from nebula.v3.domain import ChatSession, ChatTurn, Engagement, ProviderProfile
+from nebula.v3.artifacts import ArtifactStore
+from nebula.v3.domain import (
+    ChatSession,
+    ChatTurn,
+    Engagement,
+    ProviderProfile,
+    ReportRender,
+)
 from nebula.v3.execution_scope import execution_context, observer_reads
 from nebula.v3.runtime_coordination import (
     CoordinationConflict,
@@ -29,6 +36,7 @@ from nebula.v3.runtime_coordination import (
     RuntimeCoordination,
 )
 from nebula.v3.search import project_search_document
+from nebula.v3.reporting import ReportRenderService
 from nebula.v3.storage import ConflictError, NebulaStore, NotFoundError
 from tests.v3.test_deployment_lifecycle import manifest
 from tests.v3.test_execution_scope import execution as execution
@@ -109,6 +117,28 @@ async def test_observer_reads_see_other_projects_committed_rows(home, leased):
     assert turn.engagement_id == "target"
     # Butler's own project stays hidden even from Butler's project list.
     assert [project.id for project in projects] == ["target"]
+
+
+async def test_a_render_another_worker_runs_is_never_ended(home, tmp_path):
+    control, runtime, lease = home
+    render = await control.create(
+        ReportRender(
+            engagement_id="target",
+            report_id="report",
+            report_revision=1,
+            input_fingerprint="a" * 64,
+            template_version="t",
+            renderer_version="r",
+            snapshot_artifact_id="snapshot",
+        )
+    )
+    service = ReportRenderService(
+        store=runtime, artifact_store=ArtifactStore(tmp_path / "artifacts")
+    )
+    with execution_context(lease), observer_reads():
+        seen = await runtime.get(ReportRender, render.id)
+        assert (await service.settle_lost_render(seen)).status == "queued"
+    assert (await control.get(ReportRender, render.id)).status == "queued"
 
 
 async def test_observer_reads_cannot_write_another_projects_rows(home):

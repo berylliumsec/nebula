@@ -469,7 +469,8 @@ For a PDF download,
 report revision. `nebula.reports.export_bundle` asks for separate confirmation
 before Core starts the sensitive project bundle export. Core builds the bundle in
 the background and restarts it on the project's next worker after a handoff; the
-requesting browser follows the saved export and downloads it when ready, and
+requesting browser follows the saved export and downloads it when ready (another
+browser only offers the download), and
 Reports shows its progress, cancel and download controls after a reload. Butler
 receives no file bytes.
 

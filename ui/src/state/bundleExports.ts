@@ -1,6 +1,7 @@
 import { useEffect, useSyncExternalStore } from "react";
 import type { ApiClient } from "../api/client";
 import type { EngagementExport } from "../api/types";
+import { readStorage, writeStorage } from "./browserStorage";
 
 /**
  * Engagement bundle exports are jobs Core runs, followed by the app.
@@ -8,9 +9,11 @@ import type { EngagementExport } from "../api/types";
  * Core builds the bundle in the background and keeps the job through worker
  * handoffs and restarts. Leaving the page neither abandons the export nor
  * hides its outcome, and opening Reports later (even after a reload) shows the
- * export still running or ready to download. A small bundle downloads as soon
- * as it is ready; a large one waits for a Download click so it can stream to
- * a file instead of being held in memory.
+ * export still running or ready to download. On the browser that started it, a
+ * small bundle downloads as soon as it is ready; a large one waits for a
+ * Download click so it can stream to a file instead of being held in memory.
+ * Every other browser only shows the export: the bundle is sensitive, and
+ * nobody asked for a copy there.
  */
 export type BundleExportState =
   | { status: "exporting"; job?: EngagementExport }
@@ -50,6 +53,38 @@ function active(job: EngagementExport): boolean {
   return job.status === "queued" || job.status === "exporting";
 }
 
+// The exports this browser asked for, so one still running after a reload is
+// downloaded here and nowhere else. Only the last few are kept.
+const STARTED_KEY = "nebula.bundle-exports.started";
+const STARTED_LIMIT = 20;
+// The same, for a page whose browser storage is blocked.
+const startedInPage = new Set<string>();
+
+function startedHere(): string[] {
+  try {
+    const saved: unknown = JSON.parse(readStorage(STARTED_KEY) ?? "[]");
+    return Array.isArray(saved) ? saved.filter((id): id is string => typeof id === "string") : [];
+  } catch {
+    // diagnostic-expected: a damaged list only means no automatic download after a reload.
+    return [];
+  }
+}
+
+function rememberStarted(jobId: string): void {
+  const ids = startedHere().filter((id) => id !== jobId);
+  writeStorage(STARTED_KEY, JSON.stringify([...ids, jobId].slice(-STARTED_LIMIT)));
+  if (!startedHere().includes(jobId)) startedInPage.add(jobId);
+}
+
+/** Whether this browser owes the operator this download; only one of its tabs gets it. */
+function claimDownload(jobId: string): boolean {
+  if (startedInPage.delete(jobId)) return true;
+  const ids = startedHere();
+  if (!ids.includes(jobId)) return false;
+  writeStorage(STARTED_KEY, JSON.stringify(ids.filter((id) => id !== jobId)));
+  return true;
+}
+
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function notFound(error: unknown): boolean {
@@ -62,7 +97,7 @@ function isCurrent(projectId: string, jobId: string): boolean {
 }
 
 /** Follow one export until it ends or another replaces it; the app keeps one follower per export. */
-function follow(api: ExportApi, projectId: string, projectName: string, job: EngagementExport, autoDownload: boolean): void {
+function follow(api: ExportApi, projectId: string, projectName: string, job: EngagementExport): void {
   if (following.has(job.id)) return;
   const task = (async () => {
     let current = job;
@@ -83,15 +118,15 @@ function follow(api: ExportApi, projectId: string, projectName: string, job: Eng
       if (!isCurrent(projectId, job.id)) return;
       if (active(current)) publish(projectId, { status: "exporting", job: current });
     }
-    settle(api, projectId, projectName, current, autoDownload);
+    settle(api, projectId, projectName, current);
   })().finally(() => following.delete(job.id));
   following.set(job.id, task);
 }
 
-function settle(api: ExportApi, projectId: string, projectName: string, job: EngagementExport, autoDownload: boolean): void {
+function settle(api: ExportApi, projectId: string, projectName: string, job: EngagementExport): void {
   if (job.status === "ready") {
     publish(projectId, { status: "ready", job });
-    if (autoDownload && (job.sizeBytes ?? Infinity) <= AUTO_DOWNLOAD_BYTES) {
+    if (claimDownload(job.id) && (job.sizeBytes ?? Infinity) <= AUTO_DOWNLOAD_BYTES) {
       void downloadBundleExport(api, projectId, projectName).catch(() => {
         // diagnostic-expected: a failed download is published on the export and shown beside its button.
       });
@@ -122,11 +157,12 @@ export async function startBundleExport(
   publish(projectId, { status: "exporting", job: activeJob(projectId) });
   try {
     const job = await api.startEngagementExport(projectId, options);
+    rememberStarted(job.id);
     if (active(job)) {
       publish(projectId, { status: "exporting", job });
-      follow(api, projectId, projectName, job, true);
+      follow(api, projectId, projectName, job);
     } else {
-      settle(api, projectId, projectName, job, true);
+      settle(api, projectId, projectName, job);
     }
     return job;
   } catch (error) {
@@ -146,7 +182,7 @@ export async function refreshBundleExport(api: ExportApi, projectId: string, pro
   if (!job || states.has(projectId)) return;
   if (active(job)) {
     publish(projectId, { status: "exporting", job });
-    follow(api, projectId, projectName, job, true);
+    follow(api, projectId, projectName, job);
   } else if (job.status === "ready") {
     publish(projectId, { status: "ready", job });
   }
@@ -243,4 +279,5 @@ export function resetBundleExportsForTest(): void {
   states.clear();
   following.clear();
   refreshed.clear();
+  startedInPage.clear();
 }

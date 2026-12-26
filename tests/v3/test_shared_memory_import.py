@@ -20,6 +20,7 @@ from nebula.v3.deployment_protocol import SHARED_MEMORY_BOOTSTRAP_KEY
 from nebula.v3.deployments import DeploymentCoordinator
 from nebula.v3.execution_scope import execution_context
 from nebula.v3.runtime_coordination import CoordinationConflict
+from nebula.v3.runtime_host_services import HostSharedServices
 from nebula.v3.runtime_ipc import RuntimeIpcError
 from nebula.v3.shared_butler_memory import SharedButlerMemory
 from nebula.v3.shared_memory_import import CompatibilityMemoryImport
@@ -142,6 +143,34 @@ async def test_completed_import_never_restores_old_memory_over_new_work(
             await session.get(ButlerMemoryCursorRow, "admitted-project")
         ).last_event_sequence == 24
     assert (await memory.list("admitted-project")).items[0].revision == 1
+
+
+async def test_first_start_on_a_database_without_the_projects_keeps_their_lessons(
+    managed,
+):
+    # A supervisor started on an empty or wrong database imports the memory
+    # file; the projects it lacks are not thereby deleted.
+    memory = ButlerMemoryService(managed.data / "butler-memory.sqlite3")
+    await memory._save(
+        source_project_id="project-of-another-database",
+        scope="project_lesson",
+        content="Check saved evidence before finalizing the synthetic review.",
+        source_kind="verified_core_result",
+        source_label="Verified synthetic result",
+        source_ref="synthetic",
+    )
+    await memory._advance_event_cursor("project-of-another-database", 17)
+    services = HostSharedServices(managed.host)
+    await services.start()
+    try:
+        assert await marker(managed) == "complete"
+        assert await count(managed) == 1
+        async with managed.database.session() as session:
+            assert await session.get(
+                ButlerMemoryCursorRow, "project-of-another-database"
+            )
+    finally:
+        await services.close()
 
 
 @pytest.mark.parametrize("failure", ["error", "cancel"])

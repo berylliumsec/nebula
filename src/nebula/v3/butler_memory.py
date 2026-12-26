@@ -1394,11 +1394,39 @@ class ButlerMemoryService:
             (await connection.commit())
         await asyncio.to_thread(self._delete_from_index, item_id)
 
-    def _delete_from_index(self, item_id):
+    async def delete_project(self, project_id: str) -> int:
+        """Remove a deleted project's lessons and event cursor.
+
+        Global preferences and lessons stay: they were saved for every project
+        and remain listed in Memory, where the operator can delete them.
+        """
+
+        if not self.path.exists():
+            return 0
+        await self._ensure_ready()
+        async with self._lock, self._connect() as connection:
+            await connection.execute("BEGIN IMMEDIATE")
+            rows = await (
+                await connection.execute(
+                    "DELETE FROM butler_memories WHERE scope='project_lesson' "
+                    "AND scope_key=? RETURNING id",
+                    (project_id,),
+                )
+            ).fetchall()
+            await connection.execute(
+                "DELETE FROM butler_memory_event_cursors WHERE project_id=?",
+                (project_id,),
+            )
+            await connection.commit()
+        if rows:
+            await asyncio.to_thread(self._delete_from_index, *(row[0] for row in rows))
+        return len(rows)
+
+    def _delete_from_index(self, *item_ids: str):
         collection = self._vector_collection() if self._collection is not None else None
         if collection is not None:
             try:
-                collection.delete(ids=[item_id])
+                collection.delete(ids=list(item_ids))
             except Exception as exc:
                 self._vector_error = True
                 record_diagnostic(

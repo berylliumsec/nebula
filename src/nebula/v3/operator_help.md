@@ -335,14 +335,19 @@ Export the bundle from Reports (**Export engagement bundle**) or ask Butler. Cor
 builds it in the background and keeps the export through worker handoffs and
 restarts, starting it again on the project's next worker; you can leave the page,
 and Reports shows progress, a cancel control, and **Download bundle** with its size
-when it is ready. A small bundle downloads by itself. A large one downloads when you
-click Download; Chromium browsers then stream it to the file you choose. Bundles
-leave out internal telemetry (workspace provenance and harness quota observations),
-model request snapshots and export records. Tick **Leave out artifact files** in the
-confirmation to keep every record but not the stored files, which makes a large
-project's bundle much smaller. An export stops before the Core host's free disk
-falls below 5 GiB (`NEBULA_EXPORT_FREE_SPACE_FLOOR_BYTES`) and says how much was
-free. Each project keeps only its newest finished bundle on the Core host.
+when it is ready. A small bundle downloads by itself, only in the browser that
+started the export. A large one downloads when you click Download; Chromium browsers
+then stream it to the file you choose. Bundles leave out internal telemetry
+(workspace provenance and harness quota observations), model request snapshots and
+export records; `excluded_records` in the manifest names what else is missing, such
+as Butler preferences saved for every project. They carry chat tool steps, resource
+relations, the application-model graph, linked memory and Butler's lessons of the
+project. Recorded headers keep their value only when their name is known to carry no
+credential; other values and cookies read `[redacted]`. Chat messages, tool records
+and stored files keep their text as recorded. Tick **Leave out artifact files** in the confirmation to keep every record but not the stored files, which
+makes a large project's bundle much smaller. An export stops before the Core host's
+free disk falls below 5 GiB (`NEBULA_EXPORT_FREE_SPACE_FLOOR_BYTES`) and says how
+much was free. Each project keeps only its newest finished bundle on the Core host.
 
 ## mcp-servers | Add, import, or troubleshoot MCP servers
 

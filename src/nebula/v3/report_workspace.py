@@ -28,6 +28,7 @@ from .domain import (
     ReportStatus,
     ReportTemplate,
     ReportTemplateField,
+    ReportTemplateSection,
     ReportTemplateSpec,
 )
 from .storage import ConflictError, NebulaStore, NotFoundError
@@ -110,6 +111,70 @@ def _options_for(
     if field.options:
         return [option.value for option in field.options]
     return None
+
+
+def empty_text(item: ReportTemplateField | ReportTemplateSection) -> str:
+    """What a printed report shows for a value nobody wrote."""
+
+    return "Not provided (required)" if item.required else "—"
+
+
+def report_field_texts(report: Report) -> list[tuple[ReportTemplateField, str]]:
+    """Each form value as a reader sees it, in template order.
+
+    Choices show their label. A value assembled from sections names them: the
+    sections themselves are printed once, below the form.
+    """
+
+    spec = report.template_snapshot
+    if spec is None:
+        return []
+    assembled = assemble(report)
+    headings = {section.key: section.heading for section in spec.sections}
+    result: list[tuple[ReportTemplateField, str]] = []
+    for field in spec.fields:
+        if field.assembled_from_sections or field.key in assembled:
+            plan = spec.assembly.get(field.key)
+            named = ", ".join(headings[key] for key in plan.sections) if plan else ""
+            text = (
+                f"Written in the sections below: {named}"
+                if assembled.get(field.key, "").strip()
+                else ""
+            )
+            result.append((field, text or empty_text(field)))
+            continue
+        value = _field_value(report, field)
+        if field.kind is ReportFieldKind.CHECKBOX:
+            text = "Yes" if value is True else "No"
+            if value is not True and field.required:
+                text = "No (required)"
+        elif isinstance(value, list):
+            text = "\n".join(f"• {item}" for item in value)
+        elif isinstance(value, bool):
+            text = "Yes" if value else "No"
+        else:
+            text = _option_label(report, spec, field, value or "")
+        result.append((field, text if text.strip() else empty_text(field)))
+    return result
+
+
+def _option_label(
+    report: Report, spec: ReportTemplateSpec, field: ReportTemplateField, value: str
+) -> str:
+    if field.kind not in {ReportFieldKind.SELECT, ReportFieldKind.RADIO}:
+        return value
+    options = field.options
+    if field.options_by is not None:
+        parent = next(
+            item for item in spec.fields if item.key == field.options_by.field
+        )
+        parent_value = _field_value(report, parent)
+        options = (
+            field.options_by.map.get(parent_value, [])
+            if isinstance(parent_value, str)
+            else []
+        )
+    return next((item.label for item in options if item.value == value), value)
 
 
 def readiness(report: Report) -> list[ReadinessItem]:

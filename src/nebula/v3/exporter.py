@@ -9,16 +9,30 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import tempfile
 import zipfile
+from datetime import datetime
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable
 
+import aiosqlite
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import select, tuple_
 
+from .application_model.persistence import ApplicationGraphEditRow, ApplicationGraphRow
 from .artifacts import ArtifactStore
-from .database import EntityRow
+from .database import (
+    BootstrapStateRow,
+    ButlerMemoryItemRow,
+    ChatTurnStepEventRow,
+    EntityRow,
+    LinkedMemoryCardRow,
+    LinkedMemoryCardSourceRow,
+    LinkedMemoryLinkRow,
+    ResourceRelationRow,
+)
+from .deployment_protocol import SHARED_MEMORY_BOOTSTRAP_KEY
 from .domain import (
     ENTITY_MODELS,
     Advisory,
@@ -28,6 +42,7 @@ from .domain import (
     Artifact,
     ChatMessage,
     ChatSession,
+    ChatTurn,
     ContextSegment,
     ContextSnapshot,
     Correlation,
@@ -49,6 +64,7 @@ from .domain import (
     SourceSnapshot,
     utc_now,
 )
+from .export_redaction import clean
 from .storage import NebulaStore
 from .terminal_history import TerminalCommandHistory
 
@@ -86,7 +102,11 @@ class ExportManifest(BaseModel):
     run_event_count: int = 0
     operation_event_count: int = 0
     terminal_command_count: int = 0
+    # Records of the bundle's other top-level files, by file name.
+    record_counts: dict[str, int] = Field(default_factory=dict)
     excluded_entity_kinds: list[str] = Field(default_factory=list)
+    # Other project data the bundle leaves out, and why.
+    excluded_records: dict[str, str] = Field(default_factory=dict)
     artifact_files_included: bool = True
     files: dict[str, str] = Field(default_factory=dict)
 
@@ -104,73 +124,105 @@ def _json_bytes(value: Any) -> bytes:
     )
 
 
-_SENSITIVE_HEADER_NAMES = frozenset(
-    {
-        "authorization",
-        "proxy-authorization",
-        "cookie",
-        "set-cookie",
-        "x-api-key",
-        "x-auth-token",
-        "x-csrf-token",
-    }
-)
-
-
-def _portable_header_pairs(pairs: list[Any]) -> list[Any]:
-    """Keep recorded (name, value) header pairs, redacting credential values."""
-
-    cleaned: list[Any] = []
-    for pair in pairs:
-        if (
-            isinstance(pair, (list, tuple))
-            and len(pair) == 2
-            and isinstance(pair[0], str)
-        ):
-            name, value = pair
-            lowered = name.lower()
-            if (
-                lowered in _SENSITIVE_HEADER_NAMES
-                or "token" in lowered
-                or "secret" in lowered
-            ):
-                value = "[redacted]"
-            cleaned.append([name, value])
-        else:
-            cleaned.append(_credential_free(pair))
-    return cleaned
-
-
-def _credential_free(value: Any) -> Any:
-    """Remove machine-local auth bindings while retaining portable snapshots."""
-
-    if isinstance(value, dict):
-        cleaned: dict[str, Any] = {}
-        for key, item in value.items():
-            lowered = key.lower()
-            if lowered == "headers" and isinstance(item, list):
-                # Recorded browser traffic (intercepts, repeater tabs) keeps its
-                # header pairs; only a dict-shaped headers binding is a
-                # machine-local credential set.
-                cleaned[key] = _portable_header_pairs(item)
-                continue
-            if "secret_ref" in lowered or lowered in {
-                "authorization",
-                "headers",
-                "environment_secret_refs",
-                "header_secret_refs",
-            }:
-                cleaned[key] = {} if isinstance(item, dict) else None
-                continue
-            cleaned[key] = _credential_free(item)
-        return cleaned
-    if isinstance(value, list):
-        return [_credential_free(item) for item in value]
-    return value
+# Profiles configure this installation: their headers are a credential set.
+_CONFIGURATION_MODELS = (ProviderProfile, HarnessProfile, McpServerProfile)
 
 
 def _export_entity(entity: Entity) -> dict[str, Any]:
-    return _credential_free(entity.model_dump(mode="json"))
+    return clean(
+        entity.model_dump(mode="json"),
+        configuration=isinstance(entity, _CONFIGURATION_MODELS),
+    )
+
+
+# What a chat step stores only to replay it to its provider: opaque model
+# state, and the call as the provider wrote it (``name`` and ``arguments``
+# hold the same call).
+_REPLAY_ONLY_STEP_FIELDS = frozenset(
+    {"provider_call", "provider_metadata", "reasoning_state"}
+)
+
+
+def _export_row(row: Any) -> dict[str, Any]:
+    """One database row that is not an entity, as a portable record."""
+
+    record: dict[str, Any] = {}
+    for column in row.__table__.columns:
+        value = getattr(row, column.key)
+        record[column.key] = value.isoformat() if isinstance(value, datetime) else value
+    if isinstance(row, ChatTurnStepEventRow):
+        record["payload"] = {
+            key: value
+            for key, value in record["payload"].items()
+            if key not in _REPLAY_ONLY_STEP_FIELDS
+        }
+    return clean(record, text=True)
+
+
+def _text_size(value: Any) -> int:
+    if isinstance(value, dict):
+        return sum(len(key) + _text_size(item) for key, item in value.items())
+    if isinstance(value, list):
+        return sum(map(_text_size, value))
+    return len(value) if isinstance(value, str) else 8
+
+
+# Records kept in tables of their own, one bundle file each, with the column
+# that names their project and the columns that order them.
+_PROJECT_TABLES: tuple[tuple[str, Any, Any, tuple[Any, ...]], ...] = (
+    (
+        "resource_relations",
+        ResourceRelationRow,
+        ResourceRelationRow.project_id,
+        (ResourceRelationRow.id,),
+    ),
+    (
+        "application_graphs",
+        ApplicationGraphRow,
+        ApplicationGraphRow.project_id,
+        (ApplicationGraphRow.revision,),
+    ),
+    (
+        "application_graph_edits",
+        ApplicationGraphEditRow,
+        ApplicationGraphEditRow.project_id,
+        (ApplicationGraphEditRow.revision,),
+    ),
+    (
+        "linked_memory_cards",
+        LinkedMemoryCardRow,
+        LinkedMemoryCardRow.engagement_id,
+        (LinkedMemoryCardRow.id,),
+    ),
+    (
+        "linked_memory_card_sources",
+        LinkedMemoryCardSourceRow,
+        LinkedMemoryCardSourceRow.engagement_id,
+        (LinkedMemoryCardSourceRow.id,),
+    ),
+    (
+        "linked_memory_links",
+        LinkedMemoryLinkRow,
+        LinkedMemoryLinkRow.engagement_id,
+        (LinkedMemoryLinkRow.id,),
+    ),
+)
+# A page ends at either bound, so large rows never add up in memory.
+_ROW_PAGE = 200
+_ROW_PAGE_CHARACTERS = 4 << 20
+
+# Project records a bundle does not carry, with the reason, so the manifest
+# never reads as a complete copy.
+EXCLUDED_RECORDS = {
+    "butler_global_memory": "Butler preferences and lessons saved for every project belong to no single one.",
+    "chat_turn_checkpoints": "Derived summaries of the chat steps in chat_turn_steps.json.",
+    "chat_turn_step_replay_state": "What replays a chat step to its provider: opaque state (reasoning_state, provider_metadata) and the provider's own form of the call (provider_call).",
+    "credential_values": "Secret references and cookies are removed, and recorded headers keep a value only when their name is known to carry no credential. In the files outside entities/, credentials in the usual forms are removed from tool data and text too; one written another way can remain.",
+    "linked_memory_operation": "Linked memory's settings, cursors and curation runs.",
+    "provider_tool_manifests": "Tool definitions sent to model providers.",
+    "runtime_records": "Queues, leases, budget counters and other Core operating state.",
+    "search_documents": "The search index, which is built from the exported records.",
+}
 
 
 # Kinds that can hold records outside the project. They are written after
@@ -204,6 +256,7 @@ class _References:
         self.advisory_ids: set[str] = set()
         self.artifact_ids: set[str] = set()
         self.run_ids: list[str] = []
+        self.chat_turn_ids: list[str] = []
 
     def collect(self, entity: Entity) -> None:
         if isinstance(entity, Engagement) and entity.owner_id:
@@ -233,6 +286,8 @@ class _References:
                 self.provider_ids.add(entity.supervisor_provider_id)
             if entity.harness_profile_id:
                 self.harness_profile_ids.add(entity.harness_profile_id)
+        elif isinstance(entity, ChatTurn):
+            self.chat_turn_ids.append(entity.id)
         elif isinstance(entity, AgentAttempt) and entity.provider_profile_id:
             self.provider_ids.add(entity.provider_profile_id)
         elif isinstance(entity, OperatorExecution):
@@ -470,7 +525,10 @@ class _Export:
         writer: _BundleWriter,
         include_artifact_files: bool,
         progress: ExportProgressCallback | None,
+        butler_memory_path: Path | None,
     ) -> None:
+        self.butler_memory_path = butler_memory_path
+        self.record_counts: dict[str, int] = {}
         self.engagement_id = engagement_id
         self.store = store
         self.artifact_store = artifact_store
@@ -561,6 +619,12 @@ class _Export:
         run_event_count = await self._write_run_events()
         operation_event_count = await self._write_operation_events()
         terminal_count = await self._write_terminal_records()
+        await self._write_records("chat_turn_steps", self._chat_step_pages())
+        for name, row, project, order in _PROJECT_TABLES:
+            await self._write_records(
+                name, self._row_pages(row, project == self.engagement_id, order)
+            )
+        await self._write_records("butler_project_memory", self._butler_memory_pages())
         references = self.references
 
         await self._write_entities(
@@ -663,7 +727,9 @@ class _Export:
             run_event_count=run_event_count,
             operation_event_count=operation_event_count,
             terminal_command_count=terminal_count,
+            record_counts=self.record_counts,
             excluded_entity_kinds=sorted(EXCLUDED_ENTITY_KINDS),
+            excluded_records=EXCLUDED_RECORDS,
             artifact_files_included=self.include_artifact_files,
             files=dict(sorted(self.writer.files.items())),
         )
@@ -733,6 +799,96 @@ class _Export:
         await asyncio.to_thread(self.writer.end_array)
         return count
 
+    async def _write_records(
+        self, name: str, pages: AsyncIterator[list[dict[str, Any]]]
+    ) -> None:
+        """Stream one top-level file of records that are not entities."""
+
+        count = 0
+        await asyncio.to_thread(self.writer.begin_array, f"{name}.json")
+        async for page in pages:
+            await asyncio.to_thread(self.writer.write_items, page)
+            count += len(page)
+            self.records += len(page)
+            await self._report("records", kind=name)
+        await asyncio.to_thread(self.writer.end_array)
+        self.record_counts[f"{name}.json"] = count
+
+    async def _row_pages(
+        self, row: Any, condition: Any, order: tuple[Any, ...]
+    ) -> AsyncIterator[list[dict[str, Any]]]:
+        """A table's matching rows by keyset, each page its own transaction."""
+
+        after: tuple[Any, ...] | None = None
+        while True:
+            statement = select(row).where(condition).order_by(*order).limit(_ROW_PAGE)
+            if after is not None:
+                statement = statement.where(tuple_(*order) > after)
+            page: list[dict[str, Any]] = []
+            size = 0
+            async with self.store.database.session(bulk=True) as session:
+                rows = await session.stream_scalars(
+                    statement.execution_options(yield_per=8)
+                )
+                async for item in rows:
+                    page.append(_export_row(item))
+                    after = tuple(getattr(item, column.key) for column in order)
+                    size += _text_size(page[-1])
+                    if size >= _ROW_PAGE_CHARACTERS:
+                        break
+                await rows.close()
+            if not page:
+                return
+            yield page
+            if len(page) < _ROW_PAGE and size < _ROW_PAGE_CHARACTERS:
+                return
+
+    async def _chat_step_pages(self) -> AsyncIterator[list[dict[str, Any]]]:
+        """What each chat turn's steps did: calls, arguments and results."""
+
+        turn_ids = self.references.chat_turn_ids
+        for start in range(0, len(turn_ids), 100):
+            async for page in self._row_pages(
+                ChatTurnStepEventRow,
+                ChatTurnStepEventRow.turn_id.in_(turn_ids[start : start + 100]),
+                (ChatTurnStepEventRow.turn_id, ChatTurnStepEventRow.sequence),
+            ):
+                yield page
+
+    async def _memory_is_shared(self) -> bool:
+        """Whether a supervised Core took the memory file into the database."""
+
+        async with self.store.database.session() as session:
+            marker = await session.get(BootstrapStateRow, SHARED_MEMORY_BOOTSTRAP_KEY)
+            return marker is not None and marker.status == "complete"
+
+    async def _butler_memory_pages(self) -> AsyncIterator[list[dict[str, Any]]]:
+        """Butler's lessons of this project, from where this Core keeps them."""
+
+        path = self.butler_memory_path
+        if path is None or await self._memory_is_shared():
+            async for page in self._row_pages(
+                ButlerMemoryItemRow,
+                (ButlerMemoryItemRow.scope == "project_lesson")
+                & (ButlerMemoryItemRow.scope_key == self.engagement_id),
+                (ButlerMemoryItemRow.id,),
+            ):
+                yield page
+            return
+        if not await asyncio.to_thread(path.is_file):
+            return
+        async with aiosqlite.connect(
+            path.as_uri() + "?mode=ro", uri=True, timeout=15
+        ) as connection:
+            connection.row_factory = sqlite3.Row
+            reader = await connection.execute(
+                "SELECT * FROM butler_memories "
+                "WHERE scope='project_lesson' AND scope_key=? ORDER BY id",
+                (self.engagement_id,),
+            )
+            while rows := await reader.fetchmany(_ROW_PAGE):
+                yield [clean(dict(row), text=True) for row in rows]
+
     async def _write_terminal_records(self) -> int:
         records, artifact_ids = await TerminalCommandHistory(
             self.store.database,
@@ -756,12 +912,16 @@ async def export_engagement(
     include_artifact_files: bool = True,
     progress: ExportProgressCallback | None = None,
     free_space_floor: int | None = None,
+    butler_memory_path: str | Path | None = None,
 ) -> ExportManifest:
     """Atomically create a ZIP bundle with per-file SHA-256 verification data.
 
     Records stream from the database into the archive a page at a time, so a
     project of millions of records is never held in memory. Internal
-    telemetry and request snapshots (``EXCLUDED_ENTITY_KINDS``) are left out.
+    telemetry and request snapshots (``EXCLUDED_ENTITY_KINDS``) are left out,
+    and so is what ``EXCLUDED_RECORDS`` names; the manifest lists both.
+    ``butler_memory_path`` is the file a Core without a supervisor keeps
+    Butler's memory in; a supervised Core keeps it in the database.
     The archive is written beside ``destination`` and replaces it only once
     complete; a failed or cancelled export leaves no file behind.
     """
@@ -792,6 +952,11 @@ async def export_engagement(
             writer=writer,
             include_artifact_files=include_artifact_files,
             progress=progress,
+            butler_memory_path=(
+                Path(butler_memory_path).expanduser().resolve()
+                if butler_memory_path is not None
+                else None
+            ),
         ).run()
         await asyncio.to_thread(writer.finish, manifest, destination_path)
     except BaseException:
@@ -802,6 +967,7 @@ async def export_engagement(
 
 __all__ = [
     "EXCLUDED_ENTITY_KINDS",
+    "EXCLUDED_RECORDS",
     "ExportError",
     "ExportManifest",
     "ExportSpaceError",

@@ -12,6 +12,7 @@ import { DiagnosticErrorNotice, logCaughtDiagnostic } from "../../diagnostics";
 import { useLocation, useNavigate } from "react-router-dom";
 import { ResourceRelationsPanel } from "../ResourceRelationsPanel";
 import { TemplateReportEditor } from "./TemplateReportEditor";
+import { followReportRender } from "./reportRender";
 import { ReportPdfPreview } from "./ReportPdfPreview";
 import { useFollowReport } from "./useFollowReport";
 import { cancelBundleExport, downloadBundleExport, startBundleExport, useBundleExport, type BundleExportState } from "../../state/bundleExports";
@@ -366,12 +367,13 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
     setPdfPurpose(purpose);
     setPdfState("queued");
     try {
-      let render = await api.renderReport(selected.id, selected.revision);
-      for (let attempt = 0; attempt < 150 && (render.status === "queued" || render.status === "rendering"); attempt += 1) {
-        setPdfState(render.status === "queued" ? "queued" : "rendering");
-        await new Promise((resolve) => setTimeout(resolve, 200));
-        render = await api.getReportRender(render.id);
-      }
+      // A preview nobody is looking at any more is dropped; an export still downloads.
+      const abandoned = () => purpose === "preview" && (!shownRef.current.mounted || shownRef.current.selectedId !== selected.id);
+      const render = await followReportRender(api, await api.renderReport(selected.id, selected.revision), {
+        onProgress: (current) => setPdfState(current.status === "queued" ? "queued" : "rendering"),
+        abandoned,
+      });
+      if (abandoned()) return undefined;
       if (render.status !== "completed") {
         throw new Error(render.errorDetail ?? `PDF render ended with status ${render.status}.`);
       }
@@ -412,7 +414,7 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
     let withoutFiles = false;
     const approved = await confirm({
       title: "Export sensitive engagement bundle?",
-      message: "The bundle contains unredacted evidence, raw execution output, retained results from selected terminal security tools, metadata-only terminal records, already-rendered report PDFs, artifact files and audit records. Store and share it as sensitive data. Scratch workspace files, internal telemetry and model request snapshots are left out. Core builds it in the background; a large project can take a long time, and you can leave this page.",
+      message: "The bundle contains unredacted evidence, raw execution output, retained results from selected terminal security tools, metadata-only terminal records, chat tool steps, project memory, already-rendered report PDFs, artifact files and audit records. Store and share it as sensitive data. Scratch workspace files, internal telemetry and model request snapshots are left out. Core builds it in the background; a large project can take a long time, and you can leave this page.",
       confirmLabel: "Export bundle",
       tone: "danger",
       remember: {

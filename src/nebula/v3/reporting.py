@@ -16,6 +16,7 @@ import asyncio
 import hashlib
 import io
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -49,6 +50,7 @@ from .cpu_workers import CpuWorkerPool
 from .report_cpu_executor import ReportCpuExecutor
 from .memory_budget import MemoryBudgetService
 from .memory_runtime import MemoryComputeController
+from .execution_scope import is_retried_read_only_refusal
 from .domain import (
     Artifact,
     Asset,
@@ -58,15 +60,19 @@ from .domain import (
     Observation,
     Remediation,
     Report,
+    ReportFieldKind,
     ReportRender,
     ReportRenderStatus,
     ScopePolicy,
     utc_now,
 )
+from .report_workspace import empty_text, report_field_texts
 from .storage import NebulaStore, NotFoundError
 
 TEMPLATE_VERSION = "nebula-report/v1"
-RENDERER_VERSION = f"reportlab-{reportlab.Version}/nebula-1"
+# Raise the suffix when the layout changes what a PDF contains: it is part of the
+# snapshot fingerprint, so PDFs cached by the older layout are rendered again.
+RENDERER_VERSION = f"reportlab-{reportlab.Version}/nebula-2"
 FONT_FILES = {
     "regular": "NotoSans-Regular.ttf",
     "bold": "NotoSans-Bold.ttf",
@@ -92,7 +98,11 @@ class _PreparedRender:
     snapshot: dict[str, Any]
     snapshot_bytes: bytes
     fingerprint: str
-    cached: ReportRender | None
+    # A render this request shares: completed and verified, or still running.
+    existing: ReportRender | None
+
+
+_UNFINISHED_RENDER = (ReportRenderStatus.QUEUED, ReportRenderStatus.RENDERING)
 
 
 class ReportRenderService:
@@ -122,6 +132,8 @@ class ReportRenderService:
         self.font_names = self._pdf_renderer.font_names
         self.supported_codepoints = self._pdf_renderer.supported_codepoints
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        # Snapshot fingerprint to the render of it running in this process.
+        self._running: dict[str, str] = {}
         self._lock = asyncio.Lock()
         self._shutting_down = False
 
@@ -178,12 +190,16 @@ class ReportRenderService:
         # off the event loop and outside the render lock; the lock only
         # serializes queueing below.
         prepared = await self._prepare_render(report_id, report_revision)
-        if prepared.cached is not None:
-            return prepared.cached
+        if prepared.existing is not None:
+            return prepared.existing
         report = prepared.report
         snapshot = prepared.snapshot
         fingerprint = prepared.fingerprint
         async with self._lock:
+            # Another request for the same content may have queued it meanwhile.
+            running = self._running.get(fingerprint)
+            if running is not None:
+                return await self.store.get(ReportRender, running)
             snapshot_artifact = self.artifact_store.put_bytes_with_status(
                 prepared.snapshot_bytes,
                 engagement_id=report.engagement_id,
@@ -240,15 +256,19 @@ class ReportRenderService:
                 name=f"report-render-{render.id}",
             )
             self._tasks[render.id] = task
-            task.add_done_callback(
-                async_done_callback(lambda _task: self._tasks.pop(render.id, None))
-            )
+            self._running[fingerprint] = render.id
+
+            def finished(_task: asyncio.Task[None]) -> None:
+                self._tasks.pop(render.id, None)
+                self._running.pop(fingerprint, None)
+
+            task.add_done_callback(async_done_callback(finished))
             return render
 
     async def _prepare_render(
         self, report_id: str, report_revision: int
     ) -> _PreparedRender:
-        """Build the snapshot and look for a verified completed render of it.
+        """Build the snapshot and look for a running or verified render of it.
 
         Runs on a worker thread: it hashes every referenced artifact and the
         cached PDF, which must not stall the event loop.
@@ -263,8 +283,11 @@ class ReportRenderService:
         snapshot = await self._canonical_snapshot(report)
         snapshot_bytes = _canonical_json(snapshot)
         fingerprint = hashlib.sha256(snapshot_bytes).hexdigest()
-        cached: ReportRender | None = None
-        for prior in await self._all_renders(report.engagement_id):
+        existing: ReportRender | None = None
+        running = self._running.get(fingerprint)
+        if running is not None:
+            existing = await self.store.get(ReportRender, running)
+        for prior in [] if existing else await self._all_renders(report.engagement_id):
             if (
                 prior.input_fingerprint == fingerprint
                 and prior.status == ReportRenderStatus.COMPLETED
@@ -272,15 +295,59 @@ class ReportRenderService:
             ):
                 artifact = await self.store.get(Artifact, prior.pdf_artifact_id)
                 if await asyncio.to_thread(self.artifact_store.verify, artifact):
-                    cached = prior
+                    existing = prior
                     break
         return _PreparedRender(
             report=report,
             snapshot=snapshot,
             snapshot_bytes=snapshot_bytes,
             fingerprint=fingerprint,
-            cached=cached,
+            existing=existing,
         )
+
+    async def settle_lost_render(self, render: ReportRender) -> ReportRender:
+        """End an unfinished render that no task runs any more.
+
+        A task that could not even save its failure leaves its render queued,
+        and a browser would follow it for ever. Only the owner of a project
+        renders its reports, and that owner answers reads of them: a write from
+        any other process is refused, and its render is returned unchanged.
+        """
+
+        if render.status not in _UNFINISHED_RENDER or render.id in self._tasks:
+            return render
+        # A render is saved before its task is registered, under this lock.
+        async with self._lock:
+            if render.id in self._tasks:
+                return render
+            try:
+                render = await self.store.get(ReportRender, render.id)
+                if render.status not in _UNFINISHED_RENDER:
+                    return render
+                interrupted = await self.store.update(
+                    ReportRender,
+                    render.id,
+                    {
+                        "status": ReportRenderStatus.INTERRUPTED,
+                        "error_detail": "report rendering stopped before it finished",
+                    },
+                    expected_revision=render.revision,
+                )
+                await self._event(
+                    interrupted, "report_render.interrupted", {"status": "interrupted"}
+                )
+                return interrupted
+            except Exception as exc:
+                if is_retried_read_only_refusal(exc):
+                    raise
+                record_caught_exception(
+                    "reports",
+                    "reports.lost_render_not_settled",
+                    "A report render without a running task could not be ended.",
+                    exc,
+                    stage="reporting",
+                )
+                return render
 
     async def pdf(self, render_id: str) -> tuple[Artifact, Path]:
         render = await self.store.get(ReportRender, render_id)
@@ -397,9 +464,8 @@ class ReportRenderService:
     async def _render(
         self, render_id: str, snapshot: dict[str, Any], *, input_bytes: int = 0
     ) -> None:
-        render = await self.store.get(ReportRender, render_id)
-
         try:
+            render = await self.store.get(ReportRender, render_id)
             pdf_bytes, warnings = await self._render_pdf_with_budget(render, snapshot)
             stored = self.artifact_store.put_bytes_with_status(
                 pdf_bytes,
@@ -859,10 +925,15 @@ class _PdfRenderer:
                     markup(report.get("executive_summary") or "No executive summary."),
                     body,
                 ),
-                Paragraph("Findings", heading),
             ]
         )
+        story.extend(
+            _template_story(
+                report, markup=markup, heading=heading, label=label, body=body
+            )
+        )
         if not findings:
+            story.append(Paragraph("Findings", heading))
             story.append(Paragraph("No findings selected for this revision.", body))
         for index, finding in enumerate(findings, start=1):
             asset_names = [
@@ -901,6 +972,9 @@ class _PdfRenderer:
                     body,
                 ),
             ]
+            if index == 1:
+                # Kept with the first finding, not left alone at a page's end.
+                finding_story.insert(0, Paragraph("Findings", heading))
             story.append(KeepTogether(finding_story))
         story.append(Paragraph("Selected notes", heading))
         if not observations:
@@ -952,9 +1026,7 @@ class _PdfRenderer:
                     ],
                     [
                         Paragraph("Signed off by", label),
-                        Paragraph(
-                            markup(report.get("signed_off_by") or "Not signed"), body
-                        ),
+                        Paragraph(markup(_signed_off_by(report)), body),
                     ],
                     [
                         Paragraph("Signed off at", label),
@@ -1066,6 +1138,73 @@ def _fact_table(rows: list[list[Any]]) -> Table:
         )
     )
     return table
+
+
+def _signed_off_by(report: dict[str, Any]) -> str:
+    """The name the sign-off recorded; an older one without a name says so."""
+
+    operator_id = report.get("signed_off_by")
+    if not operator_id:
+        return "Not signed"
+    signoff = (report.get("metadata") or {}).get("signoff")
+    name = signoff.get("operator_display_name") if isinstance(signoff, dict) else None
+    if isinstance(name, str) and name.strip():
+        return name.strip()
+    return f"Operator {operator_id} (name not recorded at sign-off)"
+
+
+def _template_story(
+    report: dict[str, Any],
+    *,
+    markup: Callable[[Any], str],
+    heading: ParagraphStyle,
+    label: ParagraphStyle,
+    body: ParagraphStyle,
+) -> list[Any]:
+    """A template report's form values, then its sections, in template order.
+
+    Reads the report's own template copy, like the editor. Text is printed as
+    written, as everywhere else in the PDF: Markdown marks stay visible.
+    """
+
+    if not report.get("template_snapshot") and not report.get("sections"):
+        return []
+    saved = Report.model_validate(report)
+    spec = saved.template_snapshot
+    story: list[Any] = []
+    rows: list[list[Any]] = []
+
+    def flush_rows() -> None:
+        if rows:
+            story.extend([_fact_table(list(rows)), Spacer(1, 7)])
+            rows.clear()
+
+    if spec is not None and spec.fields:
+        story.append(Paragraph("Report details", heading))
+        story.append(Paragraph(markup(f"{spec.name} · version {spec.version}"), label))
+        for field, text in report_field_texts(saved):
+            title = Paragraph(markup(field.label), label)
+            if field.kind is ReportFieldKind.TEXTAREA:
+                flush_rows()
+                title.keepWithNext = 1
+                story.extend([title, Paragraph(markup(text), body)])
+            else:
+                rows.append([title, Paragraph(markup(text), body)])
+        flush_rows()
+    saved_sections = {section.key: section for section in saved.sections}
+    for section in spec.sections if spec is not None else []:
+        content = saved_sections.pop(section.key, None)
+        text = content.body if content is not None else ""
+        story.append(Paragraph(markup(section.heading), heading))
+        story.append(
+            Paragraph(markup(text if text.strip() else empty_text(section)), body)
+        )
+    # Text saved under a key the template copy does not name is still content.
+    for extra in saved_sections.values():
+        if extra.body.strip():
+            story.append(Paragraph(markup(extra.heading), heading))
+            story.append(Paragraph(markup(extra.body), body))
+    return story
 
 
 def _glyph_warning(codepoints: set[int], field_count: int) -> str:

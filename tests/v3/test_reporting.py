@@ -463,3 +463,224 @@ def test_pdf_lists_every_asset_of_a_finding_across_pages(asset_count):
     for index in (0, asset_count // 2, asset_count - 1):
         assert f"host-{index}.internal.example.com" in text
     assert "Reachablefromtheinternet." in text
+
+
+def _template_snapshot(report: Report, engagement: Engagement) -> dict:
+    return {
+        "report": report.model_dump(mode="json"),
+        "engagement": engagement.model_dump(mode="json"),
+        "scope_policy": None,
+        **{
+            key: []
+            for key in (
+                "findings",
+                "observations",
+                "assets",
+                "remediations",
+                "evidence",
+                "artifacts",
+            )
+        },
+    }
+
+
+def _template_report(engagement: Engagement, **changes) -> Report:
+    spec = {
+        "name": "Example program",
+        "version": "7",
+        "fields": [
+            {"key": "platform", "label": "Platform", "kind": "select",
+             "options": [{"value": "web", "label": "Web application"}]},
+            {"key": "area", "label": "Area", "kind": "select", "options_by": {
+                "field": "platform", "map": {"web": [
+                    {"value": "w1", "label": "Session handling"}]}}},
+            {"key": "impact", "label": "Impact text", "kind": "textarea"},
+            {"key": "consent", "label": "Consent given", "kind": "checkbox"},
+            {"key": "files", "label": "Attachments", "kind": "file"},
+            {"key": "build", "label": "Build number", "kind": "text", "required": True},
+            {"key": "signature", "label": "Team", "kind": "text", "locked": True,
+             "default": "Fixed team"},
+            {"key": "write_up", "label": "Full write-up", "kind": "textarea",
+             "assembled_from_sections": True},
+        ],
+        "sections": [
+            {"key": "steps", "heading": "Steps to reproduce", "required": True},
+            {"key": "fix", "heading": "Proposed fix", "required": True},
+        ],
+        "assembly": {"write_up": {"sections": ["steps", "fix"]}},
+    }  # fmt: skip
+    return Report(
+        **{
+            "engagement_id": engagement.id,
+            "title": "Template report",
+            "template_id": "template-1",
+            "template_snapshot": spec,
+            "field_values": {
+                "platform": "web",
+                "area": "w1",
+                "impact": "First line <b>raw</b>\nsecond line " + "impact words " * 40,
+                "consent": True,
+                "files": ["capture.pcap", "notes.txt"],
+            },
+            # Saved in another order than the template's.
+            "sections": [
+                {"key": "fix", "heading": "Proposed fix", "body": " "},
+                {
+                    "key": "steps",
+                    "heading": "Steps to reproduce",
+                    "body": "1. Open **the page**\n2. Send the request",
+                },
+            ],
+            **changes,
+        }
+    )
+
+
+def test_pdf_prints_template_values_and_sections_in_template_order():
+    engagement = Engagement(name="Template PDF")
+    pdf, warnings = _PdfRenderer().build(
+        _template_snapshot(_template_report(engagement), engagement)
+    )
+    pages = PdfReader(BytesIO(pdf)).pages
+    text = " ".join(" ".join(page.extract_text() for page in pages).split())
+
+    expected = [
+        "Example program · version 7",
+        "Platform Web application",
+        "Area Session handling",
+        "Impact text First line <b>raw</b> second line",
+        "Consent given Yes",
+        "Attachments • capture.pcap • notes.txt",
+        "Build number Not provided (required)",
+        "Team Fixed team",
+        "Full write-up Written in the sections below: Steps to reproduce, Proposed fix",
+        "Steps to reproduce 1. Open **the page** 2. Send the request",
+        "Proposed fix Not provided (required)",
+        "Findings No findings selected",
+    ]
+    positions = [text.find(part) for part in expected]
+    assert -1 not in positions, (positions, text)
+    assert positions == sorted(positions)
+    assert warnings == []
+
+
+@pytest.mark.parametrize(
+    ("metadata", "expected"),
+    [
+        (
+            {"signoff": {"operator_display_name": "Example Operator"}},
+            "Signed off by Example Operator Signed off at",
+        ),
+        (
+            {},
+            "Signed off by Operator operator-id-1 (name not recorded at sign-off) "
+            "Signed off at",
+        ),
+    ],
+)
+def test_pdf_names_who_signed_the_report(metadata, expected):
+    engagement = Engagement(name="Signed PDF")
+    report = _template_report(
+        engagement,
+        status="final",
+        signed_off_by="operator-id-1",
+        signed_off_at="2026-12-26T10:00:00Z",
+        metadata=metadata,
+    )
+    pdf, _ = _PdfRenderer().build(_template_snapshot(report, engagement))
+    text = " ".join(
+        " ".join(page.extract_text() for page in PdfReader(BytesIO(pdf)).pages).split()
+    )
+    assert expected in text
+
+
+@async_test
+async def test_a_second_request_joins_the_running_render(tmp_path, monkeypatch):
+    store = NebulaStore(tmp_path / "nebula.db")
+    engagement = await store.create(Engagement(name="Slow render"))
+    report = await store.create(Report(engagement_id=engagement.id, title="Slow"))
+    service = ReportRenderService(
+        store=store, artifact_store=ArtifactStore(tmp_path / "artifacts")
+    )
+    release = asyncio.Event()
+
+    async def slow(self, _render, snapshot):
+        await release.wait()
+        return self._build_pdf(snapshot)
+
+    monkeypatch.setattr(ReportRenderService, "_render_pdf_with_budget", slow)
+
+    async def request():
+        return await service.request_render(report.id, report_revision=report.revision)
+
+    first, together = await asyncio.gather(request(), request())
+    later = await request()
+    assert {first.id, together.id, later.id} == {first.id}
+    assert later.status == ReportRenderStatus.QUEUED
+
+    release.set()
+    await service._tasks[first.id]
+    assert (await request()).id == first.id
+    assert len(await store.list_entities(ReportRender)) == 1
+    # Changed content is another PDF, even while the first is cached.
+    changed = await store.update(Report, report.id, {"title": "Slow, edited"})
+    second = await service.request_render(report.id, report_revision=changed.revision)
+    assert second.id != first.id
+    await service._tasks[second.id]
+
+
+@async_test
+async def test_a_render_that_lost_its_task_is_reported_interrupted(
+    tmp_path, monkeypatch
+):
+    store = NebulaStore(tmp_path / "nebula.db")
+    artifacts = ArtifactStore(tmp_path / "artifacts")
+    engagement = await store.create(Engagement(name="Lost render"))
+    report = await store.create(Report(engagement_id=engagement.id, title="Lost"))
+    headers = {"Authorization": "Bearer test-token"}
+    app = create_app(store, artifact_store=artifacts, auth_token="test-token")
+    service = app.state.report_render_service
+    release = asyncio.Event()
+    failing = 0
+    read = store.get
+
+    async def unreliable(model, entity_id, *args, **kwargs):
+        nonlocal failing
+        task = asyncio.current_task()
+        if failing and task is not None and task.get_name().startswith("report-render"):
+            failing -= 1
+            raise OSError("synthetic database outage")
+        return await read(model, entity_id, *args, **kwargs)
+
+    monkeypatch.setattr(store, "get", unreliable)
+
+    async def slow(self, _render, snapshot):
+        await release.wait()
+        return self._build_pdf(snapshot)
+
+    monkeypatch.setattr(ReportRenderService, "_render_pdf_with_budget", slow)
+
+    async with TestClient(app) as client:
+
+        async def outcome():
+            queued = await client.post(
+                f"/api/v1/reports/{report.id}/renders",
+                headers=headers,
+                json={"report_revision": report.revision},
+            )
+            url = f"/api/v1/report-renders/{queued.json()['id']}"
+            if task := service._tasks.get(queued.json()["id"]):
+                await asyncio.wait([task], timeout=0.3)
+            return (await client.get(url, headers=headers)).json()["status"]
+
+        # One failed read: the task reports it.
+        failing = 1
+        assert await outcome() == "failed"
+        # The report of it fails too: nothing runs the render any more.
+        failing = 2
+        assert await outcome() == "interrupted"
+        # A render that still runs stays what it is.
+        assert await outcome() == "queued"
+        release.set()
+        await asyncio.wait(list(service._tasks.values()))
+        assert await outcome() == "completed"

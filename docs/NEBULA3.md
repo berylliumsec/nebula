@@ -284,11 +284,20 @@ notes, or transform a linked note into an editable report-local section. AI
 output records provider, model, prompt, source hash, and operator instruction;
 it is not persisted until the operator applies and saves it. Cloud transforms
 require an eligible provider profile and per-request confirmation. PDF export
-always renders the saved report revision.
+always renders the saved report revision. A template report's PDF prints its
+form values and sections in template order, as plain text, and marks a required
+value nobody wrote. The sign-off line names the operator as recorded at
+sign-off. After an update that changes the PDF layout, the next export renders
+the report again; the earlier PDF file stays stored and a signed report's
+record never changes.
 The separate **Export engagement bundle (.nebula.zip)** action produces bundle
 format v3 with entity records, run and operation events, execution streams,
 human-terminal audit records and any selected-tool transcripts, generated drafts, report
-snapshots/PDFs, and their content-addressed artifacts. Bundles may contain
+snapshots/PDFs, and their content-addressed artifacts. It also holds the steps
+of each chat turn (tool calls, arguments and results), resource relations, the
+application-model graph with its edits, linked memory (cards, their sources and
+links) and Butler's lessons of this project, each in a file of its own that the
+manifest counts in `record_counts`. Bundles may contain
 unredacted evidence, raw execution output, and recorded security-tool terminal
 results. Treat them
 as sensitive data. They are not described as backups because Nebula 3 does not
@@ -301,13 +310,25 @@ project page by page and writes the archive to disk; the worker never holds the
 whole bundle. If the worker stops during a deployment handoff or a restart, the
 project's next worker starts the export again from the beginning (it only reads
 the project). Reports shows the export's progress with a cancel control, then
-**Download bundle** with its size. A bundle up to 512 MiB downloads by itself; a
+**Download bundle** with its size. A bundle up to 512 MiB downloads by itself in
+the browser that started the export; other browsers only offer it. A
 larger one downloads when you click Download, and Chromium browsers stream it to
 the file you choose instead of holding it in memory. Bundles leave out internal
 telemetry (workspace provenance and harness quota observations), model request
 snapshots and export records; the manifest lists them in
-`excluded_entity_kinds`. Tick **Leave out artifact files** in the confirmation
-to keep every record, including artifact records, without the stored files,
+`excluded_entity_kinds`. The manifest's `excluded_records` names what else is
+missing and why: Butler preferences and lessons saved for every project, linked
+memory's settings and curation runs, provider replay state and checkpoints of
+chat turns, tool definitions sent to providers, the search index, and Core's
+queues and counters. Secret references are removed. Recorded headers keep their
+names, but only headers known to carry no credential (such as `Host` or
+`Content-Type`) keep their value; every other value and every cookie reads
+`[redacted]`. In the files outside `entities/`, such as `chat_turn_steps.json`,
+credentials in the usual forms are removed from tool data, commands and text too;
+one written another way, for example in a script, can remain. Chat messages, tool
+records and stored files keep their text as recorded, so treat a bundle as
+sensitive. Tick **Leave out artifact
+files** in the confirmation to keep every record, including artifact records, without the stored files,
 which makes a large project's bundle much smaller. An export stops before the
 Core host's free disk falls below 5 GiB (`NEBULA_EXPORT_FREE_SPACE_FLOOR_BYTES`)
 and says how much was free. Each project keeps only its newest finished bundle
