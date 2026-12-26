@@ -426,6 +426,10 @@ async def test_provider_goal_turn_hears_one_reminder_mid_turn(tmp_path, monkeypa
         ProviderProfile,
         profile.id,
         {
+            # The Work tools and the reminder fit; an unverified OpenRouter
+            # model would fall back to an 8K window that has no room to route.
+            "provider_type": "vllm",
+            "metadata": {"options": {"context_window": 32_768}},
             "capabilities": capabilities,
             "capability_verifications": {
                 "model": {"model": "model", "status": "verified"}

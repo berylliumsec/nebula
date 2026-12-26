@@ -17,6 +17,7 @@ _STOP_WORDS = {
     "after",
     "and",
     "are",
+    "before",
     "can",
     "does",
     "for",
@@ -136,6 +137,10 @@ _NEBULA_SURFACES = {
     "terminal",
     "workstation",
 }
+# Topic words that any project's own plans use too. They name an article only
+# in a message that also names a Nebula surface, so "move Nebula to PostgreSQL"
+# finds the migration runbook and a project's own PostgreSQL plan does not.
+_SHARED_TOPIC_WORDS = {"postgresql"}
 # A Nebula diagnostic reference, as failure receipts and error notices carry.
 _DIAGNOSTIC_REFERENCE = re.compile(r"\berr_[0-9a-f]{32}\b")
 # Selected lines that can join the subject: enough for an error and its
@@ -243,14 +248,24 @@ def _topic_words(article: OperatorHelpArticle) -> frozenset[str]:
     return frozenset(_stem(word) for word in _WORD.findall(text))
 
 
-def _topic_share(messages: list[set[str]], article: OperatorHelpArticle) -> float:
-    """The largest share of one message's content words that name ``article``."""
+def _topic_share(
+    messages: list[tuple[set[str], bool]], article: OperatorHelpArticle
+) -> float:
+    """The largest share of one message's content words that name ``article``.
+
+    Each message comes with whether it names a Nebula surface.
+    """
 
     topic = _topic_words(article)
     return max(
         (
-            sum(_stem(word) in topic for word in words) / len(words)
-            for words in messages
+            sum(
+                _stem(word) in topic
+                and (names_nebula or word.rstrip(".:/-") not in _SHARED_TOPIC_WORDS)
+                for word in words
+            )
+            / len(words)
+            for words, names_nebula in messages
             if words
         ),
         default=0.0,
@@ -353,7 +368,10 @@ def search_operator_help(
     # a failure. Specific product nouns and observed identifiers choose the article.
     terms = raw_terms - _STOP_WORDS - _FAILURE_MARKERS
     messages = [
-        set(_WORD.findall(text.casefold())) - _STOP_WORDS - _FAILURE_MARKERS
+        (
+            set(_WORD.findall(text.casefold())) - _STOP_WORDS - _FAILURE_MARKERS,
+            bool(_plain_words(text.casefold()) & _NEBULA_SURFACES),
+        )
         for text in queries
     ]
     ranked: list[tuple[int, int, bool, OperatorHelpArticle]] = []

@@ -8,6 +8,7 @@ from tests.v3.async_test_support import (
 import asyncio
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 import nebula.v3.butler_recovery as recovery_module
@@ -294,7 +295,7 @@ async def test_harness_gateway_failure_commits_refusal_and_butler_signal_togethe
     )
     (
         await HarnessRuntimeService._finish_gateway_call(
-            SimpleNamespace(store=store),
+            SimpleNamespace(store=store, _capture_recoverable_refusals=AsyncMock()),
             call.id,
             error=ToolNotPermitted(
                 "No runtime selected", rule="subagents.runtime_model"
@@ -899,6 +900,8 @@ async def test_blocked_goal_checkin_continues_same_case_through_agent_conversati
             source_event_sequence=1,
             authority_revision=policy.revision,
             status="observed",
+            # The scheduled roster read froze its goal list.
+            goal_checklist_started_at=utc_now(),
             summary="Help the blocked main agent",
         )
     )
@@ -1551,6 +1554,8 @@ async def test_active_parent_turn_hold_does_not_block_read_only_global_check(
             source_event_sequence=1,
             authority_revision=policy.revision,
             status="observed",
+            # The scheduled roster read froze its goal list.
+            goal_checklist_started_at=utc_now(),
             summary="Check active parent work",
         )
     )

@@ -45,6 +45,7 @@ from nebula.v3.domain import (
     RunBackend,
     Task,
 )
+from nebula.v3.host_load import HostLoadGate
 from nebula.v3.providers import (
     ModelCapabilities,
     ModelProvider,
@@ -58,6 +59,7 @@ from nebula.v3.providers import (
     StreamEventType,
 )
 from nebula.v3.storage import NebulaStore
+from tests.v3.host_load_fixture import ManualMonitor
 
 
 class ApiChatProvider(ModelProvider):
@@ -1959,30 +1961,36 @@ async def test_chat_stream_names_exhausted_final_answer_recovery(tmp_path, monke
         "provider_from_profile",
         lambda _: ReasoningOnlyProvider(profile.id),
     )
-    client = TestClient(create_app(store, auth_token="test-token"))
-
-    response = await client.post(
-        "/api/v1/chat/completions",
-        headers=_auth(),
-        json={
-            "engagement_id": engagement.id,
-            "provider_id": profile.id,
-            "messages": [{"role": "user", "content": "Give me an answer."}],
-            "stream": True,
-        },
+    # Admission must not depend on this machine's own load.
+    quiet_host = ManualMonitor()
+    quiet_host.recover()
+    app = create_app(
+        store, auth_token="test-token", host_load_gate=HostLoadGate(quiet_host)
     )
+    # The turn waits for Core startup, so the client runs the app lifespan.
+    async with TestClient(app) as client:
+        response = await client.post(
+            "/api/v1/chat/completions",
+            headers=_auth(),
+            json={
+                "engagement_id": engagement.id,
+                "provider_id": profile.id,
+                "messages": [{"role": "user", "content": "Give me an answer."}],
+                "stream": True,
+            },
+        )
 
-    assert response.status_code == 200
-    assert '"code":"provider_final_answer_missing"' in response.text
-    assert '"retryable":true' in response.text
-    turn = (await store.list_entities(ChatTurn, engagement_id=engagement.id))[0]
-    recoverable = await client.get(
-        f"/api/v1/chat/sessions/{turn.session_id}/pending-turn",
-        headers=_auth(),
-    )
-    assert recoverable.status_code == 200
-    assert recoverable.json()["id"] == turn.id
-    assert recoverable.json()["status"] == "failed"
+        assert response.status_code == 200
+        assert '"code":"provider_final_answer_missing"' in response.text
+        assert '"retryable":true' in response.text
+        turn = (await store.list_entities(ChatTurn, engagement_id=engagement.id))[0]
+        recoverable = await client.get(
+            f"/api/v1/chat/sessions/{turn.session_id}/pending-turn",
+            headers=_auth(),
+        )
+        assert recoverable.status_code == 200
+        assert recoverable.json()["id"] == turn.id
+        assert recoverable.json()["status"] == "failed"
 
 
 async def test_pending_callback_turn_returns_saved_thinking_and_partial_answer(

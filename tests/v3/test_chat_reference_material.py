@@ -463,8 +463,11 @@ async def test_excerpts_follow_the_reference_material_and_match_only_the_operato
     excerpts = json.loads(current[excerpts_at:notes_at].split("\n", 1)[1])
     assert excerpts
     # Retrieval matched what the operator asked, not the attached document.
+    # Sentences the memory omits fill the reserved rest of the excerpt budget,
+    # after the matches.
+    matched = [excerpt for excerpt in excerpts if "copperwolf" in excerpt["content"]]
+    assert matched and matched == excerpts[: len(matched)]
     for excerpt in excerpts:
-        assert "copperwolf" in excerpt["content"]
         assert "frostelk" not in excerpt["content"]
     assert "OPERATOR HELP" not in (prepared.model_request.instructions or "")
     assert "REFERENCE DATA" not in (prepared.model_request.instructions or "")

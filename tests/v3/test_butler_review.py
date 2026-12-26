@@ -983,8 +983,21 @@ async def test_unavailable_completion_review_opens_one_follow_up(tmp_path):
             id=policy_id("project"), engagement_id="project", authority="act"
         )
     )
+    # The roster read freezes its goal list on the scheduled check's own case.
+    check = await store.create(
+        ButlerRecoveryCase(
+            engagement_id="project",
+            trigger="periodic",
+            signal="butler.global_periodic_check",
+            source_event_id="scheduled-check",
+            source_event_sequence=1,
+            authority_revision=1,
+            status="investigating",
+            summary="Check active goals",
+        )
+    )
     roster = await ButlerGlobalActions(
-        store, None, tmp_path, "scheduled-check", runtime_local=True
+        store, None, tmp_path, check.id, runtime_local=True
     ).roster()
     [project] = roster["act_projects"]
     assert project["goals"] == []
