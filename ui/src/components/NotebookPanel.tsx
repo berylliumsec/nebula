@@ -185,6 +185,10 @@ export function NotebookPanel({api, projectId, active, path, onPathChange, pinne
   currentPath.current = path;
   const currentLive = useRef(live);
   currentLive.current = live;
+  // The file on screen; another project or path starts without one.
+  const currentFile = useRef(file);
+  currentFile.current = file;
+  useEffect(() => { currentFile.current = undefined; }, [projectId, path]);
 
   const refreshInventory = useCallback((force = false): Promise<void> => {
     if (inventoryInFlight.current?.projectId === projectId) return inventoryInFlight.current.promise;
@@ -206,9 +210,11 @@ export function NotebookPanel({api, projectId, active, path, onPathChange, pinne
     const key = `${projectId}:${path}`;
     if (detailsInFlight.current?.key === key) return detailsInFlight.current.promise;
     const promise = (async () => {
-      const [nextFile, nextRuns] = await Promise.all([api.readNotebook(projectId, path), api.listNotebookRuns(projectId, path)]);
+      const known = currentFile.current;
+      const [nextFile, nextRuns] = await Promise.all([api.readNotebook(projectId, path, known), api.listNotebookRuns(projectId, path)]);
       if (currentProject.current !== projectId || currentPath.current !== path) return;
-      setFile(nextFile); setRuns(nextRuns);
+      if (nextFile !== known) setFile(nextFile);
+      setRuns(nextRuns);
       const active = nextRuns.filter(activeRun);
       if (active.length) {
         const reads = await Promise.all(active.map(async run => {

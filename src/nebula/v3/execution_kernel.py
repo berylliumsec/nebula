@@ -4145,7 +4145,7 @@ def create_execution_kernel(
             status_code=exc.status_code,
             detail=exc.detail,
             code=exc.code,
-            retryable=exc.status_code >= 500,
+            retryable=exc.retryable,
             headers={"Cache-Control": "private, no-store"},
         )
 
@@ -6091,7 +6091,7 @@ def create_execution_kernel(
                 code=exc.code,
                 detail=exc.detail,
                 exception=exc,
-                retryable=exc.status_code >= 500,
+                retryable=exc.retryable,
                 expected=exc.status_code < 500,
                 request_id=request_id,
                 session_id=session_id,
@@ -9544,9 +9544,22 @@ def create_execution_kernel(
         dependencies=[Depends(require_auth)],
     )
     async def read_notebook(
-        engagement_id: str, path: str = Query(min_length=1, max_length=4096)
-    ) -> dict[str, Any]:
-        return await notebook_service.read(engagement_id, path)
+        engagement_id: str,
+        request: Request,
+        response: Response,
+        path: str = Query(min_length=1, max_length=4096),
+    ) -> Any:
+        # An open notebook polls this file of up to 20 MB. The page names the
+        # revision it shows, and an unchanged file is not parsed or sent again.
+        if request.headers.get("if-none-match"):
+            revision = await notebook_service.current_revision(engagement_id, path)
+            if revision is not None:
+                etag = revision_etag("notebook", revision)
+                if etag_matches(request, etag):
+                    return not_modified(etag)
+        notebook = await notebook_service.read(engagement_id, path)
+        etag = revision_etag("notebook", notebook["revision"])
+        return conditional(request, response, etag) or notebook
 
     @app.put(
         f"{API_PREFIX}/engagements/{{engagement_id}}/notebooks/cell",
