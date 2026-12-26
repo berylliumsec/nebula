@@ -629,6 +629,7 @@ from .storage import (
     RevisionConflict,
     revision_conflict,
 )
+from .runtime_global_work import explicit_work_project
 from .runtime_coordination import (
     FOLLOWS_TURN_HEADER,
     LeaseLost,
@@ -4345,7 +4346,7 @@ def create_execution_kernel(
         if not allow_browser_diagnostic_events:
             raise HTTPException(
                 status_code=403,
-                detail="browser diagnostic ingress is disabled outside development mode",
+                detail="browser diagnostic ingress is disabled for this Core binding",
             )
         manager = require_diagnostic_manager()
         error_ids: list[str] = []
@@ -8500,11 +8501,16 @@ def create_execution_kernel(
         dependencies=[Depends(require_auth)],
     )
     async def all_work_items(
+        request: Request,
         offset: int = Query(default=0, ge=0),
         limit: int = Query(default=500, ge=1, le=500),
     ) -> list[WorkItem]:
         return await store.list_entities(
-            WorkItem, offset=offset, limit=limit, newest_first=True
+            WorkItem,
+            engagement_id=await explicit_work_project(request, store),
+            offset=offset,
+            limit=limit,
+            newest_first=True,
         )
 
     @app.get(
@@ -8514,22 +8520,26 @@ def create_execution_kernel(
         dependencies=[Depends(require_auth)],
     )
     async def recent_work_updates(
+        request: Request,
         offset: int = Query(default=0, ge=0),
         limit: int = Query(default=100, ge=1, le=500),
         source_session_id: str | None = Query(
             default=None, min_length=1, max_length=200
         ),
     ) -> list[WorkUpdate]:
+        project = await explicit_work_project(request, store)
         if source_session_id is not None:
             return await store.find_entities(
                 WorkUpdate,
                 {"source_session_id": source_session_id},
+                engagement_id=project,
                 offset=offset,
                 limit=limit,
                 newest_first=True,
             )
         return await store.list_entities(
             WorkUpdate,
+            engagement_id=project,
             offset=offset,
             limit=limit,
             newest_first=True,
@@ -8541,14 +8551,16 @@ def create_execution_kernel(
         tags=["work"],
         dependencies=[Depends(require_auth)],
     )
-    async def active_work_agents() -> Response:
+    async def active_work_agents(request: Request) -> Response:
         """One response for the overview, independent of project count."""
+
+        project = await explicit_work_project(request, store)
 
         async def roster_response() -> JSONResponse:
             return JSONResponse(
                 [
                     agent.model_dump(mode="json")
-                    for agent in (await work_service.active_agents())
+                    for agent in (await work_service.active_agents(project))
                 ]
             )
 

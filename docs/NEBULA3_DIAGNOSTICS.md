@@ -144,15 +144,20 @@ directory, or confirm and export a support bundle. The open-folder command revea
 only Nebula's computed directory; the webview cannot request an arbitrary path.
 When Core is unavailable, the native viewer still reads desktop-owned errors.
 
-`nebula-core doctor --json` and `/api/v1/health` report logger writability,
-active levels, disk use, last rotation, dropped-record count, and degraded
-state. If normal storage becomes unavailable, bounded errors go to the
+`nebula-core doctor --json` and Settings → Diagnostics report logger
+writability, active levels, disk use, last rotation, dropped-record count, and
+degraded state. The authenticated `/api/v1/health` answer says only whether
+diagnostics are degraded and whether this Core accepts browser events. If normal storage becomes unavailable, bounded errors go to the
 emergency supervised sink, remain in memory for the viewer, and the interface
 shows a persistent diagnostics-unavailable warning.
 
 The authenticated API exposes settings, file inventory, recent errors,
-development-browser event ingress, and local export at `/api/v1/diagnostics/*`.
-Browser ingress is bounded and enabled only in browser-development mode.
+browser event ingress, and local export at `/api/v1/diagnostics/*`. Browser
+ingress is bounded and authenticated. A Core started with `nebula-core serve` or
+`nebula-core ui` on a loopback address accepts it automatically. On any other
+address Core refuses it unless `serve` was started with `--allow-remote
+--allow-browser-diagnostics`; the interface then keeps its failures only in
+bounded session memory.
 
 ## Local performance measurements
 

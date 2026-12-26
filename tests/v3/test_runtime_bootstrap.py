@@ -7,6 +7,7 @@ import pytest
 from sqlalchemy import select
 
 from nebula.v3.database import RuntimeProcessRow
+from nebula.v3.diagnostics import DiagnosticManager
 from nebula.v3.memory_budget import MemoryBudgetService
 from nebula.v3.memory_policy import GIB, MemoryAdministratorLimits
 from nebula.v3.release_store import ReleaseIntegrityError
@@ -102,6 +103,44 @@ async def test_health_and_recovery_assets_need_no_worker_and_explicit_selection(
     ] == "v1"
     async with recovery.managed.database.session() as session:
         assert list(await session.scalars(select(RuntimeProcessRow))) == []
+
+
+async def test_health_says_whether_this_core_takes_interface_failures(
+    recovery, tmp_path
+):
+    observations = recovery.root.shared_services.host_settings.observations
+    manager = DiagnosticManager(tmp_path / "logs-root", watch_settings=False)
+    observations.diagnostics = manager
+    event = {
+        "level": "error",
+        "event_code": "interface.synthetic.error",
+        "message": "Synthetic browser error",
+    }
+
+    async def answers():
+        health = await recovery.client.get("/api/v1/health", headers=AUTH)
+        sent = await recovery.client.post(
+            "/api/v1/diagnostics/events", headers=AUTH, json={"events": [event]}
+        )
+        # Exactly these two facts: paths, levels and failures stay out of it.
+        return health.json()["diagnostics"], sent.status_code
+
+    try:
+        assert await answers() == (
+            {"degraded": False, "browser_event_ingress": "disabled"},
+            403,
+        )
+        observations.allow_browser_diagnostics = True
+        assert await answers() == (
+            {"degraded": False, "browser_event_ingress": "enabled"},
+            200,
+        )
+        manager._degraded = True
+        assert (await answers())[0]["degraded"] is True
+        refused = await recovery.client.get("/api/v1/health")
+        assert refused.status_code == 401 and "diagnostics" not in refused.json()
+    finally:
+        manager.close()
 
 
 async def test_pairing_survives_host_restart_with_explicit_recovery_release(recovery):

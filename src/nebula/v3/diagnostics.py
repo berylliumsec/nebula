@@ -1577,14 +1577,25 @@ class DiagnosticManager:
             self._mark_degraded("Diagnostics disk usage could not be measured.", exc)
             return 0
 
+    @property
+    def degraded(self) -> bool:
+        """Whether failure records may be lost.
+
+        Takes no writer lock, so a stalled log write cannot delay a health poll.
+        """
+
+        return (
+            self._degraded
+            or bool(self._failed_write_paths)
+            or not os.access(self.log_dir, os.W_OK)
+        )
+
     def status(self) -> dict[str, Any]:
-        writable = os.access(self.log_dir, os.W_OK)
-        with self._writer_lock:
-            write_degraded = bool(self._failed_write_paths)
+        degraded = self.degraded
         return {
             "schema": "nebula.diagnostics-status/v1",
-            "writable": writable and not self._degraded and not write_degraded,
-            "degraded": self._degraded or write_degraded or not writable,
+            "writable": not degraded,
+            "degraded": degraded,
             # Absolute log/settings paths stay out of this payload: /health and
             # /diagnostics/files answer cookie-paired devices, and the paths
             # reveal the operator's account name and home layout.

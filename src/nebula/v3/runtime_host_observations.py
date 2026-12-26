@@ -203,6 +203,20 @@ class HostObservations:
             raise HTTPException(503, "Host diagnostics are not initialized")
         return manager
 
+    def diagnostic_health(self) -> dict[str, bool | str]:
+        """What an interface needs before it sends its own failures to Core.
+
+        Nothing else from the diagnostics status belongs in the health answer.
+        """
+
+        manager = self.diagnostics or get_diagnostics()
+        return {
+            "degraded": manager is None or manager.degraded,
+            "browser_event_ingress": (
+                "enabled" if self.allow_browser_diagnostics else "disabled"
+            ),
+        }
+
     async def retry_harness_turn(self, turn_id: str, _operator_id: str):
         """Ask the turn's project to retry it, and wait for its answer.
 
@@ -449,7 +463,7 @@ class HostObservations:
             if not self.allow_browser_diagnostics:
                 raise HTTPException(
                     403,
-                    "browser diagnostic ingress is disabled outside development mode",
+                    "browser diagnostic ingress is disabled for this Core binding",
                 )
             manager, identities = self.manager(), []
             for event in body.events:

@@ -264,8 +264,14 @@ class RuntimeSupervisor:
 
         @api.get("/api/v1/health", dependencies=[Depends(authentication.require_auth)])
         async def health():
+            observations = self.shared_services.host_settings.observations
             return JSONResponse(
-                await self.bootstrap.health(),
+                {
+                    **await self.bootstrap.health(),
+                    "diagnostics": await asyncio.to_thread(
+                        observations.diagnostic_health
+                    ),
+                },
                 headers={"Cache-Control": "private, no-store"},
             )
 

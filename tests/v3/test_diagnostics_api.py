@@ -260,7 +260,7 @@ async def test_browser_ingress_is_disabled_outside_development_mode(
             )
         assert response.status_code == 403
         assert response.json()["detail"] == (
-            "browser diagnostic ingress is disabled outside development mode"
+            "browser diagnostic ingress is disabled for this Core binding"
         )
     finally:
         manager.close()
