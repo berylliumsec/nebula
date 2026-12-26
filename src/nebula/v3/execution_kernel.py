@@ -7381,8 +7381,12 @@ def create_execution_kernel(
     async def preview_workspace_file(
         engagement_id: str,
         path: str = Query(min_length=1, max_length=4096),
+        line: int | None = Query(default=None, ge=1),
+        column: int = Query(default=1, ge=1),
     ) -> WorkspacePreview:
-        return await require_workspace_service().preview(engagement_id, path)
+        return await require_workspace_service().preview(
+            engagement_id, path, line=line, column=column
+        )
 
     @app.get(
         f"{API_PREFIX}/engagements/{{engagement_id}}/workspace/download",

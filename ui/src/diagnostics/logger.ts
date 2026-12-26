@@ -632,10 +632,36 @@ export function setDiagnosticsAvailability(available: boolean, reason?: string):
   setAvailability(available, reason);
 }
 
+/** What raised a window error and where. A thrown value can hold project data, so only its type is named. */
+function windowErrorCause(event: ErrorEvent): string {
+  const script = /([^/?#]+\.m?js)(?:[?#]|$)/.exec(event.filename ?? "")?.[1];
+  const place = script ? ` in ${script}:${event.lineno}:${event.colno}` : "";
+  if (event.error instanceof Error) return `Uncaught ${event.error.name || "Error"}${place}.`;
+  if (event.error !== null && event.error !== undefined) return `A script threw a value that is not an Error${place}.`;
+  return place ? `The browser reported an error without its cause${place}.`
+    : "The browser gave no cause, as for an error in a script of another origin or a browser extension.";
+}
+
 export function installGlobalDiagnosticHandlers(): void {
   if (globalHandlersInstalled || typeof window === "undefined") return;
   globalHandlersInstalled = true;
   window.addEventListener("error", (event) => {
+    if (!event.error && /^ResizeObserver loop /.test(event.message)) {
+      // Not an error: measuring one part of the page (such as a chat row whose
+      // image loaded) changed the layout again, and the browser delivers the
+      // rest with the next frame. The transcript measures its rows this way on
+      // purpose, so that nothing is painted in the wrong place.
+      void logDiagnostic({
+        level: "debug",
+        eventCode: "interface.window.resize_deferred",
+        message: "The browser finished a layout measurement one frame later.",
+        outcome: "success",
+        stage: "window",
+        retryable: false,
+        safeFailureCause: "Measuring one element changed the size or position of another in the same frame.",
+      });
+      return;
+    }
     void logDiagnostic({
       level: "error",
       eventCode: "interface.window.unhandled_error",
@@ -643,6 +669,7 @@ export function installGlobalDiagnosticHandlers(): void {
       outcome: "failure",
       stage: "window",
       retryable: false,
+      safeFailureCause: windowErrorCause(event),
       exception: event.error instanceof Error ? event.error : undefined,
     });
   });

@@ -3187,3 +3187,4 @@ button.harness-status-summary:focus-visible { outline: 2px solid var(--focus); o
 .note-list-search { width: calc(100% - 16px); margin: 6px 8px; }
 .notes-panel [hidden] { display: none; }
 .notes-back { justify-self: start; min-height: 44px; }
+.workspace-file-preview > pre mark { border-radius: 3px; color: inherit; background: color-mix(in srgb, var(--focus) 28%, transparent); }

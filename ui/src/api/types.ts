@@ -3864,6 +3864,11 @@ export interface WorkspacePreview {
   bytesReturned: number;
   truncated: boolean;
   previewSha256: string;
+  /** The file's line the text starts at, and whether it starts inside that line. */
+  firstLine: number;
+  startsInsideLine: boolean;
+  /** Where the asked line and column are in the text; absent when the file no longer has them. */
+  matchOffset?: number;
 }
 
 export interface WorkspaceResetResult {

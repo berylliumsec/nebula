@@ -3,7 +3,7 @@ export function isSendNowShortcut(event: { key: string; metaKey: boolean; ctrlKe
   return event.key === "Enter" && (event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey && !event.nativeEvent?.isComposing;
 }
 
-function applePlatform(): boolean {
+export function applePlatform(): boolean {
   const nav = globalThis.navigator as (Navigator & { userAgentData?: { platform?: string } }) | undefined;
   const platform = nav?.userAgentData?.platform ?? nav?.platform ?? "";
   return /mac|iphone|ipad|ipod/i.test(platform);

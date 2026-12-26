@@ -106,6 +106,9 @@ describe("recoverHarnessHistory", () => {
     expect(result).toHaveLength(4);
     expect(result[1]).toEqual({...temporary, harnessTurnId: "saved"});
     expect(result[3]).toMatchObject({state: "error", detail: "Runtime unavailable"});
+    expect(result[3].interrupted).toBeUndefined();
+    const [, interrupted] = await recoverHarnessHistory([{...user, harnessTurnId: "cut"}], async id => ({id, status: "interrupted", error: "Runtime unavailable"}));
+    expect(interrupted).toMatchObject({state: "error", interrupted: true, detail: "Runtime unavailable"});
   });
 });
 

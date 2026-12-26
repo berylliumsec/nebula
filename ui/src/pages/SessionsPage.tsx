@@ -1,7 +1,7 @@
 import { sameJson, startVisiblePoll, type PollOutcome, type VisiblePoll } from "../api/visiblePoll";
 import { withFreshSessionRevision } from "../api/sessionRevision";
 import { HookOutcomes } from "../components/HookOutcomes";
-import { isProjectRuntimeUnavailable } from "../api/projectRuntime";
+import { isProjectRuntimeUnavailable, readWhenProjectReady } from "../api/projectRuntime";
 import { useProjectRuntimeRecovery } from "../hooks/useProjectRuntime";
 import { useProjectHold } from "../hooks/useProjectHold";
 import { chatHoldFor, type ChatHold } from "../api/projectHold";
@@ -878,7 +878,7 @@ const ChatTranscriptRow = memo(function ChatTranscriptRow({
   const harnessWriting = live && shared.runtimeKind === "harness" && Boolean(displayContent.trim());
   const workPhase: WorkBlockPhase = live
     ? message.state === "waiting_approval" || interactions.length > 0 ? "needs_you" : harnessWriting ? "writing" : "working"
-    : message.state === "cancelled" ? "stopped" : message.state === "error" ? "failed" : "done";
+    : message.state === "cancelled" ? "stopped" : message.state === "error" ? message.interrupted ? "interrupted" : "failed" : "done";
   const activityNode = message.role === "assistant" && (live || workEntries.length > 0 || historicalTurnId || workPlan?.length) ? <WorkBlock
         key="work-block"
         title={activityTitle}
@@ -2750,6 +2750,8 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
         setHarnessActivityError(undefined);
       },
       onError: error => {
+        // diagnostic-expected: the project is starting, which the page already says; this poll reads again.
+        if (isProjectRuntimeUnavailable(error)) return;
         void logCaughtDiagnostic("interface.sessions_page.harness_activity", "Harness session activity could not be refreshed.", error, "sessions_page");
         setHarnessActivityError(error instanceof Error ? error.message : "Harness activity is unavailable.");
       },
@@ -2817,14 +2819,16 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
 
   useEffect(() => {
     let active = true;
+    const controller = new AbortController();
     if (!api || coreState !== "online" || !engagement) {
       setHarnessSessions([]);
       setMcpServers([]);
       return () => { active = false; };
     }
-    void api.listHarnessSessions(engagement.id).then((nextSessions) => {
+    void readWhenProjectReady(api.projectRuntime, () => api.listHarnessSessions(engagement.id), controller.signal).then((nextSessions) => {
       if (active) setHarnessSessions(nextSessions.filter((item) => item.status !== "closed"));
     }).catch((caughtError) => {
+      if (controller.signal.aborted) return; // diagnostic-expected: the page moved to another project while this one started.
       void logCaughtDiagnostic("interface.sessions_page.harness_sessions", "Harness sessions could not be loaded.", caughtError, "sessions_page");
       if (active) setHarnessSessions([]);
     });
@@ -2836,7 +2840,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
         if (active) setMcpServers([]);
       });
     }
-    return () => { active = false; };
+    return () => { active = false; controller.abort(); };
   }, [api, coreState, embeddedSideChat, engagement]);
 
   useEffect(() => {
@@ -4551,6 +4555,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
           detail: pendingTurn.status === "queued"
             ? `${pendingTurn.admissionReason ?? "Waiting for Core capacity"}${pendingTurn.queuePosition ? ` · position ${pendingTurn.queuePosition}` : ""}`
             : ["interrupted", "failed"].includes(pendingTurn.status) ? pendingTurn.error : undefined,
+          interrupted: pendingTurn.status === "interrupted",
           durable: false,
         }]);
         const savedToolCalls = pendingTurn.toolCalls ?? [];

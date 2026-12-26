@@ -18,6 +18,7 @@ import { ProjectWorkOverview } from "../components/ProjectWorkOverview";
 export { formatProjectModelCost } from "../components/ProjectSummaryCards";
 import { NewMissionButton, StopMissionButton } from "../components/MissionControls";
 import { useWorkspace, useWorkspaceEvents, useWorkspaceMissions } from "../state/WorkspaceContext";
+import { UnreadCollection, unreadState } from "../components/UnreadCollection";
 import { logCaughtDiagnostic } from "../diagnostics";
 import { useChrome } from "../state/ChromeContext";
 import { useTheme } from "../state/ThemeContext";
@@ -83,7 +84,8 @@ export function OverviewPage() {
   const { setActivityOpen } = useChrome();
   const { resolvedTheme } = useTheme();
   const studioDark = resolvedTheme === "studio-dark";
-  const { api, approvals, assets, engagement, engagements, findings } = useWorkspace();
+  const { api, approvals, assets, engagement, engagements, findings, resourceStatus } = useWorkspace();
+  const unreadFindings = engagement && unreadState(resourceStatus, "findings");
   const terminalSetup = useProjectTerminal(api, engagement?.id);
   const terminalStatus = terminalSetup?.terminal?.status;
   const { run } = useWorkspaceMissions();
@@ -189,7 +191,7 @@ export function OverviewPage() {
           </header>
           <dl className="policy-facts">
             <div><dt>Terminal</dt><dd title={terminalSetup?.terminal?.detail}><span className={`status-dot ${terminalStatus === "ready" ? "healthy" : !api || terminalSetup?.failed || ["needs_runner", "error"].includes(terminalStatus ?? "") ? "unavailable" : "warning"}`} /> {!api ? "Core unavailable" : terminalSetup?.failed ? "Status unavailable" : terminalStatus ? TERMINAL_LABELS[terminalStatus] : "Checking…"}</dd></div>
-            <div><dt>Assets</dt><dd>{assets.length} loaded</dd></div>
+            <div><dt>Assets</dt><dd>{!assets.length && engagement && unreadState(resourceStatus, "assets") ? "—" : `${assets.length} loaded`}</dd></div>
             <div><dt>Validated</dt><dd>{validatedFindings.length} finding{validatedFindings.length === 1 ? "" : "s"}</dd></div>
             <div><dt>Pending</dt><dd><Clock3 size={14} /> {approvals.length} approval{approvals.length === 1 ? "" : "s"}</dd></div>
           </dl>
@@ -200,7 +202,7 @@ export function OverviewPage() {
               <p>{priorityFinding.evidenceCount} evidence record{priorityFinding.evidenceCount === 1 ? "" : "s"} · {priorityFinding.status.replace("_", " ")}</p>
               <Link to="/findings">Review finding <ArrowUpRight size={14} /></Link>
             </div>
-          ) : <div className="assessment-guidance"><strong>No findings recorded</strong><p>Start a mission or add an asset when you are ready to assess this project.</p><Link to="/findings">Open findings <ArrowUpRight size={14} /></Link></div>}
+          ) : unreadFindings ? <UnreadCollection name="findings" state={unreadFindings} /> : <div className="assessment-guidance"><strong>No findings recorded</strong><p>Start a mission or add an asset when you are ready to assess this project.</p><Link to="/findings">Open findings <ArrowUpRight size={14} /></Link></div>}
           {hasCoverage && <div className="coverage-list compact">
             {([
               ["Assets loaded", assets.length ? 100 : 0, `${assets.length} records`],

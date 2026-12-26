@@ -7,12 +7,14 @@ import { readWhenProjectReady } from "../api/projectRuntime";
 import { PageHeader, PageHeaderAction } from "../components/PageHeader";
 import { ModalSurface } from "../components/DialogSystem";
 import { useWorkspace } from "../state/WorkspaceContext";
+import { UnreadCollection, unreadState } from "../components/UnreadCollection";
 import { DiagnosticErrorNotice, logCaughtDiagnostic } from "../diagnostics";
 import { useCanonicalResourceSelection } from "../hooks/useCanonicalResourceSelection";
 import { ResourceRelationsPanel } from "../components/ResourceRelationsPanel";
 
 export function AssetsPage() {
-  const { addAsset, api, assets, engagement, findings } = useWorkspace();
+  const { addAsset, api, assets, engagement, findings, resourceStatus } = useWorkspace();
+  const unread = engagement && unreadState(resourceStatus, "assets");
   const [query, setQuery] = useState("");
   const [kind, setKind] = useState<"all" | AssetSummary["kind"]>("all");
   const [exposure, setExposure] = useState<"all" | AssetSummary["exposure"]>("all");
@@ -102,9 +104,9 @@ export function AssetsPage() {
         actions={<PageHeaderAction label="Add asset" icon={<Plus size={16} />} disabled={!engagement} onClick={() => { setError(undefined); setAdding(true); }} />}
       />
       <section className="summary-strip summary-strip-three" aria-label="Asset totals">
-        <div><span className="summary-icon blue"><Network size={18} /></span><span><strong>{assets.length}</strong><small>Assets</small></span></div>
+        <div><span className="summary-icon blue"><Network size={18} /></span><span><strong>{unread && !assets.length ? "—" : assets.length}</strong><small>Assets</small></span></div>
         <div><span className="summary-icon violet"><Server size={18} /></span><span><strong>{servicesKnown ? serviceCount : "—"}</strong><small>Services</small></span></div>
-        <div><span className="summary-icon red"><span className="status-dot critical" /></span><span><strong>{withFindings}</strong><small>With findings</small></span></div>
+        <div><span className="summary-icon red"><span className="status-dot critical" /></span><span><strong>{!withFindings && (unread || (engagement && unreadState(resourceStatus, "findings"))) ? "—" : withFindings}</strong><small>With findings</small></span></div>
       </section>
 
       <section className="panel data-panel">
@@ -121,7 +123,7 @@ export function AssetsPage() {
             <thead><tr><th scope="col">Asset</th><th scope="col">Exposure</th><th scope="col">Criticality</th><th scope="col">Services</th><th scope="col">Findings</th><th scope="col"><span className="sr-only">Actions</span></th></tr></thead>
             <tbody>
               {visibleAssets.map((asset) => { const linkedFindingCount = findingCount(asset.id); return <tr key={asset.id}><td><div className="asset-name"><span><Server size={16} /></span><div><strong>{asset.displayName}</strong><small>{asset.kind} · {engagement?.name ?? "project"}</small></div></div></td><td><span className={`exposure-badge ${asset.exposure}`}>{asset.exposure}</span></td><td><span className={`severity-label ${asset.criticality}`}><span />{asset.criticality}</span></td><td><strong>{servicesOf(asset) ?? "—"}</strong></td><td>{linkedFindingCount > 0 ? <span className="finding-count">{linkedFindingCount}</span> : "—"}</td><td><IconAction icon={Eye} label="Inspect" title={`Inspect ${asset.displayName}`} onClick={() => openResource(asset)} /></td></tr>; })}
-              {visibleAssets.length === 0 && <tr><td colSpan={6}>{query || activeFilters ? "No assets match the current search and filters." : "No assets have been recorded for this project."}</td></tr>}
+              {visibleAssets.length === 0 && <tr><td colSpan={6}>{unread ? <UnreadCollection name="assets" state={unread} /> : query || activeFilters ? "No assets match the current search and filters." : "No assets have been recorded for this project."}</td></tr>}
             </tbody>
           </table>
         </div>
@@ -130,7 +132,7 @@ export function AssetsPage() {
 
       {adding && <ModalSurface as="form" className="provider-dialog resource-dialog" labelledBy="asset-dialog-title" onClose={closeAssetDialog} onSubmit={(event) => void submit(event)}><header><div><small>Project asset</small><h2 id="asset-dialog-title">Add asset</h2></div><button className="icon-button subtle" type="button" aria-label="Close asset dialog" disabled={saving} onClick={closeAssetDialog}><X size={17} /></button></header><label>Name<input required autoFocus value={name} onChange={(event) => setName(event.target.value)} /></label><label>Kind<select value={assetKind} onChange={(event) => setAssetKind(event.target.value as AssetSummary["kind"])}>{(["host", "domain", "url", "cloud", "repository", "other"] as const).map((value) => <option value={value} key={value}>{value}</option>)}</select></label><div className="resource-form-grid"><label>Address<input value={address} placeholder="IP, CIDR, or URL" onChange={(event) => setAddress(event.target.value)} /></label><label>Hostname<input value={hostname} onChange={(event) => setHostname(event.target.value)} /></label><label>Criticality<select value={criticality} onChange={(event) => setCriticality(event.target.value as AssetSummary["criticality"])}>{(["critical", "high", "medium", "low", "info"] as const).map((value) => <option value={value} key={value}>{value}</option>)}</select></label><label>Exposure<select value={assetExposure} onChange={(event) => setAssetExposure(event.target.value as AssetSummary["exposure"])}>{(["unknown", "external", "internal"] as const).map((value) => <option value={value} key={value}>{value}</option>)}</select></label></div><label>Tags<input value={tags} placeholder="production, api (comma-separated)" onChange={(event) => setTags(event.target.value)} /></label>{error && <DiagnosticErrorNotice error={error} fallback="The asset could not be added." compact />}<footer><button className="button secondary" type="button" disabled={saving} onClick={closeAssetDialog}>Cancel</button><button className="button primary" type="submit" disabled={saving || !name.trim()}>{saving ? "Adding…" : "Add asset"}</button></footer></ModalSurface>}
 
-      {missingResourceId && <div className="workspace-state-banner degraded" role="alert"><span><strong>Asset unavailable</strong><small>The linked asset was deleted, is inaccessible, or belongs to another project.</small></span><button className="button quiet" type="button" onClick={closeResource}>Return to assets</button></div>}
+      {missingResourceId && !unread && <div className="workspace-state-banner degraded" role="alert"><span><strong>Asset unavailable</strong><small>The linked asset was deleted, is inaccessible, or belongs to another project.</small></span><button className="button quiet" type="button" onClick={closeResource}>Return to assets</button></div>}
       {selected && <aside className="resource-inspector" role="complementary" aria-labelledby="asset-detail-title"><header><div><small>{selected.kind} · {selected.exposure}</small><h2 id="asset-detail-title">{selected.displayName}</h2></div><button className="icon-button subtle" type="button" aria-label="Close asset details" onClick={closeResource}><X size={17} /></button></header><dl className="resource-details"><div><dt>Address</dt><dd>{selected.address || "Not recorded"}</dd></div><div><dt>Hostname</dt><dd>{selected.hostname || "Not recorded"}</dd></div><div><dt>Criticality</dt><dd>{selected.criticality}</dd></div><div><dt>Services</dt><dd>{servicesOf(selected) ?? "—"}</dd></div><div><dt>Findings</dt><dd>{findingCount(selected.id)}</dd></div></dl><div className="scope-chip-list">{selected.tags.length ? selected.tags.map((tag) => <span key={tag}>{tag}</span>) : <span>No tags</span>}</div>{engagement && <ResourceRelationsPanel resource={{ projectId: engagement.id, kind: "asset", id: selected.id }} />}</aside>}
     </div>
   );

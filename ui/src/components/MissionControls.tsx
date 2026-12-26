@@ -4,6 +4,7 @@ import { ListTodo, Play, Plus, RotateCcw, ShieldCheck, Square, Trash2, Wrench, X
 import { providerModelVerification } from "../api/providerCapabilities";
 import { rememberToolSharing, sharesToolResultsAlways, type ToolSharingRuntime } from "../api/toolSharingConsent";
 import { defaultModelRuntime, providerDefaultModel } from "../api/runtimeDefaults";
+import { readWhenProjectReady } from "../api/projectRuntime";
 import type { HarnessProfile, HarnessSessionSummary, McpServerProfile } from "../api/types";
 import { useWorkspace, useWorkspaceMissions } from "../state/WorkspaceContext";
 import { ModalSurface, useConfirmation } from "./DialogSystem";
@@ -109,8 +110,9 @@ export function NewMissionButton({ className = "button primary", children, showS
 
   useEffect(() => {
     let active = true;
+    const controller = new AbortController();
     if (!api || coreState !== "online") return () => { active = false; };
-    void Promise.all([api.listHarnesses(), api.listMcpServers(), api.listHarnessSessions(engagement?.id)])
+    void Promise.all([api.listHarnesses(), api.listMcpServers(), readWhenProjectReady(api.projectRuntime, () => api.listHarnessSessions(engagement?.id), controller.signal)])
       .then(([nextHarnesses, nextServers, nextSessions]) => {
         if (!active) return;
         const enabled = nextHarnesses.filter((item) => item.enabled && !item.hold);
@@ -121,8 +123,9 @@ export function NewMissionButton({ className = "button primary", children, showS
         setHarnessesLoaded(true);
       })
       .catch((caughtError) => {
+        if (controller.signal.aborted) return; // diagnostic-expected: the form closed while its project started.
         void logCaughtDiagnostic("interface.mission_controls.caught_failure_01", "A handled interface operation failed.", caughtError, "mission_controls"); if (active) { setHarnesses([]); setMcpServers([]); setHarnessSessions([]); setHarnessesLoaded(true); } });
-    return () => { active = false; };
+    return () => { active = false; controller.abort(); };
   }, [api, coreState, engagement?.id]);
 
   useEffect(() => {

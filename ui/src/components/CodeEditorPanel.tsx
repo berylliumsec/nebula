@@ -15,6 +15,7 @@ import { codeSuggestionRuntimeOptions } from "./aiRuntimes";
 import type { CompletionContext, CompletionResult } from "@codemirror/autocomplete";
 import { sha256Hex } from "../sha256";
 import { StandardEmptyState } from "./SurfacePrimitives";
+import { shortcutHint } from "./shortcutLabel";
 import { EditorWorkspaceSearch } from "./EditorWorkspaceSearch";
 import type { FencedRunCandidate } from "./AssistantMarkdown";
 import { EditorSourceControl, sourceControlMarks, useEditorSourceControl } from "./EditorSourceControl";
@@ -463,7 +464,7 @@ export function CodeEditorPanel({ active, api, engagementId, editorSessionKey, w
       return;
     }
     const openInFiles = () => {
-      navigate(parentPath(entry.path), entry.path);
+      navigate(parentPath(entry.path), entry.path, false, line ? { line, column } : undefined);
       if (onManageFiles) onManageFiles(entry.path);
       else setUnsupportedFile(entry);
     };
@@ -997,7 +998,7 @@ export function CodeEditorPanel({ active, api, engagementId, editorSessionKey, w
   return <div ref={sidebarSize.panelRef} style={sidebarSize.style} data-mobile-view={mobileView} className={`code-editor-panel${buffer ? " has-buffer" : ""}${changes ? " showing-changes" : ""}${sidebarVisible ? "" : " sidebar-hidden"}${keyboardOpen ? " software-keyboard-open" : ""}${sidebarSize.compact ? " editor-compact" : ""}`}>
     <header className="code-workspace-header">
       <div className="code-workspace-title"><Braces size={17} /><strong>Code workspace</strong>{engagementName && <span title={engagementName}>{engagementName}</span>}</div>
-      <button className="button quiet code-workspace-search" type="button" aria-label="Search editor files and folders" onClick={() => setWorkspaceSearchMode("files")}><Search size={16} /><span>Go to file or search workspace</span><kbd>{preferences.keybindings.quickOpen}</kbd></button>
+      <button className="button quiet code-workspace-search" type="button" aria-label="Search editor files and folders" onClick={() => setWorkspaceSearchMode("files")}><Search size={16} /><span>Go to file or search workspace</span>{shortcutHint(preferences.keybindings.quickOpen) && <kbd>{shortcutHint(preferences.keybindings.quickOpen)}</kbd>}</button>
       <div className="code-workspace-actions">
         {onOpenTerminal && <button className="button quiet" type="button" onClick={onOpenTerminal}><SquareTerminal size={16} /> Terminal</button>}
         <IconAction icon={PanelLeft} label={sidebarVisible ? "Hide file explorer" : "Show file explorer"} aria-pressed={sidebarVisible} onClick={() => { if (changes) showFiles(); else setSidebarVisible((value) => !value); }} />
@@ -1058,8 +1059,8 @@ export function CodeEditorPanel({ active, api, engagementId, editorSessionKey, w
           {editorToolsOpen && <div id={`${id}-tools`} className="code-editor-secondary-actions open" role="group" aria-label="Editor actions"
             onKeyDown={(event) => { if (event.key === "Escape") { setEditorToolsOpen(false); sidebarSize.panelRef.current?.querySelector<HTMLButtonElement>(".code-editor-tools-trigger")?.focus(); } }}
             onClick={(event) => { if (event.target instanceof Element && event.target.closest("button")) setEditorToolsOpen(false); }}>
-            <button className="button quiet" type="button" onClick={() => setFindRequest((request) => request + 1)}><Search size={16} /> Find in file <kbd>{preferences.keybindings.find}</kbd></button>
-            <button className="button quiet" type="button" onClick={() => setGotoLineRequest((request) => request + 1)}><ListChecks size={16} /> Go to line <kbd>{preferences.keybindings.gotoLine}</kbd></button>
+            <button className="button quiet" type="button" onClick={() => setFindRequest((request) => request + 1)}><Search size={16} /> Find in file {shortcutHint(preferences.keybindings.find) && <kbd>{shortcutHint(preferences.keybindings.find)}</kbd>}</button>
+            <button className="button quiet" type="button" onClick={() => setGotoLineRequest((request) => request + 1)}><ListChecks size={16} /> Go to line {shortcutHint(preferences.keybindings.gotoLine) && <kbd>{shortcutHint(preferences.keybindings.gotoLine)}</kbd>}</button>
             <button className="button quiet" type="button" onClick={() => setWorkspaceSearchMode("files")}><Search size={16} /> Quick open</button>
             <button className="button quiet" type="button" onClick={() => setWorkspaceSearchMode("text")}><TextSearch size={16} /> Search workspace contents</button>
             <button className="button quiet" type="button" disabled={buffers.length < 2} onClick={secondaryBuffer ? closeSplit : splitEditor}><Columns2 size={16} /> {secondaryBuffer ? "Unsplit" : "Split"}</button>
@@ -1092,7 +1093,7 @@ export function CodeEditorPanel({ active, api, engagementId, editorSessionKey, w
         <div className={`code-editor-surfaces${secondaryBuffer ? " split" : ""}`}>{primaryBuffer && editorPane(primaryBuffer, "primary")}{secondaryBuffer && editorPane(secondaryBuffer, "secondary")}</div>
         <footer className="code-workspace-status"><span className="code-workspace-branch">{sourceControl.status?.branch && <><GitBranch size={14} /> {sourceControl.status.branch}</>}</span>
           <span className="code-workspace-recovery">{buffers.length} open · {buffers.filter((candidate) => !candidate.existing || candidate.content !== candidate.savedContent).length} unsaved · {persistenceState === "ready" ? "recovery on" : persistenceState}</span>
-          <button type="button" title={`Go to line (${preferences.keybindings.gotoLine})`} onClick={() => setGotoLineRequest((request) => request + 1)}>Ln {cursor.line}, Col {cursor.column}</button>
+          <button type="button" title={["Go to line", shortcutHint(preferences.keybindings.gotoLine)].filter(Boolean).join(" · ")} onClick={() => setGotoLineRequest((request) => request + 1)}>Ln {cursor.line}, Col {cursor.column}</button>
           <button type="button" className="code-workspace-encoding" title="Indentation and encoding" onClick={() => setPreferencesOpen(true)}>UTF-8 · spaces: {preferences.tabSize}</button>
           <button type="button" title="Open editor settings" onClick={() => setPreferencesOpen(true)}>{languageLabelForPath(buffer.filePath)}{buffer.filePath.endsWith(".py") ? ` · ${languageServerState}` : ""}</button>
         </footer>
@@ -1128,7 +1129,7 @@ export function CodeEditorPanel({ active, api, engagementId, editorSessionKey, w
       <footer><button className="button quiet" type="button" onClick={() => void copyPath(unsupportedFile)}>Copy path</button><button className="button secondary" type="button" onClick={() => void downloadUnsupported(unsupportedFile)}><Download size={15} /> Download</button></footer>
     </ModalSurface>}
     {suggestionOpen && <AIWritingDialog api={api} engagementId={engagementId} providers={providers} harnesses={harnesses} purpose="code_suggestion" title="Suggest a code change" description="Generate an operator-reviewed suggestion for the active file. Nothing is saved until you review, apply, and save." sourceLabel={selection ? "Selected code" : buffer?.filePath ?? "Active file"} sourceText={selection?.text || buffer?.content || ""} initialInstruction="Suggest a focused improvement for this code." onClose={() => setSuggestionOpen(false)} onApply={applySuggestion} />}
-    {workspaceSearchMode && <EditorWorkspaceSearch api={api} engagementId={engagementId} initialMode={workspaceSearchMode} initialQuery={initialWorkspaceSearch} recent={prefs.recent} fileShortcut={preferences.keybindings.quickOpen} contentShortcut={preferences.keybindings.workspaceSearch} onClose={() => setWorkspaceSearchMode(undefined)} onOpen={(match) => void openWorkspaceMatch(match)} />}
+    {workspaceSearchMode && <EditorWorkspaceSearch api={api} engagementId={engagementId} initialMode={workspaceSearchMode} initialQuery={initialWorkspaceSearch} recent={prefs.recent} fileShortcut={shortcutHint(preferences.keybindings.quickOpen)} contentShortcut={shortcutHint(preferences.keybindings.workspaceSearch)} onClose={() => setWorkspaceSearchMode(undefined)} onOpen={(match) => void openWorkspaceMatch(match)} />}
     {preferencesOpen && <EditorPreferencesDialog preferences={preferences} onApply={savePreferences} onClose={() => setPreferencesOpen(false)} />}
     {environmentOpen && <EditorEnvironmentDialog api={api} engagementId={engagementId} workspacePath={workspacePath} onOpenTerminal={onOpenTerminal} onClose={() => setEnvironmentOpen(false)} />}
     {tasksOpen && onRun && <EditorTasksDialog api={api} engagementId={engagementId} onClose={() => setTasksOpen(false)} onRun={onRun} />}

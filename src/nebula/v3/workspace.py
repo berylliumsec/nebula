@@ -51,6 +51,11 @@ from .runtime_platform import RuntimePlatform
 from .tool_results import WORKSPACE_SEARCH_EXCLUDES
 
 MAX_PREVIEW_BYTES = 256 * 1024
+# How far into a file a preview looks for the line it was asked for: as far as
+# a search reads.
+MAX_PREVIEW_SEEK_BYTES = 64 * 1024 * 1024
+PREVIEW_LEAD_LINES = 20
+PREVIEW_LEAD_BYTES = 32 * 1024
 MAX_SEARCH_FILE_BYTES = 1024 * 1024
 MAX_SEARCH_SCANNED_FILES = 5_000
 # Larger files (logs, captures, bundles) are read line by line after all others,
@@ -274,6 +279,12 @@ class WorkspacePreview(NebulaModel):
     bytes_returned: int = Field(ge=0)
     truncated: bool
     preview_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    # Where the text starts in the file, and whether that is inside a line.
+    first_line: int = Field(default=1, ge=1)
+    starts_inside_line: bool = False
+    # Where the asked line and column are in ``text``, in UTF-16 units as
+    # browsers count; absent when the file no longer has that line.
+    match_offset: int | None = Field(default=None, ge=0)
 
 
 class WorkspacePromotionRequest(NebulaModel):
@@ -1203,12 +1214,25 @@ class WorkspaceService:
             truncated=len(declared) > 100,
         )
 
-    async def preview(self, engagement_id: str, path: str) -> WorkspacePreview:
+    async def preview(
+        self,
+        engagement_id: str,
+        path: str,
+        *,
+        line: int | None = None,
+        column: int = 1,
+    ) -> WorkspacePreview:
+        """The start of a file, or the part around ``line`` when one is named."""
+
         relative = _relative_parts(path, require_value=True)
         stream, metadata = await self._open_regular(engagement_id, relative)
 
         def read_preview() -> WorkspacePreview:
+            part = _PreviewPart()
             try:
+                if line is not None:
+                    part = _preview_part(stream, line, column)
+                    stream.seek(part.start)
                 payload = stream.read(MAX_PREVIEW_BYTES + 1)
             finally:
                 stream.close()
@@ -1222,7 +1246,10 @@ class WorkspaceService:
             # A bounded preview may end inside a multi-byte character. Decode only
             # complete sequences and report the bytes actually decoded; a partial
             # trailing sequence is invalid only when the file really ends there.
-            decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
+            # Search finds lines in a log with a stray byte, so such a line opens.
+            decoder = codecs.getincrementaldecoder("utf-8")(
+                errors="strict" if line is None else "replace"
+            )
             try:
                 text = decoder.decode(visible, final=len(payload) <= MAX_PREVIEW_BYTES)
             except UnicodeDecodeError as exc:
@@ -1246,6 +1273,18 @@ class WorkspaceService:
                 bytes_returned=len(visible),
                 truncated=metadata.st_size > len(visible),
                 preview_sha256=hashlib.sha256(visible).hexdigest(),
+                first_line=part.first_line,
+                starts_inside_line=part.inside_line,
+                match_offset=(
+                    None
+                    if part.match is None
+                    else len(
+                        visible[: part.match - part.start]
+                        .decode("utf-8", errors="replace")
+                        .encode("utf-16-le")
+                    )
+                    // 2
+                ),
             )
 
         return await finish_cleanup(asyncio.to_thread(read_preview))
@@ -2335,6 +2374,79 @@ class WorkspaceService:
             return os.fdopen(descriptor, "rb"), metadata
 
         return await finish_cleanup(asyncio.to_thread(open_regular))
+
+
+@dataclass(frozen=True)
+class _PreviewPart:
+    """Byte positions of the part of a file a preview shows."""
+
+    start: int = 0
+    first_line: int = 1
+    inside_line: bool = False
+    match: int | None = None
+
+
+def _preview_part(stream: BinaryIO, line: int, column: int) -> _PreviewPart:
+    """The part that shows ``line`` and ``column`` with some lines before them."""
+
+    chunk_bytes = 1024 * 1024
+    line_start = position = 0
+    missing = line - 1
+    while missing:
+        chunk = stream.read(min(chunk_bytes, MAX_PREVIEW_SEEK_BYTES - position))
+        if not chunk:
+            return _PreviewPart()
+        found = chunk.count(b"\n")
+        if found < missing:
+            missing -= found
+            position += len(chunk)
+            continue
+        end = -1
+        for _ in range(missing):
+            end = chunk.index(b"\n", end + 1)
+        line_start = position + end + 1
+        missing = 0
+
+    # ``surrogateescape`` keeps every byte, so characters convert back exactly.
+    stream.seek(line_start)
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="surrogateescape")
+    match = line_start
+    characters = column - 1
+    while characters and match < MAX_PREVIEW_SEEK_BYTES:
+        text = decoder.decode(stream.read(64 * 1024))
+        if not text:
+            break
+        in_line, newline, _rest = text.partition("\n")
+        before = in_line[:characters]
+        match += len(before.encode("utf-8", errors="surrogateescape"))
+        characters -= len(before)
+        if newline:
+            break
+
+    if match - line_start > MAX_PREVIEW_BYTES // 2:
+        start = match - PREVIEW_LEAD_BYTES
+        stream.seek(start)
+        # A character is at most four bytes: begin at the next whole one.
+        head = stream.read(4)
+        start += next(
+            (index for index, byte in enumerate(head) if byte & 0xC0 != 0x80), 0
+        )
+        return _PreviewPart(start, line, True, match)
+
+    lead_start = max(0, line_start - PREVIEW_LEAD_BYTES)
+    stream.seek(lead_start)
+    lead = stream.read(line_start - lead_start)
+    start = line_start
+    first_line = line
+    end = len(lead) - 1
+    while first_line > 1 and line - first_line < PREVIEW_LEAD_LINES:
+        newline_before = lead.rfind(b"\n", 0, end)
+        if newline_before < 0 and lead_start > 0:
+            break
+        start = lead_start + newline_before + 1
+        first_line -= 1
+        end = newline_before
+    return _PreviewPart(start, first_line, False, match)
 
 
 @dataclass(frozen=True)

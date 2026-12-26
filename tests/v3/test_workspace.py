@@ -122,6 +122,44 @@ async def test_workspace_lists_previews_downloads_and_rejects_symlinks(tmp_path)
         assert escaped.json()["code"] == "workspace_path_invalid"
 
 
+@pytest.mark.parametrize("where", ["log", "long-line", "start", "gone"])
+async def test_preview_opens_the_part_of_a_large_file_around_a_line(tmp_path, where):
+    _store, _artifacts, platform, _workspace, engagement, client = await _services(
+        tmp_path
+    )
+    log = platform.workspace_for(engagement.id) / "app.log"
+    rows = [f"{number} λ😀 {'x' * 40}\n" for number in range(1, 30_001)]
+    rows[25_000] = "needle\n"
+    line, column = {"log": (25_001, 1), "start": (3, 1), "gone": (90_000, 1)}.get(
+        where, (2, 700_001)
+    )
+    if where == "long-line":
+        rows = ["first\n", "λ" * 700_000 + "needle" + "y" * 700_000 + "\n"]
+    # A stray byte that is not UTF-8 does not hide a line that search found.
+    log.write_bytes("".join(rows).encode() + b"\xff\n")
+
+    async with client:
+        answer = await client.get(
+            f"/api/v1/engagements/{engagement.id}/workspace/preview",
+            headers=AUTH,
+            params={"path": "app.log", "line": line, "column": column},
+        )
+    assert answer.status_code == 200
+    part = answer.json()
+    assert part["truncated"] is True
+    assert len(part["text"].encode()) <= 256 * 1024
+    if where == "gone":
+        assert (part["first_line"], part["match_offset"]) == (1, None)
+        return
+    units = part["text"].encode("utf-16-le")
+    shown = units[part["match_offset"] * 2 :].decode("utf-16-le")
+    assert shown.startswith("3 λ" if where == "start" else "needle")
+    assert part["starts_inside_line"] is (where == "long-line")
+    assert part["first_line"] == {"log": 24_981, "long-line": 2, "start": 1}[where]
+    if where != "long-line":
+        assert part["text"].startswith(f"{part['first_line']} λ")
+
+
 async def test_workspace_discovers_manifest_and_test_tasks_without_following_links(
     tmp_path,
 ):

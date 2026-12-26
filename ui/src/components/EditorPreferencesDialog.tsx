@@ -3,6 +3,7 @@ import { RotateCcw, X } from "lucide-react";
 import { DEFAULT_EDITOR_PREFERENCES, shortcutFromKeyboardEvent, type AutoSaveMode, type EditorAction, type EditorPreferences } from "../state/editorPreferences";
 import { InlineValidationNotice } from "./InlineValidationNotice";
 import { ModalSurface } from "./DialogSystem";
+import { shortcutLabel } from "./shortcutLabel";
 
 interface EditorPreferencesDialogProps {
   preferences: EditorPreferences;
@@ -75,7 +76,7 @@ export function EditorPreferencesDialog({ preferences, onApply, onClose }: Edito
       {toggles.map(([key, label, note]) => <label className="editor-toggle-setting" key={key}><input type="checkbox" checked={draft[key]} onChange={(event) => setDraft({ ...draft, [key]: event.target.checked })} /><span><strong>{label}</strong><small>{note}</small></span></label>)}
     </div>
     <p className="editor-preference-note">Auto save only writes files that already exist in the workspace, and never while a newer version is waiting for your decision.</p>
-    <section className="editor-keybindings" aria-labelledby="editor-keybindings-title"><header><div><h3 id="editor-keybindings-title">Keyboard shortcuts</h3><p>Focus a field and press the complete shortcut.</p></div><button className="button quiet" type="button" onClick={() => setDraft(DEFAULT_EDITOR_PREFERENCES)}><RotateCcw size={13} /> Restore defaults</button></header>{actions.map(([action, label]) => <label key={action}><span>{label}</span><input aria-label={`${label} shortcut`} className={duplicates.has(draft.keybindings[action]) ? "invalid" : undefined} value={draft.keybindings[action]} readOnly onKeyDown={(event) => capture(action, event)} /></label>)}</section>
+    <section className="editor-keybindings" aria-labelledby="editor-keybindings-title"><header><div><h3 id="editor-keybindings-title">Keyboard shortcuts</h3><p>Focus a field and press the complete shortcut.</p></div><button className="button quiet" type="button" onClick={() => setDraft(DEFAULT_EDITOR_PREFERENCES)}><RotateCcw size={13} /> Restore defaults</button></header>{actions.map(([action, label]) => <label key={action}><span>{label}</span><input aria-label={`${label} shortcut`} className={duplicates.has(draft.keybindings[action]) ? "invalid" : undefined} value={shortcutLabel(draft.keybindings[action])} readOnly onKeyDown={(event) => capture(action, event)} /></label>)}</section>
     {duplicates.size > 0 && <InlineValidationNotice message="Each editor action needs a distinct shortcut." />}
     {saveError && <InlineValidationNotice message={saveError} />}
     <footer><button className="button quiet" type="button" onClick={onClose}>Cancel</button><button className="button primary" type="button" disabled={duplicates.size > 0} onClick={() => { try { onApply(draft); onClose(); } catch { /* diagnostic-expected: the preference writer already records the storage failure. */ setSaveError("This browser rejected device-local settings. Free browser storage or change its privacy policy, then retry."); } }}>Apply settings</button></footer>
