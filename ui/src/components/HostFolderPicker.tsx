@@ -44,6 +44,11 @@ export function HostFolderPicker({ api, value, onSelect, purpose = "workspace" }
 
   useEffect(() => () => window.clearTimeout(filterTimerRef.current), []);
 
+  // A failed read offers its retry button, but never takes focus from someone typing.
+  const focusRetry = (button: { current: HTMLButtonElement | null }) => requestAnimationFrame(() => {
+    if (!(document.activeElement instanceof HTMLInputElement)) button.current?.focus();
+  });
+
   const load = async (path?: string, moveFocus = false, filter = "") => {
     if (!api) return;
     const sequence = ++loadSequenceRef.current;
@@ -74,7 +79,7 @@ export function HostFolderPicker({ api, value, onSelect, purpose = "workspace" }
       if (sequence !== loadSequenceRef.current) return;
       logCaughtDiagnostic("interface.host_folder.list_failed", "A host workspace folder could not be listed.", caught, "host-folder-picker");
       setError(caught instanceof Error ? caught.message : "Folder could not be listed.");
-      requestAnimationFrame(() => retryButtonRef.current?.focus());
+      focusRetry(retryButtonRef);
     } finally {
       if (sequence === loadSequenceRef.current) setLoading(false);
     }
@@ -105,7 +110,7 @@ export function HostFolderPicker({ api, value, onSelect, purpose = "workspace" }
       if (sequence !== loadSequenceRef.current) return;
       logCaughtDiagnostic("interface.host_folder.page_failed", "More host workspace folders could not be listed.", caught, "host-folder-picker");
       setLoadMoreError(caught instanceof Error ? caught.message : "More folders could not be listed.");
-      requestAnimationFrame(() => retryLoadMoreButtonRef.current?.focus());
+      focusRetry(retryLoadMoreButtonRef);
     } finally {
       if (sequence === loadSequenceRef.current) setLoadingMore(false);
     }

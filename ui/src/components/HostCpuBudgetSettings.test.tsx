@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import {beforeEach, describe, expect, it, vi} from "vitest";
 import type {ApiClient} from "../api/client";
 import {HOST_CPU_BUDGET_CHANGED, type HostCpuBudget} from "../api/hostCpuBudget";
+import {logCaughtDiagnostic} from "../diagnostics/logger";
 import {HostCpuBudgetSettings} from "./HostCpuBudgetSettings";
 
 vi.mock("../diagnostics/logger", () => ({logCaughtDiagnostic: vi.fn()}));
@@ -280,5 +281,20 @@ describe("per-host CPU budget", () => {
     complete({apply_state: "applied", executor_state: "running", worker_count: 2, applied_cpu_limit: 2, detail: "Running 2 PDF workers on 2 CPUs."});
     await screen.findByText("Running 2 PDF workers on 2 CPUs.", {}, {timeout: 4000});
     expect(screen.queryByText(/Could not check background workers/)).not.toBeInTheDocument();
+  });
+
+  it("records one diagnostic for an outage of the worker check, however long it lasts", async () => {
+    const {api, request} = managedClient({...disabled, enabled: true, executor_state: "running", apply_state: "applied", applied_cpu_limit: 2, detail: "Running 2 PDF workers on 2 CPUs."});
+    render(<HostCpuBudgetSettings api={api} />); await screen.findByText("Running 2 PDF workers on 2 CPUs.");
+    const records = () => vi.mocked(logCaughtDiagnostic).mock.calls.filter(([code]) => code === "interface.host_cpu.poll_failed").length;
+    const before = records(); const reads = request.mock.calls.length;
+    const answer = request.getMockImplementation()!;
+    request.mockRejectedValue(new Error("Synthetic connection lost"));
+    await waitFor(() => expect(request.mock.calls.length).toBeGreaterThanOrEqual(reads + 3), {timeout: 6000});
+    expect(records() - before).toBe(1);
+    request.mockImplementation(answer);
+    await waitFor(() => expect(screen.queryByText(/Could not check background workers/)).not.toBeInTheDocument(), {timeout: 4000});
+    request.mockRejectedValue(new Error("Synthetic connection lost"));
+    await waitFor(() => expect(records() - before).toBe(2), {timeout: 4000});
   });
 });

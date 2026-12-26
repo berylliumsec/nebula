@@ -181,4 +181,24 @@ describe("HostFolderPicker", () => {
     await user.click(screen.getByRole("button", { name: "Close folder browser" }));
     expect(screen.getByRole("button", { name: "Browse folders" })).toBeEnabled();
   });
+
+  it("leaves focus in the filter when its read fails, and on the retry button when nobody is typing", async () => {
+    const list = vi.fn((path?: string, _offset?: number, filter?: string) => filter || path === "/srv/nebula"
+      ? Promise.reject(new Error("Folder is busy")) : Promise.resolve(folders(["nebula"])));
+    const user = userEvent.setup();
+    render(<DialogProvider><HostFolderPicker api={{ listHostWorkspaceFolders: list } as unknown as ApiClient} onSelect={vi.fn()} /></DialogProvider>);
+    await user.click(screen.getByRole("button", { name: "Browse folders" }));
+    await screen.findByRole("button", { name: "nebula" });
+    const filter = screen.getByRole("searchbox", { name: "Filter folders" });
+    await user.type(filter, "ne");
+    await screen.findByText(/Folder is busy/);
+    await act(async () => { await new Promise((resolve) => requestAnimationFrame(resolve)); });
+    await user.keyboard("b");
+    expect(filter).toHaveValue("neb");
+    expect(filter).toHaveFocus();
+
+    await user.clear(filter);
+    await user.click(await screen.findByRole("button", { name: "nebula" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Try again" })).toHaveFocus());
+  });
 });

@@ -93,6 +93,7 @@ export function HostCpuBudgetSettings({api, previewMode = false}: {api?: ApiClie
     const controller = new AbortController();
     const current = generation.current;
     let timer: ReturnType<typeof setTimeout>;
+    let failing = false;
     const poll = async () => {
       try {
         const value = await getHostCpuBudget(api, controller.signal);
@@ -101,6 +102,7 @@ export function HostCpuBudgetSettings({api, previewMode = false}: {api?: ApiClie
           setConflict(true); setError("The host CPU budget changed elsewhere. Reload before saving your draft.");
           return;
         }
+        failing = false;
         setError(shown => shown === WORKERS_UNKNOWN ? undefined : shown);
         setSaved(value);
         if (value.apply_state === "pending" || (managed && value.enabled)) {
@@ -108,7 +110,9 @@ export function HostCpuBudgetSettings({api, previewMode = false}: {api?: ApiClie
         }
       } catch (caught) {
         if (controller.signal.aborted || current !== generation.current) return;
-        void logCaughtDiagnostic("interface.host_cpu.poll_failed", "Background worker status could not be refreshed.", caught, "settings");
+        // One record for each outage, not one for each check during it.
+        if (!failing) void logCaughtDiagnostic("interface.host_cpu.poll_failed", "Background worker status could not be refreshed.", caught, "settings");
+        failing = true;
         setError(shown => shown ?? WORKERS_UNKNOWN);
         timer = setTimeout(() => void poll(), 1500);
       }
