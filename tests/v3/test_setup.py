@@ -152,6 +152,23 @@ async def test_fresh_database_creates_scratch_once_and_never_recreates_after_del
     assert (await store.count(Engagement)) == 0
 
 
+async def test_runner_found_during_startup_does_not_suppress_scratch(tmp_path):
+    store = NebulaStore(tmp_path / "fresh.db")
+    await store.create(
+        RunnerProfile(
+            id="local",
+            name="Local Docker",
+            runtime="docker",
+            executable="/usr/bin/docker",
+            platform="linux/amd64",
+            isolation="docker_desktop_vm",
+        )
+    )
+
+    assert (await bootstrap_scratch_project(store)) == "scratch-project"
+    assert (await store.count(Engagement)) == 1
+
+
 async def test_new_project_starts_with_durable_host_policy(tmp_path):
     store = NebulaStore(tmp_path / "projects.db")
     created = await create_engagement_with_default_scope(

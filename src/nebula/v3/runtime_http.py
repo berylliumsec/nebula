@@ -30,6 +30,7 @@ from .database import transient_database_error
 from .deployment_protocol import IPC_PROTOCOL
 from .diagnostics import record_caught_exception, record_diagnostic
 from .runtime_ipc import (
+    IDLE_CONNECTION_SECONDS,
     RuntimeIpcError,
     project_runtime_unavailable_body,
     project_runtime_unavailable_headers,
@@ -578,6 +579,7 @@ class RuntimeHttpProxy:
                         limits=httpx.Limits(
                             max_connections=limit,
                             max_keepalive_connections=min(limit, 16),
+                            keepalive_expiry=IDLE_CONNECTION_SECONDS,
                         ),
                     )
                 )

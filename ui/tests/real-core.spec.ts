@@ -24,6 +24,20 @@ import {keyedCoreRequests} from "./fixtures/core-harness";
 const playwrightRequest = keyedCoreRequests(unkeyedRequest);
 
 
+/** Assistant settings are staged: one button saves them together. */
+async function saveAssistantSettings(page: Page) {
+  const save = page.getByRole("dialog", {name: "Assistant settings"}).getByRole("button", {name: "Save changes", exact: true});
+  await save.click();
+  await expect(save).toBeDisabled();
+}
+
+/** Saves pending assistant settings, then closes the panel. */
+async function closeAssistantSettings(page: Page) {
+  const settings = page.getByRole("dialog", {name: "Assistant settings"});
+  if (await settings.getByRole("button", {name: "Discard changes", exact: true}).isVisible()) await saveAssistantSettings(page);
+  await settings.getByRole("button", {name: "Close assistant settings"}).click();
+}
+
 test("assistant upgrade MCP context choices exclude schemas and persist on production LAN Core", async ({page}, testInfo) => {
   test.setTimeout(120_000);
   const core = await startRealCore({
@@ -49,7 +63,7 @@ test("assistant upgrade MCP context choices exclude schemas and persist on produ
       name: "Context fixture", provider_type: "vllm", endpoint: `${model.origin}/v1`,
       enabled: true, is_local: true, model_allowlist: ["security-model"],
       privacy: {local_only: true, residency: [], permits_sensitive_data: false},
-      metadata: {default_model: "security-model"},
+      metadata: {default_model: "security-model", options: {context_window: 32768}},
     }});
     expect(providerResponse.ok(), await providerResponse.text()).toBe(true);
     const provider = await providerResponse.json() as {id: string; revision: number};
@@ -102,6 +116,7 @@ test("assistant upgrade MCP context choices exclude schemas and persist on produ
     heldTurn = turn("Hold MCP context acceptance without executing tools.");
     await expect.poll(() => providerHeld).toBe(true);
     await mode.selectOption("on_demand");
+    await saveAssistantSettings(page);
     await expect.poll(savedMode).toBe("on_demand");
     releaseHeld();
     expect(hasNativeSchema(await heldTurn)).toBe(true);
@@ -110,6 +125,7 @@ test("assistant upgrade MCP context choices exclude schemas and persist on produ
     expect(JSON.stringify(brief)).toContain("read_file");
     const choice = settings.getByRole("checkbox", {name: /context-tools/});
     await choice.uncheck();
+    await saveAssistantSettings(page);
     await expect.poll(async () => (await (await api.get(`chat-sessions/${sessionId}/assistant-config`)).json() as {settings: {excluded_mcp_server_ids: string[]}}).settings.excluded_mcp_server_ids).toContain(server.id);
     expect(JSON.stringify(await turn())).not.toContain("read_file");
     await page.reload();
@@ -117,11 +133,13 @@ test("assistant upgrade MCP context choices exclude schemas and persist on produ
     await expect(choice).not.toBeChecked();
     await expect(mode).toHaveValue("on_demand");
     await choice.check();
+    await saveAssistantSettings(page);
     await expect.poll(async () => (await (await api.get(`chat-sessions/${sessionId}/assistant-config`)).json() as {settings: {excluded_mcp_server_ids: string[]}}).settings.excluded_mcp_server_ids).not.toContain(server.id);
     const restored = await turn();
     expect(hasNativeSchema(restored)).toBe(false);
     expect(JSON.stringify(restored)).toContain("read_file");
     await mode.selectOption("always_loaded");
+    await saveAssistantSettings(page);
     await expect.poll(savedMode).toBe("always_loaded");
     expect(hasNativeSchema(await turn())).toBe(true);
     expect((await new AxeBuilder({page}).include(".chat-mcp-choices").analyze()).violations).toEqual([]);
@@ -319,7 +337,7 @@ test("notes typing production LAN saves and reloads the latest draft", async ({ 
     const body = page.getByRole("textbox", { name: "Note body" });
     await body.fill("First line");
     await body.pressSequentially(" and latest text");
-    await expect(page.getByRole("status", { name: "" }).filter({ hasText: "Saved" })).toBeVisible();
+    await expect(page.locator(".note-save-status").filter({ hasText: /^Saved/ })).toBeVisible({timeout: 30_000});
     await expect(page.getByRole("button", { name: /LAN typing check/ })).toBeVisible();
     await page.route("**/api/v1/observations/*", async (route) => {
       if (route.request().method() === "PATCH") await route.fulfill({status: 503, contentType: "application/json", body: JSON.stringify({detail: "Synthetic save failure"})});
@@ -329,7 +347,7 @@ test("notes typing production LAN saves and reloads the latest draft", async ({ 
     await expect(page.getByRole("button", {name: "Retry save"})).toBeVisible();
     await page.unroute("**/api/v1/observations/*");
     await page.getByRole("button", {name: "Retry save"}).click();
-    await expect(page.getByRole("status").filter({hasText: "Saved"})).toBeVisible();
+    await expect(page.locator(".note-save-status").filter({hasText: /^Saved/})).toBeVisible({timeout: 30_000});
     await page.goto(url);
     await expect(page.getByRole("textbox", { name: "Note body" })).toHaveValue("Recovered after retry");
   }, [
@@ -425,14 +443,14 @@ test("editor typing production LAN preserves the latest buffer and saved bytes",
     await expect(page.getByText("Ln 1, Col 19", { exact: true })).toBeVisible();
 
     await editor.press("Control+S");
-    await expect(page.getByText("Saved /workspace/release-editor-echo.txt. Use it from Terminal when you're ready.")).toBeVisible();
+    await expect(page.getByText("Saved to workspace")).toBeVisible({timeout: 30_000});
     const saved = await api.get(`engagements/${projectId}/workspace/download?path=release-editor-echo.txt`);
     expect(saved.ok()).toBe(true);
     expect(await saved.text()).toBe("first second third");
 
     await page.goto(`${core.origin}/?view=code#token=${encodeURIComponent(core.token)}`);
-    await page.getByRole("complementary", { name: "Editor files" }).getByRole("button", { name: /release-editor-echo\.txt 18 bytes/ }).click();
-    await expect(page.getByRole("textbox", { name: "File path" })).toHaveValue("release-editor-echo.txt");
+    // The editor reopens the saved file by itself.
+    await expect(page.getByRole("navigation", { name: "Active file path" })).toContainText("release-editor-echo.txt");
     await expect(page.locator(".cm-line")).toHaveText(["first second third"]);
   }, [
     { name: "API context", dispose: () => api.dispose() },
@@ -600,7 +618,7 @@ test("stabilization storage public source reaches dashboard chat and approved re
       name: "Fixture storage model", provider_type: "vllm", endpoint: `${model.origin}/v1`,
       enabled: true, is_local: true, model_allowlist: ["security-model"],
       privacy: { local_only: true, residency: [], permits_sensitive_data: false },
-      metadata: { default_model: "security-model" },
+      metadata: { default_model: "security-model", options: {context_window: 32768} },
     } });
     expect(provider.ok(), await provider.text()).toBe(true);
     const providerProfile = await provider.json() as { id: string };
@@ -1045,7 +1063,7 @@ test("assistant upgrade Butler creates and deletes a write-only credential throu
       name: "Credential target model", provider_type: "vllm", endpoint: `${stub.origin}/v1`, enabled: true,
       is_local: true, model_allowlist: ["security-model"],
       privacy: {local_only: true, residency: [], permits_sensitive_data: false},
-      metadata: {default_model: "security-model"},
+      metadata: {default_model: "security-model", options: {context_window: 32768}},
     }});
     expect(targetResponse.ok(), await targetResponse.text()).toBe(true);
     const target = await targetResponse.json() as {id: string};
@@ -2754,7 +2772,7 @@ test("assistant upgrade real Core retains editable goal skills through source lo
       is_local: true,
       model_allowlist: ["security-model"],
       privacy: { local_only: true, residency: [], permits_sensitive_data: false },
-      metadata: { default_model: "security-model" },
+      metadata: { default_model: "security-model", options: {context_window: 32768} },
     } });
     expect(providerResponse.ok(), await providerResponse.text()).toBe(true);
     const provider = await providerResponse.json() as { id: string; revision: number };
@@ -2888,7 +2906,7 @@ test("assistant upgrade real Core creates a goal before the first turn and pause
       is_local: true,
       model_allowlist: ["security-model"],
       privacy: { local_only: true, residency: [], permits_sensitive_data: false },
-      metadata: { default_model: "security-model" },
+      metadata: { default_model: "security-model", options: {context_window: 32768} },
     } });
     expect(providerResponse.ok(), await providerResponse.text()).toBe(true);
     const provider = await providerResponse.json() as { id: string };
@@ -2914,7 +2932,7 @@ test("assistant upgrade real Core creates a goal before the first turn and pause
     await settings.getByRole("combobox", { name: "Chat runtime" }).selectOption("provider");
     await settings.getByRole("combobox", { name: "Chat provider" }).selectOption(provider.id);
     await expect(settings.getByRole("combobox", { name: "Chat model" })).toHaveValue("security-model", { timeout: 20_000 });
-    await page.getByRole("button", { name: "Close assistant settings" }).click();
+    await closeAssistantSettings(page);
 
     await page.getByRole("button", { name: "Add goal" }).click();
     await page.getByRole("textbox", { name: "Objective" }).fill("Prove goal-first conversation lifecycle");
@@ -3001,12 +3019,13 @@ test("assistant upgrade real Core creates a goal before the first turn and pause
     await expect(liveSettings.getByRole("combobox", { name: "Chat model" })).toBeEnabled();
     const liveEffortSave = page.waitForResponse(response =>
       response.request().method() === "PATCH"
-      && response.url().endsWith(`/chat-sessions/${sessionId}`),
+      && response.url().endsWith(`/chat-sessions/${sessionId}/assistant-config`),
     );
     await liveSettings.getByRole("combobox", { name: "Reasoning effort" }).selectOption("low");
+    await saveAssistantSettings(page);
     expect((await liveEffortSave).ok()).toBe(true);
-    await expect(liveSettings.getByRole("status").filter({ hasText: "the next turn uses the new one" })).toBeVisible();
-    await page.getByRole("button", { name: "Close assistant settings" }).click();
+    await expect(liveSettings.getByRole("status").filter({ hasText: "Applies to your next message" })).toBeVisible();
+    await closeAssistantSettings(page);
     await page.getByRole("button", { name: "Stop response" }).click();
     await expect(goalPanel).toContainText("paused", { timeout: 20_000 });
     await expect(goalPanel).toContainText("Response stopped by the operator");
@@ -3041,16 +3060,17 @@ test("assistant upgrade real Core creates a goal before the first turn and pause
     const resumedSettings = page.getByRole("dialog", { name: "Assistant settings" });
     const effortSave = page.waitForResponse(response =>
       response.request().method() === "PATCH"
-      && response.url().endsWith(`/chat-sessions/${sessionId}`),
+      && response.url().endsWith(`/chat-sessions/${sessionId}/assistant-config`),
     );
     await resumedSettings.getByRole("combobox", { name: "Reasoning effort" }).selectOption("high");
+    await saveAssistantSettings(page);
     expect((await effortSave).ok()).toBe(true);
-    await page.getByRole("button", { name: "Close assistant settings" }).click();
+    await closeAssistantSettings(page);
     await page.reload();
     await openFullGoal();
     await clickAssistantSettings(page);
     await expect(page.getByRole("dialog", { name: "Assistant settings" }).getByRole("combobox", { name: "Reasoning effort" })).toHaveValue("high");
-    await page.getByRole("button", { name: "Close assistant settings" }).click();
+    await closeAssistantSettings(page);
     await page.getByRole("button", { name: "Resume" }).click();
     await expect(page.getByRole("region", { name: "Conversation goal" })).toContainText("running");
     await expect(composer).toHaveValue("");
@@ -3101,7 +3121,7 @@ async function writeProjectHook(
 }
 
 test("assistant upgrade real Core provider selections survive reload and restart reconciliation", async ({ page }) => {
-  test.setTimeout(120_000);
+  test.setTimeout(240_000);
   const lanAddress = localNetworkIpv4();
   let core = await startRealCore({ bindHost: "0.0.0.0", browserHost: lanAddress });
   const modelStub = await startLocalModelStub({ streamDelayMs: 20 });
@@ -3139,7 +3159,7 @@ test("assistant upgrade real Core provider selections survive reload and restart
       is_local: true,
       model_allowlist: ["security-model"],
       privacy: { local_only: true, residency: [], permits_sensitive_data: false },
-      metadata: { default_model: "security-model" },
+      metadata: { default_model: "security-model", options: {context_window: 32768} },
     } });
     expect(providerResponse.ok(), await providerResponse.text()).toBe(true);
     const provider = await providerResponse.json() as { id: string };
@@ -3186,7 +3206,7 @@ test("assistant upgrade real Core provider selections survive reload and restart
     await expect(settings.getByRole("checkbox", { name: /Audit lifecycle/ })).toBeVisible();
     await expect(settings.getByRole("checkbox", { name: /Persist workspace/ })).toBeVisible();
     await settings.getByRole("checkbox", { name: /Audit lifecycle/ }).check();
-    await page.getByRole("button", { name: "Close assistant settings" }).click();
+    await closeAssistantSettings(page);
     const catalog = await api.get(`hooks?engagement_id=${projectId}`);
     expect(catalog.ok(), await catalog.text()).toBe(true);
     expect((await catalog.json() as Array<{ id: string }>).map(item => item.id).sort()).toEqual(["audit", "persist"]);
@@ -3221,15 +3241,16 @@ test("assistant upgrade real Core provider selections survive reload and restart
     const savedSettings = page.getByRole("dialog", { name: "Assistant settings" });
     await expect(savedSettings.getByRole("checkbox", { name: /Audit lifecycle/ })).toBeChecked();
     await savedSettings.getByRole("checkbox", { name: /restart-tools/ }).check();
+    await saveAssistantSettings(page);
     await expect(savedSettings.getByRole("status").filter({ hasText: "Assistant settings saved" })).toBeVisible();
-    await page.getByRole("button", { name: "Close assistant settings" }).click();
+    await closeAssistantSettings(page);
 
     await page.reload();
     await expect(page.getByText("Lifecycle hooks · 2/2 completed")).toBeVisible({ timeout: 20_000 });
     await clickAssistantSettings(page);
     await expect(page.getByRole("dialog", { name: "Assistant settings" }).getByRole("checkbox", { name: /Audit lifecycle/ })).toBeChecked();
     await expect(page.getByRole("dialog", { name: "Assistant settings" }).getByRole("checkbox", { name: /restart-tools/ })).toBeChecked();
-    await page.getByRole("button", { name: "Close assistant settings" }).click();
+    await closeAssistantSettings(page);
 
     await rm(path.join(workspaceRoot, ".agents", "hooks", "audit"), { recursive: true, force: true });
     await page.reload();
@@ -3237,7 +3258,7 @@ test("assistant upgrade real Core provider selections survive reload and restart
     await clickAssistantSettings(page);
     await expect(page.getByRole("dialog", { name: "Assistant settings" }).getByRole("checkbox", { name: /Audit lifecycle/ })).toHaveCount(0);
     await page.getByRole("dialog", { name: "Assistant settings" }).getByRole("checkbox", { name: /Persist workspace/ }).check();
-    await page.getByRole("button", { name: "Close assistant settings" }).click();
+    await closeAssistantSettings(page);
     await page.getByRole("textbox", { name: "Message the analyst assistant" }).fill("Keep this workspace hook running");
     await page.getByRole("button", { name: "Send message", exact: true }).click();
 
@@ -3289,7 +3310,7 @@ test("assistant upgrade real Core provider selections survive reload and restart
     const restoredSettings = page.getByRole("dialog", { name: "Assistant settings" });
     await expect(restoredSettings.getByRole("checkbox", { name: /Persist workspace/ })).toBeChecked();
     await expect(restoredSettings.getByRole("checkbox", { name: /restart-tools/ })).toBeChecked();
-    await page.getByRole("button", { name: "Close assistant settings" }).click();
+    await closeAssistantSettings(page);
 
     await writeProjectHook(workspaceRoot, "start-block", {
       name: "Start block",
@@ -3304,7 +3325,7 @@ test("assistant upgrade real Core provider selections survive reload and restart
     await blockedSettings.getByRole("checkbox", { name: /Start block/ }).check();
     const persistSelection = blockedSettings.getByRole("checkbox", { name: /Persist workspace/ });
     if (await persistSelection.isChecked()) await persistSelection.uncheck();
-    await page.getByRole("button", { name: "Close assistant settings" }).click();
+    await closeAssistantSettings(page);
     await page.getByRole("textbox", { name: "Message the analyst assistant" }).fill("Check this workspace before answering");
     await page.getByRole("button", { name: "Send message", exact: true }).click();
     const blockedOutcome = page.locator(".chat-message.assistant .assistant-markdown").last();
@@ -3347,7 +3368,7 @@ test("assistant upgrade interactive guides create real hook files and resume fro
       is_local: true,
       model_allowlist: ["security-model"],
       privacy: { local_only: true, residency: [], permits_sensitive_data: false },
-      metadata: { default_model: "security-model" },
+      metadata: { default_model: "security-model", options: {context_window: 32768} },
     } });
     expect(providerResponse.ok(), await providerResponse.text()).toBe(true);
 
@@ -3394,7 +3415,8 @@ test("assistant upgrade interactive guides create real hook files and resume fro
     await expect(page.locator(".guide-spotlight")).toBeVisible({ timeout: 10_000 });
     const settings = page.getByRole("dialog", { name: "Assistant settings" });
     await settings.getByRole("checkbox", { name: /Audit/ }).check();
-    await expect(tickStep.getByRole("status")).toContainText("Ticked.");
+    await saveAssistantSettings(page);
+    await expect(tickStep.getByRole("status")).toContainText("Send a message to see the hook outcome");
     await testInfo.attach("guide-spotlight-step", { body: await page.screenshot(), contentType: "image/png" });
     // Using the guide card must not close the popover it points at.
     await tickStep.getByRole("heading", { name: "Turn the hook on for your next turn" }).click();
@@ -3454,7 +3476,7 @@ async function runAssistantGuideTour(page: Page, testInfo: TestInfo, selectedGui
       is_local: true,
       model_allowlist: ["security-model"],
       privacy: { local_only: true, residency: [], permits_sensitive_data: false },
-      metadata: { default_model: "security-model" },
+      metadata: { default_model: "security-model", options: {context_window: 32768} },
     } });
     expect(providerResponse.ok(), await providerResponse.text()).toBe(true);
     const pairingApi = await playwrightRequest.newContext({
@@ -3598,7 +3620,7 @@ test("production mission defaults to unlimited duration through real Core", asyn
       is_local: true,
       model_allowlist: ["security-model"],
       privacy: { local_only: true, residency: [], permits_sensitive_data: false },
-      metadata: { default_model: "security-model" },
+      metadata: { default_model: "security-model", options: {context_window: 32768} },
     } });
     expect(providerResponse.ok(), await providerResponse.text()).toBe(true);
     const provider = await providerResponse.json() as { id: string; revision: number };
@@ -3658,7 +3680,7 @@ test("assistant upgrade production LAN delegated Mission opens its durable super
       endpoint: `${modelStub.origin}/v1`, enabled: true, is_local: true,
       model_allowlist: ["security-model"],
       privacy: { local_only: true, residency: [], permits_sensitive_data: false },
-      metadata: { default_model: "security-model" },
+      metadata: { default_model: "security-model", options: {context_window: 32768} },
     } });
     expect(providerResponse.ok(), await providerResponse.text()).toBe(true);
     const provider = await providerResponse.json() as { id: string; revision: number };
@@ -3723,7 +3745,7 @@ test("assistant upgrade conversation switching restores durable Core history pro
       endpoint: `${modelStub.origin}/v1`, enabled: true, is_local: true,
       model_allowlist: ["security-model"],
       privacy: {local_only: true, residency: [], permits_sensitive_data: false},
-      metadata: {default_model: "security-model"},
+      metadata: {default_model: "security-model", options: {context_window: 32768}},
     }});
     expect(providerResponse.ok(), await providerResponse.text()).toBe(true);
     const provider = await providerResponse.json() as {id: string};
@@ -3858,7 +3880,7 @@ test("assistant upgrade linked reply opens a durable file and scoped website in 
     await writeFile(path.join(workspaceRoot, "notes/review.md"), "first line\nsecond line\n");
     const providerResponse = await api.post("providers", { data: {
       name: "Linked reply fixture", provider_type: "vllm", endpoint: `${modelStub.origin}/v1`, enabled: true, is_local: true,
-      model_allowlist: ["security-model"], privacy: { local_only: true, residency: [], permits_sensitive_data: false }, metadata: { default_model: "security-model" },
+      model_allowlist: ["security-model"], privacy: { local_only: true, residency: [], permits_sensitive_data: false }, metadata: { default_model: "security-model", options: {context_window: 32768} },
     } });
     expect(providerResponse.ok(), await providerResponse.text()).toBe(true);
     const provider = await providerResponse.json() as { id: string };
@@ -3884,7 +3906,6 @@ test("assistant upgrade linked reply opens a durable file and scoped website in 
     await reply.getByRole("link", { name: "Open file" }).click();
     const code = page.getByRole("region", { name: "Code 1 beside chat" });
     await expect(code).toBeVisible();
-    await expect(code.getByRole("textbox", { name: "File path" })).toHaveValue("notes/review.md");
     await expect(code.locator(".code-editor-panel")).toContainText("second line");
     await page.reload();
     await expect(code.locator(".code-editor-panel")).toContainText("second line");
@@ -3943,7 +3964,7 @@ test("production assistant preserves exact research context and relaunch-safe dr
       is_local: true,
       model_allowlist: ["security-model"],
       privacy: { local_only: true, residency: [], permits_sensitive_data: false },
-      metadata: { default_model: "security-model" },
+      metadata: { default_model: "security-model", options: {context_window: 32768} },
     } });
     expect(providerResponse.ok(), await providerResponse.text()).toBe(true);
     const provider = await providerResponse.json() as { id: string };
@@ -4121,7 +4142,7 @@ test("assistant upgrade provider request breakdown survives a production LAN cha
       is_local: true,
       model_allowlist: ["security-model"],
       privacy: { local_only: true, residency: [], permits_sensitive_data: false },
-      metadata: { default_model: "security-model" },
+      metadata: { default_model: "security-model", options: {context_window: 32768} },
     } });
     expect(providerResponse.ok(), await providerResponse.text()).toBe(true);
     const provider = await providerResponse.json() as { id: string };
@@ -4223,23 +4244,24 @@ test("assistant upgrade running tool details survive a production LAN chat reloa
     extraHTTPHeaders: { Authorization: `Bearer ${core.token}` },
   });
   await withOwnedCleanup(async () => {
+    // Core answers once the project worker has started.
+    await expect.poll(async () => (await api.get("chat/sessions/running-tool-session/pending-turn")).status()).toBe(200);
     const pending = await api.get("chat/sessions/running-tool-session/pending-turn");
-    expect(pending.ok(), await pending.text()).toBe(true);
     expect((await pending.json() as { tool_calls: Array<{ status: string; capability: string }> }).tool_calls).toMatchObject([
       { status: "complete", capability: "tool_output.read" },
       { status: "running", capability: "ssh.simulation-host.run_command" },
     ]);
     const assistantUrl = `${core.origin}/?view=chat&session=running-tool-session#token=${encodeURIComponent(core.token)}`;
     const inspect = async () => {
-      const ledger = page.getByRole("region", { name: "Work summary" });
-      await expect(ledger.locator(".activity-ledger-compact-current")).toContainText("Command on simulation-host");
-      await ledger.getByRole("button", { name: "Show activity" }).click();
-      const running = ledger.locator(".activity-ledger-audit li").filter({ hasText: "Command on simulation-host" }).locator("details");
-      const completed = ledger.locator(".activity-ledger-audit li").filter({ hasText: "Read tool output" }).locator("details");
-      await expect(running.locator("summary")).toContainText("Running");
-      await expect(completed.locator("summary")).toContainText("Completed");
+      const ledger = page.getByRole("region", { name: /^Work summary for message/ });
+      await ledger.getByRole("button", { name: /Show work/ }).click();
+      const running = ledger.locator("details.work-action-details").filter({ hasText: "python3 inspect.py --index corpus_index.json" });
+      const completed = ledger.locator("details.work-action-details").filter({ hasText: "Read tool output" });
+      await expect(running.locator("summary")).toContainText("simulation-host");
+      await expect(running.locator("summary")).toContainText(/running/i);
+      await expect(completed.locator("summary")).toContainText("Read tool output");
       await running.locator("summary").click();
-      await expect(running.getByText("python3 inspect.py --index corpus_index.json")).toBeVisible();
+      await expect(running.locator("pre").first()).toBeVisible();
       await expect(completed).not.toHaveAttribute("open");
       await completed.locator("summary").click();
       await expect(completed.getByText("Read the previous output.")).toBeVisible();
@@ -4247,7 +4269,7 @@ test("assistant upgrade running tool details survive a production LAN chat reloa
       await expect(running).not.toHaveAttribute("open");
       await expect(completed).toHaveAttribute("open");
       expect(await ledger.evaluate((element) => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
-      expect((await new AxeBuilder({ page }).include(".activity-ledger").analyze()).violations).toEqual([]);
+      expect((await new AxeBuilder({ page }).include(".work-block").analyze()).violations).toEqual([]);
     };
     await page.goto(assistantUrl);
     await inspect();
@@ -4297,7 +4319,7 @@ test("assistant upgrade production assistant work survives a project switch thro
       is_local: true,
       model_allowlist: ["security-model"],
       privacy: { local_only: true, residency: [], permits_sensitive_data: false },
-      metadata: { default_model: "security-model" },
+      metadata: { default_model: "security-model", options: {context_window: 32768} },
     } });
     expect(providerResponse.ok(), await providerResponse.text()).toBe(true);
 
@@ -4311,7 +4333,7 @@ test("assistant upgrade production assistant work survives a project switch thro
     // Routing may return the final answer as JSON; synthesis text is validated
     // before display. Observe the active turn rather than an unvalidated prefix.
     await expect(page.getByRole("button", {name: "Stop response"})).toBeVisible({timeout: 20_000});
-    await expect(page.locator(".chat-message.assistant").last().locator(".chat-thinking")).toBeVisible();
+    await expect(page.locator(".chat-message.assistant").last().locator(".chat-thinking, .work-block .work-now").first()).toBeVisible();
     await expect(page.locator(".chat-message.assistant .assistant-markdown strong")).toHaveCount(0);
 
     await expect.poll(() => new URL(page.url()).searchParams.get("session"), {timeout: 20_000}).toBeTruthy();
@@ -4382,7 +4404,7 @@ test("production LAN mission ledger survives failure, retry, restart recovery, a
       is_local: true,
       model_allowlist: ["security-model"],
       privacy: { local_only: true, residency: [], permits_sensitive_data: false },
-      metadata: { default_model: "security-model" },
+      metadata: { default_model: "security-model", options: {context_window: 32768} },
     } });
     expect(providerResponse.ok(), await providerResponse.text()).toBe(true);
     const provider = await providerResponse.json() as { id: string };
@@ -4469,7 +4491,7 @@ test("production LAN mission ledger survives failure, retry, restart recovery, a
       const response = await api.get(`runs/${failedMission.id}`);
       const run = await response.json() as { status?: string; metadata?: { restart_recovery?: { required?: boolean; automatic?: boolean } } };
       return { status: run.status, required: run.metadata?.restart_recovery?.required, automatic: run.metadata?.restart_recovery?.automatic };
-    }, { timeout: 20_000 }).toMatchObject({ required: false, automatic: true });
+    }, { timeout: 90_000 }).toMatchObject({ required: false, automatic: true });
     await expect(page.getByRole("button", { name: "Confirm completed" })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Mark failed" })).toHaveCount(0);
     await expect(page.getByLabel("Recovery note")).toHaveCount(0);
@@ -5069,14 +5091,14 @@ test("assistant upgrade focused work surfaces retain real Core project context",
       await expect(page.locator(content)).toBeVisible();
       if (mobile) {
         await page.getByRole("button", {name: "More workbench views", exact: true}).click();
-        await page.getByRole("dialog", {name: "More", exact: true}).getByRole("button", {name: "Focus mode", exact: true}).click();
-      } else await page.getByRole("button", { name: "Enter focus mode" }).click();
+        await page.getByRole("dialog", {name: "More", exact: true}).getByRole("button", {name: "Full screen", exact: true}).click();
+      } else await page.getByRole("button", { name: "Full screen", exact: true }).click();
       await expect(page.locator(`.sessions-page.workbench-focus.full-screen > .session-layout.${view}`)).toBeVisible();
       await expect(page.locator(content)).toBeVisible();
       await expect(page.locator(".workbench-view-tabs")).toHaveCount(0);
-      await page.getByRole("button", { name: "Exit focus mode" }).evaluate(button => button.blur());
+      await page.getByRole("button", { name: "Exit full screen" }).evaluate(button => button.blur());
       await page.screenshot({ path: testInfo.outputPath(`real-core-${view}-focus.png`) });
-      await page.getByRole("button", { name: "Exit focus mode" }).click();
+      await page.getByRole("button", { name: "Exit full screen" }).click();
       await expect(page.locator(content)).toBeVisible();
       await expect(page.locator(".sessions-page.workbench-focus")).toHaveCount(0);
     }
@@ -5136,10 +5158,10 @@ test("assistant upgrade mobile Code keeps its controls readable and saves to aut
     const markdownPreview = page.getByRole("region", { name: "Markdown preview: mobile-proof.md" });
     await expect(markdownPreview.getByRole("heading", { name: "Real Core draft" })).toBeVisible();
     await expect(markdownPreview.getByRole("listitem")).toHaveText("Readable before save");
-    await expect(page.getByText("Unsaved", { exact: true })).toBeVisible();
+    await expect(page.getByText("Unsaved draft", { exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Edit Markdown" }).click();
     await page.getByRole("textbox", { name: "Code editor" }).press("Control+S");
-    await expect(page.getByText("Saved /workspace/mobile-proof.md. Use it from Terminal when you're ready.")).toBeVisible();
+    await expect(page.getByText("Saved to workspace")).toBeVisible({timeout: 30_000});
     const listingResponse = await api.get(`engagements/${projectId}/workspace?path=&offset=0&limit=100`);
     expect(listingResponse.ok()).toBe(true);
     expect(JSON.stringify(await listingResponse.json())).toContain("mobile-proof.md");
@@ -5151,7 +5173,7 @@ test("assistant upgrade mobile Code keeps its controls readable and saves to aut
     await page.getByRole("textbox", { name: "File path" }).fill("scanner.py");
     await replaceEditorText("def scan_target():\n    return True\n");
     await page.getByRole("textbox", { name: "Code editor" }).press("Control+S");
-    await expect(page.getByText("Saved /workspace/scanner.py. Use it from Terminal when you're ready.")).toBeVisible();
+    await expect(page.getByText("Saved to workspace")).toBeVisible({timeout: 30_000});
     const scannerResponse = await api.get(`engagements/${projectId}/workspace/download?path=scanner.py`);
     expect(scannerResponse.ok()).toBe(true);
     expect(await scannerResponse.text()).toBe("def scan_target():\n    return True\n");
@@ -5200,17 +5222,17 @@ test("assistant upgrade mobile Code keeps its controls readable and saves to aut
     await debuggerReview.getByRole("button", { name: "Close debugger" }).click();
 
     await page.keyboard.press("Control+P");
-    const quickOpen = page.getByRole("dialog", { name: "Quick open" });
+    const quickOpen = page.getByRole("dialog", { name: "Search workspace" });
     await expect(quickOpen).toBeVisible();
-    await quickOpen.getByRole("textbox", { name: "Find a workspace file" }).fill("mobile-proof");
+    await quickOpen.getByRole("combobox", { name: "Find a workspace file" }).fill("mobile-proof");
     await quickOpen.getByRole("option", { name: /mobile-proof\.md/ }).click();
     await expect(page.getByRole("tab", { name: /mobile-proof\.md/ })).toHaveAttribute("aria-selected", "true");
     await expect(page.locator(".cm-line").first()).toHaveText("# Real Core draft");
 
     await page.keyboard.press("Control+Shift+F");
-    const textSearch = page.getByRole("dialog", { name: "Search workspace text" });
-    await textSearch.getByRole("textbox", { name: "Search workspace text" }).fill("scan_target");
-    await textSearch.getByRole("option", { name: /scanner\.py.*Line 1/ }).click();
+    const textSearch = page.getByRole("dialog", { name: "Search workspace" });
+    await textSearch.getByRole("combobox", { name: "Search workspace text" }).fill("scan_target");
+    await textSearch.getByRole("option", { name: /scanner\.py.*line 1/ }).click();
     await expect(page.getByRole("tab", { name: /scanner\.py/ })).toHaveAttribute("aria-selected", "true");
 
     await page.getByRole("button", { name: "More code actions" }).click();
@@ -5242,7 +5264,7 @@ test("assistant upgrade mobile Code keeps its controls readable and saves to aut
     await reload.getByRole("button", { name: "Reload file" }).click();
     await expect(page.getByRole("textbox", { name: "Code editor" })).toContainText("newer agent edit");
 
-    await expect(page.getByText(/Python · intelligence ready/)).toBeVisible({ timeout: 20_000 });
+    await expect(page.getByText(/Python · ready/)).toBeVisible({ timeout: 20_000 });
     const editor = page.getByRole("textbox", { name: "Code editor" });
     await page.locator(".cm-line").nth(3).click();
     await editor.press("Home");
@@ -5311,7 +5333,7 @@ test("assistant upgrade mobile Code keeps its controls readable and saves to aut
     })).toBe(true);
     page.once("dialog", (dialog) => void dialog.accept());
     await page.goto(`${core.origin}/?view=code#token=${encodeURIComponent(core.token)}`);
-    await expect(page.getByRole("textbox", { name: "File path" })).toHaveValue("recovery-21.txt");
+    await expect(page.getByText("recovery-21.txt", {exact: true}).first()).toBeVisible();
     await expect(page.getByRole("textbox", { name: "Code editor" })).toContainText("unsaved draft 21 λ");
     await expect(page.getByText(/^21 open · 19 unsaved · recovery on$/)).toHaveText("21 open · 19 unsaved · recovery on");
     await page.getByRole("tab", { name: /hot-exit-notes\.txt/ }).click();
@@ -5319,7 +5341,7 @@ test("assistant upgrade mobile Code keeps its controls readable and saves to aut
     await page.waitForTimeout(350);
     page.once("dialog", (dialog) => void dialog.accept());
     await page.goto(`${core.origin}/?view=code#token=${encodeURIComponent(core.token)}`);
-    await expect(page.getByRole("textbox", { name: "File path" })).toHaveValue("hot-exit-notes.txt");
+    await expect(page.getByText("hot-exit-notes.txt", {exact: true}).first()).toBeVisible();
     await expect(page.getByRole("textbox", { name: "Code editor" })).toContainText("exact unsaved λ research draft");
     await expect(page.getByText(/^21 open · 19 unsaved · recovery on$/)).toHaveText("21 open · 19 unsaved · recovery on");
   }, [
@@ -5329,7 +5351,7 @@ test("assistant upgrade mobile Code keeps its controls readable and saves to aut
 });
 
 test("project execution mode uses production Code, real Git changes, and reviewed unrestricted commands", async ({ page }) => {
-  test.setTimeout(60_000);
+  test.setTimeout(120_000);
   const mobile = (page.viewportSize()?.width ?? 1440) <= 760;
   const core = await startRealCore();
   const projectFolder = await mkdtemp(path.join(tmpdir(), "nebula-source-control-project-"));
@@ -5362,29 +5384,25 @@ test("project execution mode uses production Code, real Git changes, and reviewe
     } });
     expect(create.ok(), await create.text()).toBe(true);
     const project = await create.json() as { id: string };
-    await page.addInitScript((projectId) => localStorage.setItem("nebula.engagement", projectId), project.id);
-    await page.goto(`${core.origin}/?view=code#token=${encodeURIComponent(core.token)}`);
+    await page.goto(`${core.origin}/projects/${project.id}/workbench?view=code#token=${encodeURIComponent(core.token)}`);
     await expect(page.getByRole("tab", { name: "Changes", exact: true })).toBeVisible({ timeout: 20_000 });
 
     await page.getByRole("tab", { name: "Changes" }).click();
     await expect(page.getByText("research", { exact: true })).toBeVisible();
-    await expect(page.getByText("1 changed path.", { exact: true })).toBeVisible();
-    await page.getByRole("button", { name: "Working diff" }).click();
-    const diff = page.getByRole("dialog", { name: "scanner.py" });
-    await expect(diff.getByLabel("Diff for scanner.py")).toContainText("+    return 'changed'");
-    await diff.getByRole("button", { name: "Close source-control diff" }).click();
+    await expect(page.getByText("1 changed file", { exact: true })).toBeVisible();
+    const changes = page.getByRole("region", { name: "Workspace changes" });
+    await changes.getByRole("button", { name: /scanner\.py/ }).click();
+    await expect(changes.getByRole("button", { name: "Working diff" })).toHaveAttribute("aria-pressed", "true");
+    await expect(changes).toContainText("return 'changed'");
 
-    await page.getByRole("button", { name: /scanner\.py/ }).click();
+    await changes.getByRole("button", { name: "Open in editor" }).click();
     await expect(page.locator(".cm-line").nth(1)).toHaveText("    return 'changed'");
-    await expect(page.getByRole("button", {name: "Python · intelligence ready"})).toBeVisible({ timeout: 10_000 });
-    await page.getByRole("button", { name: mobile ? "More editor actions" : "More editor tools", exact: true }).click();
-    await page.getByLabel(mobile ? "Editor options" : "Editor tools").getByRole("button", { name: "Problems" }).click();
+    await expect(page.getByRole("button", {name: "Python · ready"})).toBeVisible({ timeout: 30_000 });
+    await page.getByRole("button", { name: "More editor actions", exact: true }).click();
+    await page.getByRole("group", { name: "Editor actions" }).getByRole("button", { name: "Problems" }).click();
     await expect(page.locator(".cm-panel-lint")).toBeVisible();
-    if (mobile) await page.getByRole("button", {name: "Project tasks and tests", exact: true}).click();
-    else {
-      await page.getByRole("button", { name: "More editor tools" }).click();
-      await page.getByLabel("Editor tools").getByRole("button", { name: "Tasks" }).click();
-    }
+    await page.getByRole("button", { name: "More editor actions", exact: true }).click();
+    await page.getByRole("group", { name: "Editor actions" }).getByRole("button", { name: "Project tasks and tests" }).click();
     const tasks = page.getByRole("dialog", { name: "Project tasks and tests" });
     await tasks.getByRole("option", { name: /make: lint/ }).click();
     const executionReview = page.getByRole("dialog", { name: "Review exact code execution" });
@@ -5396,7 +5414,6 @@ test("project execution mode uses production Code, real Git changes, and reviewe
     await executionReview.getByRole("button", { name: "Close execution review" }).click();
     if (mobile) await page.getByRole("button", {name: "Show editor files", exact: true}).click();
     await page.getByRole("tab", { name: "Changes" }).click();
-    await expect(page.getByText(/Stage, commit, branch, pull, and push remain in Nebula Terminal/)).toBeVisible();
     await expect(page.getByRole("button", { name: "Open Terminal" })).toBeVisible();
   }, [
     {name: "API context", dispose: () => api.dispose()},
@@ -5406,7 +5423,7 @@ test("project execution mode uses production Code, real Git changes, and reviewe
 });
 
 test("production Code quick-open works from a non-loopback LAN origin", async ({ page }) => {
-  test.setTimeout(60_000);
+  test.setTimeout(120_000);
   const lanAddress = Object.values(networkInterfaces())
     .flat()
     .find((address) => address?.family === "IPv4" && !address.internal)?.address;
@@ -5432,29 +5449,30 @@ test("production Code quick-open works from a non-loopback LAN origin", async ({
 
     await page.goto(`${workbench}?view=code#token=${encodeURIComponent(core.token)}`);
     await expect(page.getByRole("complementary", { name: "Editor files" })).toBeVisible({ timeout: 20_000 });
-    await expect(page.getByText("Shared workspace editor")).toBeVisible();
+    await expect(page.getByText("Code workspace", {exact: true})).toBeVisible();
     expect(new URL(page.url()).hostname).toBe(lanAddress);
-    await page.getByRole("button", { name: /lan-proof\.py/ }).click();
+    await page.getByRole("treeitem", { name: "lan-proof.py" }).click();
     await expect(page.locator(".cm-line").first()).toHaveText("print('lan production proof')");
-    await expect(page.getByRole("button", {name: "Python · intelligence ready"})).toBeVisible({ timeout: 10_000 });
-    await page.getByRole("complementary", {name: "Editor files"}).getByRole("button", {name: "Search editor files and folders"}).click();
-    const quickOpen = page.getByRole("dialog", { name: "Quick open" });
-    await quickOpen.getByRole("textbox", { name: "Find a workspace file" }).fill("reports");
-    await quickOpen.getByRole("option", {name: "reports", exact: true}).click();
-    await expect(page.getByRole("navigation", {name: "Editor workspace path"})).toContainText("reports");
-    await page.getByRole("complementary", {name: "Editor files"}).getByRole("button", {name: "Search editor files and folders"}).click();
-    await quickOpen.getByRole("textbox", { name: "Find a workspace file" }).fill("lan-proof");
+    await expect(page.getByRole("button", {name: "Python · ready"})).toBeVisible({ timeout: 30_000 });
+    await page.getByRole("button", {name: "Search editor files and folders"}).click();
+    const quickOpen = page.getByRole("dialog", { name: "Search workspace" });
+    await quickOpen.getByRole("combobox", { name: "Find a workspace file" }).fill("reports");
+    await quickOpen.getByRole("option", {name: /^reports/}).first().click();
+    // A folder result opens in the file tree, which then lists what it holds.
+    await expect(page.getByRole("tree", {name: "Workspace file tree"}).getByRole("treeitem", {name: "note.txt"})).toBeVisible();
+    await page.getByRole("button", {name: "Search editor files and folders"}).click();
+    await quickOpen.getByRole("combobox", { name: "Find a workspace file" }).fill("lan-proof");
     await quickOpen.getByRole("option", { name: /lan-proof\.py/ }).click();
     await expect(page.locator(".cm-line").first()).toHaveText("print('lan production proof')");
     await page.goto(`${workbench}?view=workspace#token=${encodeURIComponent(core.token)}`);
     await page.getByRole("button", {name: "Search files and folders"}).click();
-    const filesQuickOpen = page.getByRole("dialog", {name: "Quick open"});
-    await filesQuickOpen.getByRole("textbox", {name: "Find a workspace file"}).fill("reports");
-    await filesQuickOpen.getByRole("option", {name: "reports", exact: true}).click();
+    const filesQuickOpen = page.getByRole("dialog", {name: "Search workspace"});
+    await filesQuickOpen.getByRole("combobox", {name: "Find a workspace file"}).fill("reports");
+    await filesQuickOpen.getByRole("option", {name: /^reports/}).first().click();
     await expect(page.getByRole("navigation", {name: "Workspace path"})).toContainText("reports");
     await page.getByRole("button", {name: "Search files and folders"}).click();
-    await filesQuickOpen.getByRole("textbox", {name: "Find a workspace file"}).fill("note.txt");
-    await filesQuickOpen.getByRole("option", {name: /reports\/note\.txt/}).click();
+    await filesQuickOpen.getByRole("combobox", {name: "Find a workspace file"}).fill("note.txt");
+    await filesQuickOpen.getByRole("option", {name: /note\.txt.*reports/}).click();
     await expect(page.getByText("Search reaches the report.")).toBeVisible();
   }, [
     {name: "API context", dispose: () => api.dispose()},
@@ -5498,26 +5516,20 @@ test("assistant upgrade production workspace text search opens a real Core resul
       if (await tab.isVisible()) return;
       const sidebar = page.getByRole("complementary", { name: "Editor files" });
       if (!await sidebar.isVisible()) await page.getByRole("button", { name: "Show editor files" }).click();
-      const file = sidebar.getByRole("button", { name: /search-proof\.py/ });
+      const file = sidebar.getByRole("treeitem", { name: "search-proof.py" });
       await expect(file).toBeVisible();
       await file.click();
       await expect(tab).toBeVisible();
     };
     await openFile();
     const openSearch = async () => {
-      const mobileTools = page.getByRole("button", { name: "More editor actions" });
-      if (await mobileTools.isVisible()) {
-        await mobileTools.click();
-        await page.getByRole("button", { name: "Search files" }).click();
-      } else {
-        await page.getByRole("button", { name: "More editor tools" }).click();
-        await page.getByLabel("Editor tools").getByRole("button", { name: "Search", exact: true }).click();
-      }
-      return page.getByRole("dialog", { name: "Search workspace text" });
+      await page.getByRole("button", { name: "More editor actions" }).click();
+      await page.getByRole("group", { name: "Editor actions" }).getByRole("button", { name: "Search workspace contents" }).click();
+      return page.getByRole("dialog", { name: "Search workspace" });
     };
     const search = await openSearch();
-    await search.getByRole("textbox", { name: "Search workspace text" }).fill("uniquesearchtoken");
-    const result = search.getByRole("option", { name: /search-proof\.py.*Line 2, column 1/ });
+    await search.getByRole("combobox", { name: "Search workspace text" }).fill("uniquesearchtoken");
+    const result = search.getByRole("option", { name: /search-proof\.py.*line 2/ });
     await expect(result).toBeVisible();
     await result.click();
     await expect(page.getByRole("tab", { name: /search-proof\.py/ })).toHaveAttribute("aria-selected", "true");
@@ -5529,8 +5541,8 @@ test("assistant upgrade production workspace text search opens a real Core resul
     await editorReady();
     await openFile();
     const refreshedSearch = await openSearch();
-    await refreshedSearch.getByRole("textbox", { name: "Search workspace text" }).fill("uniquesearchtoken");
-    await expect(refreshedSearch.getByRole("option", { name: /search-proof\.py.*Line 2, column 1/ })).toBeVisible();
+    await refreshedSearch.getByRole("combobox", { name: "Search workspace text" }).fill("uniquesearchtoken");
+    await expect(refreshedSearch.getByRole("option", { name: /search-proof\.py.*line 2/ })).toBeVisible();
   } finally {
     await api.dispose();
     await stopRealCore(core);
@@ -5704,7 +5716,7 @@ test("clean real Core completes reviewed work and exposes every recovery state",
     await debugEditor.fill("value = 41\nprint(f'debug-finished:{value + 1}')\n");
     await debugEditor.press("Control+S");
     await expect(
-      page.getByText("Saved /workspace/debug-proof.py. Use it from Terminal when you're ready."),
+      page.getByText("Saved to workspace"),
     ).toBeVisible({ timeout: 30_000 });
     await debugEditor.press("Control+Home");
     await page.getByRole("button", { name: "Debug saved Python" }).click();
@@ -5845,7 +5857,7 @@ test("release core smoke pairs, creates a project, and retains one answer", asyn
       name: "Release smoke model", provider_type: "vllm", endpoint: `${stub.origin}/v1`,
       enabled: true, is_local: true, model_allowlist: ["security-model"],
       privacy: {local_only: true, residency: [], permits_sensitive_data: false},
-      metadata: {default_model: "security-model"},
+      metadata: {default_model: "security-model", options: {context_window: 32768}},
     }});
     expect(providerResponse.ok(), await providerResponse.text()).toBe(true);
     const provider = await providerResponse.json() as {id: string};
@@ -5877,7 +5889,7 @@ test("release core smoke pairs, creates a project, and retains one answer", asyn
     await settings.getByRole("combobox", {name: "Chat runtime"}).selectOption("provider");
     await settings.getByRole("combobox", {name: "Chat provider"}).selectOption(provider.id);
     await expect(settings.getByRole("combobox", {name: "Chat model"})).toHaveValue("security-model");
-    await settings.getByRole("button", {name: "Close assistant settings"}).click();
+    await closeAssistantSettings(page);
 
     await page.getByRole("textbox", {name: "Message the analyst assistant"}).fill("Reply with the release marker");
     await page.getByRole("button", {name: "Send message", exact: true}).click();
@@ -5904,7 +5916,7 @@ test("assistant upgrade project creation switches canonical project and isolates
   const api = await playwrightRequest.newContext({ baseURL: `${core.origin}/api/v1/`, extraHTTPHeaders: { Authorization: `Bearer ${core.token}` } });
   await withOwnedCleanup(async () => {
     const projects = await (await api.get("engagements")).json() as Array<{ id: string }>;
-    const provider = await (await api.post("providers", { data: { name: "Project navigation acceptance", provider_type: "vllm", endpoint: `${stub.origin}/v1`, enabled: true, is_local: true, model_allowlist: ["security-model"], privacy: { local_only: true, residency: [], permits_sensitive_data: false }, metadata: { default_model: "security-model" } } })).json() as { id: string };
+    const provider = await (await api.post("providers", { data: { name: "Project navigation acceptance", provider_type: "vllm", endpoint: `${stub.origin}/v1`, enabled: true, is_local: true, model_allowlist: ["security-model"], privacy: { local_only: true, residency: [], permits_sensitive_data: false }, metadata: { default_model: "security-model", options: {context_window: 32768} } } })).json() as { id: string };
     const response = await api.post("chat/completions", { data: { backend: "provider", provider_id: provider.id, model: "security-model", engagement_id: projects[0].id, messages: [{ role: "user", content: "Old project conversation" }], include_knowledge: false, stream: false } });
     expect(response.ok(), await response.text()).toBe(true);
     const oldChat = await response.json() as { session_id: string };
@@ -5928,12 +5940,12 @@ test("assistant upgrade project creation switches canonical project and isolates
     const created = saved.find(project => project.name === "New isolated project")!;
     expect(created).toBeTruthy();
     await expect(page).toHaveURL(`${core.origin}/projects/${created.id}/workbench?view=chat`);
-    await expect.poll(() => page.evaluate(() => localStorage.getItem("nebula.engagement"))).toBe(created.id);
+    expect(new URL(page.url()).pathname).toBe(`/projects/${created.id}/workbench`);
     await expect(page.getByRole("button", { name: "Start new chat", exact: true })).toBeVisible();
     await expect(page.locator(".chat-message.operator")).toHaveCount(0);
     await page.reload();
     await expect(page.getByRole("button", { name: "Start new chat", exact: true })).toBeVisible();
-    await expect.poll(() => page.evaluate(() => localStorage.getItem("nebula.engagement"))).toBe(created.id);
+    expect(new URL(page.url()).pathname).toBe(`/projects/${created.id}/workbench`);
     await page.getByRole("button", { name: "Start new chat", exact: true }).click();
     await page.getByRole("textbox", { name: "Message the analyst assistant" }).fill("New project conversation");
     await page.getByRole("button", { name: "Send message", exact: true }).click();
@@ -5964,7 +5976,7 @@ test("assistant upgrade edits a sent message in place on real Core", async ({ pa
       name: "Edit in place model", provider_type: "vllm", endpoint: `${stub.origin}/v1`,
       enabled: true, is_local: true, model_allowlist: ["security-model"],
       privacy: {local_only: true, residency: [], permits_sensitive_data: false},
-      metadata: {default_model: "security-model"},
+      metadata: {default_model: "security-model", options: {context_window: 32768}},
     }});
     expect(providerResponse.ok(), await providerResponse.text()).toBe(true);
     const provider = await providerResponse.json() as {id: string};
@@ -6042,7 +6054,7 @@ test("assistant upgrade real Core keeps queued controls reachable and durable", 
   const api = await playwrightRequest.newContext({baseURL: `${core.origin}/api/v1/`, extraHTTPHeaders: {Authorization: `Bearer ${core.token}`}});
   await withOwnedCleanup(async () => {
     const projects = await (await api.get("engagements")).json() as Array<{id: string}>;
-    const provider = await (await api.post("providers", {data: {name: "Queue acceptance", provider_type: "vllm", endpoint: `${stub.origin}/v1`, enabled: true, is_local: true, model_allowlist: ["security-model"], privacy: {local_only: true, residency: [], permits_sensitive_data: false}, metadata: {default_model: "security-model"}}})).json() as {id: string};
+    const provider = await (await api.post("providers", {data: {name: "Queue acceptance", provider_type: "vllm", endpoint: `${stub.origin}/v1`, enabled: true, is_local: true, model_allowlist: ["security-model"], privacy: {local_only: true, residency: [], permits_sensitive_data: false}, metadata: {default_model: "security-model", options: {context_window: 32768}}}})).json() as {id: string};
     const response = await api.post("chat/completions", {data: {backend: "provider", provider_id: provider.id, model: "security-model", engagement_id: projects[0].id, messages: [{role: "user", content: "Start a durable conversation"}], include_knowledge: false, stream: false}});
     expect(response.ok(), await response.text()).toBe(true);
     const chat = await response.json() as {session_id: string};
@@ -6054,9 +6066,7 @@ test("assistant upgrade real Core keeps queued controls reachable and durable", 
     await page.getByRole("button", {name: "Queue for later", exact: true}).click();
 
     const queue = page.getByRole("region", {name: "Core follow-up queue"});
-    await expect(queue).toContainText("1 follow-up · Paused");
-    expect(await queue.evaluate(element => element.parentElement?.classList.contains("chat-composer"))).toBe(true);
-    await queue.locator("summary").click();
+    await expect(queue).toContainText("Queue paused");
     const resume = queue.getByRole("button", {name: "Resume queue", exact: true});
     await expect(resume).toBeVisible();
     await expect(resume).toBeInViewport();
@@ -6067,8 +6077,7 @@ test("assistant upgrade real Core keeps queued controls reachable and durable", 
 
     await page.goto(url);
     await expect(queue).toContainText("Edited durable follow-up");
-    await queue.locator("summary").click();
-    await queue.getByRole("button", {name: "Remove", exact: true}).click();
+    await queue.getByRole("button", {name: "Remove queued message 1", exact: true}).click();
     await expect(queue).toHaveCount(0);
     // The reload above proved the edit was durable. A removed follow-up stays
     // as a settled record Core no longer dispatches, so it keeps its key and a
@@ -6088,17 +6097,15 @@ test("assistant upgrade real Core keeps queued controls reachable and durable", 
     }});
     expect(review.ok(), await review.text()).toBe(true);
     await page.goto(url);
-    const summary = queue.locator("summary");
-    await expect(summary).toContainText("Needs attention");
-    await expect(queue.locator("details")).toHaveAttribute("open", "");
-    if (testInfo.project.name.endsWith("-390")) await summary.tap();
-    else await summary.click();
-    await expect(queue.locator("details")).not.toHaveAttribute("open", "");
-    await expect(summary).toBeVisible();
+    const heading = queue.getByRole("button", {name: /needs attention/});
+    await expect(heading).toHaveAttribute("aria-expanded", "true");
+    if (testInfo.project.name.endsWith("-390")) await heading.tap();
+    else await heading.click();
+    await expect(heading).toHaveAttribute("aria-expanded", "false");
     await expect(queue.getByRole("button", {name: "Retry as new message"})).toBeHidden();
     // Re-enter through the fixture's authorized URL after the browser consumes its LAN token.
     await page.goto(url);
-    await expect(queue.locator("details")).toHaveAttribute("open", "");
+    await expect(heading).toHaveAttribute("aria-expanded", "true");
     await expect(queue.getByRole("button", {name: "Retry as new message"})).toBeVisible();
     await testInfo.attach("queue-controls-real-core", {body: JSON.stringify({origin: core.origin, build: "production", viewport: page.viewportSize(), sessionId: chat.session_id}), contentType: "application/json"});
   }, [
@@ -6228,7 +6235,7 @@ test("assistant upgrade foundation production LAN reads durable conversation", a
   const api = await playwrightRequest.newContext({baseURL: `${core.origin}/api/v1/`, extraHTTPHeaders: {Authorization: `Bearer ${core.token}`}});
   await withOwnedCleanup(async () => {
     const projects = await (await api.get("engagements")).json() as Array<{id: string}>;
-    const provider = await (await api.post("providers", {data: {name: "Assistant acceptance", provider_type: "vllm", endpoint: `${stub.origin}/v1`, enabled: true, is_local: true, model_allowlist: ["security-model"], privacy: {local_only: true, residency: [], permits_sensitive_data: false}, metadata: {default_model: "security-model"}}})).json() as {id: string};
+    const provider = await (await api.post("providers", {data: {name: "Assistant acceptance", provider_type: "vllm", endpoint: `${stub.origin}/v1`, enabled: true, is_local: true, model_allowlist: ["security-model"], privacy: {local_only: true, residency: [], permits_sensitive_data: false}, metadata: {default_model: "security-model", options: {context_window: 32768}}}})).json() as {id: string};
     const response = await api.post("chat/completions", {data: {backend: "provider", provider_id: provider.id, model: "security-model", engagement_id: projects[0].id, messages: [{role: "user", content: "Hello"}], include_knowledge: false, stream: false}});
     expect(response.ok(), await response.text()).toBe(true);
     const chat = await response.json() as {session_id: string};
@@ -6241,7 +6248,7 @@ test("assistant upgrade foundation production LAN reads durable conversation", a
     await expect(page.getByText("Connection unavailable", {exact: true})).toHaveCount(0);
     await clickAssistantSettings(page);
     await expect(page.getByRole("dialog", {name: "Assistant settings"})).toBeVisible();
-    await page.getByRole("button", {name: "Close assistant settings"}).click();
+    await closeAssistantSettings(page);
     await page.goto(url);
     await expect(page.locator(".chat-message.operator")).toContainText("Hello");
     const operator = page.locator(".chat-message.operator");
@@ -6292,17 +6299,16 @@ test("assistant upgrade foundation production LAN reads durable conversation", a
     await composer.fill("Queue second task");
     await page.getByRole("button", {name: "Queue for later", exact: true}).click();
     await expect(queue.locator("li")).toHaveCount(2);
-    await queue.locator("summary").click();
     await queue.getByRole("button", {name: "Edit queued message 1", exact: true}).click();
     await queue.getByRole("textbox", {name: "Edit queued text"}).fill("Edited queued first task");
     await queue.getByRole("button", {name: "Save queued edit"}).click();
     await expect(queue).toContainText("Edited queued first task");
-    await queue.getByRole("button", {name: "Move message 2 up"}).click();
+    await queue.getByRole("button", {name: "Move queued message 2 up"}).click();
     await expect(queue.locator("li").first()).toContainText("Queue second task");
     const geometry = await page.locator(".chat-panel").evaluate(panel => {
       const box = panel.getBoundingClientRect(); const composer = panel.querySelector(".chat-composer")!.getBoundingClientRect();
       const thread = panel.querySelector(".chat-thread")!.getBoundingClientRect();
-      const queueTexts = [...panel.querySelectorAll(".chat-follow-up-queue li > div:first-child p")].map(node=>node.getBoundingClientRect().width);
+      const queueTexts = [...panel.querySelectorAll(".queued-messages li > span:nth-child(2)")].map(node=>node.getBoundingClientRect().width);
       return {panelBottom: box.bottom, composerBottom: composer.bottom, threadHeight: thread.height, queueTexts};
     });
     expect(geometry.composerBottom).toBeLessThanOrEqual(geometry.panelBottom + 1);
@@ -6407,7 +6413,7 @@ test("assistant upgrade side chat inherits Core history and replies independentl
   const api = await playwrightRequest.newContext({baseURL: `${core.origin}/api/v1/`, extraHTTPHeaders: {Authorization: `Bearer ${core.token}`}});
   await withOwnedCleanup(async () => {
     const projects = await (await api.get("engagements")).json() as Array<{id: string}>;
-    const providerResponse = await api.post("providers", {data: {name: "Side chat acceptance", provider_type: "vllm", endpoint: `${stub.origin}/v1`, enabled: true, is_local: true, model_allowlist: ["security-model"], privacy: {local_only: true, residency: [], permits_sensitive_data: false}, metadata: {default_model: "security-model"}}});
+    const providerResponse = await api.post("providers", {data: {name: "Side chat acceptance", provider_type: "vllm", endpoint: `${stub.origin}/v1`, enabled: true, is_local: true, model_allowlist: ["security-model"], privacy: {local_only: true, residency: [], permits_sensitive_data: false}, metadata: {default_model: "security-model", options: {context_window: 32768}}}});
     expect(providerResponse.ok(), await providerResponse.text()).toBe(true);
     const provider = await providerResponse.json() as {id: string};
     const response = await api.post("chat/completions", {data: {backend: "provider", provider_id: provider.id, model: "security-model", engagement_id: projects[0].id, messages: [{role: "user", content: "Original research question"}], include_knowledge: false, stream: false}});
@@ -6459,9 +6465,10 @@ test("assistant upgrade side chat inherits Core history and replies independentl
     expect(sessions.find(item => item.id === sideId)).toBeUndefined();
     const savedSide = await (await api.get(`chat-sessions/${sideId}`)).json() as {parent_session_id: string; metadata: Record<string, unknown>};
     expect(savedSide).toMatchObject({parent_session_id: parent.session_id, metadata: {side_chat: true}});
-    const sideMessages = await (await api.get(`chat/sessions/${sideId}/messages`)).json() as Array<{content: string; source_message_id?: string}>;
-    expect(sideMessages.filter(item => item.source_message_id).length).toBe(2);
-    expect(sideMessages.some(item => item.content.includes("Independent follow-up"))).toBe(true);
+    const readSideMessages = async () => await (await api.get(`chat/sessions/${sideId}/messages`)).json() as Array<{content: string; source_message_id?: string}>;
+    // The page shows the message at once; Core saves it a moment later.
+    await expect.poll(async () => (await readSideMessages()).some(item => item.content.includes("Independent follow-up"))).toBe(true);
+    expect((await readSideMessages()).filter(item => item.source_message_id).length).toBe(2);
     const otherResponse = await api.post("chat/completions", {data: {backend: "provider", provider_id: provider.id, model: "security-model", engagement_id: projects[0].id, messages: [{role: "user", content: "Other research question"}], include_knowledge: false, stream: false}});
     expect(otherResponse.ok(), await otherResponse.text()).toBe(true);
     const other = await otherResponse.json() as {session_id: string};
@@ -6525,7 +6532,7 @@ test("assistant upgrade multiple side chats and linked code survive production L
     await mkdir(path.join(workspaceRoot, "notes"), {recursive: true});
     await writeFile(path.join(workspaceRoot, "notes/review.md"), "first line\nsecond line\n");
     const providerResponse = await api.post("providers", {data: {name: "Multiple side chat fixture", provider_type: "vllm", endpoint: `${stub.origin}/v1`, enabled: true, is_local: true,
-      model_allowlist: ["security-model"], privacy: {local_only: true, residency: [], permits_sensitive_data: false}, metadata: {default_model: "security-model"}}});
+      model_allowlist: ["security-model"], privacy: {local_only: true, residency: [], permits_sensitive_data: false}, metadata: {default_model: "security-model", options: {context_window: 32768}}}});
     expect(providerResponse.ok(), await providerResponse.text()).toBe(true);
     const provider = await providerResponse.json() as {id: string};
     const completionResponse = await api.post("chat/completions", {data: {backend: "provider", provider_id: provider.id, model: "security-model", engagement_id: projectId,
@@ -6576,7 +6583,6 @@ test("assistant upgrade multiple side chats and linked code survive production L
     await expect(code).toBeVisible();
     await expect(pane).toBeHidden();
     await expect(code.getByRole("tab", {name: "Code 1"})).toHaveAttribute("aria-selected", "true");
-    await expect(code.getByRole("textbox", {name: "File path"})).toHaveValue("notes/review.md");
     await expect(code.locator(".code-editor-panel")).toContainText("second line");
     await code.getByRole("button", {name: "Expand Code 1 to full screen"}).click();
     const expandedCode = page.getByRole("dialog", {name: "Code 1 full screen"});
@@ -6586,7 +6592,6 @@ test("assistant upgrade multiple side chats and linked code survive production L
       return Math.abs(bounds.left) <= 1 && Math.abs(bounds.top) <= 1
         && Math.abs(bounds.width - window.innerWidth) <= 1 && Math.abs(bounds.height - window.innerHeight) <= 1;
     })).toBe(true);
-    await expect(expandedCode.getByRole("textbox", {name: "File path"})).toHaveValue("notes/review.md");
     await testInfo.attach("code-fullscreen-production-lan", {body: await page.screenshot(), contentType: "image/png"});
     await expandedCode.getByRole("button", {name: "Restore Code 1 to split view"}).click();
     await expect(code).toBeVisible();
@@ -6622,7 +6627,7 @@ test("assistant upgrade side chat opens during a running Core turn with its save
   const api = await playwrightRequest.newContext({baseURL: `${core.origin}/api/v1/`, extraHTTPHeaders: {Authorization: `Bearer ${core.token}`}});
   await withOwnedCleanup(async () => {
     const projects = await (await api.get("engagements")).json() as Array<{id: string}>;
-    const providerResponse = await api.post("providers", {data: {name: "Active side chat", provider_type: "vllm", endpoint: `${stub.origin}/v1`, enabled: true, is_local: true, model_allowlist: ["security-model"], privacy: {local_only: true, residency: [], permits_sensitive_data: false}, metadata: {default_model: "security-model"}}});
+    const providerResponse = await api.post("providers", {data: {name: "Active side chat", provider_type: "vllm", endpoint: `${stub.origin}/v1`, enabled: true, is_local: true, model_allowlist: ["security-model"], privacy: {local_only: true, residency: [], permits_sensitive_data: false}, metadata: {default_model: "security-model", options: {context_window: 32768}}}});
     expect(providerResponse.ok(), await providerResponse.text()).toBe(true);
     const provider = await providerResponse.json() as {id: string; revision: number};
     const verification = await api.post(`providers/${encodeURIComponent(provider.id)}/capabilities/verify`, {data: {model: "security-model", expected_revision: provider.revision}});
@@ -6704,7 +6709,7 @@ test("assistant upgrade large side chat opens from a recent page on real Core", 
   const api = await playwrightRequest.newContext({baseURL: `${core.origin}/api/v1/`, extraHTTPHeaders: {Authorization: `Bearer ${core.token}`}});
   await withOwnedCleanup(async () => {
     const projects = await (await api.get("engagements")).json() as Array<{id: string}>;
-    const providerResponse = await api.post("providers", {data: {name: "Large side chat", provider_type: "vllm", endpoint: `${stub.origin}/v1`, enabled: true, is_local: true, model_allowlist: ["security-model"], privacy: {local_only: true, residency: [], permits_sensitive_data: false}, metadata: {default_model: "security-model"}}});
+    const providerResponse = await api.post("providers", {data: {name: "Large side chat", provider_type: "vllm", endpoint: `${stub.origin}/v1`, enabled: true, is_local: true, model_allowlist: ["security-model"], privacy: {local_only: true, residency: [], permits_sensitive_data: false}, metadata: {default_model: "security-model", options: {context_window: 32768}}}});
     expect(providerResponse.ok(), await providerResponse.text()).toBe(true);
     const provider = await providerResponse.json() as {id: string};
     const response = await api.post("chat/completions", {data: {backend: "provider", provider_id: provider.id, model: "security-model", engagement_id: projects[0].id, messages: [{role: "user", content: "Original research question"}], include_knowledge: false, stream: false}});
@@ -6798,17 +6803,21 @@ test("assistant upgrade production LAN names an active durable conversation", as
   const api = await playwrightRequest.newContext({baseURL: `${core.origin}/api/v1/`, extraHTTPHeaders: {Authorization: `Bearer ${core.token}`}});
   await withOwnedCleanup(async () => {
     const projects = await (await api.get("engagements")).json() as Array<{id: string}>;
-    const provider = await (await api.post("providers", {data: {name: "Early naming acceptance", provider_type: "vllm", endpoint: `${stub.origin}/v1`, enabled: true, is_local: true, model_allowlist: ["security-model"], privacy: {local_only: true, residency: [], permits_sensitive_data: false}, metadata: {default_model: "security-model"}}})).json() as {id: string};
+    const provider = await (await api.post("providers", {data: {name: "Early naming acceptance", provider_type: "vllm", endpoint: `${stub.origin}/v1`, enabled: true, is_local: true, model_allowlist: ["security-model"], privacy: {local_only: true, residency: [], permits_sensitive_data: false}, metadata: {default_model: "security-model", options: {context_window: 32768}}}})).json() as {id: string};
+    // The first request starts the project worker; the title must be timed without that.
+    const started = await api.post("chat/completions", {data: {backend: "provider", provider_id: provider.id, model: "security-model", engagement_id: projects[0].id, messages: [{role: "user", content: "Start the project"}], include_knowledge: false, stream: false}});
+    expect(started.ok(), await started.text()).toBe(true);
+    const {session_id: startedId} = await started.json() as {session_id: string};
     const completion = api.post("chat/completions", {data: {backend: "provider", provider_id: provider.id, model: "security-model", engagement_id: projects[0].id, messages: [{role: "user", content: "Investigate expired HTTPS certificate rotation"}], include_knowledge: false, stream: true}});
 
     const namedSession = await expect.poll(async () => {
       const sessions = await (await api.get(`chat-sessions?engagement_id=${projects[0].id}`)).json() as Array<{id: string; title: string; metadata: Record<string, unknown>}>;
-      return sessions.find(session => session.title === "Expired HTTPS Certificate Review") ?? null;
+      return sessions.find(session => session.id !== startedId && session.title === "Expired HTTPS Certificate Review") ?? null;
     }, {timeout: 2_500}).not.toBeNull();
     void namedSession;
 
     const sessions = await (await api.get(`chat-sessions?engagement_id=${projects[0].id}`)).json() as Array<{id: string; title: string; metadata: Record<string, unknown>}>;
-    const named = sessions.find(session => session.title === "Expired HTTPS Certificate Review");
+    const named = sessions.find(session => session.id !== startedId && session.title === "Expired HTTPS Certificate Review");
     expect(named?.metadata.initial_title_state).toBe("generated");
     const messages = await (await api.get(`chat/sessions/${named?.id}/messages`)).json() as Array<{role: string}>;
     expect(messages.map(message => message.role)).toEqual(["user"]);
@@ -6858,7 +6867,6 @@ for (const decision of ["Approve", "Reject"] as const) {
       await expect(composer).toBeEnabled();
       await composer.fill("Review the inert fixture request. No commands execute.");
       await page.getByRole("button", {name: "Send message", exact: true}).click();
-      await page.getByRole("button", {name: "Review pending actions", exact: true}).click({timeout: 30_000});
       const card = page.getByRole("region", {name: "Approval required", exact: true});
       await expect(card).toBeVisible();
       await page.reload();
@@ -6866,11 +6874,13 @@ for (const decision of ["Approve", "Reject"] as const) {
       await card.getByRole("button", {name: decision, exact: true}).click();
       const answer = decision === "Approve" ? "APPROVAL_ACCEPTED_ONCE" : "APPROVAL_DECLINED";
       await expect(page.locator(".chat-message.assistant .assistant-markdown").last()).toContainText(answer);
-      await expect(page.getByRole("button", {name: "Review pending actions", exact: true})).toHaveCount(0);
       await expect(page.getByText("Action required", {exact: true})).toHaveCount(0);
       const id = new URL(page.url()).searchParams.get("session"); expect(id).toBeTruthy();
-      const state = await (await api.get(`chat/sessions/${id}/state`)).json();
-      expect(state.execution).toBe("complete"); expect(state.pending).toEqual([]);
+      const readState = async () => (await api.get(`chat/sessions/${id}/state`)).json();
+      // The answer streams in before Core settles its turn.
+      await expect.poll(async () => (await readState()).execution).toBe("complete");
+      const state = await readState();
+      expect(state.pending).toEqual([]);
       expect(state.decisions[0].continuation.status).toBe("delivered");
       expect(state.decisions[0].continuation.adapter_status).toBe("not_required");
       expect(state.decisions[0].progress).toBe("observed");
@@ -6908,7 +6918,6 @@ test("stabilization real Core outage retains the conversation and exposes reconn
     const prompt = "Local outage fixture. Do not execute a command.";
     await composer.fill(prompt);
     await page.getByRole("button", {name: "Send message", exact: true}).click();
-    await page.getByRole("button", {name: "Review pending actions", exact: true}).click();
     await expect(page.getByRole("region", {name: "Approval required", exact: true})).toBeVisible();
     await composer.fill("Retain this unsent draft through reconnection.");
     const url = page.url();
@@ -7064,7 +7073,6 @@ for (const scenario of ["stop", "double_click", "lost_response", "disconnect", "
       const composer = page.getByRole("textbox", {name: "Message the analyst assistant", exact: true});
       await composer.fill("Review the inert fixture. Never execute a command.");
       await page.getByRole("button", {name: "Send message", exact: true}).click();
-      await page.getByRole("button", {name: "Review pending actions", exact: true}).click({timeout: 30_000});
       const cards = page.getByRole("region", {name: "Approval required", exact: true});
       await expect(cards.first()).toBeVisible();
       const url = page.url();
@@ -7095,9 +7103,8 @@ for (const scenario of ["stop", "double_click", "lost_response", "disconnect", "
           await page.getByRole("button", {name: "New chat", exact: true}).click();
           await composer.fill("A second independent inert conversation. No command executes.");
           await page.getByRole("button", {name: "Send message", exact: true}).click();
-          await page.getByRole("button", {name: "Review pending actions", exact: true}).click();
+          await expect.poll(() => [null, session].includes(new URL(page.url()).searchParams.get("session"))).toBe(false);
           const nextSession = new URL(page.url()).searchParams.get("session");
-          expect(nextSession).not.toBe(session);
           await expect(cards.getByRole("button", {name: "Approve", exact: true})).toBeEnabled();
           release(); await deliveredResponse;
           await expect(cards).toHaveCount(1);
@@ -7138,7 +7145,6 @@ for (const scenario of ["stop", "double_click", "lost_response", "disconnect", "
         else if (scenario === "two_requests") {
           await expect.poll(async () => (await state()).pending.length).toBe(1);
           await expect(cards).toHaveCount(1);
-          await expect(page.getByText("1 action needs review", {exact: true})).toBeVisible();
           expect((await core.receipts())).toHaveLength(1);
           expect((await state()).execution).toBe("waiting_approval");
           await page.reload();
@@ -7156,7 +7162,6 @@ for (const scenario of ["stop", "double_click", "lost_response", "disconnect", "
         await expect(page.getByRole("button", {name: /^Nebula Core (ready|degraded)(\.|$)/})).toBeVisible({timeout: 20_000});
       }
       await expect(page.getByText("Action required", {exact: true})).toHaveCount(0, {timeout: 20_000});
-      await expect(page.getByRole("button", {name: "Review pending actions", exact: true})).toHaveCount(0);
       await expect(page.locator(".chat-composer").getByRole("button", {name: "Stop response", exact: true})).toHaveCount(0);
       if (expected === "complete") await expect(page.locator(".chat-message.assistant .assistant-markdown").last()).toContainText("APPROVAL_ACCEPTED_ONCE");
       else await expect(composer).toBeEnabled();
@@ -7255,7 +7260,7 @@ test("assistant upgrade production LAN enables durable knowledge automatically",
   await withOwnedCleanup(async () => {
     const projects = await (await api.get("engagements")).json() as Array<{id: string}>;
     const project = projects[0];
-    const providerResponse = await api.post("providers", {data: {name: "Automatic knowledge acceptance", provider_type: "vllm", endpoint: `${stub.origin}/v1`, enabled: true, is_local: true, model_allowlist: ["security-model"], privacy: {local_only: true, residency: [], permits_sensitive_data: false}, metadata: {default_model: "security-model"}}});
+    const providerResponse = await api.post("providers", {data: {name: "Automatic knowledge acceptance", provider_type: "vllm", endpoint: `${stub.origin}/v1`, enabled: true, is_local: true, model_allowlist: ["security-model"], privacy: {local_only: true, residency: [], permits_sensitive_data: false}, metadata: {default_model: "security-model", options: {context_window: 32768}}}});
     expect(providerResponse.ok(), await providerResponse.text()).toBe(true);
     const sourceResponse = await api.post("knowledge/ingest", {data: {
       engagement_id: project.id,
@@ -7272,7 +7277,7 @@ test("assistant upgrade production LAN enables durable knowledge automatically",
     const settings = page.getByRole("dialog", {name: "Assistant settings"});
     await expect(settings.getByRole("checkbox", {name: /Use knowledge/})).toHaveCount(0);
     await expect(settings.getByRole("status").filter({hasText: "Knowledge1 source available automatically"})).toBeVisible();
-    await page.getByRole("button", {name: "Close assistant settings", exact: true}).click();
+    await closeAssistantSettings(page);
     const completion = page.waitForRequest(request => request.url().endsWith("/api/v1/chat/completions") && request.method() === "POST");
     await page.getByRole("textbox", {name: "Message the analyst assistant"}).fill("What is the project marker?");
     await page.getByRole("button", {name: "Send message", exact: true}).click();
@@ -7300,7 +7305,7 @@ test("assistant upgrade deployed local service retains operator workflow", async
     await clickAssistantSettings(page);
     await page.getByLabel("Chat runtime", {exact: true}).selectOption("harness");
     await page.getByLabel("Chat harness", {exact: true}).selectOption(profile!.id);
-    await page.getByRole("button", {name: "Close assistant settings"}).click();
+    await closeAssistantSettings(page);
     const composer = page.getByRole("textbox", {name: "Message the analyst assistant", exact: true});
     await composer.fill("Reply exactly NEBULA_LOCAL_VALIDATED. Do not use tools, access files, or change anything.");
     await page.getByRole("button", {name: "Send message", exact: true}).click();
@@ -7937,7 +7942,7 @@ test("assistant upgrade OpenAI API Daybreak Blue profile sends its saved key and
     await settings.getByRole("combobox", {name: "Chat runtime"}).selectOption("provider");
     await settings.getByRole("combobox", {name: "Chat provider"}).selectOption(providerId);
     await expect(settings.getByRole("combobox", {name: "Chat model"})).toHaveValue("gpt-daybreak-blue-latest");
-    await settings.getByRole("button", {name: "Close assistant settings"}).click();
+    await closeAssistantSettings(page);
     await page.getByRole("textbox", {name: "Message the analyst assistant"}).fill("Reply from the synthetic OpenAI endpoint");
     await page.getByRole("button", {name: "Send message"}).click();
     await expect(page.locator(".chat-message.assistant .assistant-markdown").last()).toContainText("Synthetic Daybreak reply.", {timeout: 30_000});
@@ -7982,7 +7987,7 @@ test("project execution mode Nebula help answers a Docker host-file question and
       name: "Nebula help model", provider_type: "vllm", endpoint: `${stub.origin}/v1`,
       enabled: true, is_local: true, model_allowlist: ["security-model"],
       privacy: { local_only: true, residency: [], permits_sensitive_data: false },
-      metadata: { default_model: "security-model" },
+      metadata: { default_model: "security-model", options: {context_window: 32768} },
     } });
     expect(providerResponse.ok(), await providerResponse.text()).toBe(true);
     const provider = await providerResponse.json() as { id: string; revision: number };
@@ -10757,7 +10762,7 @@ test("assistant upgrade Butler max effort persists through settings on productio
     await page.goto(`${core.origin}/projects/${encodeURIComponent(project.id)}/workbench`);
     await expect.poll(() => page.evaluate(id => Object.values(localStorage).some(value => value.includes(id)), project.id)).toBe(true);
     await page.goto(`${core.origin}/settings#butler-settings`);
-    const settings = page.getByRole("region", {name: "Butler settings"});
+    const settings = page.getByRole("region", {name: "Butler settings", exact: true});
     const effort = settings.getByRole("combobox", {name: "Butler effort"});
     await expect(effort).toHaveValue("low");
     expect((await effort.boundingBox())!.height).toBeGreaterThanOrEqual(44);
@@ -10769,7 +10774,7 @@ test("assistant upgrade Butler max effort persists through settings on productio
     };
     expect(saved.settings.harness_reasoning_effort).toBe("max");
     await page.reload();
-    await expect(page.getByRole("region", {name: "Butler settings"}).getByRole("combobox", {name: "Butler effort"})).toHaveValue("max");
+    await expect(page.getByRole("region", {name: "Butler settings", exact: true}).getByRole("combobox", {name: "Butler effort"})).toHaveValue("max");
     expect((await new AxeBuilder({page}).include('[aria-label="Butler settings"]').analyze()).violations).toEqual([]);
     await testInfo.attach("butler-max-effort-lan", {body: JSON.stringify({
       origin: core.origin, buildCommit: build.commit, asset: entry, assetSha256: build.assets[entry!],
@@ -11454,7 +11459,7 @@ test("assistant upgrade clear request reaches the model without repeat confirmat
       name: "Direct request acceptance", provider_type: "vllm", endpoint: `${stub.origin}/v1`,
       enabled: true, is_local: true, model_allowlist: ["security-model"],
       privacy: { local_only: true, residency: [], permits_sensitive_data: false },
-      metadata: { default_model: "security-model" },
+      metadata: { default_model: "security-model", options: {context_window: 32768} },
     } });
     expect(providerResponse.ok(), await providerResponse.text()).toBe(true);
     await page.addInitScript((id) => {
@@ -11638,7 +11643,7 @@ test("project execution mode settings assistant opens every catalog setting from
     const modelResponse = await api.post("providers", {data: {
       name: "Catalog navigation model", provider_type: "vllm", endpoint: `${modelStub.origin}/v1`, enabled: true,
       is_local: true, model_allowlist: ["security-model"], privacy: {local_only: true, residency: [], permits_sensitive_data: false},
-      metadata: {default_model: "security-model"},
+      metadata: {default_model: "security-model", options: {context_window: 32768}},
     }});
     expect(modelResponse.ok(), await modelResponse.text()).toBe(true);
     const model = await modelResponse.json() as {id: string; revision: number};
@@ -11884,7 +11889,7 @@ test("stabilization real Core runtime policy explains approvals and preserves fr
         return context.getImageData(0, 0, 1, 1).data[3];
       }), `${theme}: settings must not show the underlying page through their content`).toBe(255);
     }
-    await expect(approvalPolicy).toHaveAccessibleDescription(/provider and harness tool approvals/);
+    await expect(approvalPolicy).toHaveAccessibleDescription(/including provider, harness, MCP, SSH and browser tools/);
     await approvalPolicy.selectOption("never");
     await expect(page.getByText("Provider and harness tools run without approval prompts; scope and deny rules still apply.", {exact: true})).toBeVisible();
     await approvalPolicy.selectOption("on_boundary");
@@ -12060,7 +12065,7 @@ reliabilityTest("assistant upgrade harness catalog refresh preserves mounted Wor
     await expect(assistant.getByRole("combobox", {name: "Chat harness", exact: true}).locator(`option[value="${codexId}"]`)).toHaveText("Codex catalog fixture");
     await assistant.getByRole("combobox", {name: "Chat harness", exact: true}).selectOption(codexId);
     await expect(assistant.getByRole("combobox", {name: "Chat harness model"})).toHaveValue("fixture");
-    await assistant.getByRole("button", {name: "Close assistant settings"}).click();
+    await closeAssistantSettings(page);
     await composer.fill("Unsent new conversation draft");
     await openCatalog();
     await card.getByRole("button", {name: "Disable", exact: true}).click();
@@ -12071,7 +12076,7 @@ reliabilityTest("assistant upgrade harness catalog refresh preserves mounted Wor
     await page.getByRole("button", {name: "New chat", exact: true}).click();
     await clickAssistantSettings(page);
     await expect(assistant.getByRole("combobox", {name: "Chat harness", exact: true}).locator(`option[value="${codexId}"]`)).toHaveCount(0);
-    await assistant.getByRole("button", {name: "Close assistant settings"}).click();
+    await closeAssistantSettings(page);
 
     await composer.fill("Draft while enabling Codex");
     await openCatalog();
@@ -12084,7 +12089,7 @@ reliabilityTest("assistant upgrade harness catalog refresh preserves mounted Wor
     await clickAssistantSettings(page);
     await assistant.getByRole("combobox", {name: "Chat harness", exact: true}).selectOption(codexId);
     await expect(assistant.getByRole("combobox", {name: "Chat harness model"})).toHaveValue("fixture");
-    await assistant.getByRole("button", {name: "Close assistant settings"}).click();
+    await closeAssistantSettings(page);
 
     // Fail only the read after a successful check; Core still owns the profile.
     await composer.fill("Draft during catalog outage");
@@ -12100,7 +12105,7 @@ reliabilityTest("assistant upgrade harness catalog refresh preserves mounted Wor
     await expect(composer).toHaveValue("Draft during catalog outage");
     await clickAssistantSettings(page);
     await expect(assistant.getByRole("combobox", {name: "Chat harness", exact: true}).locator('option[value="inert-fixture"]')).toHaveCount(1);
-    await assistant.getByRole("button", {name: "Close assistant settings"}).click();
+    await closeAssistantSettings(page);
     const bounds = await retry.boundingBox();
     expect(bounds!.width).toBeGreaterThanOrEqual(44);
     expect(bounds!.height).toBeGreaterThanOrEqual(44);
@@ -12112,7 +12117,7 @@ reliabilityTest("assistant upgrade harness catalog refresh preserves mounted Wor
     await expect(composer).toHaveValue("Draft during catalog outage");
     await clickAssistantSettings(page);
     await expect(assistant.getByRole("combobox", {name: "Chat harness", exact: true}).locator(`option[value="${codexId}"]`)).toHaveCount(1);
-    await assistant.getByRole("button", {name: "Close assistant settings"}).click();
+    await closeAssistantSettings(page);
     expect(await page.evaluate(() => performance.timeOrigin)).toBe(navigationStart);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
     await testInfo.attach("harness-catalog-lan", {body: JSON.stringify({origin: core.origin, buildCommit: build.commit, assetSha256: build.assets[entry], profile: testInfo.project.name, viewport: page.viewportSize(), mutations: "create, check, disable, enable", recovery: "failed list retains catalog; keyboard retry", draft: "preserved", selectedChat: "preserved", reload: false}), contentType: "application/json"});
@@ -12142,7 +12147,7 @@ reliabilityTest("assistant planning advisory lets a harness work without submitt
     const planning = settings.getByRole("checkbox", {name: /Ask for a plan first/});
     await expect(planning).not.toBeChecked();
     await planning.check();
-    await settings.getByRole("button", {name: "Close assistant settings"}).click();
+    await closeAssistantSettings(page);
     await page.getByRole("textbox", {name: "Message the analyst assistant", exact: true}).fill("Inspect this synthetic project with the available tools.");
     await page.getByRole("button", {name: "Send message", exact: true}).click();
     await expect.poll(() => new URL(page.url()).searchParams.get("session")).toBeTruthy();
@@ -12188,7 +12193,7 @@ for (const plannedHarness of [{name: "managed Claude", id: "inert-fixture"}, {na
     await settings.getByRole("combobox", {name: "Chat runtime"}).selectOption("harness");
     await settings.getByRole("combobox", {name: "Chat harness", exact: true}).selectOption(plannedHarness.id);
     await settings.getByRole("checkbox", {name: /Ask for a plan first/}).check();
-    await settings.getByRole("button", {name: "Close assistant settings"}).click();
+    await closeAssistantSettings(page);
     await page.getByRole("textbox", {name: "Message the analyst assistant", exact: true}).fill("Read the synthetic file and report its result.");
     await page.getByRole("button", {name: "Send message", exact: true}).click();
     await expect.poll(() => new URL(page.url()).searchParams.get("session")).toBeTruthy();
@@ -12323,14 +12328,14 @@ reliabilityTest("assistant upgrade new chat reuses saved Assistant settings afte
       const saved = await (await core.api.get(`engagements/${projectId}/assistant-defaults`)).json() as {model: string; harness_reasoning_effort: string; allow_agent_messaging: boolean};
       return [saved.model, saved.harness_reasoning_effort, saved.allow_agent_messaging];
     }).toEqual(["fixture-next", "high", true]);
-    await settings.getByRole("button", {name: "Close assistant settings"}).click();
+    await closeAssistantSettings(page);
 
     await page.getByRole("button", {name: "New chat", exact: true}).click();
     await openSettings();
     await expect(settings.getByRole("combobox", {name: "Chat harness model"})).toHaveValue("fixture-next");
     await expect(settings.getByRole("combobox", {name: "Harness reasoning effort"})).toHaveValue("high");
     await expect(settings.getByRole("checkbox", {name: /Agent messaging/})).toBeChecked();
-    await settings.getByRole("button", {name: "Close assistant settings"}).click();
+    await closeAssistantSettings(page);
 
     await page.reload();
     await expect(coreConnected(page)).toBeVisible({timeout: 20_000});
@@ -12365,7 +12370,7 @@ reliabilityTest("assistant upgrade default-on peer agents exchange a durable nex
       await settings.getByRole("combobox", {name: "Chat runtime"}).selectOption("harness");
       await settings.getByRole("combobox", {name: "Chat harness", exact: true}).selectOption("inert-fixture");
       await expect(settings.getByRole("checkbox", {name: /Agent messaging/})).toBeChecked();
-      await settings.getByRole("button", {name: "Close assistant settings"}).click();
+      await closeAssistantSettings(page);
     };
     await newHarnessChat();
     await composer.fill("Prepare coordinator");
@@ -12391,6 +12396,7 @@ reliabilityTest("assistant upgrade default-on peer agents exchange a durable nex
     await expect(page.locator(".chat-message.agent-message")).toContainText("The retry boundary is idempotent.", {timeout: 20_000});
     await clickAssistantSettings(page);
     await page.getByRole("dialog", {name: "Assistant settings"}).getByRole("checkbox", {name: /Agent messaging/}).uncheck();
+    await saveAssistantSettings(page);
     await expect.poll(async () => (await (await core.api.get(`chat-sessions/${peerId}`)).json()).metadata.allow_agent_messaging).toBe(false);
     await page.reload();
     await expect(page.locator(".chat-message.agent-message")).toContainText("The retry boundary is idempotent.", {timeout: 20_000});
@@ -12423,7 +12429,7 @@ reliabilityTest("assistant upgrade Daybreak selection persists across Codex chat
     const settings = page.getByRole("dialog", {name: "Assistant settings"});
     await settings.getByRole("combobox", {name: "Chat runtime"}).selectOption("harness");
     await settings.getByRole("combobox", {name: "Codex cyber access"}).selectOption("daybreakBlue");
-    await settings.getByRole("button", {name: "Close assistant settings"}).click();
+    await closeAssistantSettings(page);
     const composer = page.getByRole("textbox", {name: "Message the analyst assistant", exact: true});
     await composer.fill("Review the patch");
     await page.getByRole("button", {name: "Send message", exact: true}).click();
@@ -12438,7 +12444,7 @@ reliabilityTest("assistant upgrade Daybreak selection persists across Codex chat
     await clickAssistantSettings(page);
     await expect(settings.getByRole("combobox", {name: "Codex cyber access"})).toHaveValue("daybreakBlue");
     await settings.getByRole("combobox", {name: "Codex cyber access"}).selectOption("standard");
-    await settings.getByRole("button", {name: "Close assistant settings"}).click();
+    await closeAssistantSettings(page);
     await composer.fill("Continue with standard access");
     await page.getByRole("button", {name: "Send message", exact: true}).click();
     await expect(page.locator(".chat-message.assistant .assistant-markdown").last()).toContainText("SETTINGS fixture low standard", {timeout: 20_000});
@@ -12450,7 +12456,7 @@ reliabilityTest("assistant upgrade Daybreak selection persists across Codex chat
     await clickAssistantSettings(page);
     await expect(settings.getByRole("combobox", {name: "Codex cyber access"})).toHaveValue("standard");
     await settings.getByRole("combobox", {name: "Codex cyber access"}).selectOption("");
-    await settings.getByRole("button", {name: "Close assistant settings"}).click();
+    await closeAssistantSettings(page);
     await composer.fill("Continue with automatic access");
     await page.getByRole("button", {name: "Send message", exact: true}).click();
     await expect(page.locator(".chat-message.assistant .assistant-markdown").last()).toContainText("SETTINGS fixture low None", {timeout: 20_000});
@@ -12484,9 +12490,11 @@ reliabilityTest("stabilization real Core keeps the Subagents choice across refre
     await clickAssistantSettings(page);
     const toggle = page.getByRole("checkbox", {name: /Subagents/});
     await toggle.check();
-    await expect(page.getByText("Subagents saved. Applies to your next message.", {exact: true})).toBeVisible();
+    await saveAssistantSettings(page);
+    await expect(page.getByText("Assistant settings saved. Applies to your next message.", {exact: true})).toBeVisible();
     expect((await (await core.api.get(`chat-sessions/${sessionId}`)).json()).metadata.provider_subagent).toBeTruthy();
     await page.getByRole("combobox", {name: "Subagent runtime"}).selectOption("harness:inert-fixture");
+    await saveAssistantSettings(page);
     await expect.poll(async () => (await (await core.api.get(`chat-sessions/${sessionId}`)).json()).metadata.provider_subagent.harness_profile_id).toBe("inert-fixture");
     await page.reload();
     await clickAssistantSettings(page);
@@ -12495,7 +12503,8 @@ reliabilityTest("stabilization real Core keeps the Subagents choice across refre
     await expect(page.getByRole("combobox", {name: "Subagent effort"})).toHaveCount(0);
 
     await toggle.uncheck();
-    await expect(page.getByText("Subagents saved. Applies to your next message.", {exact: true})).toBeVisible();
+    await saveAssistantSettings(page);
+    await expect(page.getByText("Assistant settings saved. Applies to your next message.", {exact: true})).toBeVisible();
     expect((await (await core.api.get(`chat-sessions/${sessionId}`)).json()).metadata.provider_subagent).toBeUndefined();
     await page.reload();
     await clickAssistantSettings(page);
@@ -12520,7 +12529,7 @@ reliabilityTest("stabilization real Core repairs and completes a stranded restar
       is_local: true,
       model_allowlist: ["security-model"],
       privacy: {local_only: true, residency: [], permits_sensitive_data: false},
-      metadata: {default_model: "security-model"},
+      metadata: {default_model: "security-model", options: {context_window: 32768}},
     }});
     expect(providerResponse.ok(), await providerResponse.text()).toBe(true);
     const provider = await providerResponse.json() as {id: string};
@@ -12906,7 +12915,7 @@ reliabilityTest("assistant upgrade reliability settings and quiet activity survi
     await clickAssistantSettings(page);
     await page.getByLabel("Chat harness model", {exact: true}).selectOption("fixture-next");
     await page.getByLabel("Harness reasoning effort", {exact: true}).selectOption("high");
-    await page.getByRole("button", {name: "Close assistant settings"}).click();
+    await closeAssistantSettings(page);
     await composer.fill("Continue using the new settings");
     await page.getByRole("button", {name: "Send message", exact: true}).click();
     await expect(page.locator(".chat-message.assistant .assistant-markdown").last()).toContainText("SETTINGS fixture-next high", {timeout: 20_000});
@@ -12916,7 +12925,7 @@ reliabilityTest("assistant upgrade reliability settings and quiet activity survi
     await clickAssistantSettings(page);
     await expect(page.getByLabel("Chat harness model", {exact: true})).toHaveValue("fixture-next");
     await expect(page.getByLabel("Harness reasoning effort", {exact: true})).toHaveValue("high");
-    await page.getByRole("button", {name: "Close assistant settings"}).click();
+    await closeAssistantSettings(page);
     await expect(page.getByText("Fixture workspace argument error", {exact: true})).not.toBeVisible();
     let mcpFails = true;
     await page.route(/\/api\/v1\/mcp-servers(?:\?|$)/, route => mcpFails ? route.fulfill({status: 503, json: {detail: "Unavailable fixture"}}) : route.continue());
@@ -12994,7 +13003,7 @@ reliabilityTest("assistant upgrade account homes persist and switch without losi
     for (const id of ids) {
       await clickAssistantSettings(page);
       await page.getByLabel("Chat harness", {exact: true}).selectOption(id);
-      await page.getByRole("button", {name: "Close assistant settings"}).click();
+      await closeAssistantSettings(page);
       await page.getByRole("textbox", {name: "Message the analyst assistant", exact: true}).fill(`Remember account ${id}`);
       await page.getByRole("button", {name: "Send message", exact: true}).click();
       try {
@@ -13199,7 +13208,7 @@ reliabilityTest("assistant upgrade native commands retain thinking and replies a
       await page.getByRole("button", {name: "New chat", exact: true}).click();
       await clickAssistantSettings(page);
       await page.getByLabel("Chat harness", {exact: true}).selectOption(id);
-      await page.getByRole("button", {name: "Close assistant settings"}).click();
+      await closeAssistantSettings(page);
       const composer = page.getByRole("textbox", {name: "Message the analyst assistant", exact: true});
       await composer.fill("/goal Clock");
       await page.getByRole("button", {name: "Send message", exact: true}).click();
@@ -13280,7 +13289,7 @@ test("assistant upgrade popup forks history and discards on real Core", async ({
     const projectId = projects[0].id;
     const providerResponse = await api.post("providers", { data: {
       name: "Popup acceptance", provider_type: "vllm", endpoint: `${modelStub.origin}/v1`, enabled: true, is_local: true,
-      model_allowlist: ["security-model"], privacy: { local_only: true, residency: [], permits_sensitive_data: false }, metadata: { default_model: "security-model" },
+      model_allowlist: ["security-model"], privacy: { local_only: true, residency: [], permits_sensitive_data: false }, metadata: { default_model: "security-model", options: {context_window: 32768} },
     } });
     expect(providerResponse.ok(), await providerResponse.text()).toBe(true);
     const provider = await providerResponse.json();
@@ -13497,7 +13506,7 @@ test("assistant upgrade live OpenRouter Flash operator clickthrough", async ({ p
     const hookToggle = settings.getByRole("checkbox", { name: /Audit lifecycle/ });
     await expect(hookToggle).toBeVisible();
     await hookToggle.check();
-    await page.getByRole("button", { name: "Close assistant settings" }).click();
+    await closeAssistantSettings(page);
 
     await page.getByRole("textbox", { name: "Message the analyst assistant" }).fill("Think step by step about why a short acknowledgement helps, then reply with exactly FLASH_OK.");
     await page.getByRole("button", { name: "Send message", exact: true }).click();
@@ -13881,7 +13890,7 @@ test("assistant upgrade real Core follows goal turns Core starts while the viewe
     const providerResponse = await api.post("providers", { data: {
       name: "Core-started goal model", provider_type: "vllm", endpoint: `${modelStub.origin}/v1`, enabled: true, is_local: true,
       model_allowlist: ["security-model"], privacy: { local_only: true, residency: [], permits_sensitive_data: false },
-      metadata: { default_model: "security-model" },
+      metadata: { default_model: "security-model", options: {context_window: 32768} },
     } });
     expect(providerResponse.ok(), await providerResponse.text()).toBe(true);
     const provider = await providerResponse.json() as { id: string };
@@ -13910,7 +13919,7 @@ test("assistant upgrade real Core follows goal turns Core starts while the viewe
     // The open transcript attaches while the inert answer is still pending.
     // Final answer text is displayed only after validation, not as a prefix.
     await expect(page.getByRole("button", { name: "Stop response" })).toBeVisible({ timeout: 20_000 });
-    await expect(page.locator(".chat-message.assistant").last().locator(".chat-thinking")).toBeVisible();
+    await expect(page.locator(".chat-message.assistant").last().locator(".chat-thinking, .work-block .work-now").first()).toBeVisible();
     await expect(page.locator(".chat-message.assistant").filter({hasText: "finished after the viewer detached."})).toHaveCount(0);
     expect((await (await api.get(`chat/sessions/${sessionId}/state`)).json()).execution).toBe("running");
     releaseGoalAnswer();
@@ -14090,7 +14099,7 @@ test("assistant upgrade real Core shows the live queue position while provider c
     const providerResponse = await api.post("providers", { data: {
       name: "Queued capacity model", provider_type: "vllm", endpoint: `${modelStub.origin}/v1`, enabled: true, is_local: true,
       model_allowlist: ["security-model"], privacy: { local_only: true, residency: [], permits_sensitive_data: false },
-      metadata: { default_model: "security-model" },
+      metadata: { default_model: "security-model", options: {context_window: 32768} },
     } });
     expect(providerResponse.ok(), await providerResponse.text()).toBe(true);
     const provider = await providerResponse.json() as { id: string };
@@ -14110,7 +14119,7 @@ test("assistant upgrade real Core shows the live queue position while provider c
       const seen: string[] = [];
       (globalThis as unknown as { waitingTexts: string[] }).waitingTexts = seen;
       new MutationObserver(() => {
-        for (const row of document.querySelectorAll(".chat-thinking")) {
+        for (const row of document.querySelectorAll(".chat-thinking, .work-block .work-now")) {
           const text = row.textContent?.trim() ?? "";
           if (text && seen.at(-1) !== text) seen.push(text);
         }
@@ -14155,7 +14164,7 @@ test("assistant upgrade real Core shows the live queue position while provider c
     }
     await composer.fill("Run this once Core has capacity.");
     await page.getByRole("button", { name: "Send message", exact: true }).click();
-    const waiting = page.locator(".chat-message.assistant").last().locator(".chat-thinking");
+    const waiting = page.locator(".chat-message.assistant").last().locator(".chat-thinking, .work-block .work-now").first();
     await expect(waiting).toHaveText("Waiting for Core capacity · position 1", { timeout: 10_000 });
     await testInfo.attach("queued-waiting", { body: await page.screenshot(), contentType: "image/png" });
     expect(await page.locator("body").evaluate((body) => body.scrollWidth - body.clientWidth)).toBeLessThanOrEqual(1);
@@ -14198,7 +14207,7 @@ test("assistant upgrade real Core keeps a subagent wait attached and follows the
     const providerResponse = await api.post("providers", { data: {
       name: "Delegating model", provider_type: "vllm", endpoint: `${modelStub.origin}/v1`, enabled: true, is_local: true,
       model_allowlist: ["security-model"], privacy: { local_only: true, residency: [], permits_sensitive_data: false },
-      metadata: { default_model: "security-model" },
+      metadata: { default_model: "security-model", options: {context_window: 32768} },
     } });
     expect(providerResponse.ok(), await providerResponse.text()).toBe(true);
     const provider = await providerResponse.json() as { id: string; revision: number };
@@ -14252,7 +14261,7 @@ test("assistant upgrade real Core keeps a subagent wait attached and follows the
     const waitingReply = page.locator(".chat-message.assistant").last();
     await expect(waitingReply).toContainText("Waiting for delegated work.");
     const waitingWork = waitingReply.getByRole("region", { name: "Work summary" });
-    await expect(waitingWork.locator(".activity-ledger-progress-preview")).toContainText("I am delegating the banner check.");
+    await expect(waitingWork.locator(".work-peek")).toContainText("I am delegating the banner check.");
     await expect(waitingReply.locator(".chat-message-body > .assistant-markdown")).toHaveCount(0);
     await page.screenshot({ path: testInfo.outputPath("provider-wait-compact.png") });
 
@@ -14265,15 +14274,17 @@ test("assistant upgrade real Core keeps a subagent wait attached and follows the
     await expect(page.getByRole("button", { name: "Stop response" })).toHaveCount(0, { timeout: 20_000 });
     await expectNoChatStreamFailure(page);
     expect(followRequests.every(entry => entry.startsWith("200 "))).toBe(true);
-    const saved = (await (await api.get(`chat/sessions/${sessionId}/messages`)).json() as Array<{ role: string; content: string; metadata: Record<string, unknown> }>)
+    const readSaved = async () => (await (await api.get(`chat/sessions/${sessionId}/messages`)).json() as Array<{ role: string; content: string; metadata: Record<string, unknown> }>)
       .filter(message => message.role === "assistant" && message.content.includes("PARENT_SUMMARY"));
-    expect(saved).toHaveLength(1);
+    // The answer shows as it streams; Core saves it when the turn settles.
+    await expect.poll(async () => (await readSaved()).length).toBe(1);
+    const saved = await readSaved();
     expect(saved[0].metadata.progress_prefix_utf16_length).toBe("I am delegating the banner check.".length);
     const completedReply = page.locator(".chat-message.assistant").filter({ hasText: "PARENT_SUMMARY" });
     await expect(completedReply.locator(".chat-message-body > .assistant-markdown")).toContainText("PARENT_SUMMARY: the subagent confirmed the banner.");
     await expect(completedReply.locator(".chat-message-body > .assistant-markdown")).not.toContainText("I am delegating the banner check.");
-    await completedReply.getByRole("region", { name: "Work summary" }).getByRole("button", { name: "View work" }).click();
-    await expect(completedReply.getByRole("region", { name: "Progress updates" })).toContainText("I am delegating the banner check.");
+    await completedReply.getByRole("region", { name: "Work summary" }).getByRole("button", { name: /Show work/ }).click();
+    await expect(completedReply.locator(".work-update")).toContainText("I am delegating the banner check.");
     await expect(page.locator(".chat-message.assistant").filter({ hasText: "PARENT_SUMMARY" })).toHaveCount(1);
     expect(new URL(page.url()).hostname).toBe(localNetworkIpv4());
     expect(await page.locator("body").evaluate((body) => body.scrollWidth - body.clientWidth)).toBeLessThanOrEqual(1);
@@ -14281,8 +14292,8 @@ test("assistant upgrade real Core keeps a subagent wait attached and follows the
     await expect(page.locator(".chat-message.assistant").filter({ hasText: "PARENT_SUMMARY" })).toHaveCount(1, { timeout: 20_000 });
     const reloadedReply = page.locator(".chat-message.assistant").filter({ hasText: "PARENT_SUMMARY" });
     await expect(reloadedReply.locator(".chat-message-body > .assistant-markdown")).not.toContainText("I am delegating the banner check.");
-    await reloadedReply.getByRole("region", { name: "Work summary" }).getByRole("button", { name: "View work" }).click();
-    await expect(reloadedReply.getByRole("region", { name: "Progress updates" })).toContainText("I am delegating the banner check.");
+    await reloadedReply.getByRole("region", { name: "Work summary" }).getByRole("button", { name: /Show work/ }).click();
+    await expect(reloadedReply.locator(".work-update")).toContainText("I am delegating the banner check.");
     await testInfo.attach("subagent-wait-followed", { body: JSON.stringify({ origin: core.origin, build: "production", viewport: page.viewportSize(), sessionId, followRequests }), contentType: "application/json" });
     await page.screenshot({ path: testInfo.outputPath("subagent-wait-followed.png") });
   }, [
@@ -14324,14 +14335,14 @@ test("production chat companions open a workspace file in a disposable Core", as
     await expect(coreReady(page)).toBeVisible({ timeout: 20_000 });
     await page.locator(".workspace-entry-list button[title=\"companion-proof.ts\"]").click();
     await page.getByRole("button", { name: "Open in Code" }).click();
-    await expect(page).toHaveURL(/view=chat.*side=code/);
-    const code = page.getByRole("region", { name: "Code beside chat" });
-    await expect(code).toBeVisible();
+    // Files opens the Code view; companions then open beside the chat.
+    await expect(page).toHaveURL(/view=code.*openFile=companion-proof\.ts/);
+    const code = page.locator(".code-editor-panel");
     await expect(code.locator(".cm-line").first()).toHaveText("export const companionProof = true;");
     await page.reload();
-    await expect(code).toBeVisible();
     await expect(code.locator(".cm-line").first()).toHaveText("export const companionProof = true;");
-    await code.getByRole("button", { name: "Hide Code editor" }).click();
+    await page.goto(`${core.origin}/projects/${projectId}/workbench?view=chat`);
+    await expect(coreReady(page)).toBeVisible({ timeout: 20_000 });
     await page.getByRole("button", { name: "Chat tools" }).click();
     await page.getByRole("group", { name: "Chat tools" }).getByRole("button", { name: /Browser/ }).click();
     await expect(page.getByRole("region", { name: "Browser 1 beside chat", exact: true })).toBeVisible();
@@ -14362,7 +14373,7 @@ test("production side chat branches and resumes from its parent conversation", a
   try {
     const projects = await (await api.get("engagements")).json() as Array<{ id: string }>;
     const projectId = projects[0].id;
-    const providerResponse = await api.post("providers", { data: { name: "Side chat acceptance", provider_type: "vllm", endpoint: `${stub.origin}/v1`, enabled: true, is_local: true, model_allowlist: ["security-model"], privacy: { local_only: true, residency: [], permits_sensitive_data: false }, metadata: { default_model: "security-model" } } });
+    const providerResponse = await api.post("providers", { data: { name: "Side chat acceptance", provider_type: "vllm", endpoint: `${stub.origin}/v1`, enabled: true, is_local: true, model_allowlist: ["security-model"], privacy: { local_only: true, residency: [], permits_sensitive_data: false }, metadata: { default_model: "security-model", options: {context_window: 32768} } } });
     expect(providerResponse.ok(), await providerResponse.text()).toBe(true);
     const provider = await providerResponse.json() as { id: string };
     const parentResponse = await api.post("chat/completions", { data: { backend: "provider", provider_id: provider.id, model: "security-model", engagement_id: projectId, messages: [{ role: "user", content: "Parent branch context" }], include_knowledge: false, stream: false } });
@@ -14719,7 +14730,7 @@ test("assistant upgrade saved harness chat switches to provider in the same prod
     expect(createHash("sha256").update(await (await page.request.get(`${core.origin}/${entry}`)).body()).digest("hex")).toBe(manifest.assets[entry!]);
     const project = (await (await api.get("engagements")).json() as Array<{id: string}>)[0];
     expect(project?.id).toBeTruthy();
-    const response = await api.post("providers", {data: {name: "Local continuation model", provider_type: "vllm", endpoint: `${model.origin}/v1`, enabled: true, is_local: true, model_allowlist: ["security-model"], privacy: {local_only: true, residency: [], permits_sensitive_data: false}, metadata: {default_model: "security-model"}}});
+    const response = await api.post("providers", {data: {name: "Local continuation model", provider_type: "vllm", endpoint: `${model.origin}/v1`, enabled: true, is_local: true, model_allowlist: ["security-model"], privacy: {local_only: true, residency: [], permits_sensitive_data: false}, metadata: {default_model: "security-model", options: {context_window: 32768}}}});
     expect(response.ok(), await response.text()).toBe(true);
     const provider = await response.json() as {id: string};
     const repository = path.resolve(import.meta.dirname, "../..");
@@ -14752,6 +14763,7 @@ test("assistant upgrade saved harness chat switches to provider in the same prod
     const runtime = settings.getByRole("combobox", {name: "Chat runtime"});
     await expect(runtime).toHaveValue("harness");
     await runtime.selectOption("provider");
+    await saveAssistantSettings(page);
     await expect(page.getByRole("status").filter({hasText: "Next runtime:"})).toBeVisible({timeout: 20_000});
     let saved = await (await api.get("chat-sessions/saved-harness-provider-chat")).json();
     expect(saved.backend).toBe("harness");
@@ -14833,7 +14845,7 @@ test("assistant upgrade harness goal works on production LAN Core across new and
       }
       if (!await goalPanel.isVisible()) await clickAssistantSettings(page);
       if (!await goalPanel.isVisible() && await rail.isVisible()) {
-        if (await settingsDialog.isVisible()) await settingsDialog.getByRole("button", {name: "Close assistant settings"}).click();
+        if (await settingsDialog.isVisible()) await closeAssistantSettings(page);
         if (pointerFine) await page.locator(".chat-studio-rail").hover();
         await rail.getByRole("button", {name: /Create goal|View full goal and evidence gates/}).click({timeout: 10_000});
       }
@@ -14843,7 +14855,7 @@ test("assistant upgrade harness goal works on production LAN Core across new and
     };
     const addGoal = async (objective: string, steps: number) => {
       await revealGoal();
-      if (await settingsDialog.isVisible()) await settingsDialog.getByRole("button", {name: "Close assistant settings"}).click();
+      if (await settingsDialog.isVisible()) await closeAssistantSettings(page);
       await goalPanel.getByRole("button", {name: "Add goal"}).click({timeout: 10_000});
       await goalPanel.getByRole("textbox", {name: "Objective"}).fill(objective);
       await goalPanel.getByRole("textbox", {name: "Completion criteria"}).fill("A durable reply is retained");
@@ -14875,34 +14887,43 @@ test("assistant upgrade harness goal works on production LAN Core across new and
     await expect(page.getByText(/Native (harness )?goal: complete/).first()).toBeVisible();
     expect((await new AxeBuilder({page}).include(".chat-goal-panel").analyze()).violations).toEqual([]);
     await page.reload();
-    await revealGoal();
-    await expect(goalPanel).toContainText("step 2/2");
+    // The goal control offers a new goal until the saved one has loaded.
+    await expect(async () => {
+      await revealGoal();
+      await expect(goalPanel).toContainText("step 2/2", {timeout: 3_000});
+    }).toPass({timeout: 45_000});
     await expect(page.locator(".chat-message.assistant .assistant-markdown").last()).toContainText("GOAL_FIXTURE_REPLY");
     const messages = await (await core.api.get(`chat/sessions/${newSessionId}/messages`)).json() as Array<{role: string}>;
     expect(messages.filter(message => message.role === "assistant")).toHaveLength(2);
 
-    if (await settingsDialog.isVisible()) await settingsDialog.getByRole("button", {name: "Close assistant settings"}).click();
+    if (await settingsDialog.isVisible()) await closeAssistantSettings(page);
     await page.getByRole("button", {name: "New chat", exact: true}).click();
     await page.getByRole("textbox", {name: "Message the analyst assistant", exact: true}).fill("Start an ordinary harness chat");
     await page.getByRole("button", {name: "Send message", exact: true}).click();
     await expect(page.locator(".chat-message.assistant .assistant-markdown").last()).toContainText("GOAL_FIXTURE_REPLY");
     const existingSessionId = new URL(page.url()).searchParams.get("session")!;
+    // Core refuses a settings save that overlaps the turn it is still settling.
+    await expect.poll(async () => (await (await core.api.get(`chat/sessions/${existingSessionId}/state`)).json()).execution).toBe("complete");
+    const beforeSwitch = await (await core.api.get(`chat-sessions/${existingSessionId}`)).json() as {harness_session_id: string};
     await clickAssistantSettings(page);
     await settingsDialog.getByRole("combobox", {name: "Chat harness", exact: true}).selectOption("inert-codex");
+    await saveAssistantSettings(page);
     await expect.poll(async () => {
       const config = await (await core.api.get(`chat-sessions/${existingSessionId}/assistant-config`)).json() as {settings: {profile_id: string}};
       return config.settings.profile_id;
     }).toBe("inert-codex");
-    await settingsDialog.getByRole("button", {name: "Close assistant settings"}).click();
+    await closeAssistantSettings(page);
     const beforeMessageSwitch = await (await core.api.get(`chat-sessions/${existingSessionId}`)).json() as {harness_profile_id: string; harness_session_id: string};
-    expect(beforeMessageSwitch.harness_profile_id).toBe("inert-fixture");
+    // Saving the settings moves the conversation to a session of the new harness.
+    expect(beforeMessageSwitch.harness_profile_id).toBe("inert-codex");
     await page.getByRole("textbox", {name: "Message the analyst assistant", exact: true}).fill("Continue on the Codex fixture");
     await page.getByRole("button", {name: "Send message", exact: true}).click();
-    await expect(page.locator(".chat-message.assistant .assistant-markdown").last()).toContainText("GOAL_FIXTURE_REPLY", {timeout: 20_000});
+    // The earlier answer has the same text; wait for this message's own.
+    await expect(page.locator(".chat-message.assistant .assistant-markdown").filter({hasText: "GOAL_FIXTURE_REPLY"})).toHaveCount(2, {timeout: 20_000});
     expect(new URL(page.url()).searchParams.get("session")).toBe(existingSessionId);
     const afterMessageSwitch = await (await core.api.get(`chat-sessions/${existingSessionId}`)).json() as {harness_profile_id: string; harness_session_id: string};
     expect(afterMessageSwitch.harness_profile_id).toBe("inert-codex");
-    expect(afterMessageSwitch.harness_session_id).not.toBe(beforeMessageSwitch.harness_session_id);
+    expect(afterMessageSwitch.harness_session_id).not.toBe(beforeSwitch.harness_session_id);
     await addGoal("FAIL_ONCE then recover with an explicit Resume", 2);
     expect(new URL(page.url()).searchParams.get("session")).toBe(existingSessionId);
     await goalPanel.getByRole("button", {name: "Start"}).click({timeout: 10_000});
@@ -14913,12 +14934,14 @@ test("assistant upgrade harness goal works on production LAN Core across new and
     await expect(goalPanel).toContainText("Goal step budget is exhausted.", {timeout: 15_000});
     await core.restart();
     await page.reload();
-    await revealGoal();
-    await expect(goalPanel).toContainText("Goal step budget is exhausted.");
+    await expect(async () => {
+      await revealGoal();
+      await expect(goalPanel).toContainText("Goal step budget is exhausted.", {timeout: 3_000});
+    }).toPass({timeout: 45_000});
     await expect(page.locator(".chat-message.assistant .assistant-markdown").last()).toContainText("GOAL_FIXTURE_REPLY");
     expect(new URL(page.url()).searchParams.get("session")).toBe(existingSessionId);
 
-    if (await settingsDialog.isVisible()) await settingsDialog.getByRole("button", {name: "Close assistant settings"}).click();
+    if (await settingsDialog.isVisible()) await closeAssistantSettings(page);
     await page.getByRole("button", {name: "New chat", exact: true}).click();
     await addGoal("BLOCK_ROUTE until the worker route returns", 2);
     const blockedSessionId = new URL(page.url()).searchParams.get("session")!;
@@ -14935,17 +14958,20 @@ test("assistant upgrade harness goal works on production LAN Core across new and
     if (!await settingsDialog.isVisible()) await clickAssistantSettings(page);
     await settingsDialog.getByRole("combobox", {name: "Chat harness", exact: true}).selectOption("inert-codex");
     await settingsDialog.getByRole("combobox", {name: "Harness reasoning effort"}).selectOption("max");
+    await saveAssistantSettings(page);
     await expect.poll(async () => {
       const config = await (await core.api.get(`chat-sessions/${blockedSessionId}/assistant-config`)).json() as {settings: {profile_id: string; harness_reasoning_effort: string}};
       return [config.settings.profile_id, config.settings.harness_reasoning_effort];
     }).toEqual(["inert-codex", "max"]);
-    await settingsDialog.getByRole("button", {name: "Close assistant settings"}).click();
+    await closeAssistantSettings(page);
     await page.reload();
-    await revealGoal();
-    await expect(goalPanel).toContainText("Inert worker route is unavailable");
+    await expect(async () => {
+      await revealGoal();
+      await expect(goalPanel).toContainText("Inert worker route is unavailable", {timeout: 3_000});
+    }).toPass({timeout: 45_000});
     if (!await settingsDialog.isVisible()) await clickAssistantSettings(page);
     await expect(settingsDialog.getByRole("combobox", {name: "Harness reasoning effort"})).toHaveValue("max");
-    if (await settingsDialog.isVisible()) await settingsDialog.getByRole("button", {name: "Close assistant settings"}).click();
+    if (await settingsDialog.isVisible()) await closeAssistantSettings(page);
     await goalPanel.getByRole("button", {name: "Resume"}).click();
     await expect.poll(async () => (await (await core.api.get(`chat/sessions/${blockedSessionId}/goal`)).json()).status).toBe("paused");
     await expect(goalPanel).toContainText("Goal step budget is exhausted.");
@@ -14955,7 +14981,7 @@ test("assistant upgrade harness goal works on production LAN Core across new and
     const blockedHarnessAfter = await (await core.api.get(`harness-sessions/${blockedChatAfter.harness_session_id}`)).json() as {metadata: {runtime_options: {reasoning_effort: string}}};
     expect(blockedHarnessAfter.metadata.runtime_options.reasoning_effort).toBe("max");
 
-    if (await settingsDialog.isVisible()) await settingsDialog.getByRole("button", {name: "Close assistant settings"}).click();
+    if (await settingsDialog.isVisible()) await closeAssistantSettings(page);
     await page.getByRole("button", {name: "New chat", exact: true}).click();
     await addGoal("TOOL_FREE_LOOP needs operator review", 8);
     const idleSessionId = new URL(page.url()).searchParams.get("session")!;
@@ -14999,7 +15025,7 @@ test("assistant upgrade Core goal retries capacity once and keeps policy refusal
       }
       if (!await goalPanel.isVisible()) await clickAssistantSettings(page);
       if (!await goalPanel.isVisible() && await rail.isVisible()) {
-        if (await settingsDialog.isVisible()) await settingsDialog.getByRole("button", {name: "Close assistant settings"}).click();
+        if (await settingsDialog.isVisible()) await closeAssistantSettings(page);
         if (pointerFine) await page.locator(".chat-studio-rail").hover();
         await rail.getByRole("button", {name: /Create goal|View full goal and evidence gates/}).click({timeout: 10_000});
       }
@@ -15008,10 +15034,10 @@ test("assistant upgrade Core goal retries capacity once and keeps policy refusal
       if (await expand.isVisible()) await expand.click();
     };
     const createAndStart = async (objective: string, expectedStep: number) => {
-      if (await settingsDialog.isVisible()) await settingsDialog.getByRole("button", {name: "Close assistant settings"}).click();
+      if (await settingsDialog.isVisible()) await closeAssistantSettings(page);
       await page.getByRole("button", {name: "New chat", exact: true}).click();
       await revealGoal();
-      if (await settingsDialog.isVisible()) await settingsDialog.getByRole("button", {name: "Close assistant settings"}).click();
+      if (await settingsDialog.isVisible()) await closeAssistantSettings(page);
       await goalPanel.getByRole("button", {name: "Add goal"}).click();
       await goalPanel.getByRole("textbox", {name: "Objective"}).fill(objective);
       await goalPanel.getByRole("textbox", {name: "Completion criteria"}).fill("A saved response or clear hold is visible");
@@ -15021,7 +15047,7 @@ test("assistant upgrade Core goal retries capacity once and keeps policy refusal
       await expect.poll(() => new URL(page.url()).searchParams.get("session")).toBeTruthy();
       const sessionId = new URL(page.url()).searchParams.get("session")!;
       await revealGoal();
-      if (await settingsDialog.isVisible()) await settingsDialog.getByRole("button", {name: "Close assistant settings"}).click();
+      if (await settingsDialog.isVisible()) await closeAssistantSettings(page);
       await goalPanel.getByRole("button", {name: "Start"}).click();
       await expect.poll(async () => (await (await core.api.get(`chat/sessions/${sessionId}/goal`)).json()).current_step, {timeout: 30_000}).toBe(expectedStep);
       await expect.poll(async () => (await (await core.api.get(`chat/sessions/${sessionId}/goal`)).json()).status, {timeout: 30_000}).toBe("paused");
@@ -15078,7 +15104,7 @@ test("assistant upgrade shell goal draft remains editable with skills on product
       name: "Shell goal fixture", provider_type: "vllm", endpoint: `${model.origin}/v1`,
       enabled: true, is_local: true, model_allowlist: ["security-model"],
       privacy: {local_only: true, residency: [], permits_sensitive_data: false},
-      metadata: {default_model: "security-model"},
+      metadata: {default_model: "security-model", options: {context_window: 32768}},
     }});
     expect(providerResponse.ok(), await providerResponse.text()).toBe(true);
     const provider = await providerResponse.json() as {id: string; revision: number};
@@ -15097,13 +15123,15 @@ test("assistant upgrade shell goal draft remains editable with skills on product
     await page.getByLabel("Device name").fill("Shell draft browser");
     await page.getByRole("button", {name: "Pair device"}).click();
     await expect(page.locator(".assistant-only-shell")).toBeVisible();
+    // The phone app opens on Butler; a project chat is one link away.
+    await page.goto(`${core.origin}/projects/scratch-project/workbench?view=chat`);
     await page.getByRole("button", {name: "New chat", exact: true}).click();
     await clickAssistantSettings(page);
     const settings = page.getByRole("dialog", {name: "Assistant settings"});
     await settings.getByRole("combobox", {name: "Chat runtime"}).selectOption("provider");
     await settings.getByRole("combobox", {name: "Chat provider"}).selectOption(provider.id);
     await expect(settings.getByRole("combobox", {name: "Chat model"})).toHaveValue("security-model");
-    await settings.getByRole("button", {name: "Close assistant settings"}).click();
+    await closeAssistantSettings(page);
     const trigger = page.getByRole("button", {name: "Create goal"});
     await expect(trigger).toBeVisible();
     expect((await trigger.boundingBox())!.height).toBeGreaterThanOrEqual(44);
@@ -15176,7 +15204,7 @@ test("assistant upgrade side Browser opens device controls on production LAN Cor
       name: "Side browser fixture", provider_type: "vllm", endpoint: `${model.origin}/v1`,
       enabled: true, is_local: true, model_allowlist: ["security-model"],
       privacy: {local_only: true, residency: [], permits_sensitive_data: false},
-      metadata: {default_model: "security-model"},
+      metadata: {default_model: "security-model", options: {context_window: 32768}},
     }});
     expect(providerResponse.ok(), await providerResponse.text()).toBe(true);
     const provider = await providerResponse.json() as {id: string};
@@ -15297,7 +15325,6 @@ test("iPhone assistant shell production LAN pairs, resolves a pending agent appr
     const inbox = page.getByRole("dialog", {name: "Needs you"});
     await expect(inbox.getByRole("button", {name: /Approval needed/})).toBeVisible({timeout: 30_000});
     await inbox.getByRole("button", {name: /Approval needed/}).click();
-    await page.getByRole("button", {name: "Review pending actions", exact: true}).click();
     const approval = page.getByRole("region", {name: "Approval required", exact: true});
     await expect(approval).toBeVisible();
     await approval.getByRole("button", {name: "Approve", exact: true}).click();

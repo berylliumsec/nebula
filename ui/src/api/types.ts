@@ -1964,6 +1964,7 @@ export interface HarnessActivityEvent {
   summary?: string;
   serverId?: string;
   toolName?: string;
+  approvalId?: Identifier;
   stream?: string;
   delta?: string;
   message?: string;
@@ -2613,6 +2614,8 @@ export interface ChatSessionSummary {
   model?: string;
   toolsEnabled: boolean;
   mcpServerIds: Identifier[];
+  /** How this conversation last sent its MCP tools. */
+  mcpContextMode?: "on_demand" | "always_loaded";
   hookIds: Identifier[];
   /** The reasoning level this conversation was last sent with, if any. */
   reasoningEffort?: ReasoningEffort;

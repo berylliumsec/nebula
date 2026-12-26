@@ -44,7 +44,7 @@ test("saved workspace failure retains identity and queue stays inside composer",
   expect((await new AxeBuilder({ page }).include(".work-block").analyze()).violations).toEqual([]);
   await page.reload();
   await expect(queue).toBeVisible();
-  await expect(queue.locator("details")).not.toHaveAttribute("open");
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
   await expect(failed.getByText("Workspace search", { exact: true })).toBeVisible();
   await header.click();
   await expect(timeline.locator(":scope > li")).toHaveCount(1);

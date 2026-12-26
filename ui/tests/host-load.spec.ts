@@ -51,7 +51,9 @@ test("host pressure settings apply live, queue durably and recover", async ({pag
   await page.reload(); await expect(cpu).toHaveValue("90");
   expect((await new AxeBuilder({page}).include("[aria-labelledby=host-pressure-title]").analyze()).violations).toEqual([]);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
-  for (const element of await section.locator("input, button").all()) expect((await element.boundingBox())?.height).toBeGreaterThanOrEqual(44);
+  // Fields are 40px for a fine pointer; touch keeps every target at 44px.
+  const target = info.project.use.hasTouch ? 44 : 40;
+  for (const element of await section.locator("input, button").all()) expect((await element.boundingBox())?.height).toBeGreaterThanOrEqual(target);
   await page.screenshot({path: info.outputPath("host-pressure-settings.png"), fullPage: true});
   await page.goto(chatUrl);
   await expect(page.getByText("Synthetic host capacity answer.", {exact: true}).first()).toBeVisible({timeout: 20000});

@@ -10,7 +10,7 @@ import tempfile
 from fastapi import FastAPI, Request, WebSocket
 import httpx
 import pytest
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, PlainTextResponse
 import uvicorn
 from websockets.asyncio.client import unix_connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
@@ -25,7 +25,7 @@ from nebula.v3.runtime_http import (
     _signature,
     internal_headers,
 )
-from nebula.v3.runtime_ipc import RuntimeIpcError
+from nebula.v3.runtime_ipc import RuntimeIpcError, RuntimeRpcClient
 
 pytestmark = pytest.mark.anyio
 
@@ -464,6 +464,44 @@ async def test_verified_client_address_survives_forwarding_without_public_spoof_
                 }
     finally:
         await proxy.close()
+
+
+@pytest.mark.parametrize("client", ["viewer", "rpc"])
+async def test_idle_worker_connection_is_given_up_before_the_worker_closes_it(client):
+    """uvicorn closes a connection after 5 idle seconds. Sending on it at that
+    moment failed a healthy worker's reply: a page's script answered 503."""
+    key = b"k" * 32
+    served = []
+
+    async def app(scope, receive, send):
+        await PlainTextResponse("ok")(scope, receive, send)
+
+    async with server(PrivateRuntimeHttp(app, key)) as endpoint:
+        opened = []
+        if client == "viewer":
+
+            async def select(_scope):
+                return HttpUpstream(endpoint, key)
+
+            proxy = RuntimeHttpProxy(select)
+            channel = await proxy._client(HttpUpstream(endpoint, key))
+        else:
+            rpc = RuntimeRpcClient(endpoint, key)
+            channel = rpc.client
+
+        async def trace(name, _info):
+            if name == "connection.connect_unix_socket.complete":
+                opened.append(name)
+
+        for pause in (0, 0.1, 3):
+            await asyncio.sleep(pause)
+            response = await channel.get("/", extensions={"trace": trace})
+            served.append(response.status_code)
+        await (proxy.close() if client == "viewer" else channel.aclose())
+    # The unauthenticated probe is refused; only its connection matters here.
+    assert served == [401, 401, 401]
+    # Reused after a short pause, replaced after a long one.
+    assert len(opened) == 2
 
 
 async def test_viewer_without_accept_encoding_gets_an_uncompressed_body():

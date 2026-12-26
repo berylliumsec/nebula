@@ -272,6 +272,12 @@ class RuntimeRpcServer:
         )
 
 
+# A worker's HTTP server closes a connection after 5 idle seconds. A client that
+# keeps one as long can send a request into that close, which then fails without
+# an answer although the worker is healthy. Give an idle connection up well before.
+IDLE_CONNECTION_SECONDS = 2.0
+
+
 class RuntimeRpcClient:
     def __init__(
         self,
@@ -288,7 +294,13 @@ class RuntimeRpcClient:
         self.client = httpx.AsyncClient(
             transport=transport
             or httpx.AsyncHTTPTransport(
-                uds=endpoint[7:], verify=shared_client_ssl_context()
+                uds=endpoint[7:],
+                verify=shared_client_ssl_context(),
+                limits=httpx.Limits(
+                    max_connections=100,
+                    max_keepalive_connections=20,
+                    keepalive_expiry=IDLE_CONNECTION_SECONDS,
+                ),
             ),
             base_url="http://nebula-runtime",
             timeout=30,

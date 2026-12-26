@@ -2139,6 +2139,60 @@ async def test_pending_harness_turn_describes_its_running_commands(tmp_path):
     ]
 
 
+async def test_pending_harness_turn_names_a_request_saved_before_the_turn_waits(
+    tmp_path,
+):
+    from nebula.v3.domain import Approval, ChatBackend, RiskClass
+
+    store = NebulaStore(tmp_path / "harness-pending-approval.db")
+    engagement = await store.create(Engagement(name="Harness chat"))
+    session = await store.create(
+        ChatSession(
+            engagement_id=engagement.id,
+            title="Harness",
+            backend=ChatBackend.HARNESS,
+            harness_profile_id="harness",
+            harness_session_id="harness-session",
+            model="model-a",
+        )
+    )
+    turn = await store.create(
+        ChatTurn(
+            engagement_id=engagement.id,
+            session_id=session.id,
+            backend=ChatBackend.HARNESS,
+            harness_turn_id="harness-turn",
+            model="model-a",
+            status=ChatTurnStatus.ROUTING,
+        )
+    )
+    client = TestClient(create_app(store, auth_token="test-token"))
+    path = f"/api/v1/chat/sessions/{session.id}/pending-turn"
+    before = (await client.get(path, headers=_auth())).json()
+    assert (before["status"], before["approval_id"]) == ("routing", None)
+
+    # The harness saves its request first and marks the turn waiting after it.
+    approval = await store.create(
+        Approval(
+            engagement_id=engagement.id,
+            run_id=turn.id,
+            origin="chat",
+            chat_session_id=session.id,
+            chat_turn_id=turn.id,
+            risk_class=RiskClass.PASSIVE,
+            requested_by="harness",
+            policy_rationale="Review the command",
+            exact_request={"tool_name": "run_command", "arguments": {}},
+        )
+    )
+
+    waiting = (await client.get(path, headers=_auth())).json()
+    assert (waiting["status"], waiting["approval_id"]) == (
+        "waiting_approval",
+        approval.id,
+    )
+
+
 async def test_chat_subagent_routes_list_and_stop_within_their_conversation(tmp_path):
     from nebula.v3.domain import ChatSubagent
 

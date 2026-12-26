@@ -511,6 +511,9 @@
   color: var(--text-strong);
   background: var(--surface);
 }
+@media (pointer: coarse) {
+  :root[data-theme="quiet-lens"] :is(.panel, .settings-page, .work-page) :is(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="file"]):not([type="search"]), select) { min-height: 44px; }
+}
 :root[data-theme="quiet-lens"] :is(.panel, .settings-page, .work-page) :is(input, select):is(:hover) { border-color: var(--border); }
 :root[data-theme="quiet-lens"] :is(.panel, .settings-page, .work-page) :is(input, select):focus-visible { border-color: var(--focus); outline: 0; box-shadow: 0 0 0 3px rgb(196 221 224 / 18%); }
 :root[data-theme="quiet-lens"] .host-cpu-form label > span { font-size: 12px; font-weight: var(--weight-medium); }
@@ -604,9 +607,13 @@
 
 .quiet-workbench-focus-entry { display: none; }
 @media (min-width: 761px) {
-  :root[data-theme="quiet-lens"] .quiet-lens-shell:has(> .top-bar[data-lens-open="false"]) .quiet-workbench-focus-entry {
+  /* The row keeps its space while the open top menu shows its own control.
+     Pressing the page closes that menu; a row that appeared then would move
+     the page between press and release, and the click would be lost. */
+  :root[data-theme="quiet-lens"] .quiet-lens-shell:has(> .top-bar[data-lens-open]) .quiet-workbench-focus-entry {
     display: flex;
     justify-content: flex-end;
     padding: 0 12px 8px;
   }
+  :root[data-theme="quiet-lens"] .quiet-lens-shell:has(> .top-bar[data-lens-open="true"]) .quiet-workbench-focus-entry { visibility: hidden; }
 }

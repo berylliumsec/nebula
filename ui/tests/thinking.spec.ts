@@ -15,7 +15,7 @@ for (const vendor of ["grok_acp", "codex_app_server"]) {
       if (vendor === "grok_acp") {
         await expect(page.getByText("A public progress update.", {exact: true})).toHaveCount(0);
         await expect(page.getByText("Recorded work before the operator stopped.", {exact: true})).toHaveCount(0);
-        await expect(page.getByText("Stopped", {exact: true})).toBeVisible();
+        await expect(page.getByRole("status").filter({hasText: /^Stopped$/})).toBeVisible();
         await expect(page.getByText("A partial answer retained after stopping.", {exact: true})).toBeVisible();
         await expect(page.getByText("Reference: pending local diagnostic")).toHaveCount(0);
         const transcript = await page.locator(".chat-message").allTextContents();
