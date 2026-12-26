@@ -22,6 +22,7 @@ import { ButlerNightToggle } from "../components/ButlerNightToggle";
 import { listButlerCheckInsIfChanged, type ButlerCheckIn } from "../api/butlerCheckIns";
 import { ShellPushSettings } from "../components/ShellPushNotifications";
 import { isNebulaShell, useCompactLayout } from "../hooks/useCompactLayout";
+import { useProjectViewLease } from "../hooks/useProjectViewLease";
 import { readStorage, writeStorage } from "../state/browserStorage";
 import { useWorkspace } from "../state/WorkspaceContext";
 import { askAboutTarget, askTrayProjects, askTraySummary, butlerQuestionAboutGoals, butlerThreadRequest, parseButlerExcerpts, parseButlerQuestion, readAskTray, withButlerExcerpts, butlerSideChatTabs, butlerRailOrder, writeAskTray, butlerThreadReservation, butlerThreadRuntime, butlerThreadTitle, butlerTitleSeed, filterBoardItems, projectPickerGroups } from "./butlerThreads";
@@ -712,6 +713,11 @@ export function ButlerModePage() {
     threadsPoll.current?.poke();
   };
   const visibleProjects = useMemo(() => engagements.filter((item) => item.status !== "archived"), [engagements]);
+  // These sections read from the project's own worker, which stops when the project is idle.
+  // Butler mode has no project in its address, so it tells Core itself that one is on screen.
+  const sectionProject = engagement?.id ?? originProject;
+  const readsProject = (section === "oversight" || section === "notes" || section === "reports" || section === "code") && !(compact && phoneTab === "threads");
+  useProjectViewLease(api, readsProject && visibleProjects.some((item) => item.id === sectionProject) ? sectionProject : undefined);
 
   const toggleGroup = (key: string) => setCollapsed((current) => { const next = new Set(current); if (next.has(key)) next.delete(key); else next.add(key); return next; });
 
@@ -2278,7 +2284,7 @@ export function ButlerModePage() {
   allItemsRef.current = allItems;
   const briefItem = briefId ? allItems.find((item) => item.sessionId === briefId) : undefined;
   const briefIndex = briefId ? boardOrder.indexOf(briefId) : -1;
-  const scopeProject = engagement?.id ?? originProject;
+  const scopeProject = sectionProject;
   const loading = <p className={styles.muted} role="status">Loading…</p>;
 
   const brief = briefId && api ? <Suspense fallback={<section className={styles.board}>{loading}</section>}><ButlerChatBrief api={api} sessionId={briefId} turnId={briefItem?.turnId}
@@ -2303,7 +2309,7 @@ export function ButlerModePage() {
       onOpen: briefItem.butlerCase.sessionId ? () => openPopup(briefItem.butlerCase!.sessionId!, "Butler check", briefItem.project.id) : undefined } : undefined}
     proposalActions={briefItem?.attention?.kind === "proposal" ? proposalActions(briefId, briefItem.title) : undefined} /></Suspense> : null;
 
-  const projectPicker = <label className={styles.projectPick}><span className={styles.muted}>Project</span>
+  const projectPicker = visibleProjects.length > 0 && <label className={styles.projectPick}><span className={styles.muted}>Project</span>
     <select value={scopeProject ?? ""} onChange={(event) => selectEngagement(event.target.value)} aria-label="Project">
       {!scopeProject && <option value="" disabled>Choose a project</option>}
       {visibleProjects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
