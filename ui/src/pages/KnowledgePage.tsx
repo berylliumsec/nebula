@@ -22,7 +22,7 @@ import { PageHeader, PageHeaderAction } from "../components/PageHeader";
 import { StandardEmptyState } from "../components/SurfacePrimitives";
 import { useWorkspace } from "../state/WorkspaceContext";
 import { DiagnosticErrorNotice, logCaughtDiagnostic } from "../diagnostics";
-import { indexedMessage, useIndexingProgress } from "../hooks/useIndexingProgress";
+import { indexedMessage, useAddedFiles, useIndexingProgress } from "../hooks/useIndexingProgress";
 import { useCanonicalResourceSelection } from "../hooks/useCanonicalResourceSelection";
 import { ResourceRelationsPanel } from "../components/ResourceRelationsPanel";
 
@@ -136,7 +136,8 @@ export function KnowledgePage() {
   const [error, setError] = useState<string>();
   const [selected, setSelected] = useState<KnowledgeSource>();
   const sources = knowledgeSources;
-  useIndexingProgress(sources, coreState === "online", () => retryResource("sources"));
+  const added = useAddedFiles();
+  useIndexingProgress(sources, coreState === "online", () => retryResource("sources"), added.count);
   const { closeResource, missingResourceId, openResource } = useCanonicalResourceSelection("source", sources, selected, setSelected, { followUpdates: true });
   const visibleSources = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -229,25 +230,20 @@ export function KnowledgePage() {
       setError("Create or select a project before adding a knowledge source.");
       return;
     }
-    setUploading(true);
     setError(undefined);
-    setStatusMessage(`Reading ${file.name}…`);
+    setStatusMessage(undefined);
     try {
-      const contentBase64 = encodeBase64(await file.arrayBuffer());
-      setStatusMessage(`Indexing ${file.name}…`);
-      const created = await withIndexStatusPolling(() => ingestKnowledgeSource({
+      const created = await added.add(file.name, () => withIndexStatusPolling(async () => ingestKnowledgeSource({
           engagementId: engagement.id,
           filename: file.name,
           mediaType: file.type || undefined,
-          contentBase64,
-        }));
+          contentBase64: encodeBase64(await file.arrayBuffer()),
+        })));
       setStatusMessage(indexedMessage(created, `${file.name} is ready for cited retrieval.`));
     } catch (uploadError) {
       void logCaughtDiagnostic("interface.knowledge_page.caught_failure_01", "A handled interface operation failed.", uploadError, "knowledge_page");
       setStatusMessage(undefined);
       setError(uploadError instanceof Error ? uploadError.message : "Could not ingest the selected source.");
-    } finally {
-      setUploading(false);
     }
   };
 
@@ -378,7 +374,7 @@ export function KnowledgePage() {
         description="Sources available for cited retrieval."
         actions={<>
           <input ref={inputRef} className="sr-only" type="file" aria-label="Choose knowledge source" accept=".txt,.md,.markdown,.rst,.log,.csv,.json,.jsonl,.ndjson,.html,.htm,.pdf,.docx,.xlsx,text/plain,text/markdown,text/x-markdown,text/csv,application/csv,application/json,application/jsonl,application/x-jsonlines,application/x-ndjson,text/html,application/xhtml+xml,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" onChange={(event) => void uploadFile(event)} />
-          <PageHeaderAction label={uploading ? "Adding source…" : "Upload file"} icon={uploading ? <LoaderCircle className="spin" size={16} /> : <Upload size={16} />} disabled={!canMutate || uploading} onClick={() => inputRef.current?.click()} />
+          <PageHeaderAction label="Upload file" icon={<Upload size={16} />} disabled={!canMutate} onClick={() => inputRef.current?.click()} />
         </>}
       />
       {modelBanner && <section className={`knowledge-model-status ${modelBanner.state}`} role="status" aria-live="polite">
@@ -389,7 +385,7 @@ export function KnowledgePage() {
           {modelBanner.progress && <div className="knowledge-model-progress" role="progressbar" aria-label={modelBanner.progress.label} aria-valuemin={0} aria-valuemax={modelBanner.progress.total} aria-valuenow={modelBanner.progress.downloaded}><span style={{ width: `${downloadedPercent(modelBanner.progress.downloaded, modelBanner.progress.total)}%` }} /></div>}
         </div>
       </section>}
-      {statusMessage && <div className="knowledge-status" role="status">{uploading && <LoaderCircle className="spin" size={15} />}{statusMessage}</div>}
+      {(added.status || statusMessage) && <div className="knowledge-status" role="status">{(uploading || added.count > 0) && <LoaderCircle className="spin" size={15} />}{added.status ?? statusMessage}</div>}
       {error && !addingUrl && <DiagnosticErrorNotice error={error} fallback="The knowledge operation could not be completed." />}
       <div className="knowledge-layout">
         <section className="panel data-panel knowledge-sources">

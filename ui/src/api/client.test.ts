@@ -2783,6 +2783,8 @@ describe("ApiClient", () => {
         preview: "scan_target(host)",
       }],
       scanned_files: 12,
+      unsearched_count: 1,
+      unsearched_files: ["huge.log"],
       truncated: false,
     }), { status: 200 }));
     const client = new ApiClient({ baseUrl: "http://127.0.0.1:8765", fetch: fetchMock });
@@ -2793,6 +2795,8 @@ describe("ApiClient", () => {
       mode: "text",
       matches: [{ path: "src/scanner.py", kind: "content", line: 7, column: 3, preview: "scan_target(host)" }],
       scannedFiles: 12,
+      unsearchedCount: 1,
+      unsearchedFiles: ["huge.log"],
       truncated: false,
     });
     expect(fetchMock.mock.calls[0][0]).toBe(

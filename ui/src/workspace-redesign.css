@@ -148,7 +148,8 @@
 .editor-search-dialog .editor-search-input { margin: 10px 18px 4px; min-height: 48px; background: var(--canvas); }
 .editor-search-dialog .editor-search-input:focus-within { border-color: var(--focus); box-shadow: inset 0 0 0 1px var(--focus); }
 .editor-search-input input { color: var(--text-strong); font-family: var(--font-mono); }
-.editor-search-count { display: flex; align-items: center; gap: 6px; padding: 9px 18px; min-height: 30px; color: var(--muted); font-size: var(--type-secondary); }
+.editor-search-count { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; padding: 9px 18px; min-height: 30px; color: var(--muted); font-size: var(--type-secondary); }
+.editor-search-count > span { flex-basis: 100%; min-width: 0; overflow-wrap: anywhere; }
 .editor-search-dialog .editor-search-results { min-height: 0; max-height: min(39dvh, 300px); padding: 0 18px 8px; border: 0; }
 .editor-search-dialog .editor-search-results > button { display: grid; grid-template-columns: 18px minmax(90px, 1fr) minmax(0, auto) auto; align-items: center; min-height: 56px; gap: 8px; border: 0; border-radius: var(--radius-control); }
 .editor-search-dialog .editor-search-results > button[aria-selected="true"] { color: var(--text-strong); background: var(--blue-muted); }

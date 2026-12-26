@@ -166,6 +166,7 @@ it("attaches an image that finishes uploading after a switch to its own chat, wi
   await open();
   attach();
   await waitFor(() => expect(sent("POST chat/images")).toHaveLength(1));
+  expect(screen.getByText("Adding image…")).toBeVisible();
   await pick("Beta");
   type("Hello Beta");
   expect(screen.getByRole("button", { name: "Send message" })).toBeEnabled();

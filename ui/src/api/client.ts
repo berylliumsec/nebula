@@ -1989,6 +1989,8 @@ interface WireWorkspaceSearchResult extends JsonObject {
     preview: string;
   }>;
   scanned_files: number;
+  unsearched_count?: number;
+  unsearched_files?: string[];
   truncated: boolean;
 }
 
@@ -3656,6 +3658,8 @@ function mapWorkspaceSearchResult(value: WireWorkspaceSearchResult): WorkspaceSe
       preview: match.preview,
     })),
     scannedFiles: value.scanned_files,
+    unsearchedCount: value.unsearched_count,
+    unsearchedFiles: value.unsearched_files,
     truncated: value.truncated,
   };
 }
@@ -10636,14 +10640,20 @@ export class ApiClient {
   }
 
   async fetchChatImagePreview(artifactId: string, signal?: AbortSignal): Promise<Blob> {
+    const path = `chat/images/${encodeURIComponent(artifactId)}/preview`;
     const headers = new Headers({ Accept: "image/png,image/jpeg" });
     const token = this.getToken();
     if (token) headers.set("Authorization", `Bearer ${token}`);
     const response = await this.fetchImpl(
-      `${this.baseUrl}/chat/images/${encodeURIComponent(artifactId)}/preview`,
+      `${this.baseUrl}/${path}`,
       { headers, signal, credentials: "same-origin" },
     );
-    if (!response.ok) throw await responseError(response);
+    if (!response.ok) {
+      const error = await responseError(response);
+      // Its project's worker is still starting: a waiting view reads it again.
+      if (isProjectRuntimeUnavailable(error)) this.projectRuntime.unavailable(path, error.retryAfterMs, projectRuntimeReason(error), projectRuntimeDetail(error));
+      throw error;
+    }
     return response.blob();
   }
 

@@ -667,6 +667,24 @@ describe("CodeEditorPanel", () => {
     expect(searchWorkspace).toHaveBeenCalledWith("project-1", "scanner", "files", "", expect.any(AbortSignal));
   });
 
+  it("says which files a contents search could not read in full", async () => {
+    const user = userEvent.setup();
+    const searchWorkspace = vi.fn().mockResolvedValue({
+      engagementId: "project-1", query: "needle", mode: "text", matches: [],
+      scannedFiles: 8, unsearchedCount: 2, unsearchedFiles: ["logs/huge.log", "dump.json"], truncated: false,
+    });
+    renderPanel({ listWorkspace: vi.fn().mockResolvedValue(listing()), downloadWorkspaceFile: vi.fn(), searchWorkspace });
+
+    await user.click(await screen.findByRole("button", { name: "Search editor files and folders" }));
+    const dialog = await screen.findByRole("dialog", { name: "Search workspace" });
+    await user.click(within(dialog).getByRole("button", { name: /^Contents/ }));
+    await user.type(within(dialog).getByRole("combobox", { name: "Search workspace text" }), "needle");
+    const note = await within(dialog).findByText("Too large to search fully: logs/huge.log and 1 more");
+    expect(within(dialog).getByRole("status")).toContainElement(note);
+    await user.click(within(dialog).getByRole("button", { name: /^Files/ }));
+    expect(note).not.toBeInTheDocument();
+  });
+
   it("waits for a starting project's worker instead of an empty tree, then lists and quick-opens in place", async () => {
     const user = userEvent.setup();
     // The client records each coded 503 with the shared recovery; one probe answers once the worker is up.

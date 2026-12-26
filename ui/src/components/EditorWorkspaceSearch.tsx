@@ -28,6 +28,7 @@ export function EditorWorkspaceSearch({ api, engagementId, initialMode, initialQ
   const [matches, setMatches] = useState<WorkspaceSearchMatch[]>([]);
   const [selected, setSelected] = useState(0);
   const [scanned, setScanned] = useState(0);
+  const [unsearched, setUnsearched] = useState({ count: 0, files: [] as string[] });
   const [truncated, setTruncated] = useState(false);
   const [loading, setLoading] = useState(Boolean(initialQuery.trim()));
   const [error, setError] = useState<string>();
@@ -45,6 +46,7 @@ export function EditorWorkspaceSearch({ api, engagementId, initialMode, initialQ
           if (signal.aborted) return;
           setMatches(result.matches);
           setScanned(result.scannedFiles);
+          setUnsearched({ count: result.unsearchedCount ?? 0, files: result.unsearchedFiles ?? [] });
           setTruncated(result.truncated);
         })
         .catch((error: unknown) => {
@@ -61,6 +63,7 @@ export function EditorWorkspaceSearch({ api, engagementId, initialMode, initialQ
     setSelected(0);
     setMatches([]);
     setScanned(0);
+    setUnsearched({ count: 0, files: [] });
     setTruncated(false);
     setError(undefined);
     setLoading(Boolean(next.trim()));
@@ -99,6 +102,7 @@ export function EditorWorkspaceSearch({ api, engagementId, initialMode, initialQ
     </label>
     <div className="editor-search-count" role="status">
       {loading ? <><LoaderCircle className="spin" size={13} /> Searching…</> : error ? "Search failed" : normalized ? `${visible.length} ${mode === "files" ? "file " : ""}${visible.length === 1 ? "match" : "matches"}${mode === "text" ? ` · ${scanned} files searched` : ""}` : visible.length ? "Recent files" : ""}
+      {unsearched.count > 0 && <span title={unsearched.files.join("\n")}>Too large to search fully: {unsearched.files[0]}{unsearched.count > 1 && ` and ${unsearched.count - 1} more`}</span>}
     </div>
     {error && <><DiagnosticErrorNotice error={error} fallback="Workspace search failed." compact /><button className="button quiet" type="button" onClick={() => { resetResults(query); setAttempt((value) => value + 1); input.current?.focus(); }}>Retry search</button></>}
     <div ref={results} id={`${id}-results`} className="editor-search-results" role="listbox" aria-label="Workspace search results" hidden={!visible.length}>

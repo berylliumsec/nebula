@@ -53,6 +53,15 @@ from .tool_results import WORKSPACE_SEARCH_EXCLUDES
 MAX_PREVIEW_BYTES = 256 * 1024
 MAX_SEARCH_FILE_BYTES = 1024 * 1024
 MAX_SEARCH_SCANNED_FILES = 5_000
+# Larger files (logs, captures, bundles) are read line by line after all others,
+# the smallest first, up to this much in one search. The result names the rest.
+MAX_SEARCH_LARGE_BYTES = 64 * 1024 * 1024
+MAX_SEARCH_LINE_BYTES = 4 * 1024 * 1024
+MAX_SEARCH_NAMED_FILES = 20
+# The search list shows about 30 characters of a line; a match further along is
+# shown with this much of the text before it.
+SEARCH_PREVIEW_VISIBLE = 28
+SEARCH_PREVIEW_LEAD = 12
 RIPGREP_SEARCH_BATCH_FILES = 64
 RIPGREP_SEARCH_MIN_FILE_BYTES = 16 * 1024
 RIPGREP_SEARCH_TIMEOUT_SECONDS = 5.0
@@ -154,6 +163,9 @@ class WorkspaceSearchResult(NebulaModel):
     matches: list[WorkspaceSearchMatch]
     scanned_files: int = Field(ge=0)
     skipped_directories: int = Field(default=0, ge=0)
+    # Files too large to read, or to read to their end; the first few by name.
+    unsearched_count: int = Field(default=0, ge=0)
+    unsearched_files: list[str] = Field(default_factory=list)
     truncated: bool = False
 
 
@@ -1274,6 +1286,31 @@ class WorkspaceService:
                 else None
             )
             text_batch: list[tuple[str, int, int, int, int]] = []
+            large_files: list[tuple[int, str, tuple[str, ...]]] = []
+            unsearched: list[str] = []
+
+            def search_large_files() -> None:
+                nonlocal scanned_files, truncated
+                remaining = MAX_SEARCH_LARGE_BYTES
+                for size, entry_path, parts in sorted(large_files):
+                    if truncated:
+                        return
+                    if size > remaining:
+                        scanned_files -= 1
+                        unsearched.append(entry_path)
+                        continue
+                    remaining -= size
+                    try:
+                        found, complete = _large_file_matches(
+                            root, parts, entry_path, needle, size, limit - len(matches)
+                        )
+                    except OSError:
+                        # diagnostic-expected: raced or unreadable files are omitted.
+                        continue
+                    matches.extend(found)
+                    truncated = len(matches) >= limit
+                    if not complete:
+                        unsearched.append(entry_path)
 
             def flush_text_batch() -> None:
                 nonlocal ripgrep, scanned_files, skipped_directories, truncated
@@ -1392,7 +1429,11 @@ class WorkspaceService:
                                             preview=entry_path,
                                         )
                                     )
-                            elif metadata.st_size <= MAX_SEARCH_FILE_BYTES:
+                            elif metadata.st_size > MAX_SEARCH_FILE_BYTES:
+                                large_files.append(
+                                    (metadata.st_size, entry_path, entry_parts)
+                                )
+                            else:
                                 file_descriptor: int | None = None
                                 try:
                                     file_descriptor = os.open(
@@ -1403,10 +1444,12 @@ class WorkspaceService:
                                         dir_fd=descriptor,
                                     )
                                     opened = os.fstat(file_descriptor)
-                                    if (
-                                        not stat.S_ISREG(opened.st_mode)
-                                        or opened.st_size > MAX_SEARCH_FILE_BYTES
-                                    ):
+                                    if not stat.S_ISREG(opened.st_mode):
+                                        continue
+                                    if opened.st_size > MAX_SEARCH_FILE_BYTES:
+                                        large_files.append(
+                                            (opened.st_size, entry_path, entry_parts)
+                                        )
                                         continue
                                     text_batch.append(
                                         (
@@ -1441,6 +1484,7 @@ class WorkspaceService:
                         os.close(descriptor)
                         descriptor = None
                 flush_text_batch()
+                search_large_files()
             finally:
                 if descriptor is not None:
                     os.close(descriptor)
@@ -1454,6 +1498,8 @@ class WorkspaceService:
                 matches=matches[:limit],
                 scanned_files=min(scanned_files, MAX_SEARCH_SCANNED_FILES),
                 skipped_directories=skipped_directories,
+                unsearched_count=len(unsearched),
+                unsearched_files=unsearched[:MAX_SEARCH_NAMED_FILES],
                 truncated=truncated,
             )
 
@@ -2567,15 +2613,96 @@ def _matching_text_lines(
         # diagnostic-expected: binary, invalid UTF-8, and raced files are skipped.
         return
     for line_number, line in enumerate(content.splitlines(), 1):
-        column = line.casefold().find(needle)
-        if column >= 0:
-            yield WorkspaceSearchMatch(
-                path=entry_path,
-                kind="content",
-                line=line_number,
-                column=column + 1,
-                preview=line.strip()[:500],
-            )
+        match = _line_match(entry_path, line_number, line, needle)
+        if match is not None:
+            yield match
+
+
+def _large_file_matches(
+    root: Path,
+    parts: tuple[str, ...],
+    entry_path: str,
+    needle: str,
+    size: int,
+    limit: int,
+) -> tuple[list[WorkspaceSearchMatch], bool]:
+    """Matches of a file read line by line, and whether all of it was read.
+
+    A log can hold a stray byte that is not UTF-8, so only a NUL makes the
+    file binary.
+    """
+
+    found: list[WorkspaceSearchMatch] = []
+    complete = True
+    directory = _open_directory_chain(root, parts[:-1])
+    try:
+        descriptor = os.open(
+            parts[-1],
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+            dir_fd=directory,
+        )
+    finally:
+        os.close(directory)
+    with os.fdopen(descriptor, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            return [], True
+        # Checked first, as the limit can end the read before a later NUL.
+        if b"\x00" in stream.read(8192):
+            return [], True
+        stream.seek(0)
+        line_number = read = 0
+        # A file that grows meanwhile is read to the size it was found with.
+        while read < size and len(found) < limit:
+            raw = stream.readline(min(MAX_SEARCH_LINE_BYTES, size - read))
+            if not raw:
+                break
+            line_number += 1
+            read += len(raw)
+            rest = raw
+            while not rest.endswith(b"\n") and read < size:
+                # The rest of a longer line is passed over, not held.
+                rest = stream.readline(min(MAX_SEARCH_LINE_BYTES, size - read))
+                if not rest:
+                    break
+                read += len(rest)
+                complete = False
+            if b"\x00" in raw:
+                return [], True
+            line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+            match = _line_match(entry_path, line_number, line, needle)
+            if match is not None:
+                found.append(match)
+    return found, complete
+
+
+def _line_match(
+    entry_path: str, line_number: int, line: str, needle: str
+) -> WorkspaceSearchMatch | None:
+    folded = line.casefold()
+    position = folded.find(needle)
+    if position < 0:
+        return None
+    if len(folded) != len(line):
+        # Case folding can lengthen a character ("ß" becomes "ss").
+        length = 0
+        for offset, character in enumerate(line):
+            length += len(character.casefold())
+            if length > position:
+                position = offset
+                break
+    start = min(len(line) - len(line.lstrip()), position)
+    lead = ""
+    if position + len(needle) - start > SEARCH_PREVIEW_VISIBLE:
+        shown_from = max(start, position - SEARCH_PREVIEW_LEAD)
+        if shown_from > start:
+            start, lead = shown_from, "…"
+    return WorkspaceSearchMatch(
+        path=entry_path,
+        kind="content",
+        line=line_number,
+        column=position + 1,
+        preview=(lead + line[start : start + 499]).rstrip(),
+    )
 
 
 def _displayable(value: str) -> str:

@@ -21,7 +21,7 @@ import { PageHeader, PageHeaderAction } from "../components/PageHeader";
 import { StandardEmptyState } from "../components/SurfacePrimitives";
 import { DiagnosticErrorNotice, logCaughtDiagnostic } from "../diagnostics";
 import { useWorkspace } from "../state/WorkspaceContext";
-import { indexedMessage, useIndexingProgress } from "../hooks/useIndexingProgress";
+import { indexedMessage, useAddedFiles, useIndexingProgress } from "../hooks/useIndexingProgress";
 import { useCanonicalResourceSelection } from "../hooks/useCanonicalResourceSelection";
 import { ResourceRelationsPanel } from "../components/ResourceRelationsPanel";
 
@@ -53,10 +53,10 @@ export function LibraryPage() {
     removeLibraryItem,
     retryResource,
   } = useWorkspace();
-  useIndexingProgress(libraryItems, coreState === "online", () => retryResource("library"));
+  const added = useAddedFiles();
+  useIndexingProgress(libraryItems, coreState === "online", () => retryResource("library"), added.count);
   const inputRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
-  const [uploading, setUploading] = useState(false);
   const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set());
   const [message, setMessage] = useState<string>();
   const [error, setError] = useState<string>();
@@ -87,15 +87,14 @@ export function LibraryPage() {
       setError(`${file.name} is larger than the 20 MB Library limit.`);
       return;
     }
-    setUploading(true);
     setError(undefined);
-    setMessage(`Adding ${file.name} to the Library…`);
+    setMessage(undefined);
     try {
-      const created = await ingestLibraryItem({
+      const created = await added.add(file.name, async () => ingestLibraryItem({
         filename: file.name,
         mediaType: file.type || undefined,
         contentBase64: encodeLibraryFile(await file.arrayBuffer()),
-      });
+      }));
       // A successful upload must be discoverable even if an earlier search
       // would hide the newly saved item.
       setQuery("");
@@ -109,8 +108,6 @@ export function LibraryPage() {
       );
       setMessage(undefined);
       setError(caughtError instanceof Error ? caughtError.message : "Could not add the Library item.");
-    } finally {
-      setUploading(false);
     }
   };
 
@@ -192,14 +189,14 @@ export function LibraryPage() {
             accept={ACCEPTED_LIBRARY_FILES}
             onChange={(event) => void upload(event)}
           />
-          <PageHeaderAction label={uploading ? "Indexing…" : "Add document or script"} icon={uploading ? <LoaderCircle className="spin" size={16} /> : <Upload size={16} />} disabled={!canMutate || uploading} onClick={() => inputRef.current?.click()} />
+          <PageHeaderAction label="Add document or script" icon={<Upload size={16} />} disabled={!canMutate} onClick={() => inputRef.current?.click()} />
         </>}
       />
       <section className="knowledge-model-status" role="note">
         <span className="metric-icon"><BookMarked size={18} /></span>
         <div><strong>Workspace-wide, local by design</strong><p>Files are stored as immutable artifacts. Chroma indexes bounded text chunks on this device; scripts are never executed.</p></div>
       </section>
-      {message && <div className="knowledge-status" role="status">{message}</div>}
+      {(added.status || message) && <div className="knowledge-status" role="status">{added.count > 0 && <LoaderCircle className="spin" size={15} />}{added.status ?? message}</div>}
       {error && <DiagnosticErrorNotice error={error} fallback="The Library operation could not be completed." />}
       <section className="panel data-panel knowledge-sources">
         <header className="data-toolbar">

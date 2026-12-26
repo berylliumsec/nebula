@@ -1728,6 +1728,57 @@ async def test_workspace_text_search_uses_python_for_small_files(tmp_path, monke
     assert [(match.path, match.line) for match in result.matches] == [("small.txt", 1)]
 
 
+async def test_workspace_text_search_reads_large_files_and_names_the_rest(
+    tmp_path, monkeypatch
+):
+    _store, _artifacts, platform, workspace, engagement, client = await _services(
+        tmp_path
+    )
+    root = platform.workspace_for(engagement.id)
+    monkeypatch.setattr(workspace_module, "MAX_SEARCH_FILE_BYTES", 1_000)
+    monkeypatch.setattr(workspace_module, "MAX_SEARCH_LARGE_BYTES", 20_000)
+    monkeypatch.setattr(workspace_module, "MAX_SEARCH_LINE_BYTES", 4_000)
+    (root / "code.py").write_text("needle = 1\n", encoding="utf-8")
+    (root / "app.log").write_bytes(b"entry \xff\n" * 200 + b"a Needle\n")
+    (root / "binary.dat").write_bytes(b"needle\n" * 200 + b"\x00")
+    (root / "one-line.js").write_bytes(b"needle;" + b"x" * 5_000 + b"\nneedle\n")
+    (root / "huge.log").write_bytes(b"needle\n" * 4_000)
+
+    result = (
+        await client.get(
+            f"/api/v1/engagements/{engagement.id}/workspace/search",
+            headers=AUTH,
+            params={"query": "needle", "mode": "text"},
+        )
+    ).json()
+    assert [(match["path"], match["line"]) for match in result["matches"]] == [
+        ("code.py", 1),
+        ("app.log", 201),
+        ("one-line.js", 1),
+        ("one-line.js", 2),
+    ]
+    assert result["unsearched_files"] == ["one-line.js", "huge.log"]
+    assert result["unsearched_count"] == 2
+    assert result["scanned_files"] == 4
+    assert result["truncated"] is False
+
+
+async def test_workspace_text_search_shows_the_text_around_a_match(tmp_path):
+    _store, _artifacts, platform, workspace, engagement, _client = await _services(
+        tmp_path
+    )
+    root = platform.workspace_for(engagement.id)
+    (root / "app.min.js").write_text(
+        "    start of needle\n  " + "x" * 900 + "Straße before Needle after\n",
+        encoding="utf-8",
+    )
+    result = await workspace.search(engagement.id, "needle", mode="text")
+    assert [(match.column, match.preview) for match in result.matches] == [
+        (14, "start of needle"),
+        (917, "…raße before Needle after"),
+    ]
+
+
 async def test_workspace_upload_success_records_no_handled_exceptions(
     tmp_path, monkeypatch
 ):

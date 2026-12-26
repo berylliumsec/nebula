@@ -1687,6 +1687,16 @@ kbd { font-size: 11px; }
   overflow-x: auto;
 }
 
+.chat-image-uploading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 8px 12px 0;
+  color: var(--muted-strong);
+  font-size: 12px;
+}
+
 .chat-image-attachments > div {
   position: relative;
   flex: 0 0 72px;
@@ -1853,7 +1863,7 @@ button.harness-status-summary:focus-visible { outline: 2px solid var(--focus); o
 .resource-inspector > .resource-description,
 .resource-inspector > section,
 .resource-inspector > .scope-chip-list { margin: 0; padding: 18px 22px 0; }
-.resource-inspector > .resource-details { padding: 10px 22px; }
+.resource-inspector > .resource-details { margin: 10px 22px; }
 .resource-relations h3 { display: flex; align-items: center; gap: 7px; margin: 0 0 10px; font-size: 13px; }
 .resource-relations > p { margin: 0; color: var(--muted); font-size: 12px; }
 .resource-lineage { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
