@@ -5,13 +5,22 @@ from tests.v3.async_test_support import (
     close_database_handles as close_database_handles,
 )
 
+import asyncio
 import json
 
 import httpx
 import pytest
 from pydantic import SecretStr, ValidationError
 
-from nebula.v3.domain import ProviderProfile
+from nebula.v3.chat import ChatCompletionRequest
+from nebula.v3.chat_queue import ChatQueueService, QueueWrite
+from nebula.v3.domain import (
+    HarnessModelOptions,
+    HarnessProfile,
+    HarnessSession,
+    HarnessTurn,
+    ProviderProfile,
+)
 from nebula.v3.knowledge_index import ChromaKnowledgeIndex
 from nebula.v3.product_knowledge import (
     packaged_product_passages,
@@ -25,6 +34,7 @@ from nebula.v3.providers import (
     config_from_catalog,
     provider_from_profile,
 )
+from tests.v3.test_harnesses import _runtime
 
 
 @pytest.mark.parametrize("daybreak_blue", [False, True])
@@ -110,3 +120,60 @@ def test_bundled_product_guidance_finds_openai_daybreak_and_syncs_digest(
     result = index.sync_product_knowledge()
     assert result["source_digest"] == digest
     assert index._product_collection.metadata["source_digest"] == digest
+
+
+async def test_a_queued_codex_message_uses_the_saved_cyber_access(tmp_path):
+    store, project, profile, _, _, runtime = await _runtime(tmp_path)
+    options = HarnessModelOptions(
+        model="model-a", cyber_access_programs=["standard", "daybreakBlue"]
+    )
+    profile = await store.update(
+        HarnessProfile,
+        profile.id,
+        {
+            "capabilities": profile.capabilities.model_copy(
+                update={"models": [options.model], "model_options": [options]}
+            )
+        },
+        expected_revision=profile.revision,
+    )
+    chat, _, first = await runtime.prepare_chat(
+        engagement_id=project.id,
+        profile_id=profile.id,
+        model=options.model,
+        prompt="Hello",
+        chat_session_id=None,
+        harness_session_id=None,
+        mcp_server_ids=[],
+        harness_cyber_access_program="daybreakBlue",
+    )
+    await (await runtime.start_chat_turn(first.id))
+
+    queue = ChatQueueService(store, None, runtime)
+    await queue.step(
+        await queue.write(
+            chat.id,
+            QueueWrite(
+                action="enqueue",
+                expected_revision=0,
+                idempotency_key="k",
+                request=ChatCompletionRequest(
+                    backend="harness",
+                    harness_profile_id=profile.id,
+                    engagement_id=project.id,
+                    session_id=chat.id,
+                    model=options.model,
+                    messages=[{"role": "user", "content": "next"}],
+                    include_knowledge=False,
+                    harness_cyber_access_program="standard",
+                ),
+            ),
+        )
+    )
+    async with asyncio.timeout(20):
+        while not (item := (await queue.get(chat.id)).items[0]).get("harness_turn_id"):
+            await asyncio.sleep(0.02)
+    turn = await store.get(HarnessTurn, item["harness_turn_id"])
+    session = await store.get(HarnessSession, turn.harness_session_id)
+    assert session.metadata["runtime_options"]["cyber_access_program"] == "standard"
+    await runtime.shutdown()
