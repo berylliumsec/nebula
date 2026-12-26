@@ -506,12 +506,21 @@ def test_a_new_entity_field_needs_a_reviewed_addition_flag():
         "entity_fields_sha256": current,
         "entity_fields_tolerant_baseline_sha256": "1" * 64,
     }
-    with pytest.raises(ValueError, match=ENTITY_FIELD_ADDITION_FEATURE):
-        _check_entity_fields(reviewed, manifest)
+    # The shipped manifest has declared the addition since Work stages were added.
+    undeclared = {
+        **manifest,
+        "features": [
+            feature
+            for feature in manifest["features"]
+            if feature != ENTITY_FIELD_ADDITION_FEATURE
+        ],
+    }
+    with pytest.raises(ValueError, match="differ from the tolerant-reader baseline"):
+        _check_entity_fields(reviewed, undeclared)
     _check_entity_fields(
         reviewed,
         {
-            **manifest,
-            "features": [*manifest["features"], ENTITY_FIELD_ADDITION_FEATURE],
+            **undeclared,
+            "features": [*undeclared["features"], ENTITY_FIELD_ADDITION_FEATURE],
         },
     )

@@ -42,6 +42,19 @@ function integerBudget(value: string): number {
   return value.trim() === "" ? Number.NaN : Number(value);
 }
 
+/** Answers can arrive out of order: a slow read must not show capture or interception as it was before a later save. */
+function newestSession(shown: SecurityBrowserSession | undefined, incoming: SecurityBrowserSession): SecurityBrowserSession {
+  return shown && shown.revision > incoming.revision ? shown : incoming;
+}
+
+function withSavedSession(current: SecurityBrowserWorkspace | undefined, saved: SecurityBrowserSession): SecurityBrowserWorkspace | undefined {
+  return current && { ...current, sessions: current.sessions.map((session) => session.id === saved.id ? newestSession(session, saved) : session) };
+}
+
+function withLoadedWorkspace(current: SecurityBrowserWorkspace | undefined, loaded: SecurityBrowserWorkspace): SecurityBrowserWorkspace {
+  return { ...loaded, sessions: loaded.sessions.map((session) => newestSession(current?.sessions.find((shown) => shown.id === session.id), session)) };
+}
+
 function normalizedResearchView(value: string | null): ResearchView {
   if (value === "utilities") return "analyze";
   return value && RESEARCH_VIEWS.has(value as ResearchView) ? value as ResearchView : "traffic";
@@ -513,10 +526,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
       });
       if (!deviceId) throw new Error("The stable desktop Browser identity is still loading.");
       const persistedSession = await api.syncSecurityBrowserSession(activeSession, durableTabs, id, deviceId);
-      setWorkspace((current) => current ? {
-        ...current,
-        sessions: current.sessions.map((session) => session.id === persistedSession.id ? persistedSession : session),
-      } : current);
+      setWorkspace((current) => withSavedSession(current, persistedSession));
       if (persistedSession.proxyEnabled && persistedSession.interceptionEnabled) {
         await waitForBrowserInterceptListener();
       }
@@ -633,7 +643,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
     setWorkspaceError(undefined);
     try {
       const next = await api.getSecurityBrowserWorkspace(projectId);
-      setWorkspace(next);
+      setWorkspace((current) => withLoadedWorkspace(current, next));
       setSessionId((current) => next.sessions.some((session) => session.id === current)
         ? current
         : next.sessions.find((session) => session.status === "active")?.id ?? next.sessions[0]?.id);
@@ -784,7 +794,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
         if (disposed) return;
         const queued = next.handoffs.find((handoff) => handoff.sessionId === activeSession.id && handoff.status === "queued");
         if (!queued) return;
-        setWorkspace(next);
+        setWorkspace((current) => withLoadedWorkspace(current, next));
         const claimed = await api.claimSecurityBrowserHandoff(queued, deviceId);
         try {
           if (claimed.command === "focus_tab") {
@@ -1171,10 +1181,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
     if (previous === next) return;
     const timer = window.setTimeout(() => {
       void api.syncSecurityBrowserSession(activeSession, durableTabs, activeId, deviceId)
-        .then((updated) => setWorkspace((current) => current ? {
-          ...current,
-          sessions: current.sessions.map((session) => session.id === updated.id ? updated : session),
-        } : current))
+        .then((updated) => setWorkspace((current) => withSavedSession(current, updated)))
         .catch((caught) => {
           void logCaughtDiagnostic("interface.security_browser.session_sync_failed", "Browser tabs could not be persisted.", caught, "workbench_browser");
           setResearchError(`${errorMessage(caught)} Refresh the research session and retry.`);
@@ -1506,10 +1513,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
           credentialRef: updated.upstreamProxyCredentialRef,
         }, updated.captureMode === "bodies", updated.interceptionEnabled);
       }
-      setWorkspace((current) => current ? {
-        ...current,
-        sessions: current.sessions.map((session) => session.id === updated.id ? updated : session),
-      } : current);
+      setWorkspace((current) => withSavedSession(current, updated));
     } catch (caught) {
       void logCaughtDiagnostic("interface.security_browser.capture_mode_update_failed", "The browser capture detail could not be updated.", caught, "workbench_browser");
       if (saved) await refreshWorkspace();
@@ -1541,10 +1545,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
           credentialRef: updated.upstreamProxyCredentialRef,
         }, updated.captureMode === "bodies", updated.interceptionEnabled);
       }
-      setWorkspace((current) => current ? {
-        ...current,
-        sessions: current.sessions.map((session) => session.id === updated.id ? updated : session),
-      } : current);
+      setWorkspace((current) => withSavedSession(current, updated));
       setNotice({ kind: "info", message: updated.upstreamProxyEnabled ? "The native session proxy is now chaining through the protected upstream reference." : "Upstream proxy chaining is disabled for this session." });
     } catch (caught) {
       void logCaughtDiagnostic("interface.security_browser.upstream_proxy_update_failed", "The upstream proxy configuration could not be applied.", caught, "workbench_browser");
@@ -1583,10 +1584,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
         upstreamProxyUrl: activeSession.upstreamProxyUrl,
         upstreamProxyCredentialRef: activeSession.upstreamProxyCredentialRef,
       });
-      setWorkspace((current) => current ? {
-        ...current,
-        sessions: current.sessions.map((session) => session.id === updated.id ? updated : session),
-      } : current);
+      setWorkspace((current) => withSavedSession(current, updated));
       if (!interceptionEnabled && resumedTransactionIds?.length) {
         try {
           const research = await api.getSecurityBrowserResearch(projectId);
@@ -1655,10 +1653,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
         await workbenchBrowser.stopProxy(projectId, activeSession.id);
       }
       setTabs((current) => current.map((tab) => ({ ...tab, created: false, loading: false })));
-      setWorkspace((current) => current ? {
-        ...current,
-        sessions: current.sessions.map((session) => session.id === updated.id ? updated : session),
-      } : current);
+      setWorkspace((current) => withSavedSession(current, updated));
       setNotice({ kind: "info", message: proxyEnabled ? "Capture proxy enabled. Reopen the tab to begin HTTP/2 and WebSocket capture." : "Capture proxy and interception disabled. Reopen the tab to browse directly." });
       return true;
     } catch (caught) {

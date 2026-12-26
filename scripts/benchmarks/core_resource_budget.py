@@ -337,7 +337,9 @@ async def serve(args):
             )
 
         async def open(self, request):
-            return Connection(request, attached_chat_owner(store, request.session.id))
+            return Connection(
+                request, await attached_chat_owner(store, request.session.id)
+            )
 
     runtime = HarnessRuntimeService(
         store,

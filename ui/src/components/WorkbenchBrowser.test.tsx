@@ -114,7 +114,7 @@ function browserApi(): ApiClient {
   };
   return {
     getSecurityBrowserWorkspace: vi.fn(async () => ({ identities: [identity], sessions: [session], traffic: [], frames: [], actions: [], handoffs: [] })),
-    syncSecurityBrowserSession: vi.fn(async (_session, tabs, activeTabId) => ({ ...session, tabs, activeTabId, revision: 2 })),
+    syncSecurityBrowserSession: vi.fn(async (current, tabs, activeTabId) => ({ ...current, tabs, activeTabId, revision: current.revision + 1 })),
     getEngagementScope: vi.fn(async () => scope),
     updateEngagementScope: vi.fn(async (_projectId, request) => ({
       ...scope,
@@ -123,6 +123,25 @@ function browserApi(): ApiClient {
       revision: request.expectedRevision + 1,
     })),
   } as unknown as ApiClient;
+}
+
+/** One saved session, as Core keeps it: a tab sync changes its tabs and nothing else. */
+async function savedSessionApi(changes: Partial<SecurityBrowserSession>) {
+  const api = browserApi();
+  const initial = await api.getSecurityBrowserWorkspace("project-1");
+  let snapshot = { ...initial, sessions: [{ ...initial.sessions[0], ...changes }] };
+  const save = (changed: Partial<SecurityBrowserSession>) => {
+    const current = snapshot.sessions[0];
+    const saved: SecurityBrowserSession = { ...current, ...changed, revision: current.revision + 1 };
+    snapshot = { ...snapshot, sessions: [saved] };
+    return saved;
+  };
+  api.getSecurityBrowserWorkspace = vi.fn(async () => snapshot);
+  api.syncSecurityBrowserSession = vi.fn(async (_session, tabs, activeTabId) => save({ tabs, activeTabId }));
+  const update = vi.fn(async (_session: SecurityBrowserSession, { trustAcknowledged, ...request }: Parameters<ApiClient["updateSecurityBrowserCapture"]>[1]) =>
+    save({ ...request, ...(trustAcknowledged === undefined ? {} : { proxyTrustAcknowledged: trustAcknowledged }) }));
+  api.updateSecurityBrowserCapture = update as ApiClient["updateSecurityBrowserCapture"];
+  return { api, update };
 }
 
 function BlockingSurfaceControl() {
@@ -665,21 +684,7 @@ describe("WorkbenchBrowser", () => {
     vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
       return new DOMRect(0, 0, 900, this.classList.contains("browser-toolbar") ? 48 : 600);
     });
-    const api = browserApi();
-    const initial = await api.getSecurityBrowserWorkspace("project-1");
-    let snapshot: Awaited<ReturnType<ApiClient["getSecurityBrowserWorkspace"]>> = { ...initial, sessions: [{ ...initial.sessions[0], interceptionEnabled: true }] };
-    api.getSecurityBrowserWorkspace = vi.fn(async () => snapshot);
-    const update = vi.fn(async (_session: SecurityBrowserSession, request: Parameters<ApiClient["updateSecurityBrowserCapture"]>[1]) => {
-      const current = snapshot.sessions[0];
-      const changed: SecurityBrowserSession = { ...current, captureMode: request.captureMode, proxyEnabled: request.proxyEnabled,
-        proxyTrustAcknowledged: request.trustAcknowledged ?? current.proxyTrustAcknowledged, interceptionEnabled: request.interceptionEnabled,
-        upstreamProxyEnabled: request.upstreamProxyEnabled, upstreamProxyUrl: request.upstreamProxyUrl,
-        upstreamProxyCredentialRef: request.upstreamProxyCredentialRef,
-        revision: current.revision + 1 };
-      snapshot = { ...snapshot, sessions: [changed] };
-      return changed;
-    });
-    api.updateSecurityBrowserCapture = update as ApiClient["updateSecurityBrowserCapture"];
+    const { api, update } = await savedSessionApi({ interceptionEnabled: true });
     renderBrowser(undefined, undefined, scope, undefined, api);
     fireEvent.click(await screen.findByRole("button", { name: "Security research workbench" }));
     fireEvent.click(await screen.findByRole("button", { name: "Session" }));
@@ -719,22 +724,7 @@ describe("WorkbenchBrowser", () => {
     vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
       return new DOMRect(0, 0, 900, this.classList.contains("browser-toolbar") ? 48 : 600);
     });
-    const api = browserApi();
-    const initial = await api.getSecurityBrowserWorkspace("project-1");
-    let snapshot: Awaited<ReturnType<ApiClient["getSecurityBrowserWorkspace"]>> = { ...initial, sessions: [{
-      ...initial.sessions[0], proxyEnabled: true, proxyTrustAcknowledged: true,
-    }] };
-    api.getSecurityBrowserWorkspace = vi.fn(async () => snapshot);
-    const update = vi.fn(async (_session: SecurityBrowserSession, request: Parameters<ApiClient["updateSecurityBrowserCapture"]>[1]) => {
-      const current = snapshot.sessions[0];
-      const changed: SecurityBrowserSession = { ...current, captureMode: request.captureMode, proxyEnabled: request.proxyEnabled,
-        proxyTrustAcknowledged: request.trustAcknowledged ?? current.proxyTrustAcknowledged, interceptionEnabled: request.interceptionEnabled,
-        upstreamProxyEnabled: request.upstreamProxyEnabled, upstreamProxyUrl: request.upstreamProxyUrl,
-        upstreamProxyCredentialRef: request.upstreamProxyCredentialRef, revision: current.revision + 1 };
-      snapshot = { ...snapshot, sessions: [changed] };
-      return changed;
-    });
-    api.updateSecurityBrowserCapture = update as ApiClient["updateSecurityBrowserCapture"];
+    const { api, update } = await savedSessionApi({ proxyEnabled: true, proxyTrustAcknowledged: true });
     renderBrowser(undefined, undefined, scope, undefined, api);
     fireEvent.click(await screen.findByRole("button", { name: "Security research workbench" }));
     fireEvent.click(await screen.findByRole("button", { name: "Session" }));
@@ -757,6 +747,31 @@ describe("WorkbenchBrowser", () => {
     fireEvent.click(screen.getByRole("button", { name: "Apply upstream settings" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Upstream settings were saved, but the native proxy could not apply them: upstream connector unavailable");
     expect(update).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ upstreamProxyEnabled: true, upstreamProxyUrl: "http://proxy.example:8080" }));
+  });
+
+  it("keeps interception shown as on when an older read of the session answers late", async () => {
+    browserMocks.capabilities.mockResolvedValue({ engine: "test-webview", projectStorage: "persistent", interceptionProxy: true });
+    const { api, update } = await savedSessionApi({ proxyEnabled: true, proxyTrustAcknowledged: true });
+    await openResearch(api, "Session");
+    await screen.findByText("Capture proxy: On · Interception: Off");
+    // Let the tab sync settle, then leave an error whose Refresh reads the state.
+    await waitFor(() => expect(api.syncSecurityBrowserSession).toHaveBeenCalled());
+    update.mockRejectedValueOnce(new Error("Core unavailable"));
+    fireEvent.change(screen.getByLabelText("Capture detail"), { target: { value: "metadata" } });
+    const alert = await screen.findByRole("alert");
+    const older = await api.getSecurityBrowserWorkspace("project-1");
+    let answer: (value: typeof older) => void = () => undefined;
+    vi.mocked(api.getSecurityBrowserWorkspace).mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
+    fireEvent.click(within(alert).getByRole("button", { name: "Refresh" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Enable interception" }));
+    const approval = await screen.findByRole("dialog", { name: "Pause every in-scope request?" });
+    fireEvent.click(within(approval).getByRole("button", { name: "Enable interception" }));
+    await screen.findByText("Capture proxy: On · Interception: On");
+    await act(async () => answer(older));
+
+    expect(screen.getByText("Capture proxy: On · Interception: On")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Disable interception" })).toBeVisible();
   });
 
   async function openResearch(api: ApiClient, view: string) {

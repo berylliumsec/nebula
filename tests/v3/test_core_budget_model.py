@@ -267,7 +267,7 @@ async def test_model_uses_current_chat_binding_after_harness_rollover(tmp_path):
                 model="fixture",
             )
         )
-        assert attached_chat_owner(store, "old-harness") == chat.id
+        assert await attached_chat_owner(store, "old-harness") == chat.id
         (
             await store.update(
                 ChatSession,
@@ -276,9 +276,9 @@ async def test_model_uses_current_chat_binding_after_harness_rollover(tmp_path):
                 expected_revision=chat.revision,
             )
         )
-        assert attached_chat_owner(store, "current-harness") == chat.id
-        assert attached_chat_owner(store, "old-harness") is None
-        assert attached_chat_owner(store, "naming-harness") is None
+        assert await attached_chat_owner(store, "current-harness") == chat.id
+        assert await attached_chat_owner(store, "old-harness") is None
+        assert await attached_chat_owner(store, "naming-harness") is None
     finally:
         (await store.database.dispose())
 
@@ -421,8 +421,8 @@ async def test_benchmark_lifespan_reads_the_capacity_gate_with_inert_executor(
         quota[0] = float(command[command.index("--cpus") + 1])
         return InertProcess()
 
-    async def run_app(app, **options):
-        async with TestClient(app) as client:
+    async def run_app(server, sockets=None):
+        async with TestClient(server.config.app) as client:
             response = await client.get(
                 "/api/v1/host-cpu-budget",
                 headers={"Authorization": "Bearer synthetic-budget-startup"},
@@ -442,7 +442,7 @@ async def test_benchmark_lifespan_reads_the_capacity_gate_with_inert_executor(
     )
     monkeypatch.setattr(benchmark, "ComputeClient", InertCompute)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
-    monkeypatch.setattr("uvicorn.run", run_app)
+    monkeypatch.setattr("uvicorn.Server.serve", run_app)
     (
         await benchmark.serve(
             Namespace(
