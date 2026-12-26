@@ -460,6 +460,12 @@ async def test_goal_turns_no_longer_require_a_model_published_dashboard(
     (await store.create(Engagement(id="project", name="Project")))
     payload = _profile(local=True).model_dump(mode="python")
     payload["capabilities"]["tool_calling"] = True
+    # A goal's own tools do not fit the window Core assumes for a model that
+    # publishes no limits.
+    payload["metadata"] = {
+        **payload["metadata"],
+        "options": {"context_window": 32_768},
+    }
     payload["capability_verifications"] = {
         "model-a": {"model": "model-a", "status": "verified"}
     }

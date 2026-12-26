@@ -51,18 +51,24 @@ def test_workspace_redesign_is_discoverable_as_browser_actions():
     destinations = {item["id"]: item for item in result["destinations"]}
     assert destinations["code"]["path"].endswith("?view=code")
     assert "manage files" in destinations["files"]["aliases"]
-    assert destinations["workspace-changes"]["path"].endswith("?view=code&codeView=changes")
-    assert open_destination({"destination_id": "workspace-changes"})["client_action"] == {
-        "kind": "navigate", "destination_id": "workspace-changes",
+    assert destinations["workspace-changes"]["path"].endswith(
+        "?view=code&codeView=changes"
+    )
+    assert open_destination({"destination_id": "workspace-changes"})[
+        "client_action"
+    ] == {
+        "kind": "navigate",
+        "destination_id": "workspace-changes",
     }
     assert open_setting({"setting_id": "editor"})["client_action"] == {
-        "kind": "open_setting", "setting_id": "editor",
+        "kind": "open_setting",
+        "setting_id": "editor",
     }
 
 
 def test_catalog_covers_settings_destinations_without_secrets():
     result = catalog()
-    assert len(result["destinations"]) == len(APP_DESTINATIONS) == 29
+    assert len(result["destinations"]) == len(APP_DESTINATIONS) == 30
     assert {item["id"] for item in result["destinations"]} == {
         item["id"] for item in APP_DESTINATIONS
     }
@@ -72,7 +78,7 @@ def test_catalog_covers_settings_destinations_without_secrets():
         ]
         == "/projects"
     )
-    assert len(result["settings"]) == len(SETTING_DESTINATIONS) == 38
+    assert len(result["settings"]) == len(SETTING_DESTINATIONS) == 39
     assert any(item["id"] == "butler-check-interval" for item in result["settings"])
     assert any(item["id"] == "butler-goal-models" for item in result["settings"])
     assert any(item["id"] == "typesafe" for item in result["settings"])
@@ -400,6 +406,9 @@ async def test_provider_tools_are_bounded_to_catalog_and_project(tmp_path):
         "nebula.settings.set_memory_budget",
         "nebula.settings.apply_memory_limit",
         "nebula.settings.verify_memory_job",
+        "nebula.settings.host_commands",
+        "nebula.settings.set_host_command_limit",
+        "nebula.settings.cancel_host_command",
         "nebula.settings.linked_memory",
         "nebula.settings.set_linked_memory",
     }
