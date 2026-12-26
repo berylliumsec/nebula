@@ -164,6 +164,7 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
   const [openrouterZdr, setOpenrouterZdr] = useState(false);
   const [openaiDaybreakBlue, setOpenaiDaybreakBlue] = useState(false);
   const [upstreamQuery, setUpstreamQuery] = useState("");
+  const [upstreamDraftError, setUpstreamDraftError] = useState<string | null>(null);
   const [upstreamDirectory, setUpstreamDirectory] = useState<UpstreamProviderOption[]>([]);
   const [upstreamDirectoryState, setUpstreamDirectoryState] = useState<"idle" | "loading" | "ready" | "failed">("idle");
   const [upstreamDirectoryReload, setUpstreamDirectoryReload] = useState(0);
@@ -582,6 +583,10 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
     }
     if (credentialEnv.trim() && credentialSystemd.trim()) {
       setFormValidationError("Choose either an environment variable or a systemd service credential.");
+      return;
+    }
+    if (upstreamDraftError) {
+      setFormValidationError(`Correct the upstream provider allowlist before saving. ${upstreamDraftError}`);
       return;
     }
     const modelAllowlist = selectedModelIds;
@@ -1143,6 +1148,7 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
               query={upstreamQuery}
               onQuery={setUpstreamQuery}
               onChange={setUpstreamProviderIds}
+              onDraftError={setUpstreamDraftError}
             />}
             <details className="provider-advanced"><summary><span>Advanced provider options</span></summary>
               <div className="provider-section-body">

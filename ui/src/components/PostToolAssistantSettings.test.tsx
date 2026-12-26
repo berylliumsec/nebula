@@ -106,4 +106,24 @@ describe("PostToolAssistantSettings", () => {
     }));
     expect(await screen.findByText("Ready")).toBeVisible();
   });
+
+  it("does not show one project's saved settings in the project opened since", async () => {
+    const settings = (model: string): PostToolAssistantConfig => ({suggestNextSteps: false, takeNotes: false,
+      backendKind: "harness", harnessProfileId: "harness-1", model, cloudConfirmed: false, revision: 1});
+    let finish!: (value: PostToolAssistantConfig) => void;
+    const api = {
+      getPostToolAssistant: vi.fn(async (project: string) => settings(`model-${project}`)),
+      listHarnesses: vi.fn().mockResolvedValue([harnessWithoutDiscoveredModel]),
+      setPostToolAssistant: vi.fn(() => new Promise<PostToolAssistantConfig>((resolve) => { finish = resolve; })),
+    } as unknown as ApiClient;
+    const user = userEvent.setup();
+    const view = render(<PostToolAssistantSettings api={api} engagementId="a" providers={[]} />);
+    const model = () => screen.getByRole("combobox", {name: "Tool follow-up model"});
+    await waitFor(() => expect(model()).toHaveValue("model-a"));
+    await user.click(screen.getByRole("button", {name: "Save changes"}));
+    view.rerender(<PostToolAssistantSettings api={api} engagementId="b" providers={[]} />);
+    await waitFor(() => expect(model()).toHaveValue("model-b"));
+    await act(async () => finish(settings("model-a")));
+    expect(model()).toHaveValue("model-b");
+  });
 });

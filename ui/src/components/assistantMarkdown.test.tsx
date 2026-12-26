@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { AssistantMarkdown } from "./AssistantMarkdown";
@@ -181,5 +181,49 @@ describe("exact assistant Markdown", () => {
     await user.click(screen.getByRole("button", { name: "Run bash code in terminal" }));
     expect(onRunInTerminal).toHaveBeenCalledWith(expect.objectContaining({ source: "pwd\n", language: "bash" }));
     expect(onRun).not.toHaveBeenCalled();
+  });
+
+  it("copies and runs the whole block once its selection was cleared", async () => {
+    const onRun = vi.fn();
+    const user = userEvent.setup();
+    const { container } = render(<AssistantMarkdown content={"```sh\necho one\necho two\n```"} durable messageId="m" runnableLanguages={new Set(["sh"])} onRun={onRun} />);
+    const code = container.querySelector(".assistant-code-block code") as HTMLElement;
+    const first = document.createTreeWalker(code, NodeFilter.SHOW_TEXT).nextNode() as Text;
+    const range = document.createRange();
+    range.setStart(first, 0);
+    range.setEnd(first, first.data.length);
+    globalThis.getSelection()?.removeAllRanges();
+    globalThis.getSelection()?.addRange(range);
+    fireEvent.mouseUp(code);
+    globalThis.getSelection()?.removeAllRanges();
+    fireEvent.mouseUp(code);
+
+    await user.click(screen.getByRole("button", { name: "Review and run sh code" }));
+    await waitFor(() => expect(onRun).toHaveBeenCalledTimes(1));
+    expect(onRun.mock.calls[0][0].source).toBe("echo one\necho two\n");
+  });
+
+  it("uses a selection that the press on Run itself clears", async () => {
+    const onRun = vi.fn();
+    const { container } = render(<AssistantMarkdown content={"```sh\necho one\necho two\n```"} durable messageId="m" runnableLanguages={new Set(["sh"])} onRun={onRun} />);
+    const code = container.querySelector(".assistant-code-block code") as HTMLElement;
+    const first = document.createTreeWalker(code, NodeFilter.SHOW_TEXT).nextNode() as Text;
+    const range = document.createRange();
+    range.setStart(first, 0);
+    range.setEnd(first, first.data.length);
+    globalThis.getSelection()?.removeAllRanges();
+    globalThis.getSelection()?.addRange(range);
+    const run = screen.getByRole("button", { name: "Review and run sh code" });
+    fireEvent.pointerDown(run);
+    globalThis.getSelection()?.removeAllRanges();
+    fireEvent.click(run);
+    await waitFor(() => expect(onRun).toHaveBeenCalledTimes(1));
+    expect(onRun.mock.calls[0][0].source).toBe(first.data);
+
+    fireEvent.pointerDown(document.body);
+    fireEvent.pointerDown(run);
+    fireEvent.click(run);
+    await waitFor(() => expect(onRun).toHaveBeenCalledTimes(2));
+    expect(onRun.mock.calls[1][0].source).toBe("echo one\necho two\n");
   });
 });

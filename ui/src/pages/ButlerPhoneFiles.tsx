@@ -33,6 +33,8 @@ export function ButlerPhoneFiles({ api, projectId, projectPicker, openPath, onOp
   const [history, setHistory] = useState<{ path: string; events?: FileChangeEvent[]; error?: string }>();
   const [changes, setChanges] = useState<FileAttribution[]>([]);
   const clock = useRef(Date.now());
+  // Counts folder reads, so a later page joins only the listing it was asked for.
+  const listingRead = useRef(0);
 
   useEffect(() => { setFolder(""); }, [projectId]);
   // A file opened from a brief lists its own folder once it is closed.
@@ -49,6 +51,7 @@ export function ButlerPhoneFiles({ api, projectId, projectPicker, openPath, onOp
   }, [api, projectId]);
 
   useEffect(() => {
+    listingRead.current += 1;
     if (openPath) return;
     const controller = new AbortController();
     clock.current = Date.now();
@@ -85,14 +88,16 @@ export function ButlerPhoneFiles({ api, projectId, projectPicker, openPath, onOp
   const loadMore = async () => {
     if (listing.nextOffset === undefined || listing.loadingMore) return;
     const requested = listing.path;
+    const read = listingRead.current;
     setListing((current) => ({ ...current, loadingMore: true }));
     try {
       const value = await api.listWorkspace(projectId, requested, listing.nextOffset);
-      // The operator may have opened another folder meanwhile: keep that one.
-      setListing((current) => current.path === requested ? { path: requested, entries: [...(current.entries ?? []), ...value.entries], nextOffset: value.nextOffset } : current);
+      // The operator may have opened another folder or project meanwhile: keep that one.
+      if (read !== listingRead.current) return;
+      setListing((current) => ({ path: requested, entries: [...(current.entries ?? []), ...value.entries], nextOffset: value.nextOffset }));
     } catch (caught) {
       void logCaughtDiagnostic("interface.butler_mode.phone_files_list_failed", "Butler mode could not list a project folder.", caught, "butler_mode");
-      setListing((current) => ({ ...current, loadingMore: false, error: caught instanceof Error ? caught.message : "Core could not list this folder." }));
+      if (read === listingRead.current) setListing((current) => ({ ...current, loadingMore: false, error: caught instanceof Error ? caught.message : "Core could not list this folder." }));
     }
   };
 

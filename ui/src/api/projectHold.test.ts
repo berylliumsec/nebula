@@ -122,4 +122,27 @@ describe("chat holds", () => {
     expect(seen).toContain(1);
     stop();
   });
+
+  it("does not let a read begun before a release restore the hold", async () => {
+    vi.useFakeTimers();
+    let finishPoll!: (value: ProjectHoldView) => void;
+    let reads = 0;
+    const request = vi.fn((path: string) => {
+      if (path.endsWith("/release")) return Promise.resolve(view("released"));
+      reads += 1;
+      return reads === 2 ? new Promise((resolve) => { finishPoll = resolve; }) : Promise.resolve(view(reads === 1 ? "held" : "released"));
+    });
+    const watch = new ProjectHoldWatch(request as never);
+    const stop = watch.subscribe("project-1", vi.fn());
+    await vi.waitFor(() => expect(watch.state("project-1").held).toBe(true));
+    watch.refreshAll();
+    await watch.release("project-1", "hold-1");
+    finishPoll(view("held"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(watch.state("project-1").held).toBe(false);
+    // Polling goes on after the discarded read.
+    await vi.advanceTimersByTimeAsync(OPEN_POLL_MS);
+    expect(reads).toBe(3);
+    stop();
+  });
 });

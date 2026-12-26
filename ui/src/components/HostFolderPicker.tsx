@@ -39,6 +39,8 @@ export function HostFolderPicker({ api, value, onSelect, purpose = "workspace" }
   const selectButtonRef = useRef<HTMLButtonElement>(null);
   const filterTimerRef = useRef<number | undefined>(undefined);
   const loadSequenceRef = useRef(0);
+  // Filtering rereads the folder already shown, so typing can continue meanwhile.
+  const [openingFolder, setOpeningFolder] = useState(false);
 
   useEffect(() => () => window.clearTimeout(filterTimerRef.current), []);
 
@@ -53,6 +55,8 @@ export function HostFolderPicker({ api, value, onSelect, purpose = "workspace" }
       setCreateError(undefined);
     }
     setLoading(true);
+    setOpeningFolder(moveFocus || !listing || path !== listing.path);
+    setLoadingMore(false);
     setError(undefined);
     setLoadMoreError(undefined);
     try {
@@ -79,12 +83,15 @@ export function HostFolderPicker({ api, value, onSelect, purpose = "workspace" }
   const loadMore = async () => {
     if (!api || !listing?.truncated || listing.nextOffset === undefined) return;
     const { path, nextOffset } = listing;
+    const sequence = loadSequenceRef.current;
     setLoadingMore(true);
     setLoadMoreError(undefined);
     try {
       const page = purpose === "index"
         ? await api.listHostWorkspaceFolders(path, nextOffset, folderFilter, true)
         : folderFilter.trim() ? await api.listHostWorkspaceFolders(path, nextOffset, folderFilter) : await api.listHostWorkspaceFolders(path, nextOffset);
+      // A newer read, such as another filter, replaced the listing this page belongs to.
+      if (sequence !== loadSequenceRef.current) return;
       setListing((current) => {
         if (!current || current.path !== page.path) return current;
         const known = new Set(current.directories.map((directory) => directory.path));
@@ -95,11 +102,12 @@ export function HostFolderPicker({ api, value, onSelect, purpose = "workspace" }
         };
       });
     } catch (caught) {
+      if (sequence !== loadSequenceRef.current) return;
       logCaughtDiagnostic("interface.host_folder.page_failed", "More host workspace folders could not be listed.", caught, "host-folder-picker");
       setLoadMoreError(caught instanceof Error ? caught.message : "More folders could not be listed.");
       requestAnimationFrame(() => retryLoadMoreButtonRef.current?.focus());
     } finally {
-      setLoadingMore(false);
+      if (sequence === loadSequenceRef.current) setLoadingMore(false);
     }
   };
 
@@ -120,6 +128,9 @@ export function HostFolderPicker({ api, value, onSelect, purpose = "workspace" }
     setFolderFilter("");
     window.clearTimeout(filterTimerRef.current);
     loadSequenceRef.current += 1;
+    // The superseded read no longer reports its end.
+    setLoading(false);
+    setLoadingMore(false);
     requestAnimationFrame(() => browseButtonRef.current?.focus());
   };
 
@@ -206,8 +217,8 @@ export function HostFolderPicker({ api, value, onSelect, purpose = "workspace" }
         <label className="host-folder-filter">
           <Search size={15} aria-hidden="true" />
           <span className="sr-only">Filter folders</span>
-          <input type="search" value={folderFilter} placeholder="Filter folders by name" autoComplete="off" spellCheck={false} disabled={!listing || loading} onChange={(event) => filterFolders(event.target.value)} />
-          {folderFilter && <button className="icon-button subtle" type="button" aria-label="Clear folder filter" disabled={loading} onClick={clearFolderFilter}><X size={14} /></button>}
+          <input type="search" value={folderFilter} placeholder="Filter folders by name" autoComplete="off" spellCheck={false} disabled={!listing || (loading && openingFolder)} onChange={(event) => filterFolders(event.target.value)} />
+          {folderFilter && <button className="icon-button subtle" type="button" aria-label="Clear folder filter" disabled={loading && openingFolder} onClick={clearFolderFilter}><X size={14} /></button>}
         </label>
         <div ref={folderListRef} className="host-folder-list" aria-busy={loading}>
           {loading && <div className="host-folder-state" role="status"><LoaderCircle className="spin" size={20} /><span>Loading folders…</span></div>}

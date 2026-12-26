@@ -1,4 +1,4 @@
-import { memo, useDeferredValue, useMemo, useRef, useState, type MouseEvent } from "react";
+import { memo, useDeferredValue, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { Check, Copy, Play } from "lucide-react";
 import { Highlight, themes, type Language } from "prism-react-renderer";
 import ReactMarkdown, { type Components } from "react-markdown";
@@ -94,7 +94,18 @@ function FencedCode({
   blockOrdinalOffset?: number;
 }) {
   const codeRef = useRef<HTMLElement>(null);
-  const selectionRef = useRef<{ start: number; end: number } | undefined>(undefined);
+  const actionsRef = useRef<HTMLDivElement>(null);
+  // Pressing Copy or Run can clear the selection it acts on, so the press records it.
+  const pressedSelectionRef = useRef<{ start: number; end: number } | undefined>(undefined);
+  useEffect(() => {
+    pressedSelectionRef.current = undefined;
+    // A press anywhere else is the operator letting go of that selection.
+    const forget = (event: PointerEvent) => {
+      if (!actionsRef.current?.contains(event.target as Node)) pressedSelectionRef.current = undefined;
+    };
+    document.addEventListener("pointerdown", forget, true);
+    return () => document.removeEventListener("pointerdown", forget, true);
+  }, [block.source]);
   const [feedback, setFeedback] = useState("");
   // Token colors follow the app theme; the block's own surface supplies the background.
   const resolvedTheme = useOptionalResolvedTheme();
@@ -105,8 +116,7 @@ function FencedCode({
 
   const slice = () => {
     const current = codeRef.current ? selectedOffsets(codeRef.current, block.source) : undefined;
-    if (current) selectionRef.current = current;
-    const selected = current ?? selectionRef.current;
+    const selected = current ?? pressedSelectionRef.current;
     return {
       source: selected ? block.source.slice(selected.start, selected.end) : block.source,
       selectionStartByte: selected ? utf8Length(block.source.slice(0, selected.start)) : undefined,
@@ -116,7 +126,7 @@ function FencedCode({
 
   const captureSelection = () => {
     const selected = codeRef.current ? selectedOffsets(codeRef.current, block.source) : undefined;
-    if (selected) selectionRef.current = selected;
+    if (selected) pressedSelectionRef.current = selected;
   };
 
   const copy = async () => {
@@ -156,12 +166,12 @@ function FencedCode({
     <div className="assistant-code-block">
       <header>
         <span>{block.declaredLanguage || "code"}</span>
-        <div>
-          <button type="button" onMouseDown={captureSelection} onClick={() => void copy()} aria-label="Copy exact code">
+        <div ref={actionsRef}>
+          <button type="button" onPointerDown={captureSelection} onClick={() => void copy()} aria-label="Copy exact code">
             {feedback === "Copied exact source" ? <Check size={13} /> : <Copy size={13} />} Copy
           </button>
           {canRun && (
-            <button className="run-code" type="button" onMouseDown={captureSelection} onClick={() => void run()} aria-label={["bash", "sh"].includes(block.canonicalLanguage ?? "") && onRunInTerminal ? `Run ${block.canonicalLanguage} code in terminal` : `Review and run ${block.canonicalLanguage} code`}>
+            <button className="run-code" type="button" onPointerDown={captureSelection} onClick={() => void run()} aria-label={["bash", "sh"].includes(block.canonicalLanguage ?? "") && onRunInTerminal ? `Run ${block.canonicalLanguage} code in terminal` : `Review and run ${block.canonicalLanguage} code`}>
               <Play size={13} /> {["bash", "sh"].includes(block.canonicalLanguage ?? "") && onRunInTerminal ? "Run in terminal" : "Run"}
             </button>
           )}
@@ -170,7 +180,7 @@ function FencedCode({
       <Highlight theme={lightTheme ? themes.github : themes.vsDark} code={block.source} language={language}>
         {({ style, tokens, getLineProps, getTokenProps }) => (
           <pre style={{ ...style, backgroundColor: undefined }}>
-            <code ref={codeRef} onMouseUp={captureSelection}>
+            <code ref={codeRef}>
               {tokens.slice(0, lineCount).map((line, lineIndex) => (
                 <span {...getLineProps({ line })} className="assistant-code-line" key={lineIndex}>
                   {line.map((token, tokenIndex) => (

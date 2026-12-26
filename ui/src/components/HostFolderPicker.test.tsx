@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { FormEvent } from "react";
@@ -131,5 +131,54 @@ describe("HostFolderPicker", () => {
     await waitFor(() => expect(listHostWorkspaceFolders).toHaveBeenLastCalledWith("/projects"));
     expect(filter).toHaveValue("");
     expect(await screen.findByRole("button", { name: "alpha" })).toBeVisible();
+  });
+
+  const folders = (names: string[], more = false) => ({
+    path: "/srv", parent: "/", directories: names.map((name) => ({ name, path: `/srv/${name}` })),
+    truncated: more, nextOffset: more ? names.length : undefined,
+  });
+
+  it("keeps typing in the filter while an earlier filter is still being read", async () => {
+    let finish!: () => void;
+    const list = vi.fn((_path?: string, _offset?: number, filter?: string) => filter === "ne"
+      ? new Promise((resolve) => { finish = () => resolve(folders(["nebula", "network"])); })
+      : Promise.resolve(folders(["nebula"])));
+    const user = userEvent.setup();
+    render(<DialogProvider><HostFolderPicker api={{ listHostWorkspaceFolders: list } as unknown as ApiClient} onSelect={vi.fn()} /></DialogProvider>);
+    await user.click(screen.getByRole("button", { name: "Browse folders" }));
+    await screen.findByRole("button", { name: "nebula" });
+    const filter = screen.getByRole("searchbox", { name: "Filter folders" });
+    await user.type(filter, "ne");
+    await waitFor(() => expect(list).toHaveBeenLastCalledWith("/srv", 0, "ne"));
+    await user.keyboard("bula");
+    expect(filter).toHaveValue("nebula");
+    expect(filter).toHaveFocus();
+    await waitFor(() => expect(list).toHaveBeenLastCalledWith("/srv", 0, "nebula"));
+    await act(async () => finish());
+    expect(screen.queryByRole("button", { name: "network" })).not.toBeInTheDocument();
+  });
+
+  it("does not add an older page to the results of a newer filter", async () => {
+    let finish!: () => void;
+    const list = vi.fn((_path?: string, offset?: number, filter?: string) => offset
+      ? new Promise((resolve) => { finish = () => resolve(folders(["unrelated"])); })
+      : Promise.resolve(filter ? folders(["match"]) : folders(["first"], true)));
+    const user = userEvent.setup();
+    render(<DialogProvider><HostFolderPicker api={{ listHostWorkspaceFolders: list } as unknown as ApiClient} onSelect={vi.fn()} /></DialogProvider>);
+    await user.click(screen.getByRole("button", { name: "Browse folders" }));
+    await user.click(await screen.findByRole("button", { name: "Load more folders" }));
+    await user.type(screen.getByRole("searchbox", { name: "Filter folders" }), "m");
+    await screen.findByRole("button", { name: "match" });
+    await act(async () => finish());
+    expect(screen.queryByRole("button", { name: "unrelated" })).not.toBeInTheDocument();
+  });
+
+  it("can be opened again after closing it during a read", async () => {
+    const list = vi.fn(() => new Promise(() => {}));
+    const user = userEvent.setup();
+    render(<DialogProvider><HostFolderPicker api={{ listHostWorkspaceFolders: list } as unknown as ApiClient} onSelect={vi.fn()} /></DialogProvider>);
+    await user.click(screen.getByRole("button", { name: "Browse folders" }));
+    await user.click(screen.getByRole("button", { name: "Close folder browser" }));
+    expect(screen.getByRole("button", { name: "Browse folders" })).toBeEnabled();
   });
 });

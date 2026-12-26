@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { RefreshCw, X } from "lucide-react";
 import type { UpstreamProviderOption } from "../api/types";
 
@@ -67,12 +67,14 @@ export function parseUpstreamAllowlist(text: string): { slugs: string[] } | { er
 type DirectoryState = "idle" | "loading" | "ready" | "failed";
 
 /** OpenRouter routing allowlist: which upstream providers may serve requests. */
-export function UpstreamProviderPicker({ catalog, selected, query, onQuery, onChange, directoryState = "ready", onReloadDirectory }: {
+export function UpstreamProviderPicker({ catalog, selected, query, onQuery, onChange, onDraftError, directoryState = "ready", onReloadDirectory }: {
   catalog: UpstreamProviderOption[];
   selected: string[];
   query: string;
   onQuery: (value: string) => void;
   onChange: (value: string[]) => void;
+  /** Why the JSON on screen is not in `selected` yet, so a form does not save the older list. */
+  onDraftError?: (error: string | null) => void;
   directoryState?: DirectoryState;
   onReloadDirectory?: () => void;
 }) {
@@ -81,6 +83,11 @@ export function UpstreamProviderPicker({ catalog, selected, query, onQuery, onCh
   const [initiallyOpen] = useState(selected.length > 0);
   const [draft, setDraft] = useState("");
   const [draftError, setDraftError] = useState<string | null>(null);
+  const pendingError = mode === "json" ? draftError : null;
+  useEffect(() => {
+    onDraftError?.(pendingError);
+    return () => onDraftError?.(null);
+  }, [onDraftError, pendingError]);
   const known = new Map(catalog.map((item) => [item.slug, item]));
   // Keep saved choices visible even before the directory has been loaded.
   const options: UpstreamProviderOption[] = [...catalog, ...selected.filter((slug) => !known.has(slug)).map((slug) => ({ slug, name: slug }))];
