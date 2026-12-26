@@ -33,6 +33,7 @@ use objc2_web_kit::WKWebsiteDataStore;
 
 use crate::{
     diagnostics::{DiagnosticLevel, DiagnosticsState},
+    download_staging::DownloadStaging,
     sidecar::BackendState,
 };
 
@@ -82,6 +83,7 @@ pub(crate) struct BrowserState {
     session_proxies: Mutex<HashMap<String, crate::browser_proxy::BrowserProxyHandle>>,
     session_projects: Mutex<HashMap<String, String>>,
     downloads: Mutex<Downloads>,
+    staging: Mutex<Option<DownloadStaging>>,
     context_targets: Mutex<HashMap<String, PendingBrowserContext>>,
 }
 
@@ -1507,8 +1509,8 @@ pub(crate) fn browser_create_tab(
                     let original_name = destination.file_name().and_then(|name| name.to_str()).unwrap_or("download.bin");
                     let filename = safe_filename(original_name);
                     let Ok(download_id) = random_id("download") else { return false; };
-                    let Ok(cache_dir) = download_app.path().app_cache_dir() else { return false; };
-                    let staging = cache_dir.join("browser-downloads");
+                    let Some(staging) = download_app.state::<BrowserState>().staging.lock().ok()
+                        .and_then(|staging| staging.as_ref().map(|staging| staging.directory().to_path_buf())) else { return false; };
                     if fs::create_dir_all(&staging).is_err() { return false; }
                     let path = staging.join(format!("{download_id}.part"));
                     *destination = path.clone();
@@ -2713,32 +2715,35 @@ pub(crate) fn browser_discard_download(
 }
 
 pub(crate) fn initialize(app: &AppHandle) -> Result<(), String> {
-    let staging = app
+    let root = app
         .path()
         .app_cache_dir()
         .map_err(|error| format!("cannot locate browser cache: {error}"))?
         .join("browser-downloads");
-    if staging.exists() {
-        fs::remove_dir_all(&staging)
-            .map_err(|error| format!("cannot clear stale browser downloads: {error}"))?;
-    }
-    fs::create_dir_all(staging)
-        .map_err(|error| format!("cannot prepare browser downloads: {error}"))
+    let staging = DownloadStaging::open(&root, || random_id("copy"))?;
+    *app.state::<BrowserState>()
+        .staging
+        .lock()
+        .map_err(|_| "Browser download state is unavailable.".to_string())? = Some(staging);
+    Ok(())
 }
 
 pub(crate) fn shutdown(app: &AppHandle) {
-    if let Ok(staging) = app.path().app_cache_dir() {
-        let downloads = staging.join("browser-downloads");
-        if let Err(error) = fs::remove_dir_all(downloads)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            record_browser_failure(
-                app,
-                "desktop.browser.shutdown_cleanup_failed",
-                "Staged browser downloads could not be removed during shutdown.",
-                "shutdown-cleanup",
-            );
-        }
+    let staging = app
+        .state::<BrowserState>()
+        .staging
+        .lock()
+        .ok()
+        .and_then(|mut staging| staging.take());
+    if let Some(staging) = staging
+        && staging.remove().is_err()
+    {
+        record_browser_failure(
+            app,
+            "desktop.browser.shutdown_cleanup_failed",
+            "Staged browser downloads could not be removed during shutdown.",
+            "shutdown-cleanup",
+        );
     }
 }
 

@@ -22,7 +22,9 @@ check(ServerAddress.pairingURL(URL(string: pairing.absoluteString + "&code=12345
 var link = URLComponents(string: "nebula://pair")!
 link.queryItems = [URLQueryItem(name: "url", value: pairing.absoluteString)]
 check(ServerAddress.pairingURL(link.url!, server: server) == pairing, "Accept native pairing link")
-print("5 pairing-link checks passed")
+let pairingPage = ServerAddress.pairingPage(pairing, on: URL(string: "http://127.0.0.1:48173/")!, attempt: "one")!
+check(pairingPage.absoluteString == "http://127.0.0.1:48173/?pairing_attempt=one#" + pairing.fragment!, "Redeem the link on the page's own origin")
+print("6 pairing-link checks passed")
 let vpn = ServerAddress.parse("http://10.10.0.2:8000")!
 let lan = ServerAddress.parse("192.168.1.155:8000")!
 var history = ServerHistory.remember(vpn, in: [])

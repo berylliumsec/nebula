@@ -35,6 +35,16 @@ enum ServerAddress {
         return candidate
     }
 
+    /// The page that redeems a pairing link, loaded from `origin`. `attempt`
+    /// makes each one-time offer open in a fresh web document.
+    static func pairingPage(_ link: URL, on origin: URL, attempt: String) -> URL? {
+        var document = URLComponents(url: origin, resolvingAgainstBaseURL: false)
+        document?.path = "/"
+        document?.fragment = link.fragment
+        document?.queryItems = [URLQueryItem(name: "pairing_attempt", value: attempt)]
+        return document?.url
+    }
+
     static func sameOrigin(_ url: URL, _ server: URL) -> Bool {
         func port(_ url: URL) -> Int { url.port ?? (url.scheme == "https" ? 443 : 80) }
         return url.scheme?.lowercased() == server.scheme?.lowercased()

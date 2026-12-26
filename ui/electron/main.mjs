@@ -5,22 +5,13 @@ import { createServer } from "node:http";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { BrowserHost } from "./browser-host.mjs";
 import { companionOperation } from "./companion.mjs";
+import { bootstrapProtocol, boundedHandshake, coreEnvironment, loadDeviceId } from "./startup.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const uiRoot = resolve(here, "..");
 const repoRoot = resolve(uiRoot, "..");
-const bootstrapProtocol = "nebula-desktop-runtime-v1";
-const environmentKeys = new Set([
-  "HOME", "USERPROFILE", "PATH", "LANG", "LC_ALL", "TZ", "DISPLAY", "WAYLAND_DISPLAY",
-  "XAUTHORITY", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "PYENV_ROOT", "PYENV_VERSION",
-  "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GROQ_API_KEY",
-  "OPENROUTER_API_KEY", "ORCAROUTER_API_KEY", "DEEPSEEK_API_KEY", "XAI_API_KEY",
-  "HF_TOKEN", "DOCKER_HOST", "CONTAINER_HOST", "NEBULA_PLAYWRIGHT_EXECUTABLE",
-  "PLAYWRIGHT_BROWSERS_PATH", "NEBULA_MITMDUMP_EXECUTABLE", "NEBULA_SECURITY_PROXY_ADDON",
-]);
 
 function dataRoot() {
   if (process.platform === "darwin") return join(homedir(), "Library", "Application Support", "io.berylliumsec.nebula");
@@ -28,17 +19,7 @@ function dataRoot() {
   return join(process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "io.berylliumsec.nebula");
 }
 
-async function deviceId() {
-  const file = join(dataRoot(), "electron-device.json");
-  try {
-    const value = JSON.parse(await readFile(file, "utf8"));
-    if (typeof value.deviceId === "string" && /^desktop-[a-zA-Z0-9_-]{12,}$/.test(value.deviceId)) return value.deviceId;
-  } catch { /* First launch creates the identity below. */ }
-  const id = `desktop-${randomBytes(18).toString("base64url")}`;
-  await mkdir(dataRoot(), { recursive: true, mode: 0o700 });
-  await writeFile(file, JSON.stringify({ deviceId: id }), { mode: 0o600, flag: "wx" });
-  return id;
-}
+const deviceId = () => loadDeviceId(join(dataRoot(), "electron-device.json"));
 
 function errorResponse(response, status, detail) {
   response.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
@@ -85,34 +66,6 @@ async function startBrowserBridge(getHost) {
   return { server, token, url: `http://127.0.0.1:${server.address().port}` };
 }
 
-function boundedHandshake(child) {
-  return new Promise((resolveHandshake, reject) => {
-    let buffer = "";
-    const timer = setTimeout(() => reject(new Error("Core did not complete its desktop handshake in 60 seconds.")), 60_000);
-    const fail = (error) => { clearTimeout(timer); reject(error); };
-    child.once("error", fail);
-    child.once("exit", (code) => fail(new Error(`Core exited before handshake (${code}).`)));
-    child.stdout.on("data", (chunk) => {
-      buffer += chunk.toString("utf8");
-      if (buffer.length > 16_384) return fail(new Error("Core handshake exceeded its size limit."));
-      const newline = buffer.indexOf("\n");
-      if (newline < 0) return;
-      clearTimeout(timer);
-      child.stdout.removeAllListeners("data");
-      child.stdout.resume();
-      try {
-        const value = JSON.parse(buffer.slice(0, newline));
-        if (value.protocol !== bootstrapProtocol || value.host !== "127.0.0.1" ||
-            !Number.isInteger(value.port) || value.port < 1 || value.port > 65535 ||
-            typeof value.ipc_token !== "string" || value.ipc_token.length < 32) {
-          throw new Error("Core returned an invalid desktop handshake.");
-        }
-        resolveHandshake(value);
-      } catch (error) { reject(error); }
-    });
-  });
-}
-
 async function startCore(bridge) {
   const bundled = app.isPackaged;
   const staticDir = bundled ? join(process.resourcesPath, "ui-dist") : join(uiRoot, "dist");
@@ -127,7 +80,7 @@ async function startCore(bridge) {
   const args = bundled
     ? serveArgs
     : devPython ? ["-m", "nebula.v3.cli", ...serveArgs] : ["-C", repoRoot, "run", "nebula-core", ...serveArgs];
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => environmentKeys.has(key)));
+  const env = coreEnvironment(process.env);
   if (!bundled) env.PYTHONPATH = join(repoRoot, "src");
   env.NEBULA_ONE_BROWSER_CUTOVER = "1";
   if (bundled) env.NEBULA_RUNTIME_BUNDLE = join(process.resourcesPath, "nebula-runtime");

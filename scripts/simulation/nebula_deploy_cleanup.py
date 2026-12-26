@@ -47,6 +47,18 @@ class CleanupRoots:
     backups: Path
     poetry_virtualenvs: Path | None = None
 
+    def resolved(self) -> CleanupRoots:
+        """The same roots without symlinks, as /proc and mountinfo name them."""
+        venvs = self.poetry_virtualenvs
+        return CleanupRoots(
+            root=self.root.resolve(),
+            candidates=self.candidates.resolve(),
+            releases=self.releases.resolve(),
+            core_releases=self.core_releases.resolve(),
+            backups=self.backups.resolve(),
+            poetry_virtualenvs=venvs.resolve() if venvs is not None else None,
+        )
+
 
 @dataclass
 class Entry:
@@ -207,10 +219,11 @@ def plan_cleanup(
     cutover). ``venv_shas`` adds commits whose candidate Poetry environments
     may remain after the checkout itself is gone.
     """
+    roots = roots.resolved()
     users = _users(references if references is not None else process_references())
     mounts = mounts if mounts is not None else _mount_points()
     alive = alive or _pid_alive
-    kept_snapshots = {Path(path) for path in keep_snapshots}
+    kept_snapshots = {Path(path).resolve() for path in keep_snapshots}
     entries: list[Entry] = []
 
     def children(directory: Path) -> list[Path]:

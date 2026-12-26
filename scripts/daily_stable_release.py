@@ -16,6 +16,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 import release_app
 from release_core_smoke_receipt import deb_sha256, verify_payload
@@ -25,7 +26,13 @@ MAIN_SHA = os.environ.get("GITHUB_SHA", "")
 SOURCE_MARKER = re.compile(r"<!-- nebula-source-sha: ([0-9a-f]{40}) -->")
 WAIT_SECONDS = 3 * 60 * 60
 GH_READ_ATTEMPTS = 5
-RETRYABLE_GH_READ_ERROR = re.compile(r"\bHTTP (?:429|5\d\d)\b")
+RETRYABLE_GH_READ_ERROR = re.compile(
+    r"\bHTTP (?:429|5\d\d)\b"
+    # gh prints these when no HTTP response arrived at all.
+    r"|error connecting to |\bdial tcp\b|\bi/o timeout\b|TLS handshake timeout"
+    r"|connection (?:reset|refused)|\bunexpected EOF\b|: EOF\b",
+    re.IGNORECASE,
+)
 
 
 def child_env() -> dict[str, str]:
@@ -96,6 +103,35 @@ def publish_release(tag: str) -> None:
         "--draft=false",
         "--prerelease=false",
     )
+
+
+def publish_updater_manifest(tag: str, since: datetime) -> None:
+    updater_commit = gh_json(f"repos/{REPOSITORY}/commits/main")["sha"]
+    run(
+        "gh",
+        "workflow",
+        "run",
+        "publish-updater-manifest.yml",
+        "--repo",
+        REPOSITORY,
+        "--ref",
+        "main",
+        "-f",
+        f"release_tag={tag}",
+        release_permission="actions",
+    )
+    wait_for_workflow("publish-updater-manifest.yml", "main", updater_commit, since)
+
+
+def updater_manifest_published(release: dict) -> bool:
+    """Whether an updater run since this release's publication succeeded or may."""
+    since = quote(f">={release['published_at']}", safe="")
+    runs = gh_json(
+        f"repos/{REPOSITORY}/actions/workflows/publish-updater-manifest.yml/runs"
+        f"?created={since}&per_page=100"
+    )["workflow_runs"]
+    # An unfinished run has no conclusion; dispatching beside it repeats its work.
+    return any(item["conclusion"] in {"success", None} for item in runs)
 
 
 def published_release() -> dict:
@@ -262,6 +298,14 @@ def main() -> None:
     )
     run("git", "merge-base", "--is-ancestor", previous_source, previous_tag)
     if previous_source == MAIN_SHA:
+        if not updater_manifest_published(previous):
+            # An earlier run stopped between publication and the updater.
+            require_release_app()
+            publish_updater_manifest(
+                previous_tag, datetime.now(timezone.utc).replace(microsecond=0)
+            )
+            print(f"Published the missing updater metadata of {previous_tag}")
+            return
         print(f"No new changes since {previous_tag}; skipping release")
         return
     run("git", "merge-base", "--is-ancestor", previous_source, MAIN_SHA)
@@ -397,23 +441,7 @@ def main() -> None:
     require_current_main()
     updater_started = datetime.now(timezone.utc).replace(microsecond=0)
     publish_release(tag)
-    updater_commit = gh_json(f"repos/{REPOSITORY}/commits/main")["sha"]
-    run(
-        "gh",
-        "workflow",
-        "run",
-        "publish-updater-manifest.yml",
-        "--repo",
-        REPOSITORY,
-        "--ref",
-        "main",
-        "-f",
-        f"release_tag={tag}",
-        release_permission="actions",
-    )
-    wait_for_workflow(
-        "publish-updater-manifest.yml", "main", updater_commit, updater_started
-    )
+    publish_updater_manifest(tag, updater_started)
     print(f"Published stable release {tag} and updater metadata", flush=True)
 
 

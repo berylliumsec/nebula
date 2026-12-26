@@ -5,6 +5,7 @@ mod browser_proxy;
 mod core_connection;
 mod credential_vault;
 mod diagnostics;
+mod download_staging;
 mod release;
 mod sidecar;
 

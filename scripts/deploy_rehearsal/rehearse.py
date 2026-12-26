@@ -22,6 +22,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import time
 import uuid
 
@@ -410,7 +411,7 @@ async def wait_settled(chats, timeout):
     return False
 
 
-async def main():
+async def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--label", required=True)
     parser.add_argument("--projects", type=int, default=3)
@@ -513,11 +514,20 @@ async def main():
     report = verify(chats, run, stub_offset)
     report["disruption"] = disruption
     report["settled"] = settled
+    if not chats:
+        report["violations"].append("no projects: nothing was rehearsed")
+    if disruption and disruption["exit"] != 0:
+        report["violations"].append(f"disruption command exited {disruption['exit']}")
+    if not settled:
+        report["violations"].append(
+            f"chats had not settled after {args.settle_timeout:g} seconds"
+        )
     Path(args.out).write_text(json.dumps(report, indent=2))
     log("violations:", len(report["violations"]))
     for violation in report["violations"]:
         log("  ", violation)
+    return 1 if report["violations"] else 0
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    sys.exit(asyncio.run(main()))
