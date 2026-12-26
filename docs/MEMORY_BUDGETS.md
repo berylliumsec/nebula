@@ -263,6 +263,10 @@ process exists. Every command then starts inside that group as Core's OS user:
   supplementary groups and `no_new_privs`, so `sudo`, other setuid helpers and
   the `docker` group cannot leave the group. Root owns the group directories,
   so the workload cannot write `cgroup.procs` elsewhere.
+- A command whose folder is missing or cannot be entered does not run: it ends
+  with "The command was not run: cannot enter <folder>" and exit code 126. That
+  includes a folder that Core's account may enter only through a supplementary
+  group, because the command has none.
 - A private mount namespace hides the runner socket, `/run/user/<uid>` (the
   user's systemd and D-Bus sockets) and container daemon sockets, and gives
   the job its own empty `/tmp/tmux-<uid>`, so `tmux` cannot open a window in a

@@ -27,8 +27,11 @@ counts, because its worker notices the command's end. A harness approval is
 different. It ends with the process that asked, and recovery then continues the
 goal by itself, so that turn counts.
 
-Follow-ups under a project or chat hold wait for its release. They neither
-start a worker nor keep one; they count again once the hold is released.
+Under a project or chat hold, follow-ups, Missions that have not started,
+responses that Core would resume and their subagents wait for its release. They
+neither start a worker nor keep one; they count again once the hold is released.
+What already runs still counts: a Mission runs to its end, and a worker has to
+stop the responses that outlast the hold's grace.
 
 A record that fails validation does not count: every service skips it, so no
 worker would ever finish it.
@@ -75,6 +78,8 @@ _CLAIMS = (
 # A worker's own stop check reads these from their rows alone, so an owned
 # project needs their payload only here.
 _READ_WHILE_OWNED = {"chat_queues", "knowledge", "engagement_exports"}
+# Read in an owned project too while it has a hold, which may stop them.
+_HELD_KINDS = {"runs", "chat_turns", "chat_subagents"}
 _READ_BATCH = 500
 
 
@@ -97,6 +102,10 @@ class _Work:
     parent: str | None = None
     waits: bool = False
     parked: bool = False
+    holdable: bool = False
+    """A hold of its project or of ``chat`` keeps it from going on."""
+    resident: bool = False
+    """A worker that is there cannot stop while this waits for a hold."""
 
 
 def _work(record: Any) -> _Work:
@@ -104,12 +113,17 @@ def _work(record: Any) -> _Work:
         case ChatGoal():
             return _Work(chat=record.session_id)
         case ChatSubagent():
-            return _Work(chat=record.child_session_id, parent=record.parent_session_id)
+            return _Work(
+                chat=record.child_session_id,
+                parent=record.parent_session_id,
+                holdable=True,
+            )
         case ChatQueue():
             # The chat modules import this module's callers.
             from .chat_queue import follow_up_goes_first
 
-            return _Work(counts=follow_up_goes_first(record), chat=record.session_id)
+            counts = follow_up_goes_first(record)
+            return _Work(counts=counts, chat=record.session_id, holdable=counts)
         case ChatTurn():
             waits = record.status == ChatTurnStatus.WAITING_APPROVAL
             return _Work(
@@ -117,6 +131,7 @@ def _work(record: Any) -> _Work:
                 chat=record.session_id,
                 waits=waits and record.backend != ChatBackend.HARNESS,
                 parked=record.status == ChatTurnStatus.WAITING_CALLBACK,
+                holdable=record.status == ChatTurnStatus.INTERRUPTED,
             )
         case HarnessTurn():
             # A Mission's stages are saved with it, long before it is due.
@@ -132,14 +147,24 @@ def _run_work(run: AgentRun) -> _Work:
         run.metadata.get("origin") != "api" or run.status == RunStatus.WAITING_APPROVAL
     ):
         return _Work(counts=False)
+    if run.status != RunStatus.QUEUED:
+        return _Work()
     due = None
-    if run.status == RunStatus.QUEUED:
-        try:
-            due = datetime.fromisoformat(run.metadata.get("scheduled_for"))
-        except (TypeError, ValueError):
-            # diagnostic-expected: a run without a usable time is due now.
-            pass
-    return _Work(due=due if due is not None and due.tzinfo else None)
+    try:
+        due = datetime.fromisoformat(run.metadata.get("scheduled_for"))
+    except (TypeError, ValueError):
+        # diagnostic-expected: a run without a usable time is due now.
+        pass
+    native = run.backend != RunBackend.HARNESS
+    chat = run.metadata.get("supervisor_chat_session_id")
+    return _Work(
+        due=due if due is not None and due.tzinfo else None,
+        # A harness Mission starts under any hold but its project's.
+        chat=chat if native and isinstance(chat, str) else None,
+        holdable=True,
+        # See ``restorable_handles`` of both Mission services.
+        resident=not native or run.started_at is not None,
+    )
 
 
 def _kind(kind: str):
@@ -173,16 +198,19 @@ class ProjectOwnWork:
         if project_id is not None:
             live = live.where(ProjectOwnershipRow.project_id == project_id)
         owned = set(await session.scalars(live))
+        holds = await self._holds(session, {row.engagement_id for row in rows})
         work = await self._read(
             session,
             [
                 row
                 for row in rows
-                if row.kind in _READ_WHILE_OWNED or row.engagement_id not in owned
+                if row.kind in _READ_WHILE_OWNED
+                or row.engagement_id not in owned
+                or (row.kind in _HELD_KINDS and row.engagement_id in holds)
             ],
             project_id,
         )
-        held = await self._held_queues(session, rows, work)
+        held = await self._held(session, rows, work, holds)
 
         keeps: set[str] = set()
         candidates = []
@@ -191,9 +219,15 @@ class ProjectOwnWork:
         subagents: set[str] = set()
         now = utc_now()
         for row in rows:
-            if row.id in held:
-                continue
             item = work.get(row.id)
+            if row.kind == "chat_subagents" and item is not None:
+                # Also a held one: its parent waits for it all the same.
+                parents.add(item.parent)
+                subagents.add(row.id)
+            if row.id in held:
+                if item.resident and row.engagement_id in owned:
+                    keeps.add(row.engagement_id)
+                continue
             counts = item is not None and item.counts
             if counts or row.kind not in _READ_WHILE_OWNED:
                 keeps.add(row.engagement_id)
@@ -201,9 +235,6 @@ class ProjectOwnWork:
                 continue
             if item.waits:
                 waiting.add(item.chat)
-            if row.kind == "chat_subagents":
-                parents.add(item.parent)
-                subagents.add(row.id)
             if counts and (item.due is None or item.due <= now):
                 candidates.append((row, item))
 
@@ -252,50 +283,51 @@ class ProjectOwnWork:
         keeps.discard(None)
         return OwnWork(starts, keeps)
 
-    async def _held_queues(self, session, rows, work) -> set[str]:
-        """Queues with a follow-up that a project or chat hold stops.
+    async def _holds(self, session, projects) -> dict[str, set[str | None]]:
+        """The chats under an active hold, by project; None is a project hold."""
 
-        The same rule as ``active_hold``, which the queue service asks, for
-        many chats at once.
+        holds: dict[str, set[str | None]] = defaultdict(set)
+        projects.discard(None)
+        if projects:
+            for project, chat in await session.execute(
+                select(
+                    EntityRow.engagement_id,
+                    EntityRow.payload["session_id"].as_string(),
+                ).where(
+                    _kind("project_holds"),
+                    EntityRow.engagement_id.in_(projects),
+                    EntityRow.payload["status"].as_string().in_(ACTIVE_HOLD_STATUSES),
+                )
+            ):
+                holds[project].add(chat or None)
+        return holds
+
+    async def _held(self, session, rows, work, holds) -> set[str]:
+        """The rows whose work a project or chat hold keeps from going on.
+
+        The same rule as ``active_hold``, which the services ask, for many
+        chats at once.
         """
 
-        queues = [
+        waiting = [
             row
             for row in rows
-            if row.kind == "chat_queues"
+            if row.engagement_id in holds
             and (item := work.get(row.id)) is not None
-            and item.counts
+            and item.holdable
         ]
-        if not queues:
-            return set()
-        projects: set[str] = set()
-        chats: dict[str, set[str]] = defaultdict(set)
-        for project, chat in await session.execute(
-            select(
-                EntityRow.engagement_id,
-                EntityRow.payload["session_id"].as_string(),
-            ).where(
-                _kind("project_holds"),
-                EntityRow.engagement_id.in_({row.engagement_id for row in queues}),
-                EntityRow.payload["status"].as_string().in_(ACTIVE_HOLD_STATUSES),
-            )
-        ):
-            if chat:
-                chats[project].add(chat)
-            else:
-                projects.add(project)
-        held = {row.id for row in queues if row.engagement_id in projects}
-        # The chat each remaining queue is looked up by, then its parents.
+        held = {row.id for row in waiting if None in holds[row.engagement_id]}
+        # The chat each other row is looked up by, then that chat's parents.
         climbing = {
-            row.id: (row.engagement_id, work[row.id].chat)
-            for row in queues
-            if row.id not in held and row.engagement_id in chats
+            row.id: (row.engagement_id, chat)
+            for row in waiting
+            if row.id not in held and (chat := work[row.id].chat)
         }
         for _ in range(MAX_HOLD_DEPTH + 1):
-            for queue, (project, chat) in list(climbing.items()):
-                if chat in chats[project]:
-                    held.add(queue)
-                    del climbing[queue]
+            for row_id, (project, chat) in list(climbing.items()):
+                if chat in holds[project]:
+                    held.add(row_id)
+                    del climbing[row_id]
             if not climbing:
                 break
             stored = await session.execute(
@@ -314,8 +346,8 @@ class ProjectOwnWork:
                 if is_child_chat(ChatSession.model_construct(metadata=metadata))
             }
             climbing = {
-                queue: (project, parent)
-                for queue, (project, chat) in climbing.items()
+                row_id: (project, parent)
+                for row_id, (project, chat) in climbing.items()
                 if (parent := parents.get(chat))
             }
         return held

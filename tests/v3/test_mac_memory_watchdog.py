@@ -237,6 +237,39 @@ def test_a_child_that_outlives_its_command_before_the_first_pass_is_limited(
         assert killed == [101] and runner.jobs["job"].kills == 1
 
 
+@pytest.mark.parametrize("folder", ["ok", "gone", "file", "closed"])
+def test_nothing_runs_when_the_folder_cannot_be_entered(mac, tmp_path, folder):
+    runner, _table, _killed = mac
+    runner.create({"job_id": "job", "max_bytes": 64 * MIB, "swap_bytes": 0})
+    (tmp_path / "ok").mkdir()
+    (tmp_path / "file").write_text("")
+    if folder == "closed":
+        if os.getuid() == 0:
+            pytest.skip("root enters every folder")
+        (tmp_path / "closed").mkdir(mode=0)
+    cwd, output = str(tmp_path / folder), tmp_path / "output"
+    client, server = socket.socketpair()
+
+    def spawn():
+        fds = [os.open(os.devnull, os.O_RDWR) for _ in range(2)]
+        fds.insert(1, os.open(output, os.O_CREAT | os.O_WRONLY))
+        argv = ["/bin/sh", "-c", "pwd"]
+        runner.spawn({"job_id": "job", "argv": argv, "cwd": cwd}, fds, server)
+
+    with client, server:
+        client.shutdown(socket.SHUT_WR)  # no signals to forward
+        if folder == "ok":
+            spawn()
+            assert output.read_text() == cwd + "\n"
+            return
+        with pytest.raises(watchdog.RunnerError) as refused:
+            spawn()
+    if folder == "closed":
+        (tmp_path / "closed").chmod(0o700)
+    assert str(refused.value) == f"The command was not run: cannot enter {cwd}"
+    assert output.read_text() == "" and not runner.jobs["job"].leaders
+
+
 # -- Core's SSH path with a watchdog host ------------------------------------------
 
 

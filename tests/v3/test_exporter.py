@@ -1084,3 +1084,24 @@ async def test_export_reads_large_rows_in_small_pages(tmp_path, monkeypatch):
     )
     assert [number for page in pages for number in page] == list(range(1, 41))
     assert max(map(len, pages)) <= 10
+
+
+def test_export_keeps_report_values_whatever_their_field_is_called():
+    from nebula.v3.domain import Report
+    from nebula.v3.exporter import _export_entity
+
+    values = {
+        "table_header": "Quarter results: north",
+        "page_header": ["First page", "Second page"],
+        "fortune_cookie": "Good news",
+        "secret_ref_note": "None used",
+    }
+    report = Report(
+        engagement_id="one",
+        title="Synthetic",
+        field_values=values,
+        metadata={"request_headers": {"X-Pin": "abc"}},
+    )
+    exported = _export_entity(report)
+    assert exported["field_values"] == values
+    assert exported["metadata"] == {"request_headers": {"X-Pin": "[redacted]"}}
