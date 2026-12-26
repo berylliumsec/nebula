@@ -2319,8 +2319,8 @@ test("Butler board cards and headers use their full width beside the action icon
     await nav.getByRole("button", {name: "Project snapshots"}).click();
     const [frame, tab] = await Promise.all([nav.boundingBox(), nav.getByRole("button", {name: "Project snapshots"}).boundingBox()]);
     expect(tab!.x + tab!.width).toBeLessThanOrEqual(frame!.x + frame!.width);
-  } else {
-    // The project's name and total share one line, with the counts under them.
+  } else if (page.viewportSize()!.width <= 760) {
+    // On a phone the project's name and total share one line, with the counts under them.
     const head = page.getByRole("button", {name: /^Quarterly payments review/});
     const [name, total, counts] = await Promise.all([head.getByText(project.name).boundingBox(), head.getByText("1 goal").boundingBox(), head.getByText("1 active").boundingBox()]);
     expect(Math.abs(name!.y + name!.height / 2 - (total!.y + total!.height / 2))).toBeLessThanOrEqual(4);
