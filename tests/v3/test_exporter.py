@@ -576,3 +576,60 @@ async def test_export_keeps_harness_profile_for_run_with_supervisor_provider(tmp
 
 
 pytestmark = pytest.mark.anyio
+
+
+async def test_export_survives_the_deletion_of_a_provider_that_only_compacted(
+    tmp_path,
+):
+    store = NebulaStore(tmp_path / "nebula.db")
+    engagement = await store.create(Engagement(name="Compacted elsewhere"))
+    provider = await store.create(
+        ProviderProfile(name="Compactor", provider_type="openai")
+    )
+    current = await store.create(
+        ProviderProfile(name="Current", provider_type="openai")
+    )
+    session = await store.create(
+        ChatSession(
+            engagement_id=engagement.id,
+            title="Moved on",
+            provider_profile_id=current.id,
+            model="model-b",
+        )
+    )
+    await store.create(
+        ContextSnapshot(
+            engagement_id=engagement.id,
+            owner_type=ContextOwnerType.CHAT_SESSION,
+            owner_id=session.id,
+            status=ContextSnapshotStatus.READY,
+            compacted_through=1,
+            memory=ContextMemory(summary="Kept."),
+            source_references=[
+                ContextSourceReference(
+                    source_kind="chat_message", source_id="message", sequence=1
+                )
+            ],
+            source_sha256="0" * 64,
+            provider_profile_id=provider.id,
+            model="model-a",
+            prompt_version="test",
+        )
+    )
+    # Nothing else names the provider, so the delete guard lets it go.
+    assert not await store.provider_has_history_references(provider.id)
+
+    async def exported(name: str) -> dict[str, int]:
+        manifest = await export_engagement(
+            engagement_id=engagement.id,
+            destination=tmp_path / name,
+            store=store,
+            artifact_store=ArtifactStore(tmp_path / "artifacts"),
+        )
+        return manifest.entity_counts
+
+    assert (await exported("before.zip"))["providers"] == 2
+    await store.delete(ProviderProfile, provider.id)
+    counts = await exported("after.zip")
+    assert counts["context_snapshots"] == 1
+    assert counts["providers"] == 1

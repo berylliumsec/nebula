@@ -54,6 +54,14 @@ FIRST_PARTY_OVERRIDES: dict[str, tuple[int, int | None]] = {
     "claude-3-7-sonnet": (200_000, 64_000),
     # Butler's default independent reviewer; same window as claude-opus-5.
     "claude-opus-5-5": (1_000_000, 128_000),
+    # platform.claude.com/docs/en/models/overview, 2026-12-26
+    "claude-fable-5-2": (1_000_000, 128_000),
+    "claude-haiku-5-5": (1_000_000, 128_000),
+    "claude-mythos-5": (1_000_000, 128_000),
+    "claude-mythos-5-1": (1_000_000, 128_000),
+    "claude-mythos-5-2": (1_000_000, 128_000),
+    "claude-opus-5-6": (1_000_000, 128_000),
+    "claude-sonnet-5-6": (1_000_000, 128_000),
     # DeepSeek API names (api-docs.deepseek.com). The legacy chat/reasoner
     # aliases keep their historical 128K API window as a conservative floor.
     "deepseek-flash": (1_048_576, 384_000),

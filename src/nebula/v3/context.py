@@ -979,7 +979,9 @@ def updated_calibration(
 
 # Bookkeeping a reasoning state carries for Core (which route and model wrote
 # it); adapters compare it and never send it.
-_REASONING_BOOKKEEPING = frozenset({"provider_id", "model"})
+_REASONING_BOOKKEEPING = frozenset(
+    {"provider_id", "model", "binding", "layout", "thinking_reset"}
+)
 
 
 def _reasoning_text(state: dict[str, Any]) -> str:
@@ -1078,7 +1080,11 @@ def estimate_model_request_parts(request: ModelRequest) -> ProviderRequestInput:
             json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
         )
 
-    instructions = estimate_tokens(request.instructions or "")
+    instructions = estimate_tokens(request.instructions or "") + (
+        estimate_tokens(request.closing_instructions)
+        if request.closing_instructions
+        else 0
+    )
     conversation = estimate_messages(request.messages) - estimate_tokens("")
     tool_schemas = estimate_tool_definitions(request.tools)
     # Image bytes are transported as image parts, not as textual JSON. Count

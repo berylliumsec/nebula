@@ -92,6 +92,7 @@ from .chat_snapshot_parts import (
     split_skill_snapshots,
     stage_snapshot_parts,
 )
+from .chat_media import fit_model_image
 from .chat_planning import (
     ChatPlanService,
     DISCOVERY_TOOL_NAMES,
@@ -329,6 +330,7 @@ from .providers import (
     ToolDefinition,
     default_reasoning_effort,
     provider_from_profile,
+    thinks_with_bound_prefix,
 )
 from .redaction import redact_text, redact_text_strict, sanitize_display_text
 from .chat_turn_outcomes import (
@@ -802,10 +804,13 @@ async def resolve_chat_model_content(
             raise ChatConfigurationError(
                 "Chat image preview failed integrity verification. Remove the attachment and upload it again."
             )
+        data, media_type = await asyncio.to_thread(
+            fit_model_image, data, preview.media_type
+        )
         parts.append(
             {
                 "type": "image",
-                "media_type": preview.media_type,
+                "media_type": media_type,
                 "data": base64.b64encode(data).decode("ascii"),
                 "alt": block.alt,
             }
@@ -12097,18 +12102,13 @@ class ChatService:
                         yield delivered
                     routing = prepared.model_request.model_copy(
                         update={
-                            "instructions": _routing_instructions(
+                            "instructions": await self._routing_step_instructions(
+                                prepared,
+                                turn,
+                                components.specs,
                                 available_names,
-                                turn.request_snapshot.get("max_active_subagents"),
-                            )
-                            + "\n\n"
-                            + (prepared.model_request.instructions or "")
-                            + (
-                                catalog_instructions(catalog_receipt, components.specs)
-                                if prepared.tool_manifest is None
-                                else ""
-                            )
-                            + (await self._plan_execution_instructions(turn.id)),
+                                catalog_receipt,
+                            ),
                             "tools": self._routing_tools(available_specs),
                             "tool_choice": ToolChoice.AUTO,
                             # A model may batch independent calls into one
@@ -12876,34 +12876,59 @@ class ChatService:
                 if spec.name not in deferred_names
             )
 
+            routed_names = {
+                name for name in components.specs if name not in deferred_names
+            }
+
             async def synthesis_request(
                 help_chunks: list[_RetrievedChunk],
             ) -> ModelRequest:
                 # The turn as it is when asked: a compaction updates it.
                 current = turn
                 assert current is not None
+                # Claude's replayed thinking is valid only behind the
+                # instructions and tools it was produced under, so there the
+                # routing steps' stay and what this step adds follows the tool
+                # results.
+                closing = thinks_with_bound_prefix(prepared.resolved_model)
+                own_instructions = (
+                    _CHAT_TOOL_RESULT_INSTRUCTIONS
+                    + (
+                        ""
+                        if closing
+                        else "\n\n" + (prepared.model_request.instructions or "")
+                    )
+                    + (
+                        ""
+                        if prepared.tool_manifest is not None
+                        else _tool_inventory_instructions(
+                            {
+                                name: spec
+                                for name, spec in components.specs.items()
+                                if name in deferred_names and name in loaded_names
+                            }
+                        )
+                    )
+                    + _reference_instructions(help_chunks, trusted_operator_help=True)
+                )
                 request = prepared.model_request.model_copy(
                     update={
-                        "instructions": (
-                            _CHAT_TOOL_RESULT_INSTRUCTIONS
-                            + "\n\n"
-                            + (prepared.model_request.instructions or "")
-                            + (
-                                ""
-                                if prepared.tool_manifest is not None
-                                else _tool_inventory_instructions(
-                                    {
-                                        name: spec
-                                        for name, spec in components.specs.items()
-                                        if name in deferred_names
-                                        and name in loaded_names
-                                    }
-                                )
-                            )
-                            + _reference_instructions(
-                                help_chunks, trusted_operator_help=True
-                            )
-                            + (await self._plan_execution_instructions(current.id))
+                        **(
+                            {
+                                "instructions": await self._routing_step_instructions(
+                                    prepared,
+                                    current,
+                                    components.specs,
+                                    routed_names,
+                                    catalog_receipt,
+                                ),
+                                "closing_instructions": own_instructions,
+                            }
+                            if closing
+                            else {
+                                "instructions": own_instructions
+                                + await self._plan_execution_instructions(current.id)
+                            }
                         ),
                         "tools": synthesis_tools,
                         "tool_choice": ToolChoice.NONE,
@@ -13721,6 +13746,30 @@ class ChatService:
                 stage="chat",
             )
 
+    async def _routing_step_instructions(
+        self,
+        prepared: PreparedChat,
+        turn: ChatTurn,
+        specs: Mapping[str, ToolSpec],
+        names: Collection[str],
+        catalog_receipt: Mapping[str, Any],
+    ) -> str:
+        """The instructions a routing step offering ``names`` is sent."""
+
+        return (
+            _routing_instructions(
+                names, turn.request_snapshot.get("max_active_subagents")
+            )
+            + "\n\n"
+            + (prepared.model_request.instructions or "")
+            + (
+                catalog_instructions(catalog_receipt, specs)
+                if prepared.tool_manifest is None
+                else ""
+            )
+            + await self._plan_execution_instructions(turn.id)
+        )
+
     async def _final_answer_recovery_request(
         self,
         prepared: PreparedChat,
@@ -13737,12 +13786,17 @@ class ChatService:
             and prepared.turn.request_snapshot.get("operator_max_output_tokens")
             is not None
         )
+        # What the step added after the tool results is where this goes too: it
+        # leaves the instructions, and the thinking bound to them, as they were.
+        asked = (
+            "closing_instructions" if request.closing_instructions else "instructions"
+        )
         retry = request.model_copy(
             update={
-                "instructions": (
+                asked: (
                     _CHAT_FINAL_ANSWER_RECOVERY_INSTRUCTIONS
                     + "\n\n"
-                    + (request.instructions or "")
+                    + (getattr(request, asked) or "")
                 ),
                 "metadata": {
                     **request.metadata,
@@ -14829,17 +14883,24 @@ class ChatService:
                     raise ChatConfigurationError(
                         "Browser screenshot ownership could not be verified."
                     )
+                stored = self.artifact_store.read(artifact)
+                data, media_type = await asyncio.to_thread(
+                    fit_model_image, stored, artifact.media_type
+                )
                 return str(entry.get("model_call_id") or ""), [
                     {
                         "type": "text",
-                        "text": "Historical page screenshot captured by browser.companion.",
+                        "text": "Historical page screenshot captured by browser.companion."
+                        + (
+                            ""
+                            if data is stored
+                            else " It is reduced to fit the model's image limits."
+                        ),
                     },
                     {
                         "type": "image",
-                        "media_type": "image/png",
-                        "data": base64.b64encode(
-                            self.artifact_store.read(artifact)
-                        ).decode(),
+                        "media_type": media_type,
+                        "data": base64.b64encode(data).decode(),
                     },
                 ]
         return None
