@@ -21,5 +21,7 @@
 .terminal-network-warning > .icon-button { flex: 0 0 auto; color: inherit; }
 .xterm-shell { min-width: 0; min-height: 420px; padding: 10px 12px; overflow: hidden; background: #071017; }
 .xterm-shell .xterm { height: 100%; cursor: text; }
+/* Its helper box has no width, so the shared 100% limit would flatten the input xterm places at the cursor. */
+.xterm-shell .xterm-helper-textarea { max-width: none; }
 .xterm-shell .xterm-viewport { scrollbar-color: #40535d #071017; }
 .container-terminal-live > footer { display: flex; min-height: 32px; align-items: center; gap: 6px; padding: 6px 13px; border-top: 1px solid #20303a; color: #84979f; background: #0c171e; font-size: 11px; }

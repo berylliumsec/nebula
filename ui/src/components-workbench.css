@@ -3125,7 +3125,8 @@ button.harness-status-summary:focus-visible { outline: 2px solid var(--focus); o
 .chat-tools-panel .workbench-menu-item[aria-pressed="true"] { color: var(--blue-bright); background: color-mix(in srgb, var(--blue-bright) 10%, transparent); }
 .workbench-full-screen-toggle[aria-pressed="true"] { color: var(--blue-bright); background: color-mix(in srgb, var(--blue-bright) 12%, transparent); }
 @media (max-width: 760px) {
-  .mobile-workbench-focus { display: flex; min-height: 44px; flex: 0 0 44px; align-items: center; justify-content: space-between; padding: 0 4px 6px; }
+  /* Three pixels above and below the 44px button keep its border inside the screen edge. */
+  .mobile-workbench-focus { display: flex; min-height: 50px; flex: 0 0 50px; align-items: center; justify-content: space-between; padding: 3px 4px; }
   .mobile-workbench-focus strong { overflow: hidden; font-size: 13px; font-weight: var(--weight-medium); text-overflow: ellipsis; white-space: nowrap; }
   .mobile-workbench-focus .workbench-full-screen-toggle { width: 44px; height: 44px; min-height: 44px; flex: 0 0 44px; }
   .sessions-page:not(.full-screen) .mobile-conversation-header .workbench-full-screen-toggle { display: inline-flex; width: 44px; height: 44px; min-width: 44px; flex: 0 0 44px; }
@@ -3151,6 +3152,7 @@ button.harness-status-summary:focus-visible { outline: 2px solid var(--focus); o
 .host-cpu-form { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; }
 .host-cpu-form label { display: grid; gap: 6px; min-width: 0; max-width: 100%; }
 .host-cpu-form input, .host-cpu-form select { min-height: 44px; width: 180px; max-width: 100%; }
+.host-cpu-form input:not([type="checkbox"]), .host-cpu-form select { padding: 0 10px; border: 1px solid var(--border); border-radius: var(--radius-control); color: var(--text); background: var(--surface); }
 .host-cpu-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .host-cpu-actions .button { min-height: 44px; min-width: 44px; }
 .host-cpu-form .host-cpu-enable { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 44px; }

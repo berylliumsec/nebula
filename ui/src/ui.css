@@ -329,7 +329,11 @@ body:has(.dialog-backdrop) > .chat-settings-floating {
 .compact-terminal-live > .xterm-shell > .xterm { padding: 10px 12px; }
 /* xterm paints its viewport black behind that padding, which framed the grid. */
 .xterm-shell > .xterm > .xterm-viewport { background-color: transparent; }
-@media (max-width: 760px) { .compact-terminal-live > .xterm-shell > .xterm { padding-inline: 7px; } }
+@media (max-width: 760px) {
+  .compact-terminal-live > .xterm-shell > .xterm { padding-inline: 7px; }
+  /* The phone terminal runs edge to edge; rounded corners only cut notches out of its key row. */
+  .terminal-workspace, .container-terminal-live.compact-terminal-live { border-radius: 0; }
+}
 
 /* Keep conversations discoverable at the leading edge of chat controls. */
 .compact-workbench-toolbar .session-conversations-toggle {
