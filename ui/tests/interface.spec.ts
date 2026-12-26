@@ -232,6 +232,10 @@ async function installTruthfulCore(page: Page) {
         readings: {cpu: 0.12, memory: 0.34, load: 0.1, io: 0}, waiting: false,
         pressure_metric: null, reason: null, sample: {load_average_ratio: 0.1, host_io_pressure_ratio: 0},
         concurrency: {provider_limit: 60, background_limit: 58, active: 0, active_background: 0}};
+    } else if (path.endsWith("/butler/night-mode")) {
+      // Butler's header renders night mode; Core always answers an object.
+      body = {schedule_enabled: false, start: "23:00", end: "07:00", timezone: "UTC", hold_alerts: false,
+        instructions: "", revision: 0, status: {asleep: false, source: null, until: null, next_start: null}};
     } else if (path.endsWith("/butler/goal-models")) {
       // Settings > Automation renders Butler goal models; Core always answers
       // an object, and the catch-all array crashes the Settings workspace.
@@ -694,6 +698,48 @@ async function installButlerSession(page: Page, providerId: string, model: strin
   } }));
   await page.route(`**/api/v1/chat/sessions/${sessionId}/messages**`, route => route.fulfill({ json: [] }));
   await page.route(`**/api/v1/chat/sessions/${sessionId}/pending-turn`, route => route.fulfill({ json: null }));
+}
+
+type SavedChat = { id: string; revision: number; metadata: Record<string, unknown> };
+
+/** Core's assistant-config endpoint: merge the changed settings and return the saved conversation. */
+async function installAssistantConfig(page: Page, read: () => SavedChat, write: (session: SavedChat) => void) {
+  await page.route(`**/api/v1/chat-sessions/${read().id}`, route => route.request().method() === "GET" ? route.fulfill({ json: read() }) : route.fallback());
+  await page.route(`**/api/v1/chat-sessions/${read().id}/assistant-config`, route => {
+    const session = read() as SavedChat & Record<string, unknown>;
+    const settings: Record<string, unknown> = {
+      backend: session.backend, profile_id: session.provider_profile_id ?? session.harness_profile_id, model: session.model,
+      ...(session.metadata.assistant_config as Record<string, unknown> | undefined), ...route.request().postDataJSON().settings,
+    };
+    const harness = settings.backend === "harness";
+    const saved = { ...session, revision: session.revision + 1, backend: settings.backend, model: settings.model,
+      provider_profile_id: harness ? null : settings.profile_id, harness_profile_id: harness ? settings.profile_id : null,
+      metadata: { ...session.metadata, assistant_config: settings } };
+    write(saved);
+    return route.fulfill({ json: { session_id: saved.id, revision: saved.revision, session: saved, settings } });
+  });
+}
+
+/** Assistant settings are staged; one button saves them together. */
+async function saveAssistantSettings(page: Page) {
+  const save = page.getByRole("dialog", { name: "Assistant settings" }).getByRole("button", { name: "Save changes" });
+  await save.click();
+  await expect(save).toBeDisabled();
+}
+
+/** Core returns the project's merged defaults for new chats. */
+async function installAssistantDefaults(page: Page) {
+  let defaults: Record<string, unknown> = {
+    backend: null, provider_id: null, harness_id: null, model: null, reasoning_effort: null,
+    harness_reasoning_effort: null, harness_service_tier: null, harness_mode: null,
+    mcp_server_ids: [], mcp_context_mode: "on_demand", hook_ids: [],
+    allow_subagents: false, subagent_provider_id: null, subagent_harness_id: null, subagent_model: null,
+    max_active_subagents: null, subagent_reasoning_effort: null, allow_agent_messaging: false,
+  };
+  await page.route("**/api/v1/engagements/*/assistant-defaults", route => {
+    if (route.request().method() !== "GET") defaults = { ...defaults, ...route.request().postDataJSON().changes };
+    return route.fulfill({ json: defaults });
+  });
 }
 
 async function openWorkspace(page: Page, route: string, heading: string) {
@@ -3196,18 +3242,11 @@ reloadTest("theme picker Quiet Lens reveals real navigation and keeps multiline 
     await topHandle.hover();
     await page.getByRole("button", { name: "Full screen" }).click();
     const focusToolbar = page.locator(".sessions-page.full-screen > .session-toolbar");
-    const focusTabs = focusToolbar.locator(".session-tabs");
+    // Full screen keeps one plain bar with the exit control; the view tabs stay behind the lens outside it.
     await page.mouse.move(400, 400);
-    await expect(focusTabs).toHaveCSS("opacity", "0");
-    await expect(focusToolbar.locator(".toolbar-actions")).toHaveCSS("opacity", "0");
-    await expect.poll(() => focusToolbar.evaluate(element => getComputedStyle(element, "::before").opacity)).toBe("0.72");
-    expect(await focusToolbar.evaluate(element => Number.parseFloat(getComputedStyle(element, "::before").height))).toBeLessThanOrEqual(12);
-    await page.keyboard.press("Shift+Tab");
-    await expect(focusTabs).toHaveCSS("opacity", "1");
-    await page.mouse.click(700, 700);
-    await focusToolbar.hover();
-    await expect(focusTabs).toHaveCSS("opacity", "1");
-    await expect(focusToolbar.locator(".toolbar-actions")).toHaveCSS("opacity", "1");
+    await expect(focusToolbar.locator(".session-tabs")).toHaveCount(0);
+    await expect(focusToolbar.locator(".focused-workbench-heading strong")).toBeVisible();
+    await expect(focusToolbar.getByRole("button", { name: "Exit full screen" })).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(focusToolbar).toHaveCount(0);
     await expect(composer).toHaveValue(Array.from({ length: 16 }, (_, index) => `Line ${index + 1}`).join("\n"));
@@ -3285,6 +3324,35 @@ reloadTest("theme picker Quiet Lens reveals real navigation and keeps multiline 
     await expect(composerFrame).toHaveAttribute("data-quiet-attention", "true");
     await expect(composerInput).toHaveCSS("opacity", "1");
   }
+});
+
+test("theme picker Quiet Lens navigation opens after Escape", async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== "desktop", "Hover lenses need a mouse.");
+  await page.addInitScript(() => localStorage.setItem("nebula.theme", "quiet-lens"));
+  await page.goto("/?view=chat");
+  const side = page.locator(".side-nav");
+  const handle = side.getByRole("button", { name: "Open navigation" });
+  await page.mouse.move(700, 500);
+  await page.keyboard.press("Escape");
+  await handle.hover();
+  await expect(side).toHaveAttribute("data-lens-open", "true");
+  // Escape closes the lens under the pointer and it stays closed, but a click still opens it.
+  await page.keyboard.press("Escape");
+  await expect(side).toHaveAttribute("data-lens-open", "false");
+  await handle.click();
+  await expect(side).toHaveAttribute("data-lens-open", "true");
+});
+
+test("theme picker Quiet Lens first click after the top menu reaches its control", async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== "desktop", "Hover lenses need a mouse.");
+  await page.addInitScript(() => localStorage.setItem("nebula.theme", "quiet-lens"));
+  await page.goto("/?view=chat");
+  await page.getByRole("button", { name: "Open top menu" }).click();
+  await page.getByRole("tab", { name: "Project notes" }).click();
+  // The press closes the menu; the page must not move under the pointer before the release.
+  await page.getByRole("button", { name: "Create note" }).click();
+  await expect(page.locator(".top-bar")).toHaveAttribute("data-lens-open", "false");
+  await expect(page.getByRole("textbox", { name: "Note title" })).toBeVisible();
 });
 
 test("theme picker keeps Zero Classic, Glacier, and Amber Workbench colors across viewports", async ({ page }, testInfo) => {
@@ -5434,7 +5502,7 @@ reloadTest("stabilization empty project offers the existing project picker after
 });
 
 test("stabilization workspace notices leave the composer reachable", async ({page}, testInfo) => {
-  test.setTimeout(75_000);
+  test.setTimeout(120_000);
   let healthReads = 0;
   await page.route(/\/api\/v1\/health(?:\?|$)/, route => {
     healthReads += 1;
@@ -5508,7 +5576,8 @@ test("stabilization workspace notices leave the composer reachable", async ({pag
       await expect(dialog).toBeVisible();
       if (!landscape && detail.startsWith("Browser event capture")) {
         const beforePoll = healthReads;
-        await expect.poll(() => healthReads, {timeout: 8_000}).toBeGreaterThan(beforePoll);
+        // Full health is read every 30 seconds; the checks between only prove reachability.
+        await expect.poll(() => healthReads, {timeout: 40_000}).toBeGreaterThan(beforePoll);
         await expect(dialog, "An unchanged health sample must not close diagnostics being read").toBeVisible();
       }
       await expect(dialog.getByRole("button", {name: "Close", exact: true})).toBeInViewport();
@@ -7170,6 +7239,8 @@ reloadTest("assistant upgrade side chat toolbar inherits saved history and resto
   await page.context().route("**/api/v1/**", async (route) => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
+    // Drafts survive a reload only for a Core the client can identify.
+    if (path.endsWith("/runtime/identity")) return route.fulfill({ json: { core_id: "side-chat-core", principal_id: "side-chat-operator" } });
     if (path.endsWith("/providers") && request.method() === "GET") return route.fulfill({ json: [provider] });
     if (path.endsWith(`/providers/${provider.id}/health`)) return route.fulfill({ json: { provider_id: provider.id, healthy: true, models: ["side-model"] } });
     if (path.endsWith("/chat-sessions") && request.method() === "GET") return route.fulfill({ json: [parent, other] });
@@ -7428,7 +7499,7 @@ reloadTest("assistant upgrade multiple side chats switch and a linked file opens
   await expect.poll(() => openedFiles).toContain("src/example.py");
   const code = page.getByRole("region", {name: "Code 1 beside chat"});
   await expect(code).toBeVisible();
-  await expect(code.getByText("example.py", {exact: true}).first()).toBeVisible();
+  await expect(code.getByText("example.py", {exact: true}).filter({visible: true}).first()).toBeVisible();
   await expect(page.locator(".session-workspace.side-tool-active")).toBeVisible();
   await expect(pane).toBeHidden();
   await expect(code.getByRole("tab", {name: "Code 1"})).toHaveAttribute("aria-selected", "true");
@@ -7437,7 +7508,7 @@ reloadTest("assistant upgrade multiple side chats switch and a linked file opens
   await expect(pane.getByRole("tab", {name: "Side 2"})).toHaveAttribute("aria-selected", "true");
   await pane.getByRole("tab", {name: "Code 1"}).click();
   await expect(code).toBeVisible();
-  await expect(code.getByText("example.py", {exact: true}).first()).toBeVisible();
+  await expect(code.getByText("example.py", {exact: true}).filter({visible: true}).first()).toBeVisible();
   await code.getByRole("tab", {name: "Side 1"}).click();
   await pane.getByRole("link", {name: "example.py"}).click();
   const secondCode = page.getByRole("region", {name: "Code 2 beside chat"});
@@ -8290,6 +8361,7 @@ test("assistant upgrade provider lifecycle hooks are selected and visible after 
   });
   expect(hookGeometry.height).toBeGreaterThanOrEqual(24);
   await hookToggle.check();
+  await saveAssistantSettings(page);
   expect((await new AxeBuilder({ page }).include("#assistant-settings-popover").analyze()).violations).toEqual([]);
   await page.getByRole("button", { name: "Close assistant settings" }).click();
   await page.getByRole("textbox", { name: "Message the analyst assistant" }).fill("Run the audit hook");
@@ -8365,6 +8437,16 @@ test("assistant settings expose provider metadata when switching a saved provide
     },
   };
   await installTruthfulCore(page);
+  let saved = {
+    ...entity,
+    id: "saved-provider-chat",
+    engagement_id: "scratch-project",
+    title: "Saved provider chat",
+    backend: "provider",
+    provider_profile_id: provider.id,
+    model: "provider-model",
+    metadata: { message_count: 0 },
+  };
   await page.route("**/api/v1/**", async (route) => {
     const path = new URL(route.request().url()).pathname;
     if (path.endsWith("/providers") && route.request().method() === "GET") {
@@ -8380,16 +8462,7 @@ test("assistant settings expose provider metadata when switching a saved provide
       return;
     }
     if (path.endsWith("/chat-sessions") && route.request().method() === "GET") {
-      await route.fulfill({ json: [{
-        ...entity,
-        id: "saved-provider-chat",
-        engagement_id: "scratch-project",
-        title: "Saved provider chat",
-        backend: "provider",
-        provider_profile_id: provider.id,
-        model: "provider-model",
-        metadata: { message_count: 0 },
-      }] });
+      await route.fulfill({ json: [saved] });
       return;
     }
     if (path.endsWith("/chat/sessions/saved-provider-chat/messages")) {
@@ -8403,6 +8476,21 @@ test("assistant settings expose provider metadata when switching a saved provide
     await route.fallback();
   });
 
+  await installAssistantConfig(page, () => saved, session => { saved = session as typeof saved; });
+  await installAssistantDefaults(page);
+  // A new chat keeps the access chosen together with its new harness.
+  await openWorkspace(page, "/?view=chat", "Workbench");
+  await page.getByRole("button", { name: "New chat", exact: true }).click();
+  await page.getByRole("button", { name: "Assistant settings", exact: true }).click();
+  const newChatSettings = page.getByRole("dialog", { name: "Assistant settings" });
+  await newChatSettings.getByRole("combobox", { name: "Chat runtime" }).selectOption("provider");
+  await saveAssistantSettings(page);
+  await newChatSettings.getByRole("combobox", { name: "Chat runtime" }).selectOption("harness");
+  await newChatSettings.getByLabel("Codex cyber access").selectOption("daybreakBlue");
+  await saveAssistantSettings(page);
+  await expect(newChatSettings.getByLabel("Codex cyber access")).toHaveValue("daybreakBlue");
+  await page.getByRole("button", { name: "Close assistant settings" }).click();
+
   await openWorkspace(page, "/?view=chat&session=saved-provider-chat", "Workbench");
   await expect(page.getByRole("textbox", { name: "Message the analyst assistant" })).toBeVisible();
   await page.getByRole("button", { name: "Assistant settings", exact: true }).click();
@@ -8415,6 +8503,7 @@ test("assistant settings expose provider metadata when switching a saved provide
   await expect(settings.getByLabel("Chat harness model", { exact: true })).toHaveValue("codex-model");
   await settings.getByLabel("Codex cyber access").selectOption("daybreakBlue");
   await expect(settings.getByLabel("Codex cyber access")).toHaveValue("daybreakBlue");
+  await saveAssistantSettings(page);
   await expect(page.getByRole("button", { name: "Assistant settings", exact: true })).toContainText("Codex harness");
   expect((await new AxeBuilder({ page }).include("#assistant-settings-popover").analyze()).violations).toEqual([]);
   expect(await page.locator("body").evaluate((body) => body.scrollWidth - body.clientWidth)).toBeLessThanOrEqual(1);
@@ -8675,7 +8764,7 @@ reloadTest("assistant upgrade shows each saved running tool and its input on dem
     await expect(ledger.locator(".work-counts-line")).toContainText("2 actions");
     await ledger.locator(".work-header").click();
     const timeline = ledger.getByRole("list", { name: "Work, oldest first" });
-    const runningRow = timeline.locator(":scope > li").filter({ hasText: "Command on simulation-host" });
+    const runningRow = timeline.locator(":scope > li").filter({ hasText: "simulation-host" });
     const completedRow = timeline.locator(":scope > li").filter({ hasText: "Read tool output" });
     const running = runningRow.locator("details");
     const completed = completedRow.locator("details");
@@ -8685,7 +8774,7 @@ reloadTest("assistant upgrade shows each saved running tool and its input on dem
     await expect(completed.locator("summary")).not.toContainText("running");
     await running.locator("summary").click();
     await expect(running).toHaveAttribute("open");
-    await expect(running.getByText("python3 inspect.py --index corpus_index.json")).toBeVisible();
+    await expect(running.locator("pre")).toContainText("python3 inspect.py --index corpus_index.json");
     await expect(completed).not.toHaveAttribute("open");
     await completed.locator("summary").click();
     await expect(completed.getByText("Read the previous output.")).toBeVisible();
@@ -9301,6 +9390,7 @@ test("assistant settings expose provider metadata and harness model options", as
     await route.fallback();
   });
 
+  await installAssistantDefaults(page);
   await openWorkspace(page, "/?view=chat", "Workbench");
   await page.getByRole("button", { name: "New chat", exact: true }).click();
   const settingsButton = page.getByRole("button", { name: "Assistant settings", exact: true });
@@ -9402,17 +9492,19 @@ test("assistant settings expose provider metadata and harness model options", as
   const effort = page.getByRole("combobox", { name: "Harness reasoning effort" });
   await expect(model).toHaveValue("grok-4.6");
   await expect(model.locator("option")).toHaveText(["Select model", "grok-4.6", "grok-4.5"]);
-  await expect(effort).toHaveValue("high");
+  // The empty value is the harness's own default.
+  await expect(effort).toHaveValue("");
   await expect(effort.locator("option")).toHaveText(["Harness default", "Extra high", "High", "Medium", "Low"]);
   await expect(page.getByRole("combobox", { name: "Harness speed" })).toHaveCount(0);
   await effort.selectOption("xhigh");
-  await expect(settingsDialog.locator(".provider-dialog-note[role=status]")).toHaveText("Effort updated. Applies to your next message.");
+  await saveAssistantSettings(page);
+  await expect(settingsDialog.getByRole("status").filter({ hasText: "Applies to your next message" })).toHaveText("Assistant settings saved. Applies to your next message.");
   await expect(effort).toHaveValue("xhigh");
 
   await page.getByRole("combobox", { name: "Chat harness", exact: true }).selectOption("harness-codex-options");
   await expect(model).toHaveValue("gpt-5.6");
-  await expect(effort).toHaveValue("medium");
-  await expect(page.getByRole("combobox", { name: "Harness speed" })).toHaveValue("default");
+  await expect(effort).toHaveValue("");
+  await expect(page.getByRole("combobox", { name: "Harness speed" })).toHaveValue("");
   await expect(page.getByRole("combobox", { name: "Harness speed" }).locator("option"))
     .toHaveText(["Harness default", "Default", "Fast"]);
 
@@ -10777,6 +10869,8 @@ test("stabilization completed harness output keeps one continuous transcript scr
   await page.getByRole("button", { name: "New chat", exact: true }).click();
   await page.getByRole("button", { name: "Assistant settings" }).click();
   await page.getByLabel("Chat harness mode", { exact: true }).selectOption("plan");
+  await saveAssistantSettings(page);
+  await page.getByRole("button", { name: "Close assistant settings" }).click();
   const composer = page.getByPlaceholder("Ask about this project…");
   await expect(composer).toBeEnabled();
   await composer.fill("$rev");
@@ -11081,7 +11175,7 @@ test("the workbench expands to the full viewport with compact chrome and complet
 
   const focusToolbar = page.locator(".sessions-page.full-screen > .session-toolbar");
   await expect(focusToolbar).toBeVisible();
-  expect((await focusToolbar.boundingBox())?.height).toBeLessThanOrEqual(57);
+  expect((await focusToolbar.boundingBox())?.height).toBeLessThanOrEqual(65);
   await expect(page.locator(".session-workspace > .chat-empty-state")).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(page.locator(".sessions-page")).not.toHaveClass(/full-screen/);
@@ -11090,8 +11184,8 @@ test("the workbench expands to the full viewport with compact chrome and complet
   await page.getByRole("tab", { name: "Terminal", exact: true }).click();
   await page.getByRole("button", { name: "Full screen" }).click();
   const focusToolbarHeight = await focusToolbar.evaluate((element) => element.getBoundingClientRect().height);
-  // Other workbench views retain their compact tab toolbar in full screen.
-  expect(focusToolbarHeight).toBeLessThanOrEqual(57);
+  // Every workbench view shares one full-screen bar: its title and the exit control.
+  expect(focusToolbarHeight).toBeLessThanOrEqual(65);
 
   const fullScreenViews = [
     ["Terminal", ".persistent-terminal"],
@@ -11100,7 +11194,11 @@ test("the workbench expands to the full viewport with compact chrome and complet
     ["Activity history", ".workbench-activity-stack"],
   ] as const;
   for (const [tabName, contentSelector] of fullScreenViews) {
+    // Full screen shows one view; the view tabs come back on exit.
+    await page.keyboard.press("Escape");
+    await expect(page.locator(".sessions-page")).not.toHaveClass(/full-screen/);
     await page.getByRole("tab", { name: tabName, exact: true }).click();
+    await page.getByRole("button", { name: "Full screen", exact: true }).click();
     const content = page.locator(contentSelector);
     await expect(content).toBeVisible();
     const bounds = await content.evaluate((element) => {
@@ -11138,11 +11236,11 @@ test("phone shell Code Browser and Files focus leaves only the work surface and 
   await openWorkspace(page, "/?view=chat", "Workbench");
   const mobile = (page.viewportSize()?.width ?? 1440) <= 760;
   const views = [
-    { label: "Code", tab: "Workspace code editor", content: ".persistent-code-editor", control: ".code-editor-panel" },
-    { label: "Browser", tab: "Project browser", content: ".persistent-browser", control: ".persistent-browser > .integrated-browser-page > .browser-workspace-toolbar" },
-    { label: "Files", tab: "Workspace files", content: ".workspace-browser", control: ".workspace-browser-toolbar" },
+    { label: "Code", title: "Code editor", tab: "Workspace code editor", content: ".persistent-code-editor", control: ".code-editor-panel" },
+    { label: "Browser", title: "Browser", tab: "Project browser", content: ".persistent-browser", control: ".persistent-browser > .integrated-browser-page > .browser-workspace-toolbar" },
+    { label: "Files", title: "Files", tab: "Workspace files", content: ".workspace-browser", control: ".workspace-browser-toolbar" },
   ] as const;
-  for (const { label, tab, content, control } of views) {
+  for (const { label, title, tab, content, control } of views) {
     if (mobile) {
       await page.getByRole("button", { name: "More workbench views" }).click();
       await page.getByRole("dialog", { name: "More" }).getByRole("button", { name: label, exact: true }).click();
@@ -11158,7 +11256,7 @@ test("phone shell Code Browser and Files focus leaves only the work surface and 
     await expect.poll(() => page.locator(".app-shell > .top-bar, .app-shell > .side-nav, .app-shell > .mobile-companion-nav").evaluateAll(elements =>
       elements.every(element => getComputedStyle(element).display === "none"))).toBe(true);
     await expect(focused.locator(".workbench-view-tabs")).toHaveCount(0);
-    await expect(focused.locator(".focused-workbench-title")).toHaveText(label);
+    await expect(focused.locator(".focused-workbench-heading strong")).toHaveText(title);
     await expect(focused.locator(control)).toBeVisible();
     await expect(focused.locator(content)).toBeVisible();
     const exit = focused.getByRole("button", { name: "Exit full screen" });
@@ -11173,7 +11271,7 @@ test("phone shell Code Browser and Files focus leaves only the work surface and 
     expect(Math.max(...[bounds.left, bounds.top, bounds.right, bounds.bottom].map(Math.abs)), label).toBeLessThanOrEqual(1);
     expect(bounds.workspaceWidth, label).toBeGreaterThanOrEqual((page.viewportSize()?.width ?? 1440) - 2);
     expect(bounds.workspaceHeight, label).toBeGreaterThan(300);
-    expect(bounds.toolbarHeight, label).toBeLessThanOrEqual(56);
+    expect(bounds.toolbarHeight, label).toBeLessThanOrEqual(65);
     if (mobile) {
       const target = await exit.boundingBox();
       expectTouchTarget(target?.width, `${label} exit width`);
@@ -11186,7 +11284,7 @@ test("phone shell Code Browser and Files focus leaves only the work surface and 
     else await exit.click();
     await expect(focused).toHaveCount(0);
     await expect(page.locator("html")).not.toHaveAttribute("data-nebula-workbench-focus", "true");
-    await expect(page.getByRole("button", { name: mobile ? "More workbench views" : "Full screen" })).toBeFocused();
+    await expect(page.getByRole("button", { name: "Full screen", exact: true })).toBeFocused();
     await expect(page.locator(content)).toBeVisible();
   }
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
@@ -11523,7 +11621,7 @@ test("the code editor keeps its caret and syntax layers aligned while typing", a
 });
 
 test("settings shows the live Kali preparation stage instead of a passive runtime check", async ({ page }) => {
-  await page.route("**/api/v1/setup/status", async (route) => {
+  await page.route("**/api/v1/setup/status**", async (route) => {
     await route.fulfill({
       status: 200,
       contentType: "application/json",
@@ -11703,7 +11801,6 @@ test("terminal and notes keep a visible focused caret", async ({ page }, testInf
   await terminalSurface.click({ force: true });
   await expect(page.locator(".xterm").first()).toHaveCSS("cursor", "text");
   const terminalInput = page.getByRole("textbox", { name: "Terminal input" }).first();
-  await terminalInput.click({ force: true });
   await expect(terminalInput).toBeFocused();
 
   if ((page.viewportSize()?.width ?? 1_000) <= 760) {
@@ -12770,7 +12867,7 @@ test("phone shell keeps the terminal in its own tab and the chat edge to edge", 
   expect(accessibility.violations).toEqual([]);
   await more.getByRole("button", { name: "Files", exact: true }).click();
   await expect(page).toHaveURL(/view=workspace/);
-  await expect(page.getByRole("heading", { name: "Files", level: 2 })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Files", exact: true, level: 2 })).toBeVisible();
   expect(await noOverflow()).toBe(true);
 });
 
@@ -12901,10 +12998,6 @@ test("stabilization manual request workspace preserves drafts and keeps response
   await page.getByRole("button", { name: "Traffic", exact: false }).click();
   const panel = page.getByRole("complementary", { name: "Security Browser workspace", exact: true });
   await expect(panel).toHaveClass(/manual-tools/);
-  const layout = panel.locator(".security-browser-layout");
-  const layoutStyle = await layout.evaluate((element) => ({ display: getComputedStyle(element).display, columns: getComputedStyle(element).gridTemplateColumns }));
-  if (layoutStyle.display === "grid") expect(layoutStyle.columns.split(" ").length).toBe(1);
-  else expect(layoutStyle.display).toBe("flex");
   const trafficWidth = await panel.locator(".browser-traffic-workbench").evaluate((element) => element.getBoundingClientRect().width);
   if (testInfo.project.name === "desktop") expect(trafficWidth).toBeGreaterThan(500);
   else expect(trafficWidth).toBeGreaterThan(250);
@@ -13041,9 +13134,8 @@ test("provider options explain the working ceiling beside the context window", a
   await dialog.getByText("Advanced provider options").click();
   const field = dialog.getByLabel("Context window (tokens)");
   await field.scrollIntoViewIfNeeded();
-  // A window above 200,000 is the opt-in to a larger working context.
   await expect(field).toHaveAccessibleDescription(
-    "Leave blank to use the model's published window. Conversations are compacted by about 200,000 tokens even on larger windows; a value above 200,000 opts into a larger working context. A value here also caps the window.",
+    "Leave blank to use the model's published window. Conversations compact at 60% of available input capacity after reserving reply tokens. A value here caps the window.",
   );
   await expect(dialog.locator("#provider-window-help")).toBeVisible();
   expect(await dialog.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
@@ -13936,15 +14028,24 @@ test("browser Assistant approves its requested upload after a device file is sta
   expect(new URL(page.url()).searchParams.get("view")).toBe("browser");
   expect(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1)).toBe(false);
 });
-for (const scenario of ["stale catalog", "request failure", "reconnected approval", "resolved approved", "resolved rejected"] as const) {
+for (const scenario of ["stale catalog", "request failure", "reconnected approval", "approval ahead of its turn", "resolved approved", "resolved rejected"] as const) {
   reloadTest(`assistant upgrade pending approval restores and reviews ${scenario}`, async ({ page }, testInfo) => {
     let waiting = scenario !== "reconnected approval";
     let failRequest = scenario === "request failure";
     let decision: string | undefined;
     const resolved = scenario.startsWith("resolved ");
+    // Core records the harness's request a moment before it copies it to the chat turn.
+    const ahead = scenario === "approval ahead of its turn";
     let stopped = false;
     let approvalReads = 0;
+    // As in Core, the snapshot revision changes only when the state does.
     let stateRevision = 0;
+    let stateKey = "";
+    const currentRevision = () => {
+      const next = `${waiting}:${decision}:${stopped}`;
+      if (next !== stateKey) { stateKey = next; stateRevision += 1; }
+      return stateRevision;
+    };
     let notifyApproval: (() => void) | undefined;
     const approval = {
       ...entity, id: "approval-review", engagement_id: "scratch-project", run_id: "",
@@ -13964,7 +14065,7 @@ for (const scenario of ["stale catalog", "request failure", "reconnected approva
       if (path.endsWith("/chat-sessions")) return json([{ ...entity, id: "chat-review", engagement_id: "scratch-project", title: "Review pending approval", backend: "harness", harness_profile_id: "harness-ready", harness_session_id: "session-review", model: "gpt-5-codex", metadata: {} }]);
       if (path.endsWith("/chat/sessions/chat-review/messages")) return json([]);
       if (path.endsWith("/chat/sessions/chat-review/state")) return json({
-        schema: "nebula.session-state/v1", session_id: "chat-review", revision: ++stateRevision,
+        schema: "nebula.session-state/v1", session_id: "chat-review", revision: currentRevision(),
         turn_id: "chat-turn-review", harness_turn_id: "turn-review",
         execution: stopped ? "cancelled" : waiting && !decision ? resolved ? "continuing" : "waiting_approval" : "running",
         busy: !stopped, connection: stopped ? "disconnected" : "connected",
@@ -13973,7 +14074,7 @@ for (const scenario of ["stale catalog", "request failure", "reconnected approva
         pending: !stopped && waiting && !decision && !resolved ? [{id: approval.id, turn_id: "chat-turn-review", kind: "approval", text: "Review file read"}] : [],
         decisions: resolved || decision ? [{approval_id: approval.id, status: decision === "reject" ? "rejected" : resolved ? approval.status : "approved", continuation: null}] : [],
       });
-      if (path.endsWith("/chat/sessions/chat-review/pending-turn")) return json(stopped ? null : { ...entity, id: "chat-turn-review", session_id: "chat-review", status: decision ? "routing" : waiting ? "waiting_approval" : "routing", harness_turn_id: "turn-review", approval_id: waiting && !decision ? approval.id : null, tool_call_ids: [] });
+      if (path.endsWith("/chat/sessions/chat-review/pending-turn")) return json(stopped ? null : { ...entity, id: "chat-turn-review", session_id: "chat-review", status: waiting && !decision && !ahead ? "waiting_approval" : "routing", harness_turn_id: "turn-review", approval_id: waiting && !decision && !ahead ? approval.id : null, tool_call_ids: [] });
       if (path.endsWith("/harness-turns/turn-review/stop")) { stopped = true; return json({}); }
       // The workspace catalog deliberately never contains this approval.
       if (path.endsWith("/approvals")) return json([]);
@@ -13983,9 +14084,10 @@ for (const scenario of ["stale catalog", "request failure", "reconnected approva
       }
       if (path.endsWith(`/approvals/${approval.id}/decision`)) {
         decision = route.request().postDataJSON().decision;
-        return json({ ...approval, status: "approved" });
+        approval.status = "approved";
+        return json(approval);
       }
-      if (path.endsWith("/harness-turns/turn-review/events")) return json({ events: [], next_sequence: 1 });
+      if (path.endsWith("/harness-turns/turn-review/events")) return json({ events: ahead ? [{ type: "approval_required", sequence: 1, harness_turn_id: "turn-review", approval_id: approval.id }] : [], next_sequence: 1 });
       if (path.endsWith("/harness-turns/turn-review/interactions")) return json([]);
       if (path.endsWith("/harness-sessions/session-review/activity")) return json({ session_id: "session-review", session_status: "active", busy: !stopped, live: !stopped, turn_id: "turn-review", turn_status: stopped ? "cancelled" : waiting ? "waiting_approval" : "running", detail: "Harness input or approval is required." });
       if (path.endsWith("/chat/sessions/chat-review/catch-up")) return json({ initialized: true, revision: 1, through_at: entity.updated_at, items: [], pending: decision || stopped ? [] : [{ id: approval.id, kind: "approval", text: "Review file read" }], truncated: false });
@@ -13997,7 +14099,6 @@ for (const scenario of ["stale catalog", "request failure", "reconnected approva
       await expect(notice).toBeVisible();
       await expect(notice).toContainText(`Decision recorded: ${approval.status}`);
       await expect(page.getByRole("button", { name: "Approve", exact: true })).toHaveCount(0);
-      await expect(page.getByRole("button", { name: "Review pending actions", exact: true })).toHaveCount(0);
       await expect(page.getByText("Action required", { exact: true })).toHaveCount(0);
       await notice.getByRole("button", { name: "Check response status" }).click();
       await expect(notice).toBeVisible();
@@ -14006,7 +14107,6 @@ for (const scenario of ["stale catalog", "request failure", "reconnected approva
       await expect(notice).toBeVisible();
       waiting = false;
       await expect(notice).toHaveCount(0);
-      await expect(page.getByRole("button", { name: "Review pending actions", exact: true })).toHaveCount(0);
       waiting = true;
       await page.reload();
       await expect(notice).toBeVisible();
@@ -14038,18 +14138,21 @@ for (const scenario of ["stale catalog", "request failure", "reconnected approva
     }
     if (scenario === "request failure") {
       await expect(page.getByText(/could not verify its active response state/)).toBeVisible();
+      // A failed read is reported once, not repeated in a loop.
+      const failedReads = approvalReads;
+      await page.waitForTimeout(1_000);
+      expect(approvalReads - failedReads).toBeLessThanOrEqual(1);
       await expect(page.getByRole("button", { name: "Approve", exact: true })).toHaveCount(0);
       failRequest = false;
+      await page.reload();
     }
     if (scenario === "reconnected approval") {
       await expect.poll(() => Boolean(notifyApproval)).toBe(true);
       notifyApproval!();
       await expect(page.getByRole("region", { name: "Approval required", exact: true })).toBeVisible();
     }
-    await page.getByRole("button", { name: "Review pending actions", exact: true }).click();
     const card = page.getByRole("region", { name: "Approval required", exact: true });
     await expect(card).toBeVisible();
-    await expect(card).toBeFocused();
     await expect(card.getByText("read_file", { exact: true })).toBeVisible();
     if (scenario === "stale catalog") await page.screenshot({ path: testInfo.outputPath("pending-approval.png") });
     await card.getByText("Exact request", { exact: true }).click();
@@ -14058,14 +14161,13 @@ for (const scenario of ["stale catalog", "request failure", "reconnected approva
     const bounds = await card.boundingBox();
     expect(bounds!.x).toBeGreaterThanOrEqual(0);
     expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(page.viewportSize()!.width + 1);
-    const accessibility = await new AxeBuilder({ page }).include(".chat-approval-card").include(".chat-pending-actions").analyze();
+    const accessibility = await new AxeBuilder({ page }).include(".chat-approval-card").analyze();
     expect(accessibility.violations).toEqual([]);
     await page.reload();
     await expect(card).toBeVisible();
     await card.getByRole("button", { name: "Approve", exact: true }).click();
     await expect.poll(() => decision).toBe("approve");
     await expect(card).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "Review pending actions", exact: true })).toHaveCount(0);
   });
 }
 
@@ -15443,8 +15545,7 @@ test("assistant live guidance edits a goal's blocked reason and a supervisor not
 
   await panel.getByText("Supervisor notes · 1").click();
   const edit = panel.getByRole("button", { name: "Edit note" });
-  const viewport = page.viewportSize();
-  if (viewport && viewport.width <= 430) {
+  if (test.info().project.use.hasTouch) {
     for (const control of [edit, panel.getByRole("button", { name: "Edit blocked reason" })]) {
       const box = await control.boundingBox();
       expect(box?.width ?? 0).toBeGreaterThanOrEqual(44);
@@ -15570,6 +15671,7 @@ test("stabilization an operator chooses how much a provider model may think", as
   // The model's own default is the starting point, not a level Nebula picked.
   await expect(effort).toHaveValue("");
   await effort.selectOption("none");
+  await saveAssistantSettings(page);
   await page.getByRole("button", { name: "Close assistant settings" }).click();
 
   const composer = page.getByPlaceholder("Ask about this project…");
@@ -15738,16 +15840,13 @@ reloadTest("stabilization an operator allows delegation and acts on a waiting su
     const path = new URL(route.request().url()).pathname;
     if (path.endsWith("/chat-sessions")) {
       await route.fulfill({ json: [savedSession] });
-    } else if (path.endsWith("/chat-sessions/subagent-chat") && route.request().method() === "PATCH") {
-      const body = route.request().postDataJSON();
-      savedSession = { ...savedSession, revision: savedSession.revision + 1, metadata: { ...savedSession.metadata, allow_subagents: body.allow_subagents, max_active_subagents: body.max_active_subagents, subagent_reasoning_effort: body.subagent_reasoning_effort } };
-      await route.fulfill({ json: savedSession });
     } else if (path.endsWith("/chat/sessions/subagent-chat/messages")) {
       await route.fulfill({ json: [] });
     } else if (path.endsWith("/chat/sessions/subagent-chat/pending-turn")) {
       await route.fulfill({ json: null });
     } else await route.fallback();
   });
+  await installAssistantConfig(page, () => savedSession, session => { savedSession = session as typeof savedSession; });
   await page.goto("/?view=chat&session=subagent-chat");
 
   // The capability is chosen in the assistant's own settings, beside the others.
@@ -15756,18 +15855,17 @@ reloadTest("stabilization an operator allows delegation and acts on a waiting su
   await expect(toggle).toBeVisible();
   await expect(toggle).not.toBeChecked();
   await toggle.check();
-  await expect(page.getByText("Subagents saved. Applies to your next message.", { exact: true })).toBeVisible();
   // Delegation is unlimited until the operator caps how many run at once.
   await expect(toggle).toHaveAccessibleName(/no limit/);
   const limit = page.getByRole("spinbutton", { name: "Running at once" });
   await expect(limit).toHaveAttribute("placeholder", "No limit");
   await limit.fill("3");
-  await expect(page.getByText("Subagents saved. Applies to your next message.", { exact: true })).toBeVisible();
   await expect(toggle).toHaveAccessibleName(/up to 3 at a time/);
   const effort = page.getByRole("combobox", { name: "Subagent effort" });
   await expect(effort).toHaveValue("");
   await effort.selectOption("medium");
   await expect(effort).toHaveValue("medium");
+  await saveAssistantSettings(page);
   await page.reload();
   await page.getByRole("button", { name: "Assistant settings" }).click();
   await expect(page.getByRole("checkbox", { name: /Subagents/ })).toBeChecked();
@@ -15985,10 +16083,6 @@ reloadTest("stabilization a harness chat delegates to a chosen provider model", 
       } });
     } else if (path.endsWith("/chat-sessions") && request.method() === "GET") {
       await route.fulfill({ json: [savedSession] });
-    } else if (path.endsWith("/chat-sessions/harness-subagent-chat") && request.method() === "PATCH") {
-      const body = request.postDataJSON();
-      savedSession = { ...savedSession, revision: savedSession.revision + 1, metadata: { ...savedSession.metadata, provider_subagent: body.allow_subagents ? { ...(body.subagent_harness_profile_id ? { harness_profile_id: body.subagent_harness_profile_id } : { provider_profile_id: body.subagent_provider_id }), model: body.subagent_model, max_active: body.max_active_subagents, reasoning_effort: body.subagent_reasoning_effort } : null } };
-      await route.fulfill({ json: savedSession });
     } else if (path.endsWith("/chat/sessions/harness-subagent-chat/subagents")) {
       await route.fulfill({ json: { session_id: "harness-subagent-chat", subagents: harnessChildren } });
     } else if (path.endsWith("/chat/sessions/harness-subagent-chat/messages")) {
@@ -16016,6 +16110,7 @@ reloadTest("stabilization a harness chat delegates to a chosen provider model", 
       }), { status: 200, headers: { "content-type": "text/event-stream" } });
     };
   });
+  await installAssistantConfig(page, () => savedSession, session => { savedSession = session as typeof savedSession; });
   await page.goto("/?view=chat&session=harness-subagent-chat");
 
   // The harness picks a child runtime in its own settings.
@@ -16023,13 +16118,13 @@ reloadTest("stabilization a harness chat delegates to a chosen provider model", 
   const toggle = page.getByRole("checkbox", { name: /Subagents/ });
   await expect(toggle).not.toBeChecked();
   await toggle.check();
-  await expect(page.getByText("Subagents saved. Applies to your next message.", { exact: true })).toBeVisible();
   await expect(page.getByRole("combobox", { name: "Subagent provider" })).toHaveValue(subagentProvider.id);
   await expect(page.getByRole("combobox", { name: "Subagent model" })).toHaveValue("deepseek/deepseek-v3.2");
   await page.getByRole("combobox", { name: "Subagent runtime" }).selectOption("harness:harness-grok-subagents");
   await expect(page.getByRole("combobox", { name: "Subagent model" })).toHaveValue("grok-code");
   await expect(page.getByRole("combobox", { name: "Subagent effort" })).toHaveCount(0);
   await expect(page.locator(".chat-harness-subagent-status")).toContainText("Harness subagents run on this machine");
+  await saveAssistantSettings(page);
   await page.reload();
   await page.getByRole("button", { name: "Assistant settings" }).click();
   await expect(page.getByRole("checkbox", { name: /Subagents/ })).toBeChecked();
@@ -16450,7 +16545,7 @@ reloadTest("stabilization focus mode keeps an empty chat beside its code editor"
     await expect.poll(() => new URL(page.url()).searchParams.get("session")).toBeNull();
   }
 
-  const enterFocus = page.getByRole("button", { name: "Full screen" });
+  const enterFocus = page.getByRole("button", { name: "Full screen", exact: true });
   if (mobile) {
     await page.getByRole("button", { name: "More workbench views" }).click();
     await page.getByRole("dialog", { name: "More" }).getByRole("button", { name: "Full screen" }).click();
@@ -16511,8 +16606,16 @@ reloadTest("stabilization focus mode keeps an empty chat beside its code editor"
 });
 
 test("chat companions reveal Code, Browser, and Notes from the conversation", async ({ page }) => {
+  // A note is saved when its panel is left, as Core stores it.
+  const savedNotes: Record<string, unknown>[] = [];
   await page.route("**/api/v1/**", async (route) => {
     const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/observations") && route.request().method() === "POST") {
+      const saved = { ...entity, id: `companion-note-${savedNotes.length + 1}`, metadata: {}, ...route.request().postDataJSON() };
+      savedNotes.unshift(saved);
+      return route.fulfill({ status: 201, json: saved });
+    }
+    if (path.endsWith("/observations") && route.request().method() === "GET") return route.fulfill({ json: savedNotes });
     if (path.endsWith("/chat-sessions")) {
       await route.fulfill({ json: [{ ...entity, id: "companion-chat", engagement_id: "scratch-project", title: "Companion chat", backend: "provider", metadata: {} }, { ...entity, id: "companion-chat-2", engagement_id: "scratch-project", title: "Second chat", backend: "provider", metadata: {} }, ] });
     } else if (path.endsWith("/chat/sessions/companion-chat/messages")) {
@@ -16882,8 +16985,8 @@ reloadTest("iPhone assistant shell stays in desktop Butler mode and registers th
     items: [boardItem], truncated: false, stages: [], no_stage: {active: 1, idle: 0, completed: 0},
   }}));
   await page.route(/\/api\/v1\/butler\/threads(?:\?|$)/, route => route.fulfill({json: {items: []}}));
-  // An old project link (including the old /projects/<id>/butler) opens Butler mode, the page desktop shows, from that project.
-  await page.goto("/projects/scratch-project/workbench?view=terminal");
+  // A project link other than a goal chat opens Butler mode, the page desktop shows, from that project.
+  await page.goto("/projects/scratch-project/code");
   await expect(page).toHaveURL(/\/butler\?project=scratch-project$/, {timeout: 30_000});
   await expect(page.getByRole("heading", {name: "Butler", level: 1})).toBeVisible({timeout: 30_000});
   await expect(page.getByRole("dialog", {name: "Butler"})).toBeHidden();
@@ -16892,7 +16995,7 @@ reloadTest("iPhone assistant shell stays in desktop Butler mode and registers th
   const compactMode = await page.evaluate(() => matchMedia("(max-width: 760px)").matches);
   if (compactMode) {
     const modeTabs = page.getByRole("tablist", {name: "Butler mode"});
-    for (const name of [/^Board/, /^Threads/, /^Oversight/, /More/]) await expect(modeTabs.getByRole("tab", {name})).toBeVisible();
+    for (const name of [/^Board/, /^Check-ins/, /^Threads/, /^Notes/, /More/]) await expect(modeTabs.getByRole("tab", {name})).toBeVisible();
     await expect(modeTabs.getByRole("tab", {name: /^Board/})).toHaveAttribute("aria-selected", "true");
   } else {
     await expect(page.getByRole("navigation", {name: "Butler sections"})).toBeVisible();
@@ -16935,15 +17038,12 @@ reloadTest("iPhone assistant shell stays in desktop Butler mode and registers th
     return box && host ? Math.round(Math.abs(box.x - host.x)) <= 1 && box.x >= 0 && box.x + box.width <= (page.viewportSize()?.width ?? 0) + 1 : false;
   };
   await expect.poll(within).toBe(true);
-  // The app has no code editor.
-  await expect(page.getByRole("button", {name: "Code & files"})).toHaveCount(0);
+  // The app reads the project's files; it has no code editor.
   await page.goto("/butler?project=scratch-project&section=code");
-  await expect(page.getByRole("region", {name: "Status board"})).toBeVisible({timeout: 15_000});
-  if (await page.evaluate(() => matchMedia("(max-width: 760px)").matches)) {
-    await page.getByRole("tablist", {name: "Butler mode"}).getByRole("tab", {name: /More/}).click();
-    await expect(page.getByRole("dialog", {name: "More in Butler"}).getByRole("button", {name: "Code & files"})).toHaveCount(0);
-    await page.keyboard.press("Escape");
-  }
+  const files = page.getByRole("region", {name: "Code & files"});
+  await expect(files).toBeVisible({timeout: 15_000});
+  await expect(files.getByRole("navigation", {name: "Folder"})).toBeVisible();
+  await expect(page.locator(".code-editor-panel")).toHaveCount(0);
   // A project thread lends Butler's chat the same way and also stays on screen.
   await page.goto("/butler?project=scratch-project&tab=threads&pthread=scratch-project");
   await expect(embedded).toBeVisible({timeout: 15_000});

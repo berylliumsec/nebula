@@ -14,8 +14,8 @@ test("large linked workspace accepts upload and reload without quota rejection",
   await page.getByLabel("Choose workspace file").setInputFiles({ name: filename, mimeType: "text/plain", buffer: Buffer.from("Saved in the original large workspace.") });
   await page.getByRole("button").and(page.getByTitle(filename, { exact: true })).click();
   await expect(page.locator(".workspace-file-preview pre")).toContainText("Saved in the original large workspace.");
+  // The selected file reopens; a phone shows its details in place of the list.
   await page.reload();
-  await page.getByRole("button").and(page.getByTitle(filename, { exact: true })).click();
   await expect(page.locator(".workspace-file-preview pre")).toContainText("Saved in the original large workspace.");
   await expect(page.getByText(/50,000 entries|5 GiB allocated|1 GiB per file/)).toHaveCount(0);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);

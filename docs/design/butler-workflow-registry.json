@@ -6210,7 +6210,7 @@
     },
     {
       "key": "ui/src/pages/SessionsPage.tsx::getApproval",
-      "count": 1
+      "count": 2
     },
     {
       "key": "ui/src/pages/SessionsPage.tsx::getAutomationPolicy",

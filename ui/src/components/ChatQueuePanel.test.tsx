@@ -100,6 +100,25 @@ it("keeps selected-text actions off the queued-message editor and saves on Enter
   expect(queue.mutate).toHaveBeenCalledWith(expect.objectContaining({ action: "edit", item_id: "one", request: expect.objectContaining({ messages: [expect.objectContaining({ content: "Edited queued first task" })] }) }));
 });
 
+it("names the control that collapses the queue after its heading", () => {
+  render(<ChatQueuePanel queue={controller()} onRefreshConversation={vi.fn()} />);
+  const toggle = screen.getByRole("button", { name: /queued · sent in order|Queue paused/ });
+  expect(toggle).toHaveAttribute("aria-expanded", "true");
+  fireEvent.click(toggle);
+  expect(toggle).toHaveAttribute("aria-expanded", "false");
+});
+
+it("saves an edit without a form nested in the composer's form", () => {
+  const queue = controller();
+  const { container } = render(<form><ChatQueuePanel queue={queue} onRefreshConversation={vi.fn()} /></form>);
+  fireEvent.click(screen.getByRole("button", { name: "Edit queued message 1" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "Edit queued text" }), { target: { value: "Edited with the button" } });
+  // Browsers stop a nested form's submit before React sees it, then reload the page.
+  expect(container.querySelector("form form")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Save queued edit" }));
+  expect(queue.mutate).toHaveBeenCalledWith(expect.objectContaining({ action: "edit", item_id: "one", request: expect.objectContaining({ messages: [expect.objectContaining({ content: "Edited with the button" })] }) }));
+});
+
 it("cancels an edit with Escape", () => {
   const queue = controller();
   render(<ChatQueuePanel queue={queue} onRefreshConversation={vi.fn()} />);

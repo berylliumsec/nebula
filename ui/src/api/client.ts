@@ -3852,6 +3852,7 @@ function mapChatSession(value: WireChatSession): ChatSessionSummary {
     model: value.model ?? undefined,
     toolsEnabled: value.metadata?.tools_enabled === true,
     mcpServerIds: Array.isArray(value.metadata?.mcp_server_ids) ? value.metadata.mcp_server_ids.map(String) : [],
+    mcpContextMode: value.metadata?.mcp_context_mode === "always_loaded" ? "always_loaded" : "on_demand",
     hookIds: Array.isArray(value.metadata?.hook_ids) ? value.metadata.hook_ids.map(String) : [],
     reasoningEffort: REASONING_EFFORTS.includes(value.metadata?.reasoning_effort as ReasoningEffort)
       ? (value.metadata?.reasoning_effort as ReasoningEffort)
@@ -4768,6 +4769,7 @@ function mapHarnessActivityEvent(
     summary: value.summary,
     // The server a tool call reached, which names an MCP call in the ledger.
     serverId: value.server_id,
+    approvalId: value.approval_id ?? undefined,
     stream: value.stream,
     delta: value.delta,
     message: typeof value.message === "string" ? value.message : undefined,

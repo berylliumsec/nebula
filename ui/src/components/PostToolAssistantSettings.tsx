@@ -157,7 +157,7 @@ export function PostToolAssistantSettings({ api, engagementId, providers, previe
   };
 
   return (
-    <section className="settings-section" id="post-tool-assistant-settings">
+    <section className="settings-section" id="post-tool-assistant-settings" data-guide="post-tool-assistant-settings">
       <div className="section-heading"><div><h2>Tool follow-up</h2><p>Notes and next-step suggestions</p></div>{ready && <span className="post-tool-settings-ready"><Check size={14} /> Ready</span>}</div>
       <form className="panel post-tool-settings-panel" onSubmit={(event) => void save(event)}>
         <div className="post-tool-settings-intro">

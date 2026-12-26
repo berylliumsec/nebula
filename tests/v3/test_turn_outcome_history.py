@@ -704,4 +704,49 @@ async def test_outcome_note_is_bounded_for_long_failures(tmp_path):
     assert (await service.record_turn_outcome(turn.id)) is None
 
 
+async def test_question_that_names_its_turn_does_not_replace_the_outcome_note(
+    tmp_path,
+):
+    """A turn with tools saves its ID on the operator's message as well."""
+
+    store, engagement, profile, service = await _service(
+        tmp_path, FakeProvider("provider-a", local=True)
+    )
+    session = await store.create(
+        ChatSession(
+            engagement_id=engagement.id,
+            title="Tools",
+            provider_profile_id=profile.id,
+            model="model-a",
+        )
+    )
+    turn = await store.create(
+        ChatTurn(
+            engagement_id=engagement.id,
+            session_id=session.id,
+            provider_profile_id=profile.id,
+            model="model-a",
+            tools_enabled=True,
+            status=ChatTurnStatus.FAILED,
+            error="hook exited unsuccessfully",
+        )
+    )
+    await store.create(
+        ChatMessage(
+            engagement_id=engagement.id,
+            session_id=session.id,
+            sequence=1,
+            role=ChatRole.USER,
+            content="Run the sweep.",
+            metadata={"chat_turn_id": turn.id},
+        )
+    )
+
+    note = await service.record_turn_outcome(turn.id)
+
+    assert note is not None
+    assert note.content.startswith("Response failed: hook exited unsuccessfully")
+    assert (await service.record_turn_outcome(turn.id)) is None
+
+
 pytestmark = pytest.mark.anyio

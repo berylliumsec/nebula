@@ -111,6 +111,8 @@ class ContinuityFixture:
                 id="continuity-provider",
                 name="Inert continuity provider",
                 provider_type="vllm",
+                # Never the default vLLM port: a real local server would answer.
+                endpoint="http://127.0.0.1:9/v1",
                 is_local=True,
                 model_allowlist=["model-a"],
             )

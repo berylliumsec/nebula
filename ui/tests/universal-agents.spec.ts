@@ -81,6 +81,9 @@ test("all parent and child runtimes retain lifecycle guards and saved choices", 
       await expect(runtime).toBeEnabled();
       await expect(settings.getByRole("combobox", {name: "Subagent model", exact: true})).toHaveValue(child === "provider" ? "model-a" : "gpt-test");
       expect((await new AxeBuilder({page}).include("[role=dialog]").analyze()).violations).toEqual([]);
+      const save = settings.getByRole("button", {name: "Save changes", exact: true});
+      await save.click();
+      await expect(save).toBeDisabled({timeout: 20000});
       await page.keyboard.press("Escape");
       await page.reload();
       await expect(trigger).toContainText(parent === "provider" ? "Synthetic provider" : "Synthetic harness", {timeout: 20000});

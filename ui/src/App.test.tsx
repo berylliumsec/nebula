@@ -126,14 +126,15 @@ describe("Nebula workspace", () => {
     const user = userEvent.setup();
     renderApp();
     expect(screen.queryByRole("button", { name: "More Workbench actions" })).not.toBeInTheDocument();
-    await user.click(await screen.findByRole("button", { name: "Enter focus mode" }));
+    // Quiet Lens adds a second entry outside its lens; CSS shows one of them.
+    await user.click((await screen.findAllByRole("button", { name: "Full screen" }))[0]);
     const workbench = document.querySelector(".sessions-page");
     expect(workbench).toHaveClass("full-screen");
-    expect(screen.getByRole("button", { name: "Exit focus mode" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Exit full screen" })).toBeVisible();
 
     await user.keyboard("{Escape}");
     expect(workbench).not.toHaveClass("full-screen");
-    expect(screen.getByRole("button", { name: "Enter focus mode" })).toBeVisible();
+    expect(screen.getAllByRole("button", { name: "Full screen" })[0]).toBeVisible();
   });
 
   it("defaults to Quiet Lens and preserves the selected shell preference", async () => {

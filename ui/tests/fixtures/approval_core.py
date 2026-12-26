@@ -15,6 +15,7 @@ import uvicorn
 
 from nebula.v3.api import create_app
 from nebula.v3.artifacts import ArtifactStore
+from nebula.v3.authentication import CoreAuthentication
 from nebula.v3.credentials import CredentialStore
 from nebula.v3.domain import (
     Approval,
@@ -50,6 +51,7 @@ from nebula.v3.harnesses import (
 )
 from nebula.v3.host_load import HostLoadGate, HostLoadMonitor, HostLoadSnapshot
 from nebula.v3.ssh_environments import SshProbeResult
+from nebula.v3.runtime_identity import mount_runtime_identity
 from nebula.v3.storage import NebulaStore
 from nebula.v3.setup import bootstrap_scratch_project
 
@@ -102,6 +104,15 @@ class InertConnection(HarnessConnection):
     def __init__(self, request, runtime):
         self.request, self.runtime = request, runtime
 
+    async def goal_text(self, turn, prompt):
+        """The prompt and the saved goal's objective, which Core no longer repeats in it."""
+        goals = await self.runtime.store.list_session_entities(
+            ChatGoal, turn.chat_session_id
+        )
+        # A draft saved while an ordinary message runs is not that message's goal.
+        running = (goal.objective for goal in goals if goal.status == "running")
+        return "\n".join([prompt, *running])
+
     async def request_decision(self, ordinal):
         turn = await self.runtime._active_gateway_turn(self.request.session.id)
         store = self.runtime.store
@@ -138,6 +149,9 @@ class InertConnection(HarnessConnection):
         # This is the same Core waiter used by the command broker, not a mocked
         # HTTP response or manual mutation of the decision/progress transition.
         decision = await self.runtime._wait_for_broker_approval(turn, approval)
+        if self.runtime.scenario == "crash_after_delivery":
+            # Core exits as soon as delivery is recorded; never race it to a receipt.
+            await asyncio.Event().wait()
         with (self.runtime.fixture_root / "receipts.jsonl").open("a") as receipt:
             receipt.write(
                 json.dumps(
@@ -165,7 +179,9 @@ class InertConnection(HarnessConnection):
                 return
             catalog = {
                 tool["name"]
-                for tool in self.runtime._gateway_catalog(self.request.session)["tools"]
+                for tool in (await self.runtime._gateway_catalog(self.request.session))[
+                    "tools"
+                ]
             }
             if not {"workspace.read", "plan.submit"} <= catalog:
                 raise RuntimeError(
@@ -208,6 +224,7 @@ class InertConnection(HarnessConnection):
             return
         if self.runtime.scenario == "goal_capacity":
             turn = await self.runtime._active_gateway_turn(self.request.session.id)
+            prompt = await self.goal_text(turn, prompt)
             marker = self.runtime.fixture_root / f"capacity-{turn.chat_session_id}"
             if "CAPACITY_ONCE" in prompt:
                 marker.write_text("once")
@@ -238,6 +255,7 @@ class InertConnection(HarnessConnection):
             return
         if self.runtime.scenario == "goal":
             turn = await self.runtime._active_gateway_turn(self.request.session.id)
+            prompt = await self.goal_text(turn, prompt)
             failure_marker = self.runtime.fixture_root / "goal-failed-once"
             if "FAIL_ONCE" in prompt and not failure_marker.exists():
                 failure_marker.write_text(turn.id)
@@ -248,9 +266,9 @@ class InertConnection(HarnessConnection):
             if "BLOCK_ROUTE" in prompt and not block_marker.exists():
                 offered = {
                     tool["name"]
-                    for tool in self.runtime._gateway_catalog(self.request.session)[
-                        "tools"
-                    ]
+                    for tool in (
+                        await self.runtime._gateway_catalog(self.request.session)
+                    )["tools"]
                 }
                 if "goal.block" not in offered:
                     raise RuntimeError("The active Core goal cannot report a blocker")
@@ -291,7 +309,9 @@ class InertConnection(HarnessConnection):
             user_prompt = turn.metadata.get("user_prompt")
             catalog = {
                 item["name"]
-                for item in self.runtime._gateway_catalog(self.request.session)["tools"]
+                for item in (await self.runtime._gateway_catalog(self.request.session))[
+                    "tools"
+                ]
             }
             if not {"agent.list", "agent.send", "agent.read"} <= catalog:
                 raise RuntimeError(
@@ -392,18 +412,21 @@ class InertConnection(HarnessConnection):
             # The runtime reads ahead while coalescing deltas. A yielded fragment
             # is not committed progress yet; crash only after the named boundary.
             turn = await self.runtime._active_gateway_turn(self.request.session.id)
-            continuations = [
-                approval.continuation
-                for approval in (await self.runtime.store.list_entities(Approval))
-                if approval.continuation
-                and approval.continuation.harness_turn_id == turn.id
-                and approval.continuation.status == "delivered"
-            ]
-            if not continuations or any(
-                continuation.progress_after_sequence is None
-                for continuation in continuations
-            ):
-                raise RuntimeError("Inert fixture has no delivered progress boundary")
+            # Core records the delivery just after it releases this turn.
+            async with asyncio.timeout(10):
+                while not (
+                    continuations := [
+                        approval.continuation
+                        for approval in (
+                            await self.runtime.store.list_entities(Approval)
+                        )
+                        if approval.continuation
+                        and approval.continuation.harness_turn_id == turn.id
+                        and approval.continuation.status == "delivered"
+                        and approval.continuation.progress_after_sequence is not None
+                    ]
+                ):
+                    await asyncio.sleep(0.05)
             after_sequence = max(
                 continuation.progress_after_sequence for continuation in continuations
             )
@@ -860,6 +883,12 @@ async def main():
         allow_insecure_device_pairing=True,
         host_load_gate=HostLoadGate(InertHostLoadMonitor()),
     )
+    # A deployed Core names its storage, so the browser remembers the project
+    # across page loads. The static mount is last and would catch the route.
+    mount_runtime_identity(
+        app, store, CoreAuthentication(store, "stabilization-fixture")
+    )
+    app.router.routes.insert(0, app.router.routes.pop())
     (
         await uvicorn.Server(
             uvicorn.Config(app, host="0.0.0.0", port=args.port, log_level="error")

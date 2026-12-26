@@ -184,6 +184,20 @@ describe("Monitor events", () => {
     expect(screen.queryByRole("textbox", { name: "Monitor instruction" })).toBeNull();
   });
 
+  it("saves a monitor edit without a form nested in the composer's form", async () => {
+    const request = vi.fn((_path: string, _init?: { method?: string }) => Promise.resolve({ monitors: [monitor({ id: "a", target_label: "Alpha" })] }));
+    const api = { request } as unknown as Parameters<typeof ButlerMonitorsBar>[0]["api"];
+    const { container } = render(<form><ButlerMonitorsBar api={api} sessionId="butler" creating={false} onCreatingChange={() => undefined} /></form>);
+    fireEvent.click(await screen.findByRole("button", { name: /1 active monitor/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit monitor on Alpha" }));
+    // Browsers stop a nested form's submit before React sees it, then reload the page.
+    expect(container.querySelector("form form")).toBeNull();
+    // Enter on a checkbox would otherwise submit the composer around it.
+    expect(fireEvent.keyDown(screen.getByRole("checkbox", { name: "Next plan step" }), { key: "Enter" })).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(request.mock.calls.some(([, init]) => init?.method === "PATCH")).toBe(true));
+  });
+
   it("does not show one thread's failed monitor change in the next thread", async () => {
     let fail: () => void = () => undefined;
     const request = vi.fn((path: string, init?: { method?: string }) => init?.method === "PATCH"

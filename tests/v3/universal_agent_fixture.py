@@ -89,6 +89,10 @@ async def main():
                     id="provider",
                     name="Synthetic provider",
                     provider_type="vllm",
+                    # Never the default vLLM port: a real local server would answer.
+                    endpoint="http://127.0.0.1:9/v1",
+                    # Subagent instructions do not fit the assumed 8k window.
+                    metadata={"options": {"context_window": 32768}},
                     is_local=True,
                     model_allowlist=["model-a"],
                     capabilities={"streaming": True, "tool_calling": True},

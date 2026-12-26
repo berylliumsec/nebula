@@ -178,7 +178,9 @@ async function startModelStub(holdThread: Promise<void>, holdWork: Promise<void>
     const messages = Array.isArray(body.messages) ? body.messages as Array<{role?: string; content?: unknown}> : [];
     const texts = messages.map(message => typeof message.content === "string" ? message.content : JSON.stringify(message.content ?? ""));
     if (texts.some(text => text.includes("Name this conversation from its first exchange"))) {
-      response.end(completion({content: texts.some(text => text.includes(PROMPTS.work)) ? "Fuzz parser" : "Synthetic chat"}, "stop"));
+      response.end(completion({content: texts.some(text => text.includes(PROMPTS.work)) ? "Fuzz parser"
+        // Without a usable name Core keeps the question as the thread's title.
+        : texts.some(text => text.includes("THREAD-") || text.includes(PROMPTS.about)) ? "" : "Synthetic chat"}, "stop"));
       return;
     }
     const synthesis = body.tool_choice === "none";
@@ -269,6 +271,12 @@ async function showBoard(page: Page): Promise<void> {
 async function startThread(page: Page, prompt: string): Promise<void> {
   await showThreads(page);
   const rail = page.getByRole("navigation", {name: "Butler threads"});
+  // On a phone an open thread covers the list that holds New.
+  const back = page.getByRole("button", {name: "Back to threads"});
+  if (await back.isVisible()) {
+    await back.click();
+    await expect(rail).toBeVisible();
+  }
   const fresh = rail.getByRole("button", {name: "New", exact: true});
   if (await fresh.isVisible()) await fresh.click();
   const composer = page.getByRole("textbox", {name: "Message Butler"});
@@ -497,7 +505,7 @@ test("assistant upgrade Butler mode runs parallel threads beside every project's
       // Butler's Markdown tables read as tables: a bordered region as wide as the answer, start-aligned headers, unsplit words.
       const resultsTable = conversation.getByRole("region", {name: "Butler response table"});
       await expect(resultsTable.getByRole("columnheader")).toHaveText(["Item", "Status", "Last update"]);
-      const tableLayout = await resultsTable.evaluate(region => {
+      const measureTable = () => resultsTable.evaluate(region => {
         const table = region.querySelector("table")!;
         const header = table.querySelector("th")!;
         // The status text's own box: a cell is as tall as its row, so its height would count the Item column's lines.
@@ -514,13 +522,16 @@ test("assistant upgrade Butler mode runs parallel threads beside every project's
           statusLines: Math.ceil(statusText.getBoundingClientRect().height / parseFloat(getComputedStyle(status).lineHeight)),
         };
       });
-      expect(tableLayout.headerAlign).toMatch(/^(start|left)$/);
+      // The finished answer replaces the streamed one; a detached table has no computed style.
+      let tableLayout = await measureTable();
+      await expect.poll(async () => { tableLayout = await measureTable(); return tableLayout.headerAlign; }).toMatch(/^(start|left)$/);
       expect(tableLayout.border).toBe("solid");
       expect(tableLayout.regionWidth).toBeGreaterThanOrEqual(tableLayout.answerWidth - 1);
       expect(tableLayout.tableWidth).toBeGreaterThanOrEqual(tableLayout.regionWidth - 2);
       expect(tableLayout.statusText).toBe("in progress");
       expect(tableLayout.statusLines).toBe(1);
-      await resultsTable.screenshot({path: testInfo.outputPath("butler-mode-table.png")});
+      // The saved answer replaces the streamed one, table included, at any moment.
+      await expect(async () => { await resultsTable.screenshot({path: testInfo.outputPath("butler-mode-table.png"), timeout: 5_000}); }).toPass({timeout: 30_000});
       // The thread a question started is open, and the composer replies in it.
       await expect(page.getByRole("textbox", {name: "Message Butler"})).toHaveAttribute("placeholder", "Reply in this thread", {timeout: 30_000});
       await page.screenshot({path: testInfo.outputPath("butler-mode-threads.png")});
@@ -627,7 +638,7 @@ test("assistant upgrade Butler mode runs parallel threads beside every project's
 
       // A card opens the chat's brief; its transcript opens over Butler mode and closes with Esc.
       await showBoard(page);
-      await card.getByRole("button", {name: new RegExp(titlePattern)}).click();
+      await card.getByRole("button", {name: new RegExp(`^${titlePattern}`)}).click();
       const brief = page.getByRole("region", {name: `Chat brief: ${workTitle}`});
       await expect(brief).toBeVisible({timeout: 60_000});
       expect(new URL(page.url()).searchParams.get("chat")).toBe(workId);
@@ -655,6 +666,10 @@ test("assistant upgrade Butler mode runs parallel threads beside every project's
 
       // Ask Butler about a card: the thread runs in the card's project.
       await brief.getByRole("button", {name: "Ask Butler about this"}).click();
+      // On a phone the goal waits in the question bar until the operator opens the composer.
+      const question = page.getByRole("region", {name: "Your question to Butler"});
+      await expect(question.or(page.getByRole("textbox", {name: "Message Butler"})).first()).toBeVisible();
+      if (await question.isVisible()) await question.getByRole("button", {name: "Ask Butler", exact: true}).click();
       await expect(page.getByRole("combobox", {name: "Project for the new thread"})).toHaveValue(bounty);
       await page.screenshot({path: testInfo.outputPath("butler-mode-ask-about.png")});
       const composer = page.getByRole("textbox", {name: "Message Butler"});
@@ -667,8 +682,10 @@ test("assistant upgrade Butler mode runs parallel threads beside every project's
       // Asking about the same chat again quotes it into the open thread (same project).
       // Asking about a goal in the open thread's project quotes into that thread.
       await showBoard(page);
-      if (!await brief.isVisible()) await card.getByRole("button", {name: new RegExp(titlePattern)}).click();
+      if (!await brief.isVisible()) await card.getByRole("button", {name: new RegExp(`^${titlePattern}`)}).click();
       await brief.getByRole("button", {name: "Ask Butler about this"}).click();
+      await expect(question.or(page.getByRole("textbox", {name: "Message Butler"})).first()).toBeVisible();
+      if (await question.isVisible()) await question.getByRole("button", {name: "Ask Butler", exact: true}).click();
       await expect(composer).toHaveAttribute("placeholder", "Reply in this thread", {timeout: 30_000});
       await composer.fill("QUOTE-FOLLOW-UP Is it still running?");
       await page.getByRole("button", {name: "Send reply"}).click();
@@ -679,7 +696,7 @@ test("assistant upgrade Butler mode runs parallel threads beside every project's
       // Stop from the brief; the board shows the change only after Core reports it:
       // the goal pauses and its card moves from Active to Idle.
       await showBoard(page);
-      if (!await brief.isVisible()) await card.getByRole("button", {name: new RegExp(titlePattern)}).click();
+      if (!await brief.isVisible()) await card.getByRole("button", {name: new RegExp(`^${titlePattern}`)}).click();
       await brief.getByRole("button", {name: "Stop"}).click();
       await page.getByRole("dialog").getByRole("button", {name: "Stop response"}).click();
       await brief.getByRole("button", {name: "Back to board"}).click();
@@ -693,7 +710,7 @@ test("assistant upgrade Butler mode runs parallel threads beside every project's
         .find(item => item.session_id === workId)?.state, {timeout: 60_000}).toBe("idle");
       expect((await (await api.get(`chat/sessions/${workId}/goal`)).json() as {status: string}).status).toBe("paused");
 
-      // Resume idle goals: a proposed goal has no checkbox; a ticked paused card
+      // Resume idle goals: a ticked paused card
       // resumes through Core, then Resume all idle reads Core's list and confirms.
       const goalStatus = async () => (await (await api.get(`chat/sessions/${workId}/goal`)).json() as {status: string}).status;
       // A running goal bumps its revision each turn; re-read until the pause lands.
@@ -704,7 +721,6 @@ test("assistant upgrade Butler mode runs parallel threads beside every project's
         expect(written.ok() || written.status() === 409, await written.text()).toBe(true);
         expect(await goalStatus()).not.toBe("running");
       }).toPass({timeout: 60_000});
-      await expect(proposal.getByRole("checkbox")).toHaveCount(0);
       await pausedCard.getByRole("checkbox", {name: `Select ${workTitle}`}).check();
       const selection = board.getByRole("region", {name: "Selected goal chats"});
       await expect(selection).toContainText("1 selected");
@@ -799,8 +815,11 @@ test("assistant upgrade Butler mode runs parallel threads beside every project's
       await expect.poll(() => new URL(page.url()).searchParams.get("thread"), {timeout: 60_000}).toBe(newThreadId);
       await showThreads(page);
       const backToThreads = page.getByRole("button", {name: "Back to threads"});
-      if (await backToThreads.isVisible()) await backToThreads.click();
-      await expect.poll(() => new URL(page.url()).searchParams.get("thread")).toBeNull();
+      // Only a phone shows the list in place of the open thread.
+      if (await backToThreads.isVisible()) {
+        await backToThreads.click();
+        await expect.poll(() => new URL(page.url()).searchParams.get("thread")).toBeNull();
+      }
       await expect(rail).toBeVisible();
       const remaining = ((await (await api.get("butler/threads")).json()) as Threads).items.filter(item => item.state !== "working");
       for (const item of remaining) await expect(rail.getByRole("checkbox", {name: `Select ${item.title}`})).toBeEnabled({timeout: 60_000});
@@ -903,7 +922,8 @@ test("Butler reply typography keeps long updates readable on production LAN Core
       await page.addInitScript(id => localStorage.setItem("nebula.engagement", id), project.id);
       await pairBrowser(page, core, "Butler reply typography LAN browser");
       await page.goto(`${core.origin}/butler?tab=threads&project=${project.id}`);
-      await page.getByRole("navigation", {name: "Butler threads"}).getByRole("button", {name: new RegExp(title)}).click();
+      // Butler names a thread after its first answer, so find it by its project.
+      await page.getByRole("navigation", {name: "Butler threads"}).getByRole("button", {name: /Reply typography fixture$/}).click();
       const log = page.getByRole("log", {name: "Butler thread messages"});
       const mainHeading = log.getByRole("heading", {name: "Review summary", level: 2});
       const sectionHeading = log.getByRole("heading", {name: longHeading, level: 3});
@@ -1001,7 +1021,7 @@ test("Butler goal brief preserves the original objective on production LAN Core"
       await page.goto(`${core.origin}/butler?project=${project.id}`);
       await showBoard(page);
       const board = page.getByRole("region", {name: "Status board"});
-      await board.getByRole("button", {name: new RegExp(title)}).click();
+      await board.getByRole("button", {name: new RegExp(`^${title}`)}).click();
       const overview = page.getByRole("region", {name: "Goal overview"});
       const summary = overview.getByText("Full goal instructions", {exact: true});
       const instructions = summary.locator("..");
@@ -1367,7 +1387,7 @@ test("Butler bulk runtime switches ticked goal chats and Undo restores them on p
       const panel = page.getByRole("dialog", {name: "Change runtime"});
       await expect(panel).toContainText("2 chats · 0 harness · 2 provider");
       await panel.getByRole("radio", {name: "Provider"}).click();
-      await panel.getByRole("combobox", {name: "Agent"}).selectOption({label: "Second model"});
+      await panel.getByRole("combobox", {name: "Agent", exact: true}).selectOption({label: "Second model"});
       const rows = panel.getByRole("list", {name: "Chats that switch"});
       if (await panel.getByRole("button", {name: /^Preview/}).getAttribute("aria-expanded") === "false") await panel.getByRole("button", {name: /^Preview/}).click();
       await expect(rows.getByRole("listitem").filter({hasText: "Fuzz parser"})).toContainText("After turn");
@@ -1444,7 +1464,8 @@ test("Butler edits a previous message and resends it on production LAN Core", as
       await create(`providers/${provider.id}/capabilities/verify`, {model: "security-model", expected_revision: provider.revision});
       const runtime = {engagement_id: project.id, backend: "provider", provider_id: provider.id, model: "security-model"};
       await create("chat/control-assistant/session", runtime);
-      const title = "Weekly status";
+      // The name Butler gives the thread after its first answer (the model stub returns this one).
+      const title = "Synthetic chat";
       const thread = await create("chat/control-assistant/session", {...runtime, title, thread: true});
       const goal = await create("chat/goal-conversations", {...runtime, title: "Review release notes", objective: "Review the synthetic release notes",
         completion_criteria: ["Record review feedback"]});

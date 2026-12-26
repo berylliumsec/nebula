@@ -277,11 +277,12 @@ export function ButlerMonitorsBar({ api, sessionId, creating, onCreatingChange, 
           <small>since {since(monitor.created_at, now)}</small>
         </div>}
         {editing?.id === monitor.id
-          ? <form className={styles.edit} onSubmit={(event) => { event.preventDefault(); void change(monitor, { action: "edit", instruction: editing.text, ...editing.events }, editing); }}>
+          // This bar sits inside the composer's form: a nested form's submit would reload the page, and Enter on a checkbox would send the composer.
+          ? <div className={styles.edit} onKeyDown={(event) => { if (event.key === "Enter" && event.target instanceof HTMLInputElement) event.preventDefault(); }}>
             <textarea aria-label="Monitor instruction" value={editing.text} maxLength={4000} rows={3} onChange={(event) => setEditing({ ...editing, text: event.target.value })} />
             <MonitorEventsPicker name={`edit-${monitor.id}`} value={editing.events} onChange={(events) => setEditing({ ...editing, events })} />
-            <div className={styles.actions}><button type="button" className="button quiet" onClick={() => setEditing(undefined)}>Cancel</button><button type="submit" className="button primary" disabled={!editing.text.trim() || busyId === monitor.id}>Save</button></div>
-          </form>
+            <div className={styles.actions}><button type="button" className="button quiet" onClick={() => setEditing(undefined)}>Cancel</button><button type="button" className="button primary" disabled={!editing.text.trim() || busyId === monitor.id} onClick={() => void change(monitor, { action: "edit", instruction: editing.text, ...editing.events }, editing)}>Save</button></div>
+          </div>
           : <p>{monitor.instruction}</p>}
         <small>{monitor.waiting ? "Butler is checking new activity" : monitor.last_checked_at ? `Checked ${new Date(monitor.last_checked_at).toLocaleString()}` : "Waiting for goal activity"} · {monitor.wake_count} {monitor.wake_count === 1 ? "check" : "checks"}</small>
         {monitor.last_note && <small>Last: {monitor.last_note}</small>}

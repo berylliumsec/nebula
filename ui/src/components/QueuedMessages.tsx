@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useId } from "react";
 import { ArrowDown, ArrowUp, ChevronDown, ChevronRight, Pause, Pencil, Play, Send, Trash2, X } from "lucide-react";
 import type { QueueItem, useChatQueue } from "../pages/useChatQueue";
 import styles from "./QueuedMessages.module.css";
@@ -50,6 +50,8 @@ export interface QueuedMessagesProps {
  */
 export function QueuedMessages({ queue: controller, label, sentWhen, error, onSendNow, interrupts, onInspect, className }: QueuedMessagesProps) {
   const { queue, busy, mutate, reload } = controller;
+  // A status role inside a button does not name it, so the button points at it.
+  const headingId = useId();
   const [editing, setEditing] = useState<{ item: QueueItem; index: number; text: string }>();
   const items = waitingQueueItems(queue?.items);
   // Core can send a message while it is being edited. Changed text keeps its row until the operator closes it.
@@ -83,9 +85,9 @@ export function QueuedMessages({ queue: controller, label, sentWhen, error, onSe
   const sendNowTitle = interrupts ? "Stop the current response and send this now" : "Send this next";
   return <section className={`${styles.queue} queued-messages${className ? ` ${className}` : ""}`} aria-label={label} data-state={attention ? "attention" : queue?.paused ? "paused" : "queued"}>
     {items.length > 0 && <div className={styles.heading}>
-      <button type="button" className={styles.toggle} aria-expanded={open} onClick={() => setOpen((value) => !value)}>
+      <button type="button" className={styles.toggle} aria-labelledby={headingId} aria-expanded={open} onClick={() => setOpen((value) => !value)}>
         {open ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
-        <span role="status">{heading}</span>
+        <span id={headingId} role="status">{heading}</span>
       </button>
       <button className={styles.icon} type="button" aria-label={queue?.paused ? "Resume queue" : "Pause queue"} title={queue?.paused ? "Resume queue" : "Pause queue"} disabled={busy} onClick={() => void mutate({ action: queue?.paused ? "resume" : "pause" })}>
         {queue?.paused ? <Play size={14} aria-hidden="true" /> : <Pause size={14} aria-hidden="true" />}
@@ -102,7 +104,8 @@ export function QueuedMessages({ queue: controller, label, sentWhen, error, onSe
         return <li key={item.id} data-status={item.status}>
           <span className={styles.number} aria-hidden="true">{index + 1}</span>
           {editing && editingId === item.id
-            ? <form className={styles.edit} onSubmit={(event) => { event.preventDefault(); if (!missed) void saveEdit(item, editing.text); }}>
+            // The queue is docked inside the composer's form. A nested form's submit never reaches React, so the browser would reload the page.
+            ? <div className={styles.edit}>
               <textarea aria-label="Edit queued text" data-selection-actions-disabled="true" value={editing.text} maxLength={20000} rows={2} autoFocus
                 onChange={(event) => setEditing({ ...editing, text: event.target.value })}
                 onKeyDown={(event) => {
@@ -110,8 +113,8 @@ export function QueuedMessages({ queue: controller, label, sentWhen, error, onSe
                   else if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); if (editing.text.trim() && !missed) void saveEdit(item, editing.text); }
                 }} />
               {missed && <small role="status">This message left the queue before your edit was saved. Copy the text to send it.</small>}
-              <div>{!missed && <button className={styles.text} type="submit" aria-label="Save queued edit" disabled={busy || !editing.text.trim()}>Save</button>}<button className={styles.text} type="button" onClick={() => setEditing(undefined)}>{missed ? "Close" : "Cancel"}</button></div>
-            </form>
+              <div>{!missed && <button className={styles.text} type="button" aria-label="Save queued edit" disabled={busy || !editing.text.trim()} onClick={() => void saveEdit(item, editing.text)}>Save</button>}<button className={styles.text} type="button" onClick={() => setEditing(undefined)}>{missed ? "Close" : "Cancel"}</button></div>
+            </div>
             : <>
               <span className={styles.body}>
                 <span className={styles.message} title={text}>{text}</span>

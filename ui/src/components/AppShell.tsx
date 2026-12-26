@@ -242,9 +242,11 @@ export function AppShell() {
       if (event.key === "Escape") {
         if (paletteOpen) setPaletteOpen(false);
         if (quietLens) {
+          // Keep a lens the pointer rests on closed until the pointer leaves it.
+          // Any other lens must still open on the next hover.
           const hovering = window.matchMedia("(hover: hover) and (pointer: fine)").matches;
-          quietSideRevealSuppressed.current = hovering;
-          quietTopRevealSuppressed.current = hovering;
+          quietSideRevealSuppressed.current = hovering && Boolean(document.querySelector(".side-nav:hover"));
+          quietTopRevealSuppressed.current = hovering && Boolean(document.querySelector(".top-bar:hover"));
           setQuietSideOpen(false);
           setQuietTopOpen(false);
         }
@@ -321,7 +323,7 @@ export function AppShell() {
             <NebulaControlAssistant onOpenSetting={openSetting} onNavigate={navigate} onCloseSetting={() => setSettingLens(undefined)} onSavedSetting={showSavedSetting}>
             <div className={`app-shell${zero ? " zero-layer-shell" : ""}${quietLens ? " quiet-lens-shell" : ""}${workbenchRoute ? " workbench-route" : ""}${activityOpen ? " with-activity" : ""}${sidebarCollapsed && !quietLens ? " sidebar-collapsed" : ""}`} data-quiet-pointer={quietPointerActive ? "active" : "idle"} data-quiet-rail={quietRailActive ? "active" : "idle"}>
               <a className="skip-link" href="#main-content">Skip to main content</a>
-              <SideNav collapsed={sidebarCollapsed && !quietLens} open={projectPickerOpen} setOpen={setProjectPickerOpen} onNavigate={closeMobileSidebar} variant={zero ? "zero" : "standard"} lensOpen={quietLens && (quietSideOpen || projectPickerOpen)} onToggleLens={quietLens ? () => setQuietSideOpen((value) => !value) : undefined} onRevealLens={quietLens ? () => { if (!quietSideRevealSuppressed.current) setQuietSideOpen(true); } : undefined} onLeaveLens={quietLens && !projectPickerOpen ? () => { quietSideRevealSuppressed.current = false; setQuietSideOpen(false); } : undefined} />
+              <SideNav collapsed={sidebarCollapsed && !quietLens} open={projectPickerOpen} setOpen={setProjectPickerOpen} onNavigate={closeMobileSidebar} variant={zero ? "zero" : "standard"} lensOpen={quietLens && (quietSideOpen || projectPickerOpen)} onToggleLens={quietLens ? () => { quietSideRevealSuppressed.current = false; setQuietSideOpen(true); } : undefined} onRevealLens={quietLens ? () => { if (!quietSideRevealSuppressed.current) setQuietSideOpen(true); } : undefined} onLeaveLens={quietLens && !projectPickerOpen ? () => { quietSideRevealSuppressed.current = false; setQuietSideOpen(false); } : undefined} />
               <button className="sidebar-scrim" type="button" aria-label="Close sidebar" onClick={toggleSidebar} />
               <TopBar
                 activityOpen={activityOpen}
