@@ -822,6 +822,50 @@ describe("WorkbenchBrowser", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
+  it.each(["result arrives", "tab closed first"])("settles a running action in its own project after a switch: %s", async (ending) => {
+    const api = browserApi();
+    const workspace = await api.getSecurityBrowserWorkspace("project-1");
+    const approved = { id: `action-${ending}`, sessionId: "browser-session-1", tabId: "tab-durable", kind: "replay", status: "approved", actionSha256: "0123456789abcdef", proposal: "Replay it", pageUrl: "https://docs.example.com/guide", scopePolicyRevision: 4, locator: {}, arguments: {}, revision: 2 };
+    let saved: object = approved;
+    api.getSecurityBrowserWorkspace = vi.fn(async (id: string) => id === "project-1" ? { ...workspace, actions: [saved] } : workspace) as never;
+    const start = vi.fn(async (value: object) => saved = { ...value, status: "executing", revision: 3 });
+    const finish = vi.fn(async (value: object, receipt: { state: string; error?: string }) => saved = { ...value, status: receipt.state, error: receipt.error, revision: 4 });
+    Object.assign(api, { startSecurityBrowserAction: start, finishSecurityBrowserAction: finish });
+    runtimeMocks.isTauriRuntime.mockReturnValue(true);
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      return new DOMRect(0, 0, 900, this.classList.contains("browser-toolbar") ? 48 : 600);
+    });
+    const tree = (projectId: string) => <MemoryRouter><DialogProvider><ChromeProvider value={chrome}><WorkbenchBrowser active api={api} projectId={projectId} scope={{ ...scope, engagementId: projectId }} onAddKnowledgeUrl={vi.fn() as never} onAskNebula={vi.fn()} onOpenFiles={() => undefined} onScopeUpdated={vi.fn()} /></ChromeProvider></DialogProvider></MemoryRouter>;
+    const view = render(tree("project-1"));
+    await openPage();
+    fireEvent.click(screen.getByRole("button", { name: "Security research workbench" }));
+    fireEvent.click(await screen.findByRole("button", { name: /^Actions/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Execute once" }));
+    await waitFor(() => expect(browserMocks.executeAction).toHaveBeenCalledTimes(1));
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      view.rerender(tree("project-2"));
+      await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      expect(finish).not.toHaveBeenCalled();
+      if (ending === "result arrives") {
+        await act(async () => eventMocks.handlers.get("nebula-browser-action")?.({ payload: { actionId: approved.id, state: "complete", result: { ok: true } } }));
+      }
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(finish).toHaveBeenCalledTimes(1);
+    expect(finish).toHaveBeenCalledWith(expect.objectContaining({ id: approved.id, revision: 3 }), ending === "result arrives"
+      ? { state: "complete", result: { ok: true }, error: undefined }
+      : { state: "failed", result: { result_unknown: true }, error: "Result unknown; the action may have taken effect." });
+    view.rerender(tree("project-1"));
+    fireEvent.click(await screen.findByRole("button", { name: "Security research workbench" }));
+    fireEvent.click(await screen.findByRole("button", { name: /^Actions/ }));
+    expect(await screen.findByText(ending === "result arrives" ? "complete" : "Result unknown; the action may have taken effect.")).toBeVisible();
+  });
+
   it("answers a native page selection inline and continues the same durable conversation", async () => {
     runtimeMocks.isTauriRuntime.mockReturnValue(true);
     vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {

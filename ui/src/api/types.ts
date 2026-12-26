@@ -2919,6 +2919,8 @@ export interface McpServerProfile {
   toolOverrides: Record<string, "risk_based" | "allow" | "ask" | "deny">;
   tools: McpToolProfile[];
   checkedAt?: string;
+  /** The last probe failed (`detail` says why); the tools are from the one before. */
+  probeFailedAt?: string;
   detail?: string;
   revision: number;
 }

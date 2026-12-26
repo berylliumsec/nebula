@@ -375,6 +375,15 @@ describe("MCP import entry points", () => {
     expect(api.probeMcpServer.mock.calls.map(([id]) => id).sort()).toEqual(["mcp-intel", "mcp-recon"]);
   });
 
+  it("shows a failed probe beside the tools the server still offers", async () => {
+    const tool = {name: "scan", description: "", readOnly: true, destructive: false, openWorld: false, approval: "ask"};
+    api.listMcpServers.mockResolvedValue([{...importedServer, trustedStdio: true, enabled: true, tools: [tool], checkedAt: "2026-12-25T10:00:00Z", probeFailedAt: "2026-12-25T11:00:00Z", detail: "connection refused."}]);
+    const {container} = render(<MemoryRouter><DialogProvider><HarnessSettings /></DialogProvider></MemoryRouter>);
+    expect(await screen.findByText("Last probe failed: connection refused. The tools from the probe before it stay available.")).toBeVisible();
+    expect(screen.getByText("scan")).toBeVisible();
+    expect(container.querySelector("#mcp-settings .status-dot")).toHaveClass("warning");
+  });
+
   it("asks trusted but unprobed servers to probe before enabling", async () => {
     api.listMcpServers.mockResolvedValue([{...importedServer, trustedStdio: true}]);
     render(<MemoryRouter><DialogProvider><HarnessSettings /></DialogProvider></MemoryRouter>);

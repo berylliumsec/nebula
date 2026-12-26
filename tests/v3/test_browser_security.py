@@ -3,6 +3,7 @@ from tests.v3.async_test_support import (
     close_database_handles as close_database_handles,
 )
 import base64
+from datetime import timedelta
 from itertools import product
 
 import pytest
@@ -21,6 +22,7 @@ from nebula.v3.domain import (
     AutomationProjectPolicy,
     Engagement,
     ScopePolicy,
+    utc_now,
 )
 from nebula.v3.storage import NebulaStore
 from tests.v3.row_horizon_fixture import seed_older_copies
@@ -281,6 +283,74 @@ async def test_action_requires_approval_and_rechecks_scope_revision(tmp_path):
     assert stale.status_code == 422
     assert "scope changed" in stale.json()["detail"]
     assert (await store.get(BrowserAction, action["id"])).status.value == "approved"
+
+
+async def test_an_action_that_never_reported_is_settled_as_unknown(
+    tmp_path, monkeypatch
+):
+    store = NebulaStore(tmp_path / "nebula.db")
+    client = TestClient(
+        create_app(
+            store,
+            artifact_store=ArtifactStore(tmp_path / "artifacts"),
+            auth_token="test-token",
+        )
+    )
+    project, _ = await _project(client, store)
+    _, session = await _synced_session(client, project)
+
+    async def post(path: str, **body):
+        response = await client.post(f"/api/v1/{path}", headers=_auth(), json=body)
+        assert response.status_code in {200, 201}, response.text
+        return response.json()
+
+    async def shown():
+        response = await client.get(
+            f"/api/v1/engagements/{project.id}/browser-workspace", headers=_auth()
+        )
+        return response.json()["actions"][0]
+
+    action = await post(
+        f"browser-sessions/{session['id']}/actions",
+        tab_id="tab-1",
+        kind="click",
+        page_url="https://app.example.test/account",
+        locator={"css": "button"},
+        proposal="Click it",
+        proposed_by="agent",
+    )
+    action = await post(
+        f"browser-actions/{action['id']}/decision",
+        decision="approve",
+        operator_id="operator-1",
+        expected_revision=action["revision"],
+    )
+    executing = await post(
+        f"browser-actions/{action['id']}/start",
+        device_id="desktop-1",
+        expected_revision=action["revision"],
+    )
+    assert (await shown())["status"] == "executing"
+
+    later = utc_now() + timedelta(minutes=11)
+    monkeypatch.setattr("nebula.v3.browser_security.utc_now", lambda: later)
+    lost = await shown()
+    assert lost["status"] == "failed"
+    assert lost["error"] == "Result unknown; the action may have taken effect."
+    assert (await shown())["revision"] == lost["revision"]
+
+    # The desktop gives up as well, then its page answers after all.
+    unknown = {"result_unknown": True}
+    result = f"browser-actions/{action['id']}/result"
+    held = {"device_id": "desktop-1", "expected_revision": executing["revision"]}
+    assert (await post(result, state="failed", result=unknown, **held)) == lost
+    late = await post(result, state="complete", result={"ok": True}, **held)
+    assert (late["status"], late["error"]) == ("complete", None)
+    again = await client.post(
+        f"/api/v1/{result}", headers=_auth(), json={"state": "failed", **held}
+    )
+    assert again.status_code == 422
+    assert (await shown())["result"] == {"ok": True}
 
 
 async def test_project_never_policy_auto_approves_native_browser_actions(tmp_path):

@@ -22,6 +22,11 @@ owns the selected tool and session; unsaved request drafts remain local.
   identity, request budgets, approvals, and stop/revoke controls.
 - Failures explain the observed result and the next valid action. Uncertain
   effects require inspection before retry.
+- An approved action's result is saved in the project it began in, even after
+  the operator opens another one. When no result can arrive (its tab closed, the
+  app reloaded, or ten minutes passed) the action fails with "Result unknown;
+  the action may have taken effect." A real result that still arrives replaces
+  that outcome.
 - Evidence and independently authored findings remain available. Recording a
   finding does not establish that its claimed impact has been verified.
 - Retired assessment and Intruder links return to browser tools with a short

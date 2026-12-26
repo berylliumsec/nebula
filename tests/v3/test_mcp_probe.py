@@ -815,6 +815,47 @@ async def test_probe_still_refuses_malformed_or_oversized_tools_pages(
     assert detail in report.detail
 
 
+async def test_a_failed_probe_keeps_the_tools_of_an_unchanged_server(
+    tmp_path, monkeypatch
+):
+    pages = [(_named("a"), None)]
+    service, _requests, _recorded = _paged_probe(tmp_path, monkeypatch, pages)
+    report = await _probe_paged(service)
+    assert report.compatible, report.detail
+    store, server_id = service.store, report.profile_id
+    before = (await store.get(McpServerProfile, server_id)).capabilities
+
+    async def down(*_args, **_kwargs):
+        raise mcp.McpProbeError("connection refused")
+
+    monkeypatch.setattr(service, "_connect", down)
+    report = await service.probe(server_id)
+    assert not report.compatible
+    failed = await store.get(McpServerProfile, server_id)
+    assert failed.capabilities.tools == before.tools
+    assert failed.capabilities.checked_at == before.checked_at
+    assert failed.capabilities.failed_at is not None
+    assert failed.capabilities.detail == "connection refused"
+    failed = await store.update(
+        McpServerProfile,
+        server_id,
+        {"enabled": True},
+        expected_revision=failed.revision,
+    )
+    # The next message with this server is still accepted.
+    assert await mcp.resolve_mcp_profiles(store, [server_id]) == (failed,)
+
+    await store.update(
+        McpServerProfile,
+        server_id,
+        {"url": "https://other.invalid/api"},
+        expected_revision=failed.revision,
+    )
+    await service.probe(server_id)
+    moved = await store.get(McpServerProfile, server_id)
+    assert moved.capabilities.tools == []
+
+
 async def test_a_server_request_with_the_same_id_is_not_the_answer():
     def handler(request: httpx.Request) -> httpx.Response:
         ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}

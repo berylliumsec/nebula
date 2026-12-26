@@ -20,7 +20,6 @@ import {
   type BrowserSelectionRequestEvent,
   type BrowserTrafficEvent,
   type BrowserWebSocketFrameEvent,
-  type BrowserActionEvent,
 } from "../api/workbenchBrowser";
 import type { EngagementScopePolicy, EvidenceSummary, EvidenceUploadRequest, HarnessProfile } from "../api/types";
 import type { ApiClient } from "../api/client";
@@ -33,6 +32,7 @@ import { aiRuntimeLabel, aiRuntimeOptions } from "./aiRuntimes";
 import { BrowserResearchSuite, type BrowserResearchToolView, type RepeaterDraftStore } from "./BrowserResearchSuite";
 import { SecurityBrowserWorkspacePanel } from "./SecurityBrowserWorkspacePanel";
 import { waitForBrowserInterceptListener } from "./browserInterceptReadiness";
+import { browserActionRunning, closeBrowserTab, executeBrowserAction, subscribeBrowserActions } from "./browserActionExecutions";
 
 type ResearchView = "target" | "traffic" | "intercepts" | "repeater" | "analyze" | "actions" | "identities" | "session";
 const RESEARCH_VIEWS = new Set<ResearchView>(["target", "traffic", "intercepts", "repeater", "analyze", "actions", "identities", "session"]);
@@ -316,7 +316,6 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
   const captureRef = useRef<{ requestId: string; tabId: string; purpose: "assistant" | "evidence" | "selection" } | undefined>(undefined);
   const hydratedProjectRef = useRef<string | undefined>(undefined);
   const websocketExchangeRef = useRef(new Map<string, Promise<SecurityBrowserExchange>>());
-  const actionExecutionRef = useRef(new Map<string, import("../api/types").SecurityBrowserAction>());
   const addressDraftRef = useRef(new Map<string, string>());
   const scopeRef = useRef(scope);
   tabsRef.current = tabs;
@@ -595,7 +594,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
   const closeTab = useCallback(async (id: string) => {
     const tab = tabsRef.current.find((item) => item.id === id);
     if (tab?.created) {
-      try { await workbenchBrowser.close(id, projectId); }
+      try { await closeBrowserTab(id, projectId); }
       catch (caught) { void logCaughtDiagnostic("interface.workbench_browser.close_failed", "An embedded browser tab could not close.", caught, "workbench_browser"); }
     }
     if (captureRef.current?.tabId === id) {
@@ -1117,25 +1116,17 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
           setResearchError(`${errorMessage(caught)} The frame was not added to the durable timeline.`);
         });
       }),
-      listen<BrowserActionEvent>("nebula-browser-action", ({ payload }) => {
-        const executing = actionExecutionRef.current.get(payload.actionId);
-        if (!executing) return;
-        actionExecutionRef.current.delete(payload.actionId);
-        void listenerContextRef.current.api.finishSecurityBrowserAction(executing, {
-          state: payload.state,
-          result: payload.result,
-          error: payload.detail,
-        }).then((updated) => setWorkspace((current) => current ? {
-          ...current,
-          actions: current.actions.map((action) => action.id === updated.id ? updated : action),
-        } : current)).catch((caught) => {
-          void logCaughtDiagnostic("interface.security_browser.action_receipt_failed", "A browser action receipt could not be persisted.", caught, "workbench_browser");
-          setResearchError(`${errorMessage(caught)} The native action result requires recovery before another action runs.`);
-        });
-      }),
     ]).then((unlisteners) => { if (disposed) unlisteners.forEach((stop) => stop()); else stops.push(...unlisteners); });
     return () => { disposed = true; stops.forEach((stop) => stop()); };
   }, [desktop, projectId]);
+
+  useEffect(() => subscribeBrowserActions(projectId, (update) => {
+    if ("error" in update) { setResearchError(update.error); return; }
+    setWorkspace((current) => current ? {
+      ...current,
+      actions: current.actions.map((action) => action.id === update.action.id ? update.action : action),
+    } : current);
+  }), [projectId]);
 
   useEffect(() => {
     if (typeof api.getSecurityBrowserAutomation !== "function") return;
@@ -1220,7 +1211,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
   }, [activeTab?.created, activeTab?.id, bounds, browserPanelWidth, browserVisible, capabilities?.projectStorage, desktop, error, notice, projectId, researchOpen, researchPanelWidth, sidebarCollapsed]);
 
   useEffect(() => () => {
-    for (const tab of tabsRef.current) if (tab.created) void workbenchBrowser.close(tab.id, projectId).catch((caught) => {
+    for (const tab of tabsRef.current) if (tab.created) void closeBrowserTab(tab.id, projectId).catch((caught) => {
       void logCaughtDiagnostic("interface.workbench_browser.cleanup_failed", "An embedded browser tab could not be cleaned up.", caught, "workbench_browser");
     });
   }, [projectId]);
@@ -1430,7 +1421,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
   const selectResearchSession = async (nextSession: SecurityBrowserSession) => {
     if (nextSession.id === activeSession?.id) return;
     for (const tab of tabsRef.current) {
-      if (tab.created) await workbenchBrowser.close(tab.id, projectId).catch((caught) => {
+      if (tab.created) await closeBrowserTab(tab.id, projectId).catch((caught) => {
         void logCaughtDiagnostic("interface.security_browser.identity_tab_close_failed", "A browser tab could not close before the identity switch.", caught, "workbench_browser");
       });
     }
@@ -1658,7 +1649,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
       });
       saved = true;
       for (const tab of tabsRef.current) {
-        if (tab.created) await workbenchBrowser.close(tab.id, projectId);
+        if (tab.created) await closeBrowserTab(tab.id, projectId);
       }
       if (!proxyEnabled && typeof workbenchBrowser.stopProxy === "function") {
         await workbenchBrowser.stopProxy(projectId, activeSession.id);
@@ -1738,36 +1729,13 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
       setResearchError("The approved action's exact live tab and page are not open. Restore that tab or propose the action again.");
       return;
     }
-    // Claimed before Core answers: a second click must not start it again and drop the first run's result.
-    if (actionExecutionRef.current.has(action.id)) return;
-    actionExecutionRef.current.set(action.id, action);
+    if (browserActionRunning(projectId)) return;
     setStartingActionId(action.id);
     setResearchError(undefined);
-    let executing: import("../api/types").SecurityBrowserAction | undefined;
     try {
-      executing = await api.startSecurityBrowserAction(action);
-      actionExecutionRef.current.set(action.id, executing);
-      setWorkspace((current) => current ? {
-        ...current,
-        actions: current.actions.map((item) => item.id === executing!.id ? executing! : item),
-      } : current);
-      await workbenchBrowser.executeAction(tab.id, projectId, {
-        actionId: executing.id,
-        kind: executing.kind,
-        locator: executing.locator,
-        arguments: executing.arguments,
-        pageUrl: executing.pageUrl,
-      });
+      await executeBrowserAction(api, projectId, action);
     } catch (caught) {
-      actionExecutionRef.current.delete(action.id);
-      if (executing) {
-        try {
-          const failed = await api.finishSecurityBrowserAction(executing, { state: "failed", error: errorMessage(caught) });
-          setWorkspace((current) => current ? { ...current, actions: current.actions.map((item) => item.id === failed.id ? failed : item) } : current);
-        } catch (receiptError) {
-          void logCaughtDiagnostic("interface.security_browser.action_start_recovery_failed", "A failed browser action could not be reconciled.", receiptError, "workbench_browser");
-        }
-      }
+      void logCaughtDiagnostic("interface.security_browser.action_execute_failed", "An approved browser action could not run.", caught, "workbench_browser");
       setResearchError(errorMessage(caught));
     } finally {
       setStartingActionId(undefined);
@@ -1889,7 +1857,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
       </li>)}</ol> : <div className="browser-research-empty"><Network size={20} /><strong>No captured traffic</strong><span>Traffic appears here when the native interception proxy is available and capture is enabled.</span></div>}
       {replayExchange && <form className="browser-replay-editor" onSubmit={proposeReplay}><header><strong>Edit request · no request sent yet</strong><button type="button" aria-label="Close request editor" onClick={() => setReplayExchange(undefined)}><X size={14} /></button></header><label>Method<input value={replayMethod} maxLength={16} onChange={(event) => setReplayMethod(event.target.value.toUpperCase())} /></label><label>URL<input value={replayUrl} maxLength={16384} onChange={(event) => setReplayUrl(event.target.value)} /></label><label>Headers JSON<textarea value={replayHeaders} rows={5} onChange={(event) => setReplayHeaders(event.target.value)} /></label><label>Body<textarea value={replayBody} rows={5} maxLength={65536} onChange={(event) => setReplayBody(event.target.value)} /></label><p>Cookies remain inside the selected identity and are attached by the system webview. Reusable secret headers are never copied into this editor.</p><button className="button primary" type="submit" disabled={replayBusy || !replayUrl.trim()}>{replayBusy ? <LoaderCircle className="spin" size={14} /> : <Sparkles size={14} />} Create approval proposal</button></form>}
     </div> : researchView === "actions" ? <div className="browser-action-list">
-      {(workspace?.actions.filter((action) => action.sessionId === activeSession?.id).length ?? 0) > 0 ? workspace?.actions.filter((action) => action.sessionId === activeSession?.id).map((action) => <article key={action.id}><header><span className={`browser-action-status ${action.status}`}>{action.status.replace("_", " ")}</span><strong>{action.kind}</strong><code>{action.actionSha256.slice(0, 12)}</code></header><p>{action.proposal}</p><small>{action.pageUrl} · scope r{action.scopePolicyRevision}</small>{action.status === "proposed" && <div><button className="button secondary" type="button" onClick={() => { setResearchError(undefined); void api.decideSecurityBrowserAction(action, "reject", operatorId).then(refreshWorkspace).catch((caught) => { void logCaughtDiagnostic("interface.security_browser.action_reject_failed", "The browser action could not be rejected.", caught, "workbench_browser"); setResearchError(errorMessage(caught)); }); }}>Reject</button><button className="button primary" type="button" onClick={() => { setResearchError(undefined); void api.decideSecurityBrowserAction(action, "approve", operatorId).then(refreshWorkspace).catch((caught) => { void logCaughtDiagnostic("interface.security_browser.action_approve_failed", "The browser action could not be approved.", caught, "workbench_browser"); setResearchError(errorMessage(caught)); }); }}>Approve action</button></div>}{action.status === "approved" && <div><button className="button primary" type="button" disabled={!desktop || actionExecutionRef.current.size > 0} aria-busy={startingActionId === action.id} onClick={() => void executeApprovedAction(action)}>{startingActionId === action.id ? "Starting…" : "Execute once"}</button></div>}</article>) : <div className="browser-research-empty"><Sparkles size={20} /><strong>No browser action proposals</strong><span>AI suggestions are inert until they appear here and you approve them.</span></div>}
+      {(workspace?.actions.filter((action) => action.sessionId === activeSession?.id).length ?? 0) > 0 ? workspace?.actions.filter((action) => action.sessionId === activeSession?.id).map((action) => <article key={action.id}><header><span className={`browser-action-status ${action.status}`}>{action.status.replace("_", " ")}</span><strong>{action.kind}</strong><code>{action.actionSha256.slice(0, 12)}</code></header><p>{action.proposal}</p><small>{action.pageUrl} · scope r{action.scopePolicyRevision}</small>{action.status === "failed" && action.error && <small>{action.error}</small>}{action.status === "proposed" && <div><button className="button secondary" type="button" onClick={() => { setResearchError(undefined); void api.decideSecurityBrowserAction(action, "reject", operatorId).then(refreshWorkspace).catch((caught) => { void logCaughtDiagnostic("interface.security_browser.action_reject_failed", "The browser action could not be rejected.", caught, "workbench_browser"); setResearchError(errorMessage(caught)); }); }}>Reject</button><button className="button primary" type="button" onClick={() => { setResearchError(undefined); void api.decideSecurityBrowserAction(action, "approve", operatorId).then(refreshWorkspace).catch((caught) => { void logCaughtDiagnostic("interface.security_browser.action_approve_failed", "The browser action could not be approved.", caught, "workbench_browser"); setResearchError(errorMessage(caught)); }); }}>Approve action</button></div>}{action.status === "approved" && <div><button className="button primary" type="button" disabled={!desktop || browserActionRunning(projectId)} aria-busy={startingActionId === action.id} onClick={() => void executeApprovedAction(action)}>{startingActionId === action.id ? "Starting…" : "Execute once"}</button></div>}</article>) : <div className="browser-research-empty"><Sparkles size={20} /><strong>No browser action proposals</strong><span>AI suggestions are inert until they appear here and you approve them.</span></div>}
     </div> : researchView === "identities" ? <div className="browser-identity-workbench">
       <label>Active identity<select value={activeIdentity?.id ?? ""} disabled={identityBusy} onChange={(event) => void selectIdentity(event.target.value)}>{workspace?.identities.filter((identity) => !identity.revokedAt).map((identity) => <option key={identity.id} value={identity.id}>{identity.name}{identity.isDefault ? " · default" : ""}</option>)}</select></label>
       <p>Each identity has a separate cookie jar, cache, and site storage partition. Switching identities closes the visible native tabs before restoring that identity's durable session.</p>
