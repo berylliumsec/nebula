@@ -682,16 +682,11 @@ async def test_http_sse_answer_survives_crlf_and_unicode_line_separators(newline
         await client.close()
 
 
-@pytest.mark.parametrize(
-    ("cursors", "names", "detail"),
-    [
-        (["b", "c", ""], ["t0", "t1", "t2"], None),
-        (["b", "b"], [], "repeated nextCursor"),
-    ],
-)
-async def test_probe_reads_every_tools_page(
-    tmp_path, monkeypatch, cursors, names, detail
-):
+def _paged_probe(tmp_path, monkeypatch, pages):
+    """A probe service whose server answers tools/list from ``pages`` in order.
+
+    Each page is ``(tools, nextCursor)``; the last one repeats if asked again.
+    """
     asked = []
 
     class Paged(mcp._McpClient):
@@ -700,34 +695,124 @@ async def test_probe_reads_every_tools_page(
                 return None
             result = {"capabilities": {}}
             if message["method"] == "tools/list":
-                index = len(asked)
+                tools, cursor = pages[min(len(asked), len(pages) - 1)]
                 asked.append(message["params"].get("cursor"))
-                result = {"tools": [{"name": f"t{index}"}]}
-                result["nextCursor"] = cursors[index]
+                result = {"tools": tools, "nextCursor": cursor}
             return {"id": message["id"], "result": result}
 
-    store = NebulaStore(tmp_path / "mcp.db")
-    profile = await store.create(
+    service = McpProbeService(
+        NebulaStore(tmp_path / "mcp.db"),
+        credential_store=CredentialStore(),
+        workspace_resolver=lambda _: tmp_path,
+    )
+
+    async def connect(*_args, **_kwargs):
+        return Paged()
+
+    recorded = []
+    monkeypatch.setattr(service, "_connect", connect)
+    monkeypatch.setattr(
+        mcp,
+        "record_diagnostic",
+        lambda *args, **fields: recorded.append((args[2], fields["metadata"])),
+        raising=False,
+    )
+    return service, asked, recorded
+
+
+async def _probe_paged(service):
+    profile = await service.store.create(
         McpServerProfile(
             name="paged",
             transport=McpTransport.STREAMABLE_HTTP,
             url="https://mcp.invalid/api",
         )
     )
-    service = McpProbeService(
-        store, credential_store=CredentialStore(), workspace_resolver=lambda _: tmp_path
+    return await service.probe(profile.id)
+
+
+def _named(*names):
+    return [{"name": name} for name in names]
+
+
+@pytest.mark.parametrize(
+    ("pages", "asked", "names", "stopped"),
+    [
+        (
+            [(_named("a"), "b"), (_named("b"), "c"), (_named("c"), "")],
+            [None, "b", "c"],
+            ["a", "b", "c"],
+            None,
+        ),
+        # A repeated cursor used to fail the whole probe, which left a server
+        # that ignores ``cursor`` with no tools although its first page was
+        # good. Following it would loop, so paging stops and keeps what it has.
+        (
+            [(_named("a"), "same"), (_named("b"), "same")],
+            [None, "same"],
+            ["a", "b"],
+            "repeated_cursor",
+        ),
+        # A page may be empty and still name the next one.
+        (
+            [(_named("a"), "b"), ([], "c"), (_named("c"), None)],
+            [None, "b", "c"],
+            ["a", "c"],
+            None,
+        ),
+        # The same page under a fresh cursor each time.
+        (
+            [(_named("a", "b"), "1"), (_named("a", "b"), "2")],
+            [None, "1"],
+            ["a", "b"],
+            "no_new_tools",
+        ),
+    ],
+)
+async def test_probe_reads_every_tools_page_and_stops_when_they_repeat(
+    tmp_path, monkeypatch, pages, asked, names, stopped
+):
+    service, requests, recorded = _paged_probe(tmp_path, monkeypatch, pages)
+    report = await _probe_paged(service)
+
+    assert report.compatible, report.detail
+    assert [tool.name for tool in report.capabilities.tools] == names
+    assert requests == asked
+    assert recorded == (
+        [
+            (
+                "harnesses.mcp.tools_paging_stopped",
+                {"reason": stopped, "tool_count": len(names)},
+            )
+        ]
+        if stopped
+        else []
     )
 
-    async def connect(*_args, **_kwargs):
-        return Paged()
 
-    monkeypatch.setattr(service, "_connect", connect)
-    report = await service.probe(profile.id)
+@pytest.mark.parametrize(
+    ("pages", "detail"),
+    [
+        ([(_named("a"), "b"), (None, None)], "invalid page"),
+        ([(_named("a"), "b"), ([{}], None)], "invalid tool"),
+        ([(_named("a"), 7)], "nextCursor"),
+        (
+            [
+                (_named(*(f"a{index}" for index in range(1_500))), "b"),
+                (_named(*(f"b{index}" for index in range(501))), None),
+            ],
+            "more than 2000 tools",
+        ),
+    ],
+)
+async def test_probe_still_refuses_malformed_or_oversized_tools_pages(
+    tmp_path, monkeypatch, pages, detail
+):
+    service, _requests, _recorded = _paged_probe(tmp_path, monkeypatch, pages)
+    report = await _probe_paged(service)
 
-    assert asked == [None, *cursors[:-1]]
-    assert [tool.name for tool in report.capabilities.tools] == names
-    assert report.compatible is (detail is None)
-    assert detail is None or detail in report.detail
+    assert not report.compatible
+    assert detail in report.detail
 
 
 async def test_a_server_request_with_the_same_id_is_not_the_answer():
