@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 import os
 import socket
+import subprocess
+from functools import partial
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
@@ -22,6 +24,7 @@ from nebula.v3.automation_runtime import (
     AutomationRuntimeManager,
     AutomationRuntimeUnavailable,
     ContainerRuntimeSession,
+    HostRuntimeSession,
     ManagedHostRuntimeSession,
     RunCommandRequest,
 )
@@ -39,6 +42,8 @@ from nebula.v3.host_memory_client import (
 )
 from nebula.v3.host_memory_runner import (
     CGROUP_MOUNT,
+    LOGIN_COMMAND,
+    STAGE_SCRIPT,
     Runner,
     RunnerError,
     group_name,
@@ -58,6 +63,8 @@ from nebula.v3.memory_policy import (
 from nebula.v3.memory_recovery import MemoryReconciler
 from nebula.v3.memory_runtime import MemoryComputeController, PersistentMemoryJob
 from nebula.v3.storage import NebulaStore
+from nebula.v3.tool_failures import tool_failure
+from nebula.v3.tools import ToolSpec
 
 pytestmark = pytest.mark.anyio
 
@@ -1125,7 +1132,10 @@ async def test_a_host_command_that_cannot_start_gives_back_its_slot(
     store, controller, _runner = host_queue
     await _limit(controller, 1)
     manager = _host_manager(store, controller, tmp_path)
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(
+        AutomationRuntimeUnavailable,
+        match="The command was not run: cannot enter .*/no-such-folder",
+    ):
         await manager.run_command(
             engagement_id="project",
             owner_kind="chat",
@@ -1135,6 +1145,7 @@ async def test_a_host_command_that_cannot_start_gives_back_its_slot(
     assert [job.state for job in await controller.service.list_jobs()] == ["finished"]
     (failed,) = await store.list_entities(CommandExecution)
     assert failed.status == "failed"
+    assert failed.error.startswith("The command was not run: cannot enter /")
     # The only slot is free again for another chat.
     other = await _host_session(manager, "chat-b")
     await asyncio.wait_for(
@@ -1257,3 +1268,154 @@ async def test_a_command_without_an_output_folder_never_starts(
     }
     assert {job.state for job in await controller.service.list_jobs()} == {"finished"}
     await manager.shutdown()
+
+
+# -- a command whose folder cannot be entered --------------------------------
+
+
+def _stage_two(directory: str, *argv: str) -> subprocess.CompletedProcess:
+    """The runner's unprivileged stage as shipped, past its gate."""
+
+    script = STAGE_SCRIPT.split("-- /bin/sh -c '", 1)[1].split("' nebula-stage", 1)[0]
+    gate, release = os.pipe()
+    os.write(release, b"run\n")
+    os.close(release)
+    try:
+        return subprocess.run(
+            [
+                *("/bin/bash", "-c", f'exec 3<&{gate}; exec /bin/sh -c "$0" "$@"'),
+                *(script, "nebula-stage", directory, "PATH=/usr/bin:/bin", *argv),
+            ],
+            cwd="/",
+            pass_fds=(gate,),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    finally:
+        os.close(gate)
+
+
+@pytest.fixture(params=["missing", "file", "closed"])
+def no_folder(request, tmp_path):
+    folder = tmp_path / "it's a % folder"
+    if request.param == "file":
+        folder.write_text("")
+    elif request.param == "closed":
+        if os.getuid() == 0:
+            pytest.skip("root enters every folder")
+        folder.mkdir(mode=0)
+    yield folder
+    if folder.is_dir():
+        folder.chmod(0o700)
+
+
+def test_the_runner_runs_nothing_when_the_folder_cannot_be_entered(no_folder):
+    done = _stage_two(str(no_folder), "/bin/bash", "-c", "echo ran in $PWD")
+    assert (done.returncode, done.stdout) == (126, "")
+    assert done.stderr == f"The command was not run: cannot enter {no_folder}\n"
+
+
+def test_the_runner_starts_a_command_in_its_folder(tmp_path):
+    done = _stage_two(str(tmp_path), "/bin/bash", "-c", "echo $PWD; exit 3")
+    assert (done.returncode, done.stdout) == (3, f"{tmp_path}\n")
+    assert done.stderr == ""
+
+
+class OldHostRunner(FakeHostRunner):
+    """Starts each command in "/", as a runner before this fix did."""
+
+    async def spawn(self, _job_id, argv, _cwd, environment):
+        process = await asyncio.create_subprocess_exec(
+            *argv,
+            cwd="/",
+            env=environment,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+        async def signal(_name):  # The group is empty: the command has ended.
+            return None
+
+        process.signal = signal
+        process.close = partial(asyncio.sleep, 0)
+        return process
+
+
+async def _managed_session(controller, runner, workspace):
+    session = ManagedHostRuntimeSession(
+        workspace, runner=runner, memory_compute=controller, project_id="project"
+    )
+    await session.admit("p", execution_id="p", labels={})
+    return session
+
+
+async def test_an_older_runner_runs_nothing_outside_the_folder(
+    host_queue, tmp_path, monkeypatch, no_folder
+):
+    # Core's check passes, as it does for a folder open only to a group.
+    _store, controller, _runner = host_queue
+    session = await _managed_session(controller, OldHostRunner(), tmp_path)
+    monkeypatch.setattr(session, "_prepare", lambda *_: (no_folder, {}))
+    code, output = await _run(session, "echo ran in $PWD")
+    assert code == 126
+    assert output == f"The command was not run: cannot enter {no_folder}\n"
+    await session.close()
+
+
+async def test_a_host_command_keeps_its_folder_and_its_own_text(host_queue, tmp_path):
+    _store, controller, _runner = host_queue
+    session = await _managed_session(controller, OldHostRunner(), tmp_path)
+    code, output = await _run(session, 'echo "$PWD|$0|$#|${OLDPWD-none}"; exit 4')
+    assert (code, output) == (4, f"{tmp_path}|/bin/bash|0|none\n")
+    await session.close()
+
+
+@pytest.mark.parametrize("managed", [True, False])
+async def test_core_refuses_a_folder_it_cannot_enter_itself(
+    host_queue, tmp_path, no_folder, managed
+):
+    _store, controller, runner = host_queue
+    session = (
+        await _managed_session(controller, runner, tmp_path)
+        if managed
+        else HostRuntimeSession(tmp_path)
+    )
+    with pytest.raises(AutomationRuntimeUnavailable) as refused:
+        await session.run("p", "echo ran", no_folder.name)
+    message = f"The command was not run: cannot enter {no_folder}"
+    assert str(refused.value) == message
+    spec = ToolSpec(
+        name="run_command",
+        description="Run",
+        input_schema={"type": "object", "properties": {"cwd": {"type": "string"}}},
+        output_schema={"type": "object"},
+        risk_class="high_impact_action",
+    )
+    seen = tool_failure(spec, {"cwd": "x"}, refused.value, phase="execution")
+    # What the model reads.
+    assert seen["problem"] == message and seen["side_effects"] == "none"
+    await session.close()
+
+
+@pytest.mark.parametrize("home", ["ok", "gone", None])
+def test_a_login_without_a_usable_home_starts_in_the_root_folder(tmp_path, home):
+    # The SSH client mode of both runners, as sshd does.
+    from nebula.v3 import mac_memory_watchdog
+
+    (tmp_path / "ok").mkdir()
+    assert mac_memory_watchdog.LOGIN_COMMAND == LOGIN_COMMAND
+    done = subprocess.run(
+        ["/bin/sh", "-c", LOGIN_COMMAND, "sh", "echo $PWD ${OLDPWD-none}; exit 5"],
+        cwd="/",
+        env={
+            "PATH": "/usr/bin:/bin",
+            **({"HOME": str(tmp_path / home)} if home else {}),
+        },
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    where = tmp_path / "ok" if home == "ok" else "/"
+    assert (done.returncode, done.stdout, done.stderr) == (5, f"{where} none\n", "")

@@ -102,7 +102,10 @@ IFS= read -r gate <&3
 [ "$gate" = run ] || exit 125
 directory=$1; shift
 exec 3<&- 4>&-
-cd -- "$directory"
+cd -- "$directory" 2>/dev/null || {
+  printf "The command was not run: cannot enter %s\n" "$directory" >&2
+  exit 126
+}
 exec /usr/bin/env -i "$@"
 ' nebula-stage "$@"
 """
@@ -890,6 +893,13 @@ def _relay(source: int, target: int) -> None:
         os.close(source)
 
 
+# Like sshd: a login whose home directory cannot be entered starts in "/". A
+# command for a named folder enters it itself and stops when it cannot.
+LOGIN_COMMAND = (
+    'cd -- "${HOME:-/}" 2>/dev/null || :; unset OLDPWD; exec /bin/sh -c "$1"'
+)
+
+
 def _client_spawn(path: Path, request: dict[str, Any]) -> int:
     command = request.get("command")
     if not isinstance(command, str) or not command or "\0" in command:
@@ -903,8 +913,8 @@ def _client_spawn(path: Path, request: dict[str, Any]) -> int:
         "op": "spawn",
         "job_id": request.get("job_id"),
         # The login environment and home directory a plain SSH command gets.
-        "argv": ["/bin/sh", "-c", command],
-        "cwd": environment.get("HOME") or "/",
+        "argv": ["/bin/sh", "-c", LOGIN_COMMAND, "sh", command],
+        "cwd": "/",
         "env": environment,
     }
     stdin = os.open(os.devnull, os.O_RDONLY)

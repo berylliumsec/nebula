@@ -103,7 +103,9 @@ A long image is sent as one scaled image, and the model is told so, when:
 
 A part counts one token for each 28-pixel square, at most 4,784; any other image
 counts 2,048. A 900 x 9,000 page is about 11,000 tokens in parts. Codex chats get
-the same parts. Claude Code and Grok chats take no attached images.
+the same parts. Claude Code and Grok chats take no attached images. Claude models
+before 4.7 scale each part to 1,568 pixels on its long side themselves, so small
+text in a long screenshot may still be hard to read there.
 
 ## Conversation compaction
 

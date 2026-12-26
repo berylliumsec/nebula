@@ -626,12 +626,15 @@ async def _own_work(value, kind, *, chat_archived=False):
         )
     elif kind == "export":
         record = EngagementExport(engagement_id="one", status="exporting")
-    elif kind in {"mission", "foreign_run"}:
+    elif kind.endswith(("mission", "foreign_run")):
         record = AgentRun(
             engagement_id="one",
             objective="Synthetic",
             status="queued",
-            metadata={"origin": "api"} if kind == "mission" else {},
+            metadata={"origin": "api"} if kind.endswith("mission") else {},
+            backend="harness" if kind == "harness_mission" else "native",
+            harness_profile_id="synthetic" if kind == "harness_mission" else None,
+            started_at=utc_now() if kind == "started_mission" else None,
         )
     else:
         items = {
@@ -1017,6 +1020,147 @@ async def test_a_held_follow_up_waits_for_its_release_and_is_then_sent(
     finally:
         await queue.shutdown()
         await service.shutdown()
+
+
+async def _release(value, hold):
+    async def no_turn(*_args):
+        raise AssertionError("nothing runs")
+
+    await ProjectHoldService(
+        value.store, stop_provider_turn=no_turn, stop_harness_turn=no_turn
+    ).release("one", hold.id, HoldRelease(reason="Synthetic"))
+
+
+@pytest.mark.parametrize("kind", ["mission", "harness_mission", "stopped_turn"])
+@pytest.mark.parametrize("chat_archived", [True, False])
+async def test_held_work_gets_its_worker_only_after_the_release(
+    admission, kind, chat_archived
+):
+    value = admission
+    hold = await value.store.create(
+        ProjectHold(engagement_id="one", status="held", reason="Synthetic")
+    )
+    await _own_work(value, kind, chat_archived=chat_archived)
+    assert await _reconciled_archived(value) == []
+    async with value.coordinator.database.session() as session:
+        assert await ProjectOwnWork().projects(session, 0) == (set(), set())
+    await _release(value, hold)
+    await value.automatic.reconcile()
+    assert await _owner(value, "one") == ("retry-worker-0", 1)
+
+
+@pytest.mark.parametrize("status", ["planning", "running"])
+async def test_a_mission_already_running_counts_under_a_hold(admission, status):
+    value = admission
+    await value.store.create(
+        ProjectHold(engagement_id="one", status="held", reason="Synthetic")
+    )
+    await _add(
+        value,
+        AgentRun(
+            engagement_id="one",
+            objective="Synthetic",
+            status=status,
+            metadata={"origin": "api"},
+        ),
+    )
+    assert await _reconciled_archived(value) == ["retry-worker-0"]
+
+
+@pytest.mark.parametrize(("backend", "starts"), [("native", False), ("harness", True)])
+async def test_a_chat_hold_reaches_the_missions_that_ask_for_it(
+    admission, backend, starts
+):
+    value = admission
+    chat = await _chat(value, "one")
+    other = await _chat(value, "one")
+    await value.store.create(
+        ProjectHold(
+            engagement_id="one", session_id=chat.id, status="held", reason="Synthetic"
+        )
+    )
+
+    def mission(session_id):
+        return AgentRun(
+            engagement_id="one",
+            objective="Synthetic",
+            status="queued",
+            backend=backend,
+            harness_profile_id="synthetic" if backend == "harness" else None,
+            metadata={"origin": "api", "supervisor_chat_session_id": session_id},
+        )
+
+    await _add(value, mission(chat.id))
+    assert await _reconciled_archived(value) == (["retry-worker-0"] if starts else [])
+    if not starts:
+        await _add(value, mission(other.id))
+        await value.automatic.reconcile()
+        assert value.prepared == ["retry-worker-0"]
+
+
+async def test_a_held_response_of_a_subagent_waits_with_its_parent(admission):
+    value = admission
+    top = await _chat(value, "one")
+    child = await value.store.create(
+        ChatSession(
+            engagement_id="one",
+            title="Child",
+            parent_session_id=top.id,
+            provider_profile_id="synthetic-provider",
+            model="synthetic-model",
+            metadata={"subagent_id": "subagent"},
+        )
+    )
+    hold = await value.store.create(
+        ProjectHold(
+            engagement_id="one", session_id=top.id, status="held", reason="Synthetic"
+        )
+    )
+    turn = _turn(
+        child,
+        status="interrupted",
+        error="Core stopped before this response completed",
+        request_snapshot={"recovery": {"required": True, "cause": "core_restart"}},
+    )
+    subagent = ChatSubagent(
+        engagement_id="one",
+        parent_session_id=top.id,
+        parent_turn_id="synthetic-turn",
+        child_session_id=child.id,
+        child_turn_id=turn.id,
+        name="child",
+        task="Synthetic",
+    )
+    await _add(value, turn, subagent)
+    assert await _reconciled_archived(value) == []
+    await _release(value, hold)
+    await value.automatic.reconcile()
+    assert value.prepared == ["retry-worker-0"]
+
+
+@pytest.mark.parametrize(
+    ("kind", "stops"),
+    [("mission", True), ("started_mission", False), ("stopped_turn", True)],
+)
+async def test_held_work_keeps_a_worker_only_while_it_cannot_stop(
+    admission, kind, stops
+):
+    value = admission
+    asked = []
+
+    async def retire_idle(project_id):
+        asked.append(project_id)
+
+    value.automatic.supervisor.host.retire_idle_project = retire_idle
+    value.automatic._idle_retirement["retry"] = True
+    await _own_work(value, kind, chat_archived=True)
+    await _reconciled_archived(value)
+    assert (await _owner(value, "one"))[0] == "retry-worker-0" and asked == []
+    await value.store.create(
+        ProjectHold(engagement_id="one", status="held", reason="Synthetic")
+    )
+    await value.automatic.reconcile()
+    assert asked == (["one"] if stops else [])
 
 
 async def test_a_hold_does_not_reach_a_fork_of_its_chat(admission):
