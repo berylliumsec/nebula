@@ -46,6 +46,7 @@ from uuid import uuid4
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
+from .async_utils import cancel_and_join
 from .chat_goals import ChatGoalService, saved_goal_dispatch
 from .diagnostics import create_diagnostic_task, record_caught_exception
 from .domain import (
@@ -85,6 +86,8 @@ MAX_CHAT_HOLDS = 200
 # Turns one pass stops at the same time. Each stop mostly waits for its own
 # turn to unwind, so a few run together without loading the store.
 STOP_CONCURRENCY = 8
+# How long shutdown lets a cancelled start or stop unwind before it cancels again.
+UNWIND_SECONDS = 10.0
 
 
 class HoldPlace(BaseModel):
@@ -142,6 +145,32 @@ class ProjectHoldService:
         self._passes: dict[str, asyncio.Task[Any]] = {}
         # Background starts of goals a release resumed.
         self._dispatches: set[asyncio.Task[Any]] = set()
+        self._closed = False
+
+    def startup(self) -> None:
+        self._closed = False
+
+    async def shutdown(self) -> None:
+        """End the background goal starts and passes before their services stop.
+
+        Neither loses work: a resume saves its turn on the goal, which the
+        idle-goal passes start after the restart, and a hold's next pass stops
+        what this one left. Only the record of the turns the ended pass had
+        already stopped (``interrupted_turns``) can be missing.
+        """
+
+        self._closed = True
+        tasks = [
+            task
+            for task in (*self._dispatches, *self._passes.values())
+            if not task.done()
+        ]
+        # A database driver can lose one cancellation. Cancelling again too soon
+        # would cut short the cleanup of a start or stop that did receive it.
+        await asyncio.gather(
+            *(cancel_and_join(task, interval=UNWIND_SECONDS) for task in tasks),
+            return_exceptions=True,
+        )
 
     def _lock(self, project_id: str) -> asyncio.Lock:
         return self._locks.setdefault(project_id, asyncio.Lock())
@@ -295,7 +324,7 @@ class ProjectHoldService:
         holds the request, the project's lock or its command lane.
         """
 
-        if not starts or self.dispatch_goal is None:
+        if not starts or self.dispatch_goal is None or self._closed:
             return
         task = create_diagnostic_task(
             self._dispatch_all(starts),
@@ -308,8 +337,11 @@ class ProjectHoldService:
         task.add_done_callback(self._dispatches.discard)
 
     async def _dispatch_all(self, starts: list[tuple[str, str]]) -> None:
+        # ``return_exceptions`` makes a cancelled gather wait for every start to
+        # unwind; without it the first one to end would leave the rest running.
         await asyncio.gather(
-            *(self._dispatch_one(session_id, text) for session_id, text in starts)
+            *(self._dispatch_one(session_id, text) for session_id, text in starts),
+            return_exceptions=True,
         )
 
     async def _dispatch_one(self, session_id: str, instruction: str) -> None:
@@ -329,7 +361,7 @@ class ProjectHoldService:
             )
 
     async def settle_dispatches(self) -> None:
-        """Wait for the background goal starts begun so far (tests, shutdown)."""
+        """Wait for the background goal starts begun so far (tests)."""
 
         while self._dispatches:
             await asyncio.gather(*list(self._dispatches), return_exceptions=True)
@@ -584,7 +616,16 @@ class ProjectHoldService:
                         await self._resume_queue_after(turn, False)
                     return turn.id, f"stop failed: {type(exc).__name__}"
 
-        return dict(await asyncio.gather(*(stop_one(turn) for turn in turns)))
+        # Joined as in ``_dispatch_all``: a cancelled pass leaves no stop running.
+        outcomes = await asyncio.gather(
+            *(stop_one(turn) for turn in turns), return_exceptions=True
+        )
+        stopped: dict[str, str] = {}
+        for outcome in outcomes:
+            if isinstance(outcome, BaseException):
+                raise outcome
+            stopped[outcome[0]] = outcome[1]
+        return stopped
 
     async def _hold_interrupts(self, turn: ChatTurn, stopping: set[str]) -> bool:
         """Whether this pass, not the operator, is what ends ``turn``.
@@ -853,6 +894,8 @@ class ProjectHoldService:
         holds = await self.store.find_entities(
             ProjectHold, {"status": ["holding", "held"]}
         )
+        if self._closed:  # Core began stopping while the holds were read.
+            return
         for project_id in sorted({hold.engagement_id for hold in holds}):
             previous = self._passes.get(project_id)
             if previous is not None and not previous.done():

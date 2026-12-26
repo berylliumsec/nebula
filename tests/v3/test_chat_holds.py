@@ -15,6 +15,7 @@ from datetime import timedelta
 
 import pytest
 
+from nebula.v3 import project_holds
 from nebula.v3.chat import ChatService, ProjectHeld
 from nebula.v3.domain import (
     ChatGoal,
@@ -23,6 +24,7 @@ from nebula.v3.domain import (
     ChatSession,
     ChatTurn,
     ChatTurnStatus,
+    Engagement,
     ProjectHold,
     utc_now,
 )
@@ -32,8 +34,9 @@ from nebula.v3.project_holds import (
     ChatHoldRelease,
     HoldPlace,
     HoldRelease,
+    ProjectHoldService,
 )
-from nebula.v3.chat_goals import GoalWrite
+from nebula.v3.chat_goals import ChatGoalService, GoalWrite, saved_goal_dispatch
 from tests.v3.test_chat import FakeProvider
 from tests.v3.test_project_holds import _goal, _setup
 
@@ -278,6 +281,202 @@ async def test_release_returns_before_resumed_goals_finish_starting(tmp_path):
     await asyncio.wait_for(service.view("project"), 5)
     gate.set()
     await service.settle_dispatches()
+
+
+async def test_core_shutdown_ends_the_goal_starts_of_a_release(tmp_path):
+    """A start still being prepared must not outlive the runtimes and database.
+
+    It could begin a turn after they stopped, and its open connection kept the
+    process from exiting. The resumed goal keeps its saved turn for the restart.
+    """
+
+    from tests.v3.async_test_support import AsyncTestClient as TestClient
+    from tests.v3.test_control_assistant_work import _app
+
+    store, app, _ = _app(tmp_path)
+    service = app.state.project_holds
+    chats = ["first", "second"]
+    started: list[str] = []
+    ended: list[str] = []
+
+    async def slow_dispatch(session_id: str, _instruction: str) -> None:
+        started.append(session_id)
+        try:
+            await asyncio.Event().wait()
+        finally:
+            # The database is still open while each start unwinds, and one
+            # that takes longer than the others is waited for too.
+            for _ in range(20 if session_id == "second" else 1):
+                await store.get(Engagement, "project")
+            ended.append(session_id)
+
+    service.dispatch_goal = slow_dispatch
+    async with TestClient(app):
+        await store.create(Engagement(id="project", name="Research"))
+        for session_id in chats:
+            await _goal(store, session_id)
+        batch_id, _holds = await service.place_chats(
+            "project", ChatHoldPlace(session_ids=chats)
+        )
+        await service.release_chats("project", ChatHoldRelease(batch_id=batch_id))
+        async with asyncio.timeout(5):
+            while len(started) < len(chats):
+                await asyncio.sleep(0)
+
+    assert sorted(ended) == chats
+    assert not [
+        task
+        for task in asyncio.all_tasks()
+        if task.get_name() == "project-hold-dispatch"
+    ]
+    for session_id in chats:
+        goal = await ChatGoalService(store).get(session_id)
+        assert goal.status == ChatGoalStatus.RUNNING
+        assert saved_goal_dispatch(goal) is not None
+
+
+async def test_shutdown_stops_a_goal_start_that_lost_its_cancellation(
+    tmp_path, monkeypatch
+):
+    """A database driver can swallow one cancellation; shutdown must still end."""
+
+    store, _goals, service, _recorder = await _setup(tmp_path)
+    await _goal(store)
+    started = asyncio.Event()
+
+    async def dispatch(_session_id: str, _instruction: str) -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await asyncio.Event().wait()
+
+    service.dispatch_goal = dispatch
+    batch_id, _holds = await service.place_chats(
+        "project", ChatHoldPlace(session_ids=["session"])
+    )
+    await service.release_chats("project", ChatHoldRelease(batch_id=batch_id))
+    await asyncio.wait_for(started.wait(), 5)
+
+    monkeypatch.setattr(project_holds, "UNWIND_SECONDS", 0.05)
+    stopping = asyncio.create_task(service.shutdown())
+    _done, pending = await asyncio.wait({stopping}, timeout=5)
+    for task in pending:  # let a failing run end
+        task.cancel()
+    assert not pending
+
+
+@pytest.mark.parametrize("stopped_in", ["prepare_async", "start_provider_turn"])
+async def test_a_restart_starts_the_provider_turn_a_release_did_not(
+    tmp_path, monkeypatch, stopped_in
+):
+    """Core stopped before the resumed goal's turn was saved, or just after."""
+
+    from tests.v3.test_restart_recovery_lifecycle import _conversation, _running_goal
+
+    store, project, profile, session = await _conversation(tmp_path, "released-goal")
+    goal = await _running_goal(store, project, session)
+
+    def core() -> ChatService:
+        return ChatService(
+            store, provider_factory=lambda _: FakeProvider(profile.id, local=True)
+        )
+
+    chat = core()
+    inside = asyncio.Event()
+
+    async def stopped(*_args, **_kwargs):
+        inside.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(chat, stopped_in, stopped)
+    service = ProjectHoldService(
+        store,
+        stop_provider_turn=chat.stop_provider_turn,
+        stop_harness_turn=chat.stop_provider_turn,
+        dispatch_goal=chat.dispatch_running_goal,
+    )
+    hold = await service.place(project.id, HoldPlace(reason="Core deployment"))
+    await service.release(project.id, hold.id, HoldRelease())
+    await asyncio.wait_for(inside.wait(), 10)
+    await service.shutdown()
+    await chat.shutdown()
+    saved = await store.list_session_entities(ChatTurn, session.id)
+    assert len(saved) == (stopped_in == "start_provider_turn")
+
+    restarted = core()
+    await restarted.startup()
+    await restarted.resume_turns_stopped_by_core()
+    if not saved:
+        assert await restarted.reconcile_idle_running_goals() == []
+        assert await restarted.reconcile_idle_running_goals() == [goal.id]
+    async with asyncio.timeout(10):
+        while True:
+            turns = await store.list_session_entities(ChatTurn, session.id)
+            if turns and turns[0].status == ChatTurnStatus.COMPLETE:
+                break
+            await asyncio.sleep(0.01)
+    assert (await store.get(ChatGoal, goal.id)).status == ChatGoalStatus.RUNNING
+    if saved:
+        assert turns[0].id == saved[0].id
+    await restarted.shutdown()
+
+
+@pytest.mark.parametrize("stopped_in", ["prepare_chat", "start_chat_turn"])
+async def test_a_restart_starts_the_harness_turn_a_release_did_not(
+    tmp_path, monkeypatch, stopped_in
+):
+    """The turn the hold stopped must not make the restart pause the goal."""
+
+    from tests.v3.test_harness_goal_auto_retry import _scenario, _settled
+
+    gate = asyncio.Event()
+    store, runtime, goals, session_id, prompts = await _scenario(
+        tmp_path, [], gate=gate
+    )
+    service = ProjectHoldService(
+        store,
+        stop_provider_turn=runtime.cancel_turn,
+        stop_harness_turn=lambda turn_id, reason: runtime.cancel_turn(
+            turn_id, reason=reason
+        ),
+        dispatch_goal=runtime.dispatch_running_goal,
+    )
+    await runtime.dispatch_running_goal(session_id, "Begin work")
+    async with asyncio.timeout(10):
+        while not prompts:
+            await asyncio.sleep(0.01)
+    hold = await service.place("eng-a", HoldPlace(reason="Deploy", grace_seconds=0))
+    await service.tick("eng-a")
+    await _settled(runtime)
+    [held] = await store.list_session_entities(ChatTurn, session_id)
+    assert held.status == ChatTurnStatus.CANCELLED
+
+    inside = asyncio.Event()
+
+    async def stopped(*_args, **_kwargs):
+        inside.set()
+        await asyncio.Event().wait()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime, stopped_in, stopped)
+        await service.release("eng-a", hold.id, HoldRelease())
+        await asyncio.wait_for(inside.wait(), 10)
+        await service.shutdown()
+        await runtime.shutdown()
+
+    gate.set()
+    runtime._closed = False  # the next Core on the same records
+    await runtime.startup()
+    goal = await goals.get(session_id)
+    assert await runtime.reconcile_idle_running_goals() == []
+    assert await runtime.reconcile_idle_running_goals() == [goal.id]
+    assert (await goals.get(session_id)).status == ChatGoalStatus.RUNNING
+    if stopped_in == "prepare_chat":
+        await _settled(runtime)
+        assert saved_goal_dispatch(goal)[1] in prompts[1]
+    await runtime.shutdown()
+
 
 async def test_goal_moves_to_the_hold_that_still_covers_it(tmp_path):
     store, goals, service, _recorder = await _setup(tmp_path)

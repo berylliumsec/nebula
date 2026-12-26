@@ -124,8 +124,8 @@ async def test_delegated_owner_hold_serializes_real_batch_without_deadlock(
     original_locks = batch.service._locks
     postgres = batch.database.engine.dialect.name == "postgresql"
 
-    async def check(session, current, *, lock):
-        await original_check(session, current, lock=lock)
+    async def check(session, current, *, lock, **options):
+        await original_check(session, current, lock=lock, **options)
         if _operation.get() == "delegate" and lock and not entered.is_set():
             if postgres:
                 backend["delegate"] = await session.scalar(
