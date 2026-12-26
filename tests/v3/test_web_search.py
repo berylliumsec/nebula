@@ -145,6 +145,34 @@ def test_guard_names_the_in_scope_token_a_query_would_disclose(query, expected):
     assert scope_disclosure_conflict(query, scope) == expected
 
 
+@pytest.mark.parametrize(
+    "scope",
+    [_scope(allow_all_targets=True), _scope(allowed_cidrs=["::/0"])],
+    ids=["all targets", "all of IPv6"],
+)
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("css ::before pseudo element", None),
+        ("css a::after content", None),
+        ("rust collect ::<T> turbofish", None),
+        ("c++ std::deque and ::decltype", None),
+        ("what does :: mean", None),
+        ("service on [::1]:8080", "::1"),
+        ("host 2001:db8::5 down", "2001:db8::5"),
+        ("ping fe80::1%eth0", "fe80::1"),
+        ("2001:db8::15:http banner", "2001:db8::15"),
+        ("dump 2001:db8::15_x", "2001:db8::15"),
+        ("route 2001:db8::/32", "2001:db8::"),
+        ("is it 2001:db8::5?", "2001:db8::5"),
+        ("address 2001:db8::5: unreachable", "2001:db8::5"),
+        ("ends with 2001:db8::5.", "2001:db8::5"),
+    ],
+)
+def test_guard_tells_code_with_double_colons_from_an_address(scope, query, expected):
+    assert scope_disclosure_conflict(query, scope) == expected
+
+
 def test_guard_steps_aside_once_the_project_opts_into_disclosure():
     scope = _scope(allowed_domains=["acme-client.com"], web_search_discloses_scope=True)
     assert scope_disclosure_conflict("acme-client.com portal", scope) is None
