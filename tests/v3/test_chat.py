@@ -30,6 +30,7 @@ from nebula.v3.chat import (
     ChatRuntimeSwitchPreflightRequest,
     ChatService,
 )
+from nebula.v3.context import calibrated_request_estimate, estimate_model_request
 from nebula.v3.domain import (
     Approval,
     ChatDecision,
@@ -1101,6 +1102,70 @@ async def test_provider_chat_recovers_from_reasoning_only_stop_with_more_room(
             }
         ],
     }
+
+
+async def test_final_answer_recovery_fits_a_small_window_the_provider_counts_higher(
+    tmp_path, monkeypatch
+):
+    class ThinkingProvider(FakeProvider):
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            if request.metadata.get("operation") == "conversation_naming":
+                return await super().complete(request)
+            self.requests.append(request)
+            thinking = (
+                "and now?" in str(request.messages[-1].content)
+                and "final_answer_recovery" not in request.metadata
+            )
+            # The provider counts 15% more input than Core estimates.
+            counted = int(estimate_model_request(request) * 1.15)
+            return ModelResponse(
+                provider_id=self.config.id,
+                model="model-a",
+                text="" if thinking else "Visible answer.",
+                reasoning="Still planning." if thinking else "",
+                usage=ModelUsage(
+                    input_tokens=counted, output_tokens=5, total_tokens=counted + 5
+                ),
+                finish_reason="stop",
+            )
+
+    store = NebulaStore(tmp_path / "chat-recovery-small-window.db")
+    engagement = await store.create(Engagement(id="eng-small", name="Recovery"))
+    payload = _profile(local=True).model_dump(mode="python")
+    payload["metadata"]["options"] = {"context_window": 16_384}
+    profile = await store.create(ProviderProfile.model_validate(payload))
+    provider = ThinkingProvider(profile.id, local=True)
+    monkeypatch.setattr(chat_module, "provider_from_profile", lambda _: provider)
+    service = ChatService(store)
+
+    async def ask(content, session_id=None):
+        prepared = await service.prepare(
+            ChatCompletionRequest(
+                provider_id=profile.id,
+                engagement_id=engagement.id,
+                session_id=session_id,
+                messages=[{"role": "user", "content": content}],
+                include_knowledge=False,
+                stream=True,
+            )
+        )
+        return prepared, await service.complete(prepared)
+
+    _, first = await ask("word " * 720)
+    prepared, response = await ask("and now?", first.session_id)
+
+    assert prepared.estimate_calibration == pytest.approx(1.15, abs=0.01)
+    assert response.message.content == "Visible answer."
+    retry = next(
+        item for item in provider.requests if "final_answer_recovery" in item.metadata
+    )
+    # More room than the first attempt's 8,192, beside the input as counted.
+    assert 8_192 < retry.max_output_tokens
+    assert (
+        retry.max_output_tokens
+        + calibrated_request_estimate(retry, prepared.estimate_calibration, hard=True)
+        <= 16_384
+    )
 
 
 async def test_provider_chat_exhausted_final_answer_recovery_is_a_provider_failure(
