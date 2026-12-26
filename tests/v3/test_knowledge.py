@@ -1166,6 +1166,43 @@ def test_docx_tabs_and_line_breaks_stay_apart():
     assert document.sections[0].text == "10.0.0.5\t8080\nnext"
 
 
+def test_docx_table_rows_stay_together_and_text_boxes_appear_once():
+    def paragraph(text):
+        return f"<w:p><w:r><w:t>{text}</w:t></w:r></w:p>"
+
+    def row(*cells):
+        return "<w:tr>" + "".join(f"<w:tc>{c}</w:tc>" for c in cells) + "</w:tr>"
+
+    box = f"<w:txbxContent>{paragraph('Boxed note')}</w:txbxContent>"
+    body = (
+        paragraph("Targets")
+        + "<w:tbl>"
+        + row(paragraph("Allowed"), paragraph("Excluded"))
+        + row(paragraph("a.example.test") + paragraph("b.example.test"), "<w:p/>")
+        + row("<w:p/>", paragraph("pay.example.test"))
+        + "</w:tbl>"
+        + "<w:p><w:r><mc:AlternateContent>"
+        + f"<mc:Choice>{box}</mc:Choice><mc:Fallback>{box}</mc:Fallback>"
+        + "</mc:AlternateContent></w:r></w:p>"
+    )
+    archive_buffer = io.BytesIO()
+    with zipfile.ZipFile(archive_buffer, "w") as archive:
+        archive.writestr(
+            "word/document.xml",
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml'
+            '/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-'
+            f'compatibility/2006"><w:body>{body}</w:body></w:document>',
+        )
+    document = extract_document(archive_buffer.getvalue(), filename="scope.docx")
+    assert document.sections[0].text == (
+        "Targets\n\n"
+        "Allowed\tExcluded\n"
+        "a.example.test b.example.test\t\n"
+        "\tpay.example.test\n\n"
+        "\nBoxed note\n"
+    )
+
+
 def test_xlsx_with_a_chart_sheet_keeps_its_cells():
     main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
     office = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"

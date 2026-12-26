@@ -4,9 +4,9 @@ import type { ApiClient } from "../api/client";
 import { ProjectRuntimeRecovery } from "../api/projectRuntime";
 import { ProjectRuntimeNotice } from "./ProjectRuntimeNotice";
 
-function notice() {
+function notice(path?: string) {
   const projectRuntime = new ProjectRuntimeRecovery(vi.fn().mockResolvedValue({ answered: false }));
-  render(<ProjectRuntimeNotice api={{ projectRuntime } as unknown as ApiClient} />);
+  render(<ProjectRuntimeNotice api={{ projectRuntime } as unknown as ApiClient} path={path} />);
   return projectRuntime;
 }
 
@@ -31,6 +31,15 @@ describe("ProjectRuntimeNotice", () => {
       void recovery.waitForRuntime().catch(() => undefined);
     });
     expect(screen.getByRole("status")).toHaveTextContent("This project is idle");
+  });
+
+  it("says nothing on the Library, which waits for no project", () => {
+    const recovery = notice("/library/item-1");
+    act(() => {
+      recovery.unavailable("engagements/project-a/automation-policy", undefined, "idle");
+      void recovery.waitForRuntime().catch(() => undefined);
+    });
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
 
   it("explains a write waiting for a starting project and clears when Core answers it", () => {

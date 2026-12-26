@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { DialogProvider } from "../components/DialogSystem";
+import { ApiError } from "../api/client";
 import { FindingsPage } from "./FindingsPage";
 
 const { workspace } = vi.hoisted(() => ({
@@ -23,7 +24,7 @@ vi.mock("../state/WorkspaceContext", () => ({ useWorkspace: () => workspace }));
 vi.mock("../state/WorkbenchDraftContext", () => ({ useWorkbenchDrafts: () => ({ clearFindingDraft: vi.fn(), findingDraft: undefined, requestNebulaDraft: vi.fn() }) }));
 vi.mock("../components/ResourceRelationsPanel", () => ({ ResourceRelationsPanel: () => null }));
 vi.mock("../state/ChromeContext", () => ({ useChrome: () => ({ toolbarHost: null, trailingToolbarHost: null }) }));
-vi.mock("../diagnostics", () => ({ logCaughtDiagnostic: vi.fn(), DiagnosticErrorNotice: ({ error }: { error: string }) => <div role="alert">{error}</div> }));
+vi.mock("../diagnostics", () => ({ logCaughtDiagnostic: vi.fn(), rememberDiagnosticErrorPresentation: vi.fn(), DiagnosticErrorNotice: ({ error }: { error: string }) => <div role="alert">{error}</div> }));
 
 describe("candidate finding dialog", () => {
   beforeEach(() => vi.clearAllMocks());
@@ -89,5 +90,16 @@ describe("adding a finding to a report", () => {
     expect(select()).toHaveValue("");
     expect(select()).toHaveTextContent("Choose a report");
     expect(screen.getByRole("button", {name: "Add"})).toBeDisabled();
+  });
+
+  it("reads the findings again when another window saved this one first", async () => {
+    workspace.updateFinding.mockRejectedValueOnce(new ApiError("revision conflict on findings f1: expected 1, found 2", 409));
+    workspace.retryResource.mockResolvedValue(undefined);
+    const {user} = await open("r1");
+    await user.type(screen.getByRole("textbox", {name: "Severity rationale"}), "Reachable");
+    await user.click(screen.getByRole("button", {name: "Save finding"}));
+    expect(await screen.findByRole("alert")).toHaveTextContent("revision conflict");
+    expect(workspace.retryResource).toHaveBeenCalledWith("findings");
+    expect(screen.getByRole("textbox", {name: "Severity rationale"})).toHaveValue("Reachable");
   });
 });

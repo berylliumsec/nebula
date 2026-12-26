@@ -7,6 +7,7 @@ import { ModalSurface, useConfirmation } from "../DialogSystem";
 import { PageHeader, PageHeaderAction } from "../PageHeader";
 import { StandardEmptyState } from "../SurfacePrimitives";
 import { UnreadCollection, unreadState } from "../UnreadCollection";
+import { readWhenProjectReady } from "../../api/projectRuntime";
 import { useWorkspace } from "../../state/WorkspaceContext";
 import { DiagnosticErrorNotice, logCaughtDiagnostic } from "../../diagnostics";
 import { useLocation, useNavigate } from "react-router-dom";
@@ -116,6 +117,8 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
   const [pdfState, setPdfState] = useState<"idle" | "queued" | "rendering" | "downloading">("idle");
   // Which control asked for the render, so only that one shows progress.
   const [pdfPurpose, setPdfPurpose] = useState<"export" | "preview">("export");
+  // Shown beside Preview, Export and Delete: they sit far below the page's own notice.
+  const [actionProblem, setActionProblem] = useState<{ reportId: string; message: string }>();
   const [preview, setPreview] = useState<{ reportId: string; revision: number; title: string; pdf: Blob }>();
   // The export is app-owned, so leaving this page neither cancels it nor
   // loses its result; coming back shows it running or how it ended.
@@ -139,6 +142,7 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
   const closeCreate = () => {
     createDialogRef.current += 1;
     setCreating(false);
+    setError(undefined);
     // The pending request already carries this title; a new report needs its own.
     if (createSaving) setNewTitle("");
     setCreateSaving(false);
@@ -345,17 +349,22 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
     if (!await allowDiscard()) return;
     setError(undefined);
     createDialogRef.current += 1;
+    const dialog = createDialogRef.current;
     setCreating(true);
     setTemplates(undefined);
     if (!api || !engagement) return;
     try {
-      const listed = await api.listReportTemplates(engagement.id);
+      // An idle project's worker is still starting: "Loading templates…" until it answers.
+      const listed = await readWhenProjectReady(api.projectRuntime, () => api.listReportTemplates(engagement.id));
+      if (createDialogRef.current !== dialog) return;
       setTemplates(listed);
       setNewTemplateId((listed.find((template) => template.isDefault) ?? (listed.length === 1 ? listed[0] : undefined))?.id ?? "");
     } catch (caught) {
       void logCaughtDiagnostic("interface.reports_page.templates_failed", "Report templates could not be listed.", caught, "reports_page");
+      if (createDialogRef.current !== dialog) return;
       setTemplates([]);
       setNewTemplateId("");
+      setError("This project's report templates could not be read. Only the findings report is offered; close and open this dialog to read them again.");
     }
   };
 
@@ -363,7 +372,7 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
   // Export share it, so a preview is always the file Export downloads.
   const renderSavedPdf = async (purpose: "export" | "preview"): Promise<Blob | undefined> => {
     if (!api || !selected || dirty) return undefined;
-    setError(undefined);
+    setActionProblem(undefined);
     setPdfPurpose(purpose);
     setPdfState("queued");
     try {
@@ -379,11 +388,11 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
       }
       setPdfState("downloading");
       const pdf = await api.downloadReportPdf(render.id);
-      if (render.warnings.length) setError(render.warnings.join(" "));
+      if (render.warnings.length) setActionProblem({ reportId: selected.id, message: render.warnings.join(" ") });
       return pdf;
     } catch (pdfError) {
       void logCaughtDiagnostic("interface.reports_page.caught_failure_03", "A handled interface operation failed.", pdfError, "reports_page");
-      setError(pdfError instanceof Error ? pdfError.message : purpose === "preview" ? "Could not preview the PDF." : "Could not export the PDF.");
+      setActionProblem({ reportId: selected.id, message: pdfError instanceof Error ? pdfError.message : purpose === "preview" ? "Could not preview the PDF." : "Could not export the PDF." });
       return undefined;
     } finally {
       setPdfState("idle");
@@ -462,7 +471,7 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
     });
     if (!approved) return;
     setDeleting(true);
-    setError(undefined);
+    setActionProblem(undefined);
     try {
       await deleteReport(target.id, engagement.id, target.revision);
       if (!targetIsShown()) return;
@@ -470,7 +479,7 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
       navigate(routeFor(), {replace: true});
     } catch (caught) {
       void logCaughtDiagnostic("interface.reports_page.delete_failed", "A report deletion could not be confirmed.", caught, "reports_page");
-      if (targetIsShown()) setError(caught instanceof Error ? caught.message : "Core could not confirm the report deletion. Inspect Reports before retrying.");
+      setActionProblem({ reportId: target.id, message: caught instanceof Error ? caught.message : "Core could not confirm the report deletion. Inspect Reports before retrying." });
     } finally {
       setDeleting(false);
     }
@@ -507,7 +516,7 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
     }
   };
 
-  const exportActions = selected ? <div className="export-actions">{selected.status === "review" && <button className="button primary full" type="button" disabled={dirty || signing} title={dirty ? "Save the report before sign-off" : undefined} onClick={openSignoff}><BadgeCheck size={15} /> Sign off final report</button>}<div className="export-pdf-row"><button className="button secondary" type="button" disabled={dirty || !api || pdfState !== "idle"} title={dirty ? "Save the report before previewing" : `Preview saved revision ${selected.revision}`} onClick={() => void previewPdf()}>{pdfState !== "idle" && pdfPurpose === "preview" ? <LoaderCircle className="spin" size={15} /> : <Eye size={15} />} {pdfState !== "idle" && pdfPurpose === "preview" ? "Rendering…" : "Preview"}</button><button className={`button ${selected.status === "review" ? "secondary" : "primary"}`} type="button" disabled={dirty || !api || pdfState !== "idle"} title={dirty ? "Save the report before exporting" : undefined} onClick={() => void exportPdf()}>{pdfState !== "idle" && pdfPurpose === "export" ? <LoaderCircle className="spin" size={15} /> : <Download size={15} />} {pdfState === "idle" || pdfPurpose !== "export" ? "Export PDF" : pdfState === "downloading" ? "Downloading…" : "Rendering PDF…"}</button></div><BundleExportControls state={bundleExport} disabled={!api || !engagement} onExport={() => void exportBundle()} onCancel={() => api && engagement && void bundleAction(() => cancelBundleExport(api, engagement.id))} onDownload={() => api && engagement && void bundleAction(() => downloadBundleExport(api, engagement.id, engagement.name))} />{bundleExport?.status === "failed" && <DiagnosticErrorNotice error={bundleExport.error} fallback="Could not export the engagement bundle." compact />}<p className="provider-dialog-note">The .nebula.zip bundle is a portable sensitive export, not a backup. It includes unredacted evidence, retained selected-tool terminal results, and metadata-only terminal records; scratch workspace files, internal telemetry and model request snapshots are left out.</p>{!readOnly && <button className="button quiet full" type="button" disabled={!api || dirty || saving || deleting} title={dirty ? "Save or discard edits before deleting" : undefined} onClick={() => void remove()}>{deleting ? <LoaderCircle className="spin" size={15} /> : <Trash2 size={15} />} {deleting ? "Deleting…" : "Delete report"}</button>}</div> : null;
+  const exportActions = selected ? <div className="export-actions">{selected.status === "review" && <button className="button primary full" type="button" disabled={dirty || signing} title={dirty ? "Save the report before sign-off" : undefined} onClick={openSignoff}><BadgeCheck size={15} /> Sign off final report</button>}<div className="export-pdf-row"><button className="button secondary" type="button" disabled={dirty || !api || pdfState !== "idle"} title={dirty ? "Save the report before previewing" : `Preview saved revision ${selected.revision}`} onClick={() => void previewPdf()}>{pdfState !== "idle" && pdfPurpose === "preview" ? <LoaderCircle className="spin" size={15} /> : <Eye size={15} />} {pdfState !== "idle" && pdfPurpose === "preview" ? "Rendering…" : "Preview"}</button><button className={`button ${selected.status === "review" ? "secondary" : "primary"}`} type="button" disabled={dirty || !api || pdfState !== "idle"} title={dirty ? "Save the report before exporting" : undefined} onClick={() => void exportPdf()}>{pdfState !== "idle" && pdfPurpose === "export" ? <LoaderCircle className="spin" size={15} /> : <Download size={15} />} {pdfState === "idle" || pdfPurpose !== "export" ? "Export PDF" : pdfState === "downloading" ? "Downloading…" : "Rendering PDF…"}</button></div>{actionProblem?.reportId === selected.id && <DiagnosticErrorNotice error={actionProblem.message} fallback="The operation could not be completed." compact />}<BundleExportControls state={bundleExport} disabled={!api || !engagement} onExport={() => void exportBundle()} onCancel={() => api && engagement && void bundleAction(() => cancelBundleExport(api, engagement.id))} onDownload={() => api && engagement && void bundleAction(() => downloadBundleExport(api, engagement.id, engagement.name))} />{bundleExport?.status === "failed" && <DiagnosticErrorNotice error={bundleExport.error} fallback="Could not export the engagement bundle." compact />}<p className="provider-dialog-note">The .nebula.zip bundle is a portable sensitive export, not a backup. It includes unredacted evidence, retained selected-tool terminal results, and metadata-only terminal records; scratch workspace files, internal telemetry and model request snapshots are left out.</p>{!readOnly && <button className="button quiet full" type="button" disabled={!api || dirty || saving || deleting} title={dirty ? "Save or discard edits before deleting" : undefined} onClick={() => void remove()}>{deleting ? <LoaderCircle className="spin" size={15} /> : <Trash2 size={15} />} {deleting ? "Deleting…" : "Delete report"}</button>}</div> : null;
 
   return (
     <div className={embedded ? "reports-page reports-embedded" : "page reports-page"}>
@@ -566,7 +575,7 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
         </aside>
         </>}
       </div>}
-      {creating && <ModalSurface as="form" className="provider-dialog resource-dialog" labelledBy="report-dialog-title" onClose={closeCreate} onSubmit={(event) => void create(event)}><header><div><small>Persisted deliverable</small><h2 id="report-dialog-title">New report</h2></div><button className="icon-button subtle" type="button" aria-label="Close report dialog" onClick={closeCreate}><X size={17} /></button></header><label>Title<input required autoFocus value={newTitle} placeholder={`${engagement?.name ?? "Engagement"} assessment`} onChange={(event) => setNewTitle(event.target.value)} /></label><label>Format<select value={newTemplateId} disabled={!templates} onChange={(event) => setNewTemplateId(event.target.value)}>{!templates && <option value="">Loading templates…</option>}{templates && <option value="">Findings report (no template)</option>}{templates?.map((template) => <option key={template.id} value={template.id}>{template.spec.name}{template.isDefault ? " · default" : ""}</option>)}</select></label><p className="provider-dialog-note">{newTemplateId ? "The report copies this template's fields and sections. Link goals in the editor so Butler can draft from them." : "Validated and confirmed findings are included initially and can be changed in the editor. Import formats under Settings › Report templates."}</p>{error && <DiagnosticErrorNotice error={error} fallback="The operation could not be completed." compact />}<footer><button className="button secondary" type="button" onClick={closeCreate}>Cancel</button><button className="button primary" type="submit" disabled={createSaving || !newTitle.trim()}>{createSaving ? "Creating…" : "Create report"}</button></footer></ModalSurface>}
+      {creating && <ModalSurface as="form" className="provider-dialog resource-dialog" labelledBy="report-dialog-title" onClose={closeCreate} onSubmit={(event) => void create(event)}><header><div><small>Persisted deliverable</small><h2 id="report-dialog-title">New report</h2></div><button className="icon-button subtle" type="button" aria-label="Close report dialog" onClick={closeCreate}><X size={17} /></button></header><label>Title<input required autoFocus value={newTitle} placeholder={`${engagement?.name ?? "Engagement"} assessment`} onChange={(event) => setNewTitle(event.target.value)} /></label><label>Format<select value={newTemplateId} disabled={!templates} onChange={(event) => setNewTemplateId(event.target.value)}>{!templates && <option value="">Loading templates…</option>}{templates && <option value="">Findings report (no template)</option>}{templates?.map((template) => <option key={template.id} value={template.id}>{template.spec.name}{template.isDefault ? " · default" : ""}</option>)}</select></label><p className="provider-dialog-note">{newTemplateId ? "The report copies this template's fields and sections. Link goals in the editor so Butler can draft from them." : "Validated and confirmed findings are included initially and can be changed in the editor. Import formats under Settings › Report templates."}</p>{error && <DiagnosticErrorNotice error={error} fallback="The operation could not be completed." compact />}<footer><button className="button secondary" type="button" onClick={closeCreate}>Cancel</button><button className="button primary" type="submit" disabled={createSaving || !newTitle.trim() || Boolean(api && !templates)}>{createSaving ? "Creating…" : "Create report"}</button></footer></ModalSurface>}
       {signoffOpen && selected && <ModalSurface as="form" className="provider-dialog resource-dialog" labelledBy="report-signoff-title" onClose={() => setSignoffOpen(false)} onSubmit={(event) => void completeSignoff(event)}><header><div><small>Revision {selected.revision} · permanent attribution</small><h2 id="report-signoff-title">Sign off final report</h2></div><button className="icon-button subtle" type="button" aria-label="Close report sign-off" disabled={signing} onClick={() => setSignoffOpen(false)}><X size={17} /></button></header><p className="provider-dialog-note">Sign-off finalizes this saved revision and makes it read-only. Included findings must already be validated.</p>{!activeOperator && <label>Your display name<input required autoFocus maxLength={200} value={signoffName} placeholder="Name shown in report attribution" onChange={(event) => setSignoffName(event.target.value)} /></label>}{activeOperator && <label>Signing as<input value={activeOperator.displayName} readOnly aria-readonly="true" /></label>}<label>Attestation<textarea required rows={4} maxLength={2000} value={attestation} onChange={(event) => setAttestation(event.target.value)} /></label>{error && <DiagnosticErrorNotice error={error} fallback="The operation could not be completed." compact />}<footer><button className="button secondary" type="button" disabled={signing} onClick={() => setSignoffOpen(false)}>Cancel</button><button className="button primary" type="submit" disabled={signing || !attestation.trim() || (!activeOperator && !signoffName.trim())}>{signing ? <><LoaderCircle className="spin" size={15} /> Signing…</> : <><BadgeCheck size={15} /> Sign off report</>}</button></footer></ModalSurface>}
       {preview && <ReportPdfPreview pdf={preview.pdf} title={preview.title} revision={preview.revision} filename={`${safeFilename(preview.title)}.pdf`} onClose={() => setPreview(undefined)} />}
       {writingTarget && api && engagement && (writingTarget.kind === "summary" || writingObservation) && <AIWritingDialog

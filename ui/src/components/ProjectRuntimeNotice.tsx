@@ -7,9 +7,11 @@ import { useProjectRuntimeState } from "../hooks/useProjectRuntime";
  * An idle project's worker retires and is readmitted when the operator acts
  * again; nothing failed, so this is never an alert and never blocks navigation.
  */
-export function ProjectRuntimeNotice({ api }: { api?: ApiClient }) {
+export function ProjectRuntimeNotice({ api, path = "" }: { api?: ApiClient; path?: string }) {
   const state = useProjectRuntimeState(api);
   if (state === "available") return null;
+  // The Library and Storage pages show every project's records and wait for no project.
+  if (/^\/(?:library|storage)(?:\/|$)/.test(path)) return null;
   // Wanted, but a host gate (for example the memory budget) holds the start.
   if (state === "held") return <div className="workspace-state-banner project-runtime-notice" role="status">
     <CirclePause size={16} aria-hidden="true" />

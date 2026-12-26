@@ -2044,16 +2044,54 @@ def _extract_docx(data: bytes) -> tuple[ExtractedSection, ...]:
         f"{namespace}cr": "\n",
         f"{namespace}noBreakHyphen": "-",
     }
-    for paragraph in root.iter(f"{namespace}p"):
-        # Only a run's own children: ``w:tab`` also defines a paragraph's tab stops.
-        text = "".join(
-            node.text or "" if node.tag == f"{namespace}t" else breaks[node.tag]
-            for run in paragraph.iter(f"{namespace}r")
-            for node in run
-            if node.tag == f"{namespace}t" or node.tag in breaks
-        )
-        if text.strip():
-            paragraphs.append(text)
+    fallback = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
+
+    def paragraph_text(node: ElementTree.Element) -> str:
+        parts: list[str] = []
+        for child in node:
+            if child.tag == fallback:  # Repeats a text box for older readers.
+                continue
+            if node.tag == f"{namespace}r" and child.tag == f"{namespace}t":
+                parts.append(child.text or "")
+            # Only a run's own children: ``w:tab`` also defines a tab stop.
+            elif node.tag == f"{namespace}r" and child.tag in breaks:
+                parts.append(breaks[child.tag])
+            elif child.tag == f"{namespace}p":  # A text box inside a paragraph.
+                parts.append(f"\n{paragraph_text(child)}\n")
+            else:
+                parts.append(paragraph_text(child))
+        return "".join(parts)
+
+    def cells_of(node: ElementTree.Element) -> Iterator[ElementTree.Element]:
+        for child in node:
+            if child.tag == f"{namespace}tc":
+                yield child
+            else:  # Content controls may wrap a cell.
+                yield from cells_of(child)
+
+    def blocks(node: ElementTree.Element) -> Iterator[str]:
+        rows: list[str] = []
+        for child in node:
+            if child.tag == f"{namespace}tr":
+                # One line a row, like HTML tables: a cell alone says nothing.
+                cells = [
+                    " ".join(" ".join(blocks(cell)).split()) for cell in cells_of(child)
+                ]
+                if any(cells):
+                    rows.append("\t".join(cells))
+            elif child.tag == f"{namespace}p":
+                text = paragraph_text(child)
+                if text.strip():
+                    yield text
+            elif child.tag != fallback:
+                yield from blocks(child)
+        if rows:
+            yield "\n".join(rows)
+
+    try:
+        paragraphs.extend(blocks(root))
+    except RecursionError as exc:
+        raise InvalidDocumentError("DOCX document is nested too deeply") from exc
     return (ExtractedSection(text="\n\n".join(paragraphs)),)
 
 

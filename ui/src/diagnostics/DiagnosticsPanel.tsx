@@ -378,6 +378,8 @@ export function DiagnosticsPanel({ hidden = false }: { hidden?: boolean } = {}) 
   const [feature, setFeature] = useState("");
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<unknown>();
+  // Saving and exporting sit far below the page's notice: they answer in place.
+  const [advancedFailure, setAdvancedFailure] = useState<{ at: "levels" | "storage"; error: unknown }>();
   const refreshSequenceRef = useRef(0);
   const native = isNative();
   const targetReference = useMemo(
@@ -620,7 +622,7 @@ export function DiagnosticsPanel({ hidden = false }: { hidden?: boolean } = {}) 
   const save = async () => {
     if (!draft) return;
     setBusy(true);
-    setFailure(undefined);
+    setAdvancedFailure(undefined);
     try {
       const updated = native
         ? await updateNativeDiagnosticSettings(draft)
@@ -635,7 +637,7 @@ export function DiagnosticsPanel({ hidden = false }: { hidden?: boolean } = {}) 
     } catch (error) {
       // Another window saved first: take its settings and keep these changes.
       if (error instanceof ApiError && error.status === 409) await refresh();
-      setFailure(error);
+      setAdvancedFailure({ at: "levels", error });
       void logDiagnostic({
         level: "error",
         eventCode: "interface.diagnostics.settings_save_failed",
@@ -651,6 +653,7 @@ export function DiagnosticsPanel({ hidden = false }: { hidden?: boolean } = {}) 
   };
 
   const reveal = async () => {
+    setAdvancedFailure(undefined);
     try {
       await revealNativeLogs();
       void logDiagnostic({
@@ -661,7 +664,7 @@ export function DiagnosticsPanel({ hidden = false }: { hidden?: boolean } = {}) 
         stage: "open-folder",
       });
     } catch (error) {
-      setFailure(error);
+      setAdvancedFailure({ at: "storage", error });
       void logDiagnostic({
         level: "error",
         eventCode: "interface.diagnostics.folder_reveal_failed",
@@ -676,7 +679,7 @@ export function DiagnosticsPanel({ hidden = false }: { hidden?: boolean } = {}) 
 
   const exportBundle = async () => {
     if (!api) {
-      setFailure(new Error("Nebula Core must be connected to create a diagnostics support bundle."));
+      setAdvancedFailure({ at: "storage", error: new Error("Nebula Core must be connected to create a diagnostics support bundle.") });
       return;
     }
     const approved = await confirm({
@@ -685,6 +688,7 @@ export function DiagnosticsPanel({ hidden = false }: { hidden?: boolean } = {}) 
       confirmLabel: "Export diagnostics",
     });
     if (!approved) return;
+    setAdvancedFailure(undefined);
     setBusy(true);
     try {
       const blob = await api.exportDiagnostics();
@@ -703,7 +707,7 @@ export function DiagnosticsPanel({ hidden = false }: { hidden?: boolean } = {}) 
         stage: "export",
       });
     } catch (error) {
-      setFailure(error);
+      setAdvancedFailure({ at: "storage", error });
       void logDiagnostic({
         level: "error",
         eventCode: "interface.diagnostics.export_failed",
@@ -811,6 +815,7 @@ export function DiagnosticsPanel({ hidden = false }: { hidden?: boolean } = {}) 
                 return { ...current, feature_levels: featureLevels };
               })}><option value="inherit">Use global</option>{levels.map((level) => <option value={level.value} key={level.value}>{level.label}</option>)}</select></label>)}</div>
             </details>
+            {advancedFailure?.at === "levels" && <DiagnosticErrorNotice error={advancedFailure.error} fallback="Diagnostics could not complete the requested operation." compact />}
             <button className="button primary" type="button" disabled={!changed || busy} onClick={() => void save()}>Save logging levels</button>
           </article>
           <article className="panel diagnostics-health-card">
@@ -820,6 +825,7 @@ export function DiagnosticsPanel({ hidden = false }: { hidden?: boolean } = {}) 
               {native && <button className="button secondary" type="button" onClick={() => void reveal()}><FolderOpen size={15} /> Open logs folder</button>}
               <button className="button secondary" type="button" disabled={!api || busy} onClick={() => void exportBundle()}><Download size={15} /> Export diagnostics ZIP</button>
             </div>
+            {advancedFailure?.at === "storage" && <DiagnosticErrorNotice error={advancedFailure.error} fallback="Diagnostics could not complete the requested operation." compact />}
           </article>
         </div>
         <article className="panel diagnostics-files-card">

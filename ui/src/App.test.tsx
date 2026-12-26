@@ -1198,6 +1198,11 @@ describe("Nebula workspace", () => {
     const conversationPanel = await screen.findByLabelText("Conversations");
     expect(within(conversationPanel).getByText("First conversation")).toBeVisible();
     expect(within(conversationPanel).getByText("Second conversation")).toBeVisible();
+    const listMenu = screen.getByRole("button", { name: "More conversation actions" });
+    await user.click(listMenu);
+    fireEvent.keyDown(listMenu, { key: "Escape" });
+    expect(listMenu.closest("details")).not.toHaveAttribute("open");
+    expect(conversationPanel).toBeVisible();
     await user.click(screen.getByRole("button", { name: "More conversation actions" }));
     await user.click(screen.getByRole("menuitem", { name: "Delete all conversations" }));
     const dialog = screen.getByRole("dialog", { name: "Delete all conversations?" });

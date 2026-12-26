@@ -76,6 +76,8 @@
 @media (max-width: 760px) {
   .session-layout.chat .session-workspace.side-chat-open { grid-template-columns: minmax(0, 1fr) !important; grid-template-rows: minmax(0, 1fr); }
   .session-workspace.side-chat-open > :is(.conversation-toolbar, .chat-panel, .chat-studio, .chat-empty-state, .side-chat-divider) { display: none; }
+  /* The phone header sets its own display with a theme-qualified rule. */
+  :root[data-theme] .session-workspace.side-chat-open > .mobile-conversation-header.conversation-toolbar { display: none; }
   .session-workspace.side-chat-open > .side-chat-pane { grid-column: 1; grid-row: 1; border-left: 0; }
   .side-chat-back { display: grid; }
   .side-chat-close { display: grid; }

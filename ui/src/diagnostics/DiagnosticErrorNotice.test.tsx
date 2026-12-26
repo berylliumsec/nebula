@@ -1,5 +1,5 @@
 import { fireEvent, render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { DiagnosticErrorNotice } from "./DiagnosticErrorNotice";
 import { rememberDiagnosticErrorPresentation } from "./logger";
 
@@ -93,5 +93,37 @@ describe("DiagnosticErrorNotice", () => {
     const headline = alert.querySelector("strong");
     expect(headline?.textContent?.length).toBeLessThanOrEqual(180);
     expect(alert).not.toHaveTextContent("x".repeat(500));
+  });
+
+  it("comes into view inside a dialog, whose fixed footer hides what is below", () => {
+    const scroll = vi.fn();
+    const original = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = scroll;
+    try {
+      const { rerender } = render(<DiagnosticErrorNotice error="On the page" />);
+      expect(scroll).not.toHaveBeenCalled();
+      rerender(<div role="dialog"><DiagnosticErrorNotice error="Save refused" /></div>);
+      expect(scroll).toHaveBeenCalledTimes(1);
+      rerender(<div role="dialog"><DiagnosticErrorNotice error="Refused again" /></div>);
+      expect(scroll).toHaveBeenCalledTimes(2);
+    } finally {
+      HTMLElement.prototype.scrollIntoView = original;
+    }
+  });
+
+  it("says what a revision conflict means for the operator, with Core's words as the cause", () => {
+    render(<DiagnosticErrorNotice error="revision conflict on findings 36b0a715: expected 3, found 4 Reference: err_conflict_1" compact />);
+    expect(screen.getByRole("alert").querySelector("strong")).toHaveTextContent(/changed elsewhere .* nothing was saved/);
+    expect(screen.getByText("Cause:").closest("small")).toHaveTextContent("revision conflict on findings 36b0a715: expected 3, found 4");
+  });
+
+  it("keeps the title of every error and explains a conflict below it", () => {
+    const { rerender } = render(<DiagnosticErrorNotice error={new Error("Disk is full")} title="Could not save" fallback="Failed" />);
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not save");
+    expect(screen.getByRole("alert")).toHaveTextContent("Disk is full");
+    expect(screen.getByRole("alert")).not.toHaveTextContent("changed elsewhere");
+    rerender(<DiagnosticErrorNotice error={new Error("revision conflict for report 1")} title="Could not save" fallback="Failed" />);
+    expect(screen.getByRole("alert").querySelector("strong")).toHaveTextContent("Could not save");
+    expect(screen.getByRole("alert").querySelector("small")).toHaveTextContent("changed elsewhere");
   });
 });

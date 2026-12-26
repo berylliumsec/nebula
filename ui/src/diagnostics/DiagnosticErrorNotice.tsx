@@ -1,6 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ShieldAlert, X } from "lucide-react";
 import { diagnosticErrorPresentation } from "./logger";
+
+// Core names the record and both revisions; an operator needs to know what to do.
+const revisionConflict = /^revision conflict\b/i;
+const conflictMessage = "This was changed elsewhere after you opened it, so nothing was saved. Your edits are still here; open it again to see the saved version.";
 
 const referencePattern = /\s*Reference:\s*((?:err|req)_[A-Za-z0-9._:-]+?)\.?\s*$/i;
 
@@ -38,6 +42,12 @@ export function DiagnosticErrorNotice({
 }: DiagnosticErrorNoticeProps) {
   const [dismissed, setDismissed] = useState(false);
   useEffect(() => setDismissed(false), [error]);
+  // A dialog or inspector scrolls inside itself: its answer to a button in the fixed footer
+  // must not stay below the visible part.
+  const root = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    if (!dismissed && root.current?.closest("[role=dialog], [role=alertdialog], aside")) root.current.scrollIntoView?.({ block: "nearest" });
+  }, [error, dismissed]);
   const value = error && typeof error === "object" ? error as Record<string, unknown> : undefined;
   const rawMessage = error instanceof Error
     ? error.message
@@ -51,7 +61,9 @@ export function DiagnosticErrorNotice({
   const remembered = diagnosticErrorPresentation(reference);
   const retryable = typeof value?.retryable === "boolean" ? value.retryable : remembered?.retryable;
   const code = stringField(value, "code") ?? remembered?.code;
-  const operatorDetail = stringField(value, "operatorDetail", "operator_detail") ?? remembered?.operatorDetail;
+  const conflict = revisionConflict.test(rawMessage);
+  const operatorDetail = stringField(value, "operatorDetail", "operator_detail") ?? remembered?.operatorDetail
+    ?? (conflict ? rawMessage.replace(referencePattern, "") : undefined);
   const impact = stringField(value, "impact") ?? remembered?.impact;
   const reasonCode = stringField(value, "reasonCode", "reason_code") ?? remembered?.reasonCode;
   const recoveryAction = stringField(value, "recoveryAction", "recovery_action");
@@ -74,11 +86,11 @@ export function DiagnosticErrorNotice({
   }
 
   return (
-    <Root className={classes} role="alert" data-error-reference={reference} onClick={dismissFromNotice}>
+    <Root ref={(node: HTMLElement | null) => { root.current = node; }} className={classes} role="alert" data-error-reference={reference} onClick={dismissFromNotice}>
       <ShieldAlert size={16} />
       <span>
-        <strong>{title ?? boundedReason(rawMessage, fallback, headlineLimit)}</strong>
-        {title && <small>{boundedReason(rawMessage, fallback, detailLimit)}</small>}
+        <strong>{title ?? (conflict ? conflictMessage : boundedReason(rawMessage, fallback, headlineLimit))}</strong>
+        {title && <small>{conflict ? conflictMessage : boundedReason(rawMessage, fallback, detailLimit)}</small>}
         {operatorDetail && <small><b>Cause:</b> {boundedReason(operatorDetail, fallback, detailLimit)}</small>}
         {impact && <small><b>Impact:</b> {boundedReason(impact, "Impact was not classified.", detailLimit)}</small>}
         <small>

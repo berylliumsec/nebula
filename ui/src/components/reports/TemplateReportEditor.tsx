@@ -353,7 +353,7 @@ export function TemplateReportEditor({ report, readOnly, onDirtyChange, onOpenTh
         {!readOnly && <button className="button primary" type="button" disabled={!dirty || saving || !draft.title.trim() || strictBlocks.length > 0} onClick={() => void save()}><Save size={15} /> Save</button>}
       </header>
       {error && <DiagnosticErrorNotice error={error} fallback="The operation could not be completed." compact />}
-      {readOnly && <p className="provider-dialog-note" role="status">This final report is an immutable signed record. Create a new draft to make changes.</p>}
+      {readOnly && <p className={`provider-dialog-note ${styles.signed}`} role="status">This final report is an immutable signed record. Create a new draft to make changes.</p>}
       {!readOnly && dirty && report.proposedEdits.length > 0 && <p className="provider-dialog-note" role="status">Save your edits before accepting Butler's proposals.</p>}
 
       <div className={styles.goals} aria-label="Linked goals">

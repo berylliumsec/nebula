@@ -1988,7 +1988,7 @@ button.harness-status-summary:focus-visible { outline: 2px solid var(--focus); o
   border-radius: var(--radius-panel);
   background: color-mix(in srgb, var(--red) 7%, var(--surface-raised));
 }
-.diagnostic-error-notice { cursor: pointer; }
+.diagnostic-error-notice { cursor: pointer; scroll-margin-block: 72px; }
 .diagnostic-error-notice .diagnostic-error-dismiss { flex: 0 0 44px; display: grid; place-items: center; width: 44px; height: 44px; margin: -10px -12px -10px 0; padding: 0; border: 0; border-radius: 8px; color: var(--muted); background: transparent; cursor: pointer; }
 .diagnostic-error-notice .diagnostic-error-dismiss:hover { color: var(--text-strong); background: var(--surface-raised); }
 .diagnostic-error-notice .diagnostic-error-dismiss:focus-visible { outline: 2px solid var(--blue); outline-offset: -3px; }

@@ -2,6 +2,7 @@ import { IconAction } from "../components/IconAction";
 import { Pencil } from "lucide-react";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Bug, CheckCircle2, FilePlus2, Link2, LoaderCircle, MessageSquareQuote, Paperclip, Plus, Save, Search, ShieldAlert, X } from "lucide-react";
+import { ApiError } from "../api/client";
 import type { EvidenceSummary, FindingStatus, FindingSummary } from "../api/types";
 import { ModalSurface, useConfirmation } from "../components/DialogSystem";
 import { PageHeader, PageHeaderAction } from "../components/PageHeader";
@@ -339,6 +340,8 @@ export function FindingsPage() {
         });
       } catch (error) {
         void logCaughtDiagnostic("interface.findings_page.caught_failure_02", "A handled interface operation failed.", error, "findings_page");
+        // Another window saved it: opening the finding again must show that version.
+        if (error instanceof ApiError && error.status === 409) retryResource("findings").catch(() => { /* diagnostic-expected: the list reports its own failed read. */ });
         throw error;
       }
     });

@@ -138,7 +138,7 @@
 .card .accessRow { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .accessRow > span:first-child { display: grid; gap: 2px; }
 .accessRow small { color: var(--muted); font-size: var(--type-meta); }
-.accessRow select { width: auto; }
+.accessRow select { flex: none; width: auto; }
 
 .checks { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
 .checks li { display: grid; grid-template-columns: 14px 64px minmax(0, 1fr); gap: 8px; font-size: var(--type-secondary); }
