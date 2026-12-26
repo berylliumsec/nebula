@@ -10406,10 +10406,25 @@ class ClaudeAgentSdkAdapter(HarnessAdapter):
             for name, item in mcp_config.items()
             if item.get("required") is True
         }
-        if required_servers:
-            try:
+        try:
+            if required_servers:
                 await _wait_for_required_claude_mcp(client, required_servers)
-            except Exception as caught_error:
+            connection = ClaudeAgentSdkConnection(
+                client,
+                permission_handler=request.permission_handler,
+                sdk=sdk,
+                external_session_id=request.session.external_session_id,
+                workspace=request.workspace,
+                acknowledges_user_messages=True,
+            )
+            server_info = getattr(client, "get_server_info", None)
+            if callable(server_info):
+                # The answer connect() already received; no further request is sent.
+                connection.reported_models = claude_model_options(await server_info())
+        except BaseException as caught_error:
+            # A Stop or the startup limit arrives as a cancellation; no one else
+            # holds this client, so its CLI process would keep running.
+            if isinstance(caught_error, Exception):
                 record_caught_exception(
                     "harnesses",
                     "harnesses.harnesses.caught_failure_009",
@@ -10417,20 +10432,8 @@ class ClaudeAgentSdkAdapter(HarnessAdapter):
                     caught_error,
                     stage="harnesses",
                 )
-                await client.disconnect()
-                raise
-        connection = ClaudeAgentSdkConnection(
-            client,
-            permission_handler=request.permission_handler,
-            sdk=sdk,
-            external_session_id=request.session.external_session_id,
-            workspace=request.workspace,
-            acknowledges_user_messages=True,
-        )
-        server_info = getattr(client, "get_server_info", None)
-        if callable(server_info):
-            # The answer connect() already received; no further request is sent.
-            connection.reported_models = claude_model_options(await server_info())
+            await finish_cleanup(client.disconnect())
+            raise
         return connection
 
 

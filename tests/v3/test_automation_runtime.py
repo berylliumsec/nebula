@@ -9,6 +9,7 @@ import socket
 import shutil
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import NAMESPACE_URL, uuid5
 
 import pytest
@@ -72,6 +73,8 @@ from nebula.v3.domain import (
     RiskClass,
     utc_now,
 )
+from nebula.v3.credential_placeholders import scrub_bytes
+from nebula.v3.redaction import redact_text
 from nebula.v3.credentials import CredentialCreateRequest, CredentialStore
 from nebula.v3.diagnostics import DiagnosticManager
 from nebula.v3.mcp import mcp_tool_runtime_name
@@ -3470,3 +3473,67 @@ pytestmark = pytest.mark.anyio
 
 def test_an_empty_command_folder_means_the_workspace():
     assert RunCommandRequest(command="id", cwd="").cwd == "."
+
+
+@pytest.mark.parametrize("maximum", [16_384, 64])
+@pytest.mark.parametrize(
+    "secret",
+    [
+        "Hunter2 Correct-Horse",
+        "ghp_" + "A1b2C3d4" * 5,
+        "Bearer " + "A1b2C3d4" * 5,
+        "-----BEGIN PRIVATE KEY-----\n" + "QUJD" * 16 + "\n-----END PRIVATE KEY-----",
+    ],
+)
+async def test_output_parts_never_split_a_secret(tmp_path, secret, maximum):
+    saved = {"db": secret} if secret.startswith("Hunter2") else {}
+    path = tmp_path / "stdout"
+    for cut in range(1, len(secret), 7):
+        text = "x " * ((maximum - cut) // 2) + secret + " end " + "y" * 9_000
+        path.write_bytes(text.encode())
+        shown, offset = "", 0
+        while offset < len(text):
+            data, following = automation_runtime._read_increment(
+                path, offset, maximum, secrets=saved, ended=True
+            )
+            assert following > offset
+            offset = following
+            shown += redact_text(scrub_bytes(data, saved).decode())
+        assert secret[:12] not in shown and secret[-12:] not in shown
+        assert shown.endswith(" end " + "y" * 9_000)
+
+
+async def test_live_output_waits_only_for_a_saved_secret(tmp_path):
+    path = tmp_path / "stdout"
+    path.write_bytes(b"token mysql> ")
+    read = automation_runtime._read_increment
+    saved = {"db": "Hunter2-Horse"}
+    assert read(path, 0, 100, secrets=saved, ended=False)[0] == b"token mysql> "
+    path.write_bytes(b"value Hunter2")
+    data, offset = read(path, 0, 100, secrets=saved, ended=False)
+    assert (data, offset) == (b"value ", 6)
+    # Once the command has ended nothing more can complete it.
+    assert read(path, offset, 100, secrets=saved, ended=True)[0] == b"Hunter2"
+
+
+async def test_a_session_that_lost_its_network_is_replaced_for_network_commands(
+    tmp_path,
+):
+    manager, _store, _artifacts, engagement, sessions = await runtime(tmp_path)
+    owner = {"engagement_id": engagement.id, "owner_kind": "api", "owner_id": "o"}
+    first = await manager._get_or_create_session(**owner, needs_network=True)
+    helper = SimpleNamespace(returncode=None)
+    lost = ContainerRuntimeSession(
+        runner=None, container_name="x", lease=SimpleNamespace(process=helper)
+    )
+    assert lost.network_lost is False
+    helper.returncode = 1
+    assert lost.network_lost is True
+
+    first.backend.network_lost = True
+    # A local command keeps the container and what runs in it.
+    assert await manager._get_or_create_session(**owner) is first
+    second = await manager._get_or_create_session(**owner, needs_network=True)
+    assert second is not first
+    assert first.entity.status == "closed"
+    await manager.shutdown()

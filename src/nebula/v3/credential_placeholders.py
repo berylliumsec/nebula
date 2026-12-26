@@ -118,6 +118,19 @@ def scrub_bytes(value: bytes, secrets: Mapping[str, str]) -> bytes:
     return value
 
 
+def held_secret_bytes(value: bytes, secrets: Mapping[str, str]) -> int:
+    """How many bytes at the end of ``value`` could begin one of the secrets."""
+
+    held = 0
+    for secret, _marker in _scrub_pairs(secrets):
+        data = secret.encode("utf-8")
+        for size in range(min(len(data) - 1, len(value)), held, -1):
+            if value.endswith(data[:size]):
+                held = size
+                break
+    return held
+
+
 def environment_name(name: str) -> str:
     """The variable a run_command placeholder becomes, e.g. NEBULA_CREDENTIAL_MAC_LOGIN."""
 

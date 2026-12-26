@@ -283,7 +283,11 @@ async def test_crawl_passes_anchors_and_links_that_do_not_answer(
     store, project, session = await _project(tmp_path)
     start = "https://example.test/#top"
     dead = "https://example.test/dead"
-    page = b'<a href="http://[domain]/x">y</a><a href="#main">Skip</a><a href="/dead#x">x</a><a href="/two">2</a>'
+    page = (
+        b'<a href="data:x">d</a><a href="/'
+        + b"a" * 17_000
+        + b'">l</a><a href="http://[domain]/x">y</a><a href="#main">Skip</a><a href="/dead#x">x</a><a href="/two">2</a>'
+    )
 
     class Sessions(StubSessions):
         asked: list[str] = []

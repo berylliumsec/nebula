@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from .async_utils import MaybeAsync
 
-from .async_utils import call_async
+from .async_utils import call_async, finish_cleanup
 
 from .async_utils import resolve_workspace
 
@@ -29,7 +29,7 @@ from .diagnostics import create_diagnostic_task, record_caught_exception
 from .domain import AutomationProjectPolicy, ChatSession, Engagement, NotebookRun
 from .notebook_file_index import FileIndexUnavailable, list_indexed_notebooks
 from .project_reads import active_notebook_runs
-from .storage import ConflictError, NebulaStore, revise_latest
+from .storage import ConflictError, NebulaStore, NotFoundError, revise_latest
 
 
 MAX_NOTEBOOK_BYTES = 20_000_000
@@ -1041,22 +1041,55 @@ class NotebookService:
             finally:
                 self._output_events.pop(run_id, None)
                 self._interrupted_runs.discard(run_id)
-            latest = await self.store.get(NotebookRun, run_id)
-            (
-                await self.store.update(
-                    NotebookRun,
-                    run_id,
-                    {"status": status, "detail": detail, "completed_at": _now()},
-                    expected_revision=latest.revision,
-                )
-            )
-            (
-                await self.store.append_event(
-                    run_id, "notebook.completed", {"status": status, "detail": detail}
-                )
+            await self._save_outcome(
+                run_id, {"status": status, "detail": detail, "completed_at": _now()}
             )
             self._run_done[run_id].set()
             queue.task_done()
+
+    async def _save_outcome(self, run_id: str, outcome: dict[str, Any]) -> None:
+        """Save how a cell ended, waiting out a database that does not answer.
+
+        Nothing else can settle the run: unsaved, it would read as running and
+        block kernel restarts and package installs until Core restarts.
+        """
+
+        reported = False
+        while True:
+            try:
+                await revise_latest(
+                    self.store, NotebookRun, run_id, lambda _latest: outcome
+                )
+                break
+            except NotFoundError:
+                # diagnostic-expected: the run was deleted with its project.
+                return
+            except Exception as exc:
+                if not reported:
+                    reported = True
+                    record_caught_exception(
+                        "runtime",
+                        "runtime.notebook.outcome_unsaved",
+                        "A notebook cell's result could not be saved yet; Core keeps trying.",
+                        exc,
+                        stage="notebook-run",
+                    )
+                await asyncio.sleep(1)
+        try:
+            await self.store.append_event(
+                run_id,
+                "notebook.completed",
+                {"status": outcome["status"], "detail": outcome["detail"]},
+            )
+        except Exception as exc:
+            # The saved run already carries the outcome; keep the queue going.
+            record_caught_exception(
+                "runtime",
+                "runtime.notebook.completed_event_unsaved",
+                "A notebook cell's completion event could not be saved.",
+                exc,
+                stage="notebook-run",
+            )
 
     async def _discard_dead_worker(self, key: tuple[str, str]) -> None:
         async with self._worker_lock:
@@ -1474,6 +1507,13 @@ class NotebookService:
             raise NotebookRuntimeUnavailable(
                 "notebook environment preparation timed out"
             )
+        except BaseException:
+            # diagnostic-expected: a stopped caller must not leave an install
+            # changing the packages behind it.
+            if process.returncode is None:
+                process.kill()
+            await finish_cleanup(process.wait())
+            raise
         if process.returncode != 0:
             raise NotebookRuntimeUnavailable(
                 (stderr or stdout).decode("utf-8", errors="replace")[:2000]

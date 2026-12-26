@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import importlib.util
 import json
+import os
 import sys
 import threading
 from pathlib import Path
@@ -614,6 +615,51 @@ async def test_an_environment_whose_build_was_cut_short_is_built_again(
     # A finished environment is left alone.
     assert (await notebooks._host_environment(project.id))[0] == python
     assert len(builds) == 2
+
+
+async def test_a_cell_result_outlives_a_failed_database_write(tmp_path, monkeypatch):
+    store, project, notebooks = await _project(tmp_path)
+    run = await store.create(
+        NotebookRun(
+            engagement_id=project.id,
+            notebook_path="a.ipynb",
+            cell_id="cell",
+            source_hash="a" * 64,
+            execution_mode="docker",
+            status="running",
+        )
+    )
+    update = store.update
+    failures = 2
+
+    async def flaky(*args, **kwargs):
+        nonlocal failures
+        if failures:
+            failures -= 1
+            raise OSError("synthetic: server closed the connection")
+        return await update(*args, **kwargs)
+
+    monkeypatch.setattr(store, "update", flaky)
+    outcome = {"status": "succeeded", "detail": ""}
+    await asyncio.wait_for(notebooks._save_outcome(run.id, outcome), timeout=10)
+    assert (await store.get(NotebookRun, run.id)).status == "succeeded"
+    # A run deleted with its project ends the wait.
+    await asyncio.wait_for(notebooks._save_outcome("gone", outcome), timeout=5)
+
+
+async def test_a_stopped_install_does_not_keep_running(tmp_path):
+    _store, _project_, notebooks = await _project(tmp_path)
+    pid = tmp_path / "pid"
+    task = asyncio.create_task(
+        notebooks._capture(["/bin/sh", "-c", f"echo $$ > {pid}; exec sleep 30"])
+    )
+    while not (pid.exists() and pid.read_text().strip()):
+        await asyncio.sleep(0.02)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid.read_text()), 0)
 
 
 async def test_queued_interrupt_during_kernel_start_remains_interrupted(tmp_path):

@@ -88,11 +88,12 @@ from .domain import (
 )
 from .credential_placeholders import (
     environment_name,
+    held_secret_bytes,
     scrub_bytes,
     substitute,
     to_environment_references,
 )
-from .redaction import redact_text
+from .redaction import SECRET_TAIL_BYTES, held_token_bytes, redact_text
 from .runtime_prepared_catalog import KALI_IMAGE_MISSING_DETAIL
 from .saved_credentials import saved_credentials_in
 from .sandbox import (
@@ -1024,6 +1025,13 @@ class ContainerRuntimeSession(RuntimeBackendSession):
     def ended(self) -> bool:
         """The container stopped by itself, for example at its memory limit."""
         return self.memory_job is not None and self.memory_job.task.done()
+
+    @property
+    def network_lost(self) -> bool:
+        """The helper that owns this session's network stopped, as it does when
+        its VPN tunnel ends. It cannot be started again inside this session."""
+        process = getattr(self.lease, "process", None)
+        return process is not None and process.returncode is not None
 
     async def enable_network(self) -> None:
         if self.lease is None:
@@ -1960,6 +1968,7 @@ class AutomationRuntimeManager:
                 owner_kind=owner_kind,
                 owner_id=owner_id,
                 chat_origin=chat_origin and chat_session_id is not None,
+                needs_network=request.network == AutomationNetworkMode.PROJECT_SCOPE,
             )
         except MemoryAdmissionTimeout as error:
             raise AutomationRuntimeUnavailable(str(error)) from error
@@ -2826,6 +2835,7 @@ class AutomationRuntimeManager:
         owner_kind: str,
         owner_id: str,
         chat_origin: bool = False,
+        needs_network: bool = False,
     ) -> _ManagedSession:
         from .temporary_command_override import unmanaged_commands_allowed
         from .execution_policy import effective_scope
@@ -2861,6 +2871,10 @@ class AutomationRuntimeManager:
                     existing.policy.revision == current_policy.revision
                     and _same_boundary(existing.scope, current_scope)
                     and not getattr(existing.backend, "ended", False)
+                    and not (
+                        needs_network
+                        and getattr(existing.backend, "network_lost", False)
+                    )
                 ):
                     existing.scope = current_scope
                     if existing.policy.execution_mode == "host" and not isinstance(
@@ -3526,11 +3540,20 @@ class AutomationRuntimeManager:
         self, managed: _ManagedSession, process: _ManagedProcess, maximum: int
     ) -> CommandResult:
         await asyncio.sleep(0)
+        ended = process.final_task is not None and process.final_task.done()
         stdout, process.stdout_offset = _read_increment(
-            process.stdout.path, process.stdout_offset, maximum // 2
+            process.stdout.path,
+            process.stdout_offset,
+            maximum // 2,
+            secrets=process.secrets,
+            ended=ended,
         )
         stderr, process.stderr_offset = _read_increment(
-            process.stderr.path, process.stderr_offset, maximum - len(stdout)
+            process.stderr.path,
+            process.stderr_offset,
+            maximum - len(stdout),
+            secrets=process.secrets,
+            ended=ended,
         )
         if process.final_task is not None and process.final_task.done():
             process.execution = await process.final_task
@@ -3636,13 +3659,39 @@ def _redacted_stream_copy(path: Path) -> tuple[bool, bytes]:
     return binary, redact_text(data.decode("utf-8", errors="replace")).encode()
 
 
-def _read_increment(path: Path, offset: int, maximum: int) -> tuple[bytes, int]:
+def _read_increment(
+    path: Path,
+    offset: int,
+    maximum: int,
+    *,
+    secrets: dict[str, str],
+    ended: bool,
+) -> tuple[bytes, int]:
+    """The next part of a captured stream, never cut inside a secret.
+
+    Each part is redacted on its own, so a secret split over two parts would
+    show both halves. A possible first half waits for the next part.
+    """
+
     if maximum <= 0 or not path.exists():
         return b"", offset
     with path.open("rb") as stream:
-        stream.seek(offset)
-        data = stream.read(maximum)
-        return data, offset + len(data)
+        # A part that is held back whole is read once more with room to finish.
+        for limit in (maximum, maximum + 2 * SECRET_TAIL_BYTES):
+            stream.seek(offset)
+            data = stream.read(limit)
+            more = bool(stream.read(1))
+            held = 0
+            if more or not ended:
+                held = held_secret_bytes(data, secrets)
+            if more:
+                held = max(held, held_token_bytes(data))
+            if held < len(data) or not more:
+                break
+        else:
+            held = 0
+    data = data[: len(data) - held]
+    return data, offset + len(data)
 
 
 __all__ = [

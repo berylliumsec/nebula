@@ -102,6 +102,31 @@ _DISPLAY_TABLE.update(
 )
 
 
+# Longer than any token the patterns below look for in practice.
+SECRET_TAIL_BYTES = 4_096
+_TOKEN_TAIL = re.compile(rb"(?:(?i:bearer)\s+)?[A-Za-z0-9._~+/=-]+\Z|(?i:bearer)\s+\Z")
+
+# A begun key without its END line; its BEGIN line itself may be unfinished.
+_OPEN_PRIVATE_KEY = re.compile(
+    rb"-----BEGIN [A-Z0-9 ]*(?:PRIVATE KEY-{1,5}(?:(?!-----END [A-Z0-9 ]*PRIVATE KEY-----).)*)?\Z",
+    re.DOTALL,
+)
+
+
+def held_token_bytes(value: bytes) -> int:
+    """How many bytes at the end of ``value`` could begin a secret.
+
+    For a caller that redacts a longer text in parts: the unfinished last word,
+    or a private key whose end is not in this part.
+    """
+
+    start = max(0, len(value) - SECRET_TAIL_BYTES)
+    match = _TOKEN_TAIL.search(value, start)
+    held = len(value) - match.start() if match is not None else 0
+    key = _OPEN_PRIVATE_KEY.search(value, max(0, value.rfind(b"-----BEGIN ")))
+    return held if key is None else max(held, len(value) - key.start())
+
+
 def redact_text(value: str) -> str:
     """Hide PEM private keys, Bearer values, JWTs and known-prefix tokens.
 
