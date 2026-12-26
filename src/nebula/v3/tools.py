@@ -1996,12 +1996,15 @@ def register_artifact_retrieval_tools(
         ),
         (
             "workspace.read",
-            "Read at most 200 lines and 8 KiB from an authorized workspace file.",
+            "Read at most 200 lines and 8 KiB from an authorized workspace file. "
+            "line_offset starts inside a long starting_line; a search match and a "
+            "continuation name it.",
             {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
                     "starting_line": {"type": "integer", "minimum": 1, "default": 1},
+                    "line_offset": {"type": "integer", "minimum": 0, "default": 0},
                     "line_count": {
                         "type": "integer",
                         "minimum": 1,

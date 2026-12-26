@@ -385,12 +385,13 @@ def command_specs(
         ToolSpec(
             name="workspace.read",
             parallelism=ParallelismPolicy.SAFE_READ,
-            description="Read a bounded redacted excerpt from a project file.",
+            description="Read a bounded redacted excerpt from a project file. line_offset starts inside a long starting_line; a search match and a continuation name it.",
             input_schema={
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
                     "starting_line": {"type": "integer", "minimum": 1},
+                    "line_offset": {"type": "integer", "minimum": 0},
                     "line_count": {"type": "integer", "minimum": 1, "maximum": 200},
                 },
                 "required": ["path"],

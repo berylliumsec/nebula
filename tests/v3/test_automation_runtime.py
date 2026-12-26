@@ -2635,6 +2635,35 @@ async def test_tool_output_search_budget_is_separate_from_the_regex_guard(tmp_pa
     assert result["reason"] is None
 
 
+async def test_tool_output_search_reads_all_of_a_long_line(tmp_path, monkeypatch):
+    store = NebulaStore(tmp_path / "nebula.db")
+    artifacts = ArtifactStore(tmp_path / "artifacts")
+    engagement = await store.create(Engagement(name="Minified output"))
+    call = await _searchable_tool_call(
+        store,
+        artifacts,
+        engagement,
+        call_id="long-line",
+        body=b"x" * 96_000 + b" admin found here " + b"y" * 1000 + b"\n",
+    )
+    service = ToolOutputService(store, artifacts)
+    asked = {
+        "engagement_id": engagement.id,
+        "owner_id": "mission-owner",
+        "tool_call_id": call.id,
+        "query": "admin",
+    }
+
+    result = await service.search(**asked)
+    assert "admin found here" in result["matches"][0]["context"][-1]["text"]
+    assert "warnings" not in result
+
+    monkeypatch.setattr("nebula.v3.tool_results.MAX_SEARCH_LINE_BYTES", 1000)
+    result = await service.search(**asked)
+    assert result["matches"] == []
+    assert "searched only in its first" in result["warnings"][0]
+
+
 async def test_tool_output_search_reports_budget_exhaustion_with_a_resumable_cursor(
     tmp_path, monkeypatch
 ):
