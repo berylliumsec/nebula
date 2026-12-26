@@ -9,7 +9,9 @@ import base64
 import json
 from html.parser import HTMLParser
 from typing import Any, Literal
-from urllib.parse import urljoin
+from urllib.parse import urldefrag, urljoin
+
+import httpx
 
 from .agent_security import AgentSecuritySessions
 from .browser_engine import BrowserEngineAction
@@ -968,6 +970,7 @@ class SecurityToolsRuntime:
 
     async def _run_crawl(self, project_id: str, crawl_id: str) -> None:
         job = await self.store.get(BrowserCrawlJob, crawl_id)
+        unread: list[str] = []
         try:
             job = await self.research.transition_crawl(
                 job.id,
@@ -985,38 +988,51 @@ class SecurityToolsRuntime:
                 if (await self._active(project_id)) is None:
                     raise ValueError("the security session stopped")
                 url, depth = job.frontier[0]
-                response = await self.sessions.request(
-                    project_id,
-                    BrowserdSecurityRequest(
-                        identity_id=job.identity_id,
-                        method="GET",
-                        url=url,
-                        max_body_bytes=job.max_body_bytes,
-                    ),
-                )
-                (
-                    await self.research.record_site_node(
-                        SiteNodeRecordRequest(
-                            session_id=job.session_id,
-                            url=url,
-                            discovery_source="crawl",
-                            status_code=response.status_code,
-                            content_type=response.headers.get("content-type"),
+                response = None
+                try:
+                    response = await self.sessions.request(
+                        project_id,
+                        BrowserdSecurityRequest(
+                            identity_id=job.identity_id,
+                            method="GET",
+                            # A fragment is never sent to a server.
+                            url=urldefrag(url).url,
+                            max_body_bytes=job.max_body_bytes,
                         ),
-                        _ACTOR,
                     )
-                )
+                except (httpx.HTTPStatusError, httpx.ReadTimeout):
+                    # diagnostic-expected: this link did not answer; the job
+                    # names it and the other links are still visited.
+                    unread.append(url)
+                    if job.requests_completed == 0:
+                        raise ValueError(f"the start page did not answer: {url}")
+                if response is not None:
+                    (
+                        await self.research.record_site_node(
+                            SiteNodeRecordRequest(
+                                session_id=job.session_id,
+                                url=url,
+                                discovery_source="crawl",
+                                status_code=response.status_code,
+                                content_type=response.headers.get("content-type"),
+                            ),
+                            _ACTOR,
+                        )
+                    )
                 visited = list(dict.fromkeys([*job.visited_urls, url]))[-10_000:]
                 frontier = job.frontier[1:]
-                if depth < job.max_depth and "html" in response.headers.get(
-                    "content-type", ""
+                if (
+                    response is not None
+                    and depth < job.max_depth
+                    and "html" in response.headers.get("content-type", "")
                 ):
                     parser = _Links()
                     parser.feed(
                         base64.b64decode(response.body_base64).decode(errors="replace")
                     )
                     for link in parser.links[:1_000]:
-                        target = urljoin(url, link)
+                        # Anchors point into a page already listed without one.
+                        target = urldefrag(urljoin(url, link)).url
                         if target in visited or any(
                             queued == target for queued, _ in frontier
                         ):
@@ -1045,10 +1061,15 @@ class SecurityToolsRuntime:
                         action="complete" if complete else "progress",
                         actor_id=_ACTOR,
                         requests_completed=job.requests_completed + 1,
-                        nodes_discovered=len(visited),
+                        nodes_discovered=len(visited) - len(unread),
                         checkpoint=job.checkpoint + 1,
                         frontier=frontier,
                         visited_urls=visited,
+                        error=(
+                            f"{len(unread)} link(s) did not answer; first: {unread[0]}"
+                        )[:3000]
+                        if unread
+                        else None,
                     ),
                 )
         except (Exception, asyncio.CancelledError) as exc:

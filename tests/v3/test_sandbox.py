@@ -31,6 +31,7 @@ from nebula.v3.sandbox import (
     SandboxTerminalProcess,
     SandboxUnavailable,
     SandboxWorkspaceAccess,
+    _ContainerEgressLease,
     _read_limited_stream,
 )
 
@@ -1765,6 +1766,60 @@ def test_a_reviewed_runs_approved_target_is_allowed_in_its_environment(tmp_path)
     assert runner._validate(_request(tmp_path, environment=target)) is None
     with pytest.raises(SandboxError, match="NEBULA_TOKEN"):
         runner._validate(_request(tmp_path, environment={"NEBULA_TOKEN": "x"}))
+
+
+@pytest.mark.parametrize(
+    ("answers", "enabled"),
+    [
+        (["timed out", "timed out", "ok"], True),
+        (["no such container"], False),
+    ],
+)
+async def test_enabling_network_waits_for_a_slow_tunnel(monkeypatch, answers, enabled):
+    calls = []
+
+    async def helper(*_argv, **_kwargs):
+        answer = answers[len(calls)]
+        calls.append(answer)
+        stdout, stderr = asyncio.StreamReader(), asyncio.StreamReader()
+        stdout.feed_data(b"ENABLED\n" if answer == "ok" else b"")
+        stderr.feed_data(
+            b"RuntimeError: egress enable acknowledgement timed out\n"
+            if answer == "timed out"
+            else answer.encode()
+        )
+        stdout.feed_eof()
+        stderr.feed_eof()
+
+        async def wait():
+            return 0
+
+        return SimpleNamespace(
+            stdin=None,
+            stdout=stdout,
+            stderr=stderr,
+            returncode=0 if answer == "ok" else 1,
+            wait=wait,
+            kill=lambda: None,
+        )
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", helper)
+    lease = _ContainerEgressLease(
+        network_mode="container:x",
+        helper_name="x",
+        runtime_argv=["podman"],
+        runtime_environment={},
+        process=None,
+        drain_task=None,
+        _enabled=False,
+    )
+    if enabled:
+        await lease.enable()
+    else:
+        with pytest.raises(SandboxUnavailable, match="no such container"):
+            await lease.enable()
+    assert lease.enabled is enabled
+    assert calls == answers
 
 
 def test_workspace_path_with_double_quote_is_rejected_as_unsafe_mount(tmp_path):

@@ -19,9 +19,17 @@ from nebula.v3 import memory_recovery
 from nebula.v3.artifacts import ArtifactStore
 from nebula.v3.automation_runtime import (
     AutomationRuntimeManager,
+    AutomationRuntimeUnavailable,
+    ContainerRuntimeSession,
     ManagedHostRuntimeSession,
+    RunCommandRequest,
 )
-from nebula.v3.domain import AutomationProjectPolicy, Engagement
+from nebula.v3.domain import (
+    AutomationProjectPolicy,
+    CommandExecution,
+    Engagement,
+    ScopePolicy,
+)
 from nebula.v3.host_memory_client import (
     HOST_RUNNER_PROFILE_ID,
     HostMemoryRunner,
@@ -47,7 +55,7 @@ from nebula.v3.memory_policy import (
     MemoryRunningUpdate,
 )
 from nebula.v3.memory_recovery import MemoryReconciler
-from nebula.v3.memory_runtime import MemoryComputeController
+from nebula.v3.memory_runtime import MemoryComputeController, PersistentMemoryJob
 from nebula.v3.storage import NebulaStore
 
 pytestmark = pytest.mark.anyio
@@ -479,7 +487,7 @@ async def test_real_host_session_contains_commands_and_releases_after_removal(
 
 
 SSH_PROBE = (
-    "python3 -c \"import socket; s = socket.socket(); "
+    'python3 -c "import socket; s = socket.socket(); '
     "print('ssh-reached' if s.connect_ex(('127.0.0.1', 22)) == 0 else 'ssh-refused')\""
 )
 
@@ -500,7 +508,9 @@ async def test_real_command_cannot_start_work_through_local_sshd_or_outside_tmux
     tmux = shutil.which("tmux")
     server = f"nebula-test-{os.getpid()}"
     if tmux:
-        subprocess.run([tmux, "-L", server, "new-session", "-d", "sleep 60"], check=True)
+        subprocess.run(
+            [tmux, "-L", server, "new-session", "-d", "sleep 60"], check=True
+        )
     try:
         _code, output = await _admitted_run(
             session,
@@ -1050,7 +1060,11 @@ async def test_real_report_pdf_renders_in_a_protected_group_and_releases(
     monkeypatch.setenv("NEBULA_HOST_MEMORY_RUNNER_SOCKET", REAL_SOCKET)
     store, controller = budgets
     report = await store.create(
-        Report(engagement_id="project", title="Runner PDF", executive_summary="Held no more.")
+        Report(
+            engagement_id="project",
+            title="Runner PDF",
+            executive_summary="Held no more.",
+        )
     )
     service = ReportRenderService(
         store=store, artifact_store=ArtifactStore(tmp_path / "artifacts")
@@ -1071,3 +1085,102 @@ async def test_real_report_pdf_renders_in_a_protected_group_and_releases(
     ]
     assert len(jobs) == 1 and jobs[0].state == "finished"
     assert jobs[0].outcome == "completed"
+
+
+async def test_a_host_command_that_cannot_start_gives_back_its_slot(
+    host_queue, tmp_path
+):
+    store, controller, _runner = host_queue
+    await _limit(controller, 1)
+    manager = _host_manager(store, controller, tmp_path)
+    with pytest.raises(FileNotFoundError):
+        await manager.run_command(
+            engagement_id="project",
+            owner_kind="chat",
+            owner_id="chat-a",
+            request=RunCommandRequest(command="echo hi", cwd="no-such-folder"),
+        )
+    assert [job.state for job in await controller.service.list_jobs()] == ["finished"]
+    (failed,) = await store.list_entities(CommandExecution)
+    assert failed.status == "failed"
+    # The only slot is free again for another chat.
+    other = await _host_session(manager, "chat-b")
+    await asyncio.wait_for(
+        other.admit("next", execution_id="next", labels={}), timeout=15
+    )
+    await manager.shutdown()
+
+
+async def test_a_command_admitted_after_its_session_closed_holds_nothing(
+    host_queue, tmp_path
+):
+    store, controller, _runner = host_queue
+    await _limit(controller, 1)
+    manager = _host_manager(store, controller, tmp_path)
+    busy = await _host_session(manager, "chat-busy")
+    await busy.admit("busy", execution_id="busy", labels={})
+    waiting = await _host_session(manager, "chat-waiting")
+    queued = asyncio.create_task(
+        waiting.admit("queued", execution_id="queued", labels={})
+    )
+    await asyncio.sleep(0.5)
+    await waiting.close()
+    await busy.jobs["busy"].close()
+    with pytest.raises(AutomationRuntimeUnavailable, match="closed while"):
+        await asyncio.wait_for(queued, timeout=15)
+    assert {job.state for job in await controller.service.list_jobs()} == {"finished"}
+    await manager.shutdown()
+
+
+async def test_only_a_changed_boundary_replaces_a_command_session(host_queue, tmp_path):
+    store, controller, _runner = host_queue
+    scope = await store.create(
+        ScopePolicy(engagement_id="project", allow_all_targets=True)
+    )
+    project = await store.get(Engagement, "project")
+    await store.update(
+        Engagement,
+        "project",
+        {"scope_policy_id": scope.id},
+        expected_revision=project.revision,
+    )
+    manager = _host_manager(store, controller, tmp_path)
+    owner = {"engagement_id": "project", "owner_kind": "chat", "owner_id": "chat-a"}
+    first = await manager.session(**owner)
+
+    scope = await store.update(
+        ScopePolicy,
+        scope.id,
+        {"web_search": True, "always_loaded_tools": ["notes"]},
+        expected_revision=scope.revision,
+    )
+    assert (await manager.session(**owner)).id == first.id
+    assert manager._sessions[first.id].scope.revision == scope.revision
+
+    await store.update(
+        ScopePolicy,
+        scope.id,
+        {"allow_all_targets": False, "allowed_cidrs": ["192.0.2.0/24"]},
+        expected_revision=scope.revision,
+    )
+    assert (await manager.session(**owner)).id != first.id
+    await manager.shutdown()
+
+
+@pytest.mark.parametrize("outcome", ["stopped", "failed"])
+async def test_a_container_that_ended_is_replaced_for_the_next_command(outcome):
+    async def worker():
+        if outcome == "failed":
+            raise RuntimeError("memory limit exceeded")
+
+    task = asyncio.create_task(worker())
+    session = ContainerRuntimeSession(
+        runner=None, container_name="nebula-runtime-x", lease=None
+    )
+    assert session.ended is False
+    session.memory_job = PersistentMemoryJob("session-x", None, task)
+    assert session.ended is False
+    await asyncio.gather(task, return_exceptions=True)
+    # The owner lookup replaces an ended session, which closes it first.
+    assert session.ended is True
+    await session.close()

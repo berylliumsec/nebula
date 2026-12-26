@@ -9293,7 +9293,12 @@ def create_execution_kernel(
             status.value
             for status in AutomationSessionStatus
             if status
-            not in {AutomationSessionStatus.CLOSED, AutomationSessionStatus.FAILED}
+            not in {
+                AutomationSessionStatus.CLOSED,
+                AutomationSessionStatus.FAILED,
+                # Core stopped under it; nothing of the session is left.
+                AutomationSessionStatus.INTERRUPTED,
+            }
         ]
         if await store.find_entities(
             AutomationSession,

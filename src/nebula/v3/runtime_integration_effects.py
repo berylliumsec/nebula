@@ -150,7 +150,12 @@ class HostIntegrationEffects:
             item.value
             for item in AutomationSessionStatus
             if item
-            not in {AutomationSessionStatus.CLOSED, AutomationSessionStatus.FAILED}
+            not in {
+                AutomationSessionStatus.CLOSED,
+                AutomationSessionStatus.FAILED,
+                # Core stopped under it; nothing of the session is left.
+                AutomationSessionStatus.INTERRUPTED,
+            }
         ]
         if await self.store.find_entities(
             AutomationSession, {"vpn_profile_id": profile_id, "status": active}, limit=1
