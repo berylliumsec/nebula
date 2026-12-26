@@ -15,7 +15,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 import pytest
 
-from nebula.v3 import memory_recovery
+from nebula.v3 import automation_runtime, memory_recovery
 from nebula.v3.artifacts import ArtifactStore
 from nebula.v3.automation_runtime import (
     AutomationRuntimeManager,
@@ -1184,3 +1184,44 @@ async def test_a_container_that_ended_is_replaced_for_the_next_command(outcome):
     # The owner lookup replaces an ended session, which closes it first.
     assert session.ended is True
     await session.close()
+
+
+async def test_a_command_without_an_output_folder_never_starts(
+    host_queue, tmp_path, monkeypatch
+):
+    store, controller, runner = host_queue
+    manager = _host_manager(store, controller, tmp_path)
+    started = []
+
+    async def spawn(*args):
+        started.append(args)
+        raise OSError("synthetic start failure")
+
+    monkeypatch.setattr(runner, "spawn", spawn, raising=False)
+
+    async def run():
+        return await manager.run_command(
+            engagement_id="project",
+            owner_kind="chat",
+            owner_id="chat-a",
+            request=RunCommandRequest(command="echo hi", cwd="."),
+        )
+
+    # The folder of a command that could not start is removed again.
+    with pytest.raises(OSError, match="synthetic start failure"):
+        await run()
+    assert len(started) == 1
+    assert not [item for item in manager.capture_root.iterdir() if item.is_dir()]
+
+    def full(*_args):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(automation_runtime, "create_capture_directory", full)
+    with pytest.raises(OSError, match="No space left"):
+        await run()
+    assert len(started) == 1
+    assert {item.status for item in await store.list_entities(CommandExecution)} == {
+        "failed"
+    }
+    assert {job.state for job in await controller.service.list_jobs()} == {"finished"}
+    await manager.shutdown()

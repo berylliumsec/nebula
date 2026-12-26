@@ -63,6 +63,22 @@ class NotebookError(ValueError):
     status_code = 422
 
 
+def _environment_complete(environment: Path) -> bool:
+    """Whether ``venv --system-site-packages`` finished building here.
+
+    Python writes the setting as false, installs pip, and only then sets it to
+    true. A build that was cut short keeps false and never sees Jupyter, so it
+    is built again in place, which keeps installed packages.
+    """
+
+    try:
+        text = (environment / "pyvenv.cfg").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        # diagnostic-expected: this project has no notebook environment yet.
+        return False
+    return bool(re.search(r"(?mi)^include-system-site-packages\s*=\s*true\s*$", text))
+
+
 class NotebookConflict(NotebookError):
     status_code = 409
 
@@ -1332,7 +1348,7 @@ class NotebookService:
         environment = await self.automation_runtime.notebook_data_directory(
             engagement_id
         )
-        if not (environment / "pyvenv.cfg").exists():
+        if not _environment_complete(environment):
             await self._capture(
                 [
                     *prefix,
@@ -1382,7 +1398,7 @@ class NotebookService:
             uv = Path(uv_location) if uv_location else None
         python = self._host_environment_python(engagement_id)
         environment = python.parent.parent
-        if not python.is_file():
+        if not python.is_file() or not _environment_complete(environment):
             environment.parent.mkdir(parents=True, exist_ok=True)
             await self._capture(
                 [
