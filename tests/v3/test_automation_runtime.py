@@ -833,7 +833,12 @@ async def test_startup_closes_observations_of_a_dead_core_but_not_of_a_live_comm
         lambda _kind: survivors,
         raising=False,
     )
+    # Core's start does not wait for this clean-up.
+    started = manager.startup_complete = asyncio.Event()
     await manager.startup()
+    assert "call-ended" in await still_open()
+    started.set()
+    await manager._observation_task
 
     assert await still_open() == {"call-survivor", "call-container", "call-polling"}
     ended = await provenance.get(
@@ -845,6 +850,7 @@ async def test_startup_closes_observations_of_a_dead_core_but_not_of_a_live_comm
     healthy = True
     survivors.clear()
     await manager.startup()
+    await manager._observation_task
     assert await still_open() == set()
     assert await other_chat("after.txt") == "exact"
 

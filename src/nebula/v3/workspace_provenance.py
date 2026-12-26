@@ -17,7 +17,9 @@ import subprocess
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 from uuid import NAMESPACE_URL, uuid5
@@ -40,6 +42,7 @@ from .domain import (
 )
 from .storage import ConflictError, CorruptRecordError, NebulaStore, NotFoundError
 from .workspace_provenance_ledger import (
+    _utc,
     matching_owners,
     overlapping_scopes,
     path_key,
@@ -678,35 +681,60 @@ class WorkspaceProvenanceService:
                 exc,
                 stage="workspace-provenance",
             )
-            await self.abandon(identity, "capture_failed")
+            await self.abandon([identity], "capture_failed")
 
-    async def abandon(self, observation_id: str, reason: str) -> None:
-        """Close an observation whose changes can no longer be established."""
+    async def abandon(
+        self,
+        observation_ids: Sequence[str],
+        reason: str,
+        *,
+        started_before: datetime | None = None,
+    ) -> None:
+        """Close observations whose changes can no longer be established.
+
+        One that was observed again at or after ``started_before`` belongs to a
+        live caller and stays open.
+        """
 
         async with self.store.transaction(immediate=True) as transaction:
             session = transaction.session
-            index = await session.get(WorkspaceProvenanceIndexRow, observation_id)
-            if index is None:
-                return
-            await self._lock_workspace(session, index.workspace_key)
-            await session.refresh(index)
-            stored = await self._stored_observation(session, observation_id)
-            if stored is None or stored.status == "complete":
-                return
-            completed_at = utc_now()
-            await transaction.update(
-                WorkspaceProvenanceObservation,
-                observation_id,
-                {
-                    "status": "complete",
-                    "supported": False,
-                    "unsupported_reason": reason,
-                    "confidence": "unsupported",
-                    "completed_at": completed_at,
-                },
-                expected_revision=stored.revision,
+            workspaces = await session.scalars(
+                select(WorkspaceProvenanceIndexRow.workspace_key)
+                .where(WorkspaceProvenanceIndexRow.observation_id.in_(observation_ids))
+                .distinct()
             )
-            index.completed_at = completed_at
+            for workspace in sorted(workspaces):
+                await self._lock_workspace(session, workspace)
+            indexes = await session.scalars(
+                select(WorkspaceProvenanceIndexRow)
+                .where(
+                    WorkspaceProvenanceIndexRow.observation_id.in_(observation_ids),
+                    WorkspaceProvenanceIndexRow.completed_at.is_(None),
+                )
+                .execution_options(populate_existing=True)
+            )
+            for index in list(indexes):
+                if started_before is not None and (
+                    _utc(index.started_at) >= started_before
+                ):
+                    continue
+                stored = await self._stored_observation(session, index.observation_id)
+                if stored is None or stored.status == "complete":
+                    continue
+                completed_at = utc_now()
+                await transaction.update(
+                    WorkspaceProvenanceObservation,
+                    index.observation_id,
+                    {
+                        "status": "complete",
+                        "supported": False,
+                        "unsupported_reason": reason,
+                        "confidence": "unsupported",
+                        "completed_at": completed_at,
+                    },
+                    expected_revision=stored.revision,
+                )
+                index.completed_at = completed_at
 
     async def restart(
         self,
@@ -759,7 +787,7 @@ class WorkspaceProvenanceService:
             index.completed_at = None
 
     async def open_tool_observations(self) -> list[tuple[str, str]]:
-        """Every tool observation still open, as (observation id, tool call id)."""
+        """Every tool observation still open, newest first, as (observation id, tool call id)."""
 
         async with self.store.database.session() as session:
             rows = await session.execute(
@@ -775,7 +803,7 @@ class WorkspaceProvenanceService:
                     WorkspaceProvenanceIndexRow.completed_at.is_(None),
                     EntityRow.payload["scope_kind"].as_string() == "tool",
                 )
-                .order_by(WorkspaceProvenanceIndexRow.started_at)
+                .order_by(WorkspaceProvenanceIndexRow.started_at.desc())
             )
             return [(observation_id, scope_id) for observation_id, scope_id in rows]
 
