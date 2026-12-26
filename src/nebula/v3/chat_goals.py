@@ -1553,6 +1553,8 @@ class ChatGoalService:
                                 operator_recovery_pause=retain_execution_claim,
                             )
                         )
+                if propagate == ChatGoalStatus.CANCELLED:
+                    await self._stop_vendor_responses([goal, *children])
                 return updated
             except RevisionConflict:
                 # diagnostic-expected: a running child charged its own usage
@@ -2254,6 +2256,45 @@ class ChatGoalService:
             {"parent_goal_id": parent.id},
             engagement_id=parent.engagement_id,
         )
+
+    async def _stop_vendor_responses(self, goals: list[ChatGoal]) -> None:
+        """Stop the harness responses that work for goals just cancelled.
+
+        A provider response sees its released claim at its next step. A vendor's
+        own loop (Claude Code, Codex, Grok) asks Core for nothing and would run
+        to its end. ``goals`` are as read before the cancel, with their claims.
+        """
+
+        if self.harness_runtime is None:
+            return
+        by_session = {goal.session_id: goal for goal in goals}
+        live = tuple(
+            status for status in ChatTurnStatus if status not in _ENDED_TURN_STATUSES
+        )
+        for row in await self.store.chat_turn_status_rows(
+            live, engagement_id=goals[0].engagement_id
+        ):
+            goal = by_session.get(row.session_id)
+            if goal is None:
+                continue
+            try:
+                turn = await self.store.get(ChatTurn, row.id)
+                if turn.harness_turn_id and (
+                    turn.goal_id == goal.id or turn.id == goal.execution_claim_id
+                ):
+                    await self.harness_runtime.cancel_turn(
+                        turn.harness_turn_id, reason="Goal cancelled"
+                    )
+            except Exception as exc:
+                # The goal is cancelled either way, and the response keeps its
+                # own Stop control in the chat.
+                record_caught_exception(
+                    "chat",
+                    "chat.goal.cancel_response_stop_failed",
+                    "A goal was cancelled, but its running response could not be stopped.",
+                    exc,
+                    stage="goal-cancel",
+                )
 
     async def _descendants(self, goal: ChatGoal) -> list[ChatGoal]:
         """Every goal started under ``goal``, level by level."""

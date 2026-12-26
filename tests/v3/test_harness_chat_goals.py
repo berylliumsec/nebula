@@ -33,6 +33,7 @@ from nebula.v3.chat import ChatCompletionRequest, ChatService
 from nebula.v3.chat_queue import ChatQueueService, QueueWrite, runtime_authorization
 from nebula.v3.domain import (
     ChatBackend,
+    ChatGoal,
     ChatGoalStatus,
     ChatMessage,
     ChatQueue,
@@ -1895,6 +1896,66 @@ async def test_operator_interruption_pauses_harness_goal(tmp_path):
         await runtime.shutdown()
 
     (await scenario())
+
+
+@pytest.mark.parametrize("cancel_parent", [False, True])
+async def test_cancelling_a_goal_stops_its_running_vendor_response(
+    tmp_path, cancel_parent
+):
+    interrupted = asyncio.Event()
+
+    class BlockingConnection(FakeConnection):
+        async def run_turn(
+            self, prompt: str, *, model: str, images=None
+        ) -> AsyncIterator[HarnessEvent]:
+            self.prompts.append(prompt)
+            yield HarnessEvent(type="started", external_session_id="vendor-blocked")
+            await asyncio.Event().wait()
+
+        async def interrupt(self) -> None:
+            interrupted.set()
+
+    store, _engagement, _profile, _mcp, adapter, runtime = await _runtime(tmp_path)
+
+    async def open_blocked(request):
+        connection = BlockingConnection(request)
+        adapter.connections.append(connection)
+        return connection
+
+    adapter.open = open_blocked
+    goals = ChatGoalService(store, runtime)
+    family = [await _new_goal(goals) for _ in range(2)]
+    parent, child = family
+    await store.update(ChatGoal, child.goal.id, {"parent_goal_id": parent.goal.id})
+    for created in family:
+        current = await goals.get(created.session.id)
+        await goals.write(
+            created.session.id,
+            GoalWrite(expected_revision=current.revision, action="start"),
+        )
+    await runtime.dispatch_running_goal(child.session.id, "Start long work")
+    async with asyncio.timeout(10):
+        while not (adapter.connections and adapter.connections[0].prompts):
+            await asyncio.sleep(0.01)
+    turn = (await store.list_session_entities(ChatTurn, child.session.id))[0]
+
+    session_id = (parent if cancel_parent else child).session.id
+    current = await goals.get(session_id)
+    await goals.write(
+        session_id, GoalWrite(expected_revision=current.revision, action="cancel")
+    )
+
+    assert (await store.get(HarnessTurn, turn.harness_turn_id)).status == (
+        HarnessTurnStatus.CANCELLED
+    )
+    assert (await store.get(ChatTurn, turn.id)).status == ChatTurnStatus.CANCELLED
+    await asyncio.wait_for(interrupted.wait(), 10)
+    await asyncio.sleep(0.05)
+    stopped = await goals.get(child.session.id)
+    assert stopped.status == ChatGoalStatus.CANCELLED
+    assert stopped.execution_claim_id is None
+    assert len(await store.list_session_entities(ChatTurn, child.session.id)) == 1
+    await runtime.shutdown()
 
 
 @pytest.mark.parametrize(
